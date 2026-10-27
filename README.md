@@ -11,7 +11,11 @@ pnpm install --frozen-lockfile
 pnpm start
 ```
 
-默认监听 `http://127.0.0.1:18900`，记录写入当前工作目录下 `.context-loom/`（已忽略）。可通过 `LOOM_PORT`、`LOOM_DATA_DIR` 改变端口和存储位置。
+默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入当前工作目录下 `.context-loom/`（已忽略）。可通过 `LOOM_PORT`、`LOOM_DATA_DIR` 改变端口和存储位置。
+
+网页按会话筛选请求，可切换连续对话和请求／响应原文；每两秒更新一次。连续对话展示所选请求的上下文加本次回复，不跨分支拼接。正在查看最新请求时自动跟随新记录，选中旧请求时保留选择。
+
+前后端、扩展和测试使用 TypeScript。`pnpm start` 会先将网页 TS 编译到 `dist/web/` 再启动服务；修改网页 TS 后需重新运行 `pnpm build`。服务端由 Node 原生执行 TS，无运行时第三方依赖。
 
 代理入口为 `/proxy/<encodeURIComponent(上游 base URL)>/chat/completions`。上游 base URL 包含原本的 `/v1` 等前缀，不包含 `/chat/completions`；不支持带凭据、查询参数或 fragment 的 URL。
 

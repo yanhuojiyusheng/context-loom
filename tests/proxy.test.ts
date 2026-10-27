@@ -41,6 +41,10 @@ test('streams upstream bytes and persists request plus latest response without c
   const loom = createLoomServer({ dataDir: dir });
   const base = await listen(loom);
   try {
+    const page = await fetch(`${base}/`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /连续对话/);
+    assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'self'/);
     const body = { model: 'test', messages: [{ role: 'user', content: '你好' }], stream: true };
     const response = await fetch(
       `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,

@@ -69,6 +69,29 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
         return;
       }
       const path = (req.url ?? '/').split('?')[0] ?? '/';
+      const assets: Record<string, [string, string]> = {
+        '/': ['index.html', 'text/html; charset=utf-8'],
+        '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+        '/style.css': ['style.css', 'text/css; charset=utf-8'],
+      };
+      const asset = assets[path];
+      if (req.method === 'GET' && asset) {
+        const body = await readFile(
+          new URL(
+            path === '/app.js' ? '../dist/web/app.js' : `../web/${asset[0]}`,
+            import.meta.url,
+          ),
+        );
+        res.writeHead(200, {
+          'content-type': asset[1],
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy':
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        });
+        res.end(body);
+        return;
+      }
       if (req.method === 'GET' && path === '/api/status') {
         json(res, 200, { warnings });
         return;
