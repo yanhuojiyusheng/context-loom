@@ -142,6 +142,60 @@ test('write failure does not interrupt successful upstream response and is visib
   }
 });
 
+test('preserves upstream errors and marks interrupted responses as incomplete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-interrupted-'));
+  let fail = true;
+  const upstream = createServer((_req, res) => {
+    if (fail) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' });
+      res.end('{"error":{"message":"rate limited"}}');
+    } else {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+      setTimeout(() => res.destroy(), 30);
+    }
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  const base = await listen(loom);
+  const send = () =>
+    fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ messages: [], model: 'test', stream: true }),
+    });
+  try {
+    const error = await send();
+    assert.equal(error.status, 429);
+    assert.equal(error.headers.get('retry-after'), '5');
+    assert.match(await error.text(), /rate limited/);
+    fail = false;
+    const partial = await send();
+    await assert.rejects(partial.text());
+    let list: Array<{ id: string; complete: boolean }> = [];
+    for (let i = 0; i < 50; i++) {
+      list = await (await fetch(`${base}/api/requests`)).json();
+      if (list.length === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(list.length, 2);
+    assert(list.every((record) => record.complete === false));
+    const details = await Promise.all(
+      list.map(async (record) => (await fetch(`${base}/api/requests/${record.id}`)).json()),
+    );
+    assert(
+      details.some(
+        (record) =>
+          record.error === 'Upstream response interrupted' &&
+          record.response.raw.includes('partial'),
+      ),
+    );
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('reconstructs split tool calls and marks a stream without DONE as incomplete', () => {
   const raw = [
     {
