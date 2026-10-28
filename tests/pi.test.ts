@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  createPiProxyExtension,
+  getPiProxyBaseUrl,
+  type PiExtensionApi,
+} from '../extensions/pi.ts';
+
+test('builds the local route from the upstream base URL including /v1', () => {
+  assert.equal(
+    getPiProxyBaseUrl('https://api.example.com/v1', 'http://127.0.0.1:18900'),
+    `http://127.0.0.1:18900/proxy/${encodeURIComponent('https://api.example.com/v1')}`,
+  );
+});
+
+test('honours LOOM_URL when no base is passed', () => {
+  const saved = process.env.LOOM_URL;
+  process.env.LOOM_URL = 'http://127.0.0.1:18999/';
+  try {
+    assert.equal(
+      getPiProxyBaseUrl('https://api.example.com/v1'),
+      `http://127.0.0.1:18999/proxy/${encodeURIComponent('https://api.example.com/v1')}`,
+    );
+  } finally {
+    if (saved === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = saved;
+  }
+});
+
+test('routes only openai-completions models and updates session and branch headers per request', async () => {
+  const registrations: Array<[string, { baseUrl: string }]> = [];
+  const handlers = new Map<
+    string,
+    (event: unknown, ctx: Parameters<Parameters<PiExtensionApi['on']>[1]>[1]) => unknown
+  >();
+  const api: PiExtensionApi = {
+    registerProvider: (provider, config) => registrations.push([provider, config]),
+    on: (event, handler) => handlers.set(event, handler),
+  };
+  let ensured = 0;
+  createPiProxyExtension(api, async () => {
+    ensured++;
+  });
+
+  const sessionStart = handlers.get('session_start');
+  const modelSelect = handlers.get('model_select');
+  const beforeHeaders = handlers.get('before_provider_headers');
+  assert(sessionStart && modelSelect && beforeHeaders);
+
+  const upstream = 'https://api.example.com/v1';
+  const model = { provider: 'custom', api: 'openai-completions', baseUrl: upstream };
+  const context = (sessionId: string, leafId: string | null, currentModel = model) => ({
+    model: currentModel,
+    sessionManager: { getSessionId: () => sessionId, getLeafId: () => leafId },
+  });
+  await sessionStart({}, context('session-a', 'leaf-1'));
+  assert.equal(ensured, 1);
+  assert.deepEqual(registrations, [['custom', { baseUrl: getPiProxyBaseUrl(upstream) }]]);
+
+  const headers: Record<string, string> = {};
+  beforeHeaders({ headers }, context('session-a', 'leaf-1'));
+  assert.equal(headers['x-loom-session'], 'session-a');
+  assert.equal(headers['x-loom-branch'], 'leaf-1');
+  beforeHeaders({ headers }, context('session-b', 'leaf-2'));
+  assert.equal(headers['x-loom-session'], 'session-b');
+  assert.equal(headers['x-loom-branch'], 'leaf-2');
+  beforeHeaders({ headers }, context('session-c', null));
+  assert.equal(headers['x-loom-session'], 'session-c');
+  assert.equal(headers['x-loom-branch'], undefined);
+
+  modelSelect(
+    { model: { ...model, api: 'anthropic-messages' } },
+    context('session-d', 'leaf-3', { ...model, api: 'anthropic-messages' }),
+  );
+  assert.equal(registrations.length, 1);
+});

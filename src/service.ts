@@ -6,13 +6,14 @@ import { fileURLToPath } from 'node:url';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 export function serviceOptions() {
-  const port = Number(process.env.LOOM_PORT ?? 18900);
+  const explicit = process.env.LOOM_URL;
+  const port = Number(explicit ? new URL(explicit).port || 80 : (process.env.LOOM_PORT ?? 18900));
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('LOOM_PORT must be 1–65535');
   return {
-    baseUrl: `http://127.0.0.1:${port}`,
+    baseUrl: (explicit ?? `http://127.0.0.1:${port}`).replace(/\/$/, ''),
     dataDir: resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom')),
-    cliPath: join(projectRoot, 'dist', 'src', 'cli.js'),
+    cliPath: join(projectRoot, 'src', 'cli.ts'),
   };
 }
 export interface ServiceInfo {
