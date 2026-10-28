@@ -1,0 +1,99 @@
+import { spawn } from 'node:child_process';
+import { access, mkdir, open } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
+export function serviceOptions() {
+  const port = Number(process.env.LOOM_PORT ?? 18900);
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error('LOOM_PORT must be 1–65535');
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    dataDir: resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom')),
+    cliPath: join(projectRoot, 'dist', 'src', 'cli.js'),
+  };
+}
+export interface ServiceInfo {
+  service: string;
+  protocolVersion: number;
+  pid: number;
+  dataDir: string;
+}
+export interface ServiceOptions {
+  baseUrl: string;
+  dataDir: string;
+  cliPath?: string;
+}
+async function probe(baseUrl: string): Promise<ServiceInfo | null> {
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/api/status`, {
+      signal: AbortSignal.timeout(700),
+      redirect: 'error',
+    });
+  } catch {
+    return null;
+  }
+  let info: Partial<ServiceInfo> = {};
+  try {
+    info = await response.json();
+  } catch {
+    /* incompatible listener */
+  }
+  if (
+    !response.ok ||
+    info.service !== 'context-loom' ||
+    info.protocolVersion !== 1 ||
+    typeof info.pid !== 'number'
+  ) {
+    throw new Error(`Port occupied by an incompatible service: ${baseUrl}`);
+  }
+  return info as ServiceInfo;
+}
+export async function ensureService(
+  options: { baseUrl: string; cliPath: string; dataDir?: string } = serviceOptions(),
+): Promise<ServiceInfo> {
+  const existing = await probe(options.baseUrl);
+  if (existing) {
+    if (options.dataDir && resolve(existing.dataDir) !== resolve(options.dataDir))
+      throw new Error('Loom is already running with a different data directory');
+    return existing;
+  }
+  const address = new URL(options.baseUrl);
+  if (address.hostname !== '127.0.0.1' || address.protocol !== 'http:')
+    throw new Error('Loom must use local HTTP');
+  await access(options.cliPath);
+  const dataDir = options.dataDir ?? serviceOptions().dataDir;
+  await mkdir(dataDir, { recursive: true });
+  const log = await open(join(dataDir, 'service.log'), 'a');
+  let spawnError: Error | undefined;
+  try {
+    const child = spawn(process.execPath, [options.cliPath, 'serve'], {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', log.fd, log.fd],
+      env: { ...process.env, LOOM_PORT: address.port, LOOM_DATA_DIR: dataDir },
+      cwd: projectRoot,
+    });
+    child.on('error', (error) => {
+      spawnError = error;
+    });
+    child.unref();
+  } finally {
+    await log.close();
+  }
+  // Concurrent pi launches may spawn contenders; only the process that binds the port wins.
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (spawnError) throw spawnError;
+    const info = await probe(options.baseUrl);
+    if (info) {
+      if (resolve(info.dataDir) !== resolve(dataDir))
+        throw new Error('Loom is already running with a different data directory');
+      return info;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Loom did not start; inspect ${join(dataDir, 'service.log')}`);
+}

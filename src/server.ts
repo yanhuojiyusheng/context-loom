@@ -7,8 +7,9 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { decodeResponse, object } from './protocol.ts';
+import { projectRoot } from './service.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -77,10 +78,7 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
       const asset = assets[path];
       if (req.method === 'GET' && asset) {
         const body = await readFile(
-          new URL(
-            path === '/app.js' ? '../dist/web/app.js' : `../web/${asset[0]}`,
-            import.meta.url,
-          ),
+          join(projectRoot, path === '/app.js' ? 'dist/web/app.js' : `web/${asset[0]}`),
         );
         res.writeHead(200, {
           'content-type': asset[1],
@@ -93,7 +91,13 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
         return;
       }
       if (req.method === 'GET' && path === '/api/status') {
-        json(res, 200, { warnings });
+        json(res, 200, {
+          service: 'context-loom',
+          protocolVersion: 1,
+          pid: process.pid,
+          dataDir: resolve(dataDir),
+          warnings,
+        });
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
