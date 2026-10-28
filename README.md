@@ -2,6 +2,23 @@
 
 面向 AI agent 的本地上下文查看与管理工具，先支持 pi。当前实现 OpenAI Chat Completions HTTP 代理：保持流式转发，响应结束后保存请求、实际转发内容、原始响应及解析后的模型消息。
 
+## 安装到 pi
+
+```sh
+pnpm install
+pnpm link --global   # 让 `loom` 进入 PATH
+loom install pi      # 写入 pi 扩展入口并启动服务
+```
+
+`loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
+
+之后每次启动 pi：扩展在 `session_start` 里探测 `/api/status`，**服务已在跑就直接复用，否则 detached 拉起**，然后才把 `openai-completions` provider 的 baseUrl 换成本地代理。pi 会 await `session_start`，所以不存在“服务还没起来就发请求”的竞态。服务与 pi 生命周期解耦，关掉一个 pi 不影响别的会话；端口被别的程序占用时会明确报错而不是把请求发过去。
+
+```sh
+loom status   # 查看在跑的服务身份、面板地址、记录目录
+loom serve    # 前台跑服务，便于看日志
+```
+
 ## 开发与运行
 
 需要 Node.js 24+、pnpm 11。
