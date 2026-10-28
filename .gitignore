@@ -37,3 +37,6 @@ coverage/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Agent workspace (ledger, briefs)
+/.superpowers/
