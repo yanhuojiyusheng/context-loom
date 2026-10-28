@@ -5,13 +5,28 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
+function localAddress(value: string): URL {
+  const url = new URL(value);
+  if (
+    url.protocol !== 'http:' ||
+    url.hostname !== '127.0.0.1' ||
+    url.username ||
+    url.password ||
+    url.pathname !== '/' ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error('Loom must use local HTTP at 127.0.0.1 without credentials, path or query');
+  }
+  return url;
+}
 export function serviceOptions() {
   const explicit = process.env.LOOM_URL;
-  const port = Number(explicit ? new URL(explicit).port || 80 : (process.env.LOOM_PORT ?? 18900));
-  if (!Number.isInteger(port) || port < 1 || port > 65535)
+  const port = Number(process.env.LOOM_PORT ?? 18900);
+  if (!explicit && (!Number.isInteger(port) || port < 1 || port > 65535))
     throw new Error('LOOM_PORT must be 1–65535');
   return {
-    baseUrl: (explicit ?? `http://127.0.0.1:${port}`).replace(/\/$/, ''),
+    baseUrl: localAddress(explicit ?? `http://127.0.0.1:${port}`).origin,
     dataDir: resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom')),
     cliPath: join(projectRoot, 'src', 'cli.ts'),
   };
@@ -47,7 +62,8 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
     !response.ok ||
     info.service !== 'context-loom' ||
     info.protocolVersion !== 1 ||
-    typeof info.pid !== 'number'
+    typeof info.pid !== 'number' ||
+    typeof info.dataDir !== 'string'
   ) {
     throw new Error(`Port occupied by an incompatible service: ${baseUrl}`);
   }
@@ -56,15 +72,13 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
 export async function ensureService(
   options: { baseUrl: string; cliPath: string; dataDir?: string } = serviceOptions(),
 ): Promise<ServiceInfo> {
-  const existing = await probe(options.baseUrl);
+  const address = localAddress(options.baseUrl);
+  const existing = await probe(address.origin);
   if (existing) {
     if (options.dataDir && resolve(existing.dataDir) !== resolve(options.dataDir))
       throw new Error('Loom is already running with a different data directory');
     return existing;
   }
-  const address = new URL(options.baseUrl);
-  if (address.hostname !== '127.0.0.1' || address.protocol !== 'http:')
-    throw new Error('Loom must use local HTTP');
   await access(options.cliPath);
   const dataDir = options.dataDir ?? serviceOptions().dataDir;
   await mkdir(dataDir, { recursive: true });
@@ -75,7 +89,12 @@ export async function ensureService(
       detached: true,
       windowsHide: true,
       stdio: ['ignore', log.fd, log.fd],
-      env: { ...process.env, LOOM_PORT: address.port, LOOM_DATA_DIR: dataDir },
+      env: {
+        ...process.env,
+        LOOM_URL: address.origin,
+        LOOM_PORT: address.port || '80',
+        LOOM_DATA_DIR: dataDir,
+      },
       cwd: projectRoot,
     });
     child.on('error', (error) => {

@@ -2,6 +2,33 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { test } from 'node:test';
 
+import { ensureService, serviceOptions } from '../src/service.ts';
+
+test('rejects non-local or ambiguous service URLs before probing', async () => {
+  const saved = process.env.LOOM_URL;
+  try {
+    for (const value of [
+      'https://127.0.0.1:18900',
+      'http://example.com:18900',
+      'http://127.0.0.1:18900/path',
+      'http://user:pass@127.0.0.1:18900',
+      'http://127.0.0.1:18900?x=1',
+    ]) {
+      process.env.LOOM_URL = value;
+      assert.throws(() => serviceOptions(), /local HTTP/);
+    }
+    process.env.LOOM_URL = 'http://127.0.0.1:80';
+    assert.equal(serviceOptions().baseUrl, 'http://127.0.0.1');
+  } finally {
+    if (saved === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = saved;
+  }
+  await assert.rejects(
+    ensureService({ baseUrl: 'https://example.com', cliPath: 'missing' }),
+    /local HTTP/,
+  );
+});
+
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
