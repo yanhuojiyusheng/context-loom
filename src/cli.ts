@@ -1,16 +1,44 @@
-import { resolve } from 'node:path';
-import { createLoomServer } from './server.ts';
+import { join } from 'node:path';
+import { installPi } from './install.ts';
+import { ensureService, projectRoot, serviceOptions } from './service.ts';
 
-const port = Number(process.env.LOOM_PORT ?? 18900);
-if (!Number.isInteger(port) || port < 1 || port > 65535)
-  throw new Error('LOOM_PORT must be 1–65535');
-const dataDir = resolve(process.env.LOOM_DATA_DIR ?? '.context-loom');
-const server = createLoomServer({ dataDir });
-server.on('error', (error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
-server.listen(port, '127.0.0.1', () => {
-  console.log(`Context Loom: http://127.0.0.1:${port}`);
-  console.log(`Records: ${dataDir}`);
-});
+const usage = `Context Loom ${projectRoot}
+Usage:
+  loom                 Start the local service (default) and open the panel URL
+  loom install pi      Register the pi extension, then start the service
+  loom status          Show the running service identity
+  loom serve           Run the service in the foreground`;
+
+async function main(args: string[]): Promise<void> {
+  const [command, target] = args;
+  if (command === 'help' || command === '--help' || command === '-h') {
+    console.log(usage);
+    return;
+  }
+
+  const options = serviceOptions();
+  if (command === 'install') {
+    if (target !== 'pi') {
+      throw new Error(`Only "loom install pi" is supported (got: ${target ?? '<missing target>'})`);
+    }
+    const extensionFile = join(projectRoot, 'extensions', 'pi.ts');
+    const installed = await installPi(extensionFile);
+    console.log(`pi extension: ${installed}`);
+  } else if (command !== undefined && command !== 'status' && command !== 'serve') {
+    console.error(`Unknown command: ${command}\n\n${usage}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (command === 'serve') {
+    await import('./server-main.ts');
+    return;
+  }
+
+  const info = await ensureService(options);
+  console.log(`service: ${info.service} v${info.protocolVersion} · pid ${info.pid}`);
+  console.log(`panel: ${options.baseUrl}`);
+  console.log(`records: ${info.dataDir}`);
+}
+
+await main(process.argv.slice(2));
