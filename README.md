@@ -5,7 +5,8 @@
 ## 安装到 pi
 
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
+pnpm build          # 生成网页资源
 pnpm link --global   # 让 `loom` 进入 PATH
 loom install pi      # 写入 pi 扩展入口并启动服务
 ```
@@ -28,7 +29,7 @@ pnpm install --frozen-lockfile
 pnpm start
 ```
 
-默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入当前工作目录下 `.context-loom/`（已忽略）。可通过 `LOOM_PORT`、`LOOM_DATA_DIR` 改变端口和存储位置。
+默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入用户主目录下 `~/.context-loom/`，自动启动日志为该目录的 `service.log`。`LOOM_PORT` 设置端口，`LOOM_DATA_DIR` 设置记录目录；`LOOM_URL` 优先于 `LOOM_PORT`，仅允许不带路径、凭据或查询参数的 `http://127.0.0.1:<端口>`。
 
 网页按会话筛选请求，可切换连续对话和请求／响应原文；每两秒更新一次。连续对话展示所选请求的上下文加本次回复，不跨分支拼接。正在查看最新请求时自动跟随新记录，选中旧请求时保留选择。
 
@@ -56,3 +57,5 @@ pnpm lint
 ```
 
 测试使用本地模拟上游，不需要真实模型或密钥。
+
+真实 pi 接入验收（先 `pnpm build`）：设置 `PI_CLI` 为已安装 pi 的 JavaScript CLI 入口，运行 `node scripts/e2e-pi.ts`。脚本使用隔离配置、动态端口与模拟上游，验证安装发现、自动启动、PID 复用和落盘；结束时清理它自己的服务与临时目录。

@@ -4,7 +4,7 @@ import { ensureService, projectRoot, serviceOptions } from './service.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
-  loom                 Start the local service (default) and open the panel URL
+  loom                 Start the local service and print the panel URL
   loom install pi      Register the pi extension, then start the service
   loom status          Show the running service identity
   loom serve           Run the service in the foreground`;
