@@ -257,8 +257,27 @@ details pre {
   overflow-wrap: anywhere;
   line-height: 1.8;
 }
+.content-block {
+  margin: 10px 0;
+  padding: 4px 12px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+.content-block[data-view="raw"] {
+  border-style: dashed;
+  border-color: #7f9689;
+}
+.view-flag {
+  margin-left: 8px;
+  color: var(--accent);
+  font-size: 12px;
+}
+.view-flag:empty {
+  display: none;
+}
 .block-body {
-  padding: 12px;
+  padding: 8px 0 4px;
   overflow-wrap: anywhere;
 }
 .block-body:focus-visible {

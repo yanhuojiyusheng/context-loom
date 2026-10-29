@@ -230,9 +230,15 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   );
   await settle();
   const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
+  const boxes = descendants(element('content')).filter((item) =>
+    item.className.startsWith('content-block'),
+  );
+  const flags = descendants(element('content')).filter((item) => item.className === 'view-flag');
   const body = bodies[0];
   assert(body);
   assert.equal(body.dataset.view, 'rendered');
+  assert.equal(boxes[0]?.dataset.view, 'rendered');
+  assert.equal(flags[0]?.textContent, '');
   assert.ok(descendants(body).some((item) => item.tagName === 'h4'));
   assert.ok(descendants(body).some((item) => item.tagName === 'strong'));
   assert.ok(descendants(body).some((item) => item.tagName === 'code'));
@@ -242,16 +248,49 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   );
   for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
   assert.equal(body.dataset.view, 'raw');
+  assert.equal(boxes[0]?.dataset.view, 'raw');
+  assert.equal(flags[0]?.textContent, '当前为上下文的原文');
   assert.equal(body.text(), source);
   assert.equal(bodies[1]?.dataset.view, 'rendered');
+  assert.equal(boxes[1]?.dataset.view, 'rendered');
   for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
   assert.equal(body.dataset.view, 'rendered');
+  assert.equal(boxes[0]?.dataset.view, 'rendered');
+  assert.doesNotMatch(element('content').text(), /当前为上下文的原文/);
   assert.doesNotMatch(element('content').text(), /消息原文/);
 });
 
 function descendants(element: Element): Element[] {
   return [element, ...element.children.flatMap(descendants)];
 }
+
+test('raw view keeps structured content exactly as received, including part envelopes', async () => {
+  const { element, pending } = await page();
+  const parts = [
+    { type: 'text', text: '你好（括号）' },
+    { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+  ];
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: parts }] },
+    }),
+  );
+  await settle();
+  const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
+  assert.equal(bodies.length, 2);
+  for (const [index, body] of bodies.entries()) {
+    for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body?.dataset.view, 'raw');
+    assert.equal(body?.text(), JSON.stringify(parts[index], null, 2));
+  }
+  for (const body of bodies) {
+    for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
+  }
+  const text = element('content').text();
+  assert.match(text, /你好（括号）/);
+  assert.doesNotMatch(text, /"type": "text"/);
+});
 
 test('context renders ordered typed blocks and separates tool metadata and this response', async () => {
   const { element, pending } = await page();

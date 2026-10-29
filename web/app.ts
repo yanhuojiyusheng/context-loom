@@ -116,14 +116,17 @@ function renderedContent(text: string): HTMLElement {
   if (code !== null) body.append(node('pre', code.join('\n'), 'code-block'));
   return body;
 }
-function block(kind: string, value: unknown, description = '') {
+function block(kind: string, value: unknown, description = '', rawValue: unknown = value) {
   const text = textOf(value);
+  const rawText = rawValue === value ? text : textOf(rawValue);
   const box = node('details', undefined, `content-block block-${kind}`);
   box.open = text.length <= 800 && !['call', 'image', 'unknown', 'skills', 'memory'].includes(kind);
   const summary = node('summary');
+  const flag = node('span', '', 'view-flag');
   summary.append(
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
+    flag,
     node(
       'span',
       `${text.length} 字符 · ${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}`,
@@ -135,10 +138,12 @@ function block(kind: string, value: unknown, description = '') {
   let raw = false;
   const renderBody = () => {
     body.dataset.view = raw ? 'raw' : 'rendered';
+    box.dataset.view = body.dataset.view;
+    flag.textContent = raw ? '当前为上下文的原文' : '';
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
     body.replaceChildren(
-      raw || typeof value !== 'string' ? node('pre', text) : renderedContent(text),
+      raw || typeof value !== 'string' ? node('pre', rawText) : renderedContent(text),
     );
   };
   const toggle = () => {
@@ -187,12 +192,14 @@ function renderMessage(
       `${String(index + 1).padStart(2, '0')}  ${roles[role] ?? role} (${role}) ${association}`,
     ),
   );
-  function content(value: unknown) {
+  function content(value: unknown, envelope?: unknown) {
     if (Array.isArray(value)) {
       for (const part of value) content(part);
       return;
     }
     if (typeof value === 'string') {
+      // Raw view keeps the exact shape the request carried, including a part's JSON envelope.
+      const rawValue = envelope ?? value;
       if (role === 'system' || role === 'developer') {
         // Explicit section delimiters only. Untagged plugin additions cannot be attributed.
         const markers =
@@ -213,13 +220,13 @@ function renderMessage(
         }
         if (offset < value.length || !value.length)
           item.append(block('system', value.slice(offset)));
-      } else item.append(block(result ? 'result' : 'text', value, association));
+      } else item.append(block(result ? 'result' : 'text', value, association, rawValue));
       return;
     }
     const part = object(value);
     const type = String(part?.type ?? 'unknown');
     if (type === 'text' && typeof part?.text === 'string') {
-      content(part.text);
+      content(part.text, part);
       const extra = Object.fromEntries(
         Object.entries(part).filter(([key]) => !['type', 'text'].includes(key)),
       );
