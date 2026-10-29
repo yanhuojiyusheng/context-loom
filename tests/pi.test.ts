@@ -27,8 +27,49 @@ test('honours LOOM_URL when no base is passed', () => {
   }
 });
 
+test('blocks input and never routes models after service startup fails', async () => {
+  const registrations: unknown[] = [];
+  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+  createPiProxyExtension(
+    {
+      registerProvider: (...args) => {
+        registrations.push(args);
+      },
+      on: (event, handler) => {
+        handlers.set(event, handler);
+      },
+    },
+    async () => {
+      throw new Error('foreign service');
+    },
+  );
+  const ctx = {
+    model: { provider: 'custom', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
+    modelRegistry: { getModelsOfType: () => [] },
+    sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
+  };
+  const sessionStart = handlers.get('session_start');
+  const modelSelect = handlers.get('model_select');
+  assert(sessionStart && modelSelect);
+  await sessionStart({}, ctx);
+  await modelSelect({}, ctx);
+  assert.deepEqual(registrations, []);
+  assert.deepEqual(await handlers.get('input')?.({}, ctx), { action: 'handled' });
+  assert.equal(
+    await handlers.get('input')?.(
+      {},
+      {
+        ...ctx,
+        model: { ...ctx.model, api: 'openai-responses' },
+      },
+    ),
+    undefined,
+    'unsupported APIs must remain usable when Loom fails',
+  );
+});
+
 test('routes only openai-completions models and updates session and branch headers per request', async () => {
-  const registrations: Array<[string, { baseUrl: string }]> = [];
+  const registrations: Array<[string, Parameters<PiExtensionApi['registerProvider']>[1]]> = [];
   const handlers = new Map<
     string,
     (event: unknown, ctx: Parameters<Parameters<PiExtensionApi['on']>[1]>[1]) => unknown
@@ -48,14 +89,34 @@ test('routes only openai-completions models and updates session and branch heade
   assert(sessionStart && modelSelect && beforeHeaders);
 
   const upstream = 'https://api.example.com/v1';
-  const model = { provider: 'custom', api: 'openai-completions', baseUrl: upstream };
+  const model = { id: 'chat', provider: 'custom', api: 'openai-completions', baseUrl: upstream };
+  const other = {
+    ...model,
+    id: 'responses',
+    api: 'openai-responses',
+    baseUrl: 'https://other.example/v2',
+  };
+  const second = { ...model, id: 'chat-2', baseUrl: 'https://second.example/v1' };
+  const models = [model, other, second];
   const context = (sessionId: string, leafId: string | null, currentModel = model) => ({
     model: currentModel,
+    modelRegistry: { getModelsOfType: (type: string) => (type === 'chat' ? models : []) },
     sessionManager: { getSessionId: () => sessionId, getLeafId: () => leafId },
   });
   await sessionStart({}, context('session-a', 'leaf-1'));
   assert.equal(ensured, 1);
-  assert.deepEqual(registrations, [['custom', { baseUrl: getPiProxyBaseUrl(upstream) }]]);
+  assert.deepEqual(registrations, [
+    [
+      'custom',
+      {
+        models: [
+          { ...model, baseUrl: getPiProxyBaseUrl(upstream) },
+          other,
+          { ...second, baseUrl: getPiProxyBaseUrl(second.baseUrl) },
+        ],
+      },
+    ],
+  ]);
 
   const headers: Record<string, string> = {};
   beforeHeaders({ headers }, context('session-a', 'leaf-1'));

@@ -8,6 +8,12 @@ export interface PiExtensionModel {
 
 export interface PiExtensionContext {
   model?: PiExtensionModel;
+  modelRegistry: {
+    getModelsOfType(
+      type: 'chat' | 'image' | 'classifier',
+      provider: string,
+    ): readonly PiExtensionModel[];
+  };
   sessionManager: {
     getSessionId(): string;
     getLeafId(): string | null;
@@ -15,9 +21,9 @@ export interface PiExtensionContext {
 }
 
 export interface PiExtensionApi {
-  registerProvider(provider: string, config: { baseUrl: string }): void;
+  registerProvider(provider: string, config: { models: PiExtensionModel[] }): void;
   on(
-    event: 'session_start' | 'model_select' | 'before_provider_headers',
+    event: 'session_start' | 'model_select' | 'before_provider_headers' | 'input',
     handler: (event: unknown, ctx: PiExtensionContext) => unknown,
   ): void;
 }
@@ -34,32 +40,48 @@ export function createPiProxyExtension(
   pi: PiExtensionApi,
   ensure: () => Promise<unknown> = () => ensureService(serviceOptions()),
 ): void {
-  const upstreamByProvider = new Map<string, string>();
-
-  const routeModel = (model: PiExtensionModel | undefined): void => {
-    if (model?.api !== 'openai-completions') return;
-
-    let upstreamBaseUrl = upstreamByProvider.get(model.provider);
-    if (!upstreamBaseUrl) {
-      const proxyPrefix = `${loomUrl()}/proxy/`;
-      upstreamBaseUrl = model.baseUrl.startsWith(proxyPrefix)
-        ? decodeURIComponent(model.baseUrl.slice(proxyPrefix.length))
-        : model.baseUrl;
-      upstreamByProvider.set(model.provider, upstreamBaseUrl);
-    }
-    pi.registerProvider(model.provider, { baseUrl: getPiProxyBaseUrl(upstreamBaseUrl) });
+  let ready = false;
+  // pi catches event-handler errors; handled explicitly stops prompt dispatch.
+  pi.on('input', (_event, ctx) => {
+    if (ready || ctx.model?.api !== 'openai-completions') return;
+    console.error('[context-loom] Request blocked: local service is unavailable.');
+    return { action: 'handled' };
+  });
+  const routedProviders = new Set<string>();
+  const routeModel = (model: PiExtensionModel | undefined, ctx: PiExtensionContext): void => {
+    if (!ready || model?.api !== 'openai-completions' || routedProviders.has(model.provider))
+      return;
+    // Provider-level baseUrl overrides every API and loses per-model upstreams.
+    const models = (['chat', 'image', 'classifier'] as const).flatMap((type) =>
+      ctx.modelRegistry.getModelsOfType(type, model.provider),
+    );
+    pi.registerProvider(model.provider, {
+      models: models.map((candidate) => {
+        if (candidate.api !== 'openai-completions') return candidate;
+        const prefix = `${loomUrl()}/proxy/`;
+        return {
+          ...candidate,
+          baseUrl: candidate.baseUrl.startsWith(prefix)
+            ? candidate.baseUrl
+            : getPiProxyBaseUrl(candidate.baseUrl),
+        };
+      }),
+    });
+    routedProviders.add(model.provider);
   };
 
   pi.on('session_start', async (_event, ctx) => {
     try {
+      ready = false;
       await ensure();
+      ready = true;
     } catch (error) {
       console.error(`[context-loom] ${error instanceof Error ? error.message : String(error)}`);
     }
-    routeModel(ctx.model);
+    routeModel(ctx.model, ctx);
   });
   pi.on('model_select', (event, ctx) => {
-    routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model);
+    routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model, ctx);
   });
   pi.on('before_provider_headers', (event, ctx) => {
     if (ctx.model?.api !== 'openai-completions') return;
