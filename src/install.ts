@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +10,24 @@ function getPiAgentDir(): string {
   const fromEnv = process.env.PI_CODING_AGENT_DIR;
   if (fromEnv) return resolve(fromEnv.replace(/^~(?=$|[\\/])/, homedir()));
   return join(homedir(), '.pi', 'agent');
+}
+
+export async function uninstallPi(agentDir?: string): Promise<boolean> {
+  const target = join(
+    agentDir ? resolve(agentDir) : getPiAgentDir(),
+    'extensions',
+    'context-loom.ts',
+  );
+  try {
+    const content = readFileSync(target, 'utf8');
+    if (content.split(/\r?\n/, 1)[0] !== MARKER)
+      throw new Error(`Refusing to remove unmanaged file: ${target}`);
+    unlinkSync(target);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 export async function installPi(extensionFile: string, agentDir?: string): Promise<string> {
