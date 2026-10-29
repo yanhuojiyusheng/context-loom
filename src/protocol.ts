@@ -8,15 +8,29 @@ export function decodeResponse(raw: string, streaming: boolean) {
   const messages: Record<string, unknown>[] = [];
   let complete = false;
   let parseError = false;
+  let upstreamError: string | null = null;
   let usage: unknown = null;
   const choices = new Map<number, Record<string, unknown>>();
   const tools = new Map<number, Map<number, Record<string, unknown>>>();
   const consume = (value: unknown) => {
     const chunk = object(value);
+    if (chunk.error != null) {
+      const message = object(chunk.error).message;
+      upstreamError ??= `Upstream error: ${
+        typeof message === 'string'
+          ? message
+          : typeof chunk.error === 'string'
+            ? chunk.error
+            : JSON.stringify(chunk.error)
+      }`;
+    }
     if (chunk.usage) usage = chunk.usage;
     if (!Array.isArray(chunk.choices)) return;
     for (const item of chunk.choices) {
       const choice = object(item);
+      if (choice.finish_reason === 'error') {
+        upstreamError ??= 'Upstream error: choice finish_reason is error';
+      }
       const index = typeof choice.index === 'number' ? choice.index : 0;
       if (!streaming) {
         if (choice.message) messages.push(object(choice.message));
@@ -81,5 +95,11 @@ export function decodeResponse(raw: string, streaming: boolean) {
       parseError = true;
     }
   }
-  return { messages, complete: complete && !parseError, parseError, usage };
+  return {
+    messages,
+    complete: complete && !parseError && !upstreamError,
+    parseError,
+    upstreamError,
+    usage,
+  };
 }

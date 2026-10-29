@@ -233,7 +233,9 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
           raw: Buffer.concat(captured).toString('utf8'),
           ...decodeResponse(Buffer.concat(captured).toString('utf8'), payload.stream === true),
         };
-        record.error = error ?? (truncated ? 'Response exceeds 32 MiB capture limit' : null);
+        record.error =
+          error ??
+          (truncated ? 'Response exceeds 32 MiB capture limit' : record.response.upstreamError);
         if (record.error || record.status >= 400) record.response.complete = false;
         void save(record);
       };

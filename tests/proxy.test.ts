@@ -43,7 +43,7 @@ test('streams upstream bytes and persists request plus latest response without c
   try {
     const page = await fetch(`${base}/`);
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /连续对话/);
+    assert.match(await page.text(), /上下文/);
     assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'self'/);
     const body = { model: 'test', messages: [{ role: 'user', content: '你好' }], stream: true };
     const response = await fetch(
@@ -193,6 +193,103 @@ test('preserves upstream errors and marks interrupted responses as incomplete', 
     await close(loom);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('persists HTTP 200 stream errors as incomplete while preserving upstream bytes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stream-error-'));
+  const raw =
+    'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' +
+    'data: {"error":{"message":"generation failed"}}\n\n' +
+    'data: [DONE]\n\n';
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(raw);
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [], stream: true }) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), raw);
+    let list: Array<{ id: string; complete: boolean; error: string }> = [];
+    for (let i = 0; i < 50; i++) {
+      list = await (await fetch(`${base}/api/requests`)).json();
+      if (list.length) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(list.length, 1);
+    assert.equal(list[0]?.complete, false);
+    assert.match(list[0]?.error ?? '', /generation failed/);
+    const record = await (await fetch(`${base}/api/requests/${list[0]?.id}`)).json();
+    assert.equal(record.response.raw, raw);
+    assert.equal(record.response.messages[0].content, 'partial');
+    assert.equal(record.response.parseError, false);
+    assert.match(record.error, /generation failed/);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('error finish reasons keep streaming and non-streaming partial messages incomplete', () => {
+  for (const streaming of [true, false]) {
+    const chunk = {
+      choices: [
+        {
+          index: 0,
+          [streaming ? 'delta' : 'message']: { role: 'assistant', content: 'partial' },
+          finish_reason: 'error',
+        },
+      ],
+    };
+    const raw = streaming
+      ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
+      : JSON.stringify(chunk);
+    const decoded = decodeResponse(raw, streaming);
+    assert.equal(decoded.complete, false);
+    assert.equal(decoded.parseError, false);
+    assert.equal(decoded.messages[0]?.content, 'partial');
+    assert.match(decoded.upstreamError ?? '', /finish_reason.*error/);
+  }
+});
+
+test('top-level errors remain distinct from malformed JSON for both response formats', () => {
+  for (const streaming of [true, false]) {
+    for (const error of [{ message: 'generation failed' }, 'generation failed', { code: 500 }]) {
+      const chunk = {
+        error,
+        choices: [{ message: { role: 'assistant', content: 'partial' } }],
+      };
+      const raw = streaming
+        ? `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
+        : JSON.stringify(chunk);
+      const decoded = decodeResponse(raw, streaming);
+      assert.equal(decoded.complete, false);
+      assert.equal(decoded.parseError, false);
+      assert.match(decoded.upstreamError ?? '', /generation failed|500/);
+    }
+    const success = {
+      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+      error: null,
+    };
+    const raw = streaming
+      ? `data: ${JSON.stringify(success)}\n\ndata: [DONE]\n\n`
+      : JSON.stringify(success);
+    assert.equal(decodeResponse(raw, streaming).complete, true);
+    assert.equal(decodeResponse(raw, streaming).upstreamError, null);
+    const malformed = decodeResponse(
+      streaming ? 'data: {broken\n\ndata: [DONE]\n\n' : '{broken',
+      streaming,
+    );
+    assert.equal(malformed.complete, false);
+    assert.equal(malformed.parseError, true);
+    assert.equal(malformed.upstreamError, null);
   }
 });
 
