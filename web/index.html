@@ -2,10 +2,11 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Context Loom</title><link rel="stylesheet" href="/style.css"></head>
 <body>
-<header><strong>Context Loom</strong><span>本地上下文记录</span><span id="connection" role="status">正在连接…</span></header>
+<header><strong>Context Loom</strong><span>本地上下文管理</span><span id="connection" role="status">正在连接…</span></header>
 <div id="warning" role="alert" hidden></div>
-<div class="workspace">
-<aside><label for="session">会话</label><select id="session"><option value="">暂无记录</option></select><h2>请求记录 <small id="count">0</small></h2><nav id="requests" aria-label="请求记录"></nav></aside>
-<main><div class="toolbar"><div class="tabs"><button id="conversation" type="button" aria-pressed="true">连续对话</button><button id="raw" type="button" aria-pressed="false">请求／响应</button></div><button id="delete" class="danger" type="button" disabled>删除此请求</button></div><p id="meta"></p><section id="content"><div class="empty"><h1>等待第一条模型请求</h1><p>启动代理后，使用 Context Loom 扩展运行 pi。</p><p>响应结束后，这里会自动显示用户输入、工具消息和模型回复。</p></div></section></main>
+<main id="home" class="home"><h1>会话</h1><p class="muted">选择会话，查看每次请求的上下文与响应。</p><p id="session-count" class="muted"></p><nav id="sessions" aria-label="会话列表"><p class="empty">正在读取会话…</p></nav></main>
+<div id="session-page" class="workspace" hidden>
+<aside><a class="back-link" href="/">← 返回会话列表</a><h1 id="session-title">会话上下文</h1><h2>请求记录 <small id="count">0</small></h2><nav id="requests" aria-label="请求记录"></nav></aside>
+<main><div class="toolbar"><div class="tabs"><button id="conversation" type="button" aria-pressed="true">上下文</button><button id="raw" type="button" aria-pressed="false">原文 · 请求／响应</button></div><button id="delete" class="danger" type="button" disabled>删除此请求</button></div><p id="meta"></p><section id="content"><div class="empty">正在读取上下文…</div></section></main>
 </div><script type="module" src="/app.js"></script>
 </body></html>

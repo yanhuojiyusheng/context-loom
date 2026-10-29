@@ -18,7 +18,13 @@ function el(id: string): HTMLElement {
   if (!element) throw new Error(`Missing element: ${id}`);
   return element;
 }
-const sessionSelect = el('session') as HTMLSelectElement;
+const sessionId = new URLSearchParams(location.search).get('session');
+el('home').hidden = sessionId !== null;
+el('session-page').hidden = sessionId === null;
+if (sessionId !== null) {
+  el('session-title').textContent = sessionId || '未指定会话';
+  document.title = `${sessionId || '未指定会话'} · Context Loom`;
+}
 const deleteButton = el('delete') as HTMLButtonElement;
 let records: Summary[] = [];
 let selected: string | null = null;
@@ -50,9 +56,150 @@ function dump(title: string, value: unknown) {
   );
   return box;
 }
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
+}
+const blockLabels: Record<string, string> = {
+  text: '文本',
+  thinking: '思考',
+  call: '工具调用',
+  result: '工具结果',
+  image: '图片',
+  unknown: '未知内容',
+  system: '系统提示词',
+  skills: 'Skills',
+  mcp: 'MCP',
+  plugin: '插件消息',
+  memory: '记忆／项目指令',
+};
+function block(kind: string, value: unknown, description = '') {
+  const text = textOf(value);
+  const box = node('details', undefined, `content-block block-${kind}`);
+  box.open = text.length <= 800 && !['call', 'image', 'unknown', 'skills', 'memory'].includes(kind);
+  const summary = node('summary');
+  summary.append(
+    node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
+    node('span', description, 'block-description'),
+    node(
+      'span',
+      `${text.length} 字符 · ${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}`,
+      'block-preview',
+    ),
+  );
+  box.append(summary, node('pre', text));
+  return box;
+}
+function callDescription(value: unknown): string {
+  const call = object(value);
+  const fn = object(call?.function);
+  return `${fn?.name ?? call?.name ?? '未知工具'} · ${call?.id ?? '无 call id'}`;
+}
+function renderMessage(
+  message: Record<string, unknown>,
+  index: number,
+  calls: Map<string, string>,
+) {
+  const role = String(message.role ?? 'unknown');
+  const roles: Record<string, string> = {
+    system: '系统指令',
+    developer: '开发者指令',
+    user: '用户',
+    assistant: '助手',
+    tool: '工具结果',
+    function: '工具结果',
+  };
+  const item = node('article', undefined, 'message');
+  item.dataset.role = role;
+  const result = role === 'tool' || role === 'function';
+  const association = result
+    ? `${message.name ?? calls.get(String(message.tool_call_id)) ?? '未知工具'} · ${message.tool_call_id ?? '无 call id'}`
+    : '';
+  item.append(
+    node(
+      'h3',
+      `${String(index + 1).padStart(2, '0')}  ${roles[role] ?? role} (${role}) ${association}`,
+    ),
+  );
+  function content(value: unknown) {
+    if (Array.isArray(value)) {
+      for (const part of value) content(part);
+      return;
+    }
+    if (typeof value === 'string') {
+      if (role === 'system' || role === 'developer') {
+        // Explicit section delimiters only. Untagged plugin additions cannot be attributed.
+        const markers =
+          /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
+        let offset = 0;
+        for (const match of value.matchAll(markers)) {
+          if (match.index > offset) item.append(block('system', value.slice(offset, match.index)));
+          const tag = match[1] ?? '';
+          const kind = ['skills', 'available_skills'].includes(tag)
+            ? 'skills'
+            : tag.startsWith('mcp')
+              ? 'mcp'
+              : tag.startsWith('plugin')
+                ? 'plugin'
+                : 'memory';
+          item.append(block(kind, match[0], tag));
+          offset = match.index + match[0].length;
+        }
+        if (offset < value.length || !value.length)
+          item.append(block('system', value.slice(offset)));
+      } else item.append(block(result ? 'result' : 'text', value, association));
+      return;
+    }
+    const part = object(value);
+    const type = String(part?.type ?? 'unknown');
+    if (type === 'text' && typeof part?.text === 'string') {
+      content(part.text);
+      const extra = Object.fromEntries(
+        Object.entries(part).filter(([key]) => !['type', 'text'].includes(key)),
+      );
+      if (Object.keys(extra).length) item.append(block('unknown', extra, '文本附加字段'));
+    } else {
+      const kind = ['thinking', 'reasoning', 'redacted_thinking'].includes(type)
+        ? 'thinking'
+        : ['tool_call', 'tool_use'].includes(type)
+          ? 'call'
+          : ['tool_result'].includes(type)
+            ? 'result'
+            : ['image', 'image_url', 'input_image'].includes(type)
+              ? 'image'
+              : 'unknown';
+      item.append(block(kind, value, kind === 'call' ? callDescription(value) : type));
+    }
+  }
+  // JSON fields have no chronological semantics; preserve their received order.
+  for (const [key, value] of Object.entries(message)) {
+    if (key === 'role' || value === undefined) continue;
+    if (key === 'content') {
+      if (value !== null) content(value);
+    } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
+      item.append(block('thinking', value, key));
+    } else if (key === 'tool_calls' && Array.isArray(value)) {
+      for (const call of value) {
+        item.append(block('call', call, callDescription(call)));
+        const data = object(call);
+        const name = object(data?.function)?.name ?? data?.name;
+        if (typeof data?.id === 'string' && typeof name === 'string') calls.set(data.id, name);
+      }
+    } else if (key === 'function_call') {
+      item.append(block('call', value, callDescription(value)));
+    } else {
+      item.append(block('unknown', value, key));
+    }
+  }
+  item.append(dump('消息原文', message));
+  return item;
+}
 function render() {
   if (!detail) return;
-  deleteButton.disabled = false;
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('meta').textContent =
@@ -67,6 +214,28 @@ function render() {
         'note',
       ),
     );
+  const usage = object(detail.response.usage);
+  const tokenCount = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const input = tokenCount(usage?.prompt_tokens);
+  const output = tokenCount(usage?.completion_tokens);
+  const cached = tokenCount(object(usage?.prompt_tokens_details)?.cached_tokens);
+  const validCache = input !== undefined && cached !== undefined && cached <= input;
+  const rate = validCache && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '未知';
+  const stats = node('section', undefined, 'request-metadata');
+  stats.append(
+    node('h2', '本次请求用量'),
+    node(
+      'p',
+      `输入 token：${input ?? '未知'} · 输出 token：${output ?? '未知'} · 缓存命中 token：${cached ?? '未知'} · 缓存命中率：${rate}`,
+    ),
+    node(
+      'p',
+      '以接口返回的 usage 为准；命中率 = 缓存命中 token / 输入 token。接口未提供具体命中内容的位置，不能据此标记某个内容块是否命中。',
+      'muted',
+    ),
+  );
+  content.append(stats);
   if (mode === 'raw') {
     content.append(
       dump('收到的原始请求', detail.request),
@@ -84,25 +253,25 @@ function render() {
       'note',
     ),
   );
-  const messages = [...detail.request.messages, ...detail.response.messages];
-  for (const [index, message] of messages.entries()) {
-    const item = node('article', undefined, 'message');
-    item.append(
-      node(
-        'h3',
-        `${String(index + 1).padStart(2, '0')}  ${message.role ?? 'unknown'}${message.tool_call_id ? ` · ${message.tool_call_id}` : ''}`,
-      ),
-    );
-    if (typeof message.content === 'string') item.append(node('pre', message.content));
-    else if (message.content != null)
-      item.append(node('pre', JSON.stringify(message.content, null, 2)));
-    const extra = Object.fromEntries(
-      Object.entries(message).filter(([key]) => !['role', 'content'].includes(key)),
-    );
-    if (Object.keys(extra).length) item.append(dump('工具调用／附加字段', extra));
-    content.append(item);
+  const metadata = node('section', undefined, 'request-metadata');
+  metadata.append(node('h2', '请求元数据'));
+  if (detail.request.tools !== undefined)
+    metadata.append(dump('本次可用工具', detail.request.tools));
+  else metadata.append(node('p', '此请求未声明工具', 'muted'));
+  content.append(metadata);
+  const calls = new Map<string, string>();
+  for (const [title, messages] of [
+    ['请求上下文', detail.request.messages],
+    ['本次响应', detail.response.messages],
+  ] as const) {
+    const section = node('section', undefined, 'message-section');
+    section.append(node('h2', `${title} · ${messages.length} 条消息`));
+    for (const [index, message] of messages.entries())
+      section.append(renderMessage(message, index, calls));
+    if (!messages.length)
+      section.append(node('p', '没有可解析的消息；可在原文视图检查。', 'muted'));
+    content.append(section);
   }
-  if (detail.request.tools) content.append(dump('本次可用工具', detail.request.tools));
 }
 async function select(id: string) {
   selected = id;
@@ -115,13 +284,41 @@ async function select(id: string) {
     if (version !== sequence) return;
     detail = next;
     render();
+    deleteButton.disabled = detail.id !== selected;
   } catch (error) {
     if (version === sequence) showError(error);
   }
 }
 function renderList() {
-  const session = sessionSelect.value;
-  const items = records.filter((record) => record.sessionId === session);
+  if (sessionId === null) {
+    const sessions = new Map<string, Summary[]>();
+    for (const record of records) {
+      const items = sessions.get(record.sessionId) ?? [];
+      items.push(record);
+      sessions.set(record.sessionId, items);
+    }
+    el('session-count').textContent = `${sessions.size} 个会话`;
+    const list = el('sessions');
+    list.replaceChildren();
+    for (const [id, items] of sessions) {
+      const latest = items[0];
+      if (!latest) continue;
+      const link = node('a', undefined, 'session-card');
+      link.href = `/?session=${encodeURIComponent(id)}`;
+      link.append(
+        node('h2', id || '未命名会话'),
+        node('p', `${items.length} 次请求 · ${latest.model ?? '未知模型'}`),
+        node('small', `最近更新 ${new Date(latest.createdAt).toLocaleString()}`),
+      );
+      list.append(link);
+    }
+    if (!sessions.size)
+      list.append(
+        node('p', '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。', 'empty'),
+      );
+    return;
+  }
+  const items = records.filter((record) => record.sessionId === sessionId);
   el('count').textContent = String(items.length);
   el('requests').replaceChildren();
   for (const record of items) {
@@ -147,7 +344,7 @@ function renderList() {
       el('content').replaceChildren(
         node(
           'div',
-          '等待第一条模型请求。使用 Context Loom 扩展运行 pi，响应结束后自动显示。',
+          '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
           'empty',
         ),
       );
@@ -170,27 +367,16 @@ async function refresh() {
     el('warning').textContent = status.warnings.join('\n');
     const key = JSON.stringify(next);
     if (key === listKey) return;
-    const previousSession = sessionSelect.value;
     const followingLatest =
-      !selected || selected === records.find((record) => record.sessionId === previousSession)?.id;
+      !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
     records = next;
     listKey = key;
-    const sessions = [...new Set(records.map((record) => record.sessionId))];
-    sessionSelect.replaceChildren(
-      ...sessions.map((id) => {
-        const option = node('option', id);
-        option.value = id;
-        return option;
-      }),
-    );
-    if (sessions.includes(previousSession)) sessionSelect.value = previousSession;
     if (followingLatest) selected = null;
     renderList();
   } catch (error) {
     showError(error);
   }
 }
-sessionSelect.addEventListener('change', renderList);
 el('conversation').addEventListener('click', () => {
   mode = 'conversation';
   render();
@@ -200,9 +386,11 @@ el('raw').addEventListener('click', () => {
   render();
 });
 deleteButton.addEventListener('click', async () => {
-  if (!selected || !confirm('删除此请求记录？其他请求快照中仍可能包含相同历史内容。')) return;
+  if (!detail || detail.id !== selected || deleteButton.disabled) return;
+  const id = detail.id;
+  if (!confirm('删除此请求记录？其他请求快照中仍可能包含相同历史内容。')) return;
   try {
-    await api<null>(`/api/requests/${selected}`, { method: 'DELETE' });
+    await api<null>(`/api/requests/${id}`, { method: 'DELETE' });
     await refresh();
   } catch (error) {
     showError(error);
