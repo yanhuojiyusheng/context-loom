@@ -213,6 +213,42 @@ test('usage shows reported tokens and cache rate in both views, with unknown for
   }
 });
 
+test('blocks render Markdown and independently toggle exact raw text on double click', async () => {
+  const { element, pending } = await page();
+  const source =
+    '# Title\n**bold** and `code`\n```ts\nconst x = 1;\n```\n<script>unsafe()</script>';
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: source },
+          { role: 'assistant', content: 'other' },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
+  const body = bodies[0];
+  assert(body);
+  assert.equal(body.dataset.view, 'rendered');
+  assert.ok(descendants(body).some((item) => item.tagName === 'h4'));
+  assert.ok(descendants(body).some((item) => item.tagName === 'strong'));
+  assert.ok(descendants(body).some((item) => item.tagName === 'code'));
+  assert.equal(
+    descendants(body).some((item) => item.tagName === 'script'),
+    false,
+  );
+  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.dataset.view, 'raw');
+  assert.equal(body.text(), source);
+  assert.equal(bodies[1]?.dataset.view, 'rendered');
+  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.dataset.view, 'rendered');
+  assert.doesNotMatch(element('content').text(), /消息原文/);
+});
+
 function descendants(element: Element): Element[] {
   return [element, ...element.children.flatMap(descendants)];
 }
@@ -301,6 +337,8 @@ test('system sections distinguish Skills, MCP and plugin messages without losing
       'content-block block-system',
     ],
   );
+  for (const item of blocks)
+    for (const toggle of item.children[1]?.listeners.get('dblclick') ?? []) toggle();
   assert.equal(blocks.map((item) => item.children[1]?.text()).join(''), prompt);
   assert.ok(blocks[0]?.text().includes('系统提示词'));
   assert.ok(blocks[3]?.text().includes('MCP'));
@@ -341,6 +379,8 @@ test('pi markers split instructions in place without classifying ordinary chat o
       'content-block block-system',
     ],
   );
+  for (const item of blocks(articles[0]))
+    for (const toggle of item.children[1]?.listeners.get('dblclick') ?? []) toggle();
   assert.equal(
     blocks(articles[0])
       .map((item) => item.children[1]?.text())

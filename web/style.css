@@ -257,6 +257,25 @@ details pre {
   overflow-wrap: anywhere;
   line-height: 1.8;
 }
+.block-body {
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.block-body:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.rendered-content p {
+  margin: 6px 0;
+  white-space: pre-wrap;
+}
+.rendered-content h4 {
+  margin: 14px 0 8px;
+}
+.rendered-content code {
+  background: #edf2ee;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
 .content-block summary {
   line-height: 1.7;
   overflow-wrap: anywhere;

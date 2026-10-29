@@ -77,6 +77,45 @@ const blockLabels: Record<string, string> = {
   plugin: '插件消息',
   memory: '记忆／项目指令',
 };
+// A small safe Markdown subset: never interpret model output as HTML.
+function renderedContent(text: string): HTMLElement {
+  const body = node('div', undefined, 'rendered-content');
+  let code: string[] | null = null;
+  function inline(parent: HTMLElement, value: string) {
+    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+    let offset = 0;
+    for (const match of value.matchAll(pattern)) {
+      parent.append(node('span', value.slice(offset, match.index)));
+      const isCode = match[0].startsWith('`');
+      parent.append(
+        node(isCode ? 'code' : 'strong', match[0].slice(isCode ? 1 : 2, isCode ? -1 : -2)),
+      );
+      offset = match.index + match[0].length;
+    }
+    parent.append(node('span', value.slice(offset)));
+  }
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) {
+      if (code === null) code = [];
+      else {
+        body.append(node('pre', code.join('\n'), 'code-block'));
+        code = null;
+      }
+      continue;
+    }
+    if (code !== null) {
+      code.push(line);
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    const paragraph = node(heading ? 'h4' : 'p');
+    inline(paragraph, heading?.[2] ?? (bullet ? `• ${bullet[1]}` : line));
+    body.append(paragraph);
+  }
+  if (code !== null) body.append(node('pre', code.join('\n'), 'code-block'));
+  return body;
+}
 function block(kind: string, value: unknown, description = '') {
   const text = textOf(value);
   const box = node('details', undefined, `content-block block-${kind}`);
@@ -91,7 +130,30 @@ function block(kind: string, value: unknown, description = '') {
       'block-preview',
     ),
   );
-  box.append(summary, node('pre', text));
+  const body = node('div', undefined, 'block-body');
+  body.tabIndex = 0;
+  let raw = false;
+  const renderBody = () => {
+    body.dataset.view = raw ? 'raw' : 'rendered';
+    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
+    body.setAttribute('aria-label', body.title);
+    body.replaceChildren(
+      raw || typeof value !== 'string' ? node('pre', text) : renderedContent(text),
+    );
+  };
+  const toggle = () => {
+    raw = !raw;
+    renderBody();
+  };
+  body.addEventListener('dblclick', toggle);
+  body.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target === body) {
+      event.preventDefault();
+      toggle();
+    }
+  });
+  renderBody();
+  box.append(summary, body);
   return box;
 }
 function callDescription(value: unknown): string {
@@ -195,7 +257,6 @@ function renderMessage(
       item.append(block('unknown', value, key));
     }
   }
-  item.append(dump('消息原文', message));
   return item;
 }
 function render() {
