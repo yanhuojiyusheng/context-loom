@@ -297,6 +297,11 @@ test('context renders ordered typed blocks and separates tool metadata and this 
   );
   assert.match(articles[3]?.text() ?? '', /between-call-and-result/);
   assert.match(articles[4]?.text() ?? '', /工具结果.*read.*call-1.*result-last/s);
+  assert.equal(
+    articles[4]?.children.some((item) => item.className.includes('block-unknown')),
+    false,
+    'tool_call_id and name belong in the heading, not as unknown content',
+  );
   assert.match(
     element('content').text(),
     /请求元数据.*本次可用工具.*请求上下文.*本次响应.*response-only/s,

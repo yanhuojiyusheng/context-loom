@@ -240,6 +240,8 @@ function renderMessage(
   // JSON fields have no chronological semantics; preserve their received order.
   for (const [key, value] of Object.entries(message)) {
     if (key === 'role' || value === undefined) continue;
+    // The heading already shows which call a result answers.
+    if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
       if (value !== null) content(value);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
