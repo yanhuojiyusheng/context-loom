@@ -376,7 +376,7 @@ test('context renders typed blocks in model input order: tools, instructions, th
     /请求上下文.*工具定义.*1 个工具.*01 {2}system.*system-first.*03 {2}assistant.*本次响应.*response-only/s,
   );
   const sections = all.filter((item) => item.className === 'message-section');
-  assert.equal(sections.length, 2);
+  assert.equal(sections.length, 1, 'the reply lives inside the newest turn, not a second section');
   assert.equal(
     sections[0]?.text().includes('工具定义'),
     true,
@@ -433,7 +433,7 @@ test('request fields that never become context are chips and tools still precede
     'tools render before the turns; a turn carries its messages inside one block',
   );
   const sections = all.filter((item) => item.className === 'message-section');
-  assert.equal(sections.length, 2);
+  assert.equal(sections.length, 1);
   assert.match(sections[0]?.text() ?? '', /工具定义.*ordered-body/s);
   const header = all.findIndex((item) => item.className === 'request-meta');
   const context = all.findIndex((item) => item.className === 'message-section');
@@ -646,6 +646,10 @@ test('each user message starts a turn that keeps the tool loop inside it', async
         ],
         tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
       },
+      response: {
+        ...record('B').response,
+        messages: [{ role: 'assistant', content: 'second-answer' }],
+      },
     }),
   );
   await settle();
@@ -676,7 +680,15 @@ test('each user message starts a turn that keeps the tool loop inside it', async
     '04  tool read · call-1',
     '05  assistant',
   ]);
-  assert.deepEqual(heads(groups[1] as Element), ['06  user']);
+  assert.deepEqual(heads(groups[1] as Element), ['06  user', '07  assistant']);
+  // The reply sits inside the newest turn, marked as not yet part of this request's context.
+  const replies = descendants(element('content')).filter(
+    (item) => item.className === 'turn-response',
+  );
+  assert.equal(replies.length, 1, 'only the newest turn carries the reply');
+  assert.match(replies[0]?.textContent ?? '', /^本次响应 · 1 条消息（下一次请求才进入上下文）$/u);
+  assert.equal(descendants(groups[1] as Element).includes(replies[0] as Element), true);
+  assert.match((groups[1] as Element).text(), /second-answer/u);
   const header = descendants(element('content')).find(
     (item) => item.tagName === 'h2' && (item.textContent ?? '').startsWith('请求上下文'),
   );

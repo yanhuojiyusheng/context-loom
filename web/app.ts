@@ -355,7 +355,8 @@ function userPreview(message: Record<string, unknown>): string {
 }
 // One turn: the user's message plus everything the agent did before answering (tool calls, results,
 // intermediate replies). A new turn starts at each user message, so rounds line up with the
-// conversation the model actually sees.
+// conversation the model actually sees. The model's reply to the newest turn belongs to that turn;
+// it is marked because it is not part of this request's context yet.
 function roundBlock(
   messages: Record<string, unknown>[],
   indexes: number[],
@@ -363,6 +364,7 @@ function roundBlock(
   calls: Map<string, string>,
   lastUser: number,
   opened: boolean,
+  reply: Record<string, unknown>[] = [],
 ) {
   const first = messages[indexes[0] ?? 0] ?? {};
   const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
@@ -377,6 +379,13 @@ function roundBlock(
       for (const index of indexes) {
         body.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
       }
+      if (!reply.length) return;
+      body.append(
+        node('div', `本次响应 · ${reply.length} 条消息（下一次请求才进入上下文）`, 'turn-response'),
+      );
+      reply.forEach((message, position) => {
+        body.append(renderMessage(message, messages.length + position, calls, true));
+      });
     },
   );
 }
@@ -591,18 +600,30 @@ function render() {
   if (split > 0) received.append(instructionsBlock(messages.slice(0, split), calls, lastUser));
   for (const index of leading)
     received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+  const replyMessages = detail.response.messages;
   rounds.forEach((indexes, position) => {
+    const newest = position === rounds.length - 1;
     received.append(
-      roundBlock(messages, indexes, position + 1, calls, lastUser, position === rounds.length - 1),
+      roundBlock(
+        messages,
+        indexes,
+        position + 1,
+        calls,
+        lastUser,
+        newest,
+        newest ? replyMessages : [],
+      ),
     );
   });
   content.append(received);
-  const reply = node('section', undefined, 'message-section');
-  reply.append(node('h2', `本次响应 · ${detail.response.messages.length} 条消息`));
-  // The answer to that turn is the newest round: it opens.
-  for (const [index, message] of detail.response.messages.entries())
-    reply.append(renderMessage(message, index, calls, true));
-  content.append(reply);
+  // A request without a user message has no turn to attach the reply to, so it keeps its own section.
+  if (!rounds.length && replyMessages.length) {
+    const reply = node('section', undefined, 'message-section');
+    reply.append(node('h2', `本次响应 · ${replyMessages.length} 条消息`));
+    for (const [index, message] of replyMessages.entries())
+      reply.append(renderMessage(message, index, calls, true));
+    content.append(reply);
+  }
 }
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const chartBox = { width: 640, height: 280, top: 28, right: 14, bottom: 44, left: 46 };

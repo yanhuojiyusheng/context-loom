@@ -432,6 +432,14 @@ details pre {
 .block-round[open] {
   border-left-color: var(--accent);
 }
+/* The reply is part of the turn on the page, but it is not in this request's context yet. */
+.turn-response {
+  margin: 14px 0 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
 .rendered-content p {
   margin: 6px 0;
   white-space: pre-wrap;
