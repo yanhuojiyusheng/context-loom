@@ -76,6 +76,7 @@ const blockLabels: Record<string, string> = {
   mcp: 'MCP',
   plugin: '插件消息',
   memory: '记忆／项目指令',
+  tools: '工具定义',
 };
 // A small safe Markdown subset: never interpret model output as HTML.
 function renderedContent(text: string): HTMLElement {
@@ -116,11 +117,18 @@ function renderedContent(text: string): HTMLElement {
   if (code !== null) body.append(node('pre', code.join('\n'), 'code-block'));
   return body;
 }
-function block(kind: string, value: unknown, description = '', rawValue: unknown = value) {
+function block(
+  kind: string,
+  value: unknown,
+  description = '',
+  rawValue: unknown = value,
+  expanded = false,
+) {
   const text = textOf(value);
   const rawText = rawValue === value ? text : textOf(rawValue);
   const box = node('details', undefined, `content-block block-${kind}`);
-  box.open = text.length <= 800 && !['call', 'image', 'unknown', 'skills', 'memory'].includes(kind);
+  // Collapsed by default; only the newest answered turn is opened by render().
+  box.open = expanded;
   const summary = node('summary');
   summary.append(
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
@@ -158,6 +166,86 @@ function block(kind: string, value: unknown, description = '', rawValue: unknown
   box.append(summary, body);
   return box;
 }
+// Fields that carry context: every other request field is reported outside the context sequence.
+const contextFields = new Set(['messages', 'tools']);
+function chipValue(value: unknown): { text: string; full: string } {
+  const full = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value));
+  return { text: full.length > 24 ? `${full.slice(0, 24)}…` : full, full };
+}
+// Request fields that never reach the model as context: one compact line above the context.
+function requestMeta(request: object) {
+  const chips: HTMLElement[] = [];
+  for (const [key, value] of Object.entries(request)) {
+    if (value === undefined || contextFields.has(key) || key === 'model') continue;
+    const { text, full } = chipValue(value);
+    const chip = node('span', undefined, 'chip');
+    chip.title = `${key} = ${full}`;
+    chip.append(node('span', key, 'chip-key'), node('span', text, 'chip-value'));
+    chips.push(chip);
+  }
+  if (!chips.length) return null;
+  const row = node('section', undefined, 'request-meta');
+  row.append(node('span', '请求参数（不进入上下文）', 'request-meta-label'), ...chips);
+  return row;
+}
+function toolEntry(tool: unknown, index: number) {
+  const call = object(tool);
+  const fn = object(call?.function) ?? call;
+  const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
+  const description = typeof fn?.description === 'string' ? fn.description : '';
+  const item = node('details', undefined, 'tool-item');
+  // Collapsed by default: 18 expanded tools make the page ~14k px tall.
+  item.open = false;
+  const summary = node('summary');
+  summary.append(node('strong', name, 'tool-name'));
+  const body = node('div', undefined, 'tool-body');
+  body.tabIndex = 0;
+  let raw = false;
+  const renderBody = () => {
+    body.dataset.view = raw ? 'raw' : 'rendered';
+    item.dataset.view = body.dataset.view;
+    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
+    body.setAttribute('aria-label', body.title);
+    if (raw) {
+      body.replaceChildren(node('pre', textOf(tool)));
+      return;
+    }
+    const parts: HTMLElement[] = [node('p', description || '无描述', 'tool-description')];
+    parts.push(node('pre', textOf(fn?.parameters ?? {}), 'code-block'));
+    body.replaceChildren(...parts);
+  };
+  const toggle = () => {
+    raw = !raw;
+    renderBody();
+  };
+  body.addEventListener('dblclick', toggle);
+  body.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target === body) {
+      event.preventDefault();
+      toggle();
+    }
+  });
+  renderBody();
+  item.append(summary, body);
+  return item;
+}
+// Tool definitions are context too: one block in their request position, one entry per tool.
+function toolsBlock(value: unknown) {
+  const tools = Array.isArray(value) ? value : [];
+  const box = node('details', undefined, 'content-block block-tools');
+  box.open = false;
+  const summary = node('summary');
+  summary.append(
+    node('span', blockLabels.tools, 'badge badge-tools'),
+    node('span', `${tools.length} 个工具，按请求顺序`, 'block-description'),
+  );
+  const body = node('div', undefined, 'tool-list');
+  tools.forEach((tool, index) => {
+    body.append(toolEntry(tool, index));
+  });
+  box.append(summary, body);
+  return box;
+}
 function callDescription(value: unknown): string {
   const call = object(value);
   const fn = object(call?.function);
@@ -167,16 +255,11 @@ function renderMessage(
   message: Record<string, unknown>,
   index: number,
   calls: Map<string, string>,
+  expanded = false,
 ) {
   const role = String(message.role ?? 'unknown');
-  const roles: Record<string, string> = {
-    system: '系统指令',
-    developer: '开发者指令',
-    user: '用户',
-    assistant: '助手',
-    tool: '工具结果',
-    function: '工具结果',
-  };
+  // Raw role names only: pi sends OpenAI-style roles, and a developer message is shown as system.
+  const shown = role === 'developer' ? 'system' : role;
   const item = node('article', undefined, 'message');
   item.dataset.role = role;
   const result = role === 'tool' || role === 'function';
@@ -186,9 +269,11 @@ function renderMessage(
   item.append(
     node(
       'h3',
-      `${String(index + 1).padStart(2, '0')}  ${roles[role] ?? role} (${role}) ${association}`,
+      `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
     ),
   );
+  const add = (kind: string, value: unknown, description = '', rawValue: unknown = value) =>
+    item.append(block(kind, value, description, rawValue, expanded));
   function content(value: unknown, envelope?: unknown) {
     if (Array.isArray(value)) {
       for (const part of value) content(part);
@@ -203,7 +288,7 @@ function renderMessage(
           /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
         let offset = 0;
         for (const match of value.matchAll(markers)) {
-          if (match.index > offset) item.append(block('system', value.slice(offset, match.index)));
+          if (match.index > offset) add('system', value.slice(offset, match.index));
           const tag = match[1] ?? '';
           const kind = ['skills', 'available_skills'].includes(tag)
             ? 'skills'
@@ -212,12 +297,11 @@ function renderMessage(
               : tag.startsWith('plugin')
                 ? 'plugin'
                 : 'memory';
-          item.append(block(kind, match[0], tag));
+          add(kind, match[0], tag);
           offset = match.index + match[0].length;
         }
-        if (offset < value.length || !value.length)
-          item.append(block('system', value.slice(offset)));
-      } else item.append(block(result ? 'result' : 'text', value, association, rawValue));
+        if (offset < value.length || !value.length) add('system', value.slice(offset));
+      } else add(result ? 'result' : 'text', value, association, rawValue);
       return;
     }
     const part = object(value);
@@ -227,7 +311,7 @@ function renderMessage(
       const extra = Object.fromEntries(
         Object.entries(part).filter(([key]) => !['type', 'text'].includes(key)),
       );
-      if (Object.keys(extra).length) item.append(block('unknown', extra, '文本附加字段'));
+      if (Object.keys(extra).length) add('unknown', extra, '文本附加字段');
     } else {
       const kind = ['thinking', 'reasoning', 'redacted_thinking'].includes(type)
         ? 'thinking'
@@ -238,7 +322,7 @@ function renderMessage(
             : ['image', 'image_url', 'input_image'].includes(type)
               ? 'image'
               : 'unknown';
-      item.append(block(kind, value, kind === 'call' ? callDescription(value) : type));
+      add(kind, value, kind === 'call' ? callDescription(value) : type);
     }
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
@@ -259,18 +343,18 @@ function renderMessage(
     if (key === 'content') {
       if (value !== null) content(value);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
-      item.append(block('thinking', value, key));
+      add('thinking', value, key);
     } else if (key === 'tool_calls' && Array.isArray(value)) {
       for (const call of value) {
-        item.append(block('call', call, callDescription(call)));
+        add('call', call, callDescription(call));
         const data = object(call);
         const name = object(data?.function)?.name ?? data?.name;
         if (typeof data?.id === 'string' && typeof name === 'string') calls.set(data.id, name);
       }
     } else if (key === 'function_call') {
-      item.append(block('call', value, callDescription(value)));
+      add('call', value, callDescription(value));
     } else {
-      item.append(block('unknown', value, key));
+      add('unknown', value, key);
     }
   }
   return item;
@@ -296,7 +380,15 @@ function render() {
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   const input = tokenCount(usage?.prompt_tokens);
   const output = tokenCount(usage?.completion_tokens);
-  const cached = tokenCount(object(usage?.prompt_tokens_details)?.cached_tokens);
+  // Upstreams disagree on where cache hits are reported; take the first field that carries a count.
+  const cached = [
+    object(usage?.prompt_tokens_details)?.cached_tokens,
+    usage?.prompt_cache_hit_tokens,
+    usage?.cached_read_tokens,
+    usage?.cached_tokens,
+  ]
+    .map(tokenCount)
+    .find((value) => value !== undefined);
   const validCache = input !== undefined && cached !== undefined && cached <= input;
   const rate = validCache && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '未知';
   const stats = node('section', undefined, 'request-metadata');
@@ -312,6 +404,8 @@ function render() {
       'muted',
     ),
   );
+  const meta = requestMeta(detail.request);
+  if (meta) content.append(meta);
   content.append(stats);
   if (mode === 'raw') {
     content.append(
@@ -326,29 +420,44 @@ function render() {
   content.append(
     node(
       'p',
-      '显示所选请求携带的完整上下文，并追加本次模型回复。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
+      '按模型实际输入的顺序显示所选请求携带的上下文：工具定义 → 系统指令 → 对话，并追加本次模型回复。请求体里 tools 排在 messages 之后，但服务端先渲染工具定义、再渲染指令、最后才是对话；两侧顺序不一致，所以不能按请求体字段顺序推断。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
       'note',
     ),
   );
-  const metadata = node('section', undefined, 'request-metadata');
-  metadata.append(node('h2', '请求元数据'));
-  if (detail.request.tools !== undefined)
-    metadata.append(dump('本次可用工具', detail.request.tools));
-  else metadata.append(node('p', '此请求未声明工具', 'muted'));
-  content.append(metadata);
   const calls = new Map<string, string>();
-  for (const [title, messages] of [
-    ['请求上下文', detail.request.messages],
-    ['本次响应', detail.response.messages],
-  ] as const) {
-    const section = node('section', undefined, 'message-section');
-    section.append(node('h2', `${title} · ${messages.length} 条消息`));
-    for (const [index, message] of messages.entries())
-      section.append(renderMessage(message, index, calls));
-    if (!messages.length)
-      section.append(node('p', '没有可解析的消息；可在原文视图检查。', 'muted'));
-    content.append(section);
-  }
+  const received = node('section', undefined, 'message-section');
+  const messages = detail.request.messages;
+  const toolCount = Array.isArray(detail.request.tools) ? detail.request.tools.length : 0;
+  received.append(
+    node(
+      'h2',
+      `请求上下文 · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息`,
+    ),
+  );
+  // Model input order, not JSON field order: the serving stack renders tool definitions before the
+  // instructions and the conversation. Instruction messages stay first (pi folds them into
+  // messages[0]); a system message that appears later in the array keeps its original position.
+  const instruction = (message: Record<string, unknown>) =>
+    message.role === 'system' || message.role === 'developer';
+  let split = 0;
+  while (split < messages.length && instruction(messages[split] ?? {})) split += 1;
+  // Only the newest user turn opens by default; earlier context stays collapsed.
+  const lastUser = messages.reduce(
+    (last, message, index) => (message.role === 'user' ? index : last),
+    -1,
+  );
+  const renderAt = (index: number) =>
+    received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+  if (detail.request.tools !== undefined) received.append(toolsBlock(detail.request.tools));
+  for (let index = 0; index < split; index += 1) renderAt(index);
+  for (let index = split; index < messages.length; index += 1) renderAt(index);
+  content.append(received);
+  const reply = node('section', undefined, 'message-section');
+  reply.append(node('h2', `本次响应 · ${detail.response.messages.length} 条消息`));
+  // The answer to that turn is the newest round: it opens.
+  for (const [index, message] of detail.response.messages.entries())
+    reply.append(renderMessage(message, index, calls, true));
+  content.append(reply);
 }
 async function select(id: string) {
   selected = id;

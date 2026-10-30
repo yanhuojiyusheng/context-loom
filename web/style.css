@@ -248,6 +248,74 @@ details pre {
   border: 1px solid var(--line);
   border-radius: 6px;
 }
+.request-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 16px 0 4px;
+}
+.request-meta-label {
+  margin-right: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #faf9f5;
+  font-size: 12px;
+  max-width: 100%;
+}
+.chip-key {
+  color: #8a8880;
+}
+.chip-value {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tool-list {
+  padding: 4px 0 2px;
+}
+.tool-item {
+  margin: 8px 0;
+  padding: 2px 10px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: #f7f6f1;
+}
+.tool-item > summary {
+  padding: 6px 0;
+  font-weight: 400;
+  cursor: default;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.tool-name {
+  margin-right: 8px;
+  font-family: Consolas, "Microsoft YaHei", monospace;
+}
+.tool-body {
+  padding: 0 0 2px;
+  overflow-wrap: anywhere;
+}
+.tool-body:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.tool-description {
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+  line-height: 1.8;
+}
+.tool-body pre {
+  max-height: 42vh;
+  padding: 0;
+  overflow: auto;
+}
 .message[data-role="system"],
 .message[data-role="developer"] {
   border-left: 3px solid #8b72aa;
@@ -333,6 +401,10 @@ details pre {
 .badge-unknown {
   background: #eeeef0;
   color: #555762;
+}
+.badge-tools {
+  background: #dde8f6;
+  color: #2b4a72;
 }
 .block-description {
   font-size: 12px;

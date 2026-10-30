@@ -294,19 +294,20 @@ test('raw view keeps structured content exactly as received, including part enve
   assert.doesNotMatch(text, /"type": "text"/);
 });
 
-test('context renders ordered typed blocks and separates tool metadata and this response', async () => {
+test('context renders typed blocks in model input order: tools, instructions, then messages', async () => {
   const { element, pending } = await page();
   const messages = [
     { role: 'system', content: 'system-first' },
     { role: 'developer', content: 'developer-second' },
     {
       role: 'assistant',
-      reasoning_content: 'think-third',
+      // Upstreams often serialize the answer before the reasoning; the view still shows reasoning first.
       content: [
         { type: 'text', text: 'text-fourth' },
         { type: 'image_url', image_url: { url: 'https://example.invalid/private.png' } },
         { type: 'future_type', payload: 'unknown-fifth' },
       ],
+      reasoning_content: 'think-third',
       tool_calls: [
         { id: 'call-1', type: 'function', function: { name: 'read', arguments: '{"path":"a"}' } },
       ],
@@ -330,8 +331,9 @@ test('context renders ordered typed blocks and separates tool metadata and this 
   const all = descendants(element('content'));
   const articles = all.filter((item) => item.className.split(' ').includes('message'));
   assert.equal(articles.length, 6);
-  assert.match(articles[0]?.text() ?? '', /系统指令.*system-first/s);
-  assert.match(articles[1]?.text() ?? '', /开发者指令.*developer-second/s);
+  assert.match(articles[0]?.text() ?? '', /01 {2}system.*system-first/s);
+  // pi's developer role is shown as system.
+  assert.match(articles[1]?.text() ?? '', /02 {2}system.*developer-second/s);
   assert.match(
     articles[2]?.text() ?? '',
     /思考.*think-third.*文本.*text-fourth.*图片.*未知内容.*unknown-fifth.*工具调用.*read.*call-1/s,
@@ -345,7 +347,14 @@ test('context renders ordered typed blocks and separates tool metadata and this 
   );
   assert.match(
     element('content').text(),
-    /请求元数据.*本次可用工具.*请求上下文.*本次响应.*response-only/s,
+    /请求上下文.*工具定义.*1 个工具.*01 {2}system.*system-first.*03 {2}assistant.*本次响应.*response-only/s,
+  );
+  const sections = all.filter((item) => item.className === 'message-section');
+  assert.equal(sections.length, 2);
+  assert.equal(
+    sections[0]?.text().includes('工具定义'),
+    true,
+    'tool definitions stay inside the request section, not a separate section',
   );
   assert.equal(
     all.some((item) => item.tagName === 'img'),
@@ -357,6 +366,98 @@ test('context renders ordered typed blocks and separates tool metadata and this 
     element('content')
       .text()
       .includes(JSON.stringify(fixture.request, null, 2)),
+  );
+});
+
+test('request fields that never become context are chips and tools still precede messages', async () => {
+  const { element, pending } = await page();
+  const promptKey = 'k'.repeat(64);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        model: 'demo-model',
+        messages: [{ role: 'user', content: 'ordered-body' }],
+        stream: true,
+        max_completion_tokens: 32000,
+        prompt_cache_key: promptKey,
+        response_format: { type: 'json_object' },
+        tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
+      },
+    }),
+  );
+  await settle();
+  const all = descendants(element('content'));
+  const chips = all.filter((item) => item.className === 'chip');
+  assert.deepEqual(
+    chips.map((chip) => [chip.children[0]?.textContent, chip.children[1]?.textContent]),
+    [
+      ['stream', 'true'],
+      ['max_completion_tokens', '32000'],
+      ['prompt_cache_key', `${'k'.repeat(24)}…`],
+      ['response_format', '{"type":"json_object"}'],
+    ],
+  );
+  const badges = all
+    .filter((item) => item.className.startsWith('badge'))
+    .map((item) => item.textContent);
+  assert.deepEqual(
+    badges,
+    ['工具定义', '文本'],
+    'tools render before messages; scalars never become blocks',
+  );
+  const sections = all.filter((item) => item.className === 'message-section');
+  assert.equal(sections.length, 2);
+  assert.match(sections[0]?.text() ?? '', /工具定义.*ordered-body/s);
+  const header = all.findIndex((item) => item.className === 'request-meta');
+  const context = all.findIndex((item) => item.className === 'message-section');
+  const usage = all.findIndex((item) => item.className === 'request-metadata');
+  assert.equal(header >= 0 && usage > header && context > usage, true, 'chips sit above usage');
+});
+
+test('tool definitions render one entry per tool in request order with a raw toggle', async () => {
+  const { element, pending } = await page();
+  const read = {
+    type: 'function',
+    function: { name: 'read', description: 'Read a file', parameters: { path: 'string' } },
+  };
+  const write = {
+    type: 'function',
+    function: { name: 'write', description: 'Write a `file`', parameters: { body: 'string' } },
+  };
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: 'ctx' }], tools: [read, write] },
+    }),
+  );
+  await settle();
+  const box = descendants(element('content')).find((item) =>
+    item.className.includes('block-tools'),
+  );
+  assert(box);
+  assert.equal(box.open, false);
+  assert.deepEqual(
+    descendants(box)
+      .filter((item) => item.className === 'tool-name')
+      .map((item) => item.textContent),
+    ['read', 'write'],
+  );
+  const bodies = descendants(box).filter((item) => item.className === 'tool-body');
+  assert.equal(bodies.length, 2);
+  const items = descendants(box).filter((item) => item.className === 'tool-item');
+  assert.deepEqual(
+    items.map((item) => item.open),
+    [false, false],
+  );
+  assert.match(bodies[0]?.text() ?? '', /Read a file.*"path": "string"/s);
+  for (const listener of bodies[0]?.listeners.get('dblclick') ?? []) listener();
+  assert.equal(bodies[0]?.dataset.view, 'raw');
+  assert.equal(bodies[0]?.text(), JSON.stringify(read, null, 2));
+  assert.equal(
+    descendants(box).some((item) => item.className === 'view-flag'),
+    false,
+    'tool entries switch to raw without an extra label',
   );
 });
 
@@ -445,4 +546,103 @@ test('pi markers split instructions in place without classifying ordinary chat o
     descendants(element('content')).some((item) => item.tagName === 'script'),
     false,
   );
+});
+
+test('only the newest answered turn opens by default', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'system', content: 'system-prompt' },
+          { role: 'user', content: 'older-question' },
+          { role: 'assistant', content: 'older-answer' },
+          { role: 'user', content: 'newest-question' },
+        ],
+        tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
+      },
+      response: {
+        ...record('B').response,
+        messages: [{ role: 'assistant', content: 'newest-answer' }],
+      },
+    }),
+  );
+  await settle();
+  const articles = descendants(element('content')).filter((item) =>
+    item.className.split(' ').includes('message'),
+  );
+  assert.equal(articles.length, 5);
+  assert.deepEqual(
+    articles.map((article) =>
+      article.children
+        .filter((child) => child.className.includes('content-block'))
+        .map((box) => box.open),
+    ),
+    [[false], [false], [false], [true], [true]],
+  );
+  const tools = descendants(element('content')).find((item) =>
+    item.className.includes('block-tools'),
+  );
+  assert(tools);
+  assert.equal(tools.open, false);
+  assert.equal(
+    descendants(tools)
+      .filter((item) => item.className === 'tool-item')
+      .every((item) => item.open === false),
+    true,
+  );
+});
+
+test('a system message outside the leading run keeps its original position', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'system', content: 'leading-system' },
+          { role: 'user', content: 'first-user' },
+          { role: 'system', content: 'late-system' },
+          { role: 'assistant', content: 'after-late' },
+        ],
+        tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
+      },
+    }),
+  );
+  await settle();
+  const section = descendants(element('content')).find(
+    (item) => item.className === 'message-section',
+  );
+  assert(section);
+  const order = section.children
+    .filter((item) => item.className.includes('message') || item.className.includes('block-tools'))
+    .map((item) =>
+      item.className.includes('block-tools')
+        ? 'tools'
+        : (descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? ''),
+    );
+  assert.deepEqual(order, ['tools', '01  system', '02  user', '03  system', '04  assistant']);
+});
+
+test('cache hit tokens fall back to upstream-specific usage fields', async () => {
+  for (const [field, value] of [
+    ['prompt_cache_hit_tokens', 640],
+    ['cached_read_tokens', 320],
+  ] as const) {
+    const { element, pending } = await page();
+    pending.resolve(
+      Response.json({
+        ...record('B'),
+        response: {
+          ...record('B').response,
+          usage: { prompt_tokens: 1000, completion_tokens: 10, [field]: value },
+        },
+      }),
+    );
+    await settle();
+    const text = element('content').text();
+    assert.match(text, new RegExp(`缓存命中 token：${value} `), field);
+    assert.match(text, new RegExp(`缓存命中率：${((value / 1000) * 100).toFixed(1)}%`), field);
+  }
 });
