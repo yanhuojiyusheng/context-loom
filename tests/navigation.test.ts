@@ -25,7 +25,10 @@ class Element {
   setAttribute(name: string, value: string) {
     this.attributes[name] = value;
   }
-  addEventListener() {}
+  listeners: Record<string, () => void> = {};
+  addEventListener(event: string, callback: () => void) {
+    this.listeners[event] = callback;
+  }
   querySelectorAll() {
     return this.children;
   }
@@ -53,7 +56,13 @@ function countDots(element: Element): number {
     0,
   );
 }
-async function page(search: string, records = [record('A', 'first'), record('B', '会话 &/?#+')]) {
+async function page(
+  search: string,
+  records: Array<Omit<ReturnType<typeof record>, 'usage'> & { usage?: unknown }> = [
+    record('A', 'first'),
+    record('B', '会话 &/?#+'),
+  ],
+) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
     let item = elements.get(id);
@@ -94,7 +103,7 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(el('session-page').hidden, true);
   assert.equal(el('sessions').children.length, 2);
   assert.deepEqual(requested, ['/api/requests', '/api/status']);
-  const link = el('sessions').children[1];
+  const link = el('sessions').children[1]?.children[0]?.children[0];
   assert(link);
   assert.equal(link.href, `/?session=${encodeURIComponent('会话 &/?#+')}`);
   const opened = await page(new URL(link.href, 'http://localhost').search);
@@ -107,6 +116,45 @@ test('home lists linked sessions without loading request details', async () => {
   assert.deepEqual(reloaded.requested, opened.requested);
 });
 
+test('home paginates sessions and retains links', async () => {
+  const items = Array.from({ length: 41 }, (_, index) => record(`r${index}`, `s${index}`));
+  const { el } = await page('', items);
+  assert.equal(el('sessions').children.length, 20);
+  assert.equal(el('sessions').children[0]?.children[1]?.textContent, '1');
+  let controls = el('session-pagination').children;
+  assert.equal(controls[0]?.disabled, true);
+  assert.equal(controls[1]?.textContent, '第 1 / 3 页');
+  controls[2]?.listeners.click?.();
+  assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.textContent, 's20');
+  controls = el('session-pagination').children;
+  controls[2]?.listeners.click?.();
+  assert.equal(el('sessions').children.length, 1);
+  assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.href, '/?session=s40');
+  controls = el('session-pagination').children;
+  assert.equal(controls[2]?.disabled, true);
+  controls[0]?.listeners.click?.();
+  assert.equal(el('session-pagination').children[1]?.textContent, '第 2 / 3 页');
+});
+
+test('home token totals count complete usage and identify missing data', async () => {
+  const items = [
+    { ...record('A', 'partial'), usage: { prompt_tokens: 1000, completion_tokens: 25 } },
+    { ...record('B', 'partial'), usage: { prompt_tokens: 10 } },
+    { ...record('C', 'zero'), usage: { prompt_tokens: 0, completion_tokens: 0 } },
+    { ...record('D', 'unknown'), usage: null },
+  ];
+  const { el } = await page('', items);
+  const rows = el('sessions').children;
+  const partial = rows[0]?.children[2];
+  assert.equal(partial?.text(), '1,025（1/2）');
+  assert.match(partial?.title ?? '', /1\/2 次请求有完整用量/);
+  assert.equal(rows[1]?.children[2]?.text(), '0');
+  assert.equal(rows[2]?.children[2]?.text(), '未知');
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  assert.match(html, /Token 使用总数/);
+  assert.doesNotMatch(html, /<th scope="col">Agent<\/th>/);
+});
+
 test('session titles use the pi name, then the first user message, then the id', async () => {
   const named = { ...record('C', 'named-session', '改一下图表'), sessionName: '重构缓存图' };
   const first = record('D', 'first-session', '帮我审一下分支');
@@ -114,11 +162,11 @@ test('session titles use the pi name, then the first user message, then the id',
   const { el } = await page('', [named, first, bare]);
   const cards = el('sessions').children;
   assert.deepEqual(
-    cards.map((card) => card.children[0]?.textContent),
+    cards.map((card) => card.children[0]?.children[0]?.textContent),
     ['重构缓存图', '帮我审一下分支', 'bare-session'],
   );
   assert.deepEqual(
-    cards.map((card) => card.title),
+    cards.map((card) => card.children[0]?.children[0]?.title),
     ['named-session', 'first-session', 'bare-session'],
   );
   const opened = await page('?session=first-session', [first]);

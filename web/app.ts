@@ -68,6 +68,8 @@ let detail: Detail | null = null;
 let mode = 'conversation';
 let sequence = 0;
 let listKey = '';
+const sessionsPerPage = 20;
+let sessionPage = 0;
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, options);
@@ -1097,23 +1099,69 @@ function renderList() {
     el('session-count').textContent = `${sessions.size} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
-    for (const [id, items] of sessions) {
+    const pages = Math.max(1, Math.ceil(sessions.size / sessionsPerPage));
+    sessionPage = Math.min(sessionPage, pages - 1);
+    const visible = Array.from(sessions.entries()).slice(
+      sessionPage * sessionsPerPage,
+      (sessionPage + 1) * sessionsPerPage,
+    );
+    for (const [id, items] of visible) {
       const latest = items[0];
       if (!latest) continue;
-      const link = node('a', undefined, 'session-card');
+      const row = node('tr', undefined, 'session-row');
+      const link = node('a', sessionTitle(items, id), 'session-link');
       link.href = `/?session=${encodeURIComponent(id)}`;
       link.title = id;
-      link.append(
-        node('h2', sessionTitle(items, id)),
-        node('p', `${items.length} 次请求 · ${latest.model ?? '未知模型'}`),
-        node('small', `最近更新 ${new Date(latest.createdAt).toLocaleString()}`),
+      const title = node('td');
+      title.append(link);
+      const totals = items.flatMap((item) => {
+        const { input, output } = cacheStats(item.usage);
+        return input === undefined || output === undefined ? [] : [input + output];
+      });
+      const sum = totals.reduce((total, value) => total + value, 0);
+      const tokenCell = node('td', totals.length ? sum.toLocaleString('en-US') : '未知');
+      tokenCell.title = `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`;
+      if (totals.length && totals.length < items.length)
+        tokenCell.append(node('small', `（${totals.length}/${items.length}）`, 'session-coverage'));
+      row.append(
+        title,
+        node('td', String(items.length)),
+        tokenCell,
+        node('td', latest.model ?? '未知模型'),
+        node('td', new Date(latest.createdAt).toLocaleString()),
       );
-      list.append(link);
+      list.append(row);
     }
-    if (!sessions.size)
-      list.append(
-        node('p', '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。', 'empty'),
+    if (!sessions.size) {
+      const row = node('tr');
+      const cell = node(
+        'td',
+        '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。',
+        'empty',
       );
+      cell.setAttribute('colspan', '5');
+      row.append(cell);
+      list.append(row);
+    }
+    const pagination = el('session-pagination');
+    pagination.replaceChildren();
+    if (sessions.size > sessionsPerPage) {
+      const previous = node('button', '上一页');
+      previous.type = 'button';
+      previous.disabled = sessionPage === 0;
+      previous.addEventListener('click', () => {
+        sessionPage--;
+        renderList();
+      });
+      const next = node('button', '下一页');
+      next.type = 'button';
+      next.disabled = sessionPage === pages - 1;
+      next.addEventListener('click', () => {
+        sessionPage++;
+        renderList();
+      });
+      pagination.append(previous, node('span', `第 ${sessionPage + 1} / ${pages} 页`), next);
+    }
     return;
   }
   const items = records.filter((record) => record.sessionId === sessionId);

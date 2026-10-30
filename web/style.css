@@ -49,25 +49,57 @@ header span {
   max-width: 1100px;
   margin: 0 auto;
 }
-#sessions {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-  gap: 16px;
+.session-table-wrap {
   margin-top: 24px;
-}
-.session-card {
-  display: block;
-  padding: 24px;
+  overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: white;
-  text-decoration: none;
-  color: var(--ink);
+}
+.session-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  text-align: left;
+}
+.session-table th,
+.session-table td {
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
-.session-card:hover {
-  border-color: var(--accent);
+.session-table th {
+  color: var(--muted);
+  background: #f8faf8;
+  font-size: 12px;
+  font-weight: 600;
+}
+.session-table tr:last-child td {
+  border-bottom: 0;
+}
+.session-row:hover {
   background: #edf2ee;
+}
+.session-link {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.session-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.session-coverage {
+  margin-left: 4px;
+  color: var(--muted);
+}
+.session-pagination {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  color: var(--muted);
 }
 a:focus-visible {
   outline: 2px solid var(--accent);
@@ -113,14 +145,6 @@ h2 {
 }
 small {
   font-weight: 400;
-}
-.session-card h2 {
-  margin: 0 0 16px;
-  font-size: 17px;
-  color: var(--ink);
-}
-.session-card small {
-  color: var(--muted);
 }
 button {
   font: inherit;
