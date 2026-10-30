@@ -295,6 +295,29 @@ function toolsBlock(value: unknown) {
   box.append(summary, body);
   return box;
 }
+// The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
+// (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
+// prefix is one block on the page whose inner messages keep their own headings and content blocks.
+function instructionsBlock(
+  messages: Record<string, unknown>[],
+  calls: Map<string, string>,
+  lastUser: number,
+) {
+  const box = node('details', undefined, 'content-block block-instructions');
+  box.open = false;
+  const chars = messages.reduce((total, message) => total + textOf(message).length, 0);
+  const summary = node('summary');
+  summary.append(
+    node('span', '系统指令', 'badge badge-system'),
+    node('span', `${messages.length} 条消息 · ${chars} 字符`, 'block-description'),
+  );
+  const body = node('div', undefined, 'instruction-list');
+  messages.forEach((message, index) => {
+    body.append(renderMessage(message, index, calls, index === lastUser));
+  });
+  box.append(summary, body);
+  return box;
+}
 function callDescription(value: unknown): string {
   const call = object(value);
   const fn = object(call?.function);
@@ -487,7 +510,8 @@ function render() {
   const renderAt = (index: number) =>
     received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
   if (detail.request.tools !== undefined) received.append(toolsBlock(detail.request.tools));
-  for (let index = 0; index < split; index += 1) renderAt(index);
+  // The leading instruction run is one foldable block; a system message further down stays in place.
+  if (split > 0) received.append(instructionsBlock(messages.slice(0, split), calls, lastUser));
   for (let index = split; index < messages.length; index += 1) renderAt(index);
   content.append(received);
   const reply = node('section', undefined, 'message-section');

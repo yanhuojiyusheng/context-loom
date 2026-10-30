@@ -636,13 +636,62 @@ test('a system message outside the leading run keeps its original position', asy
   );
   assert(section);
   const order = section.children
-    .filter((item) => item.className.includes('message') || item.className.includes('block-tools'))
+    .filter(
+      (item) =>
+        item.className.includes('message') ||
+        item.className.includes('block-tools') ||
+        item.className.includes('block-instructions'),
+    )
     .map((item) =>
       item.className.includes('block-tools')
         ? 'tools'
-        : (descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? ''),
+        : item.className.includes('block-instructions')
+          ? 'instructions'
+          : (descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? ''),
     );
-  assert.deepEqual(order, ['tools', '01  system', '02  user', '03  system', '04  assistant']);
+  assert.deepEqual(order, ['tools', 'instructions', '02  user', '03  system', '04  assistant']);
+});
+
+test('leading instruction messages fold into one block', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'system', content: 'leading-system' },
+          { role: 'developer', content: 'developer-part' },
+          { role: 'user', content: 'question' },
+        ],
+        tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
+      },
+    }),
+  );
+  await settle();
+  const all = descendants(element('content'));
+  const group = all.find((item) => item.className.includes('block-instructions'));
+  assert(group, 'the leading instructions render as one outer block');
+  assert.equal(group.open, false, 'the whole instruction prefix starts folded');
+  const summary = group.children.find((child) => child.tagName === 'summary');
+  assert.match(summary?.text() ?? '', /系统指令.*2 条消息 · \d+ 字符/s);
+  // The messages inside keep their own headings and their own content blocks.
+  const inner = descendants(group).filter((item) => item.className.split(' ').includes('message'));
+  assert.deepEqual(
+    inner.map(
+      (item) => descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? '',
+    ),
+    ['01  system', '02  system'],
+  );
+  assert.deepEqual(
+    inner.map((item) =>
+      item.children
+        .filter((child) => child.className.includes('content-block'))
+        .map((box) => box.open),
+    ),
+    [[false], [false]],
+  );
+  assert.match(inner[0]?.text() ?? '', /系统提示词.*leading-system/s);
+  assert.match(inner[1]?.text() ?? '', /系统提示词.*developer-part/s);
 });
 
 test('cache hit tokens fall back to upstream-specific usage fields', async () => {
