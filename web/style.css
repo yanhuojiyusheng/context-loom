@@ -268,14 +268,6 @@ details pre {
   border-style: dashed;
   border-color: #7f9689;
 }
-.view-flag {
-  margin-left: 8px;
-  color: var(--accent);
-  font-size: 12px;
-}
-.view-flag:empty {
-  display: none;
-}
 .block-body {
   padding: 8px 0 4px;
   overflow-wrap: anywhere;

@@ -233,12 +233,10 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   const boxes = descendants(element('content')).filter((item) =>
     item.className.startsWith('content-block'),
   );
-  const flags = descendants(element('content')).filter((item) => item.className === 'view-flag');
   const body = bodies[0];
   assert(body);
   assert.equal(body.dataset.view, 'rendered');
   assert.equal(boxes[0]?.dataset.view, 'rendered');
-  assert.equal(flags[0]?.textContent, '');
   assert.ok(descendants(body).some((item) => item.tagName === 'h4'));
   assert.ok(descendants(body).some((item) => item.tagName === 'strong'));
   assert.ok(descendants(body).some((item) => item.tagName === 'code'));
@@ -249,7 +247,6 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
   assert.equal(body.dataset.view, 'raw');
   assert.equal(boxes[0]?.dataset.view, 'raw');
-  assert.equal(flags[0]?.textContent, '当前为上下文的原文');
   assert.equal(body.text(), source);
   assert.equal(bodies[1]?.dataset.view, 'rendered');
   assert.equal(boxes[1]?.dataset.view, 'rendered');
@@ -258,6 +255,11 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   assert.equal(boxes[0]?.dataset.view, 'rendered');
   assert.doesNotMatch(element('content').text(), /当前为上下文的原文/);
   assert.doesNotMatch(element('content').text(), /消息原文/);
+  assert.equal(
+    descendants(element('content')).some((item) => item.className === 'view-flag'),
+    false,
+    'raw view is marked by the dashed border only, without a label',
+  );
 });
 
 function descendants(element: Element): Element[] {

@@ -122,11 +122,9 @@ function block(kind: string, value: unknown, description = '', rawValue: unknown
   const box = node('details', undefined, `content-block block-${kind}`);
   box.open = text.length <= 800 && !['call', 'image', 'unknown', 'skills', 'memory'].includes(kind);
   const summary = node('summary');
-  const flag = node('span', '', 'view-flag');
   summary.append(
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
-    flag,
     node(
       'span',
       `${text.length} 字符 · ${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}`,
@@ -139,7 +137,6 @@ function block(kind: string, value: unknown, description = '', rawValue: unknown
   const renderBody = () => {
     body.dataset.view = raw ? 'raw' : 'rendered';
     box.dataset.view = body.dataset.view;
-    flag.textContent = raw ? '当前为上下文的原文' : '';
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
     body.replaceChildren(
