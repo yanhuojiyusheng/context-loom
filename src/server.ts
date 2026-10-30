@@ -32,6 +32,46 @@ function headersWithoutHop(headers: IncomingHttpHeaders) {
     delete copy[name];
   return copy;
 }
+// pi 的会话标题规则是「重命名后的名字，否则首条用户消息」，这里照同一规则取值。
+function headerText(value: string | string[] | undefined): string | null {
+  const text = Array.isArray(value) ? value[0] : value;
+  if (!text) return null;
+  let decoded = text;
+  try {
+    decoded = decodeURIComponent(text);
+  } catch {
+    // 不是百分号编码时按原样使用，保留对旧记录的兼容。
+  }
+  const cleaned = decoded.replace(/[\r\n\t]+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 200) : null;
+}
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (!part || typeof part !== 'object') return '';
+      const { type, text } = part as { type?: unknown; text?: unknown };
+      return type === 'text' && typeof text === 'string' ? text : '';
+    })
+    .join(' ');
+}
+export function firstUserText(messages: unknown): string | null {
+  if (!Array.isArray(messages)) return null;
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    const { role, content } = message as { role?: unknown; content?: unknown };
+    if (role !== 'user') continue;
+    const raw = messageText(content).replace(/\s+/g, ' ').trim();
+    if (!raw) continue;
+    // 上游/中间代理有时把纯标记塞在正文前面（例如 bili 代理的 <acp …>m00001</acp>），
+    // 标题只保留人看得懂的部分；只有剥掉后为空才退回原文。
+    const stripped = raw.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
+    const text = stripped || raw;
+    return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+  }
+  return null;
+}
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -124,6 +164,8 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
               complete: record.response.complete,
               error: record.error,
               usage: record.response.usage,
+              sessionName: record.sessionName ?? null,
+              firstUser: firstUserText(record.request?.messages),
             });
           } catch {
             warn(`无法读取记录 ${name}；列表可能不完整。`);
@@ -209,6 +251,7 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
         id,
         createdAt: new Date().toISOString(),
         sessionId: typeof sessionHeader === 'string' ? sessionHeader : `unassigned-${id}`,
+        sessionName: headerText(req.headers['x-loom-session-name']),
         branchId: typeof branchHeader === 'string' ? branchHeader : null,
         upstream: `${upstream.origin}${upstream.pathname}`,
         request: payload,

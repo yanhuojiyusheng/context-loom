@@ -17,6 +17,7 @@ export interface PiExtensionContext {
   sessionManager: {
     getSessionId(): string;
     getLeafId(): string | null;
+    getSessionName?(): string | undefined;
   };
 }
 
@@ -90,6 +91,14 @@ export function createPiProxyExtension(
     const leafId = ctx.sessionManager.getLeafId();
     if (leafId) headers['x-loom-branch'] = leafId;
     else delete headers['x-loom-branch'];
+    // 会话可随时在 pi 里重命名，所以每次请求都带上当时的名字。HTTP 头只接受
+    // Latin-1 字节，中文标题要百分号编码后再发。
+    const name = ctx.sessionManager
+      .getSessionName?.()
+      ?.replace(/[\r\n\t]+/g, ' ')
+      .trim();
+    if (name) headers['x-loom-session-name'] = encodeURIComponent(name);
+    else delete headers['x-loom-session-name'];
   });
 }
 

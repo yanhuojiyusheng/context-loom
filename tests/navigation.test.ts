@@ -9,6 +9,7 @@ class Element {
   className = '';
   tagName = '';
   href = '';
+  title = '';
   hidden = false;
   disabled = false;
   dataset: Record<string, string> = {};
@@ -35,12 +36,13 @@ class Element {
 const source = stripTypeScriptTypes(
   await readFile(new URL('../web/app.ts', import.meta.url), 'utf8'),
 );
-const record = (id: string, sessionId: string) => ({
+const record = (id: string, sessionId: string, firstUser?: string) => ({
   id,
   sessionId,
   createdAt: '2026-01-01T00:00:00Z',
   complete: true,
   status: 200,
+  firstUser: firstUser ?? null,
   request: { messages: [{ role: 'user', content: id }] },
   response: { complete: true, messages: [], usage: null },
   usage: { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: 5 } },
@@ -62,14 +64,16 @@ async function page(search: string, records = [record('A', 'first'), record('B',
     return item;
   };
   const requested: string[] = [];
+  const doc = {
+    title: '',
+    getElementById: el,
+    createElement: () => new Element(),
+    createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+  };
   runInNewContext(source, {
     location: { search },
     URLSearchParams,
-    document: {
-      getElementById: el,
-      createElement: () => new Element(),
-      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
-    },
+    document: doc,
     setTimeout: () => {},
     fetch: async (path: string) => {
       requested.push(path);
@@ -81,7 +85,7 @@ async function page(search: string, records = [record('A', 'first'), record('B',
     },
   });
   await new Promise<void>((resolve) => setImmediate(resolve));
-  return { el, requested };
+  return { el, requested, doc };
 }
 
 test('home lists linked sessions without loading request details', async () => {
@@ -101,6 +105,29 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
   assert.deepEqual(reloaded.requested, opened.requested);
+});
+
+test('session titles use the pi name, then the first user message, then the id', async () => {
+  const named = { ...record('C', 'named-session', '改一下图表'), sessionName: '重构缓存图' };
+  const first = record('D', 'first-session', '帮我审一下分支');
+  const bare = record('E', 'bare-session');
+  const { el } = await page('', [named, first, bare]);
+  const cards = el('sessions').children;
+  assert.deepEqual(
+    cards.map((card) => card.children[0]?.textContent),
+    ['重构缓存图', '帮我审一下分支', 'bare-session'],
+  );
+  assert.deepEqual(
+    cards.map((card) => card.title),
+    ['named-session', 'first-session', 'bare-session'],
+  );
+  const opened = await page('?session=first-session', [first]);
+  assert.equal(opened.el('session-title').textContent, '帮我审一下分支');
+  assert.equal(opened.doc.title, '帮我审一下分支 · Context Loom');
+  const renamed = await page('?session=named-session', [named]);
+  assert.equal(renamed.el('session-title').textContent, '重构缓存图');
+  const barePage = await page('?session=bare-session', [bare]);
+  assert.equal(barePage.el('session-title').textContent, 'bare-session');
 });
 
 test('unknown or empty session stays on its page without selecting another session', async () => {

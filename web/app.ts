@@ -5,6 +5,8 @@ interface Summary {
   model?: string;
   complete: boolean;
   usage?: unknown;
+  sessionName?: string | null;
+  firstUser?: string | null;
 }
 interface Detail extends Summary {
   status: number;
@@ -25,6 +27,18 @@ el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
   el('session-title').textContent = sessionId || '未指定会话';
   document.title = `${sessionId || '未指定会话'} · Context Loom`;
+}
+// pi 的会话标题规则：重命名后的名字，否则首条用户消息；两者都没有才退回会话 ID。
+function sessionTitle(items: Summary[], id: string): string {
+  const named = items.find((item) => item.sessionName)?.sessionName;
+  const first = items.find((item) => item.firstUser)?.firstUser;
+  return named || first || id || '未指定会话';
+}
+function applySessionTitle(items: Summary[]): void {
+  if (sessionId === null) return;
+  const title = sessionTitle(items, sessionId);
+  el('session-title').textContent = title;
+  document.title = `${title} · Context Loom`;
 }
 const deleteButton = el('delete') as HTMLButtonElement;
 let records: Summary[] = [];
@@ -698,8 +712,9 @@ function renderList() {
       if (!latest) continue;
       const link = node('a', undefined, 'session-card');
       link.href = `/?session=${encodeURIComponent(id)}`;
+      link.title = id;
       link.append(
-        node('h2', id || '未命名会话'),
+        node('h2', sessionTitle(items, id)),
         node('p', `${items.length} 次请求 · ${latest.model ?? '未知模型'}`),
         node('small', `最近更新 ${new Date(latest.createdAt).toLocaleString()}`),
       );
@@ -712,6 +727,7 @@ function renderList() {
     return;
   }
   const items = records.filter((record) => record.sessionId === sessionId);
+  applySessionTitle(items);
   renderChart();
   if (!items.some((record) => record.id === selected)) {
     if (items[0]) void select(items[0].id);

@@ -29,6 +29,7 @@ test('streams upstream bytes and persists request plus latest response without c
   const upstream = createServer(async (req, res) => {
     assert.equal(req.url, '/v1/chat/completions');
     assert.equal(req.headers['x-loom-session'], undefined);
+    assert.equal(req.headers['x-loom-session-name'], undefined);
     assert.equal(req.headers.authorization, 'Bearer test-only-secret');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('data: {"choices":[{"delta":{"role":"assistant","content":"你好"}}]}\n\n');
@@ -54,6 +55,7 @@ test('streams upstream bytes and persists request plus latest response without c
           'content-type': 'application/json',
           authorization: 'Bearer test-only-secret',
           'x-loom-session': 'session-one',
+          'x-loom-session-name': encodeURIComponent('  我的 会话  '),
         },
         body: JSON.stringify(body),
       },
@@ -66,14 +68,17 @@ test('streams upstream bytes and persists request plus latest response without c
     while (!(await reader.read()).done) {
       /* drain */
     }
-    let records: Array<{ id: string }> = [];
+    let records: Array<{ id: string; sessionName?: string | null; firstUser?: string | null }> = [];
     for (let i = 0; i < 50; i++) {
       records = await (await fetch(`${base}/api/requests`)).json();
       if (records.length) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(records.length, 1);
+    assert.equal(records[0]?.sessionName, '我的 会话');
+    assert.equal(records[0]?.firstUser, '你好');
     const record = await (await fetch(`${base}/api/requests/${records[0]?.id}`)).json();
+    assert.equal(record.sessionName, '我的 会话');
     assert.deepEqual(record.request, body);
     assert.equal(record.sessionId, 'session-one');
     assert.equal(record.response.messages[0].content, '你好世界');

@@ -98,10 +98,19 @@ test('routes only openai-completions models and updates session and branch heade
   };
   const second = { ...model, id: 'chat-2', baseUrl: 'https://second.example/v1' };
   const models = [model, other, second];
-  const context = (sessionId: string, leafId: string | null, currentModel = model) => ({
+  const context = (
+    sessionId: string,
+    leafId: string | null,
+    currentModel = model,
+    name?: string,
+  ) => ({
     model: currentModel,
     modelRegistry: { getModelsOfType: (type: string) => (type === 'chat' ? models : []) },
-    sessionManager: { getSessionId: () => sessionId, getLeafId: () => leafId },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getLeafId: () => leafId,
+      getSessionName: () => name,
+    },
   });
   await sessionStart({}, context('session-a', 'leaf-1'));
   assert.equal(ensured, 1);
@@ -128,6 +137,14 @@ test('routes only openai-completions models and updates session and branch heade
   beforeHeaders({ headers }, context('session-c', null));
   assert.equal(headers['x-loom-session'], 'session-c');
   assert.equal(headers['x-loom-branch'], undefined);
+  assert.equal(headers['x-loom-session-name'], undefined, 'unnamed sessions send no title');
+
+  beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重构缓存图'));
+  assert.equal(decodeURIComponent(headers['x-loom-session-name'] ?? ''), '重构缓存图');
+  beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重命名\n过的'));
+  assert.equal(decodeURIComponent(headers['x-loom-session-name'] ?? ''), '重命名 过的');
+  beforeHeaders({ headers }, context('session-e', 'leaf-4'));
+  assert.equal(headers['x-loom-session-name'], undefined, 'clearing the name drops the header');
 
   modelSelect(
     { model: { ...model, api: 'anthropic-messages' } },
