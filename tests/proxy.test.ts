@@ -293,6 +293,37 @@ test('top-level errors remain distinct from malformed JSON for both response for
   }
 });
 
+test('streamed reasoning keeps generation order and skips empty placeholders', () => {
+  const chunks = [
+    { choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] },
+    { choices: [{ index: 0, delta: { reasoning_content: 'think-' } }] },
+    { choices: [{ index: 0, delta: { reasoning_content: 'first' } }] },
+    { choices: [{ index: 0, delta: { content: 'answer' } }] },
+    {
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [{ index: 0, id: 'call_1', function: { name: 'read', arguments: '{}' } }],
+          },
+        },
+      ],
+    },
+  ];
+  const raw = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('');
+  const message = decodeResponse(raw, true).messages[0] ?? {};
+  // The empty `content` opener is an upstream placeholder, and reasoning arrives before the answer.
+  assert.deepEqual(Object.keys(message), ['role', 'reasoning_content', 'content', 'tool_calls']);
+  assert.equal(message.reasoning_content, 'think-first');
+  assert.equal(message.content, 'answer');
+
+  const reasoningOnly = decodeResponse(
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'only thinking' } }] })}\n\n`,
+    true,
+  ).messages[0];
+  assert.deepEqual(Object.keys(reasoningOnly ?? {}), ['role', 'reasoning_content']);
+});
+
 test('reconstructs split tool calls and marks a stream without DONE as incomplete', () => {
   const raw = [
     {

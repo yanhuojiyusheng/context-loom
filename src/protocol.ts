@@ -38,12 +38,19 @@ export function decodeResponse(raw: string, streaming: boolean) {
         continue;
       }
       const delta = object(choice.delta);
-      const message = choices.get(index) ?? { role: 'assistant', content: '' };
+      const message = choices.get(index) ?? { role: 'assistant' };
       choices.set(index, message);
       for (const key of ['content', 'reasoning_content', 'refusal']) {
-        if (typeof delta[key] === 'string') message[key] = String(message[key] ?? '') + delta[key];
+        if (typeof delta[key] !== 'string') continue;
+        // Some upstreams open with an empty `content` placeholder; it carries no output.
+        if (!delta[key] && !Object.hasOwn(message, key)) continue;
+        // Insert the key when its first non-empty piece arrives, so the reconstructed message keeps
+        // the order the model produced: reasoning, then content, then tool calls.
+        if (!Object.hasOwn(message, key)) message[key] = '';
+        message[key] = String(message[key]) + delta[key];
       }
       if (Array.isArray(delta.tool_calls)) {
+        if (!Object.hasOwn(message, 'tool_calls')) message.tool_calls = [];
         const calls = tools.get(index) ?? new Map<number, Record<string, unknown>>();
         tools.set(index, calls);
         for (const item of delta.tool_calls) {

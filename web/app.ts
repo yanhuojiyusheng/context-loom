@@ -244,8 +244,18 @@ function renderMessage(
       item.append(block(kind, value, kind === 'call' ? callDescription(value) : type));
     }
   }
-  // JSON fields have no chronological semantics; preserve their received order.
-  for (const [key, value] of Object.entries(message)) {
+  // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
+  // so show it first even when an upstream serialized `content` ahead of `reasoning_content`.
+  const reasoning = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
+  const rank = (key: string) =>
+    reasoning.includes(key)
+      ? 0
+      : key === 'content'
+        ? 1
+        : key === 'tool_calls' || key === 'function_call'
+          ? 2
+          : 3;
+  for (const [key, value] of Object.entries(message).sort(([a], [b]) => rank(a) - rank(b))) {
     if (key === 'role' || value === undefined) continue;
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
