@@ -69,6 +69,12 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
   }
   return info as ServiceInfo;
 }
+function probeOptions(baseUrl: string) {
+  return localAddress(baseUrl).origin;
+}
+export async function findService(baseUrl: string): Promise<ServiceInfo | null> {
+  return probe(probeOptions(baseUrl));
+}
 export async function ensureService(
   options: { baseUrl: string; cliPath: string; dataDir?: string } = serviceOptions(),
 ): Promise<ServiceInfo> {
@@ -116,4 +122,51 @@ export async function ensureService(
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`Loom did not start; inspect ${join(dataDir, 'service.log')}`);
+}
+function errorCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : undefined;
+}
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM 说明进程还在，只是不属于当前用户。
+    return errorCode(error) === 'EPERM';
+  }
+}
+async function portFree(baseUrl: string): Promise<boolean> {
+  try {
+    return (await probe(baseUrl)) === null;
+  } catch {
+    // 端口被别的服务接管了：我们的进程已经不监听这里。
+    return false;
+  }
+}
+/**
+ * 停掉 `baseUrl` 上的 Loom 服务。没在跑时返回 null；通过 /api/status 确认身份后才发信号，
+ * 因此不会误杀端口上的其他程序，也拒绝 pid 明显不属于服务的应答。
+ */
+export async function stopService(
+  options: { baseUrl: string } = serviceOptions(),
+): Promise<ServiceInfo | null> {
+  const baseUrl = probeOptions(options.baseUrl);
+  const existing = await probe(baseUrl);
+  if (!existing) return null;
+  if (!Number.isInteger(existing.pid) || existing.pid <= 1 || existing.pid === process.pid) {
+    throw new Error(`Refusing to stop pid ${existing.pid}: not a Loom service process`);
+  }
+  try {
+    process.kill(existing.pid, 'SIGTERM');
+  } catch (error) {
+    // 进程已经不在了，按已停止处理；EPERM 等其它错误照常抛出。
+    if (errorCode(error) !== 'ESRCH') throw error;
+  }
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (!alive(existing.pid) && (await portFree(baseUrl))) return existing;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Loom pid ${existing.pid} did not stop within 5s`);
 }

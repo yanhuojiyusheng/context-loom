@@ -1,14 +1,39 @@
 import { join } from 'node:path';
 import { installPi, uninstallPi } from './install.ts';
-import { ensureService, projectRoot, serviceOptions } from './service.ts';
+import {
+  ensureService,
+  findService,
+  projectRoot,
+  type ServiceInfo,
+  type ServiceOptions,
+  serviceOptions,
+  stopService,
+} from './service.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
-  loom                 Start the local service and print the panel URL
+  loom                 Start the local service (or reuse it) and print the panel URL
+  loom start           Start the service, or report the one already running
+  loom stop            Stop the running service
+  loom restart         Stop the service, then start it again
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
-  loom status          Show the running service identity
+  loom status          Show the running service identity (never starts it)
   loom serve           Run the service in the foreground`;
+
+function portOf(options: ServiceOptions): string {
+  return new URL(options.baseUrl).port || '80';
+}
+function report(info: ServiceInfo, options: ServiceOptions, state: string): void {
+  console.log(
+    `service: ${info.service} v${info.protocolVersion} · pid ${info.pid} · port ${portOf(options)} · ${state}`,
+  );
+  console.log(`panel: ${options.baseUrl}`);
+  console.log(`records: ${info.dataDir}`);
+}
+function noArgs(command: string, args: string[]): void {
+  if (args.length !== 1) throw new Error(`Usage: loom ${command}`);
+}
 
 async function main(args: string[]): Promise<void> {
   const [command, target] = args;
@@ -32,7 +57,14 @@ async function main(args: string[]): Promise<void> {
     const extensionFile = join(projectRoot, 'extensions', 'pi.ts');
     const installed = await installPi(extensionFile);
     console.log(`pi extension: ${installed}`);
-  } else if (command !== undefined && command !== 'status' && command !== 'serve') {
+  } else if (
+    command !== undefined &&
+    command !== 'status' &&
+    command !== 'serve' &&
+    command !== 'start' &&
+    command !== 'stop' &&
+    command !== 'restart'
+  ) {
     console.error(`Unknown command: ${command}\n\n${usage}`);
     process.exitCode = 1;
     return;
@@ -43,10 +75,43 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
-  const info = await ensureService(options);
-  console.log(`service: ${info.service} v${info.protocolVersion} · pid ${info.pid}`);
-  console.log(`panel: ${options.baseUrl}`);
-  console.log(`records: ${info.dataDir}`);
+  if (command === 'status') {
+    noArgs('status', args);
+    const info = await findService(options.baseUrl);
+    if (!info) {
+      console.log(`service: not running · port ${portOf(options)}`);
+      return;
+    }
+    report(info, options, 'running');
+    return;
+  }
+
+  if (command === 'stop') {
+    noArgs('stop', args);
+    const stopped = await stopService(options);
+    console.log(
+      stopped
+        ? `service: stopped · pid ${stopped.pid} · port ${portOf(options)}`
+        : `service: not running · port ${portOf(options)}`,
+    );
+    return;
+  }
+
+  if (command === 'restart') {
+    noArgs('restart', args);
+    const stopped = await stopService(options);
+    if (stopped) console.log(`service: stopped · pid ${stopped.pid} · port ${portOf(options)}`);
+    report(await ensureService(options), options, stopped ? 'restarted' : 'started');
+    return;
+  }
+
+  if (command === 'start') noArgs('start', args);
+  const running = await findService(options.baseUrl);
+  report(
+    running ?? (await ensureService(options)),
+    options,
+    running ? 'already running' : 'started',
+  );
 }
 
 await main(process.argv.slice(2));

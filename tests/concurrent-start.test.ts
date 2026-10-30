@@ -22,7 +22,7 @@ function run(port: number, dataDir: string): Promise<{ code: number | null; outp
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
-      [new URL('../src/cli.ts', import.meta.url).pathname, 'status'],
+      [new URL('../src/cli.ts', import.meta.url).pathname, 'start'],
       {
         env: {
           ...process.env,
