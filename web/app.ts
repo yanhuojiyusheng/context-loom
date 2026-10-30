@@ -182,7 +182,8 @@ function messageTokens(indexes: number[]): number | undefined {
   for (const index of indexes) {
     const stem = `messages[${index}]`;
     for (const [path, value] of Object.entries(tokenUnits)) {
-      if (path === stem || path.startsWith(`${stem}.`)) total += value;
+      if ((path === stem || path.startsWith(`${stem}.`)) && !/\.skills\[\d+\]$/.test(path))
+        total += value;
     }
   }
   return Math.round(total * tokenProfile.messages);
@@ -240,6 +241,70 @@ function renderedContent(text: string): HTMLElement {
   if (code !== null) body.append(node('pre', code.join('\n'), 'code-block'));
   return body;
 }
+function skillsContent(text: string, path?: string): HTMLElement | null {
+  const entries = Array.from(text.matchAll(/<skill>\s*<name>([^<]*)<\/name>[\s\S]*?<\/skill>/g));
+  if (!entries.length) return null;
+  const list = node('div', undefined, 'skill-list');
+  let offset = 0;
+  for (const [index, entry] of entries.entries()) {
+    const between = text.slice(offset, entry.index);
+    if (between.trim()) list.append(node('pre', between));
+    const name = (entry[1] ?? '').replace(
+      /&(amp|lt|gt|quot|apos);/g,
+      (_match, entity: string) =>
+        ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[entity] ?? _match,
+    );
+    const item = node('details', undefined, 'tool-item');
+    const summary = node('summary');
+    const tokens = unitTokens(path === undefined ? undefined : `${path}.skills[${index}]`);
+    summary.append(
+      blockShare(tokens),
+      node('strong', name, 'tool-name'),
+      node('span', blockTokenLabel(tokens), 'block-tokens'),
+    );
+    const body = node('div', undefined, 'tool-body');
+    body.tabIndex = 0;
+    let raw = false;
+    const render = () => {
+      item.dataset.view = raw ? 'raw' : 'rendered';
+      body.dataset.view = item.dataset.view;
+      body.title = raw
+        ? '原文 · 双击或按 Enter 返回渲染内容'
+        : '渲染内容 · 双击或按 Enter 查看原文';
+      body.setAttribute('aria-label', body.title);
+      if (raw) {
+        body.replaceChildren(node('pre', entry[0]));
+      } else {
+        const description = /<description>([\s\S]*?)<\/description>/.exec(entry[0])?.[1] ?? '';
+        const location = /<location>([\s\S]*?)<\/location>/.exec(entry[0])?.[1] ?? '';
+        body.replaceChildren(node('p', description, 'tool-description'), node('p', location));
+      }
+    };
+    const toggle = () => {
+      raw = !raw;
+      item.open = true;
+      render();
+    };
+    item.addEventListener('dblclick', (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      toggle();
+    });
+    body.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && event.target === body) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggle();
+      }
+    });
+    render();
+    item.append(summary, body);
+    list.append(item);
+    offset = entry.index + entry[0].length;
+  }
+  if (offset < text.length) list.append(node('pre', text.slice(offset)));
+  return list;
+}
 function block(
   kind: string,
   value: unknown,
@@ -247,6 +312,7 @@ function block(
   rawValue: unknown = value,
   expanded = false,
   tokens?: number,
+  path?: string,
 ) {
   const text = textOf(value);
   const rawText = rawValue === value ? text : textOf(rawValue);
@@ -274,7 +340,11 @@ function block(
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
     body.replaceChildren(
-      raw || typeof value !== 'string' ? node('pre', rawText) : renderedContent(text),
+      raw || typeof value !== 'string'
+        ? node('pre', rawText)
+        : kind === 'skills'
+          ? (skillsContent(text, path) ?? renderedContent(text))
+          : renderedContent(text),
     );
   };
   const toggle = () => {
@@ -515,7 +585,7 @@ function renderMessage(
     description = '',
     rawValue: unknown = value,
     path?: string,
-  ) => item.append(block(kind, value, description, rawValue, expanded, unitTokens(path)));
+  ) => item.append(block(kind, value, description, rawValue, expanded, unitTokens(path), path));
   function content(value: unknown, envelope?: unknown, path?: string) {
     if (Array.isArray(value)) {
       value.forEach((part, position) => {

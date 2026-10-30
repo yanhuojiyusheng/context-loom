@@ -65,6 +65,15 @@ test('blocks are keyed by the JSON path the page renders', () => {
   assert.ok(messages > 0);
 });
 
+test('skill estimates do not add child counts to the section total', () => {
+  const entry = '<skill><name>read</name><description>read files</description></skill>';
+  const text = `<skills>\n${entry}\n${entry}\n</skills>`;
+  const estimate = requestTokens({ messages: [{ role: 'system', content: text }] }, null);
+  assert.equal(estimate.units['messages[0].content.sections[0].skills[0]'], countTokens(entry));
+  assert.equal(estimate.units['messages[0].content.sections[0].skills[1]'], countTokens(entry));
+  assert.equal(estimate.estimated, countTokens(text));
+});
+
 test('an unknown backend falls back to uncalibrated counts', () => {
   const estimate = requestTokens({ messages: [{ role: 'user', content: 'hello' }] }, 'mystery');
   // hidden 为 null 表示还没实测过，页面据此提示「按 1:1 估算」而不是「没有固定前缀」。

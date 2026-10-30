@@ -74,10 +74,18 @@ function contentUnits(
 ): number {
   if (typeof value === 'string') {
     if (!split) return estimate(path, value, units);
-    return sectionSpans(value).reduce(
-      (total, span, index) => total + estimate(`${path}.sections[${index}]`, span, units),
-      0,
-    );
+    return sectionSpans(value).reduce((total, span, index) => {
+      const section = `${path}.sections[${index}]`;
+      const count = estimate(section, span, units);
+      if (/^<(?:skills|available_skills)(?:\s|>)/.test(span)) {
+        Array.from(span.matchAll(/<skill>\s*<name>([^<]*)<\/name>[\s\S]*?<\/skill>/g)).forEach(
+          (entry, position) => {
+            estimate(`${section}.skills[${position}]`, entry[0], units);
+          },
+        );
+      }
+      return total + count;
+    }, 0);
   }
   if (!Array.isArray(value)) return 0;
   let total = 0;

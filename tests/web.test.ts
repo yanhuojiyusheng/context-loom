@@ -496,6 +496,86 @@ test('tool definitions render one entry per tool in request order with a raw tog
   );
 });
 
+test('skills list shows named entries in order and retains the exact raw section', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  const skills =
+    '<skills>guide\n<available_skills>\n  <skill><name>alpha &amp; beta</name><description>first</description><location>/a</location></skill>\n  <skill><name>second</name><description>second description</description><location>/b</location></skill>\n</available_skills>\n</skills>';
+  pending.resolve(
+    Response.json({
+      ...value,
+      request: { messages: [{ role: 'system', content: skills }] },
+      tokens: {
+        backend: null,
+        scale: 1,
+        estimated: 40,
+        units: {
+          'messages[0].content.sections[0]': 40,
+          'messages[0].content.sections[0].skills[0]': 12,
+          'messages[0].content.sections[0].skills[1]': 15,
+        },
+      },
+      response: { ...value.response, usage: { prompt_tokens: 100 } },
+    }),
+  );
+  await settle();
+  const box = findClass(element('content'), 'block-skills');
+  assert(box);
+  const list = findClass(box, 'skill-list');
+  assert(list);
+  const entries = list.children.filter((child) => child.className === 'tool-item');
+  assert.deepEqual(
+    entries.map((entry) => findClass(entry, 'tool-name')?.textContent),
+    ['alpha & beta', 'second'],
+  );
+  assert.ok(entries.every((entry) => !entry.open));
+  assert.deepEqual(
+    entries.map((entry) => findClass(entry, 'block-tokens')?.textContent),
+    ['12 token', '15 token'],
+  );
+  assert.equal(findClass(entries[0] as Element, 'block-share')?.textContent, '12.0%');
+  assert.ok(!list.children.some((child) => child.tagName === 'pre' && !child.textContent.trim()));
+  assert.equal(
+    findClass(element('content'), 'block-instructions') &&
+      findClass(findClass(element('content'), 'block-instructions') as Element, 'block-tokens')
+        ?.textContent,
+    '40 token',
+  );
+  assert.ok(list.text().includes('guide'));
+  assert.ok(entries[0]?.text().includes('first'));
+  const first = entries[0];
+  assert(first);
+  let stopped = false;
+  const event = {
+    stopPropagation: () => {
+      stopped = true;
+    },
+    preventDefault: () => {},
+  };
+  for (const listener of first.listeners.get('dblclick') ?? [])
+    (listener as unknown as (e: { stopPropagation(): void; preventDefault(): void }) => void)(
+      event,
+    );
+  assert.ok(stopped);
+  assert.equal(first.dataset.view, 'raw');
+  assert.equal(first.open, true);
+  assert.equal(
+    first.children[1]?.children[0]?.textContent,
+    '<skill><name>alpha &amp; beta</name><description>first</description><location>/a</location></skill>',
+  );
+  assert.equal(box.dataset.view, 'rendered');
+  assert.equal(entries[1]?.dataset.view, 'rendered');
+  for (const listener of first.listeners.get('dblclick') ?? [])
+    (listener as unknown as (e: { stopPropagation(): void; preventDefault(): void }) => void)(
+      event,
+    );
+  assert.equal(first.dataset.view, 'rendered');
+  const body = findClass(box, 'block-body');
+  assert(body);
+  for (const listener of body.listeners.get('dblclick') ?? []) listener();
+  assert.equal(body.children[0]?.textContent, skills);
+});
+
 test('system sections distinguish Skills, MCP and plugin messages without losing order or text', async () => {
   const { element, pending } = await page();
   const prompt =

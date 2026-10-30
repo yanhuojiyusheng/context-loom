@@ -348,6 +348,9 @@ details pre {
   border-radius: 6px;
   background: #f7f6f1;
 }
+.tool-item[data-view="raw"] {
+  outline: 1px dashed #7f9689;
+}
 .tool-item > summary {
   padding: 6px 0;
   font-weight: 400;
