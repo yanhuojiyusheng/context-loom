@@ -1,9 +1,13 @@
 :root {
   color-scheme: light;
+  scrollbar-gutter: stable;
   --ink: #202925;
   --muted: #64706a;
   --line: #dce2dd;
   --accent: #246449;
+  --warn: #8a5a12;
+  --warn-soft: #fff0d9;
+  --warn-line: #d8b070;
   font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
   background: #f6f7f4;
   color: var(--ink);
@@ -14,6 +18,7 @@
 body {
   margin: 0;
   font-size: 14px;
+  scrollbar-gutter: stable;
 }
 header {
   min-height: 64px;
@@ -77,13 +82,7 @@ a:focus-visible {
   overflow-wrap: anywhere;
 }
 .workspace {
-  display: grid;
-  grid-template-columns: 290px minmax(0, 1fr);
   min-height: calc(100vh - 65px);
-}
-aside {
-  padding: 28px 18px;
-  border-right: 1px solid var(--line);
 }
 label {
   display: block;
@@ -137,23 +136,70 @@ button:disabled {
   opacity: 0.45;
   cursor: default;
 }
-#requests button {
+.cache-chart {
+  margin: 18px 0 22px;
+}
+.cache-chart h2 {
+  margin-top: 0;
+}
+.chart {
   display: block;
   width: 100%;
-  text-align: left;
-  margin: 4px 0;
-  border-color: transparent;
-  background: transparent;
-  overflow-wrap: anywhere;
+  height: auto;
+  margin-top: 8px;
+  overflow: visible;
 }
-#requests button.selected {
-  background: #e4eee7;
-  border-color: #b9cdbf;
+.chart-grid {
+  stroke: var(--line);
+  stroke-width: 1;
 }
-#requests small {
-  display: block;
-  color: var(--muted);
-  margin-top: 6px;
+.chart-axis-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.chart-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.chart-drop {
+  stroke: var(--warn-line);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.chart-dot {
+  fill: #fff;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  cursor: pointer;
+}
+.chart-dot.dip {
+  fill: var(--warn);
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+.chart-dot:hover {
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+.chart-dot.selected {
+  fill: var(--accent);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.chart-dot.incomplete {
+  stroke-dasharray: 3 2;
+}
+.chart-dot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.chart-hint {
+  font-size: 12px;
+  line-height: 1.8;
+  margin: 4px 0 0;
 }
 main {
   padding: 28px clamp(20px, 4vw, 64px);
@@ -254,25 +300,31 @@ details pre {
   align-items: center;
   gap: 6px;
   margin: 16px 0 4px;
+  padding: 7px 10px;
+  border: 1px solid var(--warn-line);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-soft);
 }
 .request-meta-label {
   margin-right: 4px;
-  color: var(--muted);
+  color: var(--warn);
   font-size: 12px;
+  font-weight: 600;
 }
 .chip {
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
   padding: 3px 9px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--warn-line);
   border-radius: 999px;
-  background: #faf9f5;
+  background: #fff;
   font-size: 12px;
   max-width: 100%;
 }
 .chip-key {
-  color: #8a8880;
+  color: var(--warn);
 }
 .chip-value {
   font-variant-numeric: tabular-nums;
@@ -445,20 +497,8 @@ summary:focus-visible {
   header > span:not(#connection) {
     display: none;
   }
-  .workspace {
-    grid-template-columns: 1fr;
-  }
-  aside {
-    padding: 16px;
-    border-right: none;
-    border-bottom: 1px solid var(--line);
-  }
   h2 {
     margin-top: 16px;
-  }
-  #requests {
-    max-height: 180px;
-    overflow: auto;
   }
   main {
     padding: 20px 16px;

@@ -4,6 +4,7 @@ interface Summary {
   createdAt: string;
   model?: string;
   complete: boolean;
+  usage?: unknown;
 }
 interface Detail extends Summary {
   status: number;
@@ -63,6 +64,35 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 function textOf(value: unknown): string {
   return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
+}
+interface CacheStats {
+  input: number | undefined;
+  output: number | undefined;
+  cached: number | undefined;
+  // Percentage 0–100 when the upstream reported both input and cache tokens.
+  rate: number | undefined;
+}
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function cacheStats(usage: unknown): CacheStats {
+  const data = object(usage);
+  const input = tokenCount(data?.prompt_tokens);
+  const output = tokenCount(data?.completion_tokens);
+  // Upstreams disagree on where cache hits are reported; take the first field that carries a count.
+  const cached = [
+    object(data?.prompt_tokens_details)?.cached_tokens,
+    data?.prompt_cache_hit_tokens,
+    data?.cached_read_tokens,
+    data?.cached_tokens,
+  ]
+    .map(tokenCount)
+    .find((value) => value !== undefined);
+  const rate =
+    input !== undefined && input > 0 && cached !== undefined && cached <= input
+      ? (cached / input) * 100
+      : undefined;
+  return { input, output, cached, rate };
 }
 const blockLabels: Record<string, string> = {
   text: '文本',
@@ -375,22 +405,11 @@ function render() {
         'note',
       ),
     );
-  const usage = object(detail.response.usage);
-  const tokenCount = (value: unknown): number | undefined =>
-    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const input = tokenCount(usage?.prompt_tokens);
-  const output = tokenCount(usage?.completion_tokens);
-  // Upstreams disagree on where cache hits are reported; take the first field that carries a count.
-  const cached = [
-    object(usage?.prompt_tokens_details)?.cached_tokens,
-    usage?.prompt_cache_hit_tokens,
-    usage?.cached_read_tokens,
-    usage?.cached_tokens,
-  ]
-    .map(tokenCount)
-    .find((value) => value !== undefined);
-  const validCache = input !== undefined && cached !== undefined && cached <= input;
-  const rate = validCache && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '未知';
+  const cache = cacheStats(detail.response.usage);
+  const input = cache.input;
+  const output = cache.output;
+  const cached = cache.cached;
+  const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
   const stats = node('section', undefined, 'request-metadata');
   stats.append(
     node('h2', '本次请求用量'),
@@ -459,12 +478,200 @@ function render() {
     reply.append(renderMessage(message, index, calls, true));
   content.append(reply);
 }
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const chartBox = { width: 640, height: 280, top: 28, right: 14, bottom: 44, left: 46 };
+function svg<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] {
+  return document.createElementNS(SVG_NS, tag);
+}
+// A list response from a server older than the list-usage field carries no usage; read each
+// request once so the chart still has values instead of drawing nothing.
+const usageById = new Map<string, unknown>();
+const usagePending = new Set<string>();
+async function fillUsage(items: Summary[]) {
+  const missing = items.filter(
+    (item) =>
+      !Object.hasOwn(item, 'usage') && !usageById.has(item.id) && !usagePending.has(item.id),
+  );
+  if (!missing.length) return;
+  for (const item of missing) usagePending.add(item.id);
+  await Promise.all(
+    missing.map(async (item) => {
+      try {
+        usageById.set(item.id, (await api<Detail>(`/api/requests/${item.id}`)).response.usage);
+      } catch {
+        usageById.set(item.id, null);
+      } finally {
+        usagePending.delete(item.id);
+      }
+    }),
+  );
+  renderChart();
+}
+// One point per request, oldest first, so the plot reads left to right like the conversation grew.
+function renderChart(retry = true) {
+  const section = el('cache-chart');
+  const items = records.filter((record) => record.sessionId === sessionId).reverse();
+  section.replaceChildren(node('h2', `缓存命中率走势 · ${items.length} 次请求`));
+  if (!items.length) {
+    section.append(node('p', '此会话暂无请求记录。', 'muted'));
+    return;
+  }
+  void fillUsage(items);
+  // The plot fills the column; measuring the real width keeps axis text at its own size.
+  const measured = Math.round(section.clientWidth);
+  const width = measured > 0 ? measured : chartBox.width;
+  const innerWidth = width - chartBox.left - chartBox.right;
+  const innerHeight = chartBox.height - chartBox.top - chartBox.bottom;
+  const x = (index: number) =>
+    chartBox.left +
+    (items.length === 1 ? innerWidth / 2 : (index / (items.length - 1)) * innerWidth);
+  const y = (percent: number) => chartBox.top + (1 - percent / 100) * innerHeight;
+  const chart = svg('svg');
+  chart.setAttribute('class', 'chart');
+  chart.setAttribute('viewBox', `0 0 ${width} ${chartBox.height}`);
+  chart.setAttribute('role', 'img');
+  chart.setAttribute('aria-label', `缓存命中率走势，共 ${items.length} 次请求`);
+  for (const percent of [100, 75, 50, 25, 0]) {
+    const grid = svg('line');
+    grid.setAttribute('class', 'chart-grid');
+    grid.setAttribute('x1', String(chartBox.left));
+    grid.setAttribute('x2', String(width - chartBox.right));
+    grid.setAttribute('y1', String(y(percent)));
+    grid.setAttribute('y2', String(y(percent)));
+    const label = svg('text');
+    label.setAttribute('class', 'chart-axis-label');
+    label.setAttribute('x', String(chartBox.left - 8));
+    label.setAttribute('y', String(y(percent) + 4));
+    label.setAttribute('text-anchor', 'end');
+    label.textContent = `${percent}%`;
+    chart.append(grid, label);
+  }
+  // Y is the hit rate; the x axis carries request numbers plus the wall clock at both ends.
+  const yTitle = svg('text');
+  yTitle.setAttribute('class', 'chart-axis-label');
+  yTitle.setAttribute('x', String(chartBox.left - 8));
+  yTitle.setAttribute('y', String(chartBox.top - 10));
+  yTitle.setAttribute('text-anchor', 'end');
+  yTitle.textContent = '命中率';
+  chart.append(yTitle);
+  // Thin the tick labels so they stay readable when a session grows long.
+  const step = Math.max(1, Math.ceil(items.length / 12));
+  items.forEach((_item, index) => {
+    if (index % step !== 0 && index !== items.length - 1) return;
+    const tick = svg('text');
+    tick.setAttribute('class', 'chart-axis-label');
+    tick.setAttribute('x', String(x(index)));
+    tick.setAttribute('y', String(chartBox.height - 28));
+    tick.setAttribute('text-anchor', 'middle');
+    tick.textContent = String(index + 1);
+    chart.append(tick);
+  });
+  // The range in wall-clock time, so a session's span is readable at a glance.
+  const clock = (value: string) => {
+    const at = new Date(value);
+    const pad = (part: number) => String(part).padStart(2, '0');
+    return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  };
+  for (const [edge, anchor] of [
+    ['first', 'start'],
+    ['last', 'end'],
+  ] as const) {
+    const source = edge === 'first' ? items[0] : items[items.length - 1];
+    if (!source) continue;
+    const label = svg('text');
+    label.setAttribute('class', 'chart-axis-label');
+    label.setAttribute('x', String(edge === 'first' ? chartBox.left : width - chartBox.right));
+    label.setAttribute('y', String(chartBox.height - 6));
+    label.setAttribute('text-anchor', anchor);
+    label.textContent = clock(source.createdAt);
+    chart.append(label);
+  }
+  const stats = items.map((item) =>
+    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
+  );
+  const plotted: { item: Summary; index: number; rate: number }[] = [];
+  items.forEach((item, index) => {
+    const rate = stats[index]?.rate;
+    if (rate === undefined) return;
+    plotted.push({ item, index, rate });
+  });
+  // One line per unbroken run: requests without usage leave a gap instead of being interpolated.
+  let run: string[] = [];
+  const flush = () => {
+    if (run.length > 1) {
+      const line = svg('polyline');
+      line.setAttribute('class', 'chart-line');
+      line.setAttribute('points', run.join(' '));
+      chart.append(line);
+    }
+    run = [];
+  };
+  plotted.forEach((point, order) => {
+    const previous = plotted[order - 1];
+    if (previous !== undefined && point.index !== previous.index + 1) flush();
+    run.push(`${x(point.index)},${y(point.rate)}`);
+  });
+  flush();
+  // A drop of 5 points or more against the previous measured request is a dip worth pointing at.
+  plotted.forEach((point, order) => {
+    const previous = plotted[order - 1];
+    const dip = previous !== undefined && point.rate <= previous.rate - 5;
+    if (dip) {
+      const drop = svg('line');
+      drop.setAttribute('class', 'chart-drop');
+      drop.setAttribute('x1', String(x(point.index)));
+      drop.setAttribute('x2', String(x(point.index)));
+      drop.setAttribute('y1', String(y(point.rate)));
+      drop.setAttribute('y2', String(y(0)));
+      chart.append(drop);
+    }
+    const dot = svg('circle');
+    dot.setAttribute(
+      'class',
+      `chart-dot${dip ? ' dip' : ''}${point.item.id === selected ? ' selected' : ''}${point.item.complete ? '' : ' incomplete'}`,
+    );
+    dot.setAttribute('cx', String(x(point.index)));
+    dot.setAttribute('cy', String(y(point.rate)));
+    dot.setAttribute('r', point.item.id === selected ? '5' : dip ? '3.5' : '2.5');
+    dot.dataset.id = point.item.id;
+    dot.setAttribute('tabindex', '0');
+    const title = svg('title');
+    title.textContent = `${point.index + 1}. ${new Date(point.item.createdAt).toLocaleString()} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
+    dot.append(title);
+    dot.addEventListener('click', () => void select(point.item.id));
+    dot.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      void select(point.item.id);
+    });
+    chart.append(dot);
+  });
+  section.append(
+    chart,
+    node(
+      'p',
+      '折线连接相邻两次请求的实测命中率，上游没返回缓存 token 的请求不画点、折线在缺口处断开；命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
+      'muted chart-hint',
+    ),
+  );
+  // The first measurement runs before the page grows a scrollbar; re-measure once it settles.
+  if (
+    retry &&
+    measured > 0 &&
+    typeof requestAnimationFrame === 'function' &&
+    Math.round(section.clientWidth) !== width
+  )
+    requestAnimationFrame(() => {
+      if (Math.round(section.clientWidth) !== width) renderChart(false);
+    });
+}
+// Keep the plot as wide as its column when the window is resized.
+if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
 async function select(id: string) {
   selected = id;
   const version = ++sequence;
   deleteButton.disabled = true;
-  for (const button of el('requests').querySelectorAll('button'))
-    button.classList.toggle('selected', button.dataset.id === id);
+  renderChart();
   try {
     const next = await api<Detail>(`/api/requests/${id}`);
     if (version !== sequence) return;
@@ -505,20 +712,7 @@ function renderList() {
     return;
   }
   const items = records.filter((record) => record.sessionId === sessionId);
-  el('count').textContent = String(items.length);
-  el('requests').replaceChildren();
-  for (const record of items) {
-    const button = node(
-      'button',
-      `${record.complete ? '完成' : '残缺'} · ${record.model ?? '未知模型'}`,
-    );
-    button.type = 'button';
-    button.dataset.id = record.id;
-    button.append(node('small', new Date(record.createdAt).toLocaleString()));
-    button.classList.toggle('selected', record.id === selected);
-    button.addEventListener('click', () => void select(record.id));
-    el('requests').append(button);
-  }
+  renderChart();
   if (!items.some((record) => record.id === selected)) {
     if (items[0]) void select(items[0].id);
     else {

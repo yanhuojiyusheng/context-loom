@@ -14,6 +14,8 @@ class Element {
   disabled = false;
   hidden = false;
   dataset: Record<string, string> = {};
+  attributes: Record<string, string> = {};
+  clientWidth = 0;
   children: Element[] = [];
   classList = { toggle: (_name: string, _enabled: boolean) => {} };
   listeners = new Map<string, (() => unknown)[]>();
@@ -26,7 +28,9 @@ class Element {
     this.textContent = '';
     this.value = children[0]?.value ?? '';
   }
-  setAttribute(_name: string, _value: string) {}
+  setAttribute(name: string, value: string) {
+    this.attributes[name] = value;
+  }
   querySelectorAll(_selector: string) {
     return this.children;
   }
@@ -54,7 +58,22 @@ function record(id: string) {
     request: { messages: [{ role: 'user', content: `message-${id}` }] },
     forwardedRequest: {},
     response: { complete: true, messages: [], raw: `response-${id}`, usage: null },
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 10,
+      prompt_tokens_details: { cached_tokens: 50 },
+    },
   };
+}
+
+// The request list is gone: navigation lives in the cache chart, so tests click its dots.
+function findById(element: Element, id: string): Element | undefined {
+  if (element.dataset.id === id) return element;
+  for (const child of element.children) {
+    const found = findById(child, id);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 const source = stripTypeScriptTypes(
@@ -82,6 +101,7 @@ async function page(target = 'B') {
     document: {
       getElementById: element,
       createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
     },
     confirm: () => {
       confirmations++;
@@ -106,9 +126,9 @@ async function page(target = 'B') {
   await settle();
   assert.match(element('content').text(), /message-A/);
   assert.equal(element('delete').disabled, false);
-  const button = element('requests').children.find((item) => item.dataset.id === target);
-  assert(button);
-  await button.click();
+  const dot = findById(element('cache-chart'), target);
+  assert(dot);
+  await dot.click();
   return { element, pending, deleted, confirmations: () => confirmations };
 }
 
@@ -645,4 +665,210 @@ test('cache hit tokens fall back to upstream-specific usage fields', async () =>
     assert.match(text, new RegExp(`缓存命中 token：${value} `), field);
     assert.match(text, new RegExp(`缓存命中率：${((value / 1000) * 100).toFixed(1)}%`), field);
   }
+});
+
+test('cache chart plots requests oldest first and switches the view when a dot is clicked', async () => {
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) {
+      result = new Element();
+      elements.set(id, result);
+    }
+    return result;
+  };
+  // The list endpoint answers newest first; the chart has to read oldest first.
+  const list = [
+    {
+      ...record('C'),
+      createdAt: '2026-01-01T03:00:00Z',
+      complete: false,
+      usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 } },
+    },
+    {
+      ...record('B'),
+      createdAt: '2026-01-01T02:00:00Z',
+      usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 50 } },
+    },
+    { ...record('A'), createdAt: '2026-01-01T01:00:00Z', usage: null },
+  ];
+  // The chart spans the column it is measured in, not a fixed 640px.
+  element('cache-chart').clientWidth = 900;
+  runInNewContext(source, {
+    location: { search: '?session=session' },
+    URLSearchParams,
+    document: {
+      getElementById: element,
+      createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: () => {},
+    fetch: async (path: string) => {
+      if (path === '/api/requests') return Response.json(list);
+      if (path === '/api/status') return Response.json({ warnings: [] });
+      const found = list.find((item) => path === `/api/requests/${item.id}`);
+      if (!found) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(found);
+    },
+  });
+  await settle();
+  const svg = () =>
+    element('cache-chart').children.find((child) => child.tagName === 'svg') as Element;
+  const dots = () => svg().children.filter((child) => child.tagName === 'circle');
+  assert.equal(element('cache-chart').children[0]?.textContent, '缓存命中率走势 · 3 次请求');
+  // A carries no usage, so it has no dot; B (50%) sits left and lower than C (80%).
+  assert.deepEqual(
+    dots().map((dot) => dot.dataset.id),
+    ['B', 'C'],
+  );
+  const [first, second] = dots();
+  assert(first && second);
+  assert(Number(first.attributes.cx) < Number(second.attributes.cx));
+  assert(Number(first.attributes.cy) > Number(second.attributes.cy));
+  // The plot stretches to the measured width; the newest request sits at the right edge.
+  assert.equal(svg().attributes.viewBox, '0 0 900 280');
+  assert.equal(second.attributes.cx, '886');
+  // Five reference lines; the two measured requests are joined by one line and no dip marker.
+  assert.equal(svg().children.filter((child) => child.tagName === 'line').length, 5);
+  const polylines = svg().children.filter((child) => child.tagName === 'polyline');
+  assert.equal(polylines.length, 1);
+  assert.equal(polylines[0]?.attributes.points?.split(' ').length, 2);
+  // The incomplete record keeps a dashed marker and says so in its tooltip.
+  assert.match(second.attributes.class ?? '', /incomplete/);
+  const tip = second.children.find((child) => child.tagName === 'title');
+  assert.match(tip?.textContent ?? '', /记录残缺/);
+  await first.click();
+  await settle();
+  const marks = new Map(dots().map((dot) => [dot.dataset.id, dot.attributes.class]));
+  assert.equal(marks.get('B'), 'chart-dot selected');
+  assert.equal(marks.get('C'), 'chart-dot incomplete');
+  assert.match(element('content').text(), /message-B/);
+  // Every request gets a tick number; the session's time span is labelled at both ends.
+  const svgText = svg()
+    .children.filter((child) => child.tagName === 'text')
+    .map((child) => child.textContent);
+  assert(svgText.includes('命中率'));
+  assert(!svgText.includes('请求次数'));
+  assert.deepEqual(
+    svgText.filter((label) => /^\d+$/.test(label)),
+    ['1', '2', '3'],
+  );
+  assert.equal(svgText.filter((label) => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(label)).length, 2);
+});
+
+test('cache chart marks a hit-rate drop with an orange dot on a dashed stem', async () => {
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) {
+      result = new Element();
+      elements.set(id, result);
+    }
+    return result;
+  };
+  const rates = [90, 60, 92];
+  const list = ['C', 'B', 'A'].map((id, order) => ({
+    ...record(id),
+    createdAt: `2026-01-01T0${3 - order}:00:00Z`,
+    usage: {
+      prompt_tokens: 100,
+      prompt_tokens_details: { cached_tokens: rates[2 - order] },
+    },
+  }));
+  element('cache-chart').clientWidth = 900;
+  runInNewContext(source, {
+    location: { search: '?session=session' },
+    URLSearchParams,
+    document: {
+      getElementById: element,
+      createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: () => {},
+    fetch: async (path: string) => {
+      if (path === '/api/requests') return Response.json(list);
+      if (path === '/api/status') return Response.json({ warnings: [] });
+      const found = list.find((item) => path === `/api/requests/${item.id}`);
+      if (!found) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(found);
+    },
+  });
+  await settle();
+  const svg = () =>
+    element('cache-chart').children.find((child) => child.tagName === 'svg') as Element;
+  const dots = svg().children.filter((child) => child.tagName === 'circle');
+  assert.deepEqual(
+    dots.map((dot) => dot.dataset.id),
+    ['A', 'B', 'C'],
+  );
+  // 90% -> 60% is a drop of 30 points; 60% -> 92% is a recovery.
+  assert.equal(dots[0]?.attributes.r, '2.5');
+  assert.match(dots[1]?.attributes.class ?? '', /dip/);
+  assert.equal(dots[1]?.attributes.r, '3.5');
+  assert.doesNotMatch(dots[2]?.attributes.class ?? '', /dip/);
+  const drops = svg().children.filter((child) => child.attributes.class === 'chart-drop');
+  assert.equal(drops.length, 1);
+  assert.equal(drops[0]?.attributes.x1, '466');
+  assert.equal(drops[0]?.attributes.y1, '111.2');
+  assert.equal(drops[0]?.attributes.y2, '236');
+  // All three points are consecutive, so one unbroken line joins them.
+  const polylines = svg().children.filter((child) => child.tagName === 'polyline');
+  assert.equal(polylines.length, 1);
+  assert.equal(polylines[0]?.attributes.points?.split(' ').length, 3);
+  const tip = dots[1]?.children.find((child) => child.tagName === 'title');
+  assert.match(tip?.textContent ?? '', /掉点/);
+});
+
+test('cache chart reads usage from request details when the list omits it', async () => {
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) {
+      result = new Element();
+      elements.set(id, result);
+    }
+    return result;
+  };
+  const bare = (id: string, createdAt: string, cached: number) => {
+    const base = record(id);
+    const item = {
+      ...base,
+      createdAt,
+      response: {
+        ...base.response,
+        usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: cached } },
+      },
+    };
+    delete (item as { usage?: unknown }).usage;
+    return item;
+  };
+  // An older server answers the list without usage; the details still carry it.
+  const list = [bare('C', '2026-01-01T03:00:00Z', 80), bare('B', '2026-01-01T02:00:00Z', 50)];
+  runInNewContext(source, {
+    location: { search: '?session=session' },
+    URLSearchParams,
+    document: {
+      getElementById: element,
+      createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: () => {},
+    fetch: async (path: string) => {
+      if (path === '/api/requests') return Response.json(list);
+      if (path === '/api/status') return Response.json({ warnings: [] });
+      const found = list.find((item) => path === `/api/requests/${item.id}`);
+      if (!found) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(found);
+    },
+  });
+  await settle();
+  await settle();
+  const dots = () =>
+    element('cache-chart')
+      .children.find((child) => child.tagName === 'svg')
+      ?.children.filter((child) => child.tagName === 'circle') ?? [];
+  assert.deepEqual(
+    dots().map((dot) => dot.dataset.id),
+    ['B', 'C'],
+  );
 });

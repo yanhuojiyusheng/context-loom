@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 class Element {
   textContent = '';
   className = '';
+  tagName = '';
   href = '';
   hidden = false;
   disabled = false;
@@ -19,7 +20,10 @@ class Element {
   replaceChildren(...children: Element[]) {
     this.children = children;
   }
-  setAttribute() {}
+  attributes: Record<string, string> = {};
+  setAttribute(name: string, value: string) {
+    this.attributes[name] = value;
+  }
   addEventListener() {}
   querySelectorAll() {
     return this.children;
@@ -39,7 +43,14 @@ const record = (id: string, sessionId: string) => ({
   status: 200,
   request: { messages: [{ role: 'user', content: id }] },
   response: { complete: true, messages: [], usage: null },
+  usage: { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: 5 } },
 });
+function countDots(element: Element): number {
+  return element.children.reduce(
+    (total, child) => total + (child.tagName === 'circle' ? 1 : 0) + countDots(child),
+    0,
+  );
+}
 async function page(search: string, records = [record('A', 'first'), record('B', '会话 &/?#+')]) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -54,7 +65,11 @@ async function page(search: string, records = [record('A', 'first'), record('B',
   runInNewContext(source, {
     location: { search },
     URLSearchParams,
-    document: { getElementById: el, createElement: () => new Element() },
+    document: {
+      getElementById: el,
+      createElement: () => new Element(),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
     setTimeout: () => {},
     fetch: async (path: string) => {
       requested.push(path);
@@ -83,7 +98,7 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(opened.el('session-page').hidden, false);
   assert.equal(opened.el('session-title').textContent, '会话 &/?#+');
   assert.deepEqual(opened.requested, ['/api/requests', '/api/status', '/api/requests/B']);
-  assert.equal(opened.el('requests').children.length, 1);
+  assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
   assert.deepEqual(reloaded.requested, opened.requested);
 });

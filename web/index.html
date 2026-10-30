@@ -6,7 +6,6 @@
 <div id="warning" role="alert" hidden></div>
 <main id="home" class="home"><h1>会话</h1><p class="muted">选择会话，查看每次请求的上下文与响应。</p><p id="session-count" class="muted"></p><nav id="sessions" aria-label="会话列表"><p class="empty">正在读取会话…</p></nav></main>
 <div id="session-page" class="workspace" hidden>
-<aside><a class="back-link" href="/">← 返回会话列表</a><h1 id="session-title">会话上下文</h1><h2>请求记录 <small id="count">0</small></h2><nav id="requests" aria-label="请求记录"></nav></aside>
-<main><div class="toolbar"><div class="tabs"><button id="conversation" type="button" aria-pressed="true">上下文</button><button id="raw" type="button" aria-pressed="false">原文 · 请求／响应</button></div><button id="delete" class="danger" type="button" disabled>删除此请求</button></div><p id="meta"></p><section id="content"><div class="empty">正在读取上下文…</div></section></main>
+<main><a class="back-link" href="/">← 返回会话列表</a><h1 id="session-title">会话上下文</h1><section id="cache-chart" class="cache-chart" aria-label="缓存命中率折线图"></section><div class="toolbar"><div class="tabs"><button id="conversation" type="button" aria-pressed="true">上下文</button><button id="raw" type="button" aria-pressed="false">原文 · 请求／响应</button></div><button id="delete" class="danger" type="button" disabled>删除此请求</button></div><p id="meta"></p><section id="content"><div class="empty">正在读取上下文…</div></section></main>
 </div><script type="module" src="/app.js"></script>
 </body></html>
