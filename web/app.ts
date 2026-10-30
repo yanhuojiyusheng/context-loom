@@ -37,7 +37,12 @@ function sessionTitle(items: Summary[], id: string): string {
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
   const title = sessionTitle(items, sessionId);
-  el('session-title').textContent = title;
+  const heading = el('session-title');
+  heading.replaceChildren();
+  heading.textContent = title;
+  // 标题右侧用括号补上会话 ID：改名或首条消息都会变，只有它是不变的记录标识。
+  if (sessionId && sessionId !== title)
+    heading.append(node('span', `（${sessionId}）`, 'session-code'));
   document.title = `${title} · Context Loom`;
 }
 const deleteButton = el('delete') as HTMLButtonElement;

@@ -3,6 +3,7 @@
   scrollbar-gutter: stable;
   --ink: #202925;
   --muted: #64706a;
+  --faint: #9aa39d;
   --line: #dce2dd;
   --accent: #246449;
   --warn: #8a5a12;
@@ -80,6 +81,13 @@ a:focus-visible {
 #session-title {
   font-size: 17px;
   overflow-wrap: anywhere;
+}
+.session-code {
+  margin-left: 4px;
+  color: var(--faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 400;
 }
 .workspace {
   min-height: calc(100vh - 65px);

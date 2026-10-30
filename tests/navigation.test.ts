@@ -123,11 +123,17 @@ test('session titles use the pi name, then the first user message, then the id',
   );
   const opened = await page('?session=first-session', [first]);
   assert.equal(opened.el('session-title').textContent, '帮我审一下分支');
+  const code = opened.el('session-title').children[0];
+  assert.equal(code?.className, 'session-code');
+  assert.equal(code?.textContent, '（first-session）');
   assert.equal(opened.doc.title, '帮我审一下分支 · Context Loom');
   const renamed = await page('?session=named-session', [named]);
   assert.equal(renamed.el('session-title').textContent, '重构缓存图');
+  assert.equal(renamed.el('session-title').children[0]?.textContent, '（named-session）');
+  // 没有名字也没有首条消息时标题本身就是 ID，不再重复一次。
   const barePage = await page('?session=bare-session', [bare]);
   assert.equal(barePage.el('session-title').textContent, 'bare-session');
+  assert.equal(barePage.el('session-title').children.length, 0);
 });
 
 test('unknown or empty session stays on its page without selecting another session', async () => {
