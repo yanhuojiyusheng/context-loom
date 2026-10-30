@@ -403,27 +403,34 @@ details pre {
 .block-body:focus-visible {
   outline: 2px solid var(--accent);
 }
-/* The leading instructions fold as one block; the messages inside keep their own headings. */
-.instruction-list {
+/* Folded groups: the leading instructions and every turn of the conversation. The messages inside
+   keep their own headings and blocks. */
+.fold-list {
   padding: 4px 0 2px;
 }
-.instruction-list .message {
+.fold-list .message {
   padding: 10px 0;
   border-bottom: 0;
 }
-.instruction-list .message + .message {
+.fold-list .message + .message {
   border-top: 1px solid var(--line);
   padding-top: 12px;
 }
-.instruction-list .message h3 {
+.fold-list .message h3 {
   margin-bottom: 8px;
 }
-.instruction-list .message[data-role="system"],
-.instruction-list .message[data-role="developer"] {
+.fold-list .message[data-role="system"],
+.fold-list .message[data-role="developer"] {
   padding-left: 12px;
 }
-.instruction-list .content-block {
+.fold-list .content-block {
   background: #fbfbf8;
+}
+.block-round {
+  border-left: 3px solid #b6c9bd;
+}
+.block-round[open] {
+  border-left-color: var(--accent);
 }
 .rendered-content p {
   margin: 6px 0;
@@ -487,6 +494,10 @@ details pre {
 .badge-tools {
   background: #dde8f6;
   color: #2b4a72;
+}
+.badge-round {
+  background: #e1ebe4;
+  color: #2e5340;
 }
 .block-description {
   font-size: 12px;

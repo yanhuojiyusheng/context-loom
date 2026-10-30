@@ -250,9 +250,7 @@ test('blocks render Markdown and independently toggle exact raw text on double c
   );
   await settle();
   const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
-  const boxes = descendants(element('content')).filter((item) =>
-    item.className.startsWith('content-block'),
-  );
+  const boxes = leafBlocks(element('content'));
   const body = bodies[0];
   assert(body);
   assert.equal(body.dataset.view, 'rendered');
@@ -284,6 +282,14 @@ test('blocks render Markdown and independently toggle exact raw text on double c
 
 function descendants(element: Element): Element[] {
   return [element, ...element.children.flatMap(descendants)];
+}
+
+// Content blocks that hold content themselves; the round/instruction groups only wrap them, so they
+// carry no raw/rendered view of their own.
+function leafBlocks(element: Element): Element[] {
+  return descendants(element).filter(
+    (item) => item.className.startsWith('content-block') && item.dataset.view !== undefined,
+  );
 }
 
 test('raw view keeps structured content exactly as received, including part envelopes', async () => {
@@ -423,8 +429,8 @@ test('request fields that never become context are chips and tools still precede
     .map((item) => item.textContent);
   assert.deepEqual(
     badges,
-    ['工具定义', '文本'],
-    'tools render before messages; scalars never become blocks',
+    ['工具定义', '第 1 轮', '文本'],
+    'tools render before the turns; a turn carries its messages inside one block',
   );
   const sections = all.filter((item) => item.className === 'message-section');
   assert.equal(sections.length, 2);
@@ -614,6 +620,69 @@ test('only the newest answered turn opens by default', async () => {
   );
 });
 
+test('each user message starts a turn that keeps the tool loop inside it', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'system', content: 'system-prompt' },
+          { role: 'user', content: 'first-question' },
+          {
+            role: 'assistant',
+            content: 'calling-read',
+            tool_calls: [
+              {
+                id: 'call-1',
+                type: 'function',
+                function: { name: 'read', arguments: '{"path":"a"}' },
+              },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'call-1', content: 'file-body' },
+          { role: 'assistant', content: 'first-answer' },
+          { role: 'user', content: '<acp tokens="1" type="text">m00006</acp>second-question' },
+        ],
+        tools: [{ type: 'function', function: { name: 'read', parameters: {} } }],
+      },
+    }),
+  );
+  await settle();
+  const groups = descendants(element('content')).filter((item) =>
+    item.className.includes('block-round'),
+  );
+  const label = (item: Element) =>
+    item.children
+      .find((child) => child.tagName === 'summary')
+      ?.children.map((child) => child.textContent)
+      .join('|') ?? '';
+  assert.equal(groups.length, 2);
+  assert.deepEqual(
+    groups.map((group) => group.open),
+    [false, true],
+    'only the newest turn opens by default',
+  );
+  assert.match(label(groups[0] as Element), /^第 1 轮\|first-question · 4 条消息 · \d+ 字符/);
+  assert.match(label(groups[1] as Element), /^第 2 轮\|second-question · 1 条消息 · \d+ 字符/);
+  // The tool call and its result belong to the turn that issued them, in the order they were sent.
+  const heads = (group: Element) =>
+    descendants(group)
+      .filter((item) => item.tagName === 'h3')
+      .map((item) => item.textContent ?? '');
+  assert.deepEqual(heads(groups[0] as Element), [
+    '02  user',
+    '03  assistant',
+    '04  tool read · call-1',
+    '05  assistant',
+  ]);
+  assert.deepEqual(heads(groups[1] as Element), ['06  user']);
+  const header = descendants(element('content')).find(
+    (item) => item.tagName === 'h2' && (item.textContent ?? '').startsWith('请求上下文'),
+  );
+  assert.match(header?.textContent ?? '', /1 个工具 · 6 条消息 · 2 轮对话/u);
+});
+
 test('a system message outside the leading run keeps its original position', async () => {
   const { element, pending } = await page();
   pending.resolve(
@@ -635,21 +704,26 @@ test('a system message outside the leading run keeps its original position', asy
     (item) => item.className === 'message-section',
   );
   assert(section);
-  const order = section.children
-    .filter(
-      (item) =>
-        item.className.includes('message') ||
-        item.className.includes('block-tools') ||
-        item.className.includes('block-instructions'),
-    )
-    .map((item) =>
-      item.className.includes('block-tools')
-        ? 'tools'
-        : item.className.includes('block-instructions')
-          ? 'instructions'
-          : (descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? ''),
-    );
-  assert.deepEqual(order, ['tools', 'instructions', '02  user', '03  system', '04  assistant']);
+  const label = (item: Element) =>
+    item.className.includes('block-tools')
+      ? 'tools'
+      : item.className.includes('block-instructions')
+        ? 'instructions'
+        : item.className.includes('block-round')
+          ? 'round'
+          : (descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? '');
+  assert.deepEqual(section.children.slice(1).map(label), ['tools', 'instructions', 'round']);
+  // Inside the turn the late system message keeps the slot the request gave it.
+  const group = section.children.find((item) => item.className.includes('block-round'));
+  assert(group);
+  const list = group.children.find((item) => item.className === 'fold-list');
+  assert(list);
+  assert.deepEqual(
+    list.children.map(
+      (item) => descendants(item).find((child) => child.tagName === 'h3')?.textContent ?? '',
+    ),
+    ['02  user', '03  system', '04  assistant'],
+  );
 });
 
 test('leading instruction messages fold into one block', async () => {

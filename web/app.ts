@@ -295,28 +295,90 @@ function toolsBlock(value: unknown) {
   box.append(summary, body);
   return box;
 }
+// A foldable group of messages: one shared shape for the leading instructions and for one turn of
+// the conversation. The heading says what the group holds; the messages inside keep their own
+// headings and content blocks, so nothing is flattened or reordered.
+function groupBlock(
+  boxClass: string,
+  badgeClass: string,
+  label: string,
+  description: string,
+  opened: boolean,
+  fill: (body: HTMLElement) => void,
+) {
+  const box = node('details', undefined, `content-block ${boxClass}`);
+  box.open = opened;
+  const summary = node('summary');
+  summary.append(
+    node('span', label, `badge ${badgeClass}`),
+    node('span', description, 'block-description'),
+  );
+  const body = node('div', undefined, 'fold-list');
+  fill(body);
+  box.append(summary, body);
+  return box;
+}
 // The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
 // (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
-// prefix is one block on the page whose inner messages keep their own headings and content blocks.
+// prefix is one block on the page.
 function instructionsBlock(
   messages: Record<string, unknown>[],
   calls: Map<string, string>,
   lastUser: number,
 ) {
-  const box = node('details', undefined, 'content-block block-instructions');
-  box.open = false;
   const chars = messages.reduce((total, message) => total + textOf(message).length, 0);
-  const summary = node('summary');
-  summary.append(
-    node('span', '系统指令', 'badge badge-system'),
-    node('span', `${messages.length} 条消息 · ${chars} 字符`, 'block-description'),
+  return groupBlock(
+    'block-instructions',
+    'badge-system',
+    '系统指令',
+    `${messages.length} 条消息 · ${chars} 字符`,
+    false,
+    (body) => {
+      messages.forEach((message, index) => {
+        body.append(renderMessage(message, index, calls, index === lastUser));
+      });
+    },
   );
-  const body = node('div', undefined, 'instruction-list');
-  messages.forEach((message, index) => {
-    body.append(renderMessage(message, index, calls, index === lastUser));
-  });
-  box.append(summary, body);
-  return box;
+}
+function userPreview(message: Record<string, unknown>): string {
+  // The heading should show what the user said, not the raw JSON envelope of a segmented message.
+  const parts = Array.isArray(message.content) ? message.content : [message.content];
+  const raw = parts
+    .map((part) => (typeof part === 'string' ? part : String(object(part)?.text ?? '')))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Same rule as the session title: drop leading paired markers some clients prepend, keep the rest.
+  const stripped = raw.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
+  const text = stripped || raw;
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+}
+// One turn: the user's message plus everything the agent did before answering (tool calls, results,
+// intermediate replies). A new turn starts at each user message, so rounds line up with the
+// conversation the model actually sees.
+function roundBlock(
+  messages: Record<string, unknown>[],
+  indexes: number[],
+  number: number,
+  calls: Map<string, string>,
+  lastUser: number,
+  opened: boolean,
+) {
+  const first = messages[indexes[0] ?? 0] ?? {};
+  const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
+  const description = `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`;
+  return groupBlock(
+    'block-round',
+    'badge-round',
+    `第 ${number} 轮`,
+    description,
+    opened,
+    (body) => {
+      for (const index of indexes) {
+        body.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+      }
+    },
+  );
 }
 function callDescription(value: unknown): string {
   const call = object(value);
@@ -489,12 +551,6 @@ function render() {
   const received = node('section', undefined, 'message-section');
   const messages = detail.request.messages;
   const toolCount = Array.isArray(detail.request.tools) ? detail.request.tools.length : 0;
-  received.append(
-    node(
-      'h2',
-      `请求上下文 · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息`,
-    ),
-  );
   // Model input order, not JSON field order: the serving stack renders tool definitions before the
   // instructions and the conversation. Instruction messages stay first (pi folds them into
   // messages[0]); a system message that appears later in the array keeps its original position.
@@ -502,17 +558,44 @@ function render() {
     message.role === 'system' || message.role === 'developer';
   let split = 0;
   while (split < messages.length && instruction(messages[split] ?? {})) split += 1;
+  // A turn starts at a user message and runs until the next one: tool calls, results and interim
+  // replies all belong to that turn. Anything before the first user message stays on its own.
+  const leading: number[] = [];
+  const roleAt = (index: number) => messages[index]?.role;
+  let cursor = split;
+  while (cursor < messages.length && roleAt(cursor) !== 'user') {
+    leading.push(cursor);
+    cursor += 1;
+  }
+  const rounds: number[][] = [];
+  for (; cursor < messages.length; cursor += 1) {
+    const last = rounds[rounds.length - 1];
+    if (roleAt(cursor) === 'user' || last === undefined) rounds.push([cursor]);
+    else last.push(cursor);
+  }
+  received.append(
+    node(
+      'h2',
+      `请求上下文 · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息${
+        rounds.length ? ` · ${rounds.length} 轮对话` : ''
+      }`,
+    ),
+  );
   // Only the newest user turn opens by default; earlier context stays collapsed.
   const lastUser = messages.reduce(
     (last, message, index) => (message.role === 'user' ? index : last),
     -1,
   );
-  const renderAt = (index: number) =>
-    received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
   if (detail.request.tools !== undefined) received.append(toolsBlock(detail.request.tools));
   // The leading instruction run is one foldable block; a system message further down stays in place.
   if (split > 0) received.append(instructionsBlock(messages.slice(0, split), calls, lastUser));
-  for (let index = split; index < messages.length; index += 1) renderAt(index);
+  for (const index of leading)
+    received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+  rounds.forEach((indexes, position) => {
+    received.append(
+      roundBlock(messages, indexes, position + 1, calls, lastUser, position === rounds.length - 1),
+    );
+  });
   content.append(received);
   const reply = node('section', undefined, 'message-section');
   reply.append(node('h2', `本次响应 · ${detail.response.messages.length} 条消息`));
