@@ -123,6 +123,7 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
               status: record.status,
               complete: record.response.complete,
               error: record.error,
+              usage: record.response.usage,
             });
           } catch {
             warn(`无法读取记录 ${name}；列表可能不完整。`);
