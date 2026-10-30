@@ -168,6 +168,40 @@ button:disabled {
   opacity: 0.45;
   cursor: default;
 }
+.session-overview {
+  margin: 18px 0 24px;
+}
+.session-overview h2 {
+  margin: 0 0 12px;
+}
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.overview-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+.overview-label,
+.overview-coverage,
+.overview-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.overview-value {
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.overview-hint {
+  line-height: 1.6;
+}
 .cache-chart {
   margin: 18px 0 22px;
 }

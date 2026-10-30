@@ -913,10 +913,58 @@ async function fillUsage(items: Summary[]) {
   );
   renderChart();
 }
+function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
+  const section = el(home ? 'home-overview' : 'session-overview');
+  section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
+  const grid = node('div', undefined, 'overview-grid');
+  const metric = (label: string, value: string, count: number) => {
+    const card = node('div', undefined, 'overview-metric');
+    card.append(
+      node('span', label, 'overview-label'),
+      node('strong', value, 'overview-value'),
+      node('small', `${count}/${items.length} 次请求有数据`, 'overview-coverage'),
+    );
+    grid.append(card);
+  };
+  const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+  const format = (values: number[]) =>
+    values.length ? sum(values).toLocaleString('en-US') : '未知';
+  const input = stats.flatMap((stat) => (stat.input === undefined ? [] : [stat.input]));
+  const output = stats.flatMap((stat) => (stat.output === undefined ? [] : [stat.output]));
+  const totals = stats.flatMap((stat) =>
+    stat.input === undefined || stat.output === undefined ? [] : [stat.input + stat.output],
+  );
+  const paired = stats.filter(
+    (stat) => stat.input !== undefined && stat.cached !== undefined && stat.cached <= stat.input,
+  );
+  const cached = paired.map((stat) => stat.cached ?? 0);
+  const pairedInput = sum(paired.map((stat) => stat.input ?? 0));
+  metric('输入 token', format(input), input.length);
+  metric('输出 token', format(output), output.length);
+  metric('总 token', format(totals), totals.length);
+  metric('缓存命中 token', format(cached), cached.length);
+  metric(
+    '总缓存命中率',
+    pairedInput > 0 ? `${((sum(cached) / pairedInput) * 100).toFixed(1)}%` : '未知',
+    paired.length,
+  );
+  section.append(
+    grid,
+    node(
+      'p',
+      `共 ${items.length} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。`,
+      'muted overview-hint',
+    ),
+  );
+}
 // One point per request, oldest first, so the plot reads left to right like the conversation grew.
 function renderChart(retry = true) {
   const section = el('cache-chart');
   const items = records.filter((record) => record.sessionId === sessionId).reverse();
+  const stats = items.map((item) =>
+    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
+  );
+  renderOverview(items, stats);
   section.replaceChildren(node('h2', `缓存命中率走势 · ${items.length} 次请求`));
   if (!items.length) {
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
@@ -992,9 +1040,6 @@ function renderChart(retry = true) {
     label.textContent = clock(source.createdAt);
     chart.append(label);
   }
-  const stats = items.map((item) =>
-    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
-  );
   const plotted: { item: Summary; index: number; rate: number }[] = [];
   items.forEach((item, index) => {
     const rate = stats[index]?.rate;
@@ -1096,6 +1141,11 @@ function renderList() {
       items.push(record);
       sessions.set(record.sessionId, items);
     }
+    renderOverview(
+      records,
+      records.map((item) => cacheStats(item.usage)),
+      true,
+    );
     el('session-count').textContent = `${sessions.size} 个会话`;
     const list = el('sessions');
     list.replaceChildren();

@@ -97,6 +97,43 @@ async function page(
   return { el, requested, doc };
 }
 
+test('session overview aggregates reported usage with weighted cache coverage', async () => {
+  const items = [
+    {
+      ...record('A', 'first'),
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        prompt_tokens_details: { cached_tokens: 90 },
+      },
+    },
+    {
+      ...record('B', 'first'),
+      usage: {
+        prompt_tokens: 900,
+        completion_tokens: 20,
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+    },
+    {
+      ...record('C', 'first'),
+      usage: {
+        prompt_tokens: 50,
+        completion_tokens: undefined,
+        prompt_tokens_details: { cached_tokens: 100 },
+      },
+    },
+  ];
+  const { el } = await page('?session=first', items);
+  const overview = el('session-overview').text();
+  assert.match(overview, /输入 token1,0503\/3 次请求有数据/u);
+  assert.match(overview, /输出 token302\/3 次请求有数据/u);
+  assert.match(overview, /总 token1,0302\/3 次请求有数据/u);
+  assert.match(overview, /缓存命中 token902\/3 次请求有数据/u);
+  assert.match(overview, /总缓存命中率9\.0%2\/3 次请求有数据/u);
+  assert.match(overview, /历史上下文会重复计入/u);
+});
+
 test('home lists linked sessions without loading request details', async () => {
   const { el, requested } = await page('');
   assert.equal(el('home').hidden, false);
@@ -134,6 +171,21 @@ test('home paginates sessions and retains links', async () => {
   assert.equal(controls[2]?.disabled, true);
   controls[0]?.listeners.click?.();
   assert.equal(el('session-pagination').children[1]?.textContent, '第 2 / 3 页');
+});
+
+test('home overview includes all sessions across pages and reports partial usage', async () => {
+  const items = Array.from({ length: 21 }, (_, index) => ({
+    ...record(`r${index}`, `s${index}`),
+    usage: index === 20 ? null : { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 50 },
+  }));
+  const { el } = await page('', items);
+  const overview = el('home-overview').text();
+  assert.match(overview, /所有会话总览/u);
+  assert.match(overview, /输入 token2,00020\/21 次请求有数据/u);
+  assert.match(overview, /总 token2,20020\/21 次请求有数据/u);
+  assert.match(overview, /总缓存命中率50\.0%20\/21 次请求有数据/u);
+  el('session-pagination').children[2]?.listeners.click?.();
+  assert.equal(el('home-overview').text(), overview);
 });
 
 test('home token totals count complete usage and identify missing data', async () => {
