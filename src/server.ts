@@ -10,6 +10,7 @@ import { request as httpsRequest } from 'node:https';
 import { join, resolve } from 'node:path';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
+import { backendOf, requestTokens } from './tokens.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -186,7 +187,12 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
         }
         try {
           if (req.method === 'GET') {
-            json(res, 200, await load(id));
+            const record = await load(id);
+            // 分块 token 是本地估算：路径与网页上的内容块一一对应，合计与实测差额在页面单列。
+            json(res, 200, {
+              ...record,
+              tokens: requestTokens(record.request, backendOf(record)),
+            });
             return;
           }
           if (req.method === 'DELETE') {

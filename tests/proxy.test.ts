@@ -46,7 +46,9 @@ test('streams upstream bytes and persists request plus latest response without c
     assert.equal(req.headers['x-loom-session-name'], undefined);
     assert.equal(req.headers.authorization, 'Bearer test-only-secret');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write('data: {"choices":[{"delta":{"role":"assistant","content":"你好"}}]}\n\n');
+    res.write(
+      'data: {"model":"deepseek-flash","choices":[{"delta":{"role":"assistant","content":"你好"}}]}\n\n',
+    );
     await gate;
     res.end(
       'data: {"choices":[{"delta":{"content":"世界"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
@@ -98,6 +100,12 @@ test('streams upstream bytes and persists request plus latest response without c
     assert.equal(record.response.messages[0].content, '你好世界');
     assert.equal(record.response.complete, true);
     assert.equal(record.status, 200);
+    // The response model is the real backend; the detail endpoint estimates per-block tokens for it.
+    assert.equal(record.response.model, 'deepseek-flash');
+    assert.equal(record.tokens.backend, 'deepseek-flash');
+    assert.deepEqual(record.tokens.scale, { hidden: 30, messages: 1.038, tools: 1.18 });
+    assert.equal(record.tokens.units['messages[0].content'], 1);
+    assert.equal(record.tokens.estimated, 1);
     for (const name of await readdir(dir)) {
       assert.doesNotMatch(await readFile(join(dir, name), 'utf8'), /test-only-secret/);
     }

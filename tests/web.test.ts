@@ -76,6 +76,15 @@ function findById(element: Element, id: string): Element | undefined {
   return undefined;
 }
 
+function findClass(element: Element, className: string): Element | undefined {
+  if (element.className.split(' ').includes(className)) return element;
+  for (const child of element.children) {
+    const found = findClass(child, className);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 const source = stripTypeScriptTypes(
   await readFile(new URL('../web/app.ts', import.meta.url), 'utf8'),
 );
@@ -659,7 +668,8 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   const label = (item: Element) =>
     item.children
       .find((child) => child.tagName === 'summary')
-      ?.children.map((child) => child.textContent)
+      ?.children.filter((child) => child.className !== 'block-share')
+      .map((child) => child.textContent)
       .join('|') ?? '';
   assert.equal(groups.length, 2);
   assert.deepEqual(
@@ -1006,4 +1016,173 @@ test('cache chart reads usage from request details when the list omits it', asyn
     dots().map((dot) => dot.dataset.id),
     ['B', 'C'],
   );
+});
+
+test('blocks report estimated tokens and their share of measured input', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  const request = {
+    model: 'group/sol',
+    messages: [
+      { role: 'system', content: 'head<skills>skills text</skills>tail' },
+      { role: 'user', content: 'message-B' },
+    ],
+    tools: [{ type: 'function', function: { name: 'read' } }],
+  };
+  const tokens = {
+    backend: 'gpt-6.1-terra',
+    // 口径系数与基线估算值用明显的值钉住「页面会按路径分别乘上去、并单列基线估算值」这件事。
+    scale: { hidden: 100, messages: 0.5, tools: 0.5 },
+    units: {
+      tools: 1000,
+      'tools[0]': 1000,
+      'messages[0].content.sections[0]': 10,
+      'messages[0].content.sections[1]': 20,
+      'messages[0].content.sections[2]': 30,
+      'messages[1].content': 6,
+    },
+    estimated: 1066,
+  };
+  pending.resolve(
+    Response.json({
+      ...value,
+      request,
+      tokens,
+      response: {
+        ...value.response,
+        usage: { prompt_tokens: 700, completion_tokens: 10 },
+        messages: [{ role: 'assistant', content: 'answer-B' }],
+      },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  const counters = (className: string) => {
+    const box = findClass(content, className);
+    assert(box, className);
+    return findClass(box, 'block-tokens')?.textContent;
+  };
+  // Each percentage uses its own estimated tokens divided by measured input tokens.
+  assert.equal(counters('block-tools'), '500 token');
+  assert.equal(counters('block-instructions'), '30 token');
+  assert.equal(counters('block-round'), '3 token');
+  for (const [name, expected] of [
+    ['block-tools', '71.4%'],
+    ['block-instructions', '4.3%'],
+    ['block-round', '0.4%'],
+  ] as const) {
+    const box = findClass(content, name);
+    assert(box);
+    assert.equal(findClass(box, 'block-share')?.textContent, expected);
+  }
+  // Individual instruction sections keep their own numbers inside the folded group.
+  const sections = findClass(content, 'block-instructions');
+  assert(sections);
+  const leaves: Element[] = [];
+  const walk = (element: Element) => {
+    // Leaf blocks carry both the content-block class and a raw/rendered view; groups have no view.
+    if (element.dataset.view !== undefined && element.className.includes('content-block'))
+      leaves.push(element);
+    for (const child of element.children) walk(child);
+  };
+  walk(sections);
+  assert.deepEqual(
+    leaves.map((leaf) => findClass(leaf, 'block-tokens')?.textContent),
+    ['5 token', '10 token', '15 token'],
+  );
+  assert.deepEqual(
+    leaves.map((leaf) => findClass(leaf, 'block-share')?.textContent),
+    ['0.7%', '1.4%', '2.1%'],
+  );
+  const text = content.text();
+  assert.ok(
+    text.includes(
+      '分块估算合计 ≈533 token · 基线估算值 ≈100 token · 实测输入 700 token · 残差 +67 token',
+    ),
+    text,
+  );
+  assert.ok(
+    text.includes(
+      '换算 = 本地分词器计数 × 该后端口径（消息 × 0.5、工具定义 × 0.5） + 基线估算值 100',
+    ),
+    text,
+  );
+  assert.ok(text.includes('只含一句「hi」时 gpt-6.1-terra 报告 101 个输入 token'), text);
+  assert.ok(text.includes('上游实际后端：gpt-6.1-terra（请求里写的是 group/sol）'), text);
+  // The reply is not part of the request yet, so it carries no estimate.
+  const answer = findClass(content, 'turn-response');
+  assert(answer);
+});
+
+test('a legacy numeric scale still renders numbers instead of NaN', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  const request = {
+    model: 'group/sol',
+    messages: [
+      { role: 'system', content: 'head' },
+      { role: 'user', content: 'message-B' },
+    ],
+    tools: [{ type: 'function', function: { name: 'read' } }],
+  };
+  // 旧服务只返回一个数：新页面不能把它当成 { hidden, messages, tools }，否则系数是 undefined、整页 NaN。
+  const tokens = {
+    backend: 'deepseek-flash',
+    scale: 2,
+    units: {
+      tools: 100,
+      'tools[0]': 100,
+      'messages[0].content.sections[0]': 10,
+      'messages[1].content': 5,
+    },
+    estimated: 115,
+  };
+  pending.resolve(
+    Response.json({
+      ...value,
+      request,
+      tokens,
+      response: {
+        ...value.response,
+        usage: { prompt_tokens: 400, completion_tokens: 10 },
+        messages: [{ role: 'assistant', content: 'answer-B' }],
+      },
+    }),
+  );
+  await settle();
+  const text = element('content').text();
+  assert.ok(!text.includes('NaN'), text);
+  assert.ok(text.includes('分块估算合计 ≈230 token'), text);
+  assert.ok(text.includes('实测输入 400 token'), text);
+  assert.ok(text.includes('Loom 服务还在用旧的估算口径'), text);
+});
+
+test('blocks omit percentages when measured input is missing or zero', async () => {
+  for (const usage of [null, { prompt_tokens: 0 }]) {
+    const { element, pending } = await page();
+    const value = record('B');
+    pending.resolve(
+      Response.json({
+        ...value,
+        tokens: { backend: null, scale: 1, units: { 'messages[0].content': 5 }, estimated: 5 },
+        response: { ...value.response, usage },
+      }),
+    );
+    await settle();
+    const text = element('content').text();
+    assert.equal(findClass(element('content'), 'block-tokens')?.textContent, '5 token');
+    assert.equal(findClass(element('content'), 'block-share')?.textContent, '');
+    assert.ok(!text.includes('NaN'), text);
+    assert.ok(!text.includes('Infinity'), text);
+  }
+});
+
+test('a record without an estimate shows no token numbers and no header line', async () => {
+  const { element, pending } = await page();
+  pending.resolve(Response.json(record('B')));
+  await settle();
+  const content = element('content');
+  assert.ok(!content.text().includes('≈'));
+  assert.ok(!content.text().includes('分块估算合计'));
+  assert.ok(!content.text().includes('上游实际后端'));
 });

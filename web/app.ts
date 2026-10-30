@@ -8,6 +8,21 @@ interface Summary {
   sessionName?: string | null;
   firstUser?: string | null;
 }
+interface BackendProfile {
+  // 基线估算值：只含一句「hi」的请求也要付这么多，和请求内容无关；null = 未实测。
+  hidden: number | null;
+  // 本地计数 → 该后端口径的系数，消息与工具定义分别标定。
+  messages: number;
+  tools: number;
+}
+interface TokenEstimate {
+  // 真实后端模型（来自响应），token 估算强依赖它。
+  backend: string | null;
+  // 新服务返回 { hidden, messages, tools }；旧服务返回一个数（所有块同乘），重启服务后才会变。
+  scale: BackendProfile | number;
+  units: Record<string, number>;
+  estimated: number;
+}
 interface Detail extends Summary {
   status: number;
   branchId: string | null;
@@ -15,6 +30,7 @@ interface Detail extends Summary {
   request: { model?: string; messages: Record<string, unknown>[]; tools?: unknown };
   forwardedRequest: unknown;
   response: { complete: boolean; messages: Record<string, unknown>[]; raw: string; usage: unknown };
+  tokens?: TokenEstimate;
 }
 function el(id: string): HTMLElement {
   const element = document.getElementById(id);
@@ -113,6 +129,64 @@ function cacheStats(usage: unknown): CacheStats {
       : undefined;
   return { input, output, cached, rate };
 }
+// 分块 token 由服务端用本地分词器估算，再按真实后端的标定换算；只有 usage 里的总量是实测值。
+let tokenUnits: Record<string, number> = {};
+let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
+// 旧服务只返回一个数，没有按后端标定的基线估算值与工具口径，页面据实说明而不是装作已标定。
+let tokenLegacy = false;
+let tokenReady = false;
+let tokenInput: number | undefined;
+function tokenLabel(tokens: number): string {
+  return `≈${tokens.toLocaleString('en-US')} token`;
+}
+function blockTokenLabel(tokens: number | undefined): string {
+  return tokens === undefined ? '' : `${tokens.toLocaleString('en-US')} token`;
+}
+function blockShare(tokens: number | undefined): HTMLElement {
+  const share =
+    tokens !== undefined && tokenInput !== undefined && tokenInput > 0
+      ? `${((tokens / tokenInput) * 100).toFixed(1)}%`
+      : '';
+  const label = node('span', share, 'block-share');
+  label.title = share ? '估算占本次输入 token 的比例' : '';
+  return label;
+}
+// 口径可以是对象（按后端标定）也可以是一个数（旧服务）；坏值一律退回 1，绝不把 NaN 印到页面上。
+function profileOf(scale: unknown): BackendProfile {
+  const factor = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1;
+  if (typeof scale === 'number')
+    return { hidden: null, messages: factor(scale), tools: factor(scale) };
+  const raw = (scale ?? {}) as Record<string, unknown>;
+  const hidden = raw.hidden;
+  return {
+    hidden: typeof hidden === 'number' && Number.isFinite(hidden) && hidden >= 0 ? hidden : null,
+    messages: factor(raw.messages),
+    tools: factor(raw.tools),
+  };
+}
+
+// 内容块与 JSON 路径一一对应；拿不到路径（例如本次响应、图片）就不显示数字。
+function unitTokens(path: string | undefined): number | undefined {
+  if (path === undefined) return undefined;
+  const value = tokenUnits[path];
+  if (value === undefined) return undefined;
+  const factor =
+    path === 'tools' || path.startsWith('tools[') ? tokenProfile.tools : tokenProfile.messages;
+  return Math.round(value * factor);
+}
+// 一条消息的估算值 = 该消息名下所有单元之和（正文分段、思考、工具调用等）。
+function messageTokens(indexes: number[]): number | undefined {
+  if (!tokenReady) return undefined;
+  let total = 0;
+  for (const index of indexes) {
+    const stem = `messages[${index}]`;
+    for (const [path, value] of Object.entries(tokenUnits)) {
+      if (path === stem || path.startsWith(`${stem}.`)) total += value;
+    }
+  }
+  return Math.round(total * tokenProfile.messages);
+}
 const blockLabels: Record<string, string> = {
   text: '文本',
   thinking: '思考',
@@ -172,6 +246,7 @@ function block(
   description = '',
   rawValue: unknown = value,
   expanded = false,
+  tokens?: number,
 ) {
   const text = textOf(value);
   const rawText = rawValue === value ? text : textOf(rawValue);
@@ -180,8 +255,10 @@ function block(
   box.open = expanded;
   const summary = node('summary');
   summary.append(
+    blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
+    node('span', blockTokenLabel(tokens), 'block-tokens'),
     node(
       'span',
       `${text.length} 字符 · ${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}`,
@@ -237,7 +314,7 @@ function requestMeta(request: object) {
   row.append(node('span', '请求参数（不进入上下文）', 'request-meta-label'), ...chips);
   return row;
 }
-function toolEntry(tool: unknown, index: number) {
+function toolEntry(tool: unknown, index: number, tokens?: number) {
   const call = object(tool);
   const fn = object(call?.function) ?? call;
   const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
@@ -246,7 +323,11 @@ function toolEntry(tool: unknown, index: number) {
   // Collapsed by default: 18 expanded tools make the page ~14k px tall.
   item.open = false;
   const summary = node('summary');
-  summary.append(node('strong', name, 'tool-name'));
+  summary.append(
+    blockShare(tokens),
+    node('strong', name, 'tool-name'),
+    node('span', blockTokenLabel(tokens), 'block-tokens'),
+  );
   const body = node('div', undefined, 'tool-body');
   body.tabIndex = 0;
   let raw = false;
@@ -281,16 +362,20 @@ function toolEntry(tool: unknown, index: number) {
 // Tool definitions are context too: one block in their request position, one entry per tool.
 function toolsBlock(value: unknown) {
   const tools = Array.isArray(value) ? value : [];
+  const total = unitTokens('tools');
+  const counts = blockTokenLabel(total);
   const box = node('details', undefined, 'content-block block-tools');
   box.open = false;
   const summary = node('summary');
   summary.append(
+    blockShare(total),
     node('span', blockLabels.tools, 'badge badge-tools'),
     node('span', `${tools.length} 个工具，按请求顺序`, 'block-description'),
+    node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-list');
   tools.forEach((tool, index) => {
-    body.append(toolEntry(tool, index));
+    body.append(toolEntry(tool, index, unitTokens(`tools[${index}]`)));
   });
   box.append(summary, body);
   return box;
@@ -305,13 +390,17 @@ function groupBlock(
   description: string,
   opened: boolean,
   fill: (body: HTMLElement) => void,
+  tokens?: number,
 ) {
   const box = node('details', undefined, `content-block ${boxClass}`);
   box.open = opened;
   const summary = node('summary');
+  const counts = blockTokenLabel(tokens);
   summary.append(
+    blockShare(tokens),
     node('span', label, `badge ${badgeClass}`),
     node('span', description, 'block-description'),
+    node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'fold-list');
   fill(body);
@@ -325,6 +414,7 @@ function instructionsBlock(
   messages: Record<string, unknown>[],
   calls: Map<string, string>,
   lastUser: number,
+  tokens?: number,
 ) {
   const chars = messages.reduce((total, message) => total + textOf(message).length, 0);
   return groupBlock(
@@ -338,6 +428,7 @@ function instructionsBlock(
         body.append(renderMessage(message, index, calls, index === lastUser));
       });
     },
+    tokens,
   );
 }
 function userPreview(message: Record<string, unknown>): string {
@@ -365,6 +456,7 @@ function roundBlock(
   lastUser: number,
   opened: boolean,
   reply: Record<string, unknown>[] = [],
+  tokens?: number,
 ) {
   const first = messages[indexes[0] ?? 0] ?? {};
   const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
@@ -387,6 +479,7 @@ function roundBlock(
         body.append(renderMessage(message, messages.length + position, calls, true));
       });
     },
+    tokens,
   );
 }
 function callDescription(value: unknown): string {
@@ -415,11 +508,19 @@ function renderMessage(
       `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
     ),
   );
-  const add = (kind: string, value: unknown, description = '', rawValue: unknown = value) =>
-    item.append(block(kind, value, description, rawValue, expanded));
-  function content(value: unknown, envelope?: unknown) {
+  const base = `messages[${index}]`;
+  const add = (
+    kind: string,
+    value: unknown,
+    description = '',
+    rawValue: unknown = value,
+    path?: string,
+  ) => item.append(block(kind, value, description, rawValue, expanded, unitTokens(path)));
+  function content(value: unknown, envelope?: unknown, path?: string) {
     if (Array.isArray(value)) {
-      for (const part of value) content(part);
+      value.forEach((part, position) => {
+        content(part, undefined, path === undefined ? undefined : `${path}[${position}]`);
+      });
       return;
     }
     if (typeof value === 'string') {
@@ -430,8 +531,12 @@ function renderMessage(
         const markers =
           /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
         let offset = 0;
+        let section = 0;
+        const sectionPath = () =>
+          path === undefined ? undefined : `${path}.sections[${section++}]`;
         for (const match of value.matchAll(markers)) {
-          if (match.index > offset) add('system', value.slice(offset, match.index));
+          if (match.index > offset)
+            add('system', value.slice(offset, match.index), '', undefined, sectionPath());
           const tag = match[1] ?? '';
           const kind = ['skills', 'available_skills'].includes(tag)
             ? 'skills'
@@ -440,17 +545,18 @@ function renderMessage(
               : tag.startsWith('plugin')
                 ? 'plugin'
                 : 'memory';
-          add(kind, match[0], tag);
+          add(kind, match[0], tag, undefined, sectionPath());
           offset = match.index + match[0].length;
         }
-        if (offset < value.length || !value.length) add('system', value.slice(offset));
-      } else add(result ? 'result' : 'text', value, association, rawValue);
+        if (offset < value.length || !value.length)
+          add('system', value.slice(offset), '', undefined, sectionPath());
+      } else add(result ? 'result' : 'text', value, association, rawValue, path);
       return;
     }
     const part = object(value);
     const type = String(part?.type ?? 'unknown');
     if (type === 'text' && typeof part?.text === 'string') {
-      content(part.text, part);
+      content(part.text, part, path);
       const extra = Object.fromEntries(
         Object.entries(part).filter(([key]) => !['type', 'text'].includes(key)),
       );
@@ -484,18 +590,18 @@ function renderMessage(
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
-      if (value !== null) content(value);
+      if (value !== null) content(value, undefined, `${base}.content`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
-      add('thinking', value, key);
+      add('thinking', value, key, value, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {
-      for (const call of value) {
-        add('call', call, callDescription(call));
+      for (const [position, call] of value.entries()) {
+        add('call', call, callDescription(call), call, `${base}.tool_calls[${position}]`);
         const data = object(call);
         const name = object(data?.function)?.name ?? data?.name;
         if (typeof data?.id === 'string' && typeof name === 'string') calls.set(data.id, name);
       }
     } else if (key === 'function_call') {
-      add('call', value, callDescription(value));
+      add('call', value, callDescription(value), value, `${base}.function_call`);
     } else {
       add('unknown', value, key);
     }
@@ -504,6 +610,12 @@ function renderMessage(
 }
 function render() {
   if (!detail) return;
+  // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
+  const estimate = detail.tokens;
+  tokenUnits = estimate?.units ?? {};
+  tokenLegacy = typeof estimate?.scale === 'number';
+  tokenProfile = profileOf(estimate?.scale);
+  tokenReady = Object.keys(tokenUnits).length > 0;
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('meta').textContent =
@@ -520,6 +632,7 @@ function render() {
     );
   const cache = cacheStats(detail.response.usage);
   const input = cache.input;
+  tokenInput = input;
   const output = cache.output;
   const cached = cache.cached;
   const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
@@ -530,6 +643,42 @@ function render() {
       'p',
       `输入 token：${input ?? '未知'} · 输出 token：${output ?? '未知'} · 缓存命中 token：${cached ?? '未知'} · 缓存命中率：${rate}`,
     ),
+  );
+  if (estimate) {
+    const toolsRaw = estimate.units.tools ?? 0;
+    const total =
+      Math.round(toolsRaw * tokenProfile.tools) +
+      Math.round((estimate.estimated - toolsRaw) * tokenProfile.messages);
+    const hidden = tokenProfile.hidden ?? 0;
+    const parts = [`分块估算合计 ${tokenLabel(total)}`];
+    if (hidden > 0) parts.push(`基线估算值 ≈${hidden.toLocaleString('en-US')} token`);
+    if (input !== undefined) {
+      const diff = input - total - hidden;
+      parts.push(`实测输入 ${input} token`, `残差 ${diff >= 0 ? '+' : ''}${diff} token`);
+    }
+    stats.append(node('p', parts.join(' · ')));
+    stats.append(
+      node(
+        'p',
+        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && detail.request.model ? `（请求里写的是 ${detail.request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${hidden}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+        'muted',
+      ),
+    );
+    stats.append(
+      node(
+        'p',
+        tokenLegacy
+          ? 'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。'
+          : tokenProfile.hidden === null
+            ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
+            : tokenProfile.hidden > 0
+              ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${(tokenProfile.hidden + 1).toLocaleString('en-US')} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
+              : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
+        'muted',
+      ),
+    );
+  }
+  stats.append(
     node(
       'p',
       '以接口返回的 usage 为准；命中率 = 缓存命中 token / 输入 token。接口未提供具体命中内容的位置，不能据此标记某个内容块是否命中。',
@@ -597,12 +746,17 @@ function render() {
   );
   if (detail.request.tools !== undefined) received.append(toolsBlock(detail.request.tools));
   // The leading instruction run is one foldable block; a system message further down stays in place.
-  if (split > 0) received.append(instructionsBlock(messages.slice(0, split), calls, lastUser));
-  for (const index of leading)
+  if (split > 0) {
+    const tokens = messageTokens(Array.from({ length: split }, (_, index) => index));
+    received.append(instructionsBlock(messages.slice(0, split), calls, lastUser, tokens));
+  }
+  for (const index of leading) {
     received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+  }
   const replyMessages = detail.response.messages;
   rounds.forEach((indexes, position) => {
     const newest = position === rounds.length - 1;
+    const tokens = messageTokens(indexes);
     received.append(
       roundBlock(
         messages,
@@ -612,6 +766,7 @@ function render() {
         lastUser,
         newest,
         newest ? replyMessages : [],
+        tokens,
       ),
     );
   });

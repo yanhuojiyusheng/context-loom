@@ -1,0 +1,182 @@
+import { encode } from 'gpt-tokenizer/encoding/o200k_base';
+import { object } from './protocol.ts';
+
+// 本地分词器只能近似上游：同一份内容在 group/sol 路由到的不同后端实测能差到 1.5 倍
+// （同一份请求体：gpt-6.1-terra 9,736、deepseek-flash 6,890、glm-5.3-flash 6,534）。
+// 2026-10-30 用极小请求逐项实测（1 条用户消息 "hi"、无工具，见 docs/context-model.md §7），
+// 把差别拆成两个可标定的部分：
+//   1. 基线估算值 hidden：只含一句 "hi" 的请求也要付这么多，和请求内容无关。
+//      gpt-6.1-terra 4,094、deepseek-flash 30、deepseek-v4.1-flash 30、glm-5.3-flash 12。
+//   2. 分词口径系数：同一份真实请求体，先只发 messages 再带 tools，
+//      gpt-6.1-terra 消息 1.00 / 工具 0.85，deepseek-flash 1.038 / 1.18，glm 1.00 / 1.11。
+// 用这三个数拟合一条请求，误差在 1–2 token；换上游或换版本要重新标定。
+export interface BackendProfile {
+  // 基线估算值；null 表示这个后端还没实测过。
+  hidden: number | null;
+  messages: number;
+  tools: number;
+}
+const PROFILES: Record<string, BackendProfile> = {
+  'gpt-6.1-terra': { hidden: 4094, messages: 1, tools: 0.85 },
+  'deepseek-flash': { hidden: 30, messages: 1.038, tools: 1.18 },
+  'deepseek/deepseek-v4.1-flash-1017-cm': { hidden: 30, messages: 1.038, tools: 1.18 },
+  'z-ai/glm-5.3-flash': { hidden: 12, messages: 1, tools: 1.11 },
+};
+// 没标定过的后端只能按 1:1 计，页面会说明「基线估算值未实测」。
+const UNMEASURED: BackendProfile = { hidden: null, messages: 1, tools: 1 };
+const reasoningKeys = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
+// pi 把插件内容按显式标记塞进系统提示词；标记内外分别计数，才能看出编辑哪一段最贵。
+// 边界规则必须与 web/app.ts 的分块一致，否则分块与合计对不上（tests/tokens.test.ts 钉住）。
+const MARKER =
+  /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
+
+export function countTokens(text: string): number {
+  return text ? encode(text).length : 0;
+}
+
+// 系统提示词里显式标记切出的段落，顺序与网页上的分块一致。
+export function sectionSpans(value: string): string[] {
+  const spans: string[] = [];
+  let offset = 0;
+  for (const match of value.matchAll(MARKER)) {
+    if (match.index > offset) spans.push(value.slice(offset, match.index));
+    spans.push(match[0]);
+    offset = match.index + match[0].length;
+  }
+  if (offset < value.length || !value.length) spans.push(value.slice(offset));
+  return spans;
+}
+
+export interface TokenEstimate {
+  // SSE 原始响应里暴露的真实后端模型；请求里的 model 只是路由名（group/sol）。
+  backend: string | null;
+  // 该后端的标定：基线估算值 + 消息/工具各自的本地口径系数。
+  scale: BackendProfile;
+  // JSON 路径 → 本地估算 token，例如 tools、tools[3]、messages[2].content[1]、
+  // messages[0].content.sections[2]、messages[6].tool_calls[0]。系数未乘，由调用方按类别换算。
+  units: Record<string, number>;
+  // 分块合计（本地口径，未乘系数、不含基线估算值）。
+  estimated: number;
+}
+
+function estimate(path: string, value: unknown, units: Record<string, number>): number {
+  const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? '');
+  const tokens = countTokens(text);
+  if (tokens) units[path] = tokens;
+  return tokens;
+}
+
+function contentUnits(
+  path: string,
+  value: unknown,
+  split: boolean,
+  units: Record<string, number>,
+): number {
+  if (typeof value === 'string') {
+    if (!split) return estimate(path, value, units);
+    return sectionSpans(value).reduce(
+      (total, span, index) => total + estimate(`${path}.sections[${index}]`, span, units),
+      0,
+    );
+  }
+  if (!Array.isArray(value)) return 0;
+  let total = 0;
+  value.forEach((part, index) => {
+    const item = object(part);
+    const partPath = `${path}[${index}]`;
+    // 文本分段按正文计费；图片、工具结果等结构化分段按整段 JSON 计。
+    const text = item.type === 'text' && typeof item.text === 'string' ? item.text : undefined;
+    total +=
+      text === undefined
+        ? estimate(partPath, part, units)
+        : contentUnits(partPath, text, split, units);
+  });
+  return total;
+}
+
+function messageUnits(
+  base: string,
+  message: Record<string, unknown>,
+  units: Record<string, number>,
+) {
+  const split = message.role === 'system' || message.role === 'developer';
+  let total = contentUnits(`${base}.content`, message.content, split, units);
+  for (const key of reasoningKeys) {
+    if (message[key] !== undefined) total += estimate(`${base}.${key}`, message[key], units);
+  }
+  if (Array.isArray(message.tool_calls)) {
+    message.tool_calls.forEach((call, index) => {
+      total += estimate(`${base}.tool_calls[${index}]`, call, units);
+    });
+  } else if (message.tool_calls !== undefined) {
+    total += estimate(`${base}.tool_calls`, message.tool_calls, units);
+  }
+  if (message.function_call !== undefined) {
+    total += estimate(`${base}.function_call`, message.function_call, units);
+  }
+  return total;
+}
+
+export function requestTokens(request: unknown, backend: string | null): TokenEstimate {
+  const payload = object(request);
+  const units: Record<string, number> = {};
+  let estimated = 0;
+  if (Array.isArray(payload.tools)) {
+    estimated += estimate('tools', payload.tools, units);
+    payload.tools.forEach((tool, index) => {
+      estimate(`tools[${index}]`, tool, units);
+    });
+  } else if (payload.tools !== undefined) {
+    estimated += estimate('tools', payload.tools, units);
+  }
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  messages.forEach((message, index) => {
+    estimated += messageUnits(`messages[${index}]`, object(message), units);
+  });
+  const scale = backend === null ? UNMEASURED : (PROFILES[backend] ?? UNMEASURED);
+  return { backend, scale, units, estimated };
+}
+
+// 真实后端只出现在响应里：SSE 每个 chunk 的顶层 model，或非流式响应体的 model。
+export function responseModel(raw: string, streaming: boolean): string | null {
+  const counts = new Map<string, number>();
+  const note = (value: unknown) => {
+    if (typeof value === 'string' && value) counts.set(value, (counts.get(value) ?? 0) + 1);
+  };
+  if (!streaming) {
+    try {
+      note(object(JSON.parse(raw)).model);
+    } catch {
+      // 响应体不是 JSON：无法判断后端。
+    }
+  } else {
+    for (const line of raw.split('\n')) {
+      const text = line.trim();
+      if (!text.startsWith('data:')) continue;
+      const data = text.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      try {
+        note(object(JSON.parse(data)).model);
+      } catch {
+        // 半截或被截断的 chunk 跳过，计数只看能解析的部分。
+      }
+    }
+  }
+  let backend: string | null = null;
+  let most = 0;
+  for (const [model, count] of counts) {
+    if (count > most) {
+      backend = model;
+      most = count;
+    }
+  }
+  return backend;
+}
+
+export function backendOf(record: unknown): string | null {
+  const value = object(record);
+  const response = object(value.response);
+  if (typeof response.model === 'string' && response.model) return response.model;
+  // 旧记录没有落盘的 model，只能从原始响应里补一次。
+  return responseModel(String(response.raw ?? ''), object(value.request).stream === true);
+}

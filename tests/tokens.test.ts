@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  backendOf,
+  countTokens,
+  requestTokens,
+  responseModel,
+  sectionSpans,
+} from '../src/tokens.ts';
+
+// The numbers below come from the pinned tokenizer (gpt-tokenizer 4.1.0, o200k_base). They exist to
+// catch an encoding swap, not to claim the upstream counts the same way: only usage.prompt_tokens is
+// measured, everything per block is an estimate.
+test('the local tokenizer counts latin and CJK text', () => {
+  assert.equal(countTokens(''), 0);
+  assert.equal(countTokens('hello world'), 2);
+  assert.equal(countTokens('你好，世界'), 3);
+  assert.ok(countTokens('你好，世界') > countTokens('hello world'));
+});
+
+test('instruction sections split on the same delimiters the page uses', () => {
+  const value = 'head<skills>a b</skills>tail';
+  assert.deepEqual(sectionSpans(value), ['head', '<skills>a b</skills>', 'tail']);
+  // A marker at the very start leaves no empty leading span, and empty text stays one span so the
+  // page can still render (and edit) something.
+  assert.deepEqual(sectionSpans('<mcp>m</mcp>tail'), ['<mcp>m</mcp>', 'tail']);
+  assert.deepEqual(sectionSpans(''), ['']);
+});
+
+test('blocks are keyed by the JSON path the page renders', () => {
+  const request = {
+    model: 'group/sol',
+    messages: [
+      { role: 'system', content: 'head<skills>skills text</skills>tail' },
+      { role: 'user', content: '[image]' },
+      { role: 'user', content: [{ type: 'text', text: 'look at this' }, { type: 'image_url' }] },
+      { role: 'assistant', content: '', reasoning_content: 'thinking', tool_calls: [{ id: 'c1' }] },
+    ],
+    tools: [{ type: 'function', function: { name: 'read' } }, { type: 'function' }],
+  };
+  const estimate = requestTokens(request, 'gpt-6.1-terra');
+  assert.equal(estimate.backend, 'gpt-6.1-terra');
+  // 实测标定：terra 的可见内容口径与 o200k 一致，但工具定义会多算 15%，另有 4094 token 的固定前缀。
+  assert.deepEqual(estimate.scale, { hidden: 4094, messages: 1, tools: 0.85 });
+  const keys = Object.keys(estimate.units).sort();
+  assert.deepEqual(keys, [
+    'messages[0].content.sections[0]',
+    'messages[0].content.sections[1]',
+    'messages[0].content.sections[2]',
+    'messages[1].content',
+    'messages[2].content[0]',
+    'messages[2].content[1]',
+    'messages[3].reasoning_content',
+    'messages[3].tool_calls[0]',
+    'tools',
+    'tools[0]',
+    'tools[1]',
+  ]);
+  // `tools` is the rollup for the definitions block and `tools[i]` the per-tool rows, so only the
+  // message units are expected to add up without overlap.
+  const messages = Object.entries(estimate.units)
+    .filter(([path]) => path.startsWith('messages['))
+    .reduce((total, [, value]) => total + value, 0);
+  assert.ok(estimate.estimated > messages);
+  assert.ok(messages > 0);
+});
+
+test('an unknown backend falls back to uncalibrated counts', () => {
+  const estimate = requestTokens({ messages: [{ role: 'user', content: 'hello' }] }, 'mystery');
+  // hidden 为 null 表示还没实测过，页面据此提示「按 1:1 估算」而不是「没有固定前缀」。
+  assert.deepEqual(estimate.scale, { hidden: null, messages: 1, tools: 1 });
+  assert.deepEqual(estimate.units, { 'messages[0].content': 1 });
+  assert.equal(estimate.estimated, 1);
+  assert.equal(requestTokens({}, null).scale.hidden, null);
+  assert.deepEqual(requestTokens({}, null).units, {});
+});
+
+test('the backend is read from the response, not from the routed model name', () => {
+  const streamed = [
+    `data: ${JSON.stringify({ model: 'deepseek-flash', choices: [{ index: 0, delta: {} }] })}`,
+    `data: ${JSON.stringify({ model: 'gpt-6.1-terra', choices: [{ index: 0, delta: {} }] })}`,
+    `data: ${JSON.stringify({ model: 'gpt-6.1-terra', choices: [{ index: 0, delta: {} }] })}`,
+    'data: [DONE]',
+    '',
+  ].join('\n\n');
+  assert.equal(responseModel(streamed, true), 'gpt-6.1-terra');
+  assert.equal(
+    responseModel(JSON.stringify({ model: 'z-ai/glm-5.3-flash' }), false),
+    'z-ai/glm-5.3-flash',
+  );
+  assert.equal(responseModel('not json', false), null);
+  assert.equal(responseModel('data: {broken\n\n', true), null);
+  // A stored model wins; old records are re-read from the raw response.
+  assert.equal(backendOf({ response: { model: 'deepseek-flash', raw: '' } }), 'deepseek-flash');
+  assert.equal(
+    backendOf({ request: { stream: true }, response: { model: null, raw: streamed } }),
+    'gpt-6.1-terra',
+  );
+});

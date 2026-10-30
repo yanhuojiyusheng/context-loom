@@ -10,10 +10,13 @@ export function decodeResponse(raw: string, streaming: boolean) {
   let parseError = false;
   let upstreamError: string | null = null;
   let usage: unknown = null;
+  // 请求里的 model 只是路由名，真实后端只出现在响应里，落盘后才能按后端校准 token 估算。
+  let model: string | null = null;
   const choices = new Map<number, Record<string, unknown>>();
   const tools = new Map<number, Map<number, Record<string, unknown>>>();
   const consume = (value: unknown) => {
     const chunk = object(value);
+    if (model === null && typeof chunk.model === 'string' && chunk.model) model = chunk.model;
     if (chunk.error != null) {
       const message = object(chunk.error).message;
       upstreamError ??= `Upstream error: ${
@@ -108,5 +111,6 @@ export function decodeResponse(raw: string, streaming: boolean) {
     parseError,
     upstreamError,
     usage,
+    model,
   };
 }

@@ -510,6 +510,26 @@ details pre {
 .block-description {
   font-size: 12px;
 }
+.block-share {
+  float: right;
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.block-share:empty {
+  display: none;
+}
+.block-tokens {
+  margin-left: 0.5em;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.block-tokens:empty {
+  display: none;
+}
 .block-preview {
   display: block;
   margin-top: 6px;
