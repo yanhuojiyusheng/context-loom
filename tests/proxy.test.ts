@@ -19,6 +19,20 @@ async function close(server: Server) {
     server.close((error) => (error ? reject(error) : resolve())),
   );
 }
+type RecordDetail = {
+  error: string | null;
+  response: { complete: boolean; raw: string; messages: Array<{ content?: string }> };
+};
+// 记录在响应结束后才落盘，这里轮询列表直到它出现，再取详情。
+async function latestRecord(base: string): Promise<RecordDetail> {
+  for (let i = 0; i < 100; i++) {
+    const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{ id: string }>;
+    if (list[0])
+      return (await (await fetch(`${base}/api/requests/${list[0].id}`)).json()) as RecordDetail;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('no record was saved');
+}
 
 test('streams upstream bytes and persists request plus latest response without credentials', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
@@ -355,4 +369,95 @@ test('reconstructs split tool calls and marks a stream without DONE as incomplet
     { id: 'call_1', type: 'function', function: { name: 'read', arguments: '{"path":"a"}' } },
   ]);
   assert.equal(decodeResponse(`${raw}data: [DONE]\n\n`, true).complete, true);
+});
+
+// pi 收到 [DONE] 就挂断，而本地网关在 [DONE] 之后还开着连接；这种「客户端先关」不是中断。
+test('a client hanging up after the terminal chunk still records a complete response', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"你好"}}]}\n\n');
+    res.write(
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+    // 故意不 end：模拟上游在 [DONE] 之后继续保持连接。
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  const base = await listen(loom);
+  try {
+    const controller = new AbortController();
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'test',
+          messages: [{ role: 'user', content: '你好' }],
+          stream: true,
+        }),
+        signal: controller.signal,
+      },
+    );
+    const reader = response.body?.getReader();
+    assert(reader);
+    let text = '';
+    while (!text.includes('[DONE]')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value);
+    }
+    controller.abort();
+    const record = await latestRecord(base);
+    assert.equal(record.error, null);
+    assert.equal(record.response.complete, true);
+    assert.equal(record.response.messages[0]?.content, '你好');
+  } finally {
+    await close(upstream);
+    await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a client hanging up mid-stream still records an interrupted response', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{"content":"前半"}}]}\n\n');
+    // 不再发送 finish_reason 与 [DONE]：请求确实被打断。
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  const base = await listen(loom);
+  try {
+    const controller = new AbortController();
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'test',
+          messages: [{ role: 'user', content: '你好' }],
+          stream: true,
+        }),
+        signal: controller.signal,
+      },
+    );
+    const reader = response.body?.getReader();
+    assert(reader);
+    await reader.read();
+    controller.abort();
+    const record = await latestRecord(base);
+    assert.equal(record.error, 'Client disconnected');
+    assert.equal(record.response.complete, false);
+    assert.match(record.response.raw, /前半/);
+  } finally {
+    await close(upstream);
+    await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

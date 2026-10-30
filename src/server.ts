@@ -270,12 +270,14 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
       const captured: Buffer[] = [];
       let capturedBytes = 0;
       let truncated = false;
+      const capturedText = () => Buffer.concat(captured).toString('utf8');
       const finish = (error: string | null) => {
         if (finished) return;
         finished = true;
+        const raw = capturedText();
         record.response = {
-          raw: Buffer.concat(captured).toString('utf8'),
-          ...decodeResponse(Buffer.concat(captured).toString('utf8'), payload.stream === true),
+          raw,
+          ...decodeResponse(raw, payload.stream === true),
         };
         record.error =
           error ??
@@ -314,7 +316,13 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
       });
       res.on('close', () => {
         if (!res.writableFinished) {
-          finish('Client disconnected');
+          // pi 收到 [DONE] 后会立刻挂断，而上游可能还开着连接：流已经完整结束就不算中断，
+          // 否则每次正常回答都会被记成「客户端断开」。
+          finish(
+            decodeResponse(capturedText(), payload.stream === true).complete
+              ? null
+              : 'Client disconnected',
+          );
           incoming?.destroy();
           outgoing.destroy();
         }
