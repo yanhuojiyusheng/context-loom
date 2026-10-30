@@ -576,6 +576,42 @@ test('skills list shows named entries in order and retains the exact raw section
   assert.equal(body.children[0]?.textContent, skills);
 });
 
+test('collapsed content and tool headings toggle raw independently', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      request: {
+        messages: [{ role: 'system', content: 'hello' }],
+        tools: [{ type: 'function', function: { name: 'read' } }],
+      },
+    }),
+  );
+  await settle();
+  const system = findClass(element('content'), 'block-system');
+  const tool = findClass(element('content'), 'tool-item');
+  assert(system && tool);
+  const event = { preventDefault() {}, stopPropagation() {} };
+  for (const item of [system, tool]) {
+    assert.equal(item.open, false);
+    const summary = item.children[0];
+    assert(summary);
+    const listener = summary.listeners.get('dblclick')?.[0] as unknown as (e: typeof event) => void;
+    assert(listener);
+    listener(event);
+    assert.equal(item.dataset.view, 'raw');
+    assert.equal(item.open, true);
+    item.open = false;
+    for (const callback of item.listeners.get('toggle') ?? []) callback();
+    assert.equal(item.dataset.view, 'rendered');
+    listener(event);
+    assert.equal(item.dataset.view, 'raw');
+    listener(event);
+    assert.equal(item.dataset.view, 'rendered');
+  }
+});
+
 test('system sections distinguish Skills, MCP and plugin messages without losing order or text', async () => {
   const { element, pending } = await page();
   const prompt =

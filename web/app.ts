@@ -282,12 +282,19 @@ function skillsContent(text: string, path?: string): HTMLElement | null {
     };
     const toggle = () => {
       raw = !raw;
-      item.open = true;
       render();
     };
+    // A collapsed block shows no content, so the dashed "raw" border would claim a state the page
+    // cannot show. Closing the block returns it to the rendered view.
+    item.addEventListener('toggle', () => {
+      if (item.open || !raw) return;
+      raw = false;
+      render();
+    });
     item.addEventListener('dblclick', (event) => {
       event.stopPropagation();
       event.preventDefault();
+      item.open = true;
       toggle();
     });
     body.addEventListener('keydown', (event) => {
@@ -351,6 +358,19 @@ function block(
     raw = !raw;
     renderBody();
   };
+  // Closing the block hides the content, so the dashed raw border must not survive it.
+  box.addEventListener('toggle', () => {
+    if (box.open || !raw) return;
+    raw = false;
+    renderBody();
+  });
+  summary.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    // 折叠状态下双击标题：展开并切到原文，否则只能看到虚线边框却没有内容。
+    box.open = true;
+    toggle();
+  });
   body.addEventListener('dblclick', toggle);
   body.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && event.target === body) {
@@ -418,6 +438,18 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
     raw = !raw;
     renderBody();
   };
+  // Closing the block hides the content, so the dashed raw border must not survive it.
+  item.addEventListener('toggle', () => {
+    if (item.open || !raw) return;
+    raw = false;
+    renderBody();
+  });
+  summary.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    item.open = true;
+    toggle();
+  });
   body.addEventListener('dblclick', toggle);
   body.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && event.target === body) {
