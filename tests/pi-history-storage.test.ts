@@ -91,7 +91,9 @@ test('version 2 upgrade preserves pi history and creates a version 2 backup', ()
     });
     storage.close();
     const old = new DatabaseSync(path);
-    old.exec('ALTER TABLE pi_generations DROP COLUMN checkpoint; PRAGMA user_version = 2');
+    old.exec(
+      'DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; PRAGMA user_version = 2',
+    );
     old.close();
     storage = new Storage(path);
     assert.equal(storage.getPiProgress(source.id, 0), 10);
@@ -117,7 +119,7 @@ test('version 1 upgrade backs up and retains captured requests', () => {
     storage.close();
     const db = new DatabaseSync(path);
     db.exec(
-      'DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
+      'DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
     );
     db.close();
     storage = new Storage(path);
@@ -131,6 +133,20 @@ test('version 1 upgrade backs up and retains captured requests', () => {
     check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('existing sources without a recorded root identity are not silently trusted', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    assert.equal(storage.bindPiRoot(source.root, 'new-root'), false);
+    assert.equal(storage.listPiSources()[0]?.status, source.status);
+    assert.equal(storage.bindPiRoot('/another-root', 'first'), true);
+    assert.equal(storage.bindPiRoot('/another-root', 'first'), true);
+    assert.equal(storage.bindPiRoot('/another-root', 'replacement'), false);
+  } finally {
+    storage.close();
   }
 });
 

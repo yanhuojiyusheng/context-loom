@@ -26,6 +26,7 @@ const count = (db: DatabaseSync) => Number(db.prepare('SELECT count(*) AS n FROM
 // Remove the tables introduced in version 2 so the fixture has the actual legacy schema.
 function makeLegacy(db: DatabaseSync, version: 0 | 1 = 0) {
   db.exec(`
+    DROP TABLE pi_roots;
     DROP TABLE pi_entries;
     DROP TABLE pi_generations;
     DROP TABLE pi_sources;
@@ -169,7 +170,7 @@ test('版本 1 升级前备份并保留记录', () => {
     );
     backup.close();
     const current = new DatabaseSync(path);
-    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 3);
+    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 4);
     assert.equal(
       current.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
       1,

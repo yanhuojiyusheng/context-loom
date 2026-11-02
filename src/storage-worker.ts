@@ -35,6 +35,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'delete':
         result = storage.delete(args[0] as string);
         break;
+      case 'bindPiRoot':
+        result = storage.bindPiRoot(...(args as Parameters<Storage['bindPiRoot']>));
+        break;
       case 'putPiSource':
         result = storage.putPiSource(...(args as Parameters<Storage['putPiSource']>));
         break;

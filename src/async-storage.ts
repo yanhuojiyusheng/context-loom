@@ -80,6 +80,9 @@ export class AsyncStorage {
   delete(id: string): Promise<boolean> {
     return this.call('delete', id);
   }
+  bindPiRoot(...args: Parameters<Storage['bindPiRoot']>): Promise<boolean> {
+    return this.call('bindPiRoot', ...args);
+  }
   putPiSource(
     ...args: Parameters<Storage['putPiSource']>
   ): Promise<ReturnType<Storage['putPiSource']>> {

@@ -81,8 +81,8 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 3) throw new Error(`Unsupported database version ${version}`);
-        if (version === 2 && !memory) this.backup(path);
+        if (version > 4) throw new Error(`Unsupported database version ${version}`);
+        if ((version === 2 || version === 3) && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();
@@ -138,6 +138,11 @@ export class Storage {
         if (version < 3) {
           this.db.exec(
             'ALTER TABLE pi_generations ADD COLUMN checkpoint TEXT; PRAGMA user_version = 3',
+          );
+        }
+        if (version < 4) {
+          this.db.exec(
+            'CREATE TABLE pi_roots (path TEXT PRIMARY KEY, identity TEXT NOT NULL); PRAGMA user_version = 4',
           );
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
@@ -451,6 +456,18 @@ export class Storage {
         )
         .run().changes,
     );
+  }
+
+  bindPiRoot(path: string, identity: string): boolean {
+    return this.transaction(() => {
+      const existing = this.db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(path);
+      if (existing) return existing.identity === identity;
+      // Existing sources with no root identity cannot safely establish a new baseline.
+      if (this.db.prepare('SELECT 1 FROM pi_sources WHERE root = ? LIMIT 1').get(path))
+        return false;
+      this.db.prepare('INSERT INTO pi_roots (path, identity) VALUES (?, ?)').run(path, identity);
+      return true;
+    });
   }
 
   putPiSource(source: PiSource): void {
