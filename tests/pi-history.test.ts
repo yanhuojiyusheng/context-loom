@@ -5,6 +5,27 @@ import { PiHistoryParser, parsePiHistory, projectPiBranch } from '../src/pi-hist
 const jsonl = (...items: unknown[]) =>
   Buffer.from(`${items.map((item) => JSON.stringify(item)).join('\n')}\n`);
 
+test('raw-only streaming leaves duplicate validation and legacy conversion to storage and projection', () => {
+  const parser = new PiHistoryParser(undefined, { rawOnly: true });
+  parser.push(
+    jsonl({ type: 'session', id: 's', version: 3 }, { type: 'future', id: 'a', parentId: null }),
+  );
+  parser.drain();
+  assert.equal(parser.push(jsonl({ type: 'future', id: 'a', parentId: null }))[0]?.id, 'a');
+  assert.deepEqual(parser.finish().diagnostics, []);
+  parser.drain();
+  parser.push(Buffer.from('{invalid}\n'));
+  assert.equal(parser.finish().diagnostics[0]?.code, 'invalid-json');
+  const legacy = new PiHistoryParser(undefined, { rawOnly: true });
+  legacy.push(
+    jsonl({ type: 'session', id: 'old' }, { type: 'message', message: { role: 'user' } }),
+  );
+  legacy.drain();
+  const record = legacy.push(jsonl({ type: 'compaction', firstKeptEntryIndex: 1 }))[0];
+  assert.equal(record?.parentId, 'v1:2');
+  assert.deepEqual(record?.data, record?.raw);
+});
+
 test('parses complete records and leaves an incomplete UTF-8 tail uncommitted', () => {
   const content = Buffer.concat([
     jsonl(

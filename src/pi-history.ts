@@ -56,11 +56,18 @@ export class PiHistoryParser {
   private readonly diagnostics: PiHistoryDiagnostic[] = [];
   private committedBytes = 0;
   private halted = false;
+  private readonly rawOnly: boolean;
 
   /** Resume only after the caller verifies the stored prefix and complete-line boundary.
    * Duplicate IDs from that prefix must also be checked by the persistent store.
+   * rawOnly avoids retaining ID indexes; its caller must validate duplicates in storage
+   * and apply legacy conversions when projecting the persisted raw records.
    */
-  constructor(checkpoint?: { header: PiRecord; offset: number; line: number }) {
+  constructor(
+    checkpoint?: { header: PiRecord; offset: number; line: number },
+    options: { rawOnly?: boolean } = {},
+  ) {
+    this.rawOnly = options.rawOnly ?? false;
     if (!checkpoint) return;
     const { header, offset, line } = checkpoint;
     if (
@@ -198,7 +205,7 @@ export class PiHistoryParser {
       this.halted = true;
       return false;
     }
-    if (this.seen.has(id)) {
+    if (!this.rawOnly && this.seen.has(id)) {
       this.diagnostics.push({
         code: 'duplicate-id',
         line: this.line,
@@ -210,6 +217,7 @@ export class PiHistoryParser {
     }
     const data = { ...record };
     if (
+      !this.rawOnly &&
       this.migrateHookMessages &&
       record.type === 'message' &&
       isRecord(record.message) &&
@@ -218,6 +226,7 @@ export class PiHistoryParser {
       data.message = { ...record.message, role: 'custom' };
     }
     if (
+      !this.rawOnly &&
       this.legacy &&
       record.type === 'compaction' &&
       typeof record.firstKeptEntryIndex === 'number'
@@ -234,8 +243,10 @@ export class PiHistoryParser {
       raw: record,
       data,
     });
-    this.seen.add(id);
-    if (this.legacy) this.legacyIds.push(id);
+    if (!this.rawOnly) {
+      this.seen.add(id);
+      if (this.legacy) this.legacyIds.push(id);
+    }
     this.previous = id;
     this.committedBytes += bytes;
     return true;
