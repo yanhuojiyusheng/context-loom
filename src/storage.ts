@@ -21,6 +21,43 @@ export type Completion = {
   error?: string | null;
   summary?: Record<string, unknown>;
 };
+export type PiSource = {
+  id: string;
+  sessionId: string;
+  path: string;
+  root: string;
+  identity: string;
+  status: string;
+};
+export type PiEntry = {
+  id: string;
+  parentId: string | null;
+  type: string;
+  timestamp: string | null;
+  offset: number;
+  raw: unknown;
+};
+export type PiCheckpoint = { hash: string };
+export type PiGeneration = {
+  generation: number;
+  offset: number;
+  checkpoint: PiCheckpoint | null;
+  active: boolean;
+};
+export type PiBatch = {
+  sourceId: string;
+  generation: number;
+  expectedOffset: number;
+  offset: number;
+  entries: PiEntry[];
+  checkpoint?: PiCheckpoint;
+};
+export type PiSyncState = {
+  phase: string;
+  completed: number;
+  failed: number;
+  error: string | null;
+};
 type Row = Record<string, unknown>;
 type SnapshotEntry = [string, 'value', unknown] | [string, 'refs', number[]];
 
@@ -44,10 +81,12 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 1) throw new Error(`Unsupported database version ${version}`);
+        if (version > 3) throw new Error(`Unsupported database version ${version}`);
+        if (version === 2 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();
+          if (!memory) this.backup(path);
         }
         if (version === 0) {
           const empty =
@@ -78,6 +117,28 @@ export class Storage {
         unit_id INTEGER NOT NULL REFERENCES units(id), PRIMARY KEY(record_id, unit_id)
       );`);
           this.db.exec('PRAGMA user_version = 1');
+        }
+        if (version < 2) {
+          this.db.exec(`
+            CREATE TABLE pi_sources (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL,
+              root TEXT NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL, active_generation INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
+              generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_id, generation));
+            CREATE TABLE pi_entries (source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
+              parent_id TEXT, type TEXT NOT NULL, timestamp TEXT, offset INTEGER NOT NULL, raw TEXT NOT NULL,
+              PRIMARY KEY(source_id, generation, id), UNIQUE(source_id, generation, offset),
+              FOREIGN KEY(source_id, generation) REFERENCES pi_generations(source_id, generation) ON DELETE CASCADE);
+            CREATE TABLE pi_hidden (session_id TEXT PRIMARY KEY, source_id TEXT, generation INTEGER,
+              baseline_offset INTEGER, baseline_identity TEXT);
+            CREATE TABLE pi_sync_state (id INTEGER PRIMARY KEY CHECK(id = 1), phase TEXT NOT NULL,
+              completed INTEGER NOT NULL, failed INTEGER NOT NULL, error TEXT);
+            PRAGMA user_version = 2;
+          `);
+        }
+        if (version < 3) {
+          this.db.exec(
+            'ALTER TABLE pi_generations ADD COLUMN checkpoint TEXT; PRAGMA user_version = 3',
+          );
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
       });
@@ -284,6 +345,13 @@ export class Storage {
 
   create(input: CreateRecord): void {
     this.transaction(() => {
+      if (
+        input.sessionId &&
+        this.db
+          .prepare("SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
+          .get(input.sessionId)
+      )
+        throw new Error('Pi session was cleaned');
       const refs = new Set<number>();
       // A separate prefix prevents a session identifier from colliding with an anonymous request.
       const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
@@ -383,6 +451,338 @@ export class Storage {
         )
         .run().changes,
     );
+  }
+
+  putPiSource(source: PiSource): void {
+    this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT session_id, identity, status FROM pi_sources WHERE id = ?')
+        .get(source.id);
+      if (
+        existing &&
+        (existing.session_id !== source.sessionId || existing.identity !== source.identity)
+      )
+        throw new Error('Pi source identity mismatch');
+      if (existing?.status === 'cleaned') throw new Error('Pi source was cleaned');
+      this.db
+        .prepare(`INSERT INTO pi_sources (id, session_id, path, root, identity, status) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET path=excluded.path, root=excluded.root, status=excluded.status`)
+        .run(source.id, source.sessionId, source.path, source.root, source.identity, source.status);
+      this.db
+        .prepare('INSERT OR IGNORE INTO pi_generations (source_id, generation) VALUES (?, 0)')
+        .run(source.id);
+    });
+  }
+
+  listPiSources() {
+    return this.db
+      .prepare(`SELECT id, session_id AS sessionId, path, root, identity, status,
+      active_generation AS activeGeneration FROM pi_sources ORDER BY id`)
+      .all();
+  }
+
+  beginPiGeneration(sourceId: string): number {
+    return this.transaction(() => {
+      if (
+        !this.db
+          .prepare("SELECT id FROM pi_sources WHERE id = ? AND status <> 'cleaned'")
+          .get(sourceId)
+      )
+        throw new Error('Unknown pi source');
+      const row = this.db
+        .prepare(
+          'SELECT COALESCE(MAX(generation), -1) + 1 AS generation FROM pi_generations WHERE source_id = ?',
+        )
+        .get(sourceId);
+      const generation = Number(row?.generation);
+      this.db
+        .prepare('INSERT INTO pi_generations (source_id, generation) VALUES (?, ?)')
+        .run(sourceId, generation);
+      return generation;
+    });
+  }
+
+  getPiProgress(sourceId: string, generation: number) {
+    const row = this.db
+      .prepare('SELECT offset FROM pi_generations WHERE source_id = ? AND generation = ?')
+      .get(sourceId, generation);
+    return row ? Number(row.offset) : undefined;
+  }
+
+  getPiCheckpoint(sourceId: string, generation: number): PiCheckpoint | undefined {
+    const row = this.db
+      .prepare('SELECT checkpoint FROM pi_generations WHERE source_id = ? AND generation = ?')
+      .get(sourceId, generation);
+    return row?.checkpoint == null
+      ? undefined
+      : (JSON.parse(String(row.checkpoint)) as PiCheckpoint);
+  }
+
+  listPiGenerations(sourceId: string): PiGeneration[] {
+    return this.db
+      .prepare(`SELECT g.generation, g.offset, g.checkpoint,
+      g.generation = s.active_generation AS active FROM pi_generations g
+      JOIN pi_sources s ON s.id = g.source_id WHERE g.source_id = ? ORDER BY g.generation`)
+      .all(sourceId)
+      .map((row) => ({
+        generation: Number(row.generation),
+        offset: Number(row.offset),
+        checkpoint:
+          row.checkpoint === null ? null : (JSON.parse(String(row.checkpoint)) as PiCheckpoint),
+        active: Boolean(row.active),
+      }));
+  }
+
+  commitPiBatch(batch: PiBatch): void {
+    this.transaction(() => {
+      if (
+        !Number.isSafeInteger(batch.expectedOffset) ||
+        !Number.isSafeInteger(batch.offset) ||
+        batch.expectedOffset < 0 ||
+        batch.offset < batch.expectedOffset
+      )
+        throw new Error('Invalid pi progress');
+      if (this.getPiProgress(batch.sourceId, batch.generation) !== batch.expectedOffset)
+        throw new Error('Pi progress mismatch');
+      const insert = this.db.prepare(
+        'INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      let previous = batch.expectedOffset - 1;
+      for (const entry of batch.entries) {
+        if (
+          !Number.isSafeInteger(entry.offset) ||
+          entry.offset < batch.expectedOffset ||
+          entry.offset <= previous ||
+          entry.offset >= batch.offset
+        )
+          throw new Error('Invalid pi entry offset');
+        const raw = JSON.stringify(entry.raw);
+        if (raw === undefined) throw new TypeError('Pi entry must be JSON serializable');
+        insert.run(
+          batch.sourceId,
+          batch.generation,
+          entry.id,
+          entry.parentId,
+          entry.type,
+          entry.timestamp,
+          entry.offset,
+          raw,
+        );
+        previous = entry.offset;
+      }
+      if (
+        batch.checkpoint !== undefined &&
+        (typeof batch.checkpoint.hash !== 'string' || !batch.checkpoint.hash)
+      )
+        throw new Error('Invalid pi checkpoint');
+      this.db
+        .prepare(
+          'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',
+        )
+        .run(
+          batch.offset,
+          batch.checkpoint === undefined ? null : JSON.stringify(batch.checkpoint),
+          batch.sourceId,
+          batch.generation,
+        );
+    });
+  }
+
+  activatePiGeneration(sourceId: string, generation: number): void {
+    this.transaction(() => {
+      if (this.getPiProgress(sourceId, generation) === undefined)
+        throw new Error('Unknown pi generation');
+      this.db
+        .prepare('UPDATE pi_sources SET active_generation = ? WHERE id = ?')
+        .run(generation, sourceId);
+    });
+  }
+
+  discardPiGeneration(sourceId: string, generation: number): void {
+    this.transaction(() => {
+      const source = this.db
+        .prepare('SELECT active_generation FROM pi_sources WHERE id = ?')
+        .get(sourceId);
+      if (!source || Number(source.active_generation) === generation)
+        throw new Error('Cannot discard active pi generation');
+      this.db
+        .prepare('DELETE FROM pi_generations WHERE source_id = ? AND generation = ?')
+        .run(sourceId, generation);
+    });
+  }
+
+  listPiEntries(sourceId: string) {
+    return this.db
+      .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.raw
+      FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
+      WHERE e.source_id = ? ORDER BY e.offset`)
+      .all(sourceId)
+      .map((row) => ({
+        id: String(row.id),
+        parentId: row.parentId as string | null,
+        type: String(row.type),
+        timestamp: row.timestamp as string | null,
+        offset: Number(row.offset),
+        raw: JSON.parse(String(row.raw)) as unknown,
+      }));
+  }
+
+  hidePiSession(
+    sessionId: string,
+    baseline?: { sourceId: string; generation: number; offset: number; identity: string },
+  ): void {
+    if (baseline) {
+      const source = this.db
+        .prepare('SELECT session_id, identity, active_generation FROM pi_sources WHERE id = ?')
+        .get(baseline.sourceId);
+      const progress = this.getPiProgress(baseline.sourceId, baseline.generation);
+      if (
+        !source ||
+        source.session_id !== sessionId ||
+        source.identity !== baseline.identity ||
+        Number(source.active_generation) !== baseline.generation ||
+        progress === undefined ||
+        !Number.isSafeInteger(baseline.offset) ||
+        baseline.offset < progress
+      )
+        throw new Error('Invalid pi hide baseline');
+    }
+    this.db
+      .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET source_id=excluded.source_id, generation=excluded.generation,
+      baseline_offset=excluded.baseline_offset, baseline_identity=excluded.baseline_identity`)
+      .run(
+        sessionId,
+        baseline?.sourceId ?? null,
+        baseline?.generation ?? null,
+        baseline?.offset ?? null,
+        baseline?.identity ?? null,
+      );
+  }
+
+  listHiddenPiSessions() {
+    return this.db
+      .prepare(
+        'SELECT session_id AS sessionId, source_id AS sourceId, generation, baseline_offset AS baselineOffset, baseline_identity AS baselineIdentity FROM pi_hidden ORDER BY session_id',
+      )
+      .all();
+  }
+
+  restorePiSession(sessionId: string): boolean {
+    return (
+      Number(this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId).changes) >
+      0
+    );
+  }
+
+  restorePiSessionForActivity(
+    sessionId: string,
+    sourceId: string,
+    generation: number,
+    identity: string,
+    offset: number,
+  ): boolean {
+    return (
+      Number(
+        this.db
+          .prepare(`DELETE FROM pi_hidden WHERE session_id = ? AND source_id = ? AND generation = ?
+      AND baseline_identity = ? AND baseline_offset IS NOT NULL AND baseline_offset <= ?
+      AND EXISTS (SELECT 1 FROM pi_sources WHERE id = ? AND session_id = ? AND identity = ? AND active_generation = ? AND status = 'available')
+      AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id) = 1
+      AND EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset = ?
+        AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))`)
+          .run(
+            sessionId,
+            sourceId,
+            generation,
+            identity,
+            offset,
+            sourceId,
+            sessionId,
+            identity,
+            generation,
+            sourceId,
+            generation,
+            offset,
+          ).changes,
+      ) > 0
+    );
+  }
+
+  /** Caller must revalidate the filesystem and exclude pending request creation before invoking. */
+  cleanupMissingPiSource(sourceId: string, identity: string, generation: number): boolean {
+    return this.transaction(() => {
+      const source = this.db
+        .prepare(
+          'SELECT session_id, identity, status, active_generation FROM pi_sources WHERE id = ?',
+        )
+        .get(sourceId);
+      if (
+        !source ||
+        source.identity !== identity ||
+        source.status !== 'missing' ||
+        Number(source.active_generation) !== generation
+      )
+        return false;
+      const sessionId = String(source.session_id);
+      if (
+        Number(
+          this.db
+            .prepare('SELECT COUNT(*) AS n FROM pi_sources WHERE session_id = ?')
+            .get(sessionId)?.n,
+        ) !== 1
+      )
+        return false;
+      if (
+        this.db
+          .prepare("SELECT 1 FROM records WHERE session_id = ? AND status = 'in_progress'")
+          .get(sessionId)
+      )
+        throw new Error('Pi session has requests in progress');
+      const units = this.db
+        .prepare(
+          'SELECT DISTINCT refs.unit_id FROM refs JOIN records ON records.id = refs.record_id WHERE records.session_id = ?',
+        )
+        .all(sessionId);
+      this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
+      const cleanup = this.db.prepare(
+        'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
+      );
+      for (const unit of units) cleanup.run(unit.unit_id as number);
+      this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
+      this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
+      this.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);
+      return true;
+    });
+  }
+
+  /** Only after a fresh discovery and draining work submitted before cleanup. */
+  rebindCleanedPiSource(sourceId: string, identity: string): boolean {
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          "UPDATE pi_sources SET status = 'available', active_generation = 0 WHERE id = ? AND identity = ? AND status = 'cleaned'",
+        )
+        .run(sourceId, identity);
+      if (Number(result.changes) === 0) return false;
+      this.db
+        .prepare('INSERT INTO pi_generations (source_id, generation) VALUES (?, 0)')
+        .run(sourceId);
+      return true;
+    });
+  }
+
+  setPiSyncState(state: PiSyncState): void {
+    this.db
+      .prepare(`INSERT INTO pi_sync_state (id, phase, completed, failed, error) VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, completed=excluded.completed, failed=excluded.failed, error=excluded.error`)
+      .run(state.phase, state.completed, state.failed, state.error);
+  }
+
+  getPiSyncState() {
+    return this.db
+      .prepare('SELECT phase, completed, failed, error FROM pi_sync_state WHERE id = 1')
+      .get();
   }
 
   close(): void {

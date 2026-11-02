@@ -80,6 +80,96 @@ export class AsyncStorage {
   delete(id: string): Promise<boolean> {
     return this.call('delete', id);
   }
+  putPiSource(
+    ...args: Parameters<Storage['putPiSource']>
+  ): Promise<ReturnType<Storage['putPiSource']>> {
+    return this.call('putPiSource', ...args);
+  }
+  listPiSources(
+    ...args: Parameters<Storage['listPiSources']>
+  ): Promise<ReturnType<Storage['listPiSources']>> {
+    return this.call('listPiSources', ...args);
+  }
+  beginPiGeneration(
+    ...args: Parameters<Storage['beginPiGeneration']>
+  ): Promise<ReturnType<Storage['beginPiGeneration']>> {
+    return this.call('beginPiGeneration', ...args);
+  }
+  getPiProgress(
+    ...args: Parameters<Storage['getPiProgress']>
+  ): Promise<ReturnType<Storage['getPiProgress']>> {
+    return this.call('getPiProgress', ...args);
+  }
+  getPiCheckpoint(
+    ...args: Parameters<Storage['getPiCheckpoint']>
+  ): Promise<ReturnType<Storage['getPiCheckpoint']>> {
+    return this.call('getPiCheckpoint', ...args);
+  }
+  listPiGenerations(
+    ...args: Parameters<Storage['listPiGenerations']>
+  ): Promise<ReturnType<Storage['listPiGenerations']>> {
+    return this.call('listPiGenerations', ...args);
+  }
+  commitPiBatch(
+    ...args: Parameters<Storage['commitPiBatch']>
+  ): Promise<ReturnType<Storage['commitPiBatch']>> {
+    return this.call('commitPiBatch', ...args);
+  }
+  activatePiGeneration(
+    ...args: Parameters<Storage['activatePiGeneration']>
+  ): Promise<ReturnType<Storage['activatePiGeneration']>> {
+    return this.call('activatePiGeneration', ...args);
+  }
+  discardPiGeneration(
+    ...args: Parameters<Storage['discardPiGeneration']>
+  ): Promise<ReturnType<Storage['discardPiGeneration']>> {
+    return this.call('discardPiGeneration', ...args);
+  }
+  listPiEntries(
+    ...args: Parameters<Storage['listPiEntries']>
+  ): Promise<ReturnType<Storage['listPiEntries']>> {
+    return this.call('listPiEntries', ...args);
+  }
+  hidePiSession(
+    ...args: Parameters<Storage['hidePiSession']>
+  ): Promise<ReturnType<Storage['hidePiSession']>> {
+    return this.call('hidePiSession', ...args);
+  }
+  listHiddenPiSessions(
+    ...args: Parameters<Storage['listHiddenPiSessions']>
+  ): Promise<ReturnType<Storage['listHiddenPiSessions']>> {
+    return this.call('listHiddenPiSessions', ...args);
+  }
+  restorePiSession(
+    ...args: Parameters<Storage['restorePiSession']>
+  ): Promise<ReturnType<Storage['restorePiSession']>> {
+    return this.call('restorePiSession', ...args);
+  }
+  restorePiSessionForActivity(
+    ...args: Parameters<Storage['restorePiSessionForActivity']>
+  ): Promise<ReturnType<Storage['restorePiSessionForActivity']>> {
+    return this.call('restorePiSessionForActivity', ...args);
+  }
+  cleanupMissingPiSource(
+    ...args: Parameters<Storage['cleanupMissingPiSource']>
+  ): Promise<ReturnType<Storage['cleanupMissingPiSource']>> {
+    return this.call('cleanupMissingPiSource', ...args);
+  }
+  rebindCleanedPiSource(
+    ...args: Parameters<Storage['rebindCleanedPiSource']>
+  ): Promise<ReturnType<Storage['rebindCleanedPiSource']>> {
+    return this.call('rebindCleanedPiSource', ...args);
+  }
+  setPiSyncState(
+    ...args: Parameters<Storage['setPiSyncState']>
+  ): Promise<ReturnType<Storage['setPiSyncState']>> {
+    return this.call('setPiSyncState', ...args);
+  }
+  getPiSyncState(
+    ...args: Parameters<Storage['getPiSyncState']>
+  ): Promise<ReturnType<Storage['getPiSyncState']>> {
+    return this.call('getPiSyncState', ...args);
+  }
   async close(): Promise<void> {
     try {
       await this.ready.catch(() => {});

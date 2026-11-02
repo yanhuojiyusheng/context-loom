@@ -35,6 +35,72 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'delete':
         result = storage.delete(args[0] as string);
         break;
+      case 'putPiSource':
+        result = storage.putPiSource(...(args as Parameters<Storage['putPiSource']>));
+        break;
+      case 'listPiSources':
+        result = storage.listPiSources(...(args as Parameters<Storage['listPiSources']>));
+        break;
+      case 'beginPiGeneration':
+        result = storage.beginPiGeneration(...(args as Parameters<Storage['beginPiGeneration']>));
+        break;
+      case 'getPiProgress':
+        result = storage.getPiProgress(...(args as Parameters<Storage['getPiProgress']>));
+        break;
+      case 'getPiCheckpoint':
+        result = storage.getPiCheckpoint(...(args as Parameters<Storage['getPiCheckpoint']>));
+        break;
+      case 'listPiGenerations':
+        result = storage.listPiGenerations(...(args as Parameters<Storage['listPiGenerations']>));
+        break;
+      case 'commitPiBatch':
+        result = storage.commitPiBatch(...(args as Parameters<Storage['commitPiBatch']>));
+        break;
+      case 'activatePiGeneration':
+        result = storage.activatePiGeneration(
+          ...(args as Parameters<Storage['activatePiGeneration']>),
+        );
+        break;
+      case 'discardPiGeneration':
+        result = storage.discardPiGeneration(
+          ...(args as Parameters<Storage['discardPiGeneration']>),
+        );
+        break;
+      case 'listPiEntries':
+        result = storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));
+        break;
+      case 'hidePiSession':
+        result = storage.hidePiSession(...(args as Parameters<Storage['hidePiSession']>));
+        break;
+      case 'listHiddenPiSessions':
+        result = storage.listHiddenPiSessions(
+          ...(args as Parameters<Storage['listHiddenPiSessions']>),
+        );
+        break;
+      case 'restorePiSession':
+        result = storage.restorePiSession(...(args as Parameters<Storage['restorePiSession']>));
+        break;
+      case 'restorePiSessionForActivity':
+        result = storage.restorePiSessionForActivity(
+          ...(args as Parameters<Storage['restorePiSessionForActivity']>),
+        );
+        break;
+      case 'cleanupMissingPiSource':
+        result = storage.cleanupMissingPiSource(
+          ...(args as Parameters<Storage['cleanupMissingPiSource']>),
+        );
+        break;
+      case 'rebindCleanedPiSource':
+        result = storage.rebindCleanedPiSource(
+          ...(args as Parameters<Storage['rebindCleanedPiSource']>),
+        );
+        break;
+      case 'setPiSyncState':
+        result = storage.setPiSyncState(...(args as Parameters<Storage['setPiSyncState']>));
+        break;
+      case 'getPiSyncState':
+        result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
+        break;
       case 'close':
         storage.close();
         port.postMessage({ id });

@@ -23,6 +23,18 @@ function fixture(fn: (storage: Storage, db: DatabaseSync) => void) {
 }
 const count = (db: DatabaseSync) => Number(db.prepare('SELECT count(*) AS n FROM units').get()?.n);
 
+// Remove the tables introduced in version 2 so the fixture has the actual legacy schema.
+function makeLegacy(db: DatabaseSync, version: 0 | 1 = 0) {
+  db.exec(`
+    DROP TABLE pi_entries;
+    DROP TABLE pi_generations;
+    DROP TABLE pi_sources;
+    DROP TABLE pi_hidden;
+    DROP TABLE pi_sync_state;
+    PRAGMA user_version = ${version};
+  `);
+}
+
 test('保存并还原进行中请求及完成的响应', () =>
   fixture((storage) => {
     const request = {
@@ -112,7 +124,7 @@ test('旧版本数据库升级前备份数据并设置私有权限', () => {
     initial.create({ id: 'old', createdAt: '1', request: { messages: ['saved'] } });
     initial.close();
     const legacy = new DatabaseSync(path);
-    legacy.exec('PRAGMA user_version = 0');
+    makeLegacy(legacy);
     legacy.close();
     const upgraded = new Storage(path);
     assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
@@ -127,6 +139,42 @@ test('旧版本数据库升级前备份数据并设置私有权限', () => {
     assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 0);
     assert.equal(backup.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
     backup.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('版本 1 升级前备份并保留记录', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-v1-'));
+  const path = join(dir, 'test.db');
+  try {
+    const initial = new Storage(path);
+    initial.create({ id: 'old', createdAt: '1', request: { messages: ['saved'] } });
+    initial.close();
+    const legacy = new DatabaseSync(path);
+    makeLegacy(legacy, 1);
+    legacy.close();
+
+    const upgraded = new Storage(path);
+    assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
+    upgraded.close();
+    const backupName = readdirSync(dir).find((name) => name.startsWith('test.db.backup-'));
+    assert.ok(backupName);
+    const backup = new DatabaseSync(join(dir, backupName));
+    assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 1);
+    assert.equal(backup.prepare('SELECT id FROM records').get()?.id, 'old');
+    assert.equal(
+      backup.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
+      0,
+    );
+    backup.close();
+    const current = new DatabaseSync(path);
+    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 3);
+    assert.equal(
+      current.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
+      1,
+    );
+    current.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -219,11 +267,10 @@ test('迁移失败时回滚原库并保留升级前备份', () => {
     storage.create({ id: 'old', createdAt: '1', request: { messages: ['safe'] } });
     storage.close();
     const db = new DatabaseSync(path);
-    db.exec(
-      'PRAGMA user_version = 0; DROP INDEX records_created; CREATE VIEW records_created AS SELECT 1',
-    );
+    makeLegacy(db);
+    db.exec('DROP INDEX records_created; CREATE VIEW records_created AS SELECT 1');
     db.close();
-    assert.throws(() => new Storage(path));
+    assert.throws(() => new Storage(path), /records_created/);
     const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
     assert.equal(backups.length, 1);
     const backupName = backups[0];
@@ -260,8 +307,8 @@ test('多个进程同时创建或升级数据库', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-concurrent-'));
   const path = join(dir, 'test.db');
   const module = pathToFileURL(join(process.cwd(), 'src/storage.ts')).href;
-  const run = () =>
-    Promise.all(
+  const run = async () => {
+    const results = await Promise.allSettled(
       Array.from(
         { length: 8 },
         () =>
@@ -277,14 +324,17 @@ test('多个进程同时创建或升级数据库', async () => {
               errors += chunk.toString();
             });
             child.on('error', reject);
-            child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(errors))));
+            child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(errors))));
           }),
       ),
     );
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
+  };
   try {
     await run();
     const db = new DatabaseSync(path);
-    db.exec('PRAGMA user_version = 0');
+    makeLegacy(db);
     db.close();
     await run();
     assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 1);
@@ -319,8 +369,9 @@ test('WAL 模式升级备份包含已提交数据', () => {
     const initial = new Storage(path);
     initial.close();
     const db = new DatabaseSync(path);
+    makeLegacy(db);
     db.exec(
-      "PRAGMA journal_mode = WAL; PRAGMA user_version = 0; INSERT INTO records(id, created_at, status, summary, request, forwarded_request) VALUES ('wal', '1', 'in_progress', '{}', '[]', '[]')",
+      "PRAGMA journal_mode = WAL; INSERT INTO records(id, created_at, status, summary, request, forwarded_request) VALUES ('wal', '1', 'in_progress', '{}', '[]', '[]')",
     );
     const upgraded = new Storage(path);
     assert.equal(upgraded.get('wal')?.id, 'wal');
