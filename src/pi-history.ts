@@ -1,0 +1,388 @@
+export type PiRecord = Record<string, unknown>;
+
+export interface PiHistoryEntry {
+  id: string;
+  parentId: string | null;
+  type: string;
+  line: number;
+  /** Byte offset of this entry's line in the source file. */
+  offset: number;
+  /** Original parsed object, including unknown fields. */
+  raw: PiRecord;
+  /** Effective data, including the in-memory v1 compaction conversion. */
+  data: PiRecord;
+}
+
+export interface PiHistoryDiagnostic {
+  code: string;
+  line?: number;
+  entryId?: string;
+  message: string;
+}
+
+export interface PiHistoryParseResult {
+  header: PiRecord | null;
+  entries: PiHistoryEntry[];
+  /** Bytes through the last valid complete line; retain the rest for retry. */
+  committedBytes: number;
+  diagnostics: PiHistoryDiagnostic[];
+}
+
+function isRecord(value: unknown): value is PiRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parse a snapshot from byte zero, without accessing or modifying the source file. */
+export function parsePiHistory(input: Uint8Array): PiHistoryParseResult {
+  const parser = new PiHistoryParser();
+  parser.push(input);
+  return parser.finish();
+}
+
+/**
+ * Incremental parser for history files that may exceed memory.
+ * `push` may be called with arbitrary chunk boundaries; only complete lines are consumed.
+ */
+export class PiHistoryParser {
+  private pending = Buffer.alloc(0);
+  private header: PiRecord | null = null;
+  private legacy = false;
+  private migrateHookMessages = false;
+  private line = 0;
+  private previous: string | null = null;
+  private readonly seen = new Set<string>();
+  private readonly entries: PiHistoryEntry[] = [];
+  private readonly diagnostics: PiHistoryDiagnostic[] = [];
+  private committedBytes = 0;
+  private halted = false;
+
+  /** Bytes through the last complete, valid line. */
+  get offset(): number {
+    return this.committedBytes;
+  }
+
+  get sessionId(): string | null {
+    return this.header ? (this.header.id as string) : null;
+  }
+
+  /** Consume a chunk and return entries completed by it. */
+  push(chunk: Uint8Array): PiHistoryEntry[] {
+    const before = this.entries.length;
+    if (this.halted || !chunk.length) return [];
+    this.pending = this.pending.length
+      ? Buffer.concat([this.pending, Buffer.from(chunk)])
+      : Buffer.from(chunk);
+    let start = 0;
+    let end = this.pending.indexOf(10, start);
+    while (end >= 0) {
+      const line = this.pending.subarray(start, end);
+      if (!this.accept(line)) {
+        this.pending = Buffer.alloc(0);
+        return this.entries.slice(before);
+      }
+      start = end + 1;
+      end = this.pending.indexOf(10, start);
+    }
+    this.pending = this.pending.subarray(start);
+    return this.entries.slice(before);
+  }
+
+  finish(): PiHistoryParseResult {
+    return {
+      header: this.header,
+      entries: this.entries,
+      committedBytes: this.committedBytes,
+      diagnostics: this.diagnostics,
+    };
+  }
+
+  private accept(line: Buffer): boolean {
+    this.line++;
+    const bytes = line.length + 1;
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true }).decode(line).trim();
+    } catch {
+      this.diagnostics.push({
+        code: 'invalid-utf8',
+        line: this.line,
+        message: 'Invalid UTF-8 in complete line',
+      });
+      this.halted = true;
+      return false;
+    }
+    if (!content) {
+      this.committedBytes += bytes;
+      return true;
+    }
+    let record: unknown;
+    try {
+      record = JSON.parse(content);
+    } catch {
+      this.diagnostics.push({
+        code: 'invalid-json',
+        line: this.line,
+        message: 'Invalid JSON in complete line',
+      });
+      this.halted = true;
+      return false;
+    }
+    if (!isRecord(record)) {
+      this.diagnostics.push({
+        code: 'invalid-record',
+        line: this.line,
+        message: 'Expected a JSON object',
+      });
+      this.halted = true;
+      return false;
+    }
+    const offset = this.committedBytes;
+    if (!this.header) {
+      if (record.type !== 'session' || typeof record.id !== 'string' || !record.id) {
+        this.diagnostics.push({
+          code: 'invalid-header',
+          line: this.line,
+          message: 'Expected a session header with an id',
+        });
+        this.halted = true;
+        return false;
+      }
+      this.header = record;
+      this.legacy = record.version === undefined || record.version === 1;
+      this.migrateHookMessages = this.legacy || record.version === 2;
+      this.committedBytes += bytes;
+      return true;
+    }
+    const id = this.legacy ? `v1:${this.line}` : record.id;
+    const parentId = this.legacy ? this.previous : record.parentId;
+    if (
+      typeof record.type !== 'string' ||
+      typeof id !== 'string' ||
+      !id ||
+      (parentId !== null && typeof parentId !== 'string')
+    ) {
+      this.diagnostics.push({
+        code: 'invalid-entry',
+        line: this.line,
+        message: 'Entry requires type, id and parentId',
+      });
+      this.halted = true;
+      return false;
+    }
+    if (this.seen.has(id)) {
+      this.diagnostics.push({
+        code: 'duplicate-id',
+        line: this.line,
+        entryId: id,
+        message: 'Duplicate entry id',
+      });
+      this.halted = true;
+      return false;
+    }
+    const data = { ...record };
+    if (
+      this.migrateHookMessages &&
+      record.type === 'message' &&
+      isRecord(record.message) &&
+      record.message.role === 'hookMessage'
+    ) {
+      data.message = { ...record.message, role: 'custom' };
+    }
+    if (
+      this.legacy &&
+      record.type === 'compaction' &&
+      typeof record.firstKeptEntryIndex === 'number'
+    ) {
+      const index = record.firstKeptEntryIndex - 1;
+      data.firstKeptEntryId = index === this.entries.length ? id : this.entries[index]?.id;
+    }
+    this.entries.push({
+      id,
+      parentId,
+      type: record.type,
+      line: this.line,
+      offset,
+      raw: record,
+      data,
+    });
+    this.seen.add(id);
+    this.previous = id;
+    this.committedBytes += bytes;
+    return true;
+  }
+}
+
+export interface PiBranchProjection {
+  path: PiHistoryEntry[];
+  contextEntries: PiHistoryEntry[];
+  /** Pi runtime messages, not the provider's serialized model request. */
+  projectedEntries: { sourceEntry: PiHistoryEntry; messages: PiRecord[] }[];
+  messages: PiRecord[];
+  diagnostics: PiHistoryDiagnostic[];
+}
+
+function entryMessages(entry: PiHistoryEntry, diagnostics: PiHistoryDiagnostic[]): PiRecord[] {
+  const data = entry.data;
+  if (entry.type === 'message') {
+    if (!isRecord(data.message)) {
+      diagnostics.push({
+        code: 'invalid-message',
+        entryId: entry.id,
+        message: 'Message entry has no message object',
+      });
+      return [];
+    }
+    const message = data.message;
+    if (
+      message.content == null &&
+      typeof message.role === 'string' &&
+      ['system', 'user', 'assistant', 'toolResult'].includes(message.role)
+    ) {
+      return [{ ...message, content: message.role === 'system' ? '' : [] }];
+    }
+    return [message];
+  }
+  const timestamp =
+    typeof data.timestamp === 'string' || typeof data.timestamp === 'number'
+      ? new Date(data.timestamp).getTime()
+      : Number.NaN;
+  if (entry.type === 'custom_message')
+    return [
+      {
+        role: 'custom',
+        customType: data.customType,
+        content: data.content ?? [],
+        display: data.display,
+        details: data.details,
+        timestamp,
+      },
+    ];
+  if (entry.type === 'branch_summary' && data.summary)
+    return [{ role: 'branchSummary', summary: data.summary, fromId: data.fromId, timestamp }];
+  if (entry.type === 'compaction') {
+    const summary = {
+      role: 'compactionSummary',
+      summary: data.summary,
+      tokensBefore: data.tokensBefore,
+      timestamp,
+    };
+    return isRecord(data.systemMessage) ? [data.systemMessage, summary] : [summary];
+  }
+  return [];
+}
+
+/** Project source entries; this does not claim to reconstruct an actual model request. */
+export function projectPiBranch(
+  entries: readonly PiHistoryEntry[],
+  leafId?: string | null,
+): PiBranchProjection {
+  const result: PiBranchProjection = {
+    path: [],
+    contextEntries: [],
+    projectedEntries: [],
+    messages: [],
+    diagnostics: [],
+  };
+  if (leafId === null || (leafId === undefined && entries.length === 0)) return result;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  let current = leafId === undefined ? entries.at(-1) : byId.get(leafId);
+  if (!current) {
+    result.diagnostics.push({
+      code: 'missing-leaf',
+      ...(leafId ? { entryId: leafId } : {}),
+      message: 'Selected entry does not exist',
+    });
+    return result;
+  }
+  const visited = new Set<string>();
+  while (current) {
+    if (visited.has(current.id)) {
+      result.diagnostics.push({
+        code: 'cycle',
+        entryId: current.id,
+        message: 'Cycle in parent chain',
+      });
+      result.path = [];
+      return result;
+    }
+    visited.add(current.id);
+    result.path.push(current);
+    if (current.parentId === null) break;
+    const parent = byId.get(current.parentId);
+    if (!parent) {
+      result.diagnostics.push({
+        code: 'missing-parent',
+        entryId: current.id,
+        message: 'Parent entry does not exist',
+      });
+      result.path = [];
+      return result;
+    }
+    current = parent;
+  }
+  result.path.reverse();
+  const index = result.path.findLastIndex((entry) => entry.type === 'compaction');
+  if (index < 0) {
+    result.contextEntries = [...result.path];
+  } else {
+    const compaction = result.path[index];
+    if (!compaction) return result;
+    const kept = result.path.slice(0, index);
+    const start = kept.findIndex((entry) => entry.id === compaction.data.firstKeptEntryId);
+    if (start < 0 && compaction.data.firstKeptEntryId !== compaction.id)
+      result.diagnostics.push({
+        code: 'missing-compaction-boundary',
+        entryId: compaction.id,
+        message: 'Compaction boundary is not an earlier entry on this branch',
+      });
+    result.contextEntries = [
+      compaction,
+      ...(start < 0
+        ? []
+        : kept.slice(start).filter((entry) => {
+            const message = entry.data.message;
+            return !(entry.type === 'message' && isRecord(message) && message.role === 'system');
+          })),
+      ...result.path.slice(index + 1),
+    ];
+  }
+  const edits = new Map<string, PiHistoryEntry>();
+  for (const entry of result.contextEntries) {
+    if (entry.type === 'context_edit' && typeof entry.data.targetId === 'string')
+      edits.set(entry.data.targetId, entry);
+  }
+  result.projectedEntries = result.contextEntries.map((sourceEntry, i) => {
+    let messages =
+      sourceEntry.type === 'compaction' && i > 0
+        ? []
+        : entryMessages(sourceEntry, result.diagnostics);
+    const edit = edits.get(sourceEntry.id);
+    if (edit) {
+      const replacement = edit.data.replacement;
+      if (replacement === null) messages = [];
+      else if (isRecord(replacement) && 'content' in replacement) {
+        messages = messages.map((message) => {
+          if (
+            typeof message.role !== 'string' ||
+            !['user', 'assistant', 'toolResult', 'custom'].includes(message.role)
+          )
+            return message;
+          const content =
+            (message.role === 'assistant' || message.role === 'toolResult') &&
+            typeof replacement.content === 'string'
+              ? [{ type: 'text', text: replacement.content }]
+              : replacement.content;
+          return { ...message, content };
+        });
+      } else
+        result.diagnostics.push({
+          code: 'invalid-context-edit',
+          entryId: edit.id,
+          message: 'Context edit has invalid replacement',
+        });
+    }
+    return { sourceEntry, messages };
+  });
+  result.messages = result.projectedEntries.flatMap((entry) => entry.messages);
+  return result;
+}

@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { PiHistoryParser, parsePiHistory, projectPiBranch } from '../src/pi-history.ts';
+
+const jsonl = (...items: unknown[]) =>
+  Buffer.from(`${items.map((item) => JSON.stringify(item)).join('\n')}\n`);
+
+test('parses complete records and leaves an incomplete UTF-8 tail uncommitted', () => {
+  const content = Buffer.concat([
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: '你好' } },
+    ),
+    Buffer.from('{"type":'),
+  ]);
+  const result = parsePiHistory(content);
+  assert.equal(result.header?.id, 's');
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.committedBytes, content.length - Buffer.byteLength('{"type":'));
+  assert.equal(result.diagnostics.length, 0);
+});
+
+test('reports corrupted complete lines without silently committing past them', () => {
+  const result = parsePiHistory(Buffer.from('{"type":"session","id":"s"}\n{broken}\n'));
+  assert.equal(result.diagnostics[0]?.line, 2);
+  assert.equal(result.committedBytes, Buffer.byteLength('{"type":"session","id":"s"}\n'));
+});
+
+test('v1 entries receive stable identities and compaction indexes resolve with the header included', () => {
+  const input = jsonl(
+    { type: 'session', id: 's' },
+    { type: 'message', message: { role: 'user' } },
+    { type: 'compaction', firstKeptEntryIndex: 1, summary: 'x' },
+  );
+  const first = parsePiHistory(input);
+  const second = parsePiHistory(input);
+  assert.deepEqual(first.entries, second.entries);
+  assert.equal(first.entries[1]?.parentId, first.entries[0]?.id);
+  assert.equal(first.entries[1]?.data.firstKeptEntryId, first.entries[0]?.id);
+});
+
+test('v1 compaction can keep itself as its boundary', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's' },
+      { type: 'message', message: { role: 'user', content: 'old' } },
+      { type: 'compaction', firstKeptEntryIndex: 2, summary: 's' },
+    ),
+  ).entries;
+  assert.equal(entries[1]?.data.firstKeptEntryId, entries[1]?.id);
+  assert.deepEqual(projectPiBranch(entries).diagnostics, []);
+});
+
+test('chunked parsing yields identical entries at arbitrary boundaries', () => {
+  const source = Buffer.from(
+    JSON.stringify({ type: 'session', id: 's', version: 3 }) +
+      '\n' +
+      [
+        { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: '你好' } },
+        { type: 'message', id: 'b', parentId: 'a', message: { role: 'assistant', content: 'ok' } },
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n') +
+      '\n',
+  );
+  const whole = parsePiHistory(source);
+  for (const size of [1, 2, 3, 7, 13, 64]) {
+    const parser = new PiHistoryParser();
+    for (let offset = 0; offset < source.length; offset += size)
+      parser.push(source.subarray(offset, offset + size));
+    const result = parser.finish();
+    assert.deepEqual(
+      result.entries.map((entry) => ({ id: entry.id, offset: entry.offset })),
+      whole.entries.map((entry) => ({ id: entry.id, offset: entry.offset })),
+    );
+    assert.equal(result.committedBytes, whole.committedBytes);
+    assert.equal(result.header?.id, 's');
+  }
+});
+
+test('projects the selected branch and latest compaction while preserving unknown entries', () => {
+  const result = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'user' } },
+      { type: 'message', id: 'b', parentId: 'a', message: { role: 'system' } },
+      { type: 'future', id: 'c', parentId: 'b', extra: 3 },
+      { type: 'compaction', id: 'd', parentId: 'c', firstKeptEntryId: 'b', summary: 'short' },
+      { type: 'message', id: 'e', parentId: 'd', message: { role: 'assistant' } },
+      { type: 'message', id: 'f', parentId: 'a', message: { role: 'user' } },
+    ),
+  );
+  assert.deepEqual(
+    projectPiBranch(result.entries).path.map((e) => e.id),
+    ['a', 'f'],
+  );
+  const branch = projectPiBranch(result.entries, 'e');
+  assert.deepEqual(
+    branch.path.map((e) => e.id),
+    ['a', 'b', 'c', 'd', 'e'],
+  );
+  assert.deepEqual(
+    branch.contextEntries.map((e) => e.id),
+    ['d', 'c', 'e'],
+  );
+  assert.equal(branch.contextEntries[1]?.data.extra, 3);
+});
+
+test('reports broken branches instead of presenting partial paths as complete', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'future', id: 'x', parentId: 'missing' },
+    ),
+  ).entries;
+  const broken = projectPiBranch(entries);
+  assert.equal(broken.diagnostics[0]?.code, 'missing-parent');
+  assert.deepEqual(broken.path, []);
+  assert.equal(projectPiBranch(entries, 'unknown').diagnostics[0]?.code, 'missing-leaf');
+});
+
+test('projects edits only from the selected retained branch without changing source records', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'assistant', content: [] } },
+      { type: 'context_edit', id: 'b', parentId: 'a', targetId: 'a', replacement: null },
+      {
+        type: 'context_edit',
+        id: 'c',
+        parentId: 'b',
+        targetId: 'a',
+        replacement: { content: 'edited' },
+      },
+      { type: 'message', id: 'd', parentId: 'a', message: { role: 'user', content: 'other' } },
+    ),
+  ).entries;
+  const branch = projectPiBranch(entries, 'c');
+  assert.deepEqual(branch.messages, [
+    { role: 'assistant', content: [{ type: 'text', text: 'edited' }] },
+  ]);
+  assert.deepEqual(projectPiBranch(entries, 'b').messages, []);
+  assert.deepEqual(projectPiBranch(entries, 'd').messages, [
+    { role: 'assistant', content: [] },
+    { role: 'user', content: 'other' },
+  ]);
+  assert.deepEqual(entries[0]?.raw.message, { role: 'assistant', content: [] });
+});
+
+test('migrates old hook messages in data while retaining original records', () => {
+  for (const version of [1, 2]) {
+    const header = { type: 'session', id: 's', version };
+    const entry = {
+      type: 'message',
+      id: 'a',
+      parentId: null,
+      message: { role: 'hookMessage', content: 'x' },
+    };
+    const result = parsePiHistory(jsonl(header, entry));
+    assert.deepEqual(result.entries[0]?.data.message, { role: 'custom', content: 'x' });
+    assert.deepEqual(result.entries[0]?.raw.message, { role: 'hookMessage', content: 'x' });
+  }
+});
+
+test('rejects invalid UTF-8 in a complete record without committing it', () => {
+  const header = jsonl({ type: 'session', id: 's', version: 3 });
+  const result = parsePiHistory(
+    Buffer.concat([
+      header,
+      Buffer.from('{"type":"', 'utf8'),
+      Buffer.from([0xff]),
+      Buffer.from('"}\n'),
+    ]),
+  );
+  assert.equal(result.diagnostics[0]?.code, 'invalid-utf8');
+  assert.equal(result.committedBytes, header.length);
+});
+
+test('projects only latest compaction and edits surviving its retained range', () => {
+  const timestamp = '2025-01-01T00:00:00.000Z';
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: 'original' } },
+      {
+        type: 'context_edit',
+        id: 'b',
+        parentId: 'a',
+        targetId: 'a',
+        replacement: { content: 'discarded' },
+      },
+      {
+        type: 'compaction',
+        id: 'c',
+        parentId: 'b',
+        firstKeptEntryId: 'a',
+        summary: 'old',
+        timestamp,
+      },
+      { type: 'message', id: 'd', parentId: 'c', message: { role: 'user', content: 'retained' } },
+      {
+        type: 'compaction',
+        id: 'e',
+        parentId: 'd',
+        firstKeptEntryId: 'c',
+        summary: 'new',
+        tokensBefore: 100,
+        timestamp,
+        systemMessage: { role: 'system', content: 'checkpoint' },
+      },
+      {
+        type: 'context_edit',
+        id: 'f',
+        parentId: 'e',
+        targetId: 'd',
+        replacement: { content: 'edited' },
+      },
+      { type: 'future', id: 'g', parentId: 'f', value: 42 },
+    ),
+  ).entries;
+  const branch = projectPiBranch(entries);
+  assert.deepEqual(
+    branch.contextEntries.map((e) => e.id),
+    ['e', 'c', 'd', 'f', 'g'],
+  );
+  assert.deepEqual(branch.messages, [
+    { role: 'system', content: 'checkpoint' },
+    {
+      role: 'compactionSummary',
+      summary: 'new',
+      tokensBefore: 100,
+      timestamp: Date.parse(timestamp),
+    },
+    { role: 'user', content: 'edited' },
+  ]);
+  assert.deepEqual(branch.projectedEntries.find((e) => e.sourceEntry.id === 'c')?.messages, []);
+  assert.equal(branch.contextEntries.at(-1)?.raw.value, 42);
+  assert.deepEqual(branch.diagnostics, []);
+});
+
+test('accepts a compaction boundary pointing to the compaction itself', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: 'old' } },
+      {
+        type: 'compaction',
+        id: 'b',
+        parentId: 'a',
+        firstKeptEntryId: 'b',
+        summary: 's',
+        timestamp: '2025-01-01',
+      },
+    ),
+  ).entries;
+  const projection = projectPiBranch(entries);
+  assert.deepEqual(
+    projection.contextEntries.map((entry) => entry.id),
+    ['b'],
+  );
+  assert.deepEqual(projection.diagnostics, []);
+});
+
+test('malformed role and timestamp values cannot crash projection', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      {
+        type: 'message',
+        id: 'a',
+        parentId: null,
+        message: { role: { toString: null }, content: null },
+      },
+      { type: 'custom_message', id: 'b', parentId: 'a', timestamp: { toString: null } },
+      {
+        type: 'context_edit',
+        id: 'c',
+        parentId: 'b',
+        targetId: 'a',
+        replacement: { content: 'x' },
+      },
+    ),
+  ).entries;
+  const projection = projectPiBranch(entries);
+  assert.equal(projection.messages.length, 2);
+  assert.ok(Number.isNaN(projection.messages[1]?.timestamp));
+});
+
+test('diagnoses an invalid compaction boundary and retains pi-compatible partial projection', () => {
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      { type: 'message', id: 'a', parentId: null, message: { role: 'user', content: 'x' } },
+      {
+        type: 'compaction',
+        id: 'b',
+        parentId: 'a',
+        firstKeptEntryId: 'other',
+        summary: 's',
+        timestamp: '2025-01-01',
+      },
+    ),
+  ).entries;
+  const branch = projectPiBranch(entries);
+  assert.equal(branch.diagnostics[0]?.code, 'missing-compaction-boundary');
+  assert.deepEqual(
+    branch.contextEntries.map((e) => e.id),
+    ['b'],
+  );
+});
+
+test('projects custom and branch summary entries and ignores unknown state entries', () => {
+  const timestamp = '2025-01-01T00:00:00.000Z';
+  const entries = parsePiHistory(
+    jsonl(
+      { type: 'session', id: 's', version: 3 },
+      {
+        type: 'custom_message',
+        id: 'a',
+        parentId: null,
+        customType: 'note',
+        display: true,
+        timestamp,
+      },
+      {
+        type: 'branch_summary',
+        id: 'b',
+        parentId: 'a',
+        summary: 'branch',
+        fromId: 'old',
+        timestamp,
+      },
+      { type: 'branch_summary', id: 'c', parentId: 'b', summary: '', timestamp },
+      { type: 'custom', id: 'd', parentId: 'c' },
+      { type: 'future', id: 'e', parentId: 'd' },
+    ),
+  ).entries;
+  assert.deepEqual(projectPiBranch(entries).messages, [
+    {
+      role: 'custom',
+      customType: 'note',
+      content: [],
+      display: true,
+      details: undefined,
+      timestamp: Date.parse(timestamp),
+    },
+    { role: 'branchSummary', summary: 'branch', fromId: 'old', timestamp: Date.parse(timestamp) },
+  ]);
+});
