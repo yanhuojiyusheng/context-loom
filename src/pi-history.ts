@@ -57,6 +57,29 @@ export class PiHistoryParser {
   private committedBytes = 0;
   private halted = false;
 
+  /** Resume only after the caller verifies the stored prefix and complete-line boundary.
+   * Duplicate IDs from that prefix must also be checked by the persistent store.
+   */
+  constructor(checkpoint?: { header: PiRecord; offset: number; line: number }) {
+    if (!checkpoint) return;
+    const { header, offset, line } = checkpoint;
+    if (
+      header.type !== 'session' ||
+      typeof header.id !== 'string' ||
+      !header.id ||
+      (header.version !== 2 && header.version !== 3) ||
+      !Number.isSafeInteger(offset) ||
+      offset < 1 ||
+      !Number.isSafeInteger(line) ||
+      line < 1
+    )
+      throw new Error('Invalid pi parser checkpoint');
+    this.header = { ...header };
+    this.migrateHookMessages = header.version === 2;
+    this.committedBytes = offset;
+    this.line = line;
+  }
+
   /** Bytes through the last complete, valid line. */
   get offset(): number {
     return this.committedBytes;

@@ -102,6 +102,39 @@ test('draining parsed entries retains legacy compaction boundaries and duplicate
   assert.equal(modern.finish().diagnostics[0]?.code, 'duplicate-id');
 });
 
+test('resumes modern parsing at a verified complete-line checkpoint', () => {
+  const header = { type: 'session', id: 's', version: 2 };
+  const prefix = jsonl(header, { type: 'future', id: 'a', parentId: null });
+  const tail = jsonl({
+    type: 'message',
+    id: 'b',
+    parentId: 'a',
+    message: { role: 'hookMessage', content: '继续' },
+  });
+  const parser = new PiHistoryParser({ header, offset: prefix.length, line: 2 });
+  parser.push(tail.subarray(0, tail.length - 1));
+  assert.equal(parser.offset, prefix.length);
+  assert.deepEqual(parser.finish().entries, []);
+  parser.push(tail.subarray(tail.length - 1));
+  const whole = parsePiHistory(Buffer.concat([prefix, tail]));
+  assert.deepEqual(parser.finish(), { ...whole, entries: whole.entries.slice(1) });
+  assert.equal(parser.finish().entries[0]?.offset, prefix.length);
+  assert.equal(parser.finish().entries[0]?.line, 3);
+  assert.deepEqual(parser.finish().entries[0]?.data.message, { role: 'custom', content: '继续' });
+});
+
+test('rejects legacy or malformed parser checkpoints', () => {
+  for (const checkpoint of [
+    { header: { type: 'session', id: 's', version: 1 }, offset: 10, line: 1 },
+    { header: { type: 'session', id: 's' }, offset: 10, line: 1 },
+    { header: { type: 'message', id: 's', version: 3 }, offset: 10, line: 1 },
+    { header: { type: 'session', id: '', version: 3 }, offset: 10, line: 1 },
+    { header: { type: 'session', id: 's', version: 3 }, offset: -1, line: 1 },
+    { header: { type: 'session', id: 's', version: 3 }, offset: 10, line: 0 },
+  ])
+    assert.throws(() => new PiHistoryParser(checkpoint), /Invalid pi parser checkpoint/);
+});
+
 test('projects the selected branch and latest compaction while preserving unknown entries', () => {
   const result = parsePiHistory(
     jsonl(
