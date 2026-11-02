@@ -102,13 +102,7 @@ test('start, status, stop and restart manage one service process', async () => {
     assert.equal(stoppedLast.code, 0, stoppedLast.output);
     pid = undefined;
   } finally {
-    if (pid) {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {
-        /* already gone */
-      }
-    }
+    if (pid) await run(port, dir, 'stop');
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -131,13 +125,7 @@ test('restart stops the old process before starting a new one', async () => {
     assert.throws(() => process.kill(first, 0), /ESRCH/);
     assert.equal(await responds(port), true);
   } finally {
-    if (pid) {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {
-        /* already gone */
-      }
-    }
+    if (pid) await run(port, dir, 'stop');
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -174,4 +162,43 @@ test('stop refuses an unrelated listener and leaves it running', async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('shutdown waits for active responses and storage before completing', async () => {
+  const { shutdownServer } = await import('../src/server-listen.ts');
+  let finishResponse!: () => void;
+  let finishStorage!: () => void;
+  const storage = new Promise<void>((resolve) => {
+    finishStorage = resolve;
+  });
+  const server = Object.assign(
+    createServer((_req, res) => {
+      finishResponse = () => res.end('done');
+    }),
+    { shutdown: () => storage },
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const response = fetch(`http://127.0.0.1:${address.port}/`);
+  while (!finishResponse) await new Promise((resolve) => setTimeout(resolve, 5));
+  let stopped = false;
+  const closing = shutdownServer(server, 1000).then(() => {
+    stopped = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stopped, false);
+  finishResponse();
+  assert.equal(await (await response).text(), 'done');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stopped, false);
+  finishStorage();
+  await closing;
+});
+
+test('shutdown reports timeout when storage cannot drain', async () => {
+  const { shutdownServer } = await import('../src/server-listen.ts');
+  const server = Object.assign(createServer(), { shutdown: () => new Promise<void>(() => {}) });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await assert.rejects(shutdownServer(server, 25), /timed out.*records may be lost/i);
 });

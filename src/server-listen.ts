@@ -1,15 +1,101 @@
+import { createServer, type Server } from 'node:http';
 import { resolve } from 'node:path';
+import { lockDataDirectory } from './data-directory-lock.ts';
 import { createLoomServer } from './server.ts';
 import type { ServiceOptions } from './service.ts';
+import type { WriteQueueOptions } from './write-queue.ts';
 
-export async function listen({ baseUrl, dataDir }: ServiceOptions & { port: number }) {
-  const server = createLoomServer({ dataDir });
+export async function listen({
+  baseUrl,
+  dataDir,
+  queueOptions,
+}: ServiceOptions & { port: number; queueOptions?: WriteQueueOptions }) {
+  // Bind before opening storage: a losing contender must never run recovery.
+  let readyLoom: ReturnType<typeof createLoomServer> | undefined;
+  let settleStartup!: () => void;
+  const startup = new Promise<void>((resolve) => {
+    settleStartup = resolve;
+  });
+  const server = createServer(async (req, res) => {
+    await startup;
+    if (res.destroyed) return;
+    if (readyLoom) {
+      readyLoom.emit('request', req, res);
+    } else {
+      res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('Context Loom failed to start');
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(Number(new URL(baseUrl).port || 80), '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  let loom: ReturnType<typeof createLoomServer> | undefined;
+  let releaseLock: (() => void) | undefined;
+  try {
+    releaseLock = lockDataDirectory(dataDir);
+    loom = createLoomServer({ dataDir, ...(queueOptions && { queueOptions }) });
+    await loom.ready();
+    readyLoom = loom;
+    settleStartup();
+  } catch (error) {
+    settleStartup();
+    try {
+      await loom?.shutdown();
+    } finally {
+      try {
+        releaseLock?.();
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+    throw error;
+  }
   server.on('error', (error) => {
     console.error(error.message);
     process.exitCode = 1;
   });
-  server.listen(Number(new URL(baseUrl).port || 80), '127.0.0.1', () => {
-    console.log(`Context Loom: ${baseUrl}`);
-    console.log(`Records: ${resolve(dataDir)}`);
+  console.log(`Context Loom: ${baseUrl}`);
+  console.log(`Records: ${resolve(dataDir)}`);
+  return Object.assign(server, {
+    shutdown: async () => {
+      await loom.shutdown();
+      releaseLock?.();
+    },
   });
+}
+
+/** Stop accepting requests, drain responses, then flush the storage queue. */
+export async function shutdownServer(
+  server: Server & { shutdown?: () => Promise<void> },
+  timeoutMs = 60_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const closeIdle = setInterval(() => server.closeIdleConnections(), 100);
+  const drain = async () => {
+    server.keepAliveTimeout = 1;
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+      server.closeIdleConnections();
+    });
+    await server.shutdown?.();
+  };
+  try {
+    await Promise.race([
+      drain(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          server.closeAllConnections();
+          reject(new Error('Graceful shutdown timed out after 60s; records may be lost'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearInterval(closeIdle);
+    if (timer) clearTimeout(timer);
+  }
 }

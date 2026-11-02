@@ -4,6 +4,7 @@ interface Summary {
   createdAt: string;
   model?: string;
   complete: boolean;
+  state?: 'in_progress' | 'complete' | 'interrupted';
   usage?: unknown;
   sessionName?: string | null;
   firstUser?: string | null;
@@ -726,7 +727,9 @@ function render() {
     `${new Date(detail.createdAt).toLocaleString()} · ${detail.request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
   const content = el('content');
   content.replaceChildren();
-  if (!detail.response.complete || detail.error)
+  const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
+  if (state === 'in_progress') content.append(node('p', '请求进行中，响应尚未完成。', 'note'));
+  else if (state === 'interrupted' || !detail.response.complete || detail.error)
     content.append(
       node(
         'p',
@@ -1216,6 +1219,27 @@ function renderList() {
   }
   const items = records.filter((record) => record.sessionId === sessionId);
   applySessionTitle(items);
+  const requestList = el('request-list');
+  requestList.replaceChildren(node('h2', '请求记录'));
+  for (const item of items) {
+    const state =
+      item.state === 'in_progress'
+        ? '进行中'
+        : item.state === 'interrupted'
+          ? '已中断'
+          : item.complete
+            ? '已完成'
+            : '记录残缺';
+    const button = node(
+      'button',
+      `${new Date(item.createdAt).toLocaleString()} · ${item.model ?? '未知模型'} · ${state}`,
+      'request-item',
+    );
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(item.id === selected));
+    button.addEventListener('click', () => void select(item.id));
+    requestList.append(button);
+  }
   renderChart();
   if (!items.some((record) => record.id === selected)) {
     if (items[0]) void select(items[0].id);
@@ -1244,19 +1268,35 @@ async function refresh() {
   try {
     const [next, status] = await Promise.all([
       api<Summary[]>('/api/requests'),
-      api<{ warnings: string[] }>('/api/status'),
+      api<{
+        warnings?: string[];
+        storage?: { pending: number; pendingBytes: number; error: string | null; missing: number };
+      }>('/api/status'),
     ]);
     el('connection').textContent = '本地已连接 · 每 2 秒更新';
-    el('warning').hidden = status.warnings.length === 0;
-    el('warning').textContent = status.warnings.join('\n');
+    const messages = [...(status.warnings ?? [])];
+    const storage = status.storage;
+    if (storage?.pending)
+      messages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
+    if (storage?.error) messages.push(`存储失败：${storage.error}`);
+    if (storage?.missing) messages.push(`记录可能缺失：${storage.missing} 条`);
+    el('warning').hidden = messages.length === 0;
+    el('warning').textContent = messages.join('\n');
     const key = JSON.stringify(next);
     if (key === listKey) return;
+    const previousSelected = records.find((record) => record.id === selected);
     const followingLatest =
       !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
     records = next;
     listKey = key;
     if (followingLatest) selected = null;
     renderList();
+    if (
+      !followingLatest &&
+      selected &&
+      JSON.stringify(previousSelected) !== JSON.stringify(next.find((item) => item.id === selected))
+    )
+      void select(selected);
   } catch (error) {
     showError(error);
   }

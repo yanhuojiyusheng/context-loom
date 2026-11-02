@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -8,9 +8,11 @@ import {
 } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { join, resolve } from 'node:path';
+import { AsyncStorage } from './async-storage.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import { backendOf, requestTokens } from './tokens.ts';
+import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -81,26 +83,52 @@ function json(res: ServerResponse, status: number, value: unknown) {
   });
   res.end(JSON.stringify(value));
 }
-export function createLoomServer({ dataDir }: { dataDir: string }) {
+export function createLoomServer({
+  dataDir,
+  storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
+  writeWaitMs = 1000,
+  queueOptions,
+}: {
+  dataDir: string;
+  storage?: AsyncStorage;
+  writeWaitMs?: number;
+  queueOptions?: WriteQueueOptions;
+}) {
   const warnings: string[] = [];
   const warn = (message: string) => {
     warnings.push(`${new Date().toISOString()} ${message}`);
     if (warnings.length > 20) warnings.shift();
     console.error(`[loom] ${message}`);
   };
-  const load = async (id: string) =>
-    JSON.parse(await readFile(join(dataDir, `${id}.json`), 'utf8'));
-  const save = async (record: Record<string, unknown>) => {
-    const path = join(dataDir, `${record.id}.json`);
-    try {
-      await mkdir(dataDir, { recursive: true });
-      await writeFile(`${path}.tmp`, JSON.stringify(record), { mode: 0o600 });
-      await rename(`${path}.tmp`, path);
-    } catch {
-      warn(`记录失败：${record.id}；模型通信继续，磁盘历史可能缺失。`);
-    }
+  const active = new Set<string>();
+  let storageError: string | null = null;
+  let missing = 0;
+  const queue = new WriteQueue(storage, queueOptions);
+  const failed = (id: string, error: unknown) => {
+    missing++;
+    storageError = String(error);
+    warn(`记录失败：${id}；模型通信继续，磁盘历史可能缺失。`);
   };
-  return createServer(async (req, res) => {
+  const displayState = (id: string, state: string, error: string | null) =>
+    state === 'in_progress' && !active.has(id)
+      ? { state: 'interrupted', error: '响应记录尚未写入或已缺失' }
+      : { state, error };
+  const load = async (id: string) => {
+    const row = await storage.get(id);
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      sessionId: row.sessionId,
+      branchId: row.branchId,
+      createdAt: row.createdAt,
+      ...row.summary,
+      request: row.request,
+      forwardedRequest: row.forwardedRequest,
+      ...displayState(row.id, row.status, row.error),
+      response: row.response ?? { raw: '', ...decodeResponse('', true) },
+    };
+  };
+  const server = createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
       if (
@@ -138,45 +166,25 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
           pid: process.pid,
           dataDir: resolve(dataDir),
           warnings,
+          storage: {
+            pending: queue?.pending.items ?? 0,
+            pendingBytes: queue?.pending.bytes ?? 0,
+            error: storageError,
+            missing,
+          },
         });
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
-        let names: string[];
-        try {
-          names = await readdir(dataDir);
-        } catch (error) {
-          if (object(error).code !== 'ENOENT') throw error;
-          names = [];
-        }
-        const records = [];
-        for (const name of names.filter(
-          (name) => ID.test(name.slice(0, -5)) && name.endsWith('.json'),
-        )) {
-          try {
-            const record = await load(name.slice(0, -5));
-            records.push({
-              id: record.id,
-              sessionId: record.sessionId,
-              branchId: record.branchId,
-              createdAt: record.createdAt,
-              model: record.request?.model,
-              status: record.status,
-              complete: record.response.complete,
-              error: record.error,
-              usage: record.response.usage,
-              sessionName: record.sessionName ?? null,
-              firstUser: firstUserText(record.request?.messages),
-            });
-          } catch {
-            warn(`无法读取记录 ${name}；列表可能不完整。`);
-          }
-        }
-        json(
-          res,
-          200,
-          records.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-        );
+        const records = (await storage.list()).map((row) => ({
+          id: row.id,
+          sessionId: row.sessionId,
+          branchId: row.branchId,
+          createdAt: row.createdAt,
+          ...row.summary,
+          ...displayState(row.id, row.status, row.error),
+        }));
+        json(res, 200, records);
         return;
       }
       if (path.startsWith('/api/requests/')) {
@@ -185,25 +193,22 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
           json(res, 400, { error: 'Invalid record ID' });
           return;
         }
-        try {
-          if (req.method === 'GET') {
-            const record = await load(id);
-            // 分块 token 是本地估算：路径与网页上的内容块一一对应，合计与实测差额在页面单列。
-            json(res, 200, {
-              ...record,
-              tokens: requestTokens(record.request, backendOf(record)),
-            });
+        if (req.method === 'GET') {
+          const record = await load(id);
+          if (!record) {
+            json(res, 404, { error: 'Record not found' });
             return;
           }
-          if (req.method === 'DELETE') {
-            await unlink(join(dataDir, `${id}.json`));
-            res.writeHead(204);
-            res.end();
+          json(res, 200, { ...record, tokens: requestTokens(record.request, backendOf(record)) });
+          return;
+        }
+        if (req.method === 'DELETE') {
+          if (!(await storage.delete(id))) {
+            json(res, 404, { error: 'Record not found' });
             return;
           }
-        } catch (error) {
-          if (object(error).code !== 'ENOENT') throw error;
-          json(res, 404, { error: 'Record not found' });
+          res.writeHead(204);
+          res.end();
           return;
         }
       }
@@ -266,6 +271,44 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
         response: { raw: '', ...decodeResponse('', true) },
         error: null as string | null,
       };
+      const summary = {
+        upstream: record.upstream,
+        sessionName: record.sessionName,
+        model: payload.model,
+        firstUser: firstUserText(payload.messages),
+        status: 0,
+        complete: false,
+        usage: null,
+      };
+      const requestTicket = queue.create({
+        id,
+        sessionId: record.sessionId,
+        branchId: record.branchId,
+        createdAt: record.createdAt,
+        request: payload,
+        forwardedRequest: payload,
+        summary,
+      });
+      active.add(id);
+      let reported = false;
+      const reportFailure = (error: unknown) => {
+        if (!reported) {
+          reported = true;
+          failed(id, error);
+        }
+      };
+      void requestTicket.done.then((result) => {
+        if (!result.ok) reportFailure(result.error ?? result.reason);
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiting = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          reportFailure('存储写入等待超时');
+          resolve();
+        }, writeWaitMs);
+      });
+      await Promise.race([requestTicket.done, waiting]);
+      if (timer) clearTimeout(timer);
       const headers = headersWithoutHop(req.headers);
       for (const key of Object.keys(headers)) if (key.startsWith('x-loom-')) delete headers[key];
       headers.host = upstream.host;
@@ -280,6 +323,7 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
       const finish = (error: string | null) => {
         if (finished) return;
         finished = true;
+        active.delete(id);
         const raw = capturedText();
         record.response = {
           raw,
@@ -289,7 +333,29 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
           error ??
           (truncated ? 'Response exceeds 32 MiB capture limit' : record.response.upstreamError);
         if (record.error || record.status >= 400) record.response.complete = false;
-        void save(record);
+        if (requestTicket.accepted) {
+          const completion = {
+            status: (record.error || record.status >= 400
+              ? 'error'
+              : record.response.complete
+                ? 'complete'
+                : 'interrupted') as 'error' | 'complete' | 'interrupted',
+            response: record.response,
+            rawResponse: raw,
+            error: record.error,
+            summary: {
+              status: record.status,
+              complete: record.response.complete,
+              usage: record.response.usage,
+            },
+          };
+          const ticket = requestTicket.complete(completion);
+          if (!ticket) return;
+          void ticket.done.then((result) => {
+            if (!result.ok && result.reason !== 'dependency')
+              reportFailure(result.error ?? result.reason);
+          });
+        }
       };
       const outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
         upstream,
@@ -339,5 +405,16 @@ export function createLoomServer({ dataDir }: { dataDir: string }) {
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
     }
+  });
+  return Object.assign(server, {
+    ready: () => storage.waitUntilReady(),
+    async shutdown(): Promise<void> {
+      const drained = await queue?.close();
+      if (drained === false) {
+        warn('存储队列排空超时，记录可能缺失。');
+        throw new Error('Storage queue drain timed out');
+      }
+      await storage.close();
+    },
   });
 }

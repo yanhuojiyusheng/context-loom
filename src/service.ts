@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { access, mkdir, open } from 'node:fs/promises';
+import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,20 @@ export function serviceOptions() {
     baseUrl: localAddress(explicit ?? `http://127.0.0.1:${port}`).origin,
     dataDir: resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom')),
     cliPath: join(projectRoot, 'src', 'cli.ts'),
+  };
+}
+export function storageQueueOptions(env: NodeJS.ProcessEnv = process.env) {
+  const limit = (name: string, fallback: number) => {
+    const raw = env[name];
+    if (raw === undefined) return fallback;
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value))
+      throw new Error(`${name} must be a non-negative safe integer`);
+    return value;
+  };
+  return {
+    maxBytes: limit('LOOM_QUEUE_MAX_BYTES', 128 * 1024 * 1024),
+    maxItems: limit('LOOM_QUEUE_MAX_ITEMS', 100),
   };
 }
 export interface ServiceInfo {
@@ -158,15 +172,27 @@ export async function stopService(
   if (!Number.isInteger(existing.pid) || existing.pid <= 1 || existing.pid === process.pid) {
     throw new Error(`Refusing to stop pid ${existing.pid}: not a Loom service process`);
   }
+  const resultPath = join(existing.dataDir, `.shutdown-${existing.pid}`);
+  await rm(resultPath, { force: true });
   try {
     process.kill(existing.pid, 'SIGTERM');
   } catch (error) {
     // 进程已经不在了，按已停止处理；EPERM 等其它错误照常抛出。
     if (errorCode(error) !== 'ESRCH') throw error;
   }
-  for (let attempt = 0; attempt < 50; attempt++) {
-    if (!alive(existing.pid) && (await portFree(baseUrl))) return existing;
+  for (let attempt = 0; attempt < 650; attempt++) {
+    if (!alive(existing.pid) && (await portFree(baseUrl))) {
+      let result: string;
+      try {
+        result = await readFile(resultPath, 'utf8');
+        await rm(resultPath, { force: true });
+      } catch {
+        throw new Error('Loom stopped without confirming graceful shutdown; records may be lost');
+      }
+      if (result !== 'ok') throw new Error(`Loom shutdown failed: ${result}`);
+      return existing;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Loom pid ${existing.pid} did not stop within 5s`);
+  throw new Error(`Loom pid ${existing.pid} did not stop within 65s; records may be lost`);
 }

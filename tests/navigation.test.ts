@@ -62,6 +62,7 @@ async function page(
     record('A', 'first'),
     record('B', '会话 &/?#+'),
   ],
+  status: object = { warnings: [] },
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -87,7 +88,7 @@ async function page(
     fetch: async (path: string) => {
       requested.push(path);
       if (path === '/api/requests') return Response.json(records);
-      if (path === '/api/status') return Response.json({ warnings: [] });
+      if (path === '/api/status') return Response.json(status);
       const item = records.find((record) => path === `/api/requests/${record.id}`);
       assert(item, `Unexpected fetch ${path}`);
       return Response.json(item);
@@ -253,4 +254,95 @@ test('session page provides a home link and context label', async () => {
   assert.match(html, /href="\/">← 返回会话列表/);
   assert.match(html, /id="conversation"[^>]*>上下文</);
   assert.doesNotMatch(html, /连续对话/);
+});
+
+test('storage warnings and in-progress records are visible without usage data', async () => {
+  const active = {
+    ...record('A', 'first'),
+    state: 'in_progress',
+    complete: false,
+    usage: null,
+    response: { ...record('A', 'first').response, complete: false },
+  };
+  const { el } = await page('?session=first', [active], {
+    warnings: ['原有警告'],
+    storage: { pending: 2, pendingBytes: 2048, error: '磁盘写入失败', missing: 1 },
+  });
+  assert.match(el('warning').text(), /原有警告/);
+  assert.match(el('warning').text(), /待写入.*2.*2048/);
+  assert.match(el('warning').text(), /磁盘写入失败/);
+  assert.match(el('warning').text(), /缺失.*1/);
+  assert.match(el('request-list').text(), /进行中/);
+  assert.match(el('content').text(), /进行中/);
+  assert.doesNotMatch(el('content').text(), /记录不完整/);
+});
+
+test('polling clears pending warnings and reloads completed request', async () => {
+  const elements = new Map<string, Element>();
+  const el = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id) as Element;
+  };
+  let current = {
+    ...record('A', 'first'),
+    state: 'in_progress',
+    complete: false,
+    response: { ...record('A', 'first').response, complete: false },
+  };
+  let storage = { pending: 1, pendingBytes: 10, error: null, missing: 0 };
+  let poll: (() => void) | undefined;
+  runInNewContext(source, {
+    location: { search: '?session=first' },
+    URLSearchParams,
+    document: {
+      getElementById: el,
+      createElement: () => new Element(),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: (callback: () => void) => {
+      poll = callback;
+    },
+    fetch: async (path: string) =>
+      path === '/api/status'
+        ? Response.json({ warnings: [], storage })
+        : path === '/api/requests'
+          ? Response.json([current])
+          : Response.json(current),
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(el('warning').text(), /待写入/);
+  assert.match(el('content').text(), /进行中/);
+  current = {
+    ...current,
+    state: 'complete',
+    complete: true,
+    response: { ...current.response, complete: true },
+  };
+  storage = { ...storage, pending: 0, pendingBytes: 0 };
+  assert(poll);
+  poll();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(el('warning').hidden, true);
+  assert.match(el('request-list').text(), /已完成/);
+  assert.doesNotMatch(el('content').text(), /进行中/);
+});
+
+test('interrupted and legacy incomplete requests are identified as incomplete', async () => {
+  const interrupted = {
+    ...record('A', 'first'),
+    state: 'interrupted',
+    complete: false,
+    response: { ...record('A', 'first').response, complete: false },
+  };
+  const { el } = await page('?session=first', [interrupted]);
+  assert.match(el('request-list').text(), /已中断/);
+  assert.match(el('content').text(), /记录不完整/);
+  const legacy = {
+    ...record('B', 'first'),
+    complete: false,
+    response: { ...record('B', 'first').response, complete: false },
+  };
+  const old = await page('?session=first', [legacy]);
+  assert.match(old.el('request-list').text(), /记录残缺/);
+  assert.match(old.el('content').text(), /记录不完整/);
 });

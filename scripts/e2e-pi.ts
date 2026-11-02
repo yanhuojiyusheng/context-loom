@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -171,9 +171,11 @@ try {
     return info.pid as number;
   };
   try {
-    assert.match((await runPi()).output, /loom-e2e-ok/);
+    const first = await runPi();
+    assert.match(first.output, /loom-e2e-ok/, first.errors);
     servicePid = await ownService();
-    assert.match((await runPi()).output, /loom-e2e-ok/);
+    const second = await runPi();
+    assert.match(second.output, /loom-e2e-ok/, second.errors);
     assert.equal(await ownService(), servicePid, 'second pi must reuse the same service');
     let rows: Array<{ id: string; sessionId: string }> = [];
     for (let i = 0; i < 50; i++) {
@@ -185,7 +187,9 @@ try {
     assert.equal(new Set(rows.map((row) => row.sessionId)).size, 2);
     for (const row of rows) {
       assert(!row.sessionId.startsWith('unassigned-'));
-      const text = await readFile(join(dataDir, `${row.id}.json`), 'utf8');
+      const response = await fetch(`${baseUrl}/api/requests/${encodeURIComponent(row.id)}`);
+      assert.equal(response.status, 200);
+      const text = await response.text();
       assert(!text.includes(fakeKey));
       const record = JSON.parse(text);
       assert.equal(record.response.complete, true);

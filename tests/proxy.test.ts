@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
 
@@ -18,6 +19,7 @@ async function close(server: Server) {
   await new Promise<void>((resolve, reject) =>
     server.close((error) => (error ? reject(error) : resolve())),
   );
+  if ('shutdown' in server && typeof server.shutdown === 'function') await server.shutdown();
 }
 type RecordDetail = {
   error: string | null;
@@ -80,6 +82,14 @@ test('streams upstream bytes and persists request plus latest response without c
     assert(reader);
     const first = await reader.read();
     assert.match(new TextDecoder().decode(first.value), /你好/);
+    const inProgress = await (await fetch(`${base}/api/requests`)).json();
+    assert.equal(inProgress[0]?.state, 'in_progress');
+    assert.deepEqual((await (await fetch(`${base}/api/status`)).json()).storage, {
+      pending: 0,
+      pendingBytes: 0,
+      error: null,
+      missing: 0,
+    });
     release?.();
     while (!(await reader.read()).done) {
       /* drain */
@@ -129,6 +139,35 @@ test('streams upstream bytes and persists request plus latest response without c
   }
 });
 
+for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
+  test(`configured queue limit ${JSON.stringify(queueOptions)} rejects storage while still forwarding the response`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-queue-limit-'));
+    const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+    const upstreamUrl = await listen(upstream);
+    const loom = createLoomServer({ dataDir: dir, queueOptions });
+    const base = await listen(loom);
+    try {
+      const response = await fetch(
+        `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ model: 'test', messages: [] }),
+        },
+      );
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { choices: [] });
+      const status = await (await fetch(`${base}/api/status`)).json();
+      assert.equal(status.storage.missing, 1);
+      assert.match(status.warnings.join(' '), /记录失败/);
+      assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+    } finally {
+      await close(loom);
+      await close(upstream);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('write failure does not interrupt successful upstream response and is visible', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-failure-'));
   const blocked = join(dir, 'file');
@@ -157,6 +196,9 @@ test('write failure does not interrupt successful upstream response and is visib
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.match(status.warnings.join(' '), /记录失败/);
+    const storageStatus = (await (await fetch(`${base}/api/status`)).json()).storage;
+    assert.equal(storageStatus.missing, 1);
+    assert.ok(storageStatus.error);
     assert.equal(
       (await fetch(`${base}/api/requests`, { headers: { origin: 'https://evil.example' } })).status,
       403,
@@ -466,6 +508,85 @@ test('a client hanging up mid-stream still records an interrupted response', asy
   } finally {
     await close(upstream);
     await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stalled request write does not block upstream and is reported', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stalled-'));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  const originalCreate = storage.create.bind(storage);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  storage.create = async (input) => {
+    await gate;
+    await originalCreate(input);
+  };
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage, writeWaitMs: 20 });
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ messages: [] }),
+        signal: AbortSignal.timeout(1000),
+      },
+    );
+    assert.equal(response.status, 200);
+    const status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 1);
+    assert.match(status.warnings.join(' '), /记录/);
+  } finally {
+    release();
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('failed response persistence is shown as missing rather than in progress', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-response-failure-'));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  storage.complete = async () => {
+    throw new Error('disk full');
+  };
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage });
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ messages: [] }),
+      },
+    );
+    assert.equal(response.status, 200);
+    await response.text();
+    let status: { storage: { missing: number } } = { storage: { missing: 0 } };
+    for (let i = 0; i < 100; i++) {
+      status = await (await fetch(`${base}/api/status`)).json();
+      if (status.storage.missing) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(status.storage.missing, 1);
+    const list = await (await fetch(`${base}/api/requests`)).json();
+    assert.equal(list[0].state, 'interrupted');
+    assert.match(list[0].error, /记录|落盘/);
+    const detail = await (await fetch(`${base}/api/requests/${list[0].id}`)).json();
+    assert.equal(detail.state, 'interrupted');
+    assert.match(detail.error, /记录|落盘/);
+  } finally {
+    await close(loom);
+    await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
 });

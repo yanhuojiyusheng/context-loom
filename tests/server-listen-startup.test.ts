@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { listen, shutdownServer } from '../src/server-listen.ts';
+
+test('requests during storage startup receive a response and later requests are served normally', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-listen-startup-'));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const originalReady = AsyncStorage.prototype.waitUntilReady;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  AsyncStorage.prototype.waitUntilReady = async function () {
+    entered();
+    await gate;
+    await originalReady.call(this);
+  };
+  let started: Awaited<ReturnType<typeof listen>> | undefined;
+  const starting = listen({ baseUrl, port: address.port, dataDir: dir });
+  const requestChannel = channel('http.server.request.start');
+  let requestArrived!: () => void;
+  const arrival = new Promise<void>((resolve) => {
+    requestArrived = resolve;
+  });
+  const onRequest = () => requestArrived();
+  requestChannel.subscribe(onRequest);
+  try {
+    await waiting;
+    const responsePromise = fetch(`${baseUrl}/api/status`, { signal: AbortSignal.timeout(3000) });
+    await Promise.race([
+      arrival,
+      responsePromise.then(() => {
+        throw new Error('request was not observed during startup');
+      }),
+    ]);
+    release();
+    started = await starting;
+    const response = await responsePromise;
+    assert.equal(response.status, 200);
+    await response.text();
+    const readyResponse = await fetch(`${baseUrl}/api/status`, {
+      signal: AbortSignal.timeout(1000),
+    });
+    assert.equal(readyResponse.status, 200);
+    await readyResponse.text();
+  } finally {
+    requestChannel.unsubscribe(onRequest);
+    release();
+    started ??= await starting.catch(() => undefined);
+    if (started) await shutdownServer(started);
+    AsyncStorage.prototype.waitUntilReady = originalReady;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
