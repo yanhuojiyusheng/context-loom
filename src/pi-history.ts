@@ -52,6 +52,7 @@ export class PiHistoryParser {
   private previous: string | null = null;
   private readonly seen = new Set<string>();
   private readonly entries: PiHistoryEntry[] = [];
+  private readonly legacyIds: string[] = [];
   private readonly diagnostics: PiHistoryDiagnostic[] = [];
   private committedBytes = 0;
   private halted = false;
@@ -85,6 +86,11 @@ export class PiHistoryParser {
     }
     this.pending = this.pending.subarray(start);
     return this.entries.slice(before);
+  }
+
+  /** Release consumed records while retaining validation and legacy index state. */
+  drain(): PiHistoryEntry[] {
+    return this.entries.splice(0);
   }
 
   finish(): PiHistoryParseResult {
@@ -194,7 +200,7 @@ export class PiHistoryParser {
       typeof record.firstKeptEntryIndex === 'number'
     ) {
       const index = record.firstKeptEntryIndex - 1;
-      data.firstKeptEntryId = index === this.entries.length ? id : this.entries[index]?.id;
+      data.firstKeptEntryId = index === this.legacyIds.length ? id : this.legacyIds[index];
     }
     this.entries.push({
       id,
@@ -206,6 +212,7 @@ export class PiHistoryParser {
       data,
     });
     this.seen.add(id);
+    if (this.legacy) this.legacyIds.push(id);
     this.previous = id;
     this.committedBytes += bytes;
     return true;

@@ -78,6 +78,30 @@ test('chunked parsing yields identical entries at arbitrary boundaries', () => {
   }
 });
 
+test('draining parsed entries retains legacy compaction boundaries and duplicate detection', () => {
+  const parser = new PiHistoryParser();
+  parser.push(jsonl({ type: 'session', id: 's' }, { type: 'message', message: { role: 'user' } }));
+  assert.deepEqual(
+    parser.drain().map((entry) => entry.id),
+    ['v1:2'],
+  );
+  assert.deepEqual(parser.finish().entries, []);
+  const [compaction] = parser.push(jsonl({ type: 'compaction', firstKeptEntryIndex: 1 }));
+  assert.equal(compaction?.data.firstKeptEntryId, 'v1:2');
+  assert.deepEqual(
+    parser.drain().map((entry) => entry.id),
+    ['v1:3'],
+  );
+
+  const modern = new PiHistoryParser();
+  modern.push(
+    jsonl({ type: 'session', id: 's', version: 3 }, { type: 'future', id: 'a', parentId: null }),
+  );
+  modern.drain();
+  modern.push(jsonl({ type: 'future', id: 'a', parentId: null }));
+  assert.equal(modern.finish().diagnostics[0]?.code, 'duplicate-id');
+});
+
 test('projects the selected branch and latest compaction while preserving unknown entries', () => {
   const result = parsePiHistory(
     jsonl(
