@@ -107,11 +107,34 @@ async function main(args: string[]): Promise<void> {
 
   if (command === 'start') noArgs('start', args);
   const running = await findService(options.baseUrl);
-  report(
-    running ?? (await ensureService(options)),
-    options,
-    running ? 'already running' : 'started',
-  );
+  const service = running ?? (await ensureService(options));
+  if (command === 'install') {
+    if (
+      !Array.isArray(service.capabilities) ||
+      !service.capabilities.includes('pi-session-sync-v1')
+    ) {
+      throw new Error(
+        'The running service does not support pi history sync. Extension installed; run "loom restart", then "loom install pi" again.',
+      );
+    }
+    try {
+      const response = await fetch(`${options.baseUrl}/api/pi/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'all' }),
+        signal: AbortSignal.timeout(2000),
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      console.log('pi history sync scheduled. View progress in the panel.');
+    } catch (error) {
+      throw new Error(
+        'Unable to schedule pi history sync. Extension installed; inspect the service and retry "loom install pi".',
+        { cause: error },
+      );
+    }
+  }
+  report(service, options, running ? 'already running' : 'started');
 }
 
 await main(process.argv.slice(2));

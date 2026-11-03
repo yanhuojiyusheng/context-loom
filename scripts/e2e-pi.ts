@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -13,6 +14,15 @@ assert(cli, 'Set PI_CLI to the installed pi JavaScript CLI entry');
 const root = await mkdtemp(join(tmpdir(), 'loom-e2e-'));
 const agentDir = join(root, 'agent with spaces');
 const dataDir = join(root, 'records');
+const sessionDir = join(agentDir, 'sessions');
+const isolatedEnv = {
+  ...process.env,
+  HOME: root,
+  PI_CODING_AGENT_DIR: agentDir,
+  LOOM_PI_SESSION_DIRS: sessionDir,
+  LOOM_DATA_DIR: dataDir,
+};
+await mkdir(sessionDir, { recursive: true });
 let servicePid: number | undefined;
 async function listen(server: Server) {
   await new Promise<void>((done, reject) => {
@@ -82,7 +92,7 @@ try {
       },
     }),
   );
-  const runPi = (url = baseUrl, model = 'local-test') =>
+  const runPi = (url = baseUrl, model = 'local-test', sessionFile?: string) =>
     new Promise<{ output: string; errors: string; code: number | null }>((done, reject) => {
       const child = spawn(
         process.execPath,
@@ -94,7 +104,7 @@ try {
           '--no-prompt-templates',
           '--no-themes',
           '--no-context-files',
-          '--no-session',
+          ...(sessionFile ? ['--session', sessionFile] : ['--no-session']),
           '--no-tools',
           '--print',
           '--model',
@@ -104,10 +114,8 @@ try {
         {
           cwd: root,
           env: {
-            ...process.env,
-            PI_CODING_AGENT_DIR: agentDir,
+            ...isolatedEnv,
             LOOM_URL: url,
-            LOOM_DATA_DIR: dataDir,
           },
           stdio: ['ignore', 'pipe', 'pipe'],
         },
@@ -170,6 +178,72 @@ try {
     assert.equal(resolve(info.dataDir), resolve(dataDir));
     return info.pid as number;
   };
+  const stopOwnedService = async () => {
+    if (!servicePid) return;
+    assert.equal(await ownService(), servicePid);
+    process.kill(servicePid);
+    for (let i = 0; i < 250; i++) {
+      try {
+        process.kill(servicePid, 0);
+      } catch {
+        servicePid = undefined;
+        return;
+      }
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    throw new Error('Test service must exit before deleting its data');
+  };
+  const installAndSchedule = () =>
+    new Promise<void>((done, reject) => {
+      const child = spawn(process.execPath, [join(projectRoot, 'src/cli.ts'), 'install', 'pi'], {
+        cwd: root,
+        env: { ...isolatedEnv, LOOM_URL: baseUrl },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on('data', (chunk) => {
+        output += chunk;
+      });
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('Isolated loom install timed out'));
+      }, 15_000);
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0 || !output.includes('pi history sync scheduled'))
+          reject(new Error(`Isolated loom install failed: ${output}`));
+        else done();
+      });
+    });
+  const waitForSync = async () => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const state = await (await fetch(`${baseUrl}/api/pi/sync`)).json();
+      if (state.phase === 'idle') {
+        assert.equal(state.failed, 0, JSON.stringify(state));
+        return;
+      }
+      if (state.phase === 'failed') throw new Error(JSON.stringify(state));
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    throw new Error('History sync timed out');
+  };
+  const scan = async () => {
+    const response = await fetch(`${baseUrl}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.equal(response.status, 202);
+    await waitForSync();
+  };
   try {
     const first = await runPi();
     assert.match(first.output, /loom-e2e-ok/, first.errors);
@@ -213,10 +287,8 @@ try {
       {
         cwd: root,
         env: {
-          ...process.env,
-          PI_CODING_AGENT_DIR: agentDir,
+          ...isolatedEnv,
           LOOM_URL: baseUrl,
-          LOOM_DATA_DIR: dataDir,
         },
         stdio: ['pipe', 'pipe', 'pipe'],
       },
@@ -289,6 +361,83 @@ try {
       rpc.kill();
       await closed;
     }
+    const sessionFile = join(sessionDir, 'persistent session.jsonl');
+    const persistent = await runPi(baseUrl, 'local-test', sessionFile);
+    assert.equal(persistent.code, 0, persistent.errors);
+    assert.match(persistent.output, /loom-e2e-ok/, persistent.errors);
+    const bytes = await readFile(sessionFile);
+    const sessionId = JSON.parse(bytes.toString().split('\n')[0] ?? '').id;
+    const hash = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
+    await installAndSchedule();
+    await waitForSync();
+    type Source = { id: string; sessionId: string; hidden: boolean; status: string };
+    const sources = async (): Promise<Source[]> =>
+      (await fetch(`${baseUrl}/api/pi/sessions`)).json();
+    const source = (await sources()).find((item) => item.sessionId === sessionId);
+    assert(source, 'installed CLI must schedule discovery of the persistent pi session');
+    const historyUrl = `${baseUrl}/api/pi/sessions/${source.id}`;
+    const history = await (await fetch(historyUrl)).json();
+    assert.deepEqual(
+      history.projection.messages
+        .map((message: { role: string }) => message.role)
+        .filter((role: string) => role !== 'system'),
+      ['user', 'assistant'],
+    );
+    assert.equal(
+      (await (await fetch(`${baseUrl}/api/requests`)).json()).length,
+      6,
+      'imported history must not be counted as proxy requests',
+    );
+    assert.equal(hash(await readFile(sessionFile)), hash(bytes), 'sync must not write to pi files');
+    const hide = await fetch(`${historyUrl}/hide`, { method: 'POST' });
+    assert.equal(hide.status, 200);
+    assert.equal((await hide.json()).baselineEstablished, true);
+    assert.equal((await sources()).find((item) => item.id === source.id)?.hidden, true);
+    await scan();
+    assert.equal(
+      (await sources()).find((item) => item.id === source.id)?.hidden,
+      true,
+      'unchanged history must remain hidden',
+    );
+    const appended = await runPi(baseUrl, 'local-test', sessionFile);
+    assert.equal(appended.code, 0, appended.errors);
+    const appendedBytes = await readFile(sessionFile);
+    assert(
+      appendedBytes.subarray(0, bytes.length).equals(bytes),
+      'pi must append to the same session',
+    );
+    await scan();
+    assert.equal((await sources()).find((item) => item.id === source.id)?.hidden, false);
+    const updated = await (await fetch(historyUrl)).json();
+    assert.equal(
+      updated.projection.messages.filter((message: { role: string }) => message.role !== 'system')
+        .length,
+      4,
+    );
+    assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
+    const previousPid = servicePid;
+    await stopOwnedService();
+    await installAndSchedule();
+    servicePid = await ownService();
+    assert.notEqual(servicePid, previousPid);
+    await waitForSync();
+    assert.deepEqual((await (await fetch(historyUrl)).json()).projection, updated.projection);
+    assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 7);
+    await rm(sessionFile);
+    await scan();
+    assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'missing');
+    assert.deepEqual(
+      (await (await fetch(historyUrl)).json()).projection,
+      updated.projection,
+      'source disappearance must retain history',
+    );
+    await writeFile(sessionFile, appendedBytes);
+    await scan();
+    assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'available');
+    assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
+    console.log(
+      'PASS: real persistent pi session, install-triggered sync, append, hidden activity recovery, restart, read-only source, missing-source retention',
+    );
     assert.equal((await fetch(`${baseUrl}/app.js`)).status, 200);
     console.log(
       'PASS: installed extension discovery, cold start, PID reuse, distinct sessions, complete records, credential exclusion, web asset',
@@ -301,17 +450,7 @@ try {
       /* no service started */
     }
     if (servicePid) {
-      process.kill(servicePid);
-      for (let i = 0; i < 50; i++) {
-        try {
-          process.kill(servicePid, 0);
-        } catch {
-          servicePid = undefined;
-          break;
-        }
-        await new Promise((done) => setTimeout(done, 20));
-      }
-      assert.equal(servicePid, undefined, 'test service must exit before deleting its data');
+      await stopOwnedService();
       console.log('PASS: test service stopped');
     }
   }

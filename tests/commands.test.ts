@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -163,6 +164,68 @@ test('stop refuses an unrelated listener and leaves it running', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const scenario of ['old-service', 'schedule-error', 'supported', 'stalled'] as const) {
+  test(`install pi verifies sync support and scheduling: ${scenario}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-install-sync-'));
+    let scheduled = 0;
+    const server = createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/api/status') {
+        res.end(
+          JSON.stringify({
+            service: 'context-loom',
+            protocolVersion: 1,
+            pid: process.pid,
+            dataDir: dir,
+            ...(scenario !== 'old-service' && { capabilities: ['pi-session-sync-v1'] }),
+          }),
+        );
+        return;
+      }
+      if (req.url === '/api/pi/sync' && req.method === 'POST') {
+        scheduled++;
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        assert.deepEqual(JSON.parse(body), { mode: 'all' });
+        if (scenario === 'stalled') return;
+        res.statusCode = scenario === 'schedule-error' ? 503 : 202;
+        res.end(JSON.stringify({ scheduled: scenario !== 'schedule-error' }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    try {
+      const result = await run(address.port, dir, 'install', 'pi');
+      assert.match(result.output, /pi extension:/);
+      if (scenario === 'supported') {
+        assert.equal(result.code, 0, result.output);
+        assert.match(result.output, /pi history sync scheduled/i);
+      } else {
+        assert.notEqual(result.code, 0, result.output);
+        assert.doesNotMatch(result.output, /pi history sync scheduled/i);
+        assert.match(
+          result.output,
+          scenario === 'old-service' ? /restart/i : /unable to schedule pi history sync/i,
+        );
+      }
+      assert.equal(scheduled, scenario === 'old-service' ? 0 : 1);
+      assert.equal(
+        await responds(address.port),
+        true,
+        'install must leave the existing service running',
+      );
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('shutdown waits for active responses and storage before completing', async () => {
   const { shutdownServer } = await import('../src/server-listen.ts');
