@@ -1,0 +1,486 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer, request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { createLoomServer } from '../src/server.ts';
+
+// Every path, database, and listening socket belongs to this test. In particular,
+// background sync must never discover the developer's real pi sessions.
+async function fixture(
+  run: (context: {
+    base: string;
+    storage: AsyncStorage;
+    dir: string;
+    server: ReturnType<typeof createLoomServer>;
+  }) => Promise<void>,
+) {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-api-'));
+  const agentDir = join(dir, 'agent');
+  await mkdir(join(agentDir, 'sessions'), { recursive: true });
+  const oldAgent = process.env.PI_CODING_AGENT_DIR;
+  const oldRoots = process.env.LOOM_PI_SESSION_DIRS;
+  const oldHome = process.env.HOME;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.LOOM_PI_SESSION_DIRS = join(agentDir, 'sessions');
+  process.env.HOME = dir;
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const server = createLoomServer({ dataDir: dir, storage });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    await run({ base: `http://127.0.0.1:${address.port}`, storage, dir, server });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    if (oldAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgent;
+    if (oldRoots === undefined) delete process.env.LOOM_PI_SESSION_DIRS;
+    else process.env.LOOM_PI_SESSION_DIRS = oldRoots;
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function seed(
+  storage: AsyncStorage,
+  dir: string,
+  id: string,
+  sessionId: string,
+  suffix = '',
+) {
+  await storage.putPiSource({
+    id,
+    sessionId,
+    path: join(dir, `${id}.jsonl`),
+    root: dir,
+    identity: `synthetic-${id}`,
+    status: 'available',
+  });
+  const message = (entryId: string, parentId: string | null, content: string, offset: number) => ({
+    id: entryId,
+    parentId,
+    type: 'message',
+    timestamp: null,
+    offset,
+    raw: { type: 'message', id: entryId, parentId, message: { role: 'user', content } },
+  });
+  await storage.commitPiBatch({
+    sourceId: id,
+    generation: 0,
+    expectedOffset: 0,
+    offset: 30,
+    entries: [
+      message('root', null, `root-${suffix}`, 0),
+      message('left', 'root', `left-${suffix}`, 10),
+      message('right', 'root', `right-${suffix}`, 20),
+    ],
+  });
+}
+
+async function json(base: string, path: string, init?: RequestInit) {
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  return { status: response.status, text, body: text ? JSON.parse(text) : undefined };
+}
+const post = (body?: unknown): RequestInit => ({
+  method: 'POST',
+  ...(body === undefined
+    ? {}
+    : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+});
+
+test('history-only sessions and selected branches remain distinct from captured requests', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-one', 'session-one', 'one');
+    const list = await json(base, '/api/pi/sessions');
+    assert.equal(list.status, 200);
+    assert.match(list.text, /source-one/);
+    assert.match(list.text, /session-one/);
+    assert.deepEqual((await json(base, '/api/requests')).body, []);
+
+    const selected = await json(base, '/api/pi/sessions/source-one?leaf=left');
+    assert.equal(selected.status, 200);
+    assert.match(selected.text, /root-one/);
+    assert.match(selected.text, /left-one/);
+    // The unselected branch may be present in metadata; only the projection must exclude it.
+    const projection = selected.body.projection ?? selected.body;
+    assert.doesNotMatch(JSON.stringify(projection.messages), /right-one/);
+    assert.match(JSON.stringify(projection.messages), /left-one/);
+    const fallback = await json(base, '/api/pi/sessions/source-one');
+    assert.equal(fallback.status, 200);
+    assert.match(JSON.stringify((fallback.body.projection ?? fallback.body).messages), /right-one/);
+  });
+});
+
+test('persisted legacy compaction and hook messages retain pi projection semantics', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    for (const version of [1, 2]) {
+      const id = `legacy-${version}`;
+      await storage.putPiSource({
+        id,
+        sessionId: id,
+        root: dir,
+        path: join(dir, id),
+        identity: id,
+        status: 'available',
+      });
+      const legacy = version === 1;
+      const ids = legacy ? ['v1:2', 'v1:3', 'v1:4'] : ['a', 'b', 'c'];
+      const raw = [
+        { type: 'message', message: { role: 'user', content: 'kept' } },
+        { type: 'message', message: { role: 'hookMessage', content: 'custom-content' } },
+        {
+          type: 'compaction',
+          summary: 'summary',
+          ...(legacy ? { firstKeptEntryIndex: 1 } : { firstKeptEntryId: 'a' }),
+        },
+      ];
+      await storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 300,
+        checkpoint: { hash: 'fixture', header: { type: 'session', id, version } },
+        entries: raw.map((item, index) => ({
+          id: ids[index]!,
+          parentId: ids[index - 1] ?? null,
+          type: item.type,
+          timestamp: null,
+          offset: index * 100,
+          raw: item,
+        })),
+      });
+      const result = await json(base, `/api/pi/sessions/${id}`);
+      assert.equal(result.status, 200);
+      assert.deepEqual(
+        result.body.projection.messages.map((message: { role: string }) => message.role),
+        ['compactionSummary', 'user', 'custom'],
+      );
+      assert.deepEqual(result.body.projection.diagnostics, []);
+      assert.equal(result.body.projection.path[1].raw.message.role, 'hookMessage');
+      assert.deepEqual(
+        (await storage.listPiEntries(id)).map((entry) => entry.raw),
+        raw,
+      );
+    }
+  });
+});
+
+test('duplicate pi session IDs keep their sources and branch projections separate', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-a', 'same-session', 'alpha');
+    await seed(storage, dir, 'source-b', 'same-session', 'beta');
+    const list = await json(base, '/api/pi/sessions');
+    assert.equal(list.status, 200);
+    assert.match(list.text, /source-a/);
+    assert.match(list.text, /source-b/);
+    const a = await json(base, '/api/pi/sessions/source-a?leaf=left');
+    const b = await json(base, '/api/pi/sessions/source-b?leaf=left');
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+    assert.match(a.text, /left-alpha/);
+    assert.doesNotMatch(a.text, /left-beta/);
+    assert.match(b.text, /left-beta/);
+    assert.doesNotMatch(b.text, /left-alpha/);
+    for (const action of ['hide', 'restore', 'delete-missing']) {
+      assert.equal((await json(base, `/api/pi/sessions/source-a/${action}`, post())).status, 409);
+    }
+    assert.deepEqual(await storage.listHiddenPiSessions(), []);
+  });
+});
+
+test('unknown and malformed sources and branches return safe errors', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-one', 'session-one', 'private-message');
+    assert.equal((await json(base, '/api/pi/sessions/unknown')).status, 404);
+    assert.equal((await json(base, '/api/pi/sessions/source-one?leaf=missing')).status, 404);
+    for (const path of ['/api/pi/sessions/%ZZ', '/api/pi/sessions/%2F']) {
+      const result = await json(base, path);
+      assert.equal(result.status, 400);
+      assert.doesNotMatch(result.text, /private-message/);
+    }
+  });
+});
+
+test('sync status, manual sync and failed retry reject invalid modes', async () => {
+  await fixture(async ({ base }) => {
+    const status = await json(base, '/api/pi/sync');
+    assert.equal(status.status, 200);
+    for (const mode of ['all', 'failed']) {
+      const result = await json(base, '/api/pi/sync', post({ mode }));
+      assert.ok(result.status === 200 || result.status === 202 || result.status === 204);
+    }
+    assert.equal((await json(base, '/api/pi/sync', post({ mode: 'invalid' }))).status, 400);
+    assert.equal((await json(base, '/api/pi/sync', post({}))).status, 400);
+  });
+});
+
+async function importSource(base: string, storage: AsyncStorage, dir: string) {
+  const file = join(dir, 'agent', 'sessions', 'cleanup.jsonl');
+  await writeFile(
+    file,
+    `${JSON.stringify({ type: 'session', id: 'cleanup-session', version: 3 })}\n${JSON.stringify({ type: 'message', id: 'a', parentId: null, message: { role: 'user', content: 'keep-until-confirmed' } })}\n`,
+  );
+  assert.equal((await json(base, '/api/pi/sync', post({ mode: 'all' }))).status, 202);
+  for (let i = 0; i < 300; i++) {
+    const state = await storage.getPiSyncState();
+    if (state?.phase === 'idle') break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal((await storage.getPiSyncState())?.phase, 'idle');
+  const source = (await storage.listPiSources())[0];
+  assert.ok(source);
+  return { file, source, path: `/api/pi/sessions/${source.id}/delete-missing` };
+}
+
+test('confirmed cleanup removes only the missing session and leaves a durable tombstone', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    for (const sessionId of ['cleanup-session', 'unrelated']) {
+      await storage.create({
+        id: sessionId,
+        sessionId,
+        createdAt: '2026-01-01',
+        request: { messages: [] },
+      });
+      await storage.complete(sessionId, { status: 'complete', response: {}, rawResponse: '' });
+    }
+    await rm(file);
+    assert.equal((await json(base, path, post())).status, 409);
+    assert.equal((await storage.listPiEntries(String(source.id))).length, 1);
+    const result = await json(base, path, post({ confirm: true }));
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(await storage.listPiEntries(String(source.id)), []);
+    assert.equal(await storage.get('cleanup-session'), undefined);
+    assert.ok(await storage.get('unrelated'));
+    assert.equal((await storage.listPiSources())[0]?.status, 'cleaned');
+    assert.deepEqual((await json(base, '/api/pi/sessions')).body, []);
+    await assert.rejects(
+      storage.create({
+        id: 'late',
+        sessionId: 'cleanup-session',
+        createdAt: '2026-01-01',
+        request: {},
+      }),
+      /cleaned/,
+    );
+  });
+});
+
+test('cleanup retains data while a proxy request body is still arriving', async () => {
+  await fixture(async ({ base, storage, dir, server }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    await rm(file);
+    const arrived = new Promise<void>((resolve) => {
+      server.once('request', () => resolve());
+    });
+    const proxy = request(
+      `${base}/proxy/${encodeURIComponent('http://127.0.0.1:1')}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'x-loom-session': 'cleanup-session' },
+      },
+    );
+    proxy.on('error', () => {});
+    proxy.write('{');
+    await arrived;
+    try {
+      assert.equal((await json(base, path, post({ confirm: true }))).status, 409);
+      assert.equal((await storage.listPiEntries(String(source.id))).length, 1);
+    } finally {
+      proxy.destroy();
+    }
+  });
+});
+
+test('cleanup waits for upstream completion and pending response persistence', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    await rm(file);
+    let endResponse!: () => void;
+    let arrived!: () => void;
+    const upstreamArrived = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const upstream = createServer((_req, res) => {
+      endResponse = () =>
+        res.end(
+          JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }),
+        );
+      arrived();
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const address = upstream.address();
+    assert.ok(address && typeof address !== 'string');
+    let release!: () => void;
+    let completing!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const completionStarted = new Promise<void>((resolve) => {
+      completing = resolve;
+    });
+    const complete = storage.complete.bind(storage);
+    storage.complete = async (...args) => {
+      completing();
+      await gate;
+      return complete(...args);
+    };
+    const response = fetch(
+      `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}`)}/chat/completions`,
+      {
+        ...post({ messages: [] }),
+        headers: { 'content-type': 'application/json', 'x-loom-session': 'cleanup-session' },
+      },
+    );
+    try {
+      await upstreamArrived;
+      assert.equal((await json(base, path, post({ confirm: true }))).status, 409);
+      endResponse();
+      await (await response).text();
+      await completionStarted;
+      assert.equal((await json(base, path, post({ confirm: true }))).status, 409);
+      assert.equal((await storage.listPiEntries(String(source.id))).length, 1);
+      release();
+      for (let i = 0; i < 100; i++) {
+        const rows = await storage.list();
+        if (rows[0]?.status === 'complete') break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal((await json(base, path, post({ confirm: true }))).status, 200);
+      assert.deepEqual(await storage.list(), []);
+    } finally {
+      release();
+      endResponse?.();
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      await response.catch(() => {});
+    }
+  });
+});
+
+test('cleanup blocks new requests until its transaction has finished', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const { file, path } = await importSource(base, storage, dir);
+    await rm(file);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const cleanup = storage.cleanupMissingPiSource.bind(storage);
+    storage.cleanupMissingPiSource = async (...args) => {
+      entered();
+      await gate;
+      return cleanup(...args);
+    };
+    const deleting = json(base, path, post({ confirm: true }));
+    try {
+      await started;
+      const blocked = await json(
+        base,
+        `/proxy/${encodeURIComponent('http://127.0.0.1:1')}/chat/completions`,
+        {
+          ...post({ messages: [] }),
+          headers: { 'content-type': 'application/json', 'x-loom-session': 'cleanup-session' },
+        },
+      );
+      assert.equal(blocked.status, 409);
+      assert.deepEqual(await storage.list(), []);
+    } finally {
+      release();
+    }
+    assert.equal((await deleting).status, 200);
+  });
+});
+
+test('cleanup preserves history when a source returns or its root becomes inaccessible', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    assert.equal((await json(base, path, post({ confirm: true }))).status, 409);
+    await rm(file);
+    await rm(join(dir, 'agent', 'sessions'), { recursive: true });
+    assert.equal((await json(base, path, post({ confirm: true }))).status, 409);
+    assert.equal((await storage.listPiEntries(String(source.id))).length, 1);
+    assert.notEqual((await storage.listPiSources())[0]?.status, 'cleaned');
+  });
+});
+
+test('hide rejects a source whose identity changes during its scan', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-one', 'session-one');
+    const list = storage.listPiSources.bind(storage);
+    let calls = 0;
+    storage.listPiSources = async () => {
+      const sources = await list();
+      calls++;
+      return calls >= 3
+        ? sources.map((source) => ({ ...source, identity: 'replacement' }))
+        : sources;
+    };
+    const result = await json(base, '/api/pi/sessions/source-one/hide', post());
+    assert.equal(result.status, 409);
+    assert.deepEqual(await storage.listHiddenPiSessions(), []);
+  });
+});
+
+test('hide records a verified file watermark including an incomplete tail', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const file = join(dir, 'agent', 'sessions', 'session.jsonl');
+    const body =
+      `${JSON.stringify({ type: 'session', id: 'watermark', version: 3 })}\n` +
+      `${JSON.stringify({ type: 'message', id: 'a', parentId: null })}\n` +
+      '{"type":';
+    await writeFile(file, body);
+    assert.equal((await json(base, '/api/pi/sync', post({ mode: 'all' }))).status, 202);
+    for (let i = 0; i < 200 && (await storage.listPiSources()).length === 0; i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    const source = (await storage.listPiSources())[0];
+    assert.ok(source);
+    const result = await json(base, `/api/pi/sessions/${source.id}/hide`, post());
+    assert.equal(result.status, 200);
+    assert.equal(result.body.baselineEstablished, true);
+    const listed = (await json(base, '/api/pi/sessions')).body;
+    assert.equal(listed[0].hiddenBaselineEstablished, true);
+    const hidden = (await storage.listHiddenPiSessions())[0];
+    assert.equal(hidden?.sourceId, source.id);
+    assert.equal(hidden?.baselineIdentity, source.identity);
+    assert.equal(hidden?.baselineOffset, Buffer.byteLength(body));
+    assert.equal(hidden?.baselineHash, createHash('sha256').update(body).digest('hex'));
+    assert.equal(typeof hidden?.generation, 'number');
+  });
+});
+
+test('hide and restore preserve history and reject deletion of available sources', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-one', 'session-one', 'one');
+    const path = '/api/pi/sessions/source-one';
+    const hide = await json(base, `${path}/hide`, post());
+    assert.equal(hide.status, 200);
+    assert.equal(hide.body.baselineEstablished, false);
+    const hidden = await json(base, '/api/pi/sessions');
+    assert.equal(hidden.body[0].hiddenBaselineEstablished, false);
+    assert.equal(hidden.status, 200);
+    assert.match(hidden.text, /source-one/);
+    assert.match(hidden.text, /"hidden"\s*:\s*true/);
+    const refused = await json(base, `${path}/delete-missing`, post());
+    assert.ok(refused.status >= 400 && refused.status < 500);
+    assert.ok((await json(base, `${path}/restore`, post())).status < 300);
+    const restored = await json(base, path);
+    assert.equal(restored.status, 200);
+    assert.match(restored.text, /right-one/);
+    assert.equal((await storage.listPiEntries('source-one')).length, 3);
+  });
+});

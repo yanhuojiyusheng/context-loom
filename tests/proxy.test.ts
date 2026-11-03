@@ -58,6 +58,7 @@ test('streams upstream bytes and persists request plus latest response without c
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
   const base = await listen(loom);
   try {
     const page = await fetch(`${base}/`);
@@ -226,6 +227,7 @@ test('preserves upstream errors and marks interrupted responses as incomplete', 
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
   const base = await listen(loom);
   const send = () =>
     fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
@@ -277,6 +279,7 @@ test('persists HTTP 200 stream errors as incomplete while preserving upstream by
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
   const base = await listen(loom);
   try {
     const response = await fetch(
@@ -435,6 +438,7 @@ test('a client hanging up after the terminal chunk still records a complete resp
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
   const base = await listen(loom);
   try {
     const controller = new AbortController();
@@ -481,6 +485,7 @@ test('a client hanging up mid-stream still records an interrupted response', asy
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
   const base = await listen(loom);
   try {
     const controller = new AbortController();

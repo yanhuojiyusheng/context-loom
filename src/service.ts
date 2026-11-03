@@ -50,6 +50,7 @@ export interface ServiceInfo {
   protocolVersion: number;
   pid: number;
   dataDir: string;
+  capabilities?: string[];
 }
 export interface ServiceOptions {
   baseUrl: string;

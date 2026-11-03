@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -7,8 +7,11 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { AsyncStorage } from './async-storage.ts';
+import { projectPiBranch } from './pi-history.ts';
+import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import { backendOf, requestTokens } from './tokens.ts';
@@ -88,12 +91,29 @@ export function createLoomServer({
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
   writeWaitMs = 1000,
   queueOptions,
+  piRoots,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
   writeWaitMs?: number;
   queueOptions?: WriteQueueOptions;
+  piRoots?: string[];
 }) {
+  const agentDir = process.env.PI_CODING_AGENT_DIR
+    ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
+    : join(homedir(), '.pi', 'agent');
+  const roots = piRoots ?? [
+    join(agentDir, 'sessions'),
+    ...(process.env.LOOM_PI_SESSION_DIRS ?? '')
+      .split(delimiter)
+      .filter(Boolean)
+      .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
+  ];
+  const sync = new PiSync(storage, { roots });
+  let piMutation = false;
+  let syncStarted = false;
+  const blockedSessions = new Set<string>();
+  const sessionRequests = new Map<string, number>();
   const warnings: string[] = [];
   const warn = (message: string) => {
     warnings.push(`${new Date().toISOString()} ${message}`);
@@ -129,6 +149,8 @@ export function createLoomServer({
     };
   };
   const server = createServer(async (req, res) => {
+    let releaseRequest = () => {};
+    let responseOwnsRequest = false;
     try {
       const host = req.headers.host ?? '';
       if (
@@ -163,6 +185,7 @@ export function createLoomServer({
         json(res, 200, {
           service: 'context-loom',
           protocolVersion: 1,
+          capabilities: ['pi-session-sync-v1'],
           pid: process.pid,
           dataDir: resolve(dataDir),
           warnings,
@@ -174,6 +197,233 @@ export function createLoomServer({
           },
         });
         return;
+      }
+      if (path === '/api/pi/sync') {
+        if (req.method === 'GET') {
+          json(
+            res,
+            200,
+            (await storage.getPiSyncState()) ?? {
+              phase: 'idle',
+              completed: 0,
+              failed: 0,
+              error: null,
+            },
+          );
+          return;
+        }
+        if (req.method === 'POST') {
+          let body = '';
+          for await (const chunk of req) {
+            body += chunk.toString();
+            if (body.length > 4096) {
+              json(res, 413, { error: 'Request too large' });
+              return;
+            }
+          }
+          let mode: unknown;
+          try {
+            mode = JSON.parse(body).mode;
+          } catch {
+            json(res, 400, { error: 'Invalid sync mode' });
+            return;
+          }
+          if (mode !== 'all' && mode !== 'failed') {
+            json(res, 400, { error: 'Invalid sync mode' });
+            return;
+          }
+          if (piMutation) {
+            json(res, 409, { error: 'Session operation in progress' });
+            return;
+          }
+          void sync.scan(mode).catch(() => warn('pi 同步失败。'));
+          json(res, 202, { accepted: true });
+          return;
+        }
+      }
+      if (path === '/api/pi/sessions' && req.method === 'GET') {
+        const sources = (await storage.listPiSources()).filter(
+          (source) => source.status !== 'cleaned',
+        );
+        const hidden = await storage.listHiddenPiSessions();
+        json(
+          res,
+          200,
+          sources.map((source) => ({
+            ...source,
+            hidden:
+              sources.filter((other) => other.sessionId === source.sessionId).length === 1 &&
+              hidden.some((item) => item.sessionId === source.sessionId),
+            hiddenBaselineEstablished: hidden.some(
+              (item) => item.sessionId === source.sessionId && item.baselineOffset !== null,
+            ),
+            conflict: sources.filter((other) => other.sessionId === source.sessionId).length > 1,
+          })),
+        );
+        return;
+      }
+      if (path.startsWith('/api/pi/sessions/')) {
+        const parts = path.slice('/api/pi/sessions/'.length).split('/');
+        let id: string;
+        try {
+          id = decodeURIComponent(parts[0] ?? '');
+          if (!id || id.includes('/') || id.includes('\\')) throw new Error();
+        } catch {
+          json(res, 400, { error: 'Invalid source ID' });
+          return;
+        }
+        const sources = await storage.listPiSources();
+        const source = sources.find((item) => item.id === id);
+        if (!source || source.status === 'cleaned') {
+          json(res, 404, { error: 'Source not found' });
+          return;
+        }
+        if (req.method === 'GET' && parts.length === 1) {
+          const rows = await storage.listPiEntries(id);
+          const header = (await storage.listPiGenerations(id)).find((item) => item.active)
+            ?.checkpoint?.header;
+          const legacy = header && (header.version === undefined || header.version === 1);
+          const migrateHooks = legacy || header?.version === 2;
+          const entries = rows.map((row, index) => {
+            const raw = row.raw as Record<string, unknown>;
+            const data = { ...raw };
+            const message = object(raw.message);
+            if (migrateHooks && raw.type === 'message' && message?.role === 'hookMessage')
+              data.message = { ...message, role: 'custom' };
+            if (legacy && raw.type === 'compaction' && typeof raw.firstKeptEntryIndex === 'number')
+              data.firstKeptEntryId = rows[raw.firstKeptEntryIndex - 1]?.id;
+            return { ...row, line: index + 2, raw, data };
+          });
+          const leaf = new URL(req.url ?? '/', 'http://localhost').searchParams.get('leaf');
+          if (leaf !== null && !entries.some((entry) => entry.id === leaf)) {
+            json(res, 404, { error: 'Branch not found' });
+            return;
+          }
+          const parents = new Set(entries.map((entry) => entry.parentId));
+          const leaves = entries.filter((entry) => !parents.has(entry.id)).map((entry) => entry.id);
+          json(res, 200, {
+            source,
+            leaves,
+            projection: projectPiBranch(entries, leaf ?? undefined),
+          });
+          return;
+        }
+        if (
+          req.method === 'POST' &&
+          parts.length === 2 &&
+          ['hide', 'restore', 'delete-missing'].includes(parts[1] ?? '')
+        ) {
+          const deleting = parts[1] === 'delete-missing';
+          if (deleting) {
+            let body = '';
+            for await (const chunk of req) {
+              body += chunk.toString();
+              if (body.length > 4096) {
+                json(res, 413, { error: 'Request too large' });
+                return;
+              }
+            }
+            let confirmed = false;
+            try {
+              confirmed = JSON.parse(body).confirm === true;
+            } catch {}
+            if (!confirmed) {
+              json(res, 409, { error: 'Explicit cleanup confirmation is required' });
+              return;
+            }
+          }
+          if (piMutation) {
+            json(res, 409, { error: 'Session operation in progress' });
+            return;
+          }
+          piMutation = true;
+          const session = String(source.sessionId);
+          if (deleting) blockedSessions.add(session);
+          try {
+            await sync.stop();
+            if (deleting) {
+              const deadline = Date.now() + 500;
+              while (sessionRequests.has(session) && Date.now() < deadline)
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              if (sessionRequests.has(session)) {
+                json(res, 409, {
+                  error: 'Session requests are still arriving or pending; data retained',
+                });
+                return;
+              }
+            }
+            await sync.scan();
+            const state = await storage.getPiSyncState();
+            if (!state || state.phase !== 'idle' || Number(state.failed) !== 0) {
+              json(res, 409, { error: 'Sync incomplete or source conflict; operation refused' });
+              return;
+            }
+            const current = await storage.listPiSources();
+            const matching = current.filter((item) => item.sessionId === source.sessionId);
+            if (
+              matching.length !== 1 ||
+              matching[0]?.id !== source.id ||
+              matching[0]?.identity !== source.identity
+            ) {
+              json(res, 409, {
+                error: 'Source changed or session IDs conflict; operation refused',
+              });
+              return;
+            }
+            if (deleting) {
+              const currentSource = matching[0]!;
+              let absent = false;
+              try {
+                await lstat(String(source.path));
+              } catch (error) {
+                absent = (error as NodeJS.ErrnoException).code === 'ENOENT';
+              }
+              const root = String(source.root);
+              const rootStat = await stat(root);
+              if (
+                !absent ||
+                currentSource.status !== 'missing' ||
+                !rootStat.isDirectory() ||
+                (await realpath(root)) !== root ||
+                !(await storage.bindPiRoot(root, `${rootStat.dev}:${rootStat.ino}`))
+              ) {
+                json(res, 409, {
+                  error: 'Source absence or root identity cannot be verified; data retained',
+                });
+                return;
+              }
+              let cleaned = false;
+              try {
+                cleaned = await storage.cleanupMissingPiSource(
+                  id,
+                  String(source.identity),
+                  Number(currentSource.activeGeneration),
+                );
+              } catch {
+                // In-progress records or changed ownership must keep all data.
+              }
+              if (!cleaned) {
+                json(res, 409, {
+                  error: 'Session ownership or pending writes prevent cleanup; data retained',
+                });
+                return;
+              }
+              json(res, 200, { ok: true });
+            } else if (parts[1] === 'hide') {
+              await storage.hidePiSession(String(source.sessionId));
+              const baselineEstablished = await sync.establishHideBaseline(id);
+              json(res, 200, { ok: true, baselineEstablished });
+            } else {
+              await storage.restorePiSession(String(source.sessionId));
+              json(res, 200, { ok: true });
+            }
+          } finally {
+            if (deleting) blockedSessions.delete(session);
+            piMutation = false;
+            if (syncStarted) sync.start();
+          }
+          return;
+        }
       }
       if (req.method === 'GET' && path === '/api/requests') {
         const records = (await storage.list()).map((row) => ({
@@ -236,6 +486,22 @@ export function createLoomServer({
         json(res, 400, { error: 'Invalid upstream base URL' });
         return;
       }
+      const sessionHeader = req.headers['x-loom-session'];
+      if (typeof sessionHeader === 'string') {
+        if (blockedSessions.has(sessionHeader)) {
+          json(res, 409, { error: 'Session cleanup in progress; retry the request' });
+          return;
+        }
+        sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
+        let released = false;
+        releaseRequest = () => {
+          if (released) return;
+          released = true;
+          const count = (sessionRequests.get(sessionHeader) ?? 1) - 1;
+          if (count === 0) sessionRequests.delete(sessionHeader);
+          else sessionRequests.set(sessionHeader, count);
+        };
+      }
       const chunks: Buffer[] = [];
       let bytes = 0;
       for await (const chunk of req) {
@@ -256,7 +522,6 @@ export function createLoomServer({
         return;
       }
       const id = randomUUID();
-      const sessionHeader = req.headers['x-loom-session'];
       const branchHeader = req.headers['x-loom-branch'];
       const record = {
         id,
@@ -350,11 +615,13 @@ export function createLoomServer({
             },
           };
           const ticket = requestTicket.complete(completion);
-          if (!ticket) return;
-          void ticket.done.then((result) => {
+          void Promise.all([requestTicket.done, ticket.done]).then(([, result]) => {
             if (!result.ok && result.reason !== 'dependency')
               reportFailure(result.error ?? result.reason);
+            releaseRequest();
           });
+        } else {
+          void requestTicket.done.then(releaseRequest);
         }
       };
       const outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
@@ -399,16 +666,25 @@ export function createLoomServer({
           outgoing.destroy();
         }
       });
+      responseOwnsRequest = true;
       outgoing.end(body);
     } catch {
       warn('请求处理或存储读取失败，请检查本地数据目录。');
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
+    } finally {
+      if (!responseOwnsRequest) releaseRequest();
     }
   });
   return Object.assign(server, {
     ready: () => storage.waitUntilReady(),
+    startSync: () => {
+      syncStarted = true;
+      sync.start();
+    },
     async shutdown(): Promise<void> {
+      syncStarted = false;
+      await sync.stop();
       const drained = await queue?.close();
       if (drained === false) {
         warn('存储队列排空超时，记录可能缺失。');

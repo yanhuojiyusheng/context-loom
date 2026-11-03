@@ -39,6 +39,7 @@ export async function listen({
     releaseLock = lockDataDirectory(dataDir);
     loom = createLoomServer({ dataDir, ...(queueOptions && { queueOptions }) });
     await loom.ready();
+    loom.startSync();
     readyLoom = loom;
     settleStartup();
   } catch (error) {
