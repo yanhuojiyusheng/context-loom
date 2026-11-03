@@ -67,16 +67,20 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
     response = await fetch(`${baseUrl}/api/status`, {
       signal: AbortSignal.timeout(700),
       redirect: 'error',
+      headers: { 'x-loom-probe': '1' },
     });
   } catch {
     return null;
   }
-  let info: Partial<ServiceInfo> = {};
+  let info: Partial<ServiceInfo & { starting?: boolean }> = {};
   try {
     info = await response.json();
   } catch {
     /* incompatible listener */
   }
+  // A contender owns the port but has not finished opening storage: not ours to call yet,
+  // and not a foreign listener either — report "not ready" so the caller retries.
+  if (info.service === 'context-loom' && info.starting === true) return null;
   if (
     !response.ok ||
     info.service !== 'context-loom' ||
