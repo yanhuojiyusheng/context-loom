@@ -49,6 +49,16 @@ loom install pi   # 注册扩展 + 启动服务 + 立即调度一次全量扫描
 
 卸载保留其他扩展、pi 设置和历史记录，不启动或停止 Loom 服务，因此不会影响其他仍在使用代理的会话。
 
+## 平台支持
+
+| 平台                         | 状态                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------ |
+| Linux x86_64 / ARM64         | 支持（CI 覆盖 x86_64 与 `ubuntu-24.04-arm`）                             |
+| Windows x64 / ARM64          | 支持（CI 覆盖 `windows-latest`；需 NTFS，FAT/exFAT 上 `dev:ino` 不可靠） |
+| macOS x86_64 / Apple Silicon | 支持（CI 覆盖 `macos-latest`）                                           |
+
+同步器只用只读打开、`lstat`/`realpath` 与 `dev:ino` 比对做根目录包含校验：Linux 上额外用 `/proc/self/fd` 从已打开的描述符反查真实路径，其他平台退回 `realpath` 加身份比对，因此不依赖 procfs。`loom stop` 在 Windows 上没有 SIGTERM 可用，改为读取数据目录下的 `.shutdown-token`（仅本用户可读，每次启动重新生成）向内网回环地址发 `POST /api/shutdown`，服务确认后先排空存储队列再退出。
+
 ## 开发与运行
 
 需要 Node.js 24+、pnpm 11。
