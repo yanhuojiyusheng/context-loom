@@ -806,3 +806,46 @@ test('the sync root containment check rejects POSIX parent escapes', () => {
   assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root'), false);
   assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root/a.jsonl'), true);
 });
+
+test('a restart with an unchanged file does not re-import the whole session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-restart-noop-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'a.jsonl');
+  await writeFile(file, header('s') + entry('a') + entry('b', 'a'));
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await new PiSync(store, { roots: [root] }).scan();
+    const id = String((await store.listPiSources())[0]!.id);
+    const before = await store.listPiGenerations(id);
+    assert.equal(before.length, 1);
+    const importCount = await new Promise<number>((resolve, reject) => {
+      let reads = 0;
+      const wrapped = new Proxy(store, {
+        get(target, prop) {
+          if (prop === 'commitPiBatch')
+            return async (batch: Parameters<AsyncStorage['commitPiBatch']>[0]) => {
+              reads++;
+              return target.commitPiBatch(batch);
+            };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      new PiSync(wrapped, { roots: [root] })
+        .scan()
+        .then(() => resolve(reads))
+        .catch(reject);
+    });
+    assert.equal(importCount, 0, 'an unchanged file must not be imported again');
+    const after = await store.listPiGenerations(id);
+    assert.equal(after.length, 1, 'no new generation may be created');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((value) => value.id),
+      ['a', 'b'],
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

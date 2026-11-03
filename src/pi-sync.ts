@@ -20,7 +20,6 @@ type Snapshot = {
   size: number;
   prefixHash: string | undefined;
   fullHash: string | undefined;
-  entries: PiEntry[];
 };
 type Job = {
   path: string;
@@ -110,7 +109,6 @@ async function snapshot(
     throw new Error('File exceeds limit or is not regular');
   const handle = await open(job.path, openFlags);
   let parser = new PiHistoryParser(undefined, { rawOnly: true });
-  const entries: PiEntry[] = [];
   const buffer = Buffer.allocUnsafe(Math.min(readChunk, Math.max(1, before.size)));
   let position = 0;
   const readHash = createHash('sha256');
@@ -190,14 +188,20 @@ async function snapshot(
       parser.drain();
     }
     if (parser.finish().diagnostics.length) throw new Error('Invalid session');
-    if ((await digestRange(handle, size)) !== digestOf(readHash))
-      throw new Error('File changed during read');
-    const hash = await digestRange(handle, parser.offset);
+    // One verification pass detects a same-size rewrite that stat cannot see. Everything
+    // else reuses the digest of the bytes already read, so a scan is not a 4-pass read.
+    const whole = digestOf(readHash);
+    if ((await digestRange(handle, size)) !== whole) throw new Error('File changed during read');
+    const hash = parser.offset === size ? whole : await digestRange(handle, parser.offset);
     if (job.prefixLength !== undefined && job.prefixLength > size)
       throw new Error('File truncated before watermark');
     const prefixHash =
-      job.prefixLength === undefined ? undefined : await digestRange(handle, job.prefixLength);
-    const fullHash = job.prefixLength === undefined ? undefined : await digestRange(handle, size);
+      job.prefixLength === undefined
+        ? undefined
+        : job.prefixLength === size
+          ? whole
+          : await digestRange(handle, job.prefixLength);
+    const fullHash = job.prefixLength === undefined ? undefined : whole;
     const after = await handle.stat();
     const sessionId = parser.sessionId;
     const header = parser.finish().header;
@@ -221,7 +225,6 @@ async function snapshot(
       size,
       prefixHash,
       fullHash,
-      entries,
     };
   } finally {
     await handle.close();
@@ -525,7 +528,7 @@ export class PiSync {
       path: string;
       root: string;
       configured: string;
-      snapshot: Omit<Snapshot, 'entries'>;
+      snapshot: Snapshot;
     }[] = [];
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
@@ -691,6 +694,30 @@ export class PiSync {
             status: 'available',
           });
           const generations = await this.storage.listPiGenerations(id);
+          // After a restart the in-memory cache above is empty, but an identical hash means the
+          // active generation already holds every entry of this file. Re-importing would churn
+          // the whole history for nothing. A hidden session with an unverified baseline still
+          // needs the full path, because that is where its proof is established.
+          const current = generations.find((item) => item.active);
+          const pendingHidden = (await this.storage.listHiddenPiSessions()).some(
+            (item) =>
+              item.sessionId === metadata.sessionId && typeof item.baselineHash === 'string',
+          );
+          if (
+            !pendingHidden &&
+            current?.offset === metadata.offset &&
+            current.checkpoint?.hash === metadata.hash
+          ) {
+            while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            this.committed.set(id, {
+              hash: metadata.hash,
+              path: candidate.path,
+              root: candidate.root,
+            });
+            state.completed++;
+            continue;
+          }
           const resumed = generations.findLast(
             (item) =>
               !item.active &&
