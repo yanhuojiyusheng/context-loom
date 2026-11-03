@@ -1,0 +1,780 @@
+import assert from 'node:assert/strict';
+import { appendFile, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { PiSync } from '../src/pi-sync.ts';
+
+const header = (id: string) => JSON.stringify({ type: 'session', id, version: 3 }) + '\n';
+const entry = (id: string, parentId: string | null = null) =>
+  JSON.stringify({ type: 'message', id, parentId, message: { role: 'user', content: id } }) + '\n';
+
+async function snapshotInWorker(job: Record<string, unknown>) {
+  const worker = new Worker(new URL('../src/pi-sync.ts', import.meta.url), {
+    workerData: { piSyncSnapshot: true, job: { maxBytes: 4 * 1024 * 1024, ...job } },
+  });
+  const entries: { id: string; offset: number }[] = [];
+  try {
+    const value = await new Promise<{ parsedBytes: number; offset: number; hash: string }>(
+      (resolve, reject) => {
+        let done = false;
+        worker.on('message', (message) => {
+          if (message.batch) {
+            entries.push(...message.batch.entries);
+            worker.postMessage('continue');
+          } else {
+            done = true;
+            if (message.value) resolve(message.value);
+            else reject(new Error(message.detail ?? message.error));
+          }
+        });
+        worker.once('error', reject);
+        worker.once('exit', () => {
+          if (!done) reject(new Error('Snapshot exited without a result'));
+        });
+      },
+    );
+    return { ...value, entries };
+  } finally {
+    await worker.terminate();
+  }
+}
+
+for (const version of [2, 3])
+  test(`snapshot worker resumes v${version} by parsing only the suffix`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-pi-resume-'));
+    const file = join(dir, 'session.jsonl');
+    const sessionHeader = { type: 'session', id: 's', version };
+    const prefix =
+      `${JSON.stringify(sessionHeader)}\n` +
+      Array.from({ length: 2000 }, (_, index) => entry(`old-${index}`)).join('');
+    const suffix = entry('new', 'old-1999');
+    try {
+      await writeFile(file, `${prefix}${suffix}{"type":`);
+      const job = { path: file, root: dir };
+      const whole = await snapshotInWorker(job);
+      const result = await snapshotInWorker({
+        ...job,
+        resumeOffset: Buffer.byteLength(prefix),
+        header: sessionHeader,
+      });
+      assert.equal(result.parsedBytes, Buffer.byteLength(`${suffix}{"type":`));
+      assert.equal(result.offset, Buffer.byteLength(prefix + suffix));
+      assert.equal(result.hash, whole.hash);
+      assert.deepEqual(
+        result.entries.map(({ id, offset }) => ({ id, offset })),
+        [{ id: 'new', offset: Buffer.byteLength(prefix) }],
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+test('snapshot rejects a checkpoint inside a line and retains legacy full parsing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-resume-'));
+  const file = join(dir, 'session.jsonl');
+  try {
+    const modernHeader = { type: 'session', id: 's', version: 3 };
+    await writeFile(file, header('s') + entry('a'));
+    await assert.rejects(
+      snapshotInWorker({
+        path: file,
+        root: dir,
+        header: modernHeader,
+        resumeOffset: Buffer.byteLength(header('s')) - 1,
+      }),
+      /complete-line boundary/,
+    );
+    const legacyHeader = { type: 'session', id: 's', version: 1 };
+    const prefix = `${JSON.stringify(legacyHeader)}\n` + entry('ignored-id');
+    const suffix = `${JSON.stringify({ type: 'compaction', firstKeptEntryId: 1, summary: 'legacy' })}\n`;
+    await writeFile(file, prefix + suffix);
+    const result = await snapshotInWorker({
+      path: file,
+      root: dir,
+      header: legacyHeader,
+      resumeOffset: Buffer.byteLength(prefix),
+    });
+    assert.equal(result.parsedBytes, Buffer.byteLength(prefix + suffix));
+    assert.deepEqual(
+      result.entries.map(({ id }) => id),
+      ['v1:3'],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('failed-only retry survives restart and leaves healthy files and missing status unchanged', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-retry-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const good = join(root, 'good.jsonl');
+  const bad = join(root, 'bad.jsonl');
+  const database = join(dir, 'store.db');
+  let store = new AsyncStorage(database);
+  let sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(good, header('good') + entry('a'));
+    await writeFile(bad, '{invalid}\n');
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.failed, 1);
+    const source = (await store.listPiSources())[0]!;
+    await sync.stop();
+    await store.close();
+    store = new AsyncStorage(database);
+    sync = new PiSync(store, { roots: [root] });
+    await rm(good);
+    await writeFile(bad, header('fixed') + entry('b'));
+    await sync.scan('failed');
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.equal((await store.getPiSyncState())?.completed, 1);
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'available',
+    );
+    await writeFile(bad, header('fixed') + entry('b') + entry('new', 'b'));
+    await sync.scan('failed');
+    const repaired = (await store.listPiSources()).find((item) => item.sessionId === 'fixed')!;
+    assert.deepEqual(
+      (await store.listPiEntries(String(repaired.id))).map((item) => item.id),
+      ['b'],
+    );
+    await sync.scan();
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'missing',
+    );
+    assert.deepEqual(
+      (await store.listPiEntries(String(repaired.id))).map((item) => item.id),
+      ['b', 'new'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('failed-only retry discovers a recovered root without scanning healthy roots', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-retry-root-'));
+  const healthy = join(dir, 'healthy');
+  const missing = join(dir, 'missing');
+  await mkdir(healthy);
+  await writeFile(join(healthy, 'one.jsonl'), header('healthy') + entry('a'));
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [healthy, missing] });
+  try {
+    await sync.scan();
+    await mkdir(missing);
+    await writeFile(join(missing, 'two.jsonl'), header('recovered') + entry('b'));
+    await writeFile(join(healthy, 'one.jsonl'), '{broken}\n');
+    await sync.scan('failed');
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.equal((await store.getPiSyncState())?.completed, 1);
+    assert.equal((await store.listPiSources()).length, 2);
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('isolated sync imports, retries partial lines and safely replaces rewritten history', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'one.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await writeFile(file, header('s') + entry('a') + '{"type":');
+    const sync = new PiSync(store, { roots: [root], batchEntries: 1 });
+    await sync.scan();
+    let sources = await store.listPiSources();
+    assert.equal(sources.length, 1);
+    const id = String(sources[0]!.id);
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['a'],
+    );
+    await writeFile(file, header('s') + entry('a') + entry('b', 'a'));
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['a', 'b'],
+    );
+    await writeFile(file, header('s') + entry('c'));
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['c'],
+    );
+    assert.equal((await store.listPiGenerations(id)).length, 1);
+    await appendFile(file, '{invalid}\n');
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['c'],
+    );
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    sources = await store.listPiSources();
+    assert.equal(sources.length, 1);
+    await sync.stop();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('append import reuses persisted entries after restart and rejects duplicate suffix IDs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-append-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const db = join(dir, 'store.db');
+  let store = new AsyncStorage(db);
+  let sync = new PiSync(store, { roots: [root], batchEntries: 2 });
+  try {
+    const old = header('s') + Array.from({ length: 5 }, (_, i) => entry(`old-${i}`)).join('');
+    await writeFile(file, old);
+    await sync.scan();
+    const sourceId = String((await store.listPiSources())[0]!.id);
+    await sync.stop();
+    await store.close();
+    store = new AsyncStorage(db);
+    const parsedIds: string[] = [];
+    const commit = store.commitPiBatch.bind(store);
+    store.commitPiBatch = async (batch) => {
+      parsedIds.push(...batch.entries.map((item) => item.id));
+      return commit(batch);
+    };
+    sync = new PiSync(store, { roots: [root], batchEntries: 2 });
+    await appendFile(file, entry('new', 'old-4'));
+    await sync.scan();
+    assert.deepEqual(parsedIds, ['new']);
+    assert.deepEqual(
+      (await store.listPiEntries(sourceId)).map((item) => item.id),
+      ['old-0', 'old-1', 'old-2', 'old-3', 'old-4', 'new'],
+    );
+    await appendFile(file, entry('old-0'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.equal((await store.listPiEntries(sourceId)).length, 6);
+    parsedIds.length = 0;
+    await writeFile(file, header('s') + entry('replacement'));
+    await sync.scan();
+    assert.deepEqual(parsedIds, ['replacement']);
+    assert.deepEqual(
+      (await store.listPiEntries(sourceId)).map((item) => item.id),
+      ['replacement'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('appending during import preserves the scanned snapshot and imports the tail next time', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-live-append-'));
+  const file = join(dir, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'db.sqlite'));
+  const sync = new PiSync(store, { roots: [dir], batchEntries: 1 });
+  try {
+    await writeFile(file, header('s') + entry('a') + entry('b', 'a'));
+    const commit = store.commitPiBatch.bind(store);
+    let appended = false;
+    store.commitPiBatch = async (batch) => {
+      await commit(batch);
+      if (!appended) {
+        appended = true;
+        await appendFile(file, entry('c', 'b'));
+      }
+    };
+    await sync.scan();
+    const id = String((await store.listPiSources())[0]!.id);
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b'],
+    );
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b', 'c'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('newly appended conversation restores a hidden session after a verified prefix', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-hide-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const source = (await store.listPiSources())[0];
+    assert.ok(source);
+    await store.hidePiSession('s');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    await sync.scan();
+    assert.equal((await store.listHiddenPiSessions()).length, 1);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    assert.equal((await store.listHiddenPiSessions()).length, 0);
+    assert.deepEqual(
+      (await store.listPiEntries(String(source.id))).map((item) => item.id),
+      ['a', 'b'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('retries hidden activity after an unrelated source makes discovery incomplete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-hide-retry-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const bad = join(root, 'bad.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const source = (await store.listPiSources())[0];
+    assert.ok(source);
+    await store.hidePiSession('s');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    await appendFile(file, entry('b', 'a'));
+    await writeFile(bad, 'invalid\n');
+    await sync.scan();
+    assert.equal((await store.listHiddenPiSessions()).length, 1);
+    await rm(bad);
+    await sync.scan();
+    assert.equal((await store.listHiddenPiSessions()).length, 0);
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [
+  'metadata',
+  'partial-tail',
+  'rewrite',
+  'legacy',
+  'conflict',
+  'missing-hash',
+] as const) {
+  test(`hidden session remains hidden for ${scenario}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-pi-hide-safe-'));
+    const root = join(dir, 'sessions');
+    await mkdir(root);
+    const file = join(root, 'session.jsonl');
+    const store = new AsyncStorage(join(dir, 'store.db'));
+    const sync = new PiSync(store, { roots: [root] });
+    try {
+      const first =
+        scenario === 'legacy'
+          ? `${JSON.stringify({ type: 'session', id: 's', version: 1 })}\n`
+          : header('s');
+      const tail = scenario === 'partial-tail' ? entry('b', 'a') : '';
+      const split = Math.floor(tail.length / 2);
+      await writeFile(file, first + entry('a') + tail.slice(0, split));
+      await sync.scan();
+      const source = (await store.listPiSources())[0];
+      assert.ok(source);
+      await store.hidePiSession('s');
+      if (scenario !== 'missing-hash')
+        assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+      if (scenario === 'metadata')
+        await appendFile(
+          file,
+          `${JSON.stringify({ type: 'session_info', id: 'meta', parentId: 'a' })}\n`,
+        );
+      else if (scenario === 'partial-tail') await appendFile(file, tail.slice(split));
+      else if (scenario === 'rewrite')
+        await writeFile(file, first + entry('different') + entry('new'));
+      else if (scenario === 'conflict') {
+        await writeFile(join(root, 'other.jsonl'), header('s') + entry('other'));
+        await appendFile(file, entry('new', 'a'));
+      } else await appendFile(file, entry('new', 'a'));
+      await sync.scan();
+      assert.equal((await store.listHiddenPiSessions()).length, 1);
+    } finally {
+      await sync.stop();
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('imports a history file larger than four MiB', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-large-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    const entries = Array.from({ length: 5000 }, (_, index) =>
+      JSON.stringify({
+        type: 'message',
+        id: `entry-${index}`,
+        parentId: index ? `entry-${index - 1}` : null,
+        message: { role: 'user', content: 'x'.repeat(900) },
+      }),
+    );
+    await writeFile(join(root, 'large.jsonl'), header('large') + entries.join('\n') + '\n');
+    await new PiSync(store, { roots: [root] }).scan();
+    const sources = await store.listPiSources();
+    assert.equal(sources.length, 1);
+    assert.equal((await store.listPiEntries(String(sources[0]!.id))).length, entries.length);
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('limits batches by bytes as well as entry count', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-batches-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const batches: Parameters<AsyncStorage['commitPiBatch']>[0][] = [];
+  const wrapped = new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'commitPiBatch')
+        return async (batch: Parameters<AsyncStorage['commitPiBatch']>[0]) => {
+          batches.push(batch);
+          return target.commitPiBatch(batch);
+        };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  try {
+    const rows = Array.from({ length: 5 }, (_, i) =>
+      JSON.stringify({
+        type: 'message',
+        id: String(i),
+        parentId: null,
+        message: { role: 'user', content: 'x'.repeat(400_000) },
+      }),
+    );
+    await writeFile(join(root, 'a.jsonl'), header('s') + rows.join('\n') + '\n');
+    await new PiSync(wrapped, { roots: [root], batchEntries: 64 }).scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.equal(batches.flatMap((batch) => batch.entries).length, 5);
+    assert.ok(batches.every((batch) => batch.offset - batch.expectedOffset <= 1024 * 1024));
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('deduplicates hard links, isolates duplicate session ids and preserves data on missing root', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    const first = join(root, 'a.jsonl');
+    await writeFile(first, header('s') + entry('a'));
+    await link(first, join(root, 'alias.jsonl'));
+    const sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    const sources = await store.listPiSources();
+    assert.equal(sources.length, 1);
+    const id = String(sources[0]!.id);
+    await writeFile(join(root, 'other.jsonl'), header('s') + entry('other'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    const conflicting = await store.listPiSources();
+    assert.equal(conflicting.length, 2);
+    const other = conflicting.find((source) => source.id !== id);
+    assert.ok(other);
+    assert.deepEqual(
+      (await store.listPiEntries(String(other.id))).map((value) => value.id),
+      ['other'],
+    );
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['a'],
+    );
+    await rm(root, { recursive: true });
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['a'],
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('marks a source missing only after a complete root scan and restores it when found', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-missing-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'a.jsonl');
+  const moved = join(dir, 'moved.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await writeFile(file, header('missing') + entry('a'));
+    const sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    const source = (await store.listPiSources())[0];
+    assert.ok(source);
+    await appendFile(file, '{invalid}\n');
+    await sync.scan();
+    assert.equal((await store.listPiSources())[0]?.status, 'available');
+    await writeFile(file, header('missing') + entry('a'));
+    await rename(file, moved);
+    await sync.scan();
+    assert.equal((await store.listPiSources())[0]?.status, 'missing');
+    assert.deepEqual(
+      (await store.listPiEntries(String(source.id))).map((item) => item.id),
+      ['a'],
+    );
+    await writeFile(file, '{invalid}\n');
+    await sync.scan();
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'missing',
+    );
+    await rm(file);
+    await rename(moved, file);
+    await sync.scan();
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'available',
+    );
+    await rm(root, { recursive: true });
+    await sync.scan();
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'available',
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('does not mark sources missing when the configured root is replaced across restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-root-replaced-'));
+  const root = join(dir, 'sessions');
+  const original = join(dir, 'original');
+  await mkdir(root);
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await writeFile(join(root, 'a.jsonl'), header('root-session') + entry('a'));
+    await new PiSync(store, { roots: [root] }).scan();
+    const source = (await store.listPiSources())[0];
+    assert.ok(source);
+    await rename(root, original);
+    await mkdir(root);
+    await new PiSync(store, { roots: [root] }).scan();
+    assert.equal((await store.listPiSources())[0]?.status, 'available');
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.deepEqual(
+      (await store.listPiEntries(String(source.id))).map((item) => item.id),
+      ['a'],
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('does not scan symlinked files or directories outside the configured root', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  const outside = join(dir, 'outside');
+  await mkdir(root);
+  await mkdir(outside);
+  await writeFile(join(outside, 'secret.jsonl'), header('outside') + entry('secret'));
+  await symlink(join(outside, 'secret.jsonl'), join(root, 'link.jsonl'));
+  await symlink(outside, join(root, 'link-dir'));
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await new PiSync(store, { roots: [root] }).scan();
+    assert.equal((await store.listPiSources()).length, 0);
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('file mutation during a committed batch preserves the active generation', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'a.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await new PiSync(store, { roots: [root] }).scan();
+    const id = String((await store.listPiSources())[0]!.id);
+    await writeFile(file, header('s') + entry('b'));
+    let mutated = false;
+    const wrapped = new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'commitPiBatch')
+          return async (...args: Parameters<AsyncStorage['commitPiBatch']>) => {
+            await target.commitPiBatch(...args);
+            if (!mutated) {
+              mutated = true;
+              await writeFile(file, header('s') + entry('c'));
+            }
+          };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await new PiSync(wrapped, { roots: [root] }).scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['a'],
+    );
+    await new PiSync(store, { roots: [root] }).scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((e) => e.id),
+      ['c'],
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stop cancels discovery before another file is read', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  await writeFile(join(root, 'a.jsonl'), header('a') + entry('a'));
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  let release!: () => void;
+  let started!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const wrapped = new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'setPiSyncState')
+        return async (...args: Parameters<AsyncStorage['setPiSyncState']>) => {
+          if (args[0].phase === 'scanning') {
+            started();
+            await blocked;
+          }
+          return target.setPiSyncState(...args);
+        };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  try {
+    const sync = new PiSync(wrapped, { roots: [root] });
+    const scanning = sync.scan();
+    await ready;
+    const stopping = sync.stop(25);
+    sync.scan();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await assert.rejects(
+        Promise.race([
+          stopping,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('stop did not enforce deadline')), 250);
+          }),
+        ]),
+        /Pi sync stop timed out/,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    release();
+    await scanning;
+    assert.equal((await store.getPiSyncState())?.phase, 'stopped');
+    assert.equal((await store.listPiSources()).length, 0);
+  } finally {
+    release();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopping after a committed batch keeps its durable progress', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  await writeFile(join(root, 'a.jsonl'), header('s') + entry('a') + entry('b'));
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  let release!: () => void;
+  let started!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let committed: Parameters<AsyncStorage['commitPiBatch']>[0] | undefined;
+  const wrapped = new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'commitPiBatch')
+        return async (batch: Parameters<AsyncStorage['commitPiBatch']>[0]) => {
+          await target.commitPiBatch(batch);
+          committed = batch;
+          started();
+          await blocked;
+        };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  try {
+    const sync = new PiSync(wrapped, { roots: [root], batchEntries: 1 });
+    const scanning = sync.scan();
+    await ready;
+    const stopping = sync.stop();
+    release();
+    await Promise.all([scanning, stopping]);
+    assert.ok(committed);
+    assert.equal(
+      await store.getPiProgress(committed.sourceId, committed.generation),
+      committed.offset,
+    );
+    await new PiSync(store, { roots: [root], batchEntries: 1 }).scan();
+    const generations = await store.listPiGenerations(committed.sourceId);
+    assert.equal(
+      generations.find((generation) => generation.active)?.generation,
+      committed.generation,
+    );
+    assert.deepEqual(
+      (await store.listPiEntries(committed.sourceId)).map((value) => value.id),
+      ['a', 'b'],
+    );
+  } finally {
+    release();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
