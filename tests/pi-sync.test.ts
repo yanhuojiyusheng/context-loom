@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { appendFile, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { PiSync } from '../src/pi-sync.ts';
+import { isInsideSyncRoot, PiSync } from '../src/pi-sync.ts';
 
 const header = (id: string) => JSON.stringify({ type: 'session', id, version: 3 }) + '\n';
 const entry = (id: string, parentId: string | null = null) =>
@@ -183,7 +183,7 @@ test('failed-only retry discovers a recovered root without scanning healthy root
 });
 
 test('isolated sync imports, retries partial lines and safely replaces rewritten history', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const file = join(root, 'one.jsonl');
@@ -423,7 +423,7 @@ for (const scenario of [
 }
 
 test('imports a history file larger than four MiB', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-large-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-large-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -448,7 +448,7 @@ test('imports a history file larger than four MiB', async () => {
 });
 
 test('limits batches by bytes as well as entry count', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-batches-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-batches-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -485,7 +485,7 @@ test('limits batches by bytes as well as entry count', async () => {
 });
 
 test('deduplicates hard links, isolates duplicate session ids and preserves data on missing root', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const store = new AsyncStorage(join(dir, 'store.db'));
@@ -601,15 +601,25 @@ test('does not mark sources missing when the configured root is replaced across 
   }
 });
 
-test('does not scan symlinked files or directories outside the configured root', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+test('does not scan symlinked files or directories outside the configured root', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   const outside = join(dir, 'outside');
   await mkdir(root);
   await mkdir(outside);
   await writeFile(join(outside, 'secret.jsonl'), header('outside') + entry('secret'));
-  await symlink(join(outside, 'secret.jsonl'), join(root, 'link.jsonl'));
-  await symlink(outside, join(root, 'link-dir'));
+  try {
+    await symlink(join(outside, 'secret.jsonl'), join(root, 'link.jsonl'));
+    await symlink(outside, join(root, 'link-dir'));
+  } catch (error) {
+    // Windows needs Developer Mode or SeCreateSymbolicLinkPrivilege to create links.
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      await rm(dir, { recursive: true, force: true });
+      t.skip('symbolic links require privileges unavailable on this host');
+      return;
+    }
+    throw error;
+  }
   const store = new AsyncStorage(join(dir, 'store.db'));
   try {
     await new PiSync(store, { roots: [root] }).scan();
@@ -621,7 +631,7 @@ test('does not scan symlinked files or directories outside the configured root',
 });
 
 test('file mutation during a committed batch preserves the active generation', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const file = join(root, 'a.jsonl');
@@ -664,7 +674,7 @@ test('file mutation during a committed batch preserves the active generation', a
 });
 
 test('stop cancels discovery before another file is read', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   await writeFile(join(root, 'a.jsonl'), header('a') + entry('a'));
@@ -723,7 +733,7 @@ test('stop cancels discovery before another file is read', async () => {
 });
 
 test('stopping after a committed batch keeps its durable progress', async () => {
-  const dir = await mkdtemp(join(process.env.TMPDIR!, 'pi-sync-'));
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');
   await mkdir(root);
   await writeFile(join(root, 'a.jsonl'), header('s') + entry('a') + entry('b'));
@@ -777,4 +787,22 @@ test('stopping after a committed batch keeps its durable progress', async () => 
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('the sync root containment check rejects Windows parent escapes', () => {
+  const api = { relative: win32.relative, isAbsolute: win32.isAbsolute };
+  // path.win32.relative yields '..\\name', which a '../' prefix test would let through.
+  assert.equal(isInsideSyncRoot('C:\\root', 'C:\\root\\..\\evil.jsonl', api), false);
+  assert.equal(isInsideSyncRoot('C:\\root', 'C:\\root2\\a.jsonl', api), false);
+  assert.equal(isInsideSyncRoot('C:\\root', 'D:\\evil.jsonl', api), false);
+  assert.equal(isInsideSyncRoot('C:\\root', 'C:\\root', api), false);
+  assert.equal(isInsideSyncRoot('C:\\root', 'C:\\root\\a.jsonl', api), true);
+  assert.equal(isInsideSyncRoot('C:\\root', 'C:\\root\\nested\\a.jsonl', api), true);
+});
+
+test('the sync root containment check rejects POSIX parent escapes', () => {
+  assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root/../evil.jsonl'), false);
+  assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root2/a.jsonl'), false);
+  assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root'), false);
+  assert.equal(isInsideSyncRoot('/tmp/root', '/tmp/root/a.jsonl'), true);
 });

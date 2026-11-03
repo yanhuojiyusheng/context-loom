@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, opendir, realpath, stat } from 'node:fs/promises';
+import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import type { AsyncStorage } from './async-storage.ts';
@@ -39,6 +39,41 @@ type EntryBatch = { entries: PiEntry[]; offset: number };
 const identity = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`;
 const digestOf = (hash: ReturnType<typeof createHash>) => hash.digest('hex');
 const readChunk = 1024 * 1024;
+// These two flags do not exist on every platform (Windows has neither), and a missing
+// constant is `undefined`, which a bitwise OR silently turns into 0 — a plain open.
+const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * True when `resolved` is strictly inside `root`. Both separators are rejected on every
+ * platform: `path.win32.relative` returns `..\\name` and `isAbsolute` does not catch it.
+ * The path API is injectable so the Windows rules can be unit-tested on any host.
+ */
+export function isInsideSyncRoot(
+  root: string,
+  resolved: string,
+  api: { relative: typeof relative; isAbsolute: typeof isAbsolute } = { relative, isAbsolute },
+): boolean {
+  const rel = api.relative(root, resolved);
+  if (rel === '' || rel === '..' || /^\.\.[\\/]/.test(rel)) return false;
+  // A different volume yields an absolute "relative" path; so does a UNC share.
+  return !api.isAbsolute(rel) && !/^[A-Za-z]:[\\/]/.test(rel) && !rel.startsWith('\\\\');
+}
+
+/**
+ * Resolve the file actually held open. Linux can ask the descriptor itself, which is immune
+ * to a parent directory being swapped mid-open; elsewhere we resolve the path and rely on the
+ * dev:ino comparison against the pre-open lstat to prove it is the same file.
+ */
+async function openedPath(handle: { fd: number }, path: string): Promise<string> {
+  if (process.platform === 'linux') {
+    try {
+      return await realpath(`/proc/self/fd/${handle.fd}`);
+    } catch {
+      // No procfs (unusual container): fall through to the path-based check.
+    }
+  }
+  return await realpath(path);
+}
 
 // Reads are chunked so a large history never has to fit in one buffer.
 async function digestRange(
@@ -70,13 +105,10 @@ async function snapshot(
   job: Job,
   onBatch?: (batch: EntryBatch) => Promise<void>,
 ): Promise<Snapshot> {
-  const before = await stat(job.path);
+  const before = await lstat(job.path);
   if (!before.isFile() || before.size > job.maxBytes)
     throw new Error('File exceeds limit or is not regular');
-  const handle = await open(
-    job.path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  const handle = await open(job.path, openFlags);
   let parser = new PiHistoryParser(undefined, { rawOnly: true });
   const entries: PiEntry[] = [];
   const buffer = Buffer.allocUnsafe(Math.min(readChunk, Math.max(1, before.size)));
@@ -86,12 +118,11 @@ async function snapshot(
   let parsedBytes = 0;
   let batchOffset = job.resumeOffset ?? 0;
   try {
-    // Check the opened descriptor: a parent directory may have been replaced.
-    // Without procfs the safe choice is to reject the source.
-    const resolved = await realpath(`/proc/self/fd/${handle.fd}`);
-    const rel = relative(job.root, resolved);
-    if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel))
-      throw new Error('File outside sync root');
+    // Check the opened file: a parent directory may have been replaced between lstat and open.
+    // On Linux the descriptor itself is authoritative; elsewhere realpath plus the dev:ino
+    // comparison below is the strongest check available.
+    const resolved = await openedPath(handle, job.path);
+    if (!isInsideSyncRoot(job.root, resolved)) throw new Error('File outside sync root');
     const opened = await handle.stat();
     if (identity(opened) !== identity(before) || !opened.isFile()) throw new Error('File replaced');
     if (!Number.isSafeInteger(size) || size < 0 || size > before.size)
