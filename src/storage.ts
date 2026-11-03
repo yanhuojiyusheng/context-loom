@@ -273,7 +273,9 @@ export class Storage {
     } finally {
       reader.close();
     }
-    const backupFd = openSync(backupPath, 'r');
+    // Windows refuses FlushFileBuffers on a read-only handle (EPERM), so the backup is opened
+    // writable there. The file is still exclusively ours (mode 0o600, created above).
+    const backupFd = openSync(backupPath, process.platform === 'win32' ? 'r+' : 'r');
     try {
       fsyncSync(backupFd);
     } finally {
