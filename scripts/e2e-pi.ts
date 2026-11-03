@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installPi } from '../src/install.ts';
-import { projectRoot } from '../src/service.ts';
+import { projectRoot, stopService } from '../src/service.ts';
 
 // Point PI_CLI to pi's actual JavaScript entry, never a .cmd wrapper.
 const cli = process.env.PI_CLI;
@@ -181,17 +181,10 @@ try {
   const stopOwnedService = async () => {
     if (!servicePid) return;
     assert.equal(await ownService(), servicePid);
-    process.kill(servicePid);
-    for (let i = 0; i < 250; i++) {
-      try {
-        process.kill(servicePid, 0);
-      } catch {
-        servicePid = undefined;
-        return;
-      }
-      await new Promise((done) => setTimeout(done, 20));
-    }
-    throw new Error('Test service must exit before deleting its data');
+    // The same path `loom stop` takes, so the token-based shutdown is exercised here too.
+    const stopped = await stopService({ baseUrl });
+    assert.equal(stopped?.pid, servicePid);
+    servicePid = undefined;
   };
   const installAndSchedule = () =>
     new Promise<void>((done, reject) => {
