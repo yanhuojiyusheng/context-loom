@@ -134,8 +134,11 @@ test('旧版本数据库升级前备份数据并设置私有权限', () => {
     assert.equal(backups.length, 1);
     const backupName = backups[0];
     assert.ok(backupName);
-    assert.equal(statSync(path).mode & 0o777, 0o600);
-    assert.equal(statSync(join(dir, backupName)).mode & 0o777, 0o600);
+    // Windows has no POSIX mode bits: chmod is a no-op there and read-only is a file attribute.
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+      assert.equal(statSync(join(dir, backupName)).mode & 0o777, 0o600);
+    }
     const backup = new DatabaseSync(join(dir, backupName));
     assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 0);
     assert.equal(backup.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);

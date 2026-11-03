@@ -279,11 +279,15 @@ export class Storage {
     } finally {
       closeSync(backupFd);
     }
-    const dirFd = openSync(dirname(path), 'r');
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
+    // fsync on a directory is POSIX-only: Windows rejects FlushFileBuffers on a directory
+    // handle, and failing the upgrade there would leave the user unable to start at all.
+    if (process.platform !== 'win32') {
+      const dirFd = openSync(dirname(path), 'r');
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
     }
   }
 
