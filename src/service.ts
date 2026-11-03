@@ -52,6 +52,10 @@ export interface ServiceInfo {
   dataDir: string;
   capabilities?: string[];
 }
+/** Per-process shutdown token; `loom stop` reads it to authenticate its request. */
+export function shutdownTokenPath(dataDir: string): string {
+  return join(dataDir, '.shutdown-token');
+}
 export interface ServiceOptions {
   baseUrl: string;
   dataDir: string;
@@ -138,6 +142,30 @@ export async function ensureService(
   }
   throw new Error(`Loom did not start; inspect ${join(dataDir, 'service.log')}`);
 }
+/**
+ * Ask a service to stop over HTTP. This is the only portable option on Windows, where
+ * `process.kill` cannot deliver SIGTERM and the graceful path would never run.
+ */
+async function requestShutdown(baseUrl: string, dataDir: string): Promise<boolean> {
+  let token: string;
+  try {
+    token = (await readFile(shutdownTokenPath(dataDir), 'utf8')).trim();
+  } catch {
+    return false;
+  }
+  if (!token) return false;
+  try {
+    const response = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'x-loom-shutdown': token },
+      signal: AbortSignal.timeout(5000),
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
     ? String((error as { code?: unknown }).code)
@@ -175,11 +203,19 @@ export async function stopService(
   }
   const resultPath = join(existing.dataDir, `.shutdown-${existing.pid}`);
   await rm(resultPath, { force: true });
+  let asked = false;
   try {
-    process.kill(existing.pid, 'SIGTERM');
-  } catch (error) {
-    // 进程已经不在了，按已停止处理；EPERM 等其它错误照常抛出。
-    if (errorCode(error) !== 'ESRCH') throw error;
+    asked = await requestShutdown(baseUrl, existing.dataDir);
+  } catch {
+    // 令牌不可读或请求失败时退回信号；下面仍以进程退出和落盘结果为准。
+  }
+  if (!asked) {
+    try {
+      process.kill(existing.pid, 'SIGTERM');
+    } catch (error) {
+      // 进程已经不在了，按已停止处理；EPERM 等其它错误照常抛出。
+      if (errorCode(error) !== 'ESRCH') throw error;
+    }
   }
   for (let attempt = 0; attempt < 650; attempt++) {
     if (!alive(existing.pid) && (await portFree(baseUrl))) {

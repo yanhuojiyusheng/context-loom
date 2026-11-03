@@ -68,3 +68,54 @@ test('requests during storage startup receive a response and later requests are 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/shutdown requires the per-process token and same-origin host', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shutdown-token-'));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  let stopped = 0;
+  const server = await listen({
+    baseUrl,
+    port: address.port,
+    dataDir: dir,
+    shutdownToken: 'secret-token',
+    onShutdown: () => {
+      stopped++;
+    },
+  });
+  try {
+    const missing = await fetch(`${baseUrl}/api/shutdown`, { method: 'POST' });
+    assert.equal(missing.status, 403);
+    await missing.text();
+    const wrong = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'x-loom-shutdown': 'guess' },
+    });
+    assert.equal(wrong.status, 403);
+    await wrong.text();
+    const crossOrigin = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'x-loom-shutdown': 'secret-token', origin: 'http://evil.example' },
+    });
+    assert.equal(crossOrigin.status, 403);
+    await crossOrigin.text();
+    assert.equal(stopped, 0, 'an unauthorized request must not stop the service');
+    const accepted = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'x-loom-shutdown': 'secret-token' },
+    });
+    assert.equal(accepted.status, 200);
+    await accepted.text();
+    for (let attempt = 0; attempt < 50 && stopped === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(stopped, 1);
+  } finally {
+    await shutdownServer(server);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

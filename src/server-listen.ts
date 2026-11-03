@@ -9,7 +9,15 @@ export async function listen({
   baseUrl,
   dataDir,
   queueOptions,
-}: ServiceOptions & { port: number; queueOptions?: WriteQueueOptions }) {
+  shutdownToken,
+  onShutdown,
+}: ServiceOptions & {
+  port: number;
+  queueOptions?: WriteQueueOptions;
+  /** When set, POST /api/shutdown with this token asks the process to stop. */
+  shutdownToken?: string;
+  onShutdown?: () => void;
+}) {
   // Bind before opening storage: a losing contender must never run recovery.
   let readyLoom: ReturnType<typeof createLoomServer> | undefined;
   let settleStartup!: () => void;
@@ -17,6 +25,26 @@ export async function listen({
     settleStartup = resolve;
   });
   const server = createServer(async (req, res) => {
+    // Windows has no SIGTERM, so an authenticated request is the only portable way to ask
+    // the service to flush its write queue before exiting.
+    if (
+      shutdownToken &&
+      req.method === 'POST' &&
+      (req.url ?? '').split('?')[0] === '/api/shutdown'
+    ) {
+      const host = req.headers.host ?? '';
+      const sameHost = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host);
+      const sameOrigin = !req.headers.origin || req.headers.origin === `http://${host}`;
+      if (!sameHost || !sameOrigin || req.headers['x-loom-shutdown'] !== shutdownToken) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('stopping');
+      setImmediate(() => onShutdown?.());
+      return;
+    }
     await startup;
     if (res.destroyed) return;
     if (readyLoom) {
