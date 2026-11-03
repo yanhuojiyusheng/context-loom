@@ -76,6 +76,183 @@ test('checkpoint and entries commit atomically and survive worker restart', asyn
   }
 });
 
+test('copying a verified generation is bounded, durable, and keeps the active view intact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-copy-'));
+  const path = join(dir, 'db.sqlite');
+  let storage = new AsyncStorage(path);
+  try {
+    await storage.putPiSource(source);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 2000020,
+      entries: [entry('a', 10), entry('b', 20), entry('large', 30), entry('last', 2000010)],
+      checkpoint: { hash: 'old' },
+    });
+    const next = await storage.beginPiGeneration(source.id);
+    assert.equal(
+      await storage.copyPiGenerationBatch(source.id, 0, next, 0, 2, { hash: 'target' }),
+      30,
+    );
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((item) => item.id),
+      ['a', 'b', 'large', 'last'],
+    );
+    await assert.rejects(
+      storage.copyPiGenerationBatch(source.id, 0, next, 0, 2, { hash: 'target' }),
+      /progress/i,
+    );
+    await assert.rejects(
+      storage.copyPiGenerationBatch(source.id, 0, 0, 2000020, 2, { hash: 'target' }),
+    );
+    await storage.close();
+    storage = new AsyncStorage(path);
+    assert.equal(await storage.getPiProgress(source.id, next), 30);
+    assert.deepEqual(await storage.getPiCheckpoint(source.id, next), { hash: 'target' });
+    assert.equal(
+      await storage.copyPiGenerationBatch(source.id, 0, next, 30, 64, { hash: 'target' }),
+      2000010,
+    );
+    assert.equal(
+      await storage.copyPiGenerationBatch(source.id, 0, next, 2000010, 64, { hash: 'target' }),
+      2000020,
+    );
+    await storage.activatePiGeneration(source.id, next);
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((item) => item.id),
+      ['a', 'b', 'large', 'last'],
+    );
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruning is bounded, preserves hide baselines, and invalidates interrupted checkpoints', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-prune-'));
+  const path = join(dir, 'db.sqlite');
+  let storage = new AsyncStorage(path);
+  try {
+    await storage.putPiSource(source);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 30,
+      entries: [entry('a', 0), entry('b', 10), entry('c', 20)],
+      checkpoint: { hash: 'old' },
+    });
+    await storage.hidePiSession(source.sessionId, {
+      sourceId: source.id,
+      generation: 0,
+      offset: 30,
+      identity: source.identity,
+    });
+    const next = await storage.beginPiGeneration(source.id);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: next,
+      expectedOffset: 0,
+      offset: 10,
+      entries: [entry('new', 0)],
+      checkpoint: { hash: 'new' },
+    });
+    await storage.activatePiGeneration(source.id, next);
+    assert.equal(await storage.prunePiGenerations(source.id, 1), false);
+    assert.equal((await storage.listPiGenerations(source.id)).length, 2);
+    await storage.restorePiSession(source.sessionId);
+    assert.equal(await storage.prunePiGenerations(source.id, 1), true);
+    assert.equal(await storage.getPiCheckpoint(source.id, 0), undefined);
+    assert.equal(await storage.getPiProgress(source.id, 0), 30);
+    await storage.close();
+    storage = new AsyncStorage(path);
+    assert.equal(await storage.getPiCheckpoint(source.id, 0), undefined);
+    assert.equal(await storage.prunePiGenerations(source.id, 1), true);
+    assert.equal(await storage.prunePiGenerations(source.id, 1), true);
+    assert.equal(await storage.prunePiGenerations(source.id, 1), false);
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((item) => item.id),
+      ['new'],
+    );
+    assert.deepEqual(
+      (await storage.listPiGenerations(source.id)).map((item) => item.generation),
+      [next],
+    );
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('version 5 upgrade backs up sync state and persists failure locations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v5-'));
+  const path = join(dir, 'db.sqlite');
+  try {
+    let storage = new Storage(path);
+    storage.setPiSyncState({ phase: 'failed', completed: 2, failed: 1, error: 'Unavailable' });
+    storage.close();
+    const old = new DatabaseSync(path);
+    old.exec('ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 5');
+    old.close();
+    storage = new Storage(path);
+    assert.deepEqual(storage.getPiSyncState()?.failures, []);
+    assert.equal(storage.getPiSyncState()?.failed, 1);
+    const failures = [{ root: '/sessions' }, { root: '/other', path: '/other/file.jsonl' }];
+    storage.setPiSyncState({
+      phase: 'failed',
+      completed: 2,
+      failed: 2,
+      error: 'Unavailable',
+      failures,
+    });
+    storage.close();
+    storage = new Storage(path);
+    assert.deepEqual(storage.getPiSyncState()?.failures, failures);
+    storage.close();
+    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
+    assert.ok(backup);
+    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 5);
+    assert.equal(check.prepare('SELECT failed FROM pi_sync_state').get()?.failed, 1);
+    check.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('version 4 upgrade retains hidden sessions without inventing a hash', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v4-'));
+  const path = join(dir, 'db.sqlite');
+  try {
+    let storage = new Storage(path);
+    storage.putPiSource(source);
+    storage.hidePiSession(source.sessionId, {
+      sourceId: source.id,
+      generation: 0,
+      offset: 0,
+      identity: source.identity,
+    });
+    storage.close();
+    const old = new DatabaseSync(path);
+    old.exec(
+      'ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 4',
+    );
+    old.close();
+    storage = new Storage(path);
+    assert.equal(storage.listHiddenPiSessions()[0]?.baselineHash, null);
+    assert.equal(storage.listHiddenPiSessions()[0]?.baselineIdentity, source.identity);
+    storage.close();
+    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
+    assert.ok(backup);
+    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 4);
+    check.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('version 2 upgrade preserves pi history and creates a version 2 backup', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v2-'));
   const path = join(dir, 'db.sqlite');
@@ -92,7 +269,7 @@ test('version 2 upgrade preserves pi history and creates a version 2 backup', ()
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; PRAGMA user_version = 2',
+      'DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 2',
     );
     old.close();
     storage = new Storage(path);

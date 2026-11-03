@@ -6,6 +6,11 @@ export class AsyncStorage {
   private readonly ready: Promise<void>;
   private nextId = 0;
   private failure: Error | undefined;
+  private inFlight: number | undefined;
+  private closing = false;
+  private closed: Promise<void> | undefined;
+  private readonly live: { id: number; method: string; args: unknown[] }[] = [];
+  private readonly background: { id: number; method: string; args: unknown[] }[] = [];
   private readonly pending = new Map<
     number,
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -26,6 +31,9 @@ export class AsyncStorage {
       readyReject(error);
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
+      this.live.length = 0;
+      this.background.length = 0;
+      this.inFlight = undefined;
     };
     this.worker.on(
       'message',
@@ -37,8 +45,11 @@ export class AsyncStorage {
           const entry = this.pending.get(message.id);
           if (!entry) return;
           this.pending.delete(message.id);
+          this.inFlight = undefined;
           if (message.error) entry.reject(new Error(message.error));
           else entry.resolve(message.result);
+          // Let completion writes queued by the caller run before another history batch.
+          setImmediate(() => this.pump());
         }
       },
     );
@@ -51,18 +62,31 @@ export class AsyncStorage {
     await this.ready;
     if (this.failure) throw this.failure;
   }
+  private pump(): void {
+    if (this.inFlight !== undefined || this.failure) return;
+    const job = this.live.shift() ?? this.background.shift();
+    if (!job) return;
+    this.inFlight = job.id;
+    try {
+      this.worker.postMessage(job);
+    } catch (error) {
+      this.pending.get(job.id)?.reject(error as Error);
+      this.pending.delete(job.id);
+      this.inFlight = undefined;
+      setImmediate(() => this.pump());
+    }
+  }
   private async call<T>(method: string, ...args: unknown[]): Promise<T> {
     await this.ready;
     if (this.failure) throw this.failure;
+    if (this.closing) throw new Error('Storage is closing');
+    if (method === 'close') this.closing = true;
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
-      try {
-        this.worker.postMessage({ id, method, args });
-      } catch (error) {
-        this.pending.delete(id);
-        reject(error);
-      }
+      const queue = method === 'create' || method === 'complete' ? this.live : this.background;
+      queue.push({ id, method, args });
+      this.pump();
     });
   }
   create(input: CreateRecord): Promise<void> {
@@ -118,10 +142,20 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['commitPiBatch']>> {
     return this.call('commitPiBatch', ...args);
   }
+  copyPiGenerationBatch(
+    ...args: Parameters<Storage['copyPiGenerationBatch']>
+  ): Promise<ReturnType<Storage['copyPiGenerationBatch']>> {
+    return this.call('copyPiGenerationBatch', ...args);
+  }
   activatePiGeneration(
     ...args: Parameters<Storage['activatePiGeneration']>
   ): Promise<ReturnType<Storage['activatePiGeneration']>> {
     return this.call('activatePiGeneration', ...args);
+  }
+  prunePiGenerations(
+    ...args: Parameters<Storage['prunePiGenerations']>
+  ): Promise<ReturnType<Storage['prunePiGenerations']>> {
+    return this.call('prunePiGenerations', ...args);
   }
   discardPiGeneration(
     ...args: Parameters<Storage['discardPiGeneration']>
@@ -173,12 +207,15 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
     return this.call('getPiSyncState', ...args);
   }
-  async close(): Promise<void> {
-    try {
-      await this.ready.catch(() => {});
-      if (!this.failure) await this.call('close');
-    } finally {
-      await this.worker.terminate();
-    }
+  close(): Promise<void> {
+    this.closed ??= (async () => {
+      try {
+        await this.ready.catch(() => {});
+        if (!this.failure) await this.call('close');
+      } finally {
+        await this.worker.terminate();
+      }
+    })();
+    return this.closed;
   }
 }

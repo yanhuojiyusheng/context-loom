@@ -59,10 +59,18 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'commitPiBatch':
         result = storage.commitPiBatch(...(args as Parameters<Storage['commitPiBatch']>));
         break;
+      case 'copyPiGenerationBatch':
+        result = storage.copyPiGenerationBatch(
+          ...(args as Parameters<Storage['copyPiGenerationBatch']>),
+        );
+        break;
       case 'activatePiGeneration':
         result = storage.activatePiGeneration(
           ...(args as Parameters<Storage['activatePiGeneration']>),
         );
+        break;
+      case 'prunePiGenerations':
+        result = storage.prunePiGenerations(...(args as Parameters<Storage['prunePiGenerations']>));
         break;
       case 'discardPiGeneration':
         result = storage.discardPiGeneration(

@@ -37,7 +37,7 @@ export type PiEntry = {
   offset: number;
   raw: unknown;
 };
-export type PiCheckpoint = { hash: string };
+export type PiCheckpoint = { hash: string; header?: Record<string, unknown> };
 export type PiGeneration = {
   generation: number;
   offset: number;
@@ -57,6 +57,7 @@ export type PiSyncState = {
   completed: number;
   failed: number;
   error: string | null;
+  failures?: { root: string; path?: string }[];
 };
 type Row = Record<string, unknown>;
 type SnapshotEntry = [string, 'value', unknown] | [string, 'refs', number[]];
@@ -81,8 +82,8 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 4) throw new Error(`Unsupported database version ${version}`);
-        if ((version === 2 || version === 3) && !memory) this.backup(path);
+        if (version > 6) throw new Error(`Unsupported database version ${version}`);
+        if (version >= 2 && version <= 5 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();
@@ -143,6 +144,16 @@ export class Storage {
         if (version < 4) {
           this.db.exec(
             'CREATE TABLE pi_roots (path TEXT PRIMARY KEY, identity TEXT NOT NULL); PRAGMA user_version = 4',
+          );
+        }
+        if (version < 5) {
+          this.db.exec(
+            'ALTER TABLE pi_hidden ADD COLUMN baseline_hash TEXT; PRAGMA user_version = 5',
+          );
+        }
+        if (version < 6) {
+          this.db.exec(
+            "ALTER TABLE pi_sync_state ADD COLUMN failures TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version = 6",
           );
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
@@ -605,13 +616,131 @@ export class Storage {
     });
   }
 
-  activatePiGeneration(sourceId: string, generation: number): void {
+  /** Copy a bounded prefix batch inside SQLite without materializing raw entries in JS. */
+  copyPiGenerationBatch(
+    sourceId: string,
+    fromGeneration: number,
+    generation: number,
+    expectedOffset: number,
+    limit: number,
+    checkpoint: PiCheckpoint,
+  ): number {
+    if (!Number.isSafeInteger(limit) || limit < 1 || !checkpoint?.hash)
+      throw new Error('Invalid pi copy limit or checkpoint');
+    return this.transaction(() => {
+      const source = this.db
+        .prepare("SELECT active_generation FROM pi_sources WHERE id = ? AND status <> 'cleaned'")
+        .get(sourceId);
+      if (
+        !source ||
+        Number(source.active_generation) !== fromGeneration ||
+        generation === fromGeneration
+      )
+        throw new Error('Invalid pi copy generation');
+      const end = this.getPiProgress(sourceId, fromGeneration);
+      if (
+        !Number.isSafeInteger(expectedOffset) ||
+        expectedOffset < 0 ||
+        end === undefined ||
+        expectedOffset > end ||
+        this.getPiProgress(sourceId, generation) !== expectedOffset
+      )
+        throw new Error('Pi progress mismatch');
+      const rows = this.db
+        .prepare(
+          'SELECT offset FROM pi_entries WHERE source_id = ? AND generation = ? AND offset >= ? ORDER BY offset LIMIT ?',
+        )
+        .all(sourceId, fromGeneration, expectedOffset, limit + 1);
+      let count = Math.min(limit, rows.length);
+      while (count > 1 && Number(rows[count]?.offset ?? end) - expectedOffset > 1024 * 1024)
+        count--;
+      const offset = Number(rows[count]?.offset ?? end);
+      this.db
+        .prepare(`INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, raw)
+        SELECT source_id, ?, id, parent_id, type, timestamp, offset, raw FROM pi_entries
+        WHERE source_id = ? AND generation = ? AND offset >= ? AND offset < ?`)
+        .run(generation, sourceId, fromGeneration, expectedOffset, offset);
+      this.db
+        .prepare(
+          'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',
+        )
+        .run(offset, JSON.stringify(checkpoint), sourceId, generation);
+      return offset;
+    });
+  }
+
+  activatePiGeneration(
+    sourceId: string,
+    generation: number,
+    proof?: {
+      sessionId: string;
+      baselineGeneration: number;
+      identity: string;
+      offset: number;
+      hash: string;
+    },
+  ): void {
     this.transaction(() => {
       if (this.getPiProgress(sourceId, generation) === undefined)
         throw new Error('Unknown pi generation');
       this.db
         .prepare('UPDATE pi_sources SET active_generation = ? WHERE id = ?')
         .run(generation, sourceId);
+      if (proof) {
+        this.db
+          .prepare(`DELETE FROM pi_hidden WHERE session_id = ? AND source_id = ?
+          AND generation = ? AND baseline_identity = ? AND baseline_offset = ? AND baseline_hash = ?
+          AND EXISTS (SELECT 1 FROM pi_sources WHERE id = ? AND session_id = ? AND identity = ? AND active_generation = ? AND status = 'available')
+          AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id) = 1
+          AND EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset >= ?
+            AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))`)
+          .run(
+            proof.sessionId,
+            sourceId,
+            proof.baselineGeneration,
+            proof.identity,
+            proof.offset,
+            proof.hash,
+            sourceId,
+            proof.sessionId,
+            proof.identity,
+            generation,
+            sourceId,
+            generation,
+            proof.offset,
+          );
+      }
+    });
+  }
+
+  /** Remove one bounded batch from an obsolete generation after a successful activation. */
+  prunePiGenerations(sourceId: string, limit: number): boolean {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid pi prune limit');
+    return this.transaction(() => {
+      const obsolete = this.db
+        .prepare(`SELECT g.generation FROM pi_generations g
+          JOIN pi_sources s ON s.id = g.source_id
+          WHERE g.source_id = ? AND g.generation <> s.active_generation
+            AND NOT EXISTS (SELECT 1 FROM pi_hidden h WHERE h.source_id = g.source_id AND h.generation = g.generation)
+          ORDER BY g.generation LIMIT 1`)
+        .get(sourceId);
+      if (!obsolete) return false;
+      const generation = Number(obsolete.generation);
+      // A crash during pruning must not make this incomplete generation resumable.
+      this.db
+        .prepare(
+          'UPDATE pi_generations SET checkpoint = NULL WHERE source_id = ? AND generation = ?',
+        )
+        .run(sourceId, generation);
+      this.db
+        .prepare(`DELETE FROM pi_entries WHERE rowid IN
+          (SELECT rowid FROM pi_entries WHERE source_id = ? AND generation = ? LIMIT ?)`)
+        .run(sourceId, generation, limit);
+      this.db
+        .prepare(`DELETE FROM pi_generations WHERE source_id = ? AND generation = ?
+          AND NOT EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ?)`)
+        .run(sourceId, generation, sourceId, generation);
+      return true;
     });
   }
 
@@ -646,7 +775,13 @@ export class Storage {
 
   hidePiSession(
     sessionId: string,
-    baseline?: { sourceId: string; generation: number; offset: number; identity: string },
+    baseline?: {
+      sourceId: string;
+      generation: number;
+      offset: number;
+      identity: string;
+      hash?: string;
+    },
   ): void {
     if (baseline) {
       const source = this.db
@@ -665,22 +800,23 @@ export class Storage {
         throw new Error('Invalid pi hide baseline');
     }
     this.db
-      .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity) VALUES (?, ?, ?, ?, ?)
+      .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity, baseline_hash) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET source_id=excluded.source_id, generation=excluded.generation,
-      baseline_offset=excluded.baseline_offset, baseline_identity=excluded.baseline_identity`)
+      baseline_offset=excluded.baseline_offset, baseline_identity=excluded.baseline_identity, baseline_hash=excluded.baseline_hash`)
       .run(
         sessionId,
         baseline?.sourceId ?? null,
         baseline?.generation ?? null,
         baseline?.offset ?? null,
         baseline?.identity ?? null,
+        baseline?.hash ?? null,
       );
   }
 
   listHiddenPiSessions() {
     return this.db
       .prepare(
-        'SELECT session_id AS sessionId, source_id AS sourceId, generation, baseline_offset AS baselineOffset, baseline_identity AS baselineIdentity FROM pi_hidden ORDER BY session_id',
+        'SELECT session_id AS sessionId, source_id AS sourceId, generation, baseline_offset AS baselineOffset, baseline_identity AS baselineIdentity, baseline_hash AS baselineHash FROM pi_hidden ORDER BY session_id',
       )
       .all();
   }
@@ -791,15 +927,29 @@ export class Storage {
 
   setPiSyncState(state: PiSyncState): void {
     this.db
-      .prepare(`INSERT INTO pi_sync_state (id, phase, completed, failed, error) VALUES (1, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, completed=excluded.completed, failed=excluded.failed, error=excluded.error`)
-      .run(state.phase, state.completed, state.failed, state.error);
+      .prepare(`INSERT INTO pi_sync_state (id, phase, completed, failed, error, failures) VALUES (1, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, completed=excluded.completed, failed=excluded.failed, error=excluded.error, failures=excluded.failures`)
+      .run(
+        state.phase,
+        state.completed,
+        state.failed,
+        state.error,
+        JSON.stringify(state.failures ?? []),
+      );
   }
 
-  getPiSyncState() {
-    return this.db
-      .prepare('SELECT phase, completed, failed, error FROM pi_sync_state WHERE id = 1')
+  getPiSyncState(): PiSyncState | undefined {
+    const row = this.db
+      .prepare('SELECT phase, completed, failed, error, failures FROM pi_sync_state WHERE id = 1')
       .get();
+    if (!row) return undefined;
+    return {
+      phase: String(row.phase),
+      completed: Number(row.completed),
+      failed: Number(row.failed),
+      error: row.error === null ? null : String(row.error),
+      failures: JSON.parse(String(row.failures)),
+    };
   }
 
   close(): void {
