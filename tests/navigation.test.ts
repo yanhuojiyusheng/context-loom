@@ -89,6 +89,9 @@ async function page(
       requested.push(path);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json(status);
+      if (path === '/api/pi/sessions') return Response.json([]);
+      if (path === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
       const item = records.find((record) => path === `/api/requests/${record.id}`);
       assert(item, `Unexpected fetch ${path}`);
       return Response.json(item);
@@ -140,7 +143,10 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(el('home').hidden, false);
   assert.equal(el('session-page').hidden, true);
   assert.equal(el('sessions').children.length, 2);
-  assert.deepEqual(requested, ['/api/requests', '/api/status']);
+  assert.deepEqual(
+    requested.filter((path) => !path.startsWith('/api/pi/')),
+    ['/api/requests', '/api/status'],
+  );
   const link = el('sessions').children[1]?.children[0]?.children[0];
   assert(link);
   assert.equal(link.href, `/?session=${encodeURIComponent('会话 &/?#+')}`);
@@ -148,7 +154,10 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(opened.el('home').hidden, true);
   assert.equal(opened.el('session-page').hidden, false);
   assert.equal(opened.el('session-title').textContent, '会话 &/?#+');
-  assert.deepEqual(opened.requested, ['/api/requests', '/api/status', '/api/requests/B']);
+  assert.deepEqual(
+    opened.requested.filter((path) => !path.startsWith('/api/pi/')),
+    ['/api/requests', '/api/status', '/api/requests/B'],
+  );
   assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
   assert.deepEqual(reloaded.requested, opened.requested);
@@ -243,7 +252,10 @@ test('unknown or empty session stays on its page without selecting another sessi
     assert.equal(el('session-page').hidden, false);
     assert.match(el('content').text(), /此会话暂无请求记录/);
     assert.equal(el('delete').disabled, true);
-    assert.deepEqual(requested, ['/api/requests', '/api/status']);
+    assert.deepEqual(
+      requested.filter((path) => !path.startsWith('/api/pi/')),
+      ['/api/requests', '/api/status'],
+    );
   }
   const { el } = await page('', []);
   assert.match(el('sessions').text(), /暂无会话/);
@@ -302,12 +314,15 @@ test('polling clears pending warnings and reloads completed request', async () =
     setTimeout: (callback: () => void) => {
       poll = callback;
     },
-    fetch: async (path: string) =>
-      path === '/api/status'
-        ? Response.json({ warnings: [], storage })
-        : path === '/api/requests'
-          ? Response.json([current])
-          : Response.json(current),
+    fetch: async (path: string) => {
+      if (path === '/api/status') return Response.json({ warnings: [], storage });
+      if (path === '/api/requests') return Response.json([current]);
+      if (path === '/api/requests/A') return Response.json(current);
+      if (path === '/api/pi/sessions') return Response.json([]);
+      if (path === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
+      throw new Error(`Unexpected fetch ${path}`);
+    },
   });
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.match(el('warning').text(), /待写入/);

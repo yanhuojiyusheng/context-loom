@@ -648,3 +648,32 @@ summary:focus-visible {
 .request-item {
   text-align: left;
 }
+
+.pi-panel {
+  margin: 1rem auto;
+  padding: 1rem;
+  max-width: 1200px;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.5rem;
+}
+.pi-panel > button,
+.pi-panel > span {
+  margin-left: 0.75rem;
+}
+.pi-hidden,
+.pi-message {
+  margin-top: 0.75rem;
+}
+.pi-message {
+  padding: 0.75rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.4rem;
+}
+.pi-message pre,
+.pi-panel pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pi-warning {
+  color: #b45309;
+}

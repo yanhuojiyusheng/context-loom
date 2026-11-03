@@ -39,6 +39,32 @@ function el(id: string): HTMLElement {
   return element;
 }
 const sessionId = new URLSearchParams(location.search).get('session');
+const sourceId = new URLSearchParams(location.search).get('source');
+interface PiSource {
+  id: string;
+  sessionId: string;
+  path?: string;
+  status?: string;
+  hidden?: boolean;
+  hiddenBaselineEstablished?: boolean;
+  conflict?: boolean;
+}
+interface PiDetail {
+  leaves?: string[];
+  selectedLeaf?: string;
+  projection?: { messages?: unknown[]; diagnostics?: unknown[]; path?: unknown[] };
+}
+interface PiSyncStatus {
+  phase?: string;
+  completed?: number;
+  failed?: number;
+  error?: string | null;
+}
+let piSources: PiSource[] = [];
+let piSourcesAvailable = false;
+let piListKey = '';
+let piLeaf: string | undefined;
+let piDetailSequence = 0;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
@@ -963,7 +989,7 @@ function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
 // One point per request, oldest first, so the plot reads left to right like the conversation grew.
 function renderChart(retry = true) {
   const section = el('cache-chart');
-  const items = records.filter((record) => record.sessionId === sessionId).reverse();
+  const items = currentRecords().reverse();
   const stats = items.map((item) =>
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
@@ -1136,6 +1162,192 @@ async function select(id: string) {
     if (version === sequence) showError(error);
   }
 }
+function currentPiSource(): PiSource | undefined {
+  const matches = piSources.filter((source) => source.sessionId === sessionId);
+  return sourceId
+    ? matches.find((source) => source.id === sourceId)
+    : matches.length === 1 && !matches[0]?.conflict
+      ? matches[0]
+      : undefined;
+}
+function currentRecords(): Summary[] {
+  const matches = piSources.filter((source) => source.sessionId === sessionId);
+  const conflict = matches.length > 1 || matches.some((source) => source.conflict);
+  return sourceId &&
+    (!piSourcesAvailable || matches.length !== 1 || conflict || matches[0]?.id !== sourceId)
+    ? []
+    : records.filter((record) => record.sessionId === sessionId);
+}
+function piActionButton(label: string, source: PiSource, action: string): HTMLButtonElement {
+  const button = node('button', label);
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    if (
+      action === 'delete-missing' &&
+      !confirm(
+        '确认清理此已消失来源？将删除此来源的导入历史及可确定归属的 Loom 实际请求；pi 源文件不会被删除。此操作不可撤销。',
+      )
+    )
+      return;
+    try {
+      await api(`/api/pi/sessions/${encodeURIComponent(source.id)}/${action}`, {
+        method: 'POST',
+        ...(action === 'delete-missing'
+          ? {
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ confirm: true }),
+            }
+          : {}),
+      });
+      if (action === 'delete-missing') {
+        // 清理后该会话已不存在，留在原地址会看到空页；回到列表并保留其他会话。
+        if (source.sessionId === sessionId) {
+          location.href = '/';
+          return;
+        }
+        await refresh();
+      }
+      await refreshPi();
+    } catch (error) {
+      showError(error);
+    }
+  });
+  return button;
+}
+function renderPiSync(status: PiSyncStatus | null) {
+  const panel = el('pi-sync');
+  panel.replaceChildren(node('strong', 'pi 历史同步'));
+  const phase: Record<string, string> = { idle: '已完成', scanning: '扫描中', importing: '导入中' };
+  panel.append(
+    node(
+      'span',
+      status
+        ? `${phase[status.phase ?? ''] ?? status.phase ?? '未知'} · 已完成 ${status.completed ?? 0} · 失败 ${status.failed ?? 0}${status.error ? ` · ${status.error}` : ''}`
+        : '同步状态不可用',
+    ),
+  );
+  for (const [label, mode] of [
+    ['立即同步', 'all'],
+    ['重试失败', 'failed'],
+  ]) {
+    const button = node('button', label);
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      try {
+        await api('/api/pi/sync', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
+        await refreshPi();
+      } catch (error) {
+        showError(error);
+      }
+    });
+    panel.append(button);
+  }
+  for (const source of piSources.filter((item) => item.hidden)) {
+    const row = node('div', undefined, 'pi-hidden');
+    row.append(
+      node('span', `已隐藏：${source.sessionId} · ${source.path ?? source.id}`),
+      piActionButton('恢复', source, 'restore'),
+    );
+    if (source.hiddenBaselineEstablished === false)
+      row.append(node('span', '无法确认隐藏时的文件水位，请手动恢复。', 'pi-warning'));
+    panel.append(row);
+  }
+}
+async function renderPiHistory() {
+  const panel = el('pi-history');
+  const source = currentPiSource();
+  const version = ++piDetailSequence;
+  panel.replaceChildren();
+  if (!source || source.hidden) return;
+  panel.append(
+    node('h2', 'pi 历史对话'),
+    node(
+      'p',
+      `来源：${source.path ?? source.id}。历史内容来自 pi，不代表实际发送的完整请求。`,
+      'muted',
+    ),
+  );
+  if (source.conflict || piSources.filter((item) => item.sessionId === source.sessionId).length > 1)
+    panel.append(node('p', '会话 ID 冲突：来源已隔离，实际请求归属不确定。', 'pi-warning'));
+  if (source.status && source.status !== 'available' && source.status !== 'active')
+    panel.append(node('p', `来源状态：${source.status}；历史可能不完整。`, 'pi-warning'));
+  panel.append(piActionButton('隐藏会话', source, 'hide'));
+  if (source.status === 'missing') {
+    panel.append(
+      node(
+        'p',
+        '来源文件可能已删除或移出受管目录。确认清理将删除导入历史和可确定归属的实际请求，保留 pi 源文件。',
+        'pi-warning',
+      ),
+      piActionButton('确认清理已消失来源', source, 'delete-missing'),
+    );
+  }
+  try {
+    const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
+    const result = await api<PiDetail>(`/api/pi/sessions/${encodeURIComponent(source.id)}${query}`);
+    if (version !== piDetailSequence) return;
+    const leaves = Array.isArray(result.leaves) ? result.leaves : [];
+    if (leaves.length) {
+      const selector = node('select');
+      selector.setAttribute('aria-label', '历史分支');
+      for (const leaf of leaves) {
+        const option = node('option', leaf);
+        option.value = leaf;
+        selector.append(option);
+      }
+      selector.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
+      selector.addEventListener('change', () => {
+        piLeaf = selector.value;
+        void renderPiHistory();
+      });
+      panel.append(node('label', '历史分支 '), selector);
+    }
+    const projection = result.projection;
+    for (const message of projection?.messages ?? []) {
+      const value = object(message);
+      const item = node('article', undefined, 'pi-message');
+      item.append(
+        node('strong', typeof value?.role === 'string' ? value.role : '历史条目'),
+        node('pre', textOf(value?.content ?? message)),
+      );
+      if (value?.usage !== undefined)
+        item.append(node('p', `历史用量（来自 pi）：${textOf(value.usage)}`, 'muted'));
+      panel.append(item);
+    }
+    if (projection?.diagnostics?.length) panel.append(dump('历史投影提示', projection.diagnostics));
+    if (projection?.path?.length) panel.append(dump('原始历史条目（含未知类型）', projection.path));
+  } catch (error) {
+    if (version === piDetailSequence)
+      panel.append(
+        node(
+          'p',
+          `历史读取失败：${error instanceof Error ? error.message : String(error)}`,
+          'pi-warning',
+        ),
+      );
+  }
+}
+async function refreshPi() {
+  const [sourcesResult, syncResult] = await Promise.allSettled([
+    api<PiSource[]>('/api/pi/sessions'),
+    api<PiSyncStatus>('/api/pi/sync'),
+  ]);
+  const previous = `${piSourcesAvailable}:${piListKey}`;
+  if (sourcesResult.status === 'fulfilled' && Array.isArray(sourcesResult.value)) {
+    piSources = sourcesResult.value;
+    piSourcesAvailable = true;
+    piListKey = JSON.stringify(piSources);
+  }
+  renderPiSync(syncResult.status === 'fulfilled' ? syncResult.value : null);
+  if (sourcesResult.status === 'rejected')
+    el('pi-sync').append(node('p', 'pi 历史来源读取失败；现有请求仍可查看。', 'pi-warning'));
+  if (previous !== `${piSourcesAvailable}:${piListKey}`) renderList();
+  if (sessionId !== null) await renderPiHistory();
+}
 function renderList() {
   if (sessionId === null) {
     const sessions = new Map<string, Summary[]>();
@@ -1144,29 +1356,66 @@ function renderList() {
       items.push(record);
       sessions.set(record.sessionId, items);
     }
+    for (const source of piSources) {
+      const peers = piSources.filter((item) => item.sessionId === source.sessionId);
+      if (source.hidden && peers.length === 1) sessions.delete(source.sessionId);
+      else if (
+        !source.hidden &&
+        peers.length === 1 &&
+        !source.conflict &&
+        !sessions.has(source.sessionId)
+      )
+        sessions.set(source.sessionId, []);
+    }
+    const isolated = piSources.filter(
+      (source) =>
+        !source.hidden &&
+        (source.conflict ||
+          piSources.filter((item) => item.sessionId === source.sessionId).length > 1),
+    );
+    const rows: { id: string; items: Summary[]; source: PiSource | undefined }[] = [
+      ...Array.from(sessions, ([id, items]) => ({
+        id,
+        items,
+        source: piSources.find(
+          (source) =>
+            source.sessionId === id &&
+            !source.hidden &&
+            !source.conflict &&
+            !isolated.includes(source),
+        ),
+      })),
+      ...isolated.map((source) => ({ id: source.sessionId, items: [], source })),
+    ];
     renderOverview(
       records,
       records.map((item) => cacheStats(item.usage)),
       true,
     );
-    el('session-count').textContent = `${sessions.size} 个会话`;
+    el('session-count').textContent = `${rows.length} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
-    const pages = Math.max(1, Math.ceil(sessions.size / sessionsPerPage));
+    const pages = Math.max(1, Math.ceil(rows.length / sessionsPerPage));
     sessionPage = Math.min(sessionPage, pages - 1);
-    const visible = Array.from(sessions.entries()).slice(
-      sessionPage * sessionsPerPage,
-      (sessionPage + 1) * sessionsPerPage,
-    );
-    for (const [id, items] of visible) {
+    const visible = rows.slice(sessionPage * sessionsPerPage, (sessionPage + 1) * sessionsPerPage);
+    for (const { id, items, source } of visible) {
       const latest = items[0];
-      if (!latest) continue;
       const row = node('tr', undefined, 'session-row');
       const link = node('a', sessionTitle(items, id), 'session-link');
-      link.href = `/?session=${encodeURIComponent(id)}`;
+      link.href = `/?session=${encodeURIComponent(id)}${source ? `&source=${encodeURIComponent(source.id)}` : ''}`;
       link.title = id;
       const title = node('td');
       title.append(link);
+      if (source)
+        title.append(
+          node(
+            'small',
+            ` · pi 来源：${source.path ?? source.id}${isolated.includes(source) ? '（冲突，归属不确定）' : ''}`,
+            'session-coverage',
+          ),
+        );
+      else if (isolated.some((item) => item.sessionId === id))
+        title.append(node('small', ' · 实际请求归属不确定', 'session-coverage'));
       const totals = items.flatMap((item) => {
         const { input, output } = cacheStats(item.usage);
         return input === undefined || output === undefined ? [] : [input + output];
@@ -1180,12 +1429,12 @@ function renderList() {
         title,
         node('td', String(items.length)),
         tokenCell,
-        node('td', latest.model ?? '未知模型'),
-        node('td', new Date(latest.createdAt).toLocaleString()),
+        node('td', latest?.model ?? '—'),
+        node('td', latest ? new Date(latest.createdAt).toLocaleString() : '—'),
       );
       list.append(row);
     }
-    if (!sessions.size) {
+    if (!rows.length) {
       const row = node('tr');
       const cell = node(
         'td',
@@ -1198,7 +1447,7 @@ function renderList() {
     }
     const pagination = el('session-pagination');
     pagination.replaceChildren();
-    if (sessions.size > sessionsPerPage) {
+    if (rows.length > sessionsPerPage) {
       const previous = node('button', '上一页');
       previous.type = 'button';
       previous.disabled = sessionPage === 0;
@@ -1217,10 +1466,10 @@ function renderList() {
     }
     return;
   }
-  const items = records.filter((record) => record.sessionId === sessionId);
+  const items = currentRecords();
   applySessionTitle(items);
   const requestList = el('request-list');
-  requestList.replaceChildren(node('h2', '请求记录'));
+  requestList.replaceChildren(node('h2', '实际捕获的请求记录'));
   for (const item of items) {
     const state =
       item.state === 'in_progress'
@@ -1322,6 +1571,7 @@ deleteButton.addEventListener('click', async () => {
 });
 async function poll() {
   await refresh();
+  await refreshPi();
   setTimeout(poll, 2000);
 }
 void poll();
