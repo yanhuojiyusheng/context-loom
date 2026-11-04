@@ -111,6 +111,11 @@ test('history-only sessions and selected branches remain distinct from captured 
     assert.equal(selected.status, 200);
     assert.match(selected.text, /root-one/);
     assert.match(selected.text, /left-one/);
+    // 历史也要能像请求一样给每个块标 token：服务端按投影消息算 units。
+    assert.equal(typeof selected.body.tokens.estimated, 'number');
+    assert.ok(selected.body.tokens.estimated > 0);
+    assert.ok(selected.body.tokens.units['messages[0].content'] > 0);
+    assert.ok(selected.body.tokens.units['messages[1].content'] > 0);
     // The unselected branch may be present in metadata; only the projection must exclude it.
     const projection = selected.body.projection ?? selected.body;
     assert.doesNotMatch(JSON.stringify(projection.messages), /right-one/);
@@ -118,6 +123,72 @@ test('history-only sessions and selected branches remain distinct from captured 
     const fallback = await json(base, '/api/pi/sessions/source-one');
     assert.equal(fallback.status, 200);
     assert.match(JSON.stringify((fallback.body.projection ?? fallback.body).messages), /right-one/);
+  });
+});
+
+test('pi source summaries expose the pi session name, model and reported usage', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const id = 'summary-source';
+    await storage.putPiSource({
+      id,
+      sessionId: 'summary-session',
+      path: join(dir, `${id}.jsonl`),
+      root: dir,
+      identity: `synthetic-${id}`,
+      status: 'available',
+    });
+    const entry = (entryId: string, parentId: string | null, offset: number, raw: object) => ({
+      id: entryId,
+      parentId,
+      type: (raw as { type: string }).type,
+      timestamp: (raw as { timestamp?: string }).timestamp ?? null,
+      offset,
+      raw,
+    });
+    await storage.commitPiBatch({
+      sourceId: id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 60,
+      entries: [
+        entry('info', null, 0, {
+          type: 'session_info',
+          id: 'info',
+          parentId: null,
+          name: '重命名会话',
+          timestamp: '2026-01-01T00:00:00.000Z',
+        }),
+        entry('u1', 'info', 10, {
+          type: 'message',
+          id: 'u1',
+          parentId: 'info',
+          timestamp: '2026-01-01T00:00:01.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: '第一条用户消息' }] },
+        }),
+        entry('a1', 'u1', 20, {
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          message: {
+            role: 'assistant',
+            model: 'group/sol',
+            responseModel: 'deepseek/v4',
+            content: [{ type: 'text', text: '回答' }],
+            usage: { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, totalTokens: 125 },
+          },
+        }),
+      ],
+    });
+    const list = await json(base, '/api/pi/sessions');
+    const source = list.body.find((item: { id: string }) => item.id === id);
+    assert.equal(source.sessionName, '重命名会话');
+    assert.equal(source.firstUser, '第一条用户消息');
+    assert.equal(source.lastModel, 'deepseek/v4');
+    assert.equal(source.inputTokens, 100);
+    assert.equal(source.totalTokens, 125);
+    assert.equal(source.replies, 1);
+    assert.equal(source.updatedAt, '2026-01-01T00:00:02.000Z');
   });
 });
 

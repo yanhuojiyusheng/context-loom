@@ -10,7 +10,7 @@ import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { AsyncStorage } from './async-storage.ts';
-import { projectPiBranch } from './pi-history.ts';
+import { piSystemText, projectPiBranch } from './pi-history.ts';
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
@@ -61,6 +61,31 @@ function messageText(content: unknown): string {
       return type === 'text' && typeof text === 'string' ? text : '';
     })
     .join(' ');
+}
+
+// 历史没有请求体可读，但投影消息的形状与请求一致：用同一个分词器估算，
+// 网页就能像请求视图一样给每个子块标 token 数和占比。
+function piHistoryTokens(messages: unknown[]) {
+  let backend: string | null = null;
+  const prepared = messages.map((message) => {
+    const item = object(message) ?? {};
+    const role = typeof item.role === 'string' ? item.role : 'unknown';
+    if (role === 'assistant') {
+      const model =
+        typeof item.responseModel === 'string' && item.responseModel
+          ? item.responseModel
+          : item.model;
+      if (typeof model === 'string' && model) backend = model;
+    }
+    const content =
+      role === 'system'
+        ? piSystemText(item)
+        : role === 'branchSummary' || role === 'compactionSummary'
+          ? item.summary
+          : item.content;
+    return { role, content };
+  });
+  return requestTokens({ messages: prepared }, backend);
 }
 export function firstUserText(messages: unknown): string | null {
   if (!Array.isArray(messages)) return null;
@@ -301,10 +326,12 @@ export function createLoomServer({
           }
           const parents = new Set(entries.map((entry) => entry.parentId));
           const leaves = entries.filter((entry) => !parents.has(entry.id)).map((entry) => entry.id);
+          const projection = projectPiBranch(entries, leaf ?? undefined);
           json(res, 200, {
             source,
             leaves,
-            projection: projectPiBranch(entries, leaf ?? undefined),
+            projection,
+            tokens: piHistoryTokens(projection.messages),
           });
           return;
         }

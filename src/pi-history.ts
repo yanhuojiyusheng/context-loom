@@ -427,3 +427,14 @@ export function projectPiBranch(
   result.messages = result.projectedEntries.flatMap((entry) => entry.messages);
   return result;
 }
+
+// pi 的 system 消息把提示词切成 sections，content 是空串；网页按同一规则拼接后分块，
+// 这里也用它做 token 估算，两边的 JSON 路径（messages[i].content.sections[k]）才能对上。
+export function piSystemText(message: PiRecord): string {
+  const sections = message.sections;
+  if (!sections || typeof sections !== 'object' || Array.isArray(sections))
+    return typeof message.content === 'string' ? message.content : '';
+  return Object.values(sections)
+    .filter((value): value is string => typeof value === 'string')
+    .join('\n\n');
+}

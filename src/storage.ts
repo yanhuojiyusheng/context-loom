@@ -508,10 +508,45 @@ export class Storage {
     });
   }
 
+  // 列表既要给同步用，也要给网页显示标题与用量：名字取最后一条 session_info，
+  // 标题退回首条用户文本（与 pi 的会话名规则一致），用量只汇总 assistant 消息自带的 usage。
   listPiSources() {
     return this.db
-      .prepare(`SELECT id, session_id AS sessionId, path, root, identity, status,
-      active_generation AS activeGeneration FROM pi_sources ORDER BY id`)
+      .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
+      s.active_generation AS activeGeneration,
+      (SELECT json_extract(e.raw, '$.name') FROM pi_entries e
+        WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'session_info'
+        ORDER BY e.offset DESC LIMIT 1) AS sessionName,
+      (SELECT COALESCE(json_extract(e.raw, '$.message.content[0].text'),
+          CASE WHEN json_type(e.raw, '$.message.content') = 'text'
+            THEN json_extract(e.raw, '$.message.content') END)
+        FROM pi_entries e
+        WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'message'
+          AND json_extract(e.raw, '$.message.role') = 'user'
+          AND (json_type(e.raw, '$.message.content') = 'text'
+            OR json_extract(e.raw, '$.message.content[0].text') IS NOT NULL)
+        ORDER BY e.offset LIMIT 1) AS firstUser,
+      (SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
+          json_extract(e.raw, '$.message.model'))
+        FROM pi_entries e
+        WHERE e.source_id = s.id AND e.generation = s.active_generation
+          AND json_extract(e.raw, '$.message.role') = 'assistant'
+        ORDER BY e.offset DESC LIMIT 1) AS lastModel,
+      MAX(e.timestamp) AS updatedAt,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
+        THEN json_extract(e.raw, '$.message.usage.input') END) AS inputTokens,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
+        THEN json_extract(e.raw, '$.message.usage.output') END) AS outputTokens,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
+        THEN json_extract(e.raw, '$.message.usage.cacheRead') END) AS cacheReadTokens,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
+        THEN json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cacheWriteTokens,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
+        THEN json_extract(e.raw, '$.message.usage.totalTokens') END) AS totalTokens,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' THEN 1 ELSE 0 END) AS replies
+      FROM pi_sources s LEFT JOIN pi_entries e
+        ON e.source_id = s.id AND e.generation = s.active_generation
+      GROUP BY s.id ORDER BY s.id`)
       .all();
   }
 
