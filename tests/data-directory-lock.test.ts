@@ -32,7 +32,7 @@ function start(port: number, dir: string): ChildProcess {
 async function ready(child: ChildProcess): Promise<void> {
   let output = '';
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`startup timed out: ${output}`)), 10000);
+    const timer = setTimeout(() => reject(new Error(`startup timed out: ${output}`)), 20000);
     child.stdout?.on('data', (chunk) => {
       output += chunk;
       if (output.includes('Records:')) {
@@ -66,10 +66,12 @@ test('different ports cannot share a data directory and a crash releases its loc
     contender.stderr?.on('data', (chunk) => {
       errorOutput += chunk;
     });
+    // The contender must fail fast, but spawning Node and failing storage can take seconds
+    // when every other test file is running in parallel. 3s was not enough on CI.
     const result = await Promise.race([
       once(contender, 'exit').then(([code]) => code),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('contender did not exit')), 3000),
+        setTimeout(() => reject(new Error('contender did not exit')), 15000),
       ),
     ]);
     assert.notEqual(result, 0);
