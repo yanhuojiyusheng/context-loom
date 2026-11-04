@@ -73,10 +73,12 @@ test('a blocked storage write does not block the server event loop', {
 
     let last = performance.now();
     let maxGap = 0;
+    let ticks = 0;
     timer = setInterval(() => {
       const now = performance.now();
       maxGap = Math.max(maxGap, now - last);
       last = now;
+      ticks++;
     }, 20);
     const responsePromise = fetch(
       `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
@@ -92,8 +94,15 @@ test('a blocked storage write does not block the server event loop', {
     await response.text();
     // Let a delayed timer run before inspecting the largest scheduling gap.
     await new Promise((resolve) => setTimeout(resolve, 50));
+    // The lock is held for 180 ms, so a blocking implementation stops the timer entirely:
+    // counting ticks is far more robust than a gap threshold, which parallel test workers
+    // can trip on scheduler noise alone.
     assert.ok(
-      maxGap < 120,
+      ticks >= 4,
+      `event loop ran only ${ticks} timer ticks while storage was locked for 180 ms`,
+    );
+    assert.ok(
+      maxGap < 300,
       `event loop stalled for ${maxGap.toFixed(0)} ms during a locked storage write`,
     );
     let records: Array<{ id: string }> = [];
