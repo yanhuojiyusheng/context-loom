@@ -81,6 +81,7 @@ let piSourcesAvailable = false;
 let piListKey = '';
 let piLeaf: string | undefined;
 let piDetailSequence = 0;
+let piChart: { sourceId: string; items: Summary[] } | undefined;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
@@ -1081,12 +1082,18 @@ function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
 // One point per request, oldest first, so the plot reads left to right like the conversation grew.
 function renderChart(retry = true) {
   const section = el('cache-chart');
-  const items = currentRecords().reverse();
-  const stats = items.map((item) =>
+  const actual = currentRecords().reverse();
+  const actualStats = actual.map((item) =>
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
-  renderOverview(items, stats);
-  section.replaceChildren(node('h2', `缓存命中率走势 · ${items.length} 次请求`));
+  renderOverview(actual, actualStats);
+  const source = currentPiSource();
+  const history = !actual.length && source && !source.hidden && piChart?.sourceId === source.id;
+  const items = history ? (piChart?.items ?? []) : actual;
+  const stats = history ? items.map((item) => cacheStats(item.usage)) : actualStats;
+  section.replaceChildren(
+    node('h2', `缓存命中率走势 · ${items.length} ${history ? '条 pi 历史回复' : '次请求'}`),
+  );
   if (!items.length) {
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
     return;
@@ -1144,6 +1151,7 @@ function renderChart(retry = true) {
   // The range in wall-clock time, so a session's span is readable at a glance.
   const clock = (value: string) => {
     const at = new Date(value);
+    if (Number.isNaN(at.getTime())) return '时间未知';
     const pad = (part: number) => String(part).padStart(2, '0');
     return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
   };
@@ -1206,23 +1214,27 @@ function renderChart(retry = true) {
     dot.setAttribute('cy', String(y(point.rate)));
     dot.setAttribute('r', point.item.id === selected ? '5' : dip ? '3.5' : '2.5');
     dot.dataset.id = point.item.id;
-    dot.setAttribute('tabindex', '0');
+    if (!history) dot.setAttribute('tabindex', '0');
     const title = svg('title');
-    title.textContent = `${point.index + 1}. ${new Date(point.item.createdAt).toLocaleString()} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
+    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
     dot.append(title);
-    dot.addEventListener('click', () => void select(point.item.id));
-    dot.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
-      event.preventDefault();
-      void select(point.item.id);
-    });
+    if (!history) {
+      dot.addEventListener('click', () => void select(point.item.id));
+      dot.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        void select(point.item.id);
+      });
+    }
     chart.append(dot);
   });
   section.append(
     chart,
     node(
       'p',
-      '折线连接相邻两次请求的实测命中率，上游没返回缓存 token 的请求不画点、折线在缺口处断开；命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
+      history
+        ? '显示所选 pi 历史分支的缓存命中率，包含压缩前的回复；缺少完整缓存数据的回复不画点，折线在缺口处断开。'
+        : '折线连接相邻两次请求的实测命中率，上游没返回缓存 token 的请求不画点、折线在缺口处断开；命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
       'muted chart-hint',
     ),
   );
@@ -1547,6 +1559,8 @@ async function renderPiHistory() {
   ).catch((error): null => {
     if (version !== piDetailSequence) return null;
     piDetailKey = '';
+    piChart = undefined;
+    renderChart();
     content.replaceChildren(
       node(
         'p',
@@ -1579,6 +1593,8 @@ async function renderPiHistory() {
     select.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
     select.addEventListener('change', () => {
       piLeaf = select.value;
+      piChart = undefined;
+      renderChart();
       void renderPiHistory();
     });
     selector = [node('label', '历史分支 '), select];
@@ -1606,41 +1622,34 @@ async function renderPiHistory() {
   const projection = result.projection;
   const replies = (projection?.path ?? []).flatMap((value) => {
     const entry = object(value);
-    const message = object(object(entry?.data)?.message);
-    return entry?.type === 'message' && message?.role === 'assistant' && object(message.usage)
-      ? [message]
-      : [];
+    const data = object(entry?.data);
+    const message = object(data?.message);
+    if (entry?.type !== 'message' || message?.role !== 'assistant') return [];
+    const usage = object(message.usage);
+    const input = tokenCount(usage?.input);
+    const cached = tokenCount(usage?.cacheRead);
+    const write = tokenCount(usage?.cacheWrite);
+    const prompt =
+      input !== undefined && cached !== undefined && write !== undefined
+        ? input + cached + write
+        : undefined;
+    return [
+      {
+        id: String(entry.id ?? ''),
+        sessionId: source.sessionId,
+        createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
+        ...(typeof message.model === 'string' ? { model: message.model } : {}),
+        complete: true,
+        usage: {
+          prompt_tokens: prompt,
+          cached_tokens: cached,
+          completion_tokens: tokenCount(usage?.output),
+        },
+      },
+    ];
   });
-  if (replies.length) {
-    const usageSection = node('section', undefined, 'message-section');
-    usageSection.append(node('h2', `历史逐次用量 · ${replies.length} 条回复`));
-    usageSection.append(
-      node('p', '按所选分支的完整历史排列，包含压缩前的回复；用量由 pi 上报。', 'muted'),
-    );
-    replies.forEach((message, index) => {
-      const usage = object(message.usage) ?? {};
-      const input = tokenCount(usage.input);
-      const read = tokenCount(usage.cacheRead);
-      const write = tokenCount(usage.cacheWrite);
-      const total =
-        input !== undefined && read !== undefined && write !== undefined
-          ? input + read + write
-          : undefined;
-      const rate =
-        total !== undefined && total > 0 && read !== undefined
-          ? `${((read / total) * 100).toFixed(1)}%`
-          : '未知';
-      const model = typeof message.model === 'string' ? message.model : '未知模型';
-      usageSection.append(
-        node(
-          'p',
-          `第 ${index + 1} 次 · ${model} · ${piUsageText(usage)} · 缓存命中率 ${rate}`,
-          'pi-message-meta',
-        ),
-      );
-    });
-    build.append(usageSection);
-  }
+  piChart = { sourceId: source.id, items: replies };
+  renderChart();
   // 历史会话按真实请求的排版显示：连续的 system 消息折成「系统指令」，之后每条 user 开启一轮，
   // 该轮里的 assistant / toolResult 按原始顺序挂在轮内。最新一轮默认展开。
   const messages = (projection?.messages ?? [])

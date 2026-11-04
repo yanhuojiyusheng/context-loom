@@ -384,9 +384,12 @@ test('history displays per-reply usage from the complete selected branch includi
   });
   await view.poll();
   const text = view.el('content').text();
-  assert.match(text, /历史逐次用量/);
-  assert.match(text, /m1.*输入 100.*输出 10.*缓存读 50.*缓存写 10.*合计 170.*缓存命中率 31\.3%/);
-  assert.match(text, /m2.*输入 20.*输出 2.*缓存读 0.*缓存写 —.*缓存命中率 未知/);
+  assert.doesNotMatch(text, /历史逐次用量/);
+  const chart = view.el('cache-chart');
+  assert.match(chart.text(), /pi 历史/);
+  assert.equal(dots(chart), 1);
+  assert.match(chart.text(), /命中率 31\.3%/);
+  assert.match(chart.text(), /输入 160 · 缓存 50/);
 });
 
 test('history renders saved tool definitions', async () => {
