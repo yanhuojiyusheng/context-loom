@@ -95,7 +95,7 @@ const detail: {
   source: FixtureSource;
   leaves: string[];
   selectedLeaf: string;
-  projection: { messages: Record<string, unknown>[]; diagnostics: unknown[] };
+  projection: { messages: Record<string, unknown>[]; diagnostics: unknown[]; path?: unknown[] };
   tokens: { units: Record<string, number>; estimated: number; scale: unknown };
 } = {
   source: piSource,
@@ -346,6 +346,47 @@ test('a selected request shows its own context instead of the pi history', async
   assert.match(view.el('session-overview').text(), /共 1 次请求/);
   assert.match(view.el('session-overview').text(), /输入 token10/);
   assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('history displays per-reply usage from the complete selected branch including before compaction', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'a1',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              model: 'm1',
+              usage: { input: 100, output: 10, cacheRead: 50, cacheWrite: 10, totalTokens: 170 },
+            },
+          },
+        },
+        { id: 'compaction', type: 'compaction', data: {} },
+        {
+          id: 'a2',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              model: 'm2',
+              usage: { input: 20, output: 2, cacheRead: 0 },
+            },
+          },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  const text = view.el('content').text();
+  assert.match(text, /历史逐次用量/);
+  assert.match(text, /m1.*输入 100.*输出 10.*缓存读 50.*缓存写 10.*合计 170.*缓存命中率 31\.3%/);
+  assert.match(text, /m2.*输入 20.*输出 2.*缓存读 0.*缓存写 —.*缓存命中率 未知/);
 });
 
 test('history renders saved tool definitions', async () => {

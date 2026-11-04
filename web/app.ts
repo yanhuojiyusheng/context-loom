@@ -1604,6 +1604,43 @@ async function renderPiHistory() {
       ),
     );
   const projection = result.projection;
+  const replies = (projection?.path ?? []).flatMap((value) => {
+    const entry = object(value);
+    const message = object(object(entry?.data)?.message);
+    return entry?.type === 'message' && message?.role === 'assistant' && object(message.usage)
+      ? [message]
+      : [];
+  });
+  if (replies.length) {
+    const usageSection = node('section', undefined, 'message-section');
+    usageSection.append(node('h2', `历史逐次用量 · ${replies.length} 条回复`));
+    usageSection.append(
+      node('p', '按所选分支的完整历史排列，包含压缩前的回复；用量由 pi 上报。', 'muted'),
+    );
+    replies.forEach((message, index) => {
+      const usage = object(message.usage) ?? {};
+      const input = tokenCount(usage.input);
+      const read = tokenCount(usage.cacheRead);
+      const write = tokenCount(usage.cacheWrite);
+      const total =
+        input !== undefined && read !== undefined && write !== undefined
+          ? input + read + write
+          : undefined;
+      const rate =
+        total !== undefined && total > 0 && read !== undefined
+          ? `${((read / total) * 100).toFixed(1)}%`
+          : '未知';
+      const model = typeof message.model === 'string' ? message.model : '未知模型';
+      usageSection.append(
+        node(
+          'p',
+          `第 ${index + 1} 次 · ${model} · ${piUsageText(usage)} · 缓存命中率 ${rate}`,
+          'pi-message-meta',
+        ),
+      );
+    });
+    build.append(usageSection);
+  }
   // 历史会话按真实请求的排版显示：连续的 system 消息折成「系统指令」，之后每条 user 开启一轮，
   // 该轮里的 assistant / toolResult 按原始顺序挂在轮内。最新一轮默认展开。
   const messages = (projection?.messages ?? [])
