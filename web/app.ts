@@ -48,11 +48,24 @@ interface PiSource {
   hidden?: boolean;
   hiddenBaselineEstablished?: boolean;
   conflict?: boolean;
+  // 由服务端从导入的 pi 条目汇总；历史会话没有 Loom 请求记录也能显示标题与用量。
+  sessionName?: string | null;
+  firstUser?: string | null;
+  lastModel?: string | null;
+  updatedAt?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  totalTokens?: number | null;
+  replies?: number | null;
 }
 interface PiDetail {
   leaves?: string[];
   selectedLeaf?: string;
   projection?: { messages?: unknown[]; diagnostics?: unknown[]; path?: unknown[] };
+  // 历史没有 Loom 请求记录可算 token，服务端按与请求相同的方式对投影消息做本地估算。
+  tokens?: { units?: Record<string, number>; scale?: unknown; estimated?: number };
 }
 interface PiSyncStatus {
   phase?: string;
@@ -72,14 +85,19 @@ if (sessionId !== null) {
   document.title = `${sessionId || '未指定会话'} · Context Loom`;
 }
 // pi 的会话标题规则：重命名后的名字，否则首条用户消息；两者都没有才退回会话 ID。
-function sessionTitle(items: Summary[], id: string): string {
-  const named = items.find((item) => item.sessionName)?.sessionName;
-  const first = items.find((item) => item.firstUser)?.firstUser;
-  return named || first || id || '未指定会话';
+function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
+  const stripMarkers = (text: string) =>
+    text.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
+  const named = items.find((item) => item.sessionName)?.sessionName ?? source?.sessionName;
+  const first = items.find((item) => item.firstUser)?.firstUser ?? source?.firstUser;
+  const title =
+    (named ? stripMarkers(named) : '') || (first ? stripMarkers(first) : '') || id || '未指定会话';
+  // 首条消息可能很长，标题只留一行；完整内容在会话页里。
+  return Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
 }
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
-  const title = sessionTitle(items, sessionId);
+  const title = sessionTitle(items, sessionId, currentPiSource());
   const heading = el('session-title');
   heading.replaceChildren();
   heading.textContent = title;
@@ -172,13 +190,31 @@ function blockTokenLabel(tokens: number | undefined): string {
   return tokens === undefined ? '' : `${tokens.toLocaleString('en-US')} token`;
 }
 function blockShare(tokens: number | undefined): HTMLElement {
-  const share =
+  const ratio =
     tokens !== undefined && tokenInput !== undefined && tokenInput > 0
-      ? `${((tokens / tokenInput) * 100).toFixed(1)}%`
-      : '';
+      ? (tokens / tokenInput) * 100
+      : undefined;
+  // 非零但不足 0.1% 的块不显示成 0.0%：那看起来像算错了。
+  const share =
+    ratio === undefined ? '' : ratio > 0 && ratio < 0.1 ? '<0.1%' : `${ratio.toFixed(1)}%`;
   const label = node('span', share, 'block-share');
-  label.title = share ? '估算占本次输入 token 的比例' : '';
+  label.title = share ? '估算占输入 token 的比例' : '';
   return label;
+}
+// 分块估算只覆盖能显示和编辑的上下文；服务端模板、隐藏内容与估算误差没有对应的块，
+// 单独列一行，屏幕上各块的百分比之和才等于 100%，同时不把它们伪装成上下文块。
+function contextRemainder(
+  total: number | undefined,
+  input: number | undefined,
+): HTMLElement | null {
+  if (total === undefined || input === undefined || input <= 0 || total >= input) return null;
+  const missing = input - total;
+  const share = (missing / input) * 100;
+  return node(
+    'p',
+    `未归入内容块 ≈${missing.toLocaleString('en-US')} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
+    'context-remainder',
+  );
 }
 // 口径可以是对象（按后端标定）也可以是一个数（旧服务）；坏值一律退回 1，绝不把 NaN 印到页面上。
 function profileOf(scale: unknown): BackendProfile {
@@ -356,16 +392,22 @@ function block(
   // Collapsed by default; only the newest answered turn is opened by render().
   box.open = expanded;
   const summary = node('summary');
+  // 缩略内容只取第一行：整段文本（尤其工具结果）会撑满标题行，折叠状态下反而更难扫。
+  const firstLine = (text.split('\n').find((line) => line.trim()) ?? '').trim();
+  // JSON 的第一行通常只有一个「{」，没有信息量；这时退回压平后的开头一段。
+  const clipped = (firstLine.length >= 20 ? firstLine : text.replace(/\s+/g, ' ').trim()).replace(
+    /\s+/g,
+    ' ',
+  );
+  // 字符数放在缩略内容之后：先读内容，再决定要不要点开看全文。
+  const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
+  const preview = clipped ? `${snippet} · ${text.length} 字符` : '';
   summary.append(
     blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
+    node('span', preview, 'block-preview'),
     node('span', blockTokenLabel(tokens), 'block-tokens'),
-    node(
-      'span',
-      `${text.length} 字符 · ${text.replace(/\s+/g, ' ').slice(0, 100)}${text.length > 100 ? '…' : ''}`,
-      'block-preview',
-    ),
   );
   const body = node('div', undefined, 'block-body');
   body.tabIndex = 0;
@@ -702,7 +744,8 @@ function renderMessage(
             : ['image', 'image_url', 'input_image'].includes(type)
               ? 'image'
               : 'unknown';
-      add(kind, value, kind === 'call' ? callDescription(value) : type);
+      // 非文本分段也带上路径，分块 token 才能落到思考、工具调用、图片这些子块上。
+      add(kind, value, kind === 'call' ? callDescription(value) : type, value, path);
     }
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
@@ -751,8 +794,12 @@ function render() {
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('meta').textContent =
     `${new Date(detail.createdAt).toLocaleString()} · ${detail.request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
+  // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
+  renderPiBar();
   const content = el('content');
   content.replaceChildren();
+  // 下一次回到「没有选中请求」的状态时要重新构建历史（它自己的缓存键已经不成立了）。
+  piDetailKey = '';
   const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
   if (state === 'in_progress') content.append(node('p', '请求进行中，响应尚未完成。', 'note'));
   else if (state === 'interrupted' || !detail.response.complete || detail.error)
@@ -777,11 +824,13 @@ function render() {
       `输入 token：${input ?? '未知'} · 输出 token：${output ?? '未知'} · 缓存命中 token：${cached ?? '未知'} · 缓存命中率：${rate}`,
     ),
   );
+  let contextTotal: number | undefined;
   if (estimate) {
     const toolsRaw = estimate.units.tools ?? 0;
     const total =
       Math.round(toolsRaw * tokenProfile.tools) +
       Math.round((estimate.estimated - toolsRaw) * tokenProfile.messages);
+    contextTotal = total;
     const hidden = tokenProfile.hidden ?? 0;
     const parts = [`分块估算合计 ${tokenLabel(total)}`];
     if (hidden > 0) parts.push(`基线估算值 ≈${hidden.toLocaleString('en-US')} token`);
@@ -903,6 +952,8 @@ function render() {
       ),
     );
   });
+  const remainder = contextRemainder(contextTotal, input);
+  if (remainder) received.append(remainder);
   content.append(received);
   // A request without a user message has no turn to attach the reply to, so it keeps its own section.
   if (!rounds.length && replyMessages.length) {
@@ -1178,6 +1229,50 @@ function currentRecords(): Summary[] {
     ? []
     : records.filter((record) => record.sessionId === sessionId);
 }
+// 来源归属与操作贴在上下文区顶部：隐藏会话、清理已消失来源在历史视图和请求视图里都可达，
+// 但历史内容本身只在没有选中请求时显示。
+function piSourceBar(source: PiSource, extra: HTMLElement[] = []): HTMLElement {
+  const bar = node('div', undefined, 'pi-source-bar');
+  bar.append(
+    node(
+      'span',
+      `pi 来源：${source.path ?? source.id}。历史来自 pi，不代表实际发送的完整请求。`,
+      'pi-source',
+    ),
+  );
+  if (source.conflict || piSources.filter((item) => item.sessionId === source.sessionId).length > 1)
+    bar.append(node('span', '会话 ID 冲突：来源已隔离，实际请求归属不确定。', 'pi-warning'));
+  if (source.status && source.status !== 'available' && source.status !== 'active')
+    bar.append(node('span', `来源状态：${source.status}；历史可能不完整。`, 'pi-warning'));
+  if (source.status === 'missing')
+    bar.append(
+      node(
+        'span',
+        '来源文件可能已删除或移出受管目录。确认清理将删除导入历史和可确定归属的实际请求，保留 pi 源文件。',
+        'pi-warning',
+      ),
+    );
+  const controls = node('div', undefined, 'pi-controls');
+  controls.append(piActionButton('隐藏会话', source, 'hide'), ...extra);
+  if (source.status === 'missing')
+    controls.append(piActionButton('确认清理已消失来源', source, 'delete-missing'));
+  bar.append(controls);
+  return bar;
+}
+// 请求视图顶部的一行来源信息；状态没变就不重建，避免每 2 秒闪一次。
+let piBarKey = '';
+function renderPiBar() {
+  const bar = el('pi-context-bar');
+  const source = currentPiSource();
+  const visible = source !== undefined && !source.hidden && detail !== null;
+  const key = visible ? JSON.stringify(source) : '';
+  const hidden = !visible;
+  if (key === piBarKey && bar.hidden === hidden) return;
+  piBarKey = key;
+  bar.hidden = hidden;
+  bar.replaceChildren();
+  if (visible && source) bar.append(piSourceBar(source));
+}
 function piActionButton(label: string, source: PiSource, action: string): HTMLButtonElement {
   const button = node('button', label);
   button.type = 'button';
@@ -1199,13 +1294,13 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
             }
           : {}),
       });
-      if (action === 'delete-missing') {
-        // 清理后该会话已不存在，留在原地址会看到空页；回到列表并保留其他会话。
+      if (action === 'delete-missing' || action === 'hide') {
+        // 清理后该会话已不存在；隐藏后它也不再出现在列表里。留在原地址只会看到空页。
         if (source.sessionId === sessionId) {
           location.href = '/';
           return;
         }
-        await refresh();
+        if (action === 'delete-missing') await refresh();
       }
       await refreshPi();
     } catch (error) {
@@ -1257,80 +1352,323 @@ function renderPiSync(status: PiSyncStatus | null) {
     panel.append(row);
   }
 }
+// pi 的 system 消息把提示词切成 sections，content 是空串；直接读 content 会得到一片空白。
+// 这里按 pi 写入的顺序拼回去，renderMessage 再把 skills/mcp/project_context 拆成独立块。
+function piSystemText(message: Record<string, unknown>): string {
+  const sections = object(message.sections);
+  if (!sections) return typeof message.content === 'string' ? message.content : '';
+  return Object.entries(sections)
+    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    .map(([, text]) => text)
+    .join('\n\n');
+}
+// pi 用 camelCase 的内容段（toolCall），请求视图认的是 tool_call；只改类型名，其余字段保持 pi 原样。
+function piContent(value: unknown, calls: Map<string, string>): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((part) => {
+    const item = object(part);
+    const type = String(item?.type ?? '');
+    if (type === 'toolCall') {
+      if (typeof item?.id === 'string' && typeof item?.name === 'string')
+        calls.set(item.id, item.name);
+      return { ...item, type: 'tool_call' };
+    }
+    return part;
+  });
+}
+// 把一条 pi 历史消息转成请求视图认识的形状；其余字段（模型、用量、耗时）另做一行元信息，
+// 否则 renderMessage 会把它们当成未知内容块铺满页面。
+function piDisplay(message: Record<string, unknown>, calls: Map<string, string>) {
+  const role = String(message.role ?? 'unknown');
+  if (role === 'system') return { role: 'system', content: piSystemText(message) };
+  if (role === 'toolResult')
+    return {
+      role: 'tool',
+      tool_call_id: message.toolCallId,
+      name: message.toolName,
+      content: piContent(message.content, calls),
+    };
+  if (role === 'branchSummary' || role === 'compactionSummary')
+    return { role, content: message.summary };
+  return { role, content: piContent(message.content, calls) };
+}
+const piUsageLabels = [
+  ['input', '输入'],
+  ['output', '输出'],
+  ['cacheRead', '缓存读'],
+  ['cacheWrite', '缓存写'],
+  ['totalTokens', '合计'],
+] as const;
+// 最后一次真实请求的输入 token 数：pi 的 input 不含缓存读写，prompt 总量要加回去。
+function piPromptTokens(messages: Record<string, unknown>[]): number | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role !== 'assistant') continue;
+    const usage = object(message.usage);
+    if (!usage) continue;
+    const input = tokenCount(usage.input);
+    if (input === undefined) continue;
+    const cached = ['cacheRead', 'cacheWrite']
+      .map((key) => tokenCount(usage[key]) ?? 0)
+      .reduce((total, value) => total + value, 0);
+    return input + cached;
+  }
+  return undefined;
+}
+function piUsageText(usage: Record<string, unknown>): string {
+  return piUsageLabels
+    .map(([key, label]) => {
+      const value = usage[key];
+      return `${label} ${typeof value === 'number' ? value.toLocaleString('en-US') : '—'}`;
+    })
+    .join(' · ');
+}
+// 模型、供应商、结束原因和用量都在 JSON 里，只是一直没显示；历史消息按条带出来。
+function piMetaLines(message: Record<string, unknown>): string[] {
+  const role = message.role;
+  const lines: string[] = [];
+  if (role === 'assistant') {
+    const model =
+      typeof message.model === 'string'
+        ? `${message.model}${typeof message.responseModel === 'string' && message.responseModel && message.responseModel !== message.model ? ` → ${message.responseModel}` : ''}`
+        : undefined;
+    const parts = [
+      model && `模型 ${model}`,
+      typeof message.provider === 'string' && `供应商 ${message.provider}`,
+      typeof message.api === 'string' && message.api,
+      typeof message.thinkingLevel === 'string' && `思考 ${message.thinkingLevel}`,
+      typeof message.stopReason === 'string' && `结束 ${message.stopReason}`,
+      typeof message.durationMs === 'number' && `${(message.durationMs / 1000).toFixed(1)}s`,
+    ].filter(Boolean);
+    if (parts.length) lines.push(parts.join(' · '));
+    const usage = object(message.usage);
+    if (usage) lines.push(`用量（pi 上报）：${piUsageText(usage)}`);
+    if (typeof message.errorMessage === 'string' && message.errorMessage)
+      lines.push(`错误：${message.errorMessage}`);
+  }
+  if (role === 'toolResult') {
+    const parts = [
+      typeof message.durationMs === 'number' && `${message.durationMs} ms`,
+      message.isError === true && '失败',
+    ].filter(Boolean);
+    if (parts.length) lines.push(parts.join(' · '));
+  }
+  return lines;
+}
+function piMessageView(
+  message: Record<string, unknown>,
+  index: number,
+  calls: Map<string, string>,
+  expanded: boolean,
+) {
+  const item = renderMessage(piDisplay(message, calls), index, calls, expanded);
+  for (const line of piMetaLines(message)) item.append(node('p', line, 'pi-message-meta'));
+  return item;
+}
+function piGroup(
+  boxClass: string,
+  badgeClass: string,
+  label: string,
+  description: string,
+  opened: boolean,
+  messages: Record<string, unknown>[],
+  indexes: number[],
+  calls: Map<string, string>,
+  lastUser: number,
+) {
+  // 轮次标题也带估算值，与请求视图的轮次块一致；没有估算时传 undefined，不会印出 0。
+  return groupBlock(
+    boxClass,
+    badgeClass,
+    label,
+    description,
+    opened,
+    (body) => {
+      indexes.forEach((index) => {
+        body.append(piMessageView(messages[index] ?? {}, index, calls, index === lastUser));
+      });
+    },
+    messageTokens(indexes),
+  );
+}
+let piDetailKey = '';
+// 历史只在没有选中请求时占据上下文区；选中请求时同一块区域显示请求上下文，两者不并排。
 async function renderPiHistory() {
-  const panel = el('pi-history');
+  const content = el('content');
   const source = currentPiSource();
   const version = ++piDetailSequence;
-  panel.replaceChildren();
-  if (!source || source.hidden) return;
-  panel.append(
-    node('h2', 'pi 历史对话'),
-    node(
-      'p',
-      `来源：${source.path ?? source.id}。历史内容来自 pi，不代表实际发送的完整请求。`,
-      'muted',
-    ),
-  );
-  if (source.conflict || piSources.filter((item) => item.sessionId === source.sessionId).length > 1)
-    panel.append(node('p', '会话 ID 冲突：来源已隔离，实际请求归属不确定。', 'pi-warning'));
-  if (source.status && source.status !== 'available' && source.status !== 'active')
-    panel.append(node('p', `来源状态：${source.status}；历史可能不完整。`, 'pi-warning'));
-  panel.append(piActionButton('隐藏会话', source, 'hide'));
-  if (source.status === 'missing') {
-    panel.append(
+  if (sessionId === null || detail !== null || !source || source.hidden) return;
+  // 会话里有代理请求时会自动选中一条；等待选中期间不要先闪一下历史。
+  if (currentRecords().length) return;
+  const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
+  const result = await api<PiDetail>(
+    `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
+  ).catch((error): null => {
+    if (version !== piDetailSequence) return null;
+    piDetailKey = '';
+    content.replaceChildren(
       node(
         'p',
-        '来源文件可能已删除或移出受管目录。确认清理将删除导入历史和可确定归属的实际请求，保留 pi 源文件。',
+        `历史读取失败：${error instanceof Error ? error.message : String(error)}`,
         'pi-warning',
       ),
-      piActionButton('确认清理已消失来源', source, 'delete-missing'),
+    );
+    return null;
+  });
+  if (result === null || version !== piDetailSequence) return;
+  // 页面每 2 秒轮询一次；内容没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被重置，
+  // 看起来就是页面在跳动。
+  // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
+  const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
+  const key = JSON.stringify([source, peers, piLeaf, result]);
+  if (key === piDetailKey) return;
+  piDetailKey = key;
+  // 先在游离节点里搭好再一次性替换：中间没有「内容已清空、新内容还没到」的高度塌陷。
+  const build = node('div', undefined, 'pi-build');
+  const leaves = Array.isArray(result.leaves) ? result.leaves : [];
+  let selector: HTMLElement[] = [];
+  if (leaves.length) {
+    const select = node('select');
+    select.setAttribute('aria-label', '历史分支');
+    for (const leaf of leaves) {
+      const option = node('option', leaf);
+      option.value = leaf;
+      select.append(option);
+    }
+    select.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
+    select.addEventListener('change', () => {
+      piLeaf = select.value;
+      void renderPiHistory();
+    });
+    selector = [node('label', '历史分支 '), select];
+  }
+  build.append(piSourceBar(source, selector));
+  // 汇总行直接用服务端算好的数字；没有导入任何用量时整行省略。
+  const summaryParts: string[] = [];
+  const addTotal = (label: string, value: number | null | undefined) => {
+    if (typeof value === 'number' && value > 0)
+      summaryParts.push(`${label} ${value.toLocaleString('en-US')}`);
+  };
+  addTotal('输入', source.inputTokens);
+  addTotal('输出', source.outputTokens);
+  addTotal('缓存读', source.cacheReadTokens);
+  addTotal('缓存写', source.cacheWriteTokens);
+  addTotal('合计', source.totalTokens);
+  if (summaryParts.length)
+    build.append(
+      node(
+        'p',
+        `历史用量（pi 上报，${source.replies ?? 0} 条回复）：${summaryParts.join(' · ')}。历史上下文重复计入，不是实际请求的计费数据。`,
+        'pi-usage',
+      ),
+    );
+  const projection = result.projection;
+  // 历史会话按真实请求的排版显示：连续的 system 消息折成「系统指令」，之后每条 user 开启一轮，
+  // 该轮里的 assistant / toolResult 按原始顺序挂在轮内。最新一轮默认展开。
+  const messages = (projection?.messages ?? [])
+    .map((message) => object(message))
+    .filter((message): message is Record<string, unknown> => message !== undefined);
+  // 和请求视图用同一套分块估算：服务端按同样的 JSON 路径算出 units，这里只负责取数和换算。
+  const estimate = result.tokens;
+  tokenUnits = estimate?.units ?? {};
+  tokenLegacy = typeof estimate?.scale === 'number';
+  tokenProfile = profileOf(estimate?.scale);
+  tokenReady = Object.keys(tokenUnits).length > 0;
+  // 占比的分母取最后一次真实请求的输入（pi 的 input 不含缓存，要把缓存读写加回去），
+  // 没有可用 usage 时退回估算合计，避免整页的百分比全部消失。
+  tokenInput = piPromptTokens(messages) ?? estimate?.estimated ?? undefined;
+  let historyTotal: number | undefined;
+  if (estimate) {
+    const tools = tokenUnits.tools ?? 0;
+    const estimated = estimate.estimated ?? 0;
+    const scaled =
+      Math.round(tools * tokenProfile.tools) +
+      Math.round((estimated - tools) * tokenProfile.messages);
+    historyTotal = scaled;
+    const notes = [`分块估算合计 ≈${scaled.toLocaleString('en-US')} token`];
+    if (tokenProfile.hidden !== null)
+      notes.push(`基线估算值 ≈${tokenProfile.hidden.toLocaleString('en-US')} token`);
+    else notes.push('该后端未标定，按 1:1 计数');
+    build.append(
+      node('p', `${notes.join(' · ')}；分块值是本地估算，总量以 pi 上报为准。`, 'pi-usage'),
     );
   }
-  try {
-    const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
-    const result = await api<PiDetail>(`/api/pi/sessions/${encodeURIComponent(source.id)}${query}`);
-    if (version !== piDetailSequence) return;
-    const leaves = Array.isArray(result.leaves) ? result.leaves : [];
-    if (leaves.length) {
-      const selector = node('select');
-      selector.setAttribute('aria-label', '历史分支');
-      for (const leaf of leaves) {
-        const option = node('option', leaf);
-        option.value = leaf;
-        selector.append(option);
-      }
-      selector.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
-      selector.addEventListener('change', () => {
-        piLeaf = selector.value;
-        void renderPiHistory();
-      });
-      panel.append(node('label', '历史分支 '), selector);
+  const calls = new Map<string, string>();
+  const rounds: number[][] = [];
+  let systemCount = 0;
+  let lastUser = -1;
+  for (const [index, message] of messages.entries()) {
+    const role = message.role;
+    if (role === 'system' && rounds.length === 0) {
+      systemCount++;
+      continue;
     }
-    const projection = result.projection;
-    for (const message of projection?.messages ?? []) {
-      const value = object(message);
-      const item = node('article', undefined, 'pi-message');
-      item.append(
-        node('strong', typeof value?.role === 'string' ? value.role : '历史条目'),
-        node('pre', textOf(value?.content ?? message)),
-      );
-      if (value?.usage !== undefined)
-        item.append(node('p', `历史用量（来自 pi）：${textOf(value.usage)}`, 'muted'));
-      panel.append(item);
+    let current = rounds.at(-1);
+    if (role === 'user' || current === undefined) {
+      current = [];
+      rounds.push(current);
+      if (role === 'user') lastUser = index;
     }
-    if (projection?.diagnostics?.length) panel.append(dump('历史投影提示', projection.diagnostics));
-    if (projection?.path?.length) panel.append(dump('原始历史条目（含未知类型）', projection.path));
-  } catch (error) {
-    if (version === piDetailSequence)
-      panel.append(
-        node(
-          'p',
-          `历史读取失败：${error instanceof Error ? error.message : String(error)}`,
-          'pi-warning',
-        ),
-      );
+    current.push(index);
   }
+  const context = node('section', undefined, 'message-section');
+  const roundCount = messages
+    .slice(systemCount)
+    .filter((message) => message.role === 'user').length;
+  context.append(
+    node('h2', `上下文 · ${messages.length} 条消息 · ${roundCount} 轮`),
+    node('p', '按 pi 会话文件的父链投影；系统指令、模型与工具信息都取自 pi 写入的字段。', 'muted'),
+  );
+  if (systemCount)
+    context.append(
+      piGroup(
+        'block-instructions',
+        'badge-system',
+        '系统指令',
+        `${systemCount} 条消息 · ${messages
+          .slice(0, systemCount)
+          .reduce((total, message) => total + piSystemText(message).length, 0)} 字符`,
+        false,
+        messages,
+        Array.from({ length: systemCount }, (_, index) => index),
+        calls,
+        lastUser,
+      ),
+    );
+  rounds.forEach((indexes, position) => {
+    const first = messages[indexes[0] ?? 0] ?? {};
+    const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
+    context.append(
+      piGroup(
+        'block-round',
+        'badge-round',
+        `第 ${position + 1} 轮`,
+        `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
+        position === rounds.length - 1,
+        messages,
+        indexes,
+        calls,
+        lastUser,
+      ),
+    );
+  });
+  const remainder = contextRemainder(historyTotal, tokenInput);
+  if (remainder) context.append(remainder);
+  if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
+  build.append(context);
+  if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
+  if (projection?.path?.length) build.append(dump('原始历史条目（含未知类型）', projection.path));
+  // 重建时沿用当前展开的块：数据只是追加了新消息，用户正读的那一轮不应该自己合上。
+  const opened = Array.from(content.querySelectorAll('details'), (item) => item.open);
+  const fresh = Array.from(build.querySelectorAll('details'));
+  fresh.forEach((item, index) => {
+    if (opened[index] !== undefined) item.open = opened[index] as boolean;
+  });
+  content.replaceChildren(...build.children);
 }
+
+let piSyncKey = '';
+let piSourcesErrorShown = false;
 async function refreshPi() {
   const [sourcesResult, syncResult] = await Promise.allSettled([
     api<PiSource[]>('/api/pi/sessions'),
@@ -1342,10 +1680,24 @@ async function refreshPi() {
     piSourcesAvailable = true;
     piListKey = JSON.stringify(piSources);
   }
-  renderPiSync(syncResult.status === 'fulfilled' ? syncResult.value : null);
-  if (sourcesResult.status === 'rejected')
+  // 同步状态没变就不重建面板：按钮和已隐藏行每 2 秒重来一次会让页面闪动。
+  const status = syncResult.status === 'fulfilled' ? syncResult.value : null;
+  const syncKey = JSON.stringify([
+    status,
+    piSources
+      .filter((item) => item.hidden)
+      .map((item) => [item.id, item.hiddenBaselineEstablished]),
+  ]);
+  if (syncKey !== piSyncKey) {
+    piSyncKey = syncKey;
+    renderPiSync(status);
+  }
+  if (sourcesResult.status === 'rejected' && !piSourcesErrorShown) {
+    piSourcesErrorShown = true;
     el('pi-sync').append(node('p', 'pi 历史来源读取失败；现有请求仍可查看。', 'pi-warning'));
+  } else if (sourcesResult.status === 'fulfilled') piSourcesErrorShown = false;
   if (previous !== `${piSourcesAvailable}:${piListKey}`) renderList();
+  renderPiBar();
   if (sessionId !== null) await renderPiHistory();
 }
 function renderList() {
@@ -1401,7 +1753,7 @@ function renderList() {
     for (const { id, items, source } of visible) {
       const latest = items[0];
       const row = node('tr', undefined, 'session-row');
-      const link = node('a', sessionTitle(items, id), 'session-link');
+      const link = node('a', sessionTitle(items, id, source), 'session-link');
       link.href = `/?session=${encodeURIComponent(id)}${source ? `&source=${encodeURIComponent(source.id)}` : ''}`;
       link.title = id;
       const title = node('td');
@@ -1421,16 +1773,43 @@ function renderList() {
         return input === undefined || output === undefined ? [] : [input + output];
       });
       const sum = totals.reduce((total, value) => total + value, 0);
-      const tokenCell = node('td', totals.length ? sum.toLocaleString('en-US') : '未知');
-      tokenCell.title = `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`;
-      if (totals.length && totals.length < items.length)
+      const historyTotal =
+        typeof source?.totalTokens === 'number' && source.totalTokens > 0
+          ? source.totalTokens
+          : undefined;
+      const tokenCell = node(
+        'td',
+        totals.length
+          ? sum.toLocaleString('en-US')
+          : historyTotal !== undefined
+            ? historyTotal.toLocaleString('en-US')
+            : '未知',
+      );
+      tokenCell.title = totals.length
+        ? `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`
+        : historyTotal === undefined
+          ? '没有可用的用量数据。'
+          : 'pi 历史消息自报的用量之和：输入、输出、缓存读取与缓存写入，历史上下文重复计入。';
+      if (!totals.length && historyTotal !== undefined)
+        tokenCell.append(node('small', ' · pi 历史', 'session-coverage'));
+      else if (totals.length && totals.length < items.length)
         tokenCell.append(node('small', `（${totals.length}/${items.length}）`, 'session-coverage'));
+      const requestCell = node('td', String(items.length));
+      if (typeof source?.replies === 'number' && source.replies > 0)
+        requestCell.append(node('small', ` · pi ${source.replies} 条回复`, 'session-coverage'));
       row.append(
         title,
-        node('td', String(items.length)),
+        requestCell,
         tokenCell,
-        node('td', latest?.model ?? '—'),
-        node('td', latest ? new Date(latest.createdAt).toLocaleString() : '—'),
+        node('td', latest?.model ?? source?.lastModel ?? '—'),
+        node(
+          'td',
+          latest
+            ? new Date(latest.createdAt).toLocaleString()
+            : source?.updatedAt
+              ? new Date(source.updatedAt).toLocaleString()
+              : '—',
+        ),
       );
       list.append(row);
     }
@@ -1498,13 +1877,19 @@ function renderList() {
       detail = null;
       deleteButton.disabled = true;
       el('meta').textContent = '';
-      el('content').replaceChildren(
-        node(
-          'div',
-          '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
-          'empty',
-        ),
-      );
+      // 没有代理请求时，上下文区显示 pi 历史（如果这个会话有导入来源）；两者不并排，也不伪造请求。
+      const source = currentPiSource();
+      if (source && !source.hidden) {
+        void renderPiHistory();
+      } else {
+        el('content').replaceChildren(
+          node(
+            'div',
+            '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
+            'empty',
+          ),
+        );
+      }
     }
   }
 }

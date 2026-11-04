@@ -516,9 +516,23 @@ details pre {
 .content-block summary {
   line-height: 1.7;
   overflow-wrap: anywhere;
+  /* 标题行排成一行：徽章 → 缩略内容（自适应宽度）→ token 数 → 占比（最右）。
+     不换行，内容过长时由缩略内容自己收缩显示省略号，token 与占比留在行内。 */
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 0 2px;
+}
+/* token 紧随内容，占比保持在行尾。 */
+.content-block summary .block-share {
+  order: 5;
+  margin-left: auto;
+  float: none;
+  flex: 0 0 auto;
 }
 .badge {
   display: inline-block;
+  flex: 0 0 auto;
   margin-right: 8px;
   padding: 1px 8px;
   border-radius: 4px;
@@ -569,7 +583,12 @@ details pre {
   color: #2e5340;
 }
 .block-description {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .block-share {
   float: right;
@@ -583,7 +602,8 @@ details pre {
   display: none;
 }
 .block-tokens {
-  margin-left: 0.5em;
+  flex: 0 0 auto;
+  margin-left: calc(2ch - 2px);
   font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -591,14 +611,20 @@ details pre {
 .block-tokens:empty {
   display: none;
 }
+/* 缩略内容跟在徽章后面，只占一行；不主动抢占宽度，token 数才能紧跟内容。
+   一行放不下时只有它自己收缩并显示省略号。 */
 .block-preview {
-  display: block;
-  margin-top: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0 0 0 4px;
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.content-block[open] .block-preview {
+.block-preview:empty {
   display: none;
 }
 summary:focus-visible {
@@ -656,20 +682,61 @@ summary:focus-visible {
   border: 1px solid #cbd5e1;
   border-radius: 0.5rem;
 }
+/* 历史会话用与真实请求相同的排版：面板不再包边框，避免和消息块叠成两层框。 */
+#pi-context-bar {
+  margin: 0 0 1rem;
+}
+/* 来源与操作并进上下文区顶部：一行小字说明来源，右侧是隐藏/清理按钮与分支选择。 */
+.pi-source-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid #e2e8f0;
+}
+.pi-source {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
 .pi-panel > button,
 .pi-panel > span {
   margin-left: 0.75rem;
 }
-.pi-hidden,
-.pi-message {
+.pi-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.pi-controls > button {
+  margin-left: 0;
+}
+.pi-hidden {
   margin-top: 0.75rem;
 }
-.pi-message {
-  padding: 0.75rem;
-  border: 1px solid #cbd5e1;
-  border-radius: 0.4rem;
+/* 未归入块的输入单独一行：各块百分比加起来才是 100%，但它不冒充内容块。 */
+.context-remainder {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
 }
-.pi-message pre,
+.pi-usage {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+/* pi 上报的模型与用量跟在消息内容后面，和正文拉开但保持同一张卡片。 */
+.pi-message-meta {
+  margin: 0 0 0.35rem;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
 .pi-panel pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

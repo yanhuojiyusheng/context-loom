@@ -691,7 +691,8 @@ test('pi markers split instructions in place without classifying ordinary chat o
   const folded = blocks(articles[3])[0];
   assert(folded);
   assert.equal(folded.open, false);
-  assert.match(folded.children[0]?.text() ?? '', /字符.*long-text/s);
+  // 折叠标题先显示缩略内容，字符数跟在内容之后。
+  assert.match(folded.children[0]?.text() ?? '', /long-text.*字符/s);
   assert.equal(folded.children[1]?.text(), long);
   assert.equal(
     descendants(element('content')).some((item) => item.tagName === 'script'),

@@ -51,7 +51,17 @@ const staticElements = new Map(
   ]),
 );
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
-const piSource = {
+interface FixtureSource {
+  id: string;
+  sessionId: string;
+  path: string;
+  root: string;
+  identity: string;
+  status: string;
+  hidden: boolean;
+  [key: string]: unknown;
+}
+const piSource: FixtureSource = {
   id: 'source &?#',
   sessionId: 'session',
   path: '/fake/session.jsonl',
@@ -67,16 +77,46 @@ const request = {
   complete: true,
   status: 200,
   request: { messages: [{ role: 'user', content: '代理请求' }] },
-  response: { complete: true, messages: [], usage: null },
+  response: {
+    complete: true,
+    messages: [],
+    usage: { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 5 },
+  },
   usage: { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 5 },
+  // 分块估算只有 6 token，输入是 10：页面必须把差的 4 token 单列出来，百分比才能凑满 100%。
+  tokens: {
+    units: { 'messages[0].content': 6 },
+    estimated: 6,
+    scale: { hidden: null, messages: 1, tools: 1 },
+  },
 };
-const detail = {
+const detail: {
+  source: FixtureSource;
+  leaves: string[];
+  selectedLeaf: string;
+  projection: { messages: Record<string, unknown>[]; diagnostics: unknown[] };
+  tokens: { units: Record<string, number>; estimated: number; scale: unknown };
+} = {
   source: piSource,
   leaves: ['branch-a', 'branch-b'],
   selectedLeaf: 'branch-b',
   projection: {
     messages: [{ role: 'assistant', content: '历史分支 B', usage: { input: 999999 } }],
     diagnostics: [],
+  },
+  // 服务端对投影消息算出的分块估算；路径必须与页面渲染出的块一一对应。
+  tokens: {
+    units: {
+      'messages[0].content.sections[0]': 300,
+      'messages[0].content.sections[1]': 120,
+      'messages[1].content': 40,
+      'messages[2].content[0]': 60,
+      'messages[2].content[1]': 80,
+      'messages[2].content[2]': 50,
+      'messages[3].content[0]': 30,
+    },
+    estimated: 680,
+    scale: { hidden: null, messages: 1, tools: 1 },
   },
 };
 async function page(search = '', records: unknown[] = [request]) {
@@ -195,14 +235,112 @@ test('pure pi history is listed without manufacturing proxy requests or usage', 
   assert.equal(view.calls.filter((call) => call.path.startsWith('/api/requests/')).length, 0);
 });
 
-test('pi history never changes actual request count, usage or chart', async () => {
+test('history never changes actual request count, usage or chart', async () => {
+  const view = await page('?session=session', []);
+  const history = view.el('content').text();
+  assert.match(history, /历史分支 B/);
+  assert.match(view.el('session-overview').text(), /共 0 次请求/);
+  assert.doesNotMatch(view.el('session-overview').text(), /999,?999/);
+  assert.equal(dots(view.el('cache-chart')), 0);
+});
+
+test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
-  const visible = [...view.elements.values()].map((element) => element.text()).join(' ');
-  assert.match(visible, /历史分支 B/);
+  // 有代理请求时会自动选中一条：上下文区只显示这次请求，历史不能并排出现。
+  const content = view.el('content').text();
+  assert.match(content, /代理请求/);
+  assert.doesNotMatch(content, /历史分支 B/);
+  assert.match(view.el('pi-context-bar').text(), /pi 来源/);
+  assert.match(content, /代理请求 · 4 字符/);
+  // 分块只覆盖 6/10 token；差额必须显式列出，否则各块百分比加起来只有 60%。
+  assert.match(content, /未归入内容块 ≈4 token · 40\.0%/);
   assert.match(view.el('session-overview').text(), /共 1 次请求/);
   assert.match(view.el('session-overview').text(), /输入 token10/);
-  assert.doesNotMatch(view.el('session-overview').text(), /999,?999/);
   assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('pi history shows the model, system prompt and pi-reported usage', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        {
+          role: 'system',
+          content: '',
+          sections: { preamble: '你是 pi 助手', skills: '<skills><skill>示例</skill></skills>' },
+        },
+        { role: 'user', content: '看看这个文件' },
+        {
+          role: 'assistant',
+          model: 'group/sol',
+          responseModel: 'deepseek/v4',
+          provider: 'magpie',
+          stopReason: 'toolUse',
+          durationMs: 1234,
+          usage: { input: 11254, output: 52, cacheRead: 7, cacheWrite: 0, totalTokens: 11306 },
+          content: [
+            { type: 'thinking', thinking: '先列目录' },
+            { type: 'toolCall', id: 'call_1', name: 'read', arguments: { path: 'a.ts' } },
+            { type: 'text', text: '我来读一下' },
+          ],
+        },
+        {
+          role: 'toolResult',
+          toolCallId: 'call_1',
+          toolName: 'read',
+          durationMs: 44,
+          isError: false,
+          content: [{ type: 'text', text: '文件内容' }],
+        },
+      ],
+      diagnostics: [],
+    },
+  });
+  await view.poll();
+  const panel = view.el('content').text();
+  assert.match(panel, /系统指令/);
+  assert.match(panel, /你是 pi 助手 · 10 字符/);
+  assert.match(panel, /第 1 轮/);
+  assert.match(panel, /模型 group\/sol → deepseek\/v4/);
+  assert.match(panel, /结束 toolUse/);
+  assert.match(panel, /用量（pi 上报）：输入 11,254 · 输出 52/);
+  assert.match(panel, /read · call_1/);
+  assert.match(panel, /文件内容/);
+  assert.match(panel, /工具调用/);
+  // 子块也要有 token 数和占比，和实际请求的渲染一致（分母是最后一条 assistant 的输入 token）。
+  assert.match(panel, /300 token/);
+  assert.match(panel, /2\.7%/);
+  assert.match(panel, /260 token/);
+  assert.match(panel, /2\.3%/);
+  assert.match(panel, /分块估算合计 ≈680 token/);
+  assert.doesNotMatch(panel, /NaN/);
+  // 内容块必须是渲染结果或原文切换，不能把整条消息当成 JSON 打印出来。
+  assert.doesNotMatch(panel, /"role": "assistant"/);
+});
+
+test('pi source summary supplies list title, model and usage without proxy records', async () => {
+  const view = await page('', []);
+  view.setSessions([
+    {
+      ...piSource,
+      sessionName: '重命名会话',
+      lastModel: 'group/sol',
+      updatedAt: '2026-01-02T03:04:05Z',
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+      replies: 3,
+    },
+  ]);
+  await view.poll();
+  const list = view.el('sessions').text();
+  assert.match(list, /重命名会话/);
+  assert.match(list, /pi 3 条回复/);
+  assert.match(list, /120/);
+  assert.match(list, /pi 历史/);
+  assert.match(list, /group\/sol/);
+  assert.match(view.el('home-overview').text(), /0 次请求/);
 });
 
 test('polling updates synchronization state even when requests do not change', async () => {
@@ -233,7 +371,7 @@ function descendants(elements: Iterable<Element>): Element[] {
 }
 
 test('branch selection requests the encoded source and displays only the selected projection', async () => {
-  const view = await page('?session=session');
+  const view = await page('?session=session', []);
   const selector = descendants(view.elements.values()).find(
     (element) => element.tagName === 'select',
   );
@@ -274,10 +412,10 @@ test('manual sync and retry send the requested mode', async () => {
 });
 
 test('conflicting sources stay separate from uncertain proxy requests', async () => {
-  const view = await page(`?session=session&source=${encodeURIComponent(piSource.id)}`);
+  const view = await page(`?session=session&source=${encodeURIComponent(piSource.id)}`, []);
   view.setSessions([piSource, { ...piSource, id: 'other-source', path: '/fake/other.jsonl' }]);
   await view.poll();
-  assert.match(view.el('pi-history').text(), /冲突/);
+  assert.match(view.el('content').text(), /冲突/);
   assert.match(view.el('session-overview').text(), /共 0 次请求/);
   assert.doesNotMatch(view.el('request-list').text(), /未知模型/);
 });
