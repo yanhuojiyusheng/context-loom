@@ -117,7 +117,12 @@ const detail: {
   source: FixtureSource;
   leaves: string[];
   selectedLeaf: string;
-  projection: { messages: Record<string, unknown>[]; diagnostics: unknown[]; path?: unknown[] };
+  projection: {
+    messages: Record<string, unknown>[];
+    diagnostics: unknown[];
+    path?: unknown[];
+    projectedEntries?: unknown[];
+  };
   tokens: { units: Record<string, number>; estimated: number; scale: unknown };
 } = {
   source: piSource,
@@ -191,7 +196,14 @@ async function page(search = '', records: unknown[] = [request]) {
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json({ warnings: [] });
       if (path === '/api/requests/request-1') return Response.json(request);
-      if (path === '/api/requests/request-2') return Response.json({ ...request, id: 'request-2' });
+      if (path === '/api/requests/request-2')
+        return Response.json({
+          ...request,
+          id: 'request-2',
+          request: {
+            messages: [...request.request.messages, { role: 'user', content: '后续问题' }],
+          },
+        });
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
       if (path === '/api/pi/sync' && method === 'GET') return Response.json(sync);
       if (path === '/api/pi/sync' && method === 'POST') return Response.json({});
@@ -459,6 +471,22 @@ test('double clicking a captured point preserves selection and highlights its la
   assert.match(round.text(), /代理请求/);
 });
 
+test('double clicking an older captured point keeps later context', async () => {
+  const view = await page('?session=session', [
+    { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
+    request,
+  ]);
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 2);
+  assert.match(rounds[1]?.text() ?? '', /后续问题/);
+  assert(rounds[0]?.scrolled);
+});
+
 test('double clicking a historical chart point opens and highlights its historical turn', async () => {
   const view = await page('?session=session', []);
   const message = {
@@ -469,8 +497,17 @@ test('double clicking a historical chart point opens and highlights its historic
   view.setProjection({
     ...detail,
     projection: {
-      messages: [{ role: 'user', content: 'question' }, message],
+      messages: [
+        { role: 'user', content: 'question' },
+        message,
+        { role: 'user', content: 'later question' },
+      ],
       diagnostics: [],
+      projectedEntries: [
+        { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'question' }] },
+        { sourceEntry: { id: 'answer' }, messages: [message] },
+        { sourceEntry: { id: 'later' }, messages: [{ role: 'user', content: 'later question' }] },
+      ],
       path: [{ id: 'answer', type: 'message', data: { message } }],
     },
   });
@@ -480,10 +517,41 @@ test('double clicking a historical chart point opens and highlights its historic
   assert(dot?.listeners.dblclick);
   dot.listeners.dblclick();
   await tick();
-  assert.ok(view.calls.some((call) => call.path.includes('leaf=answer')));
-  const round = view.el('content').querySelectorAll('.block-round').at(-1);
+  assert.ok(!view.calls.some((call) => call.path.includes('leaf=answer')));
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 2);
+  assert.match(rounds[1]?.text() ?? '', /later question/);
+  const round = rounds[0];
   assert(round?.open && round.scrolled);
   assert.match(round.className, /chart-jump-highlight/);
+});
+
+test('a compacted historical point keeps the current context and explains the missing target', async () => {
+  const view = await page('?session=session', []);
+  const message = {
+    role: 'assistant',
+    content: 'old answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  const current = { role: 'user', content: 'current question' };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [current],
+      diagnostics: [],
+      projectedEntries: [{ sourceEntry: { id: 'current' }, messages: [current] }],
+      path: [{ id: 'old', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'old');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  assert.match(view.el('content').text(), /current question/);
+  assert.match(view.el('meta').text(), /无法在当前上下文中定位/);
+  assert.ok(!view.el('content').querySelectorAll('.block-round')[0]?.scrolled);
 });
 
 test('polling keeps a selected historical point when sources or requests change', async () => {
@@ -496,8 +564,17 @@ test('polling keeps a selected historical point when sources or requests change'
   view.setProjection({
     ...detail,
     projection: {
-      messages: [{ role: 'user', content: 'question' }, message],
+      messages: [
+        { role: 'user', content: 'question' },
+        message,
+        { role: 'user', content: 'later question' },
+      ],
       diagnostics: [],
+      projectedEntries: [
+        { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'question' }] },
+        { sourceEntry: { id: 'answer' }, messages: [message] },
+        { sourceEntry: { id: 'later' }, messages: [{ role: 'user', content: 'later question' }] },
+      ],
       path: [{ id: 'answer', type: 'message', data: { message } }],
     },
   });
@@ -507,13 +584,13 @@ test('polling keeps a selected historical point when sources or requests change'
   assert(dot?.listeners.dblclick);
   dot.listeners.dblclick();
   await tick();
-  const round = view.el('content').querySelectorAll('.block-round').at(-1);
+  const round = view.el('content').querySelectorAll('.block-round')[0];
   assert(round?.open);
   view.setSessions([{ ...piSource, updatedAt: 'changed' }]);
   view.setRecords([request, { ...request, id: 'other', sessionId: 'other' }]);
   await view.poll();
-  assert.match(view.el('content').text(), /正在查看该次回复时的历史投影/);
-  assert.equal(view.el('content').querySelectorAll('.block-round').at(-1)?.open, true);
+  assert.match(view.el('content').text(), /正在查看当前历史上下文/);
+  assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, true);
 });
 
 test('history displays per-reply usage from the complete selected branch including before compaction', async () => {

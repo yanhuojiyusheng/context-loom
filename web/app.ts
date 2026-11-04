@@ -69,7 +69,12 @@ interface PiDetail {
   tools?: unknown[];
   leaves?: string[];
   selectedLeaf?: string;
-  projection?: { messages?: unknown[]; diagnostics?: unknown[]; path?: unknown[] };
+  projection?: {
+    messages?: unknown[];
+    diagnostics?: unknown[];
+    path?: unknown[];
+    projectedEntries?: unknown[];
+  };
   // 历史没有 Loom 请求记录可算 token，服务端按与请求相同的方式对投影消息做本地估算。
   tokens?: { units?: Record<string, number>; scale?: unknown; estimated?: number };
 }
@@ -1366,6 +1371,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   }
 }
 async function jumpToChartPoint(item: Summary) {
+  let requestRound: number | undefined;
   if (item.history) {
     historyViewLeaf = item.id;
     sequence++;
@@ -1377,13 +1383,44 @@ async function jumpToChartPoint(item: Summary) {
     if (historyViewLeaf !== item.id) return;
   } else {
     mode = 'conversation';
-    await select(item.id, false);
-    if (selected !== item.id || detail?.id !== item.id) return;
+    const version = ++sequence;
+    let original: Detail;
+    try {
+      original = await api<Detail>(`/api/requests/${item.id}`);
+    } catch (error) {
+      if (version === sequence) showError(error);
+      return;
+    }
+    if (version !== sequence) return;
+    const latest = currentRecords()[0];
+    if (!latest) return;
+    await select(latest.id, false);
+    if (selected !== latest.id || detail?.id !== latest.id) return;
+    const oldMessages = original.request.messages;
+    const currentMessages = detail.request.messages;
+    if (
+      oldMessages.every(
+        (message, index) => JSON.stringify(message) === JSON.stringify(currentMessages[index]),
+      )
+    ) {
+      const users = oldMessages.filter((message) => message.role === 'user').length;
+      if (users) requestRound = users - 1;
+    }
   }
-  const target = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round')).at(
-    -1,
-  );
-  if (!target) return;
+  const target = item.history
+    ? Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round')).find((round) =>
+        JSON.parse(round.dataset.historyEntries ?? '[]').includes(item.id),
+      )
+    : requestRound === undefined
+      ? undefined
+      : Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'))[
+          requestRound
+        ];
+  if (!target) {
+    el('meta').textContent = '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。';
+    return;
+  }
+  if (item.history) el('meta').textContent = '';
   target.open = true;
   target.classList.remove('chart-jump-highlight');
   void target.offsetWidth;
@@ -1700,8 +1737,7 @@ async function renderPiHistory() {
   const source = currentPiSource();
   const version = ++piDetailSequence;
   if (sessionId === null || !source || source.hidden) return;
-  const viewLeaf = historyViewLeaf ?? piLeaf;
-  const query = viewLeaf === undefined ? '' : `?leaf=${encodeURIComponent(viewLeaf)}`;
+  const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
   const result = await api<PiDetail>(
     `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
   ).catch((error): null => {
@@ -1752,10 +1788,7 @@ async function renderPiHistory() {
     ];
   });
   const chartKey = JSON.stringify([source.id, replies]);
-  if (
-    !historyViewLeaf &&
-    chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])
-  ) {
+  if (chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])) {
     piChart = { sourceId: source.id, items: replies };
     renderChart();
   }
@@ -1800,7 +1833,7 @@ async function renderPiHistory() {
       if (latest) void select(latest.id);
       else void renderPiHistory();
     });
-    build.append(node('p', '正在查看该次回复时的历史投影。', 'muted'), back);
+    build.append(node('p', '正在查看当前历史上下文。', 'muted'), back);
   }
   // 汇总行直接用服务端算好的数字；没有导入任何用量时整行省略。
   const summaryParts: string[] = [];
@@ -1895,22 +1928,33 @@ async function renderPiHistory() {
         lastUser,
       ),
     );
+  const sourceIds: (string | undefined)[] = [];
+  for (const value of projection?.projectedEntries ?? []) {
+    const entry = object(value);
+    const source = object(entry?.sourceEntry);
+    if (!Array.isArray(entry?.messages)) continue;
+    for (const message of entry.messages) {
+      if (object(message)) sourceIds.push(typeof source?.id === 'string' ? source.id : undefined);
+    }
+  }
   rounds.forEach((indexes, position) => {
     const first = messages[indexes[0] ?? 0] ?? {};
     const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
-    context.append(
-      piGroup(
-        'block-round',
-        'badge-round',
-        `第 ${position + 1} 轮`,
-        `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
-        position === rounds.length - 1,
-        messages,
-        indexes,
-        calls,
-        lastUser,
-      ),
+    const round = piGroup(
+      'block-round',
+      'badge-round',
+      `第 ${position + 1} 轮`,
+      `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
+      position === rounds.length - 1,
+      messages,
+      indexes,
+      calls,
+      lastUser,
     );
+    round.dataset.historyEntries = JSON.stringify(
+      indexes.flatMap((index) => (sourceIds[index] ? [sourceIds[index]] : [])),
+    );
+    context.append(round);
   });
   const remainder = contextRemainder(historyTotal, tokenInput);
   if (remainder) context.append(remainder);
