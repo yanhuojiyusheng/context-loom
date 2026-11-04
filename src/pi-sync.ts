@@ -118,9 +118,11 @@ async function snapshot(
   try {
     // Check the opened file: a parent directory may have been replaced between lstat and open.
     // On Linux the descriptor itself is authoritative; elsewhere realpath plus the dev:ino
-    // comparison below is the strongest check available.
-    const resolved = await openedPath(handle, job.path);
-    if (!isInsideSyncRoot(job.root, resolved)) throw new Error('File outside sync root');
+    // comparison below is the strongest check available. The root is resolved the same way:
+    // on macOS /var is a symlink to /private/var and on Windows short names expand, so an
+    // unresolved root would reject every file.
+    const [resolved, root] = await Promise.all([openedPath(handle, job.path), realpath(job.root)]);
+    if (!isInsideSyncRoot(root, resolved)) throw new Error('File outside sync root');
     const opened = await handle.stat();
     if (identity(opened) !== identity(before) || !opened.isFile()) throw new Error('File replaced');
     if (!Number.isSafeInteger(size) || size < 0 || size > before.size)
