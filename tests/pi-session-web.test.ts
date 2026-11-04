@@ -91,6 +91,7 @@ const request = {
   },
 };
 const detail: {
+  tools?: Record<string, unknown>[];
   source: FixtureSource;
   leaves: string[];
   selectedLeaf: string;
@@ -345,6 +346,19 @@ test('a selected request shows its own context instead of the pi history', async
   assert.match(view.el('session-overview').text(), /共 1 次请求/);
   assert.match(view.el('session-overview').text(), /输入 token10/);
   assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('history renders saved tool definitions', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    tools: [{ name: 'read', description: '读取文件', parameters: { type: 'object' } }],
+  });
+  await view.poll();
+  const content = view.el('content').text();
+  assert.match(content, /工具定义/);
+  assert.match(content, /read/);
+  assert.match(content, /读取文件/);
 });
 
 test('pi history shows the model, system prompt and pi-reported usage', async () => {

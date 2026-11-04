@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PiHistoryParser, parsePiHistory, projectPiBranch } from '../src/pi-history.ts';
+import {
+  PiHistoryParser,
+  parsePiHistory,
+  piHistoryTools,
+  projectPiBranch,
+} from '../src/pi-history.ts';
+
+test('history tool definitions replay additions, removals and replacements', () => {
+  const tools = piHistoryTools([
+    { role: 'system', toolsAdded: [{ name: 'read', description: 'old' }, { name: 'write' }] },
+    { role: 'assistant', toolsAdded: [{ name: 'ignored' }] },
+    {
+      role: 'system',
+      toolsRemoved: [{ name: 'read' }, { name: 'write' }],
+      toolsAdded: [{ name: 'read', description: 'new' }],
+    },
+  ]);
+  assert.deepEqual(tools, [{ name: 'read', description: 'new' }]);
+});
 
 const jsonl = (...items: unknown[]) =>
   Buffer.from(`${items.map((item) => JSON.stringify(item)).join('\n')}\n`);

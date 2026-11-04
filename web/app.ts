@@ -63,6 +63,7 @@ interface PiSource {
   replies?: number | null;
 }
 interface PiDetail {
+  tools?: unknown[];
   leaves?: string[];
   selectedLeaf?: string;
   projection?: { messages?: unknown[]; diagnostics?: unknown[]; path?: unknown[] };
@@ -1659,6 +1660,7 @@ async function renderPiHistory() {
     node('h2', `上下文 · ${messages.length} 条消息 · ${roundCount} 轮`),
     node('p', '按 pi 会话文件的父链投影；系统指令、模型与工具信息都取自 pi 写入的字段。', 'muted'),
   );
+  if (result.tools?.length) context.append(toolsBlock(result.tools));
   if (systemCount)
     context.append(
       piGroup(

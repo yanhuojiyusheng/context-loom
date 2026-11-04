@@ -10,7 +10,7 @@ import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { AsyncStorage } from './async-storage.ts';
-import { piSystemText, projectPiBranch } from './pi-history.ts';
+import { piHistoryTools, piSystemText, projectPiBranch } from './pi-history.ts';
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
@@ -85,7 +85,7 @@ function piHistoryTokens(messages: unknown[]) {
           : item.content;
     return { role, content };
   });
-  return requestTokens({ messages: prepared }, backend);
+  return requestTokens({ messages: prepared, tools: piHistoryTools(messages) }, backend);
 }
 export function firstUserText(messages: unknown): string | null {
   if (!Array.isArray(messages)) return null;
@@ -331,6 +331,7 @@ export function createLoomServer({
             source,
             leaves,
             projection,
+            tools: piHistoryTools(projection.messages),
             tokens: piHistoryTokens(projection.messages),
           });
           return;

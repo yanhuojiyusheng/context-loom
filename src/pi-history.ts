@@ -428,8 +428,23 @@ export function projectPiBranch(
   return result;
 }
 
-// pi 的 system 消息把提示词切成 sections，content 是空串；网页按同一规则拼接后分块，
-// 这里也用它做 token 估算，两边的 JSON 路径（messages[i].content.sections[k]）才能对上。
+// 重放选中分支中的工具增删，保留历史实际保存的定义。
+export function piHistoryTools(messages: unknown[]): Record<string, unknown>[] {
+  const tools = new Map<string, Record<string, unknown>>();
+  for (const message of messages) {
+    if (!isRecord(message) || message.role !== 'system') continue;
+    if (Array.isArray(message.toolsRemoved)) {
+      for (const item of message.toolsRemoved)
+        if (isRecord(item) && typeof item.name === 'string') tools.delete(item.name);
+    }
+    if (Array.isArray(message.toolsAdded)) {
+      for (const item of message.toolsAdded)
+        if (isRecord(item) && typeof item.name === 'string') tools.set(item.name, item);
+    }
+  }
+  return [...tools.values()];
+}
+
 export function piSystemText(message: PiRecord): string {
   const sections = message.sections;
   if (!sections || typeof sections !== 'object' || Array.isArray(sections))

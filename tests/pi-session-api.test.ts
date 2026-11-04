@@ -126,6 +126,41 @@ test('history-only sessions and selected branches remain distinct from captured 
   });
 });
 
+test('history API exposes saved tool definitions and token estimates', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await storage.putPiSource({
+      id: 'tools-source',
+      sessionId: 'tools-session',
+      path: join(dir, 'tools'),
+      root: dir,
+      identity: 'tools',
+      status: 'available',
+    });
+    const raw = {
+      type: 'message',
+      id: 'system',
+      parentId: null,
+      message: {
+        role: 'system',
+        content: '',
+        toolsAdded: [{ name: 'read', description: '读取文件', parameters: { type: 'object' } }],
+      },
+    };
+    await storage.commitPiBatch({
+      sourceId: 'tools-source',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 10,
+      entries: [{ id: 'system', parentId: null, type: 'message', timestamp: null, offset: 0, raw }],
+    });
+    const response = await json(base, '/api/pi/sessions/tools-source');
+    assert.equal(response.status, 200);
+    assert.equal(response.body.tools[0].name, 'read');
+    assert.ok(response.body.tokens.units.tools > 0);
+    assert.ok(response.body.tokens.units['tools[0]'] > 0);
+  });
+});
+
 test('pi source summaries expose the pi session name, model and reported usage', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const id = 'summary-source';
