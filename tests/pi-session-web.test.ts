@@ -419,6 +419,8 @@ test('history and captured requests share the chart without duplicating a matche
             timestamp: '2026-01-02T00:00:01Z',
             message: {
               role: 'assistant',
+              model: 'route',
+              responseModel: 'backend-new',
               usage: { input: 5, output: 5, cacheRead: 5, cacheWrite: 0 },
             },
           },
@@ -431,6 +433,7 @@ test('history and captured requests share the chart without duplicating a matche
   assert.equal(dots(chart), 2);
   assert.match(chart.text(), /命中率 90\.0%/);
   assert.match(chart.text(), /命中率 50\.0%/);
+  assert.match(chart.text(), /route → backend-new/);
   assert.match(view.el('content').text(), /代理请求/);
 });
 
@@ -466,6 +469,46 @@ test('ambiguous history matches remain visible in the chart', async () => {
   await view.poll();
   assert.equal(dots(view.el('cache-chart')), 3);
   assert.match(view.el('cache-chart').text(), /可能重复显示/);
+});
+
+test('historical chart shows actual reply models even without a requested model', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'assistant', responseModel: 'backend-only', content: [] }],
+      diagnostics: [],
+      path: [
+        {
+          id: 'a',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              model: 'route',
+              responseModel: 'backend-a',
+              usage: { input: 10, output: 2, cacheRead: 90, cacheWrite: 0 },
+            },
+          },
+        },
+        {
+          id: 'b',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              responseModel: 'backend-only',
+              usage: { input: 10, output: 2, cacheRead: 90, cacheWrite: 0 },
+            },
+          },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  assert.match(view.el('cache-chart').text(), /route → backend-a/);
+  assert.match(view.el('cache-chart').text(), /backend-only/);
+  assert.match(view.el('content').text(), /模型 backend-only/);
 });
 
 test('history renders saved tool definitions', async () => {

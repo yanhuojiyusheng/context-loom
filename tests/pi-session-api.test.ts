@@ -223,6 +223,12 @@ test('pi source summaries expose the pi session name, model and reported usage',
             usage: { input: 300, output: 10, totalTokens: 310 },
           },
         }),
+        entry('a3', 'a2', 40, {
+          type: 'message',
+          id: 'a3',
+          parentId: 'a2',
+          message: { role: 'assistant', model: '' },
+        }),
       ],
     });
     const list = await json(base, '/api/pi/sessions');
@@ -234,7 +240,7 @@ test('pi source summaries expose the pi session name, model and reported usage',
     assert.equal(source.totalTokens, 435);
     assert.equal(source.cachePairedInputTokens, 105);
     assert.equal(source.cachePairedReadTokens, 5);
-    assert.equal(source.replies, 2);
+    assert.equal(source.replies, 3);
     assert.equal(source.updatedAt, '2026-01-01T00:00:02.000Z');
   });
 });

@@ -534,10 +534,12 @@ export class Storage {
             OR json_extract(e.raw, '$.message.content[0].text') IS NOT NULL)
         ORDER BY e.offset LIMIT 1) AS firstUser,
       (SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
-          json_extract(e.raw, '$.message.model'))
+          NULLIF(json_extract(e.raw, '$.message.model'), ''))
         FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation
           AND json_extract(e.raw, '$.message.role') = 'assistant'
+          AND ((json_type(e.raw, '$.message.responseModel') = 'text' AND json_extract(e.raw, '$.message.responseModel') <> '')
+            OR (json_type(e.raw, '$.message.model') = 'text' AND json_extract(e.raw, '$.message.model') <> ''))
         ORDER BY e.offset DESC LIMIT 1) AS lastModel,
       MAX(e.timestamp) AS updatedAt,
       SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'

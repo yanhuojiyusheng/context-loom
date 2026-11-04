@@ -1121,7 +1121,18 @@ function renderChart(retry = true) {
       historyItems.filter((other) => matching(other, candidate)).length !== 1
     );
   });
-  const items = [...history, ...actual].sort((a, b) => {
+  const actualForChart = actual.map((record) => {
+    const candidates = historyItems.filter((item) => matching(item, record));
+    const candidate = candidates[0];
+    if (
+      !candidate?.model ||
+      candidates.length !== 1 ||
+      actual.filter((other) => matching(candidate, other)).length !== 1
+    )
+      return record;
+    return { ...record, model: candidate.model };
+  });
+  const items = [...history, ...actualForChart].sort((a, b) => {
     const left = Date.parse(a.createdAt),
       right = Date.parse(b.createdAt);
     return Number.isFinite(left) && Number.isFinite(right) ? left - right : 0;
@@ -1517,15 +1528,22 @@ function piUsageText(usage: Record<string, unknown>): string {
     })
     .join(' · ');
 }
+function piModelLabel(message: Record<string, unknown>): string | undefined {
+  const requested = typeof message.model === 'string' && message.model ? message.model : undefined;
+  const actual =
+    typeof message.responseModel === 'string' && message.responseModel
+      ? message.responseModel
+      : undefined;
+  return requested && actual && requested !== actual
+    ? `${requested} → ${actual}`
+    : (actual ?? requested);
+}
 // 模型、供应商、结束原因和用量都在 JSON 里，只是一直没显示；历史消息按条带出来。
 function piMetaLines(message: Record<string, unknown>): string[] {
   const role = message.role;
   const lines: string[] = [];
   if (role === 'assistant') {
-    const model =
-      typeof message.model === 'string'
-        ? `${message.model}${typeof message.responseModel === 'string' && message.responseModel && message.responseModel !== message.model ? ` → ${message.responseModel}` : ''}`
-        : undefined;
+    const model = piModelLabel(message);
     const parts = [
       model && `模型 ${model}`,
       typeof message.provider === 'string' && `供应商 ${message.provider}`,
@@ -1624,6 +1642,7 @@ async function renderPiHistory() {
       input !== undefined && cached !== undefined && write !== undefined
         ? input + cached + write
         : undefined;
+    const model = piModelLabel(message);
     return [
       {
         id: String(entry.id ?? ''),
@@ -1631,7 +1650,7 @@ async function renderPiHistory() {
         historyParentId: typeof entry.parentId === 'string' ? entry.parentId : null,
         sessionId: source.sessionId,
         createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
-        ...(typeof message.model === 'string' ? { model: message.model } : {}),
+        ...(model ? { model } : {}),
         complete: true,
         usage: {
           prompt_tokens: prompt,
