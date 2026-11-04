@@ -230,6 +230,9 @@ button:disabled {
   stroke-linejoin: round;
   stroke-linecap: round;
 }
+.chart-line.chart-gap {
+  stroke-dasharray: 4 4;
+}
 .chart-drop {
   stroke: var(--warn-line);
   stroke-width: 1;

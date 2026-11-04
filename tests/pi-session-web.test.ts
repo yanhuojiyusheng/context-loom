@@ -392,6 +392,34 @@ test('history displays per-reply usage from the complete selected branch includi
   assert.match(chart.text(), /输入 160 · 缓存 50/);
 });
 
+test('chart bridges missing usage with a dashed line without inventing a point', async () => {
+  const view = await page('?session=session', []);
+  const message = (read: number) => ({
+    role: 'assistant',
+    usage: { input: 100 - read, cacheRead: read, cacheWrite: 0 },
+  });
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        { id: 'a', type: 'message', data: { message: message(90) } },
+        { id: 'b', type: 'message', data: { message: { role: 'assistant' } } },
+        { id: 'c', type: 'message', data: { message: message(80) } },
+      ],
+    },
+  });
+  await view.poll();
+  const svg = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  assert(svg);
+  assert.equal(dots(svg), 2);
+  const bridges = svg.children.filter((child) => child.attributes.class === 'chart-line chart-gap');
+  assert.equal(bridges.length, 1);
+  assert.equal(bridges[0]?.attributes.points?.split(' ').length, 2);
+  assert.match(view.el('cache-chart').text(), /虚线/);
+});
+
 test('history and captured requests share the chart without duplicating a matched reply', async () => {
   const view = await page('?session=session', [
     { ...request, branchId: 'parent-new', createdAt: '2026-01-02T00:00:00Z' },

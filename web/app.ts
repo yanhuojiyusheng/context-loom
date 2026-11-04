@@ -1227,7 +1227,7 @@ function renderChart(retry = true) {
     if (rate === undefined) return;
     plotted.push({ item, index, rate });
   });
-  // One line per unbroken run: requests without usage leave a gap instead of being interpolated.
+  // Missing measurements are bridged with a dashed line, without adding estimated points.
   let run: string[] = [];
   const flush = () => {
     if (run.length > 1) {
@@ -1240,7 +1240,16 @@ function renderChart(retry = true) {
   };
   plotted.forEach((point, order) => {
     const previous = plotted[order - 1];
-    if (previous !== undefined && point.index !== previous.index + 1) flush();
+    if (previous !== undefined && point.index !== previous.index + 1) {
+      flush();
+      const bridge = svg('polyline');
+      bridge.setAttribute('class', 'chart-line chart-gap');
+      bridge.setAttribute(
+        'points',
+        `${x(previous.index)},${y(previous.rate)} ${x(point.index)},${y(point.rate)}`,
+      );
+      chart.append(bridge);
+    }
     run.push(`${x(point.index)},${y(point.rate)}`);
   });
   flush();
@@ -1285,8 +1294,8 @@ function renderChart(retry = true) {
     node(
       'p',
       historyItems.length
-        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。缺失缓存数据处断开；可点击代理请求的圆点查看详情。'
-        : '折线连接相邻两次请求的实测命中率，上游没返回缓存 token 的请求不画点、折线在缺口处断开；命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
+        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；可点击代理请求的圆点查看详情。'
+        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
       'muted chart-hint',
     ),
   );
