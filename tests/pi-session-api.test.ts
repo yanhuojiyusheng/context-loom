@@ -178,6 +178,16 @@ test('pi source summaries expose the pi session name, model and reported usage',
             usage: { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, totalTokens: 125 },
           },
         }),
+        entry('a2', 'a1', 30, {
+          type: 'message',
+          id: 'a2',
+          parentId: 'a1',
+          message: {
+            role: 'assistant',
+            responseModel: 'deepseek/v4',
+            usage: { input: 300, output: 10, totalTokens: 310 },
+          },
+        }),
       ],
     });
     const list = await json(base, '/api/pi/sessions');
@@ -185,9 +195,11 @@ test('pi source summaries expose the pi session name, model and reported usage',
     assert.equal(source.sessionName, '重命名会话');
     assert.equal(source.firstUser, '第一条用户消息');
     assert.equal(source.lastModel, 'deepseek/v4');
-    assert.equal(source.inputTokens, 100);
-    assert.equal(source.totalTokens, 125);
-    assert.equal(source.replies, 1);
+    assert.equal(source.inputTokens, 400);
+    assert.equal(source.totalTokens, 435);
+    assert.equal(source.cachePairedInputTokens, 105);
+    assert.equal(source.cachePairedReadTokens, 5);
+    assert.equal(source.replies, 2);
     assert.equal(source.updatedAt, '2026-01-01T00:00:02.000Z');
   });
 });

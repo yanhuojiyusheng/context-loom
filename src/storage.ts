@@ -511,6 +511,13 @@ export class Storage {
   // 列表既要给同步用，也要给网页显示标题与用量：名字取最后一条 session_info，
   // 标题退回首条用户文本（与 pi 的会话名规则一致），用量只汇总 assistant 消息自带的 usage。
   listPiSources() {
+    const cacheEligible = `json_extract(e.raw, '$.message.role') = 'assistant' AND
+      json_type(e.raw, '$.message.usage.input') IN ('integer', 'real') AND
+      json_type(e.raw, '$.message.usage.cacheRead') IN ('integer', 'real') AND
+      json_type(e.raw, '$.message.usage.cacheWrite') IN ('integer', 'real') AND
+      json_extract(e.raw, '$.message.usage.input') >= 0 AND
+      json_extract(e.raw, '$.message.usage.cacheRead') >= 0 AND
+      json_extract(e.raw, '$.message.usage.cacheWrite') >= 0`;
     return this.db
       .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
       s.active_generation AS activeGeneration,
@@ -543,6 +550,10 @@ export class Storage {
         THEN json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cacheWriteTokens,
       SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
         THEN json_extract(e.raw, '$.message.usage.totalTokens') END) AS totalTokens,
+      SUM(CASE WHEN ${cacheEligible} THEN
+        json_extract(e.raw, '$.message.usage.input') + json_extract(e.raw, '$.message.usage.cacheRead') +
+        json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cachePairedInputTokens,
+      SUM(CASE WHEN ${cacheEligible} THEN json_extract(e.raw, '$.message.usage.cacheRead') END) AS cachePairedReadTokens,
       SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' THEN 1 ELSE 0 END) AS replies
       FROM pi_sources s LEFT JOIN pi_entries e
         ON e.source_id = s.id AND e.generation = s.active_generation

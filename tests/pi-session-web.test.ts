@@ -244,6 +244,94 @@ test('history never changes actual request count, usage or chart', async () => {
   assert.equal(dots(view.el('cache-chart')), 0);
 });
 
+test('session overview combines pi usage with captured requests', async () => {
+  const view = await page('?session=session');
+  view.setSessions([
+    {
+      ...piSource,
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 10,
+      cachePairedInputTokens: 160,
+      cachePairedReadTokens: 50,
+      totalTokens: 180,
+      replies: 2,
+    },
+  ]);
+  await view.poll();
+  const overview = view.el('session-overview').text();
+  assert.match(overview, /输入 token170/);
+  assert.match(overview, /输出 token25/);
+  assert.match(overview, /总 token195/);
+  assert.match(overview, /缓存命中 token55/);
+  assert.match(overview, /总缓存命中率32\.4%/);
+  assert.doesNotMatch(overview, /pi 历史输入 token/);
+  assert.match(overview, /可能重复计入/);
+  assert.match(overview, /共 1 次请求/);
+  assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('history-only overview shows pi usage and preserves unknown values', async () => {
+  const view = await page('?session=session', []);
+  view.setSessions([{ ...piSource, inputTokens: 100, outputTokens: 0, totalTokens: 100 }]);
+  await view.poll();
+  const overview = view.el('session-overview').text();
+  assert.match(overview, /输入 token未知/);
+  assert.match(overview, /输出 token0/);
+  assert.match(overview, /总 token100/);
+  assert.match(overview, /共 0 次请求/);
+});
+
+test('home overview combines visible histories and only complete cache data', async () => {
+  const view = await page('', [request]);
+  view.setSessions([
+    {
+      ...piSource,
+      inputTokens: 100,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 10,
+      cachePairedInputTokens: 160,
+      cachePairedReadTokens: 50,
+      outputTokens: 20,
+      totalTokens: 180,
+    },
+    {
+      ...piSource,
+      id: 'second',
+      sessionId: 'second',
+      inputTokens: 20,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      cachePairedInputTokens: 20,
+      cachePairedReadTokens: 0,
+      outputTokens: 5,
+      totalTokens: 25,
+    },
+    { ...piSource, id: 'missing', sessionId: 'missing', outputTokens: 7, totalTokens: 70 },
+    {
+      ...piSource,
+      id: 'hidden',
+      sessionId: 'hidden',
+      hidden: true,
+      inputTokens: 999,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 999,
+      totalTokens: 1998,
+    },
+  ]);
+  await view.poll();
+  const overview = view.el('home-overview').text();
+  assert.match(overview, /输入 token190/);
+  assert.match(overview, /输出 token37/);
+  assert.match(overview, /总 token290/);
+  assert.match(overview, /缓存命中 token55/);
+  assert.match(overview, /总缓存命中率28\.9%/);
+  assert.match(overview, /可能重复计入/);
+  assert.match(overview, /共 1 次请求/);
+});
+
 test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
   // 有代理请求时会自动选中一条：上下文区只显示这次请求，历史不能并排出现。

@@ -57,6 +57,8 @@ interface PiSource {
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
   cacheWriteTokens?: number | null;
+  cachePairedInputTokens?: number | null;
+  cachePairedReadTokens?: number | null;
   totalTokens?: number | null;
   replies?: number | null;
 }
@@ -1019,20 +1021,58 @@ function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
   );
   const cached = paired.map((stat) => stat.cached ?? 0);
   const pairedInput = sum(paired.map((stat) => stat.input ?? 0));
-  metric('输入 token', format(input), input.length);
-  metric('输出 token', format(output), output.length);
-  metric('总 token', format(totals), totals.length);
-  metric('缓存命中 token', format(cached), cached.length);
+  const selectedSource = currentPiSource();
+  const histories = home
+    ? piSources.filter((source) => !source.hidden)
+    : selectedSource && !selectedSource.hidden
+      ? [selectedSource]
+      : [];
+  const historyStats = histories.map((history) => {
+    const parts = [history.inputTokens, history.cacheReadTokens, history.cacheWriteTokens].map(
+      tokenCount,
+    );
+    const input = parts.every((value) => value !== undefined)
+      ? sum(parts.map((value) => value ?? 0))
+      : undefined;
+    return {
+      input,
+      output: tokenCount(history.outputTokens),
+      total: tokenCount(history.totalTokens),
+      pairedInput: tokenCount(history.cachePairedInputTokens),
+      cached: tokenCount(history.cachePairedReadTokens),
+    };
+  });
+  const historyInput = historyStats.flatMap((stat) =>
+    stat.input === undefined ? [] : [stat.input],
+  );
+  const historyOutput = historyStats.flatMap((stat) =>
+    stat.output === undefined ? [] : [stat.output],
+  );
+  const historyTotal = historyStats.flatMap((stat) =>
+    stat.total === undefined ? [] : [stat.total],
+  );
+  const historyPaired = historyStats.filter(
+    (stat) =>
+      stat.pairedInput !== undefined &&
+      stat.cached !== undefined &&
+      stat.cached <= stat.pairedInput,
+  );
+  metric('输入 token', format([...input, ...historyInput]), input.length);
+  metric('输出 token', format([...output, ...historyOutput]), output.length);
+  metric('总 token', format([...totals, ...historyTotal]), totals.length);
+  const allCached = [...cached, ...historyPaired.map((stat) => stat.cached ?? 0)];
+  const allPairedInput = pairedInput + sum(historyPaired.map((stat) => stat.pairedInput ?? 0));
+  metric('缓存命中 token', format(allCached), cached.length);
   metric(
     '总缓存命中率',
-    pairedInput > 0 ? `${((sum(cached) / pairedInput) * 100).toFixed(1)}%` : '未知',
+    allPairedInput > 0 ? `${((sum(allCached) / allPairedInput) * 100).toFixed(1)}%` : '未知',
     paired.length,
   );
   section.append(
     grid,
     node(
       'p',
-      `共 ${items.length} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。`,
+      `共 ${items.length} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量，与实际请求可能重复计入；输入包含缓存读取与写入，缺失数据未计入。' : ''}`,
       'muted overview-hint',
     ),
   );
