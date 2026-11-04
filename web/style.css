@@ -509,6 +509,18 @@ details pre {
 .block-round[open] {
   border-left-color: var(--accent);
 }
+.chart-jump-highlight {
+  animation: chart-jump 2.5s ease-out;
+}
+@keyframes chart-jump {
+  0%,
+  40% {
+    background-color: #dceeff;
+  }
+  100% {
+    background-color: #fff;
+  }
+}
 /* The reply is part of the turn on the page, but it is not in this request's context yet. */
 .turn-response {
   margin: 14px 0 8px;

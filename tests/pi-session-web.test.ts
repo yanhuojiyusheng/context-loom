@@ -20,7 +20,23 @@ class Element {
   children: Element[] = [];
   attributes: Record<string, string> = {};
   listeners: Record<string, () => void> = {};
-  classList = { toggle: () => {} };
+  open = false;
+  scrolled = false;
+  classList = {
+    toggle: () => {},
+    add: (name: string) => {
+      this.className += ` ${name}`;
+    },
+    remove: (name: string) => {
+      this.className = this.className
+        .split(' ')
+        .filter((part) => part !== name)
+        .join(' ');
+    },
+  };
+  scrollIntoView() {
+    this.scrolled = true;
+  }
   append(...children: Element[]) {
     this.children.push(...children);
   }
@@ -33,8 +49,10 @@ class Element {
   addEventListener(name: string, listener: () => void) {
     this.listeners[name] = listener;
   }
-  querySelectorAll() {
-    return this.children;
+  querySelectorAll(selector: string): Element[] {
+    if (selector !== '.block-round') return this.children;
+    const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+    return all(this).filter((element) => element.className.split(' ').includes('block-round'));
   }
   text(): string {
     return this.textContent + this.children.map((child) => child.text()).join('');
@@ -385,6 +403,48 @@ test('a selected request shows its own context instead of the pi history', async
   assert.match(view.el('session-overview').text(), /共 1 次请求/);
   assert.match(view.el('session-overview').text(), /输入 token10/);
   assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('double clicking a captured point preserves selection and highlights its latest turn', async () => {
+  const view = await page('?session=session');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.click && dot.listeners.dblclick);
+  dot.listeners.click();
+  dot.listeners.click();
+  dot.listeners.dblclick();
+  await tick();
+  const round = view.el('content').querySelectorAll('.block-round').at(-1);
+  assert(round?.open && round.scrolled);
+  assert.match(round.className, /chart-jump-highlight/);
+  assert.match(round.text(), /代理请求/);
+});
+
+test('double clicking a historical chart point opens and highlights its historical turn', async () => {
+  const view = await page('?session=session', []);
+  const message = {
+    role: 'assistant',
+    content: 'answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'user', content: 'question' }, message],
+      diagnostics: [],
+      path: [{ id: 'answer', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'answer');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  assert.ok(view.calls.some((call) => call.path.includes('leaf=answer')));
+  const round = view.el('content').querySelectorAll('.block-round').at(-1);
+  assert(round?.open && round.scrolled);
+  assert.match(round.className, /chart-jump-highlight/);
 });
 
 test('history displays per-reply usage from the complete selected branch including before compaction', async () => {

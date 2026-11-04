@@ -85,6 +85,7 @@ let piListKey = '';
 let piLeaf: string | undefined;
 let piDetailSequence = 0;
 let piChart: { sourceId: string; items: Summary[] } | undefined;
+let historyViewLeaf: string | undefined;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
@@ -1266,6 +1267,16 @@ function renderChart(retry = true) {
   });
   flush();
   // A drop of 5 points or more against the previous measured request is a dip worth pointing at.
+  const chartDots: { element: SVGCircleElement; item: Summary; dip: boolean }[] = [];
+  const refreshDots = () => {
+    for (const { element, item, dip } of chartDots) {
+      element.setAttribute(
+        'class',
+        `chart-dot${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
+      );
+      element.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
+    }
+  };
   plotted.forEach((point, order) => {
     const previous = plotted[order - 1];
     const dip = previous !== undefined && point.rate <= previous.rate - 5;
@@ -1291,14 +1302,19 @@ function renderChart(retry = true) {
     const title = svg('title');
     title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
     dot.append(title);
+    chartDots.push({ element: dot, item: point.item, dip });
     if (!point.item.history) {
-      dot.addEventListener('click', () => void select(point.item.id));
+      dot.addEventListener('click', () => {
+        void select(point.item.id, false);
+        refreshDots();
+      });
       dot.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
         void select(point.item.id);
       });
     }
+    dot.addEventListener('dblclick', () => void jumpToChartPoint(point.item));
     chart.append(dot);
   });
   section.append(
@@ -1306,8 +1322,8 @@ function renderChart(retry = true) {
     node(
       'p',
       historyItems.length
-        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；可点击代理请求的圆点查看详情。'
-        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
+        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击圆点定位上下文。'
+        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位上下文；残缺记录的圆点用虚线边框。',
       'muted chart-hint',
     ),
   );
@@ -1324,11 +1340,12 @@ function renderChart(retry = true) {
 }
 // Keep the plot as wide as its column when the window is resized.
 if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
-async function select(id: string) {
+async function select(id: string, updateChart = true) {
+  historyViewLeaf = undefined;
   selected = id;
   const version = ++sequence;
   deleteButton.disabled = true;
-  renderChart();
+  if (updateChart) renderChart();
   try {
     const next = await api<Detail>(`/api/requests/${id}`);
     if (version !== sequence) return;
@@ -1338,6 +1355,31 @@ async function select(id: string) {
   } catch (error) {
     if (version === sequence) showError(error);
   }
+}
+async function jumpToChartPoint(item: Summary) {
+  if (item.history) {
+    historyViewLeaf = item.id;
+    sequence++;
+    selected = null;
+    detail = null;
+    deleteButton.disabled = true;
+    piDetailKey = '';
+    await renderPiHistory();
+    if (historyViewLeaf !== item.id) return;
+  } else {
+    mode = 'conversation';
+    await select(item.id, false);
+    if (selected !== item.id || detail?.id !== item.id) return;
+  }
+  const target = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round')).at(
+    -1,
+  );
+  if (!target) return;
+  target.open = true;
+  target.classList.remove('chart-jump-highlight');
+  void target.offsetWidth;
+  target.classList.add('chart-jump-highlight');
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 function currentPiSource(): PiSource | undefined {
   const matches = piSources.filter((source) => source.sessionId === sessionId);
@@ -1649,7 +1691,8 @@ async function renderPiHistory() {
   const source = currentPiSource();
   const version = ++piDetailSequence;
   if (sessionId === null || !source || source.hidden) return;
-  const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
+  const viewLeaf = historyViewLeaf ?? piLeaf;
+  const query = viewLeaf === undefined ? '' : `?leaf=${encodeURIComponent(viewLeaf)}`;
   const result = await api<PiDetail>(
     `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
   ).catch((error): null => {
@@ -1700,11 +1743,14 @@ async function renderPiHistory() {
     ];
   });
   const chartKey = JSON.stringify([source.id, replies]);
-  if (chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])) {
+  if (
+    !historyViewLeaf &&
+    chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])
+  ) {
     piChart = { sourceId: source.id, items: replies };
     renderChart();
   }
-  if (detail !== null || currentRecords().length) return;
+  if (!historyViewLeaf && (detail !== null || currentRecords().length)) return;
   // 页面每 2 秒轮询一次；内容没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被重置，
   // 看起来就是页面在跳动。
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
@@ -1726,6 +1772,7 @@ async function renderPiHistory() {
     }
     select.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
     select.addEventListener('change', () => {
+      historyViewLeaf = undefined;
       piLeaf = select.value;
       piChart = undefined;
       renderChart();
@@ -1734,6 +1781,18 @@ async function renderPiHistory() {
     selector = [node('label', '历史分支 '), select];
   }
   build.append(piSourceBar(source, selector));
+  if (historyViewLeaf) {
+    const back = node('button', '返回当前历史');
+    back.type = 'button';
+    back.addEventListener('click', () => {
+      historyViewLeaf = undefined;
+      piDetailKey = '';
+      const latest = currentRecords()[0];
+      if (latest) void select(latest.id);
+      else void renderPiHistory();
+    });
+    build.append(node('p', '正在查看该次回复时的历史投影。', 'muted'), back);
+  }
   // 汇总行直接用服务端算好的数字；没有导入任何用量时整行省略。
   const summaryParts: string[] = [];
   const addTotal = (label: string, value: number | null | undefined) => {
