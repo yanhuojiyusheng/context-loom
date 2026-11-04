@@ -29,59 +29,85 @@ function start(port: number, dir: string): ChildProcess {
   );
 }
 
-async function ready(child: ChildProcess): Promise<void> {
-  let output = '';
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`startup timed out: ${output}`)), 20000);
-    child.stdout?.on('data', (chunk) => {
-      output += chunk;
-      if (output.includes('Records:')) {
+/**
+ * Start a service on a free port and wait until it reports its records directory.
+ * Ports freed by `freePort()` can be claimed by another test file before the child binds
+ * them, so an EADDRINUSE startup is retried on a new port instead of failing the test.
+ */
+async function startReady(dir: string): Promise<{ child: ChildProcess; port: number }> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const port = await freePort();
+    const child = start(port, dir);
+    let output = '';
+    const collect = (chunk: Buffer) => {
+      output += chunk.toString();
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    const outcome = await new Promise<
+      { ok: true } | { ok: false; reason: 'exit' | 'timeout'; code: number | null }
+    >((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, reason: 'timeout', code: null }), 20000);
+      const settle = (result: { ok: false; reason: 'exit'; code: number | null }) => {
         clearTimeout(timer);
-        resolve();
-      }
+        resolve(result);
+      };
+      child.stdout?.on('data', () => {
+        if (!output.includes('Records:')) return;
+        clearTimeout(timer);
+        resolve({ ok: true });
+      });
+      child.once('exit', (code) => settle({ ok: false, reason: 'exit', code }));
     });
-    child.stderr?.on('data', (chunk) => {
-      output += chunk;
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`startup exited ${code}: ${output}`));
-    });
-  });
+    if (outcome.ok) return { child, port };
+    child.kill('SIGKILL');
+    // A port stolen between listen() checks is the only retryable failure.
+    if (outcome.reason === 'exit' && output.includes('EADDRINUSE')) continue;
+    throw new Error(
+      outcome.reason === 'timeout'
+        ? `startup timed out: ${output}`
+        : `startup exited ${outcome.code}: ${output}`,
+    );
+  }
+  throw new Error('no free port could be bound');
 }
 
 test('different ports cannot share a data directory and a crash releases its lock', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-lock-'));
-  const port1 = await freePort();
-  let port2 = await freePort();
-  while (port2 === port1) port2 = await freePort();
   let owner: ChildProcess | undefined;
   let replacement: ChildProcess | undefined;
   let contender: ChildProcess | undefined;
   try {
-    owner = start(port1, dir);
-    await ready(owner);
-    contender = start(port2, dir);
+    const started = await startReady(dir);
+    owner = started.child;
+    // The contender must lose the data-directory lock. Its port can also be stolen by a
+    // parallel test file, which would fail for an unrelated reason, so retry that case.
     let errorOutput = '';
-    contender.stderr?.on('data', (chunk) => {
-      errorOutput += chunk;
-    });
-    // The contender must fail fast, but spawning Node and failing storage can take seconds
-    // when every other test file is running in parallel. 3s was not enough on CI.
-    const result = await Promise.race([
-      once(contender, 'exit').then(([code]) => code),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('contender did not exit')), 15000),
-      ),
-    ]);
+    let result: number | null = 0;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      contender = start(await freePort(), dir);
+      errorOutput = '';
+      contender.stderr?.on('data', (chunk) => {
+        errorOutput += chunk;
+      });
+      // The contender must fail fast, but spawning Node and failing storage can take seconds
+      // when every other test file is running in parallel. 3s was not enough on CI.
+      result = await Promise.race([
+        once(contender, 'exit').then(([code]) => code),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('contender did not exit')), 15000),
+        ),
+      ]);
+      if (!errorOutput.includes('EADDRINUSE')) break;
+    }
     assert.notEqual(result, 0);
     assert.match(errorOutput, /Data directory is already in use/);
     assert.equal(owner.exitCode, null);
     const exited = once(owner, 'exit');
     owner.kill('SIGKILL');
     await exited;
-    replacement = start(port2, dir);
-    await ready(replacement);
+    const restarted = await startReady(dir);
+    replacement = restarted.child;
   } finally {
     for (const child of [owner, contender, replacement]) {
       if (child && child.exitCode === null && child.signalCode === null) {
