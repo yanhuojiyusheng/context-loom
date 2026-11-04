@@ -392,6 +392,82 @@ test('history displays per-reply usage from the complete selected branch includi
   assert.match(chart.text(), /输入 160 · 缓存 50/);
 });
 
+test('history and captured requests share the chart without duplicating a matched reply', async () => {
+  const view = await page('?session=session', [
+    { ...request, branchId: 'parent-new', createdAt: '2026-01-02T00:00:00Z' },
+  ]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'old',
+          parentId: 'parent-old',
+          type: 'message',
+          data: {
+            timestamp: '2026-01-01T00:00:00Z',
+            message: { role: 'assistant', usage: { input: 10, cacheRead: 90, cacheWrite: 0 } },
+          },
+        },
+        {
+          id: 'new',
+          parentId: 'parent-new',
+          type: 'message',
+          data: {
+            timestamp: '2026-01-02T00:00:01Z',
+            message: {
+              role: 'assistant',
+              usage: { input: 5, output: 5, cacheRead: 5, cacheWrite: 0 },
+            },
+          },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart');
+  assert.equal(dots(chart), 2);
+  assert.match(chart.text(), /命中率 90\.0%/);
+  assert.match(chart.text(), /命中率 50\.0%/);
+  assert.match(view.el('content').text(), /代理请求/);
+});
+
+test('ambiguous history matches remain visible in the chart', async () => {
+  const view = await page('?session=session', [
+    { ...request, branchId: 'parent', createdAt: '2026-01-01T00:00:00Z' },
+  ]);
+  const message = {
+    role: 'assistant',
+    usage: { input: 5, output: 5, cacheRead: 5, cacheWrite: 0 },
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'a',
+          parentId: 'parent',
+          type: 'message',
+          data: { timestamp: '2026-01-01T00:00:01Z', message },
+        },
+        {
+          id: 'b',
+          parentId: 'parent',
+          type: 'message',
+          data: { timestamp: '2026-01-01T00:00:02Z', message },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  assert.equal(dots(view.el('cache-chart')), 3);
+  assert.match(view.el('cache-chart').text(), /可能重复显示/);
+});
+
 test('history renders saved tool definitions', async () => {
   const view = await page('?session=session', []);
   view.setProjection({

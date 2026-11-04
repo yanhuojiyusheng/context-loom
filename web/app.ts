@@ -1,6 +1,9 @@
 interface Summary {
   id: string;
   sessionId: string;
+  branchId?: string | null;
+  historyParentId?: string | null;
+  history?: boolean;
   createdAt: string;
   model?: string;
   complete: boolean;
@@ -1088,11 +1091,49 @@ function renderChart(retry = true) {
   );
   renderOverview(actual, actualStats);
   const source = currentPiSource();
-  const history = !actual.length && source && !source.hidden && piChart?.sourceId === source.id;
-  const items = history ? (piChart?.items ?? []) : actual;
-  const stats = history ? items.map((item) => cacheStats(item.usage)) : actualStats;
+  const historyItems =
+    source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
+  const matching = (item: Summary, record: Summary) => {
+    if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)
+      return false;
+    const h = cacheStats(item.usage);
+    const a = cacheStats(Object.hasOwn(record, 'usage') ? record.usage : usageById.get(record.id));
+    const start = Date.parse(record.createdAt),
+      end = Date.parse(item.createdAt);
+    return (
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      end >= start &&
+      h.input !== undefined &&
+      h.cached !== undefined &&
+      h.output !== undefined &&
+      h.input === a.input &&
+      h.cached === a.cached &&
+      h.output === a.output
+    );
+  };
+  const history = historyItems.filter((item) => {
+    const candidates = actual.filter((record) => matching(item, record));
+    const candidate = candidates[0];
+    return (
+      candidates.length !== 1 ||
+      !candidate ||
+      historyItems.filter((other) => matching(other, candidate)).length !== 1
+    );
+  });
+  const items = [...history, ...actual].sort((a, b) => {
+    const left = Date.parse(a.createdAt),
+      right = Date.parse(b.createdAt);
+    return Number.isFinite(left) && Number.isFinite(right) ? left - right : 0;
+  });
+  const stats = items.map((item) =>
+    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
+  );
   section.replaceChildren(
-    node('h2', `缓存命中率走势 · ${items.length} ${history ? '条 pi 历史回复' : '次请求'}`),
+    node(
+      'h2',
+      `缓存命中率走势 · ${items.length} ${historyItems.length ? '条记录（含 pi 历史）' : '次请求'}`,
+    ),
   );
   if (!items.length) {
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
@@ -1214,11 +1255,11 @@ function renderChart(retry = true) {
     dot.setAttribute('cy', String(y(point.rate)));
     dot.setAttribute('r', point.item.id === selected ? '5' : dip ? '3.5' : '2.5');
     dot.dataset.id = point.item.id;
-    if (!history) dot.setAttribute('tabindex', '0');
+    if (!point.item.history) dot.setAttribute('tabindex', '0');
     const title = svg('title');
     title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
     dot.append(title);
-    if (!history) {
+    if (!point.item.history) {
       dot.addEventListener('click', () => void select(point.item.id));
       dot.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -1232,8 +1273,8 @@ function renderChart(retry = true) {
     chart,
     node(
       'p',
-      history
-        ? '显示所选 pi 历史分支的缓存命中率，包含压缩前的回复；缺少完整缓存数据的回复不画点，折线在缺口处断开。'
+      historyItems.length
+        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。缺失缓存数据处断开；可点击代理请求的圆点查看详情。'
         : '折线连接相邻两次请求的实测命中率，上游没返回缓存 token 的请求不画点、折线在缺口处断开；命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点选圆点查看那次请求，残缺记录的圆点用虚线边框。',
       'muted chart-hint',
     ),
@@ -1550,9 +1591,7 @@ async function renderPiHistory() {
   const content = el('content');
   const source = currentPiSource();
   const version = ++piDetailSequence;
-  if (sessionId === null || detail !== null || !source || source.hidden) return;
-  // 会话里有代理请求时会自动选中一条；等待选中期间不要先闪一下历史。
-  if (currentRecords().length) return;
+  if (sessionId === null || !source || source.hidden) return;
   const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
   const result = await api<PiDetail>(
     `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
@@ -1561,6 +1600,7 @@ async function renderPiHistory() {
     piDetailKey = '';
     piChart = undefined;
     renderChart();
+    if (detail !== null || currentRecords().length) return null;
     content.replaceChildren(
       node(
         'p',
@@ -1571,6 +1611,42 @@ async function renderPiHistory() {
     return null;
   });
   if (result === null || version !== piDetailSequence) return;
+  const replies: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
+    const entry = object(value);
+    const data = object(entry?.data);
+    const message = object(data?.message);
+    if (entry?.type !== 'message' || message?.role !== 'assistant') return [];
+    const usage = object(message.usage);
+    const input = tokenCount(usage?.input);
+    const cached = tokenCount(usage?.cacheRead);
+    const write = tokenCount(usage?.cacheWrite);
+    const prompt =
+      input !== undefined && cached !== undefined && write !== undefined
+        ? input + cached + write
+        : undefined;
+    return [
+      {
+        id: String(entry.id ?? ''),
+        history: true,
+        historyParentId: typeof entry.parentId === 'string' ? entry.parentId : null,
+        sessionId: source.sessionId,
+        createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
+        ...(typeof message.model === 'string' ? { model: message.model } : {}),
+        complete: true,
+        usage: {
+          prompt_tokens: prompt,
+          cached_tokens: cached,
+          completion_tokens: tokenCount(usage?.output),
+        },
+      },
+    ];
+  });
+  const chartKey = JSON.stringify([source.id, replies]);
+  if (chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])) {
+    piChart = { sourceId: source.id, items: replies };
+    renderChart();
+  }
+  if (detail !== null || currentRecords().length) return;
   // 页面每 2 秒轮询一次；内容没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被重置，
   // 看起来就是页面在跳动。
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
@@ -1620,36 +1696,6 @@ async function renderPiHistory() {
       ),
     );
   const projection = result.projection;
-  const replies = (projection?.path ?? []).flatMap((value) => {
-    const entry = object(value);
-    const data = object(entry?.data);
-    const message = object(data?.message);
-    if (entry?.type !== 'message' || message?.role !== 'assistant') return [];
-    const usage = object(message.usage);
-    const input = tokenCount(usage?.input);
-    const cached = tokenCount(usage?.cacheRead);
-    const write = tokenCount(usage?.cacheWrite);
-    const prompt =
-      input !== undefined && cached !== undefined && write !== undefined
-        ? input + cached + write
-        : undefined;
-    return [
-      {
-        id: String(entry.id ?? ''),
-        sessionId: source.sessionId,
-        createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
-        ...(typeof message.model === 'string' ? { model: message.model } : {}),
-        complete: true,
-        usage: {
-          prompt_tokens: prompt,
-          cached_tokens: cached,
-          completion_tokens: tokenCount(usage?.output),
-        },
-      },
-    ];
-  });
-  piChart = { sourceId: source.id, items: replies };
-  renderChart();
   // 历史会话按真实请求的排版显示：连续的 system 消息折成「系统指令」，之后每条 user 开启一轮，
   // 该轮里的 assistant / toolResult 按原始顺序挂在轮内。最新一轮默认展开。
   const messages = (projection?.messages ?? [])
