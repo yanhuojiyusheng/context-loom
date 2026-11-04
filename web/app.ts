@@ -685,6 +685,7 @@ function renderMessage(
   const shown = role === 'developer' ? 'system' : role;
   const item = node('article', undefined, 'message');
   item.dataset.role = role;
+  item.dataset.messageIndex = String(index);
   const result = role === 'tool' || role === 'function';
   const association = result
     ? `${message.name ?? calls.get(String(message.tool_call_id)) ?? '未知工具'} · ${message.tool_call_id ?? '无 call id'}`
@@ -1372,6 +1373,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 }
 async function jumpToChartPoint(item: Summary) {
   let requestRound: number | undefined;
+  let requestMessageIndex: number | undefined;
   if (item.history) {
     historyViewLeaf = item.id;
     sequence++;
@@ -1404,24 +1406,35 @@ async function jumpToChartPoint(item: Summary) {
       )
     ) {
       const users = oldMessages.filter((message) => message.role === 'user').length;
-      if (users) requestRound = users - 1;
+      if (users) {
+        requestRound = users - 1;
+        requestMessageIndex = oldMessages.length - 1;
+      }
     }
   }
-  const target = item.history
-    ? Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round')).find((round) =>
-        JSON.parse(round.dataset.historyEntries ?? '[]').includes(item.id),
+  const rounds = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'));
+  const round = item.history
+    ? rounds.find((candidate) =>
+        Array.from(candidate.querySelectorAll<HTMLElement>('.message')).some(
+          (message) => message.dataset.historyEntry === item.id,
+        ),
       )
     : requestRound === undefined
       ? undefined
-      : Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'))[
-          requestRound
-        ];
-  if (!target) {
+      : rounds[requestRound];
+  const target =
+    round &&
+    Array.from(round.querySelectorAll<HTMLElement>('.message')).find((message) =>
+      item.history
+        ? message.dataset.historyEntry === item.id
+        : message.dataset.messageIndex === String(requestMessageIndex),
+    );
+  if (!round || !target) {
     el('meta').textContent = '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。';
     return;
   }
   if (item.history) el('meta').textContent = '';
-  target.open = true;
+  round.open = true;
   target.classList.remove('chart-jump-highlight');
   void target.offsetWidth;
   target.classList.add('chart-jump-highlight');
@@ -1951,9 +1964,10 @@ async function renderPiHistory() {
       calls,
       lastUser,
     );
-    round.dataset.historyEntries = JSON.stringify(
-      indexes.flatMap((index) => (sourceIds[index] ? [sourceIds[index]] : [])),
-    );
+    round.querySelectorAll<HTMLElement>('.message').forEach((message) => {
+      const sourceId = sourceIds[Number(message.dataset.messageIndex)];
+      if (sourceId !== undefined) message.dataset.historyEntry = sourceId;
+    });
     context.append(round);
   });
   const remainder = contextRemainder(historyTotal, tokenInput);

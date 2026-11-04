@@ -54,9 +54,9 @@ class Element {
       const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
       return all(this).filter((element) => element.tagName === 'details');
     }
-    if (selector !== '.block-round') return this.children;
+    if (selector !== '.block-round' && selector !== '.message') return this.children;
     const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
-    return all(this).filter((element) => element.className.split(' ').includes('block-round'));
+    return all(this).filter((element) => element.className.split(' ').includes(selector.slice(1)));
   }
   text(): string {
     return this.textContent + this.children.map((child) => child.text()).join('');
@@ -466,9 +466,12 @@ test('double clicking a captured point preserves selection and highlights its la
   dot.listeners.dblclick();
   await tick();
   const round = view.el('content').querySelectorAll('.block-round').at(-1);
-  assert(round?.open && round.scrolled);
-  assert.match(round.className, /chart-jump-highlight/);
-  assert.match(round.text(), /代理请求/);
+  assert(round?.open);
+  const message = round.querySelectorAll('.message')[0];
+  assert(message?.scrolled);
+  assert.match(message.className, /chart-jump-highlight/);
+  assert.doesNotMatch(round.className, /chart-jump-highlight/);
+  assert.match(message.text(), /代理请求/);
 });
 
 test('double clicking an older captured point keeps later context', async () => {
@@ -484,7 +487,7 @@ test('double clicking an older captured point keeps later context', async () => 
   const rounds = view.el('content').querySelectorAll('.block-round');
   assert.equal(rounds.length, 2);
   assert.match(rounds[1]?.text() ?? '', /后续问题/);
-  assert(rounds[0]?.scrolled);
+  assert(rounds[0]?.querySelectorAll('.message')[0]?.scrolled);
 });
 
 test('double clicking a historical chart point opens and highlights its historical turn', async () => {
@@ -499,12 +502,17 @@ test('double clicking a historical chart point opens and highlights its historic
     projection: {
       messages: [
         { role: 'user', content: 'question' },
+        { role: 'assistant', content: 'earlier reply' },
         message,
         { role: 'user', content: 'later question' },
       ],
       diagnostics: [],
       projectedEntries: [
         { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'question' }] },
+        {
+          sourceEntry: { id: 'earlier' },
+          messages: [{ role: 'assistant', content: 'earlier reply' }],
+        },
         { sourceEntry: { id: 'answer' }, messages: [message] },
         { sourceEntry: { id: 'later' }, messages: [{ role: 'user', content: 'later question' }] },
       ],
@@ -522,8 +530,13 @@ test('double clicking a historical chart point opens and highlights its historic
   assert.equal(rounds.length, 2);
   assert.match(rounds[1]?.text() ?? '', /later question/);
   const round = rounds[0];
-  assert(round?.open && round.scrolled);
-  assert.match(round.className, /chart-jump-highlight/);
+  assert(round?.open);
+  const messages = round.querySelectorAll('.message');
+  assert(messages[2]?.scrolled);
+  assert.match(messages[2].className, /chart-jump-highlight/);
+  assert.doesNotMatch(messages[1]?.className ?? '', /chart-jump-highlight/);
+  assert.doesNotMatch(messages[0]?.className ?? '', /chart-jump-highlight/);
+  assert.doesNotMatch(round.className, /chart-jump-highlight/);
 });
 
 test('a compacted historical point keeps the current context and explains the missing target', async () => {
@@ -566,12 +579,17 @@ test('polling keeps a selected historical point when sources or requests change'
     projection: {
       messages: [
         { role: 'user', content: 'question' },
+        { role: 'assistant', content: 'earlier reply' },
         message,
         { role: 'user', content: 'later question' },
       ],
       diagnostics: [],
       projectedEntries: [
         { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'question' }] },
+        {
+          sourceEntry: { id: 'earlier' },
+          messages: [{ role: 'assistant', content: 'earlier reply' }],
+        },
         { sourceEntry: { id: 'answer' }, messages: [message] },
         { sourceEntry: { id: 'later' }, messages: [{ role: 'user', content: 'later question' }] },
       ],
