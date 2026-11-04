@@ -50,6 +50,10 @@ class Element {
     this.listeners[name] = listener;
   }
   querySelectorAll(selector: string): Element[] {
+    if (selector === 'details') {
+      const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+      return all(this).filter((element) => element.tagName === 'details');
+    }
     if (selector !== '.block-round') return this.children;
     const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
     return all(this).filter((element) => element.className.split(' ').includes('block-round'));
@@ -187,6 +191,7 @@ async function page(search = '', records: unknown[] = [request]) {
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json({ warnings: [] });
       if (path === '/api/requests/request-1') return Response.json(request);
+      if (path === '/api/requests/request-2') return Response.json({ ...request, id: 'request-2' });
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
       if (path === '/api/pi/sync' && method === 'GET') return Response.json(sync);
       if (path === '/api/pi/sync' && method === 'POST') return Response.json({});
@@ -222,6 +227,9 @@ async function page(search = '', records: unknown[] = [request]) {
     navigations,
     setConfirmation: (next: boolean) => {
       confirmation = next;
+    },
+    setRecords: (next: unknown[]) => {
+      records = next;
     },
     setSessions: (next: typeof sessions) => {
       sessions = next;
@@ -390,6 +398,37 @@ test('failed history replies are marked as excluded with zero context share', as
   assert.doesNotMatch(marked[0]?.text() ?? '', /8 token/);
 });
 
+test('updates to another session do not rebuild the selected request', async () => {
+  const view = await page('?session=session');
+  const round = view.el('content').querySelectorAll('.block-round')[0];
+  assert(round);
+  round.open = true;
+  view.setRecords([request, { ...request, id: 'other', sessionId: 'other' }]);
+  await view.poll();
+  assert.equal(view.el('content').querySelectorAll('.block-round')[0], round);
+  assert.equal(round.open, true);
+});
+
+test('updating the selected request preserves expanded content', async () => {
+  const view = await page('?session=session');
+  const round = view.el('content').querySelectorAll('.block-round')[0];
+  assert(round);
+  round.open = false;
+  view.setRecords([{ ...request, state: 'updated' }]);
+  await view.poll();
+  assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, false);
+});
+
+test('following a new request retains the open state of existing content', async () => {
+  const view = await page('?session=session');
+  const round = view.el('content').querySelectorAll('.block-round')[0];
+  assert(round);
+  round.open = false;
+  view.setRecords([{ ...request, id: 'request-2' }, request]);
+  await view.poll();
+  assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, false);
+});
+
 test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
   // 有代理请求时会自动选中一条：上下文区只显示这次请求，历史不能并排出现。
@@ -445,6 +484,36 @@ test('double clicking a historical chart point opens and highlights its historic
   const round = view.el('content').querySelectorAll('.block-round').at(-1);
   assert(round?.open && round.scrolled);
   assert.match(round.className, /chart-jump-highlight/);
+});
+
+test('polling keeps a selected historical point when sources or requests change', async () => {
+  const view = await page('?session=session');
+  const message = {
+    role: 'assistant',
+    content: 'answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'user', content: 'question' }, message],
+      diagnostics: [],
+      path: [{ id: 'answer', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'answer');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const round = view.el('content').querySelectorAll('.block-round').at(-1);
+  assert(round?.open);
+  view.setSessions([{ ...piSource, updatedAt: 'changed' }]);
+  view.setRecords([request, { ...request, id: 'other', sessionId: 'other' }]);
+  await view.poll();
+  assert.match(view.el('content').text(), /正在查看该次回复时的历史投影/);
+  assert.equal(view.el('content').querySelectorAll('.block-round').at(-1)?.open, true);
 });
 
 test('history displays per-reply usage from the complete selected branch including before compaction', async () => {

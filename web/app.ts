@@ -1340,7 +1340,7 @@ function renderChart(retry = true) {
 }
 // Keep the plot as wide as its column when the window is resized.
 if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
-async function select(id: string, updateChart = true) {
+async function select(id: string, updateChart = true, preserveOpen = false) {
   historyViewLeaf = undefined;
   selected = id;
   const version = ++sequence;
@@ -1349,8 +1349,17 @@ async function select(id: string, updateChart = true) {
   try {
     const next = await api<Detail>(`/api/requests/${id}`);
     if (version !== sequence) return;
+    const opened =
+      preserveOpen && detail
+        ? Array.from(el('content').querySelectorAll('details'), (item) => item.open)
+        : [];
     detail = next;
     render();
+    el('content')
+      .querySelectorAll('details')
+      .forEach((item, index) => {
+        if (opened[index] !== undefined) item.open = opened[index];
+      });
     deleteButton.disabled = detail.id !== selected;
   } catch (error) {
     if (version === sequence) showError(error);
@@ -2120,8 +2129,8 @@ function renderList() {
     requestList.append(button);
   }
   renderChart();
-  if (!items.some((record) => record.id === selected)) {
-    if (items[0]) void select(items[0].id);
+  if (!historyViewLeaf && !items.some((record) => record.id === selected)) {
+    if (items[0]) void select(items[0].id, true, true);
     else {
       sequence++;
       selected = null;
@@ -2174,14 +2183,16 @@ async function refresh() {
       !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
     records = next;
     listKey = key;
-    if (followingLatest) selected = null;
+    const latestId = next.find((record) => record.sessionId === sessionId)?.id;
+    if (followingLatest && selected && latestId !== selected && !historyViewLeaf) selected = null;
     renderList();
     if (
-      !followingLatest &&
+      !historyViewLeaf &&
       selected &&
+      selected === previousSelected?.id &&
       JSON.stringify(previousSelected) !== JSON.stringify(next.find((item) => item.id === selected))
     )
-      void select(selected);
+      void select(selected, true, true);
   } catch (error) {
     showError(error);
   }
