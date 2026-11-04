@@ -70,6 +70,8 @@ function piHistoryTokens(messages: unknown[]) {
   const prepared = messages.map((message) => {
     const item = object(message) ?? {};
     const role = typeof item.role === 'string' ? item.role : 'unknown';
+    if (role === 'assistant' && (item.stopReason === 'error' || item.stopReason === 'aborted'))
+      return { role, content: [] };
     if (role === 'assistant') {
       const model =
         typeof item.responseModel === 'string' && item.responseModel

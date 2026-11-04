@@ -333,6 +333,45 @@ test('home overview combines visible histories and only complete cache data', as
   assert.match(overview, /共 1 次请求/);
 });
 
+test('failed history replies are marked as excluded with zero context share', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        { role: 'user', content: 'question' },
+        {
+          role: 'assistant',
+          stopReason: 'error',
+          errorMessage: 'interrupted',
+          content: [{ type: 'text', text: 'partial' }],
+        },
+        { role: 'assistant', stopReason: 'aborted', content: [] },
+        { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'complete' }] },
+      ],
+      diagnostics: [],
+    },
+    tokens: {
+      units: { 'messages[0].content': 2, 'messages[1].content[0]': 8, 'messages[3].content[0]': 4 },
+      estimated: 6,
+      scale: 1,
+    },
+  });
+  await view.poll();
+  const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+  const marked = all(view.el('content')).filter((element) =>
+    element.className.split(' ').includes('pi-excluded'),
+  );
+  assert.equal(marked.length, 2);
+  assert.ok(
+    marked.every(
+      (element) => /未进入后续请求/.test(element.text()) && /上下文占比 0%/.test(element.text()),
+    ),
+  );
+  assert.match(marked[0]?.text() ?? '', /partial/);
+  assert.doesNotMatch(marked[0]?.text() ?? '', /8 token/);
+});
+
 test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
   // 有代理请求时会自动选中一条：上下文区只显示这次请求，历史不能并排出现。

@@ -672,6 +672,7 @@ function renderMessage(
   index: number,
   calls: Map<string, string>,
   expanded = false,
+  excluded = false,
 ) {
   const role = String(message.role ?? 'unknown');
   // Raw role names only: pi sends OpenAI-style roles, and a developer message is shown as system.
@@ -695,7 +696,18 @@ function renderMessage(
     description = '',
     rawValue: unknown = value,
     path?: string,
-  ) => item.append(block(kind, value, description, rawValue, expanded, unitTokens(path), path));
+  ) =>
+    item.append(
+      block(
+        kind,
+        value,
+        description,
+        rawValue,
+        expanded,
+        excluded ? undefined : unitTokens(path),
+        path,
+      ),
+    );
   function content(value: unknown, envelope?: unknown, path?: string) {
     if (Array.isArray(value)) {
       value.forEach((part, position) => {
@@ -1517,7 +1529,12 @@ const piUsageLabels = [
 function piPromptTokens(messages: Record<string, unknown>[]): number | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
-    if (message?.role !== 'assistant') continue;
+    if (
+      message?.role !== 'assistant' ||
+      message.stopReason === 'error' ||
+      message.stopReason === 'aborted'
+    )
+      continue;
     const usage = object(message.usage);
     if (!usage) continue;
     const input = tokenCount(usage.input);
@@ -1582,7 +1599,20 @@ function piMessageView(
   calls: Map<string, string>,
   expanded: boolean,
 ) {
-  const item = renderMessage(piDisplay(message, calls), index, calls, expanded);
+  const excluded =
+    message.role === 'assistant' &&
+    (message.stopReason === 'error' || message.stopReason === 'aborted');
+  const item = renderMessage(piDisplay(message, calls), index, calls, expanded, excluded);
+  if (excluded) {
+    item.className += ' pi-excluded';
+    item.append(
+      node(
+        'p',
+        `${message.stopReason === 'aborted' ? '已取消' : '请求失败'} · 未进入后续请求 · 上下文占比 0%`,
+        'pi-excluded-label',
+      ),
+    );
+  }
   for (const line of piMetaLines(message)) item.append(node('p', line, 'pi-message-meta'));
   return item;
 }

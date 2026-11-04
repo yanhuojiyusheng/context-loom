@@ -483,6 +483,19 @@ details pre {
 .fold-list .message h3 {
   margin-bottom: 8px;
 }
+.fold-list .message.pi-excluded {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid #dfb879;
+  border-left: 4px solid #bf7921;
+  border-radius: 8px;
+  background: #fff5e5;
+}
+.pi-excluded-label {
+  color: #80500f;
+  font-weight: 600;
+  font-size: 12px;
+}
 .fold-list .message[data-role="system"],
 .fold-list .message[data-role="developer"] {
   padding-left: 12px;

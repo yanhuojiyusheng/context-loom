@@ -161,6 +161,62 @@ test('history API exposes saved tool definitions and token estimates', async () 
   });
 });
 
+test('history token estimates exclude failed and aborted replies without shifting message paths', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await storage.putPiSource({
+      id: 'failed-source',
+      sessionId: 'failed-session',
+      path: join(dir, 'failed'),
+      root: dir,
+      identity: 'failed',
+      status: 'available',
+    });
+    const messages = [
+      { role: 'user', content: 'hello' },
+      {
+        role: 'assistant',
+        stopReason: 'error',
+        content: [{ type: 'text', text: 'partial error' }],
+      },
+      {
+        role: 'assistant',
+        stopReason: 'aborted',
+        content: [{ type: 'text', text: 'partial aborted' }],
+      },
+      {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: 'complete answer' }],
+      },
+    ];
+    await storage.commitPiBatch({
+      sourceId: 'failed-source',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 50,
+      entries: messages.map((message, index) => ({
+        id: `m${index}`,
+        parentId: index ? `m${index - 1}` : null,
+        type: 'message',
+        timestamp: null,
+        offset: index * 10,
+        raw: {
+          type: 'message',
+          id: `m${index}`,
+          parentId: index ? `m${index - 1}` : null,
+          message,
+        },
+      })),
+    });
+    const response = await json(base, '/api/pi/sessions/failed-source');
+    assert.equal(response.body.projection.messages.length, 4);
+    const units = response.body.tokens.units;
+    assert.equal(units['messages[1].content[0]'], undefined);
+    assert.equal(units['messages[2].content[0]'], undefined);
+    assert.ok(units['messages[3].content[0]'] > 0);
+  });
+});
+
 test('pi source summaries expose the pi session name, model and reported usage', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const id = 'summary-source';
