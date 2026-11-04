@@ -606,6 +606,36 @@ details pre {
   background: #dde8f6;
   color: #2b4a72;
 }
+/* 内容标签按消息来源区分：输入使用绿色系，模型输出使用蓝紫色系。 */
+.message[data-role="user"] > .content-block > summary > .badge {
+  background: #e1f2e7;
+  color: #235b38;
+}
+.message[data-role="tool"] > .content-block > summary > .badge,
+.message[data-role="function"] > .content-block > summary > .badge {
+  background: #d9eee8;
+  color: #185f50;
+}
+.message[data-role="system"] > .content-block > summary > .badge,
+.message[data-role="developer"] > .content-block > summary > .badge,
+.message[data-role="branchSummary"] > .content-block > summary > .badge,
+.message[data-role="compactionSummary"] > .content-block > summary > .badge,
+.message[data-role="custom"] > .content-block > summary > .badge {
+  background: #edf2dc;
+  color: #50612e;
+}
+.message[data-role="assistant"] > .content-block > summary > .badge {
+  background: #e8eafb;
+  color: #414f89;
+}
+.message[data-role="assistant"] > .content-block > summary > .badge-thinking {
+  background: #eee7f8;
+  color: #664786;
+}
+.message[data-role="assistant"] > .content-block > summary > .badge-call {
+  background: #dfebfa;
+  color: #28568a;
+}
 .badge-round {
   background: #e1ebe4;
   color: #2e5340;
