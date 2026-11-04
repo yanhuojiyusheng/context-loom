@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { findService, stopService } from '../src/service.ts';
 import { Storage } from '../src/storage.ts';
 
@@ -25,7 +26,7 @@ function run(port: number, dataDir: string): Promise<{ code: number | null; outp
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
-      [new URL('../src/cli.ts', import.meta.url).pathname, 'start'],
+      [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'start'],
       {
         env: {
           ...process.env,

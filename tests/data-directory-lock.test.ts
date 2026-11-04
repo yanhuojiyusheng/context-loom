@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -18,10 +19,14 @@ async function freePort(): Promise<number> {
 }
 
 function start(port: number, dir: string): ChildProcess {
-  return spawn(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, 'serve'], {
-    env: { ...process.env, LOOM_URL: `http://127.0.0.1:${port}`, LOOM_DATA_DIR: dir },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  return spawn(
+    process.execPath,
+    [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
+    {
+      env: { ...process.env, LOOM_URL: `http://127.0.0.1:${port}`, LOOM_DATA_DIR: dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
 }
 
 async function ready(child: ChildProcess): Promise<void> {

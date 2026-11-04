@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { storageQueueOptions } from '../src/service.ts';
 
 test('storage queue environment uses defaults and accepts decimal integer limits', () => {
@@ -45,7 +46,7 @@ test('service startup applies queue limits from its environment', async () => {
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
   const child = spawn(
     process.execPath,
-    [new URL('../src/cli.ts', import.meta.url).pathname, 'serve'],
+    [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
     {
       env: {
         ...process.env,
