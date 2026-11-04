@@ -1,6 +1,6 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -38,38 +38,52 @@ test('service startup applies queue limits from its environment', async () => {
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const upstreamAddress = upstream.address();
   assert(upstreamAddress && typeof upstreamAddress !== 'string');
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const address = reservation.address();
-  assert(address && typeof address !== 'string');
-  const base = `http://127.0.0.1:${address.port}`;
-  await new Promise<void>((resolve) => reservation.close(() => resolve()));
-  const child = spawn(
-    process.execPath,
-    [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
-    {
-      env: {
-        ...process.env,
-        LOOM_URL: base,
-        LOOM_DATA_DIR: dir,
-        LOOM_QUEUE_MAX_ITEMS: '0',
-        LOOM_QUEUE_MAX_BYTES: '10000',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+  // 临时监听只用来挑一个空闲端口；释放后到子进程绑定之间，其他并行测试文件可能抢先占用。
+  // 这不是产品失败，所以换端口重试几次，而不是把环境噪声当成断言失败。
+  let child: ChildProcess | null = null;
+  let base = '';
   let output = '';
-  child.stdout.on('data', (data) => {
-    output += data;
-  });
-  child.stderr.on('data', (data) => {
-    output += data;
-  });
-  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  try {
+  let exited = Promise.resolve();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const reservation = createServer();
+    await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+    const address = reservation.address();
+    assert(address && typeof address !== 'string');
+    base = `http://127.0.0.1:${address.port}`;
+    await new Promise<void>((resolve) => reservation.close(() => resolve()));
+    output = '';
+    const started = spawn(
+      process.execPath,
+      [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
+      {
+        env: {
+          ...process.env,
+          LOOM_URL: base,
+          LOOM_DATA_DIR: dir,
+          LOOM_QUEUE_MAX_ITEMS: '0',
+          LOOM_QUEUE_MAX_BYTES: '10000',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    child = started;
+    started.stdout.on('data', (data) => {
+      output += data;
+    });
+    started.stderr.on('data', (data) => {
+      output += data;
+    });
+    exited = new Promise<void>((resolve) => started.once('exit', () => resolve()));
     const deadline = Date.now() + 10_000;
-    while (!output.includes('Context Loom:') && Date.now() < deadline && child.exitCode === null)
+    while (!output.includes('Context Loom:') && Date.now() < deadline && started.exitCode === null)
       await new Promise((resolve) => setTimeout(resolve, 20));
+    if (output.includes('Context Loom:')) break;
+    if (!output.includes('EADDRINUSE')) break;
+    if (started.exitCode === null) started.kill('SIGTERM');
+    await exited;
+  }
+  assert(child, 'service never started');
+  try {
     assert.match(output, /Context Loom:/);
     const upstreamUrl = `http://127.0.0.1:${upstreamAddress.port}`;
     const response = await fetch(
