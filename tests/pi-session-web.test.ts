@@ -266,6 +266,35 @@ function dots(element: Element): number {
   );
 }
 
+test('home cost merges history and captured replies without double counting', async () => {
+  const view = await page('', [{ ...request, responseId: 'same', cost: null }]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      ...detail.projection,
+      path: [
+        {
+          id: 'a',
+          type: 'message',
+          cost: { amount: 0.25 },
+          data: { message: { role: 'assistant', responseId: 'same' } },
+        },
+        {
+          id: 'b',
+          type: 'message',
+          cost: { amount: 0.5 },
+          data: { message: { role: 'assistant', responseId: 'other' } },
+        },
+      ],
+    },
+  });
+  view.setSessions([{ ...piSource, updatedAt: 'changed' }]);
+  await view.poll();
+  await tick();
+  assert.match(view.el('home-overview').text(), /估算费用（美元）\$0\.7500/);
+  assert.match(view.el('home-overview').text(), /2\/2 条记录有费用/);
+});
+
 test('pure pi history is listed without manufacturing proxy requests or usage', async () => {
   const view = await page('', []);
   assert.match(view.el('sessions').text(), /session/);
@@ -681,6 +710,36 @@ test('chart bridges missing usage with a dashed line without inventing a point',
   assert.equal(bridges.length, 1);
   assert.equal(bridges[0]?.attributes.points?.split(' ').length, 2);
   assert.match(view.el('cache-chart').text(), /虚线/);
+});
+
+test('overview counts matched responses once and uses the history cost when needed', async () => {
+  const view = await page('?session=session', [{ ...request, responseId: 'same', cost: null }]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'one',
+          type: 'message',
+          cost: { amount: 0.25 },
+          data: { message: { role: 'assistant', responseId: 'same' } },
+        },
+        {
+          id: 'two',
+          type: 'message',
+          cost: { amount: 0.5 },
+          data: { message: { role: 'assistant', responseId: 'other' } },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  const text = view.el('session-overview').text();
+  assert.match(text, /估算费用（美元）/);
+  assert.match(text, /\$0\.7500/);
+  assert.match(text, /2\/2 条记录有费用/);
 });
 
 test('history and captured requests share the chart without duplicating a matched reply', async () => {

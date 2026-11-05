@@ -95,6 +95,16 @@ export class AsyncStorage {
   complete(id: string, completion: Completion): Promise<void> {
     return this.call('complete', id, completion);
   }
+  saveRequestCost(
+    ...args: Parameters<Storage['saveRequestCost']>
+  ): Promise<ReturnType<Storage['saveRequestCost']>> {
+    return this.call('saveRequestCost', ...args);
+  }
+  savePiCost(
+    ...args: Parameters<Storage['savePiCost']>
+  ): Promise<ReturnType<Storage['savePiCost']>> {
+    return this.call('savePiCost', ...args);
+  }
   list(): Promise<ReturnType<Storage['list']>> {
     return this.call('list');
   }

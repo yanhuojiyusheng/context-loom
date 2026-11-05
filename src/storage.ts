@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { snapshotCapturedReply, snapshotPiReply } from './cost.ts';
 
 export type RequestBody = Record<string, unknown>;
 export type CreateRecord = {
@@ -13,6 +14,15 @@ export type CreateRecord = {
   request: RequestBody;
   forwardedRequest?: RequestBody;
   summary?: Record<string, unknown>;
+};
+export type CostSnapshot = {
+  model: string;
+  provider: string;
+  timestamp: string;
+  priceVersion: string;
+  rates: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  amount: number;
+  period: string;
 };
 export type Completion = {
   status: 'complete' | 'error' | 'interrupted';
@@ -82,8 +92,8 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 6) throw new Error(`Unsupported database version ${version}`);
-        if (version >= 2 && version <= 5 && !memory) this.backup(path);
+        if (version > 7) throw new Error(`Unsupported database version ${version}`);
+        if (version >= 2 && version <= 6 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();
@@ -155,6 +165,22 @@ export class Storage {
           this.db.exec(
             "ALTER TABLE pi_sync_state ADD COLUMN failures TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version = 6",
           );
+        }
+        if (version < 7) {
+          this.db.exec(`
+            CREATE TABLE IF NOT EXISTS request_costs (
+              record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+              snapshot TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pi_costs (
+              source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
+              entry_id TEXT NOT NULL,
+              content_hash TEXT NOT NULL,
+              snapshot TEXT NOT NULL,
+              PRIMARY KEY(source_id, entry_id, content_hash)
+            );
+            PRAGMA user_version = 7;
+          `);
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
       });
@@ -400,7 +426,9 @@ export class Storage {
 
   complete(id: string, completion: Completion): void {
     this.transaction(() => {
-      const row = this.db.prepare('SELECT status, summary FROM records WHERE id = ?').get(id);
+      const row = this.db
+        .prepare('SELECT status, summary, created_at FROM records WHERE id = ?')
+        .get(id);
       if (row?.status !== 'in_progress') throw new Error(`Request ${id} is not in progress`);
       const response = JSON.stringify(completion.response);
       if (response === undefined) throw new TypeError('Response must be JSON serializable');
@@ -416,6 +444,15 @@ export class Storage {
           deflateSync(completion.rawResponse),
           id,
         );
+      const cost = snapshotCapturedReply(
+        completion.summary?.responseModel,
+        completion.summary?.usage,
+        String(row.created_at),
+      );
+      if (cost)
+        this.db
+          .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
+          .run(id, JSON.stringify(cost));
     });
   }
 
@@ -431,13 +468,72 @@ export class Storage {
     };
   }
 
+  /** Atomically keep the first successful estimate, even after price catalog updates. */
+  saveRequestCost(id: string, snapshot: CostSnapshot): CostSnapshot {
+    return this.transaction(() => {
+      this.db
+        .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
+        .run(id, JSON.stringify(snapshot));
+      const row = this.db.prepare('SELECT snapshot FROM request_costs WHERE record_id = ?').get(id);
+      if (!row) throw new Error('Failed to save request cost');
+      return JSON.parse(String(row.snapshot)) as CostSnapshot;
+    });
+  }
+
+  /** The content hash distinguishes entries rewritten with the same pi entry ID. */
+  savePiCost(
+    sourceId: string,
+    entryId: string,
+    contentHash: string,
+    snapshot: CostSnapshot,
+  ): CostSnapshot {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+        )
+        .run(sourceId, entryId, contentHash, JSON.stringify(snapshot));
+      const row = this.db
+        .prepare(
+          'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
+        )
+        .get(sourceId, entryId, contentHash);
+      if (!row) throw new Error('Failed to save pi cost');
+      return JSON.parse(String(row.snapshot)) as CostSnapshot;
+    });
+  }
+
   list() {
-    return this.db
-      .prepare(
-        'SELECT id, session_id, branch_id, created_at, status, error, summary FROM records ORDER BY created_at DESC, id DESC',
-      )
-      .all()
-      .map((row) => this.summary(row));
+    const rows = this.db
+      .prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
+        c.snapshot AS cost_snapshot,
+        CASE WHEN c.record_id IS NULL THEN json_extract(r.response, '$.model') END AS actual_model,
+        CASE WHEN c.record_id IS NULL THEN json_extract(r.response, '$.usage') END AS actual_usage
+        FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
+        ORDER BY r.created_at DESC, r.id DESC`)
+      .all();
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)',
+    );
+    return this.transaction(() =>
+      rows.map((row) => {
+        const item = this.summary(row);
+        let cost =
+          row.cost_snapshot == null
+            ? null
+            : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
+        if (!cost && row.actual_model != null && row.actual_usage != null) {
+          cost = snapshotCapturedReply(
+            row.actual_model,
+            JSON.parse(String(row.actual_usage)),
+            item.createdAt,
+          );
+          if (cost) insert.run(item.id, JSON.stringify(cost));
+        }
+        if (cost) item.summary.cost = cost;
+        return item;
+      }),
+    );
   }
 
   get(id: string) {
@@ -629,6 +725,9 @@ export class Storage {
       const insert = this.db.prepare(
         'INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       );
+      const insertCost = this.db.prepare(
+        'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+      );
       let previous = batch.expectedOffset - 1;
       for (const entry of batch.entries) {
         if (
@@ -650,6 +749,22 @@ export class Storage {
           entry.offset,
           raw,
         );
+        if (
+          entry.type === 'message' &&
+          entry.timestamp &&
+          entry.raw &&
+          typeof entry.raw === 'object'
+        ) {
+          const message = (entry.raw as Record<string, unknown>).message;
+          const cost = snapshotPiReply(message, entry.timestamp);
+          if (cost)
+            insertCost.run(
+              batch.sourceId,
+              entry.id,
+              createHash('sha256').update(raw).digest('hex'),
+              JSON.stringify(cost),
+            );
+        }
         previous = entry.offset;
       }
       if (
@@ -812,19 +927,43 @@ export class Storage {
   }
 
   listPiEntries(sourceId: string) {
-    return this.db
+    const rows = this.db
       .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.raw
       FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
       WHERE e.source_id = ? ORDER BY e.offset`)
-      .all(sourceId)
-      .map((row) => ({
-        id: String(row.id),
-        parentId: row.parentId as string | null,
-        type: String(row.type),
-        timestamp: row.timestamp as string | null,
-        offset: Number(row.offset),
-        raw: JSON.parse(String(row.raw)) as unknown,
-      }));
+      .all(sourceId);
+    const getCost = this.db.prepare(
+      'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
+    );
+    const insertCost = this.db.prepare(
+      'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+    );
+    return this.transaction(() =>
+      rows.map((row) => {
+        const rawText = String(row.raw);
+        const raw = JSON.parse(rawText) as unknown;
+        let cost: CostSnapshot | null = null;
+        if (row.type === 'message' && row.timestamp && raw && typeof raw === 'object') {
+          const hash = createHash('sha256').update(rawText).digest('hex');
+          const saved = getCost.get(sourceId, row.id as string, hash);
+          if (saved) {
+            cost = JSON.parse(String(saved.snapshot)) as CostSnapshot;
+          } else {
+            cost = snapshotPiReply((raw as Record<string, unknown>).message, String(row.timestamp));
+            if (cost) insertCost.run(sourceId, row.id as string, hash, JSON.stringify(cost));
+          }
+        }
+        return {
+          id: String(row.id),
+          parentId: row.parentId as string | null,
+          type: String(row.type),
+          timestamp: row.timestamp as string | null,
+          offset: Number(row.offset),
+          raw,
+          ...(cost ? { cost } : {}),
+        };
+      }),
+    );
   }
 
   hidePiSession(
@@ -956,6 +1095,7 @@ export class Storage {
         'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
       );
       for (const unit of units) cleanup.run(unit.unit_id as number);
+      this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
       this.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);

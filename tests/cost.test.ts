@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  deepSeekPeriod,
+  estimateCost,
+  makeCostSnapshot,
+  officialPrice,
+  snapshotPiReply,
+} from '../src/cost.ts';
+
+test('pi estimation uses the concrete response model and rejects incomplete usage', () => {
+  const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const response = { role: 'assistant', model: 'gateway', responseModel: 'deepseek-flash', usage };
+  assert.equal(snapshotPiReply(response, '2026-11-01T01:00:00Z')?.amount, 0.15);
+  assert.equal(snapshotPiReply({ ...response, usage: { input: 1 } }, '2026-11-01T01:00:00Z'), null);
+  assert.equal(
+    snapshotPiReply({ ...response, responseModel: 'unknown' }, '2026-11-01T01:00:00Z'),
+    null,
+  );
+});
+
+test('DeepSeek snapshots preserve discounted prices and do not guess holidays', () => {
+  const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  assert.equal(makeCostSnapshot('deepseek-flash', '2027-11-01T01:00:00Z', usage), null);
+  const peak = makeCostSnapshot('deepseek-flash', '2026-11-02T01:00:00Z', usage, false);
+  const off = makeCostSnapshot('deepseek-flash', '2026-11-01T01:00:00Z', usage);
+  assert.equal(peak?.amount, 0.3);
+  assert.equal(off?.amount, 0.15);
+  assert.equal(off?.rates.input, 0.15);
+  assert.ok(off?.priceVersion);
+});
+
+test('DeepSeek price period respects Beijing time and unknown holidays', () => {
+  assert.equal(deepSeekPeriod('2026-11-02T00:59:59Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z'), 'peak');
+  assert.equal(deepSeekPeriod('2026-10-01T02:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z'), 'unknown');
+  assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z', false), 'peak');
+  assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z', true), 'off-peak');
+  assert.equal(deepSeekPeriod('2026-11-01T02:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('bad date'), 'unknown');
+});
+
+test('official price lookup rejects unknown and ambiguous model names', () => {
+  assert.equal(officialPrice('deepseek-flash')?.provider, 'deepseek');
+  assert.equal(officialPrice('deepseek/deepseek-flash')?.model, 'deepseek-flash');
+  assert.equal(officialPrice('z-ai/glm-5.3-flash')?.provider, 'zai');
+  assert.equal(officialPrice('codex/gpt-6.1-terra')?.provider, 'openai');
+  assert.equal(officialPrice('codex/unknown-model'), null);
+  assert.equal(officialPrice('unknown-model'), null);
+});
+
+test('estimates each token category and chooses the highest applicable input tier', () => {
+  const rates = {
+    input: 1,
+    output: 5,
+    cacheRead: 0.1,
+    cacheWrite: 1.25,
+    tiers: [{ inputTokensAbove: 100, input: 2, output: 7, cacheRead: 0.2, cacheWrite: 2.5 }],
+  };
+  assert.equal(
+    estimateCost({ input: 60, output: 20, cacheRead: 30, cacheWrite: 20 }, rates),
+    0.000316,
+  );
+  assert.equal(
+    estimateCost({ input: 50, output: 10, cacheRead: 30, cacheWrite: 20 }, rates),
+    0.000128,
+  );
+});
+
+test('rejects invalid token counts and rates', () => {
+  const rates = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+  assert.equal(
+    estimateCost({ input: 1, output: 2, cacheRead: 0, cacheWrite: 1, cacheWrite1h: 2 }, rates),
+    null,
+  );
+  assert.equal(estimateCost({ input: 1, output: -1, cacheRead: 0, cacheWrite: 0 }, rates), null);
+});

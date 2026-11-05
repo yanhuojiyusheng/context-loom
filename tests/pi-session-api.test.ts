@@ -98,6 +98,44 @@ const post = (body?: unknown): RequestInit => ({
     : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
 });
 
+test('history API exposes persisted costs on the projected reply', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await storage.putPiSource({
+      id: 'cost-source',
+      sessionId: 'cost-session',
+      path: join(dir, 'cost.jsonl'),
+      root: dir,
+      identity: 'synthetic',
+      status: 'available',
+    });
+    const timestamp = '2026-11-01T01:00:00Z';
+    const raw = {
+      type: 'message',
+      id: 'reply',
+      parentId: null,
+      timestamp,
+      message: {
+        role: 'assistant',
+        model: 'gateway',
+        responseModel: 'deepseek-flash',
+        content: [],
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    };
+    await storage.commitPiBatch({
+      sourceId: 'cost-source',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'reply', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    const result = await json(base, '/api/pi/sessions/cost-source');
+    assert.equal(result.status, 200);
+    assert.equal(result.body.projection.path[0].cost.amount, 0.15);
+    assert.equal(result.body.projection.path[0].cost.model, 'deepseek-flash');
+  });
+});
+
 test('history-only sessions and selected branches remain distinct from captured requests', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await seed(storage, dir, 'source-one', 'session-one', 'one');

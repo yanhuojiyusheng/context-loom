@@ -9,6 +9,8 @@ interface Summary {
   complete: boolean;
   state?: 'in_progress' | 'complete' | 'interrupted';
   usage?: unknown;
+  cost?: { amount?: number } | null;
+  responseId?: string | null;
   sessionName?: string | null;
   firstUser?: string | null;
 }
@@ -1019,7 +1021,12 @@ async function fillUsage(items: Summary[]) {
   );
   renderChart();
 }
-function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
+function renderOverview(
+  items: Summary[],
+  stats: CacheStats[],
+  home = false,
+  costItems: Summary[] = items,
+) {
   const section = el(home ? 'home-overview' : 'session-overview');
   section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
   const grid = node('div', undefined, 'overview-grid');
@@ -1092,6 +1099,27 @@ function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
     allPairedInput > 0 ? `${((sum(allCached) / allPairedInput) * 100).toFixed(1)}%` : '未知',
     paired.length,
   );
+  {
+    const values = costItems.flatMap((item) => {
+      const amount = item.cost?.amount;
+      return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? [amount] : [];
+    });
+    const card = node('div', undefined, 'overview-metric');
+    card.append(
+      node('span', '估算费用（美元）', 'overview-label'),
+      node(
+        'strong',
+        values.length
+          ? sum(values) > 0 && sum(values) < 0.0001
+            ? '<$0.0001'
+            : `$${sum(values).toFixed(4)}`
+          : '未知',
+        'overview-value',
+      ),
+      node('small', `${values.length}/${costItems.length} 条记录有费用`, 'overview-coverage'),
+    );
+    grid.append(card);
+  }
   section.append(
     grid,
     node(
@@ -1100,19 +1128,19 @@ function renderOverview(items: Summary[], stats: CacheStats[], home = false) {
       'muted overview-hint',
     ),
   );
-}
-// One point per request, oldest first, so the plot reads left to right like the conversation grew.
-function renderChart(retry = true) {
-  const section = el('cache-chart');
-  const actual = currentRecords().reverse();
-  const actualStats = actual.map((item) =>
-    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
+  section.append(
+    node(
+      'p',
+      home
+        ? '费用按官方价格快照估算，并非实际账单；包含可见会话的当前历史分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。'
+        : '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
+      'muted overview-hint',
+    ),
   );
-  renderOverview(actual, actualStats);
-  const source = currentPiSource();
-  const historyItems =
-    source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
+}
+function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
   const matching = (item: Summary, record: Summary) => {
+    if (item.responseId && record.responseId) return item.responseId === record.responseId;
     if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)
       return false;
     const h = cacheStats(item.usage);
@@ -1144,18 +1172,34 @@ function renderChart(retry = true) {
     const candidates = historyItems.filter((item) => matching(item, record));
     const candidate = candidates[0];
     if (
-      !candidate?.model ||
+      !candidate ||
       candidates.length !== 1 ||
       actual.filter((other) => matching(candidate, other)).length !== 1
     )
       return record;
-    return { ...record, model: candidate.model };
+    return {
+      ...record,
+      ...(candidate.model ? { model: candidate.model } : {}),
+      cost: record.cost ?? candidate.cost ?? null,
+    };
   });
-  const items = [...history, ...actualForChart].sort((a, b) => {
+  return [...history, ...actualForChart].sort((a, b) => {
     const left = Date.parse(a.createdAt),
       right = Date.parse(b.createdAt);
     return Number.isFinite(left) && Number.isFinite(right) ? left - right : 0;
   });
+}
+function renderChart(retry = true) {
+  const section = el('cache-chart');
+  const actual = currentRecords().reverse();
+  const actualStats = actual.map((item) =>
+    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
+  );
+  const source = currentPiSource();
+  const historyItems =
+    source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
+  const items = mergeCostRecords(actual, historyItems);
+  renderOverview(actual, actualStats, false, items);
   const stats = items.map((item) =>
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
@@ -1788,6 +1832,8 @@ async function renderPiHistory() {
         sessionId: source.sessionId,
         createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
         ...(model ? { model } : {}),
+        ...(typeof message.responseId === 'string' ? { responseId: message.responseId } : {}),
+        ...(object(entry.cost) ? { cost: object(entry.cost) as { amount?: number } } : {}),
         complete: true,
         usage: {
           prompt_tokens: prompt,
@@ -2015,6 +2061,56 @@ async function refreshPi() {
   renderPiBar();
   if (sessionId !== null) await renderPiHistory();
 }
+const homeCosts = new Map<string, { key: string; items: Summary[] | null }>();
+let homeCostPending = 0;
+function loadHomeCosts(sources: PiSource[]): void {
+  for (const source of sources) {
+    const key = JSON.stringify(source);
+    if (homeCosts.get(source.id)?.key === key) continue;
+    homeCosts.set(source.id, { key, items: null });
+    homeCostPending++;
+    void api<PiDetail>(`/api/pi/sessions/${encodeURIComponent(source.id)}`)
+      .then((result) => {
+        if (homeCosts.get(source.id)?.key !== key) return;
+        const items: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
+          const entry = object(value),
+            data = object(entry?.data),
+            message = object(data?.message);
+          if (entry?.type !== 'message' || message?.role !== 'assistant') return [];
+          const usage = object(message.usage);
+          const input = tokenCount(usage?.input),
+            cached = tokenCount(usage?.cacheRead),
+            write = tokenCount(usage?.cacheWrite);
+          return [
+            {
+              id: String(entry.id ?? ''),
+              history: true,
+              sessionId: source.sessionId,
+              historyParentId: typeof entry.parentId === 'string' ? entry.parentId : null,
+              createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
+              complete: true,
+              ...(typeof message.responseId === 'string' ? { responseId: message.responseId } : {}),
+              ...(object(entry.cost) ? { cost: object(entry.cost) as { amount?: number } } : {}),
+              usage: {
+                prompt_tokens:
+                  input !== undefined && cached !== undefined && write !== undefined
+                    ? input + cached + write
+                    : undefined,
+                cached_tokens: cached,
+                completion_tokens: tokenCount(usage?.output),
+              },
+            },
+          ];
+        });
+        homeCosts.set(source.id, { key, items });
+      })
+      .catch(() => {})
+      .finally(() => {
+        homeCostPending--;
+        if (sessionId === null) renderList();
+      });
+  }
+}
 function renderList() {
   if (sessionId === null) {
     const sessions = new Map<string, Summary[]>();
@@ -2054,11 +2150,31 @@ function renderList() {
       })),
       ...isolated.map((source) => ({ id: source.sessionId, items: [], source })),
     ];
+    const visibleSources = piSources.filter((source) => !source.hidden);
+    loadHomeCosts(visibleSources);
+    const homeCostItems = [
+      ...rows.flatMap(({ items, source }) => {
+        const history = source ? (homeCosts.get(source.id)?.items ?? []) : [];
+        return mergeCostRecords(items, history);
+      }),
+    ];
     renderOverview(
       records,
       records.map((item) => cacheStats(item.usage)),
       true,
+      homeCostItems,
     );
+    const unavailableCosts = visibleSources.filter(
+      (source) => !homeCosts.get(source.id)?.items,
+    ).length;
+    if (unavailableCosts)
+      el('home-overview').append(
+        node(
+          'p',
+          `${homeCostPending ? '历史费用加载中' : '历史费用读取失败'}：${unavailableCosts} 个来源尚未计入。`,
+          'muted overview-hint',
+        ),
+      );
     el('session-count').textContent = `${rows.length} 个会话`;
     const list = el('sessions');
     list.replaceChildren();

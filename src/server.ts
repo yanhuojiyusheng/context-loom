@@ -642,6 +642,8 @@ export function createLoomServer({
               status: record.status,
               complete: record.response.complete,
               usage: record.response.usage,
+              responseModel: record.response.model,
+              responseId: record.response.responseId,
             },
           };
           const ticket = requestTicket.complete(completion);

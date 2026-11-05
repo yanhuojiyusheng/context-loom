@@ -26,6 +26,12 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'complete':
         result = storage.complete(args[0] as string, args[1] as Completion);
         break;
+      case 'saveRequestCost':
+        result = storage.saveRequestCost(...(args as Parameters<Storage['saveRequestCost']>));
+        break;
+      case 'savePiCost':
+        result = storage.savePiCost(...(args as Parameters<Storage['savePiCost']>));
+        break;
       case 'list':
         result = storage.list();
         break;

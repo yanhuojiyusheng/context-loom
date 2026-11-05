@@ -2,6 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decodeResponse } from '../src/protocol.ts';
 
+test('response model and ID are extracted from streaming and JSON responses', () => {
+  for (const streaming of [false, true]) {
+    const payload = JSON.stringify({ id: 'response-123', model: 'actual-model', choices: [] });
+    const result = decodeResponse(
+      streaming ? `data: ${payload}\n\ndata: [DONE]\n\n` : payload,
+      streaming,
+    );
+    assert.equal(result.responseId, 'response-123');
+    assert.equal(result.model, 'actual-model');
+  }
+});
+
 test('response usage is preserved from a final choices-empty stream event and JSON response', () => {
   const usage = {
     prompt_tokens: 100,

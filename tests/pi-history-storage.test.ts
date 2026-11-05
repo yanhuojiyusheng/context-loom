@@ -296,7 +296,7 @@ test('version 1 upgrade backs up and retains captured requests', () => {
     storage.close();
     const db = new DatabaseSync(path);
     db.exec(
-      'DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
+      'DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
     );
     db.close();
     storage = new Storage(path);
