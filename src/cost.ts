@@ -32,16 +32,23 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-// 模型名必须与厂商目录精确匹配，不用同名网关或前缀猜测价格。
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v2:clone-v2`;
+
+// 已验证的别名映射到原厂目录，其余名称仍要求精确匹配。
 export function officialPrice(
   model: string,
 ): { provider: string; model: string; version: string; rates: CostRates } | null {
   const name = model.trim().toLowerCase();
-  const canonical = name.startsWith('z-ai/')
-    ? `zai/${name.slice(5)}`
-    : name.startsWith('codex/')
-      ? `openai/${name.slice(6)}`
-      : name;
+  const canonical =
+    /^(?:(?:deepseek|workbuddy|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
+      name,
+    )
+      ? 'deepseek/deepseek-flash'
+      : name.startsWith('z-ai/')
+        ? `zai/${name.slice(5)}`
+        : name.startsWith('codex/')
+          ? `openai/${name.slice(6)}`
+          : name;
   const candidates = Object.entries(catalog.providers).flatMap(([provider, models]) =>
     Object.entries(models)
       .filter(

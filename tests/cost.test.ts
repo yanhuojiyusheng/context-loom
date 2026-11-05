@@ -50,6 +50,49 @@ test('official price lookup rejects unknown and ambiguous model names', () => {
   assert.equal(officialPrice('unknown-model'), null);
 });
 
+test('DeepSeek V4.1 Flash variants use DeepSeek official Flash pricing', () => {
+  const aliases = [
+    'deepseek/deepseek-v4.1-flash-1017',
+    'commandcode/deepseek/deepseek-v4.1-flash',
+    'deepseek/deepseek-v4.1-flash-1017-cm',
+    'workbuddy/deepseek-v4.1-flash',
+    'deepseek-v4.1-flash',
+  ];
+  const canonical = officialPrice('deepseek/deepseek-flash');
+  assert.ok(canonical);
+  for (const alias of aliases) {
+    assert.deepEqual(officialPrice(alias), canonical, alias);
+    assert.equal(
+      makeCostSnapshot(alias, '2026-11-02T01:00:00Z', {
+        input: 1_000_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })?.amount,
+      0.3,
+    );
+    assert.equal(
+      makeCostSnapshot(alias, '2026-11-01T01:00:00Z', {
+        input: 1_000_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })?.amount,
+      0.15,
+    );
+  }
+  for (const alias of [
+    'group/sol',
+    'evil-deepseek-v4.1-flash',
+    'deepseek-v4.1-flash-pro',
+    'deepseek-v4.1-flash-9999',
+    'other/deepseek-v4.1-flash',
+    'deepseek/deepseek-v4.1-flash-1017-cm-extra',
+  ])
+    assert.equal(officialPrice(alias), null, alias);
+  assert.equal(officialPrice('mistral/deepseek-v4-1-flash-1017')?.provider, 'mistral');
+});
+
 test('estimates each token category and chooses the highest applicable input tier', () => {
   const rates = {
     input: 1,
