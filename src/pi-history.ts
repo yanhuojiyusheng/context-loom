@@ -87,6 +87,11 @@ export class PiHistoryParser {
     this.line = line;
   }
 
+  /** Number of complete lines consumed at the current checkpoint. */
+  get lineNumber(): number {
+    return this.line;
+  }
+
   /** Bytes through the last complete, valid line. */
   get offset(): number {
     return this.committedBytes;

@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { snapshotCapturedReply, snapshotPiReply } from './cost.ts';
+import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 
 export type RequestBody = Record<string, unknown>;
 export type CreateRecord = {
@@ -47,7 +48,13 @@ export type PiEntry = {
   offset: number;
   raw: unknown;
 };
-export type PiCheckpoint = { hash: string; header?: Record<string, unknown> };
+export type PiCheckpoint = {
+  hash: string;
+  header?: Record<string, unknown>;
+  line?: number;
+  segments?: IntegritySegment[];
+  segmentFingerprint?: string;
+};
 export type PiGeneration = {
   generation: number;
   offset: number;
@@ -604,7 +611,15 @@ export class Storage {
     });
   }
 
-  // 列表既要给同步用，也要给网页显示标题与用量：名字取最后一条 session_info，
+  // 扫描只需要来源身份，避免读取和汇总全部历史消息。
+  listPiSourceRefs() {
+    return this.db
+      .prepare(`SELECT id, session_id AS sessionId, path, root, identity, status,
+      active_generation AS activeGeneration FROM pi_sources ORDER BY id`)
+      .all();
+  }
+
+  // 网页显示标题与用量：名字取最后一条 session_info，
   // 标题退回首条用户文本（与 pi 的会话名规则一致），用量只汇总 assistant 消息自带的 usage。
   listPiSources() {
     const cacheEligible = `json_extract(e.raw, '$.message.role') = 'assistant' AND
@@ -772,6 +787,13 @@ export class Storage {
         (typeof batch.checkpoint.hash !== 'string' || !batch.checkpoint.hash)
       )
         throw new Error('Invalid pi checkpoint');
+      if (
+        batch.checkpoint?.segmentFingerprint !== undefined &&
+        (!batch.checkpoint.segments ||
+          segmentFingerprint(batch.checkpoint.segments, batch.offset) !==
+            batch.checkpoint.segmentFingerprint)
+      )
+        throw new Error('Invalid pi segment fingerprint');
       this.db
         .prepare(
           'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',

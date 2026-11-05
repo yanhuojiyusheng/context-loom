@@ -644,7 +644,7 @@ test('hide rejects a source whose identity changes during its scan', async () =>
     storage.listPiSources = async () => {
       const sources = await list();
       calls++;
-      return calls >= 3
+      return calls >= 2
         ? sources.map((source) => ({ ...source, identity: 'replacement' }))
         : sources;
     };

@@ -47,6 +47,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'putPiSource':
         result = storage.putPiSource(...(args as Parameters<Storage['putPiSource']>));
         break;
+      case 'listPiSourceRefs':
+        result = storage.listPiSourceRefs();
+        break;
       case 'listPiSources':
         result = storage.listPiSources(...(args as Parameters<Storage['listPiSources']>));
         break;

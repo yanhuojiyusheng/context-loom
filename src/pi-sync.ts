@@ -5,6 +5,13 @@ import { isAbsolute, join, relative } from 'node:path';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import type { AsyncStorage } from './async-storage.ts';
 import { PiHistoryParser, type PiRecord } from './pi-history.ts';
+import {
+  appendSegment,
+  hashSegment,
+  type IntegritySegment,
+  segmentFingerprint,
+  verifySegments,
+} from './pi-integrity.ts';
 import type { PiEntry, PiSyncState } from './storage.ts';
 
 type Snapshot = {
@@ -17,9 +24,12 @@ type Snapshot = {
   hash: string;
   /** Bytes through the last complete line; the tail is left for the next scan. */
   offset: number;
+  line: number;
   size: number;
   prefixHash: string | undefined;
   fullHash: string | undefined;
+  segments?: IntegritySegment[];
+  segmentsValid?: boolean;
 };
 type Job = {
   path: string;
@@ -28,6 +38,11 @@ type Job = {
   metadataOnly?: boolean;
   batchEntries?: number;
   resumeOffset?: number;
+  /** Persisted line count at resumeOffset, used only with a verified checkpoint. */
+  resumeLine?: number;
+  /** Caller must have verified this checkpoint and file identity within its allowed window. */
+  fastCheckpoint?: { segments: IntegritySegment[]; fingerprint: string };
+  verifyCheckpoint?: { segments: IntegritySegment[]; offset: number };
   /** Header from discovery; resumed candidates are activated only after their full hash matches. */
   header?: PiRecord;
   prefixLength?: number;
@@ -38,6 +53,22 @@ type EntryBatch = { entries: PiEntry[]; offset: number };
 const identity = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`;
 const digestOf = (hash: ReturnType<typeof createHash>) => hash.digest('hex');
 const readChunk = 1024 * 1024;
+const fullVerificationInterval = 24 * 60 * 60 * 1000;
+
+export function canReuseVerifiedFile(
+  saved: { identity: string; size: number; mtimeMs: number; ctimeMs: number; checkedAt: number },
+  current: { identity: string; size: number; mtimeMs: number; ctimeMs: number },
+  now: number,
+): boolean {
+  return (
+    now >= saved.checkedAt &&
+    now - saved.checkedAt < fullVerificationInterval &&
+    saved.identity === current.identity &&
+    saved.size === current.size &&
+    saved.mtimeMs === current.mtimeMs &&
+    saved.ctimeMs === current.ctimeMs
+  );
+}
 // These two flags do not exist on every platform (Windows has neither), and a missing
 // constant is `undefined`, which a bitwise OR silently turns into 0 — a plain open.
 const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -130,17 +161,31 @@ async function snapshot(
     const resumeOffset = job.resumeOffset ?? 0;
     if (!Number.isSafeInteger(resumeOffset) || resumeOffset < 0 || resumeOffset > size)
       throw new Error('Invalid resume offset');
+    if (
+      job.fastCheckpoint &&
+      (resumeOffset === 0 ||
+        job.prefixLength !== undefined ||
+        job.resumeLine === undefined ||
+        (job.header?.version !== 2 && job.header?.version !== 3) ||
+        segmentFingerprint(job.fastCheckpoint.segments, resumeOffset) !==
+          job.fastCheckpoint.fingerprint)
+    )
+      throw new Error('Invalid fast checkpoint');
     if (resumeOffset > 0 && (job.header?.version === 2 || job.header?.version === 3)) {
-      let line = 0;
+      const savedLine = job.resumeLine;
+      if (savedLine !== undefined && (!Number.isSafeInteger(savedLine) || savedLine < 1))
+        throw new Error('Invalid resume line');
+      let line = savedLine ?? 0;
       let lastByte: number | undefined;
-      // Count line numbers with bounded memory. Prefix JSON and its IDs stay in storage;
-      // the complete-file hash below still validates the resumed candidate before activation.
-      await digestRange(handle, resumeOffset, (chunk) => {
-        readHash.update(chunk);
-        for (const byte of chunk) if (byte === 10) line++;
-        lastByte = chunk.at(-1);
-      });
-      if (lastByte !== 10) throw new Error('Resume offset is not a complete-line boundary');
+      if (!job.fastCheckpoint) {
+        // Old checkpoints lack a line count, so count while hashing their prefix.
+        await digestRange(handle, resumeOffset, (chunk) => {
+          readHash.update(chunk);
+          if (savedLine === undefined) for (const byte of chunk) if (byte === 10) line++;
+          lastByte = chunk.at(-1);
+        });
+        if (lastByte !== 10) throw new Error('Resume offset is not a complete-line boundary');
+      }
       parser = new PiHistoryParser(
         { header: job.header, offset: resumeOffset, line },
         { rawOnly: true },
@@ -193,8 +238,20 @@ async function snapshot(
     // One verification pass detects a same-size rewrite that stat cannot see. Everything
     // else reuses the digest of the bytes already read, so a scan is not a 4-pass read.
     const whole = digestOf(readHash);
-    if ((await digestRange(handle, size)) !== whole) throw new Error('File changed during read');
-    const hash = parser.offset === size ? whole : await digestRange(handle, parser.offset);
+    let segments: IntegritySegment[] | undefined;
+    let hash: string;
+    if (job.fastCheckpoint) {
+      segments = await appendSegment(handle, job.fastCheckpoint.segments, parser.offset);
+      if (
+        size > resumeOffset &&
+        (await hashSegment(handle, resumeOffset, size - resumeOffset)).hash !== whole
+      )
+        throw new Error('File changed during read');
+      hash = `segments:${segmentFingerprint(segments, parser.offset)}`;
+    } else {
+      if ((await digestRange(handle, size)) !== whole) throw new Error('File changed during read');
+      hash = parser.offset === size ? whole : await digestRange(handle, parser.offset);
+    }
     if (job.prefixLength !== undefined && job.prefixLength > size)
       throw new Error('File truncated before watermark');
     const prefixHash =
@@ -204,6 +261,9 @@ async function snapshot(
           ? whole
           : await digestRange(handle, job.prefixLength);
     const fullHash = job.prefixLength === undefined ? undefined : whole;
+    const segmentsValid = job.verifyCheckpoint
+      ? await verifySegments(handle, job.verifyCheckpoint.segments, job.verifyCheckpoint.offset)
+      : undefined;
     const after = await handle.stat();
     const sessionId = parser.sessionId;
     const header = parser.finish().header;
@@ -224,9 +284,12 @@ async function snapshot(
       identity: identity(after),
       hash,
       offset: parser.offset,
+      line: parser.lineNumber,
       size,
       prefixHash,
       fullHash,
+      ...(segments ? { segments } : {}),
+      ...(segmentsValid !== undefined ? { segmentsValid } : {}),
     };
   } finally {
     await handle.close();
@@ -382,7 +445,7 @@ function readSnapshot(
 type Store = Pick<
   AsyncStorage,
   | 'bindPiRoot'
-  | 'listPiSources'
+  | 'listPiSourceRefs'
   | 'listPiGenerations'
   | 'putPiSource'
   | 'beginPiGeneration'
@@ -416,11 +479,23 @@ export class PiSync {
   private readonly batchEntries: number;
   private readonly maxFiles: number;
   private readonly committed = new Map<string, { hash: string; path: string; root: string }>();
+  private readonly verifiedFiles = new Map<
+    string,
+    {
+      root: string;
+      snapshot: Snapshot;
+      identity: string;
+      size: number;
+      mtimeMs: number;
+      ctimeMs: number;
+      checkedAt: number;
+    }
+  >();
   constructor(storage: Store, options: PiSyncOptions) {
     this.storage = storage;
     this.options = options;
     this.maxFileBytes = options.maxFileBytes ?? 256 * 1024 * 1024;
-    this.batchEntries = options.batchEntries ?? 64;
+    this.batchEntries = options.batchEntries ?? 256;
     this.maxFiles = options.maxFiles ?? 10000;
     if (
       ![this.maxFileBytes, this.batchEntries, this.maxFiles, options.intervalMs ?? 30000].every(
@@ -470,7 +545,7 @@ export class PiSync {
   /** Call only while scans are stopped and the session is already hidden. */
   async establishHideBaseline(sourceId: string): Promise<boolean> {
     try {
-      const sources = await this.storage.listPiSources();
+      const sources = await this.storage.listPiSourceRefs();
       const source = sources.find((item) => item.id === sourceId);
       if (
         !source ||
@@ -486,11 +561,18 @@ export class PiSync {
         maxBytes: this.maxFileBytes,
         metadataOnly: true,
         prefixLength: active.offset,
+        ...(active.checkpoint.hash.startsWith('segments:') && active.checkpoint.segments
+          ? { verifyCheckpoint: { segments: active.checkpoint.segments, offset: active.offset } }
+          : {}),
       });
       if (
         snapshot.sessionId !== source.sessionId ||
         snapshot.identity !== source.identity ||
-        snapshot.prefixHash !== active.checkpoint.hash ||
+        (active.checkpoint.hash.startsWith('segments:')
+          ? snapshot.segmentsValid !== true ||
+            `segments:${segmentFingerprint(active.checkpoint.segments ?? [], active.offset)}` !==
+              active.checkpoint.hash
+          : snapshot.prefixHash !== active.checkpoint.hash) ||
         !snapshot.fullHash
       )
         return false;
@@ -531,12 +613,28 @@ export class PiSync {
       root: string;
       configured: string;
       snapshot: Snapshot;
+      fast?: {
+        segments: IntegritySegment[];
+        fingerprint: string;
+        offset: number;
+        line: number;
+        hash: string;
+      };
     }[] = [];
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
     let discovered = 0;
     try {
-      const previousSources = await this.storage.listPiSources();
+      const previousSources = await this.storage.listPiSourceRefs();
+      const hiddenSessions = new Set(
+        (await this.storage.listHiddenPiSessions()).map((item) => item.sessionId),
+      );
+      const previousByPath = new Map<string, (typeof previousSources)[number]>();
+      for (const source of previousSources) {
+        const key = JSON.stringify([source.root, source.path]);
+        if (source.status !== 'cleaned' && !previousByPath.has(key))
+          previousByPath.set(key, source);
+      }
       for (const configured of this.options.roots) {
         if (this.stopped) break;
         if (retry && !retry.some((item) => item.root === configured)) continue;
@@ -555,9 +653,7 @@ export class PiSync {
               continue;
             if (++discovered > this.maxFiles) throw new Error('File limit');
             try {
-              const previous = previousSources.find(
-                (item) => item.path === path && item.root === root && item.status !== 'cleaned',
-              );
+              const previous = previousByPath.get(JSON.stringify([root, path]));
               const active = previous
                 ? (await this.storage.listPiGenerations(String(previous.id))).find(
                     (item) => item.active,
@@ -567,13 +663,78 @@ export class PiSync {
                 active?.checkpoint?.header?.version === 2 ||
                 active?.checkpoint?.header?.version === 3;
               const job = { path, root, maxBytes: this.maxFileBytes, metadataOnly: true };
-              let value: Snapshot | undefined;
-              if (modern && active) {
+              const before = await lstat(path);
+              if (
+                !before.isFile() ||
+                before.size > this.maxFileBytes ||
+                !isInsideSyncRoot(root, await realpath(path))
+              )
+                throw new Error('File exceeds limit or is outside sync root');
+              const signature = {
+                identity: identity(before),
+                size: before.size,
+                mtimeMs: before.mtimeMs,
+                ctimeMs: before.ctimeMs,
+              };
+              const verified = this.verifiedFiles.get(path);
+              const committed = previous && this.committed.get(String(previous.id));
+              let value: Snapshot | undefined =
+                verified &&
+                verified.root === root &&
+                committed?.hash === verified.snapshot.hash &&
+                canReuseVerifiedFile(verified, signature, Date.now())
+                  ? verified.snapshot
+                  : undefined;
+              let fast: (typeof candidates)[number]['fast'];
+              if (
+                !value &&
+                modern &&
+                active?.checkpoint &&
+                previous &&
+                verified &&
+                !hiddenSessions.has(previous.sessionId) &&
+                verified.root === root &&
+                verified.identity === signature.identity &&
+                signature.size > verified.size &&
+                Date.now() >= verified.checkedAt &&
+                Date.now() - verified.checkedAt < fullVerificationInterval &&
+                committed?.hash === verified.snapshot.hash &&
+                active.checkpoint.hash === committed.hash &&
+                active.offset === verified.snapshot.offset &&
+                active.checkpoint.line !== undefined &&
+                active.checkpoint.segments &&
+                active.checkpoint.segments.length < 512 &&
+                active.checkpoint.segmentFingerprint
+              ) {
+                fast = {
+                  segments: active.checkpoint.segments,
+                  fingerprint: active.checkpoint.segmentFingerprint,
+                  offset: active.offset,
+                  line: active.checkpoint.line,
+                  hash: active.checkpoint.hash,
+                };
+                try {
+                  value = await read({
+                    ...job,
+                    header: active.checkpoint.header!,
+                    resumeOffset: fast.offset,
+                    resumeLine: fast.line,
+                    fastCheckpoint: { segments: fast.segments, fingerprint: fast.fingerprint },
+                  });
+                  value.prefixHash = fast.hash;
+                } catch {
+                  fast = undefined;
+                }
+              }
+              if (!value && modern && active) {
                 try {
                   const resumed = await read({
                     ...job,
                     header: active.checkpoint!.header!,
                     resumeOffset: active.offset,
+                    ...(active.checkpoint?.line !== undefined
+                      ? { resumeLine: active.checkpoint.line }
+                      : {}),
                     prefixLength: active.offset,
                   });
                   if (
@@ -585,13 +746,37 @@ export class PiSync {
                   // A rewrite or truncation needs a fresh candidate, never a reused prefix.
                 }
               }
-              value ??= await read(job);
+              if (!value) {
+                value = await read(job);
+              }
+              if (value !== verified?.snapshot) {
+                const after = await lstat(path);
+                const end = {
+                  identity: identity(after),
+                  size: after.size,
+                  mtimeMs: after.mtimeMs,
+                  ctimeMs: after.ctimeMs,
+                };
+                if (
+                  !after.isFile() ||
+                  !canReuseVerifiedFile({ ...signature, checkedAt: Date.now() }, end, Date.now()) ||
+                  value.identity !== end.identity
+                )
+                  throw new Error('File changed during scan');
+                this.verifiedFiles.set(path, {
+                  ...signature,
+                  root,
+                  snapshot: value,
+                  checkedAt: fast ? verified!.checkedAt : Date.now(),
+                });
+              }
               if (!seen.has(value.identity)) {
                 seen.add(value.identity);
                 candidates.push({
                   path,
                   root,
                   configured,
+                  ...(fast ? { fast } : {}),
                   snapshot: {
                     sessionId: value.sessionId,
                     header: value.header,
@@ -600,6 +785,7 @@ export class PiSync {
                     identity: value.identity,
                     hash: value.hash,
                     offset: value.offset,
+                    line: value.line,
                     size: value.size,
                     prefixHash: value.prefixHash,
                     fullHash: value.fullHash,
@@ -625,7 +811,7 @@ export class PiSync {
           fail(configured);
         }
       }
-      const sources = await this.storage.listPiSources();
+      const sources = await this.storage.listPiSourceRefs();
       if (!this.stopped) {
         for (const source of sources) {
           if (
@@ -720,12 +906,14 @@ export class PiSync {
             state.completed++;
             continue;
           }
-          const resumed = generations.findLast(
-            (item) =>
-              !item.active &&
-              item.checkpoint?.hash === metadata.hash &&
-              item.offset <= metadata.offset,
-          );
+          const resumed = candidate.fast
+            ? undefined
+            : generations.findLast(
+                (item) =>
+                  !item.active &&
+                  item.checkpoint?.hash === metadata.hash &&
+                  item.offset <= metadata.offset,
+              );
           const active = generations.find((item) => item.active);
           const reusePrefix = !metadata.legacy && active?.checkpoint?.hash === metadata.prefixHash;
           generation = resumed?.generation ?? (await this.storage.beginPiGeneration(id));
@@ -751,6 +939,17 @@ export class PiSync {
               maxBytes: this.maxFileBytes,
               batchEntries: this.batchEntries,
               resumeOffset: offset,
+              ...(candidate.fast && offset === candidate.fast.offset
+                ? {
+                    fastCheckpoint: {
+                      segments: candidate.fast.segments,
+                      fingerprint: candidate.fast.fingerprint,
+                    },
+                  }
+                : {}),
+              ...(reusePrefix && active?.offset === offset && active.checkpoint?.line !== undefined
+                ? { resumeLine: active.checkpoint.line }
+                : {}),
               header: metadata.header,
               limitBytes: metadata.size,
             },
@@ -787,6 +986,8 @@ export class PiSync {
           const hidden = (await this.storage.listHiddenPiSessions()).find(
             (item) => item.sourceId === id && item.sessionId === metadata.sessionId,
           );
+          if (candidate.fast && hidden)
+            throw new Error('Hidden session requires full verification');
           const baselineOffset = Number(hidden?.baselineOffset);
           const canVerifyBaseline =
             !metadata.legacy &&
@@ -803,7 +1004,19 @@ export class PiSync {
             maxBytes: this.maxFileBytes,
             metadataOnly: true,
             limitBytes: value.size,
-            ...(!metadata.legacy ? { header: metadata.header, resumeOffset: value.offset } : {}),
+            ...(candidate.fast
+              ? {
+                  header: metadata.header,
+                  resumeOffset: candidate.fast.offset,
+                  resumeLine: candidate.fast.line,
+                  fastCheckpoint: {
+                    segments: candidate.fast.segments,
+                    fingerprint: candidate.fast.fingerprint,
+                  },
+                }
+              : !metadata.legacy
+                ? { header: metadata.header, resumeOffset: value.offset, resumeLine: value.line }
+                : {}),
             ...(canVerifyBaseline ? { prefixLength: baselineOffset } : {}),
           });
           if (check.identity !== value.identity || check.hash !== value.hash)
@@ -819,6 +1032,25 @@ export class PiSync {
                 }
               : undefined;
           if (this.stopped) break;
+          if (value.offset > 0) {
+            const segments = value.segments ?? [
+              { offset: 0, length: value.offset, hash: value.hash },
+            ];
+            await this.storage.commitPiBatch({
+              sourceId: id,
+              generation,
+              expectedOffset: value.offset,
+              offset: value.offset,
+              entries: [],
+              checkpoint: {
+                hash: value.hash,
+                header: metadata.header,
+                line: value.line,
+                segments,
+                segmentFingerprint: segmentFingerprint(segments, value.offset),
+              },
+            });
+          }
           await this.storage.activatePiGeneration(id, generation, proof);
           generation = undefined;
           while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))

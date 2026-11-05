@@ -1,11 +1,131 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { appendFile, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { isInsideSyncRoot, PiSync } from '../src/pi-sync.ts';
+import { segmentFingerprint } from '../src/pi-integrity.ts';
+import { canReuseVerifiedFile, isInsideSyncRoot, PiSync } from '../src/pi-sync.ts';
+
+test('verified metadata can be reused only within 24 hours without changes', () => {
+  const saved = { identity: '1:2', size: 100, mtimeMs: 20, ctimeMs: 30, checkedAt: 1000 };
+  assert.equal(canReuseVerifiedFile(saved, saved, 1000 + 24 * 60 * 60 * 1000 - 1), true);
+  assert.equal(canReuseVerifiedFile(saved, saved, 1000 + 24 * 60 * 60 * 1000), false);
+  assert.equal(canReuseVerifiedFile(saved, saved, 999), false);
+  for (const changed of [{ identity: '1:3' }, { size: 101 }, { mtimeMs: 21 }, { ctimeMs: 31 }])
+    assert.equal(canReuseVerifiedFile(saved, { ...saved, ...changed }, 2000), false);
+});
+
+test('repeated appends persist segmented checkpoints', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-fast-sync-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const sourceId = String((await store.listPiSourceRefs())[0]!.id);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    let current = (await store.listPiGenerations(sourceId)).find((item) => item.active)!;
+    assert.equal(current.checkpoint?.segments?.length, 2);
+    assert.match(current.checkpoint!.hash, /^segments:/);
+    await appendFile(file, entry('c', 'b'));
+    await sync.scan();
+    current = (await store.listPiGenerations(sourceId)).find((item) => item.active)!;
+    assert.equal(current.checkpoint?.segments?.length, 3);
+    assert.deepEqual(
+      (await store.listPiEntries(sourceId)).map((item) => item.id),
+      ['a', 'b', 'c'],
+    );
+    await store.hidePiSession('s');
+    assert.equal(await sync.establishHideBaseline(sourceId), true);
+    await appendFile(file, entry('d', 'c'));
+    await sync.scan();
+    assert.equal((await store.listHiddenPiSessions()).length, 0);
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('full verification after 24 hours detects rewritten prefixes after fast appends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-periodic-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  const originalNow = Date.now;
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    assert.match(
+      (await store.listPiGenerations(id)).find((item) => item.active)!.checkpoint!.hash,
+      /^segments:/,
+    );
+    await writeFile(file, header('s') + entry('x') + entry('b', 'x') + entry('c', 'b'));
+    Date.now = () => originalNow() + 25 * 60 * 60 * 1000;
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['x', 'b', 'c'],
+    );
+    assert.doesNotMatch(
+      (await store.listPiGenerations(id)).find((item) => item.active)!.checkpoint!.hash,
+      /^segments:/,
+    );
+  } finally {
+    Date.now = originalNow;
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('restart fully verifies a previously segmented checkpoint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-restart-segment-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  let sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    assert.match(
+      (await store.listPiGenerations(id)).find((item) => item.active)!.checkpoint!.hash,
+      /^segments:/,
+    );
+    await sync.stop();
+    await writeFile(file, header('s') + entry('x') + entry('b', 'x'));
+    sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['x', 'b'],
+    );
+    assert.doesNotMatch(
+      (await store.listPiGenerations(id)).find((item) => item.active)!.checkpoint!.hash,
+      /^segments:/,
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 const header = (id: string) => JSON.stringify({ type: 'session', id, version: 3 }) + '\n';
 const entry = (id: string, parentId: string | null = null) =>
@@ -17,25 +137,28 @@ async function snapshotInWorker(job: Record<string, unknown>) {
   });
   const entries: { id: string; offset: number }[] = [];
   try {
-    const value = await new Promise<{ parsedBytes: number; offset: number; hash: string }>(
-      (resolve, reject) => {
-        let done = false;
-        worker.on('message', (message) => {
-          if (message.batch) {
-            entries.push(...message.batch.entries);
-            worker.postMessage('continue');
-          } else {
-            done = true;
-            if (message.value) resolve(message.value);
-            else reject(new Error(message.detail ?? message.error));
-          }
-        });
-        worker.once('error', reject);
-        worker.once('exit', () => {
-          if (!done) reject(new Error('Snapshot exited without a result'));
-        });
-      },
-    );
+    const value = await new Promise<{
+      parsedBytes: number;
+      offset: number;
+      hash: string;
+      segments?: { offset: number; length: number; hash: string }[];
+    }>((resolve, reject) => {
+      let done = false;
+      worker.on('message', (message) => {
+        if (message.batch) {
+          entries.push(...message.batch.entries);
+          worker.postMessage('continue');
+        } else {
+          done = true;
+          if (message.value) resolve(message.value);
+          else reject(new Error(message.detail ?? message.error));
+        }
+      });
+      worker.once('error', reject);
+      worker.once('exit', () => {
+        if (!done) reject(new Error('Snapshot exited without a result'));
+      });
+    });
     return { ...value, entries };
   } finally {
     await worker.terminate();
@@ -71,6 +194,56 @@ for (const version of [2, 3])
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+test('snapshot fast resume returns segmented proof for complete appended lines', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-fast-'));
+  const file = join(dir, 'session.jsonl');
+  const sessionHeader = { type: 'session', id: 's', version: 3 };
+  const prefix = header('s') + entry('old');
+  const suffix = entry('new', 'old');
+  const segments = [
+    {
+      offset: 0,
+      length: Buffer.byteLength(prefix),
+      hash: createHash('sha256').update(prefix).digest('hex'),
+    },
+  ];
+  try {
+    await writeFile(file, prefix + suffix + '{"type":');
+    const result = await snapshotInWorker({
+      path: file,
+      root: dir,
+      header: sessionHeader,
+      resumeOffset: Buffer.byteLength(prefix),
+      resumeLine: 2,
+      fastCheckpoint: {
+        segments,
+        fingerprint: segmentFingerprint(segments, Buffer.byteLength(prefix)),
+      },
+    });
+    assert.equal(result.parsedBytes, Buffer.byteLength(suffix + '{"type":'));
+    assert.equal(result.offset, Buffer.byteLength(prefix + suffix));
+    assert.deepEqual(
+      result.entries.map((item) => item.id),
+      ['new'],
+    );
+    assert.equal(result.segments?.length, 2);
+    assert.equal(result.hash, `segments:${segmentFingerprint(result.segments!, result.offset)}`);
+    await assert.rejects(
+      snapshotInWorker({
+        path: file,
+        root: dir,
+        header: sessionHeader,
+        resumeOffset: Buffer.byteLength(prefix),
+        resumeLine: 2,
+        fastCheckpoint: { segments, fingerprint: 'bad' },
+      }),
+      /Invalid fast checkpoint/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('snapshot rejects a checkpoint inside a line and retains legacy full parsing', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-pi-resume-'));
@@ -195,6 +368,12 @@ test('isolated sync imports, retries partial lines and safely replaces rewritten
     let sources = await store.listPiSources();
     assert.equal(sources.length, 1);
     const id = String(sources[0]!.id);
+    const active = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(active?.checkpoint);
+    assert.equal(active.checkpoint.line, 2);
+    assert.deepEqual(active.checkpoint.segments, [
+      { offset: 0, length: active.offset, hash: active.checkpoint.hash },
+    ]);
     assert.deepEqual(
       (await store.listPiEntries(id)).map((e) => e.id),
       ['a'],
@@ -241,9 +420,19 @@ test('append import reuses persisted entries after restart and rejects duplicate
     await writeFile(file, old);
     await sync.scan();
     const sourceId = String((await store.listPiSources())[0]!.id);
+    const checkpointBeforeRestart = (await store.listPiGenerations(sourceId)).find(
+      (item) => item.active,
+    )?.checkpoint;
+    const beforeRestart = checkpointBeforeRestart?.segments;
+    assert.equal(checkpointBeforeRestart?.line, 6);
+    assert.equal(beforeRestart?.[0]?.length, Buffer.byteLength(old));
     await sync.stop();
     await store.close();
     store = new AsyncStorage(db);
+    assert.deepEqual(
+      (await store.listPiGenerations(sourceId)).find((item) => item.active)?.checkpoint,
+      checkpointBeforeRestart,
+    );
     const parsedIds: string[] = [];
     const commit = store.commitPiBatch.bind(store);
     store.commitPiBatch = async (batch) => {
@@ -254,6 +443,10 @@ test('append import reuses persisted entries after restart and rejects duplicate
     await appendFile(file, entry('new', 'old-4'));
     await sync.scan();
     assert.deepEqual(parsedIds, ['new']);
+    assert.equal(
+      (await store.listPiGenerations(sourceId)).find((item) => item.active)?.checkpoint?.line,
+      7,
+    );
     assert.deepEqual(
       (await store.listPiEntries(sourceId)).map((item) => item.id),
       ['old-0', 'old-1', 'old-2', 'old-3', 'old-4', 'new'],
@@ -269,6 +462,46 @@ test('append import reuses persisted entries after restart and rejects duplicate
     assert.deepEqual(
       (await store.listPiEntries(sourceId)).map((item) => item.id),
       ['replacement'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy checkpoints without a line count can resume and acquire one', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-old-checkpoint-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + '\n' + entry('a'));
+    await sync.scan();
+    const id = String((await store.listPiSources())[0]!.id);
+    const active = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(active?.checkpoint);
+    const { line: _line, ...oldCheckpoint } = active.checkpoint;
+    await store.commitPiBatch({
+      sourceId: id,
+      generation: active.generation,
+      expectedOffset: active.offset,
+      offset: active.offset,
+      entries: [],
+      checkpoint: oldCheckpoint,
+    });
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.equal(
+      (await store.listPiGenerations(id)).find((item) => item.active)?.checkpoint?.line,
+      4,
+    );
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b'],
     );
   } finally {
     await sync.stop();

@@ -122,6 +122,9 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['putPiSource']>> {
     return this.call('putPiSource', ...args);
   }
+  listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
+    return this.call('listPiSourceRefs');
+  }
   listPiSources(
     ...args: Parameters<Storage['listPiSources']>
   ): Promise<ReturnType<Storage['listPiSources']>> {
