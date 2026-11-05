@@ -45,10 +45,6 @@ header span {
 #session-page[hidden] {
   display: none;
 }
-.home {
-  max-width: 1100px;
-  margin: 0 auto;
-}
 .session-table-wrap {
   margin-top: 24px;
   overflow-x: auto;
