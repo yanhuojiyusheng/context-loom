@@ -159,6 +159,7 @@ async function page(search = '', records: unknown[] = [request]) {
   };
   let sessions = [piSource];
   let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
+  let syncPostFails = false;
   let projection = detail;
   let costTotals: {
     amount: number;
@@ -221,7 +222,10 @@ async function page(search = '', records: unknown[] = [request]) {
         });
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
       if (path === '/api/pi/sync' && method === 'GET') return Response.json(sync);
-      if (path === '/api/pi/sync' && method === 'POST') return Response.json({});
+      if (path === '/api/pi/sync' && method === 'POST') {
+        if (syncPostFails) throw new Error('无法发起同步');
+        return Response.json({});
+      }
       if (path.startsWith(`/api/pi/sessions/${encodeURIComponent(piSource.id)}`)) {
         if (method === 'POST') {
           if (path.endsWith('/delete-missing')) {
@@ -263,6 +267,9 @@ async function page(search = '', records: unknown[] = [request]) {
     },
     setSync: (next: typeof sync) => {
       sync = next;
+    },
+    setSyncPostFails: (next: boolean) => {
+      syncPostFails = next;
     },
     setCostTotals: (next: typeof costTotals) => {
       costTotals = next;
@@ -1077,23 +1084,38 @@ test('branch selection requests the encoded source and displays only the selecte
   assert.doesNotMatch(text, /历史分支 B/);
 });
 
-test('manual sync and retry send the requested mode', async () => {
+test('manual sync sends all mode and reports failures until resolved', async () => {
   const view = await page();
   const buttons = descendants(view.elements.values()).filter(
     (element) => element.tagName === 'button',
   );
   const sync = buttons.find((button) => /立即同步/.test(button.text()));
-  const retry = buttons.find((button) => /重试/.test(button.text()));
   assert(sync?.listeners.click, 'sync button is missing');
-  assert(retry?.listeners.click, 'retry button is missing');
+  assert(!buttons.some((button) => /重试/.test(button.text())));
+  assert.equal(view.el('pi-hidden-sessions').hidden, true);
+  assert.equal(view.el('pi-sync-error').hidden, true);
+  view.setSyncPostFails(true);
   sync.listeners.click();
   await tick();
-  retry.listeners.click();
+  assert.match(view.el('pi-sync-error').text(), /无法发起同步/);
+  await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, false);
+  view.setSyncPostFails(false);
+  sync.listeners.click();
   await tick();
   const modes = view.calls
     .filter((call) => call.path === '/api/pi/sync' && call.method === 'POST')
     .map((call) => JSON.parse(call.body ?? '{}').mode);
-  assert.deepEqual(modes, ['all', 'failed']);
+  assert.deepEqual(modes, ['all', 'all']);
+  view.setSync({ phase: 'failed', completed: 1, failed: 1, error: '读取失败' });
+  await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, false);
+  assert.match(view.el('pi-sync-error').text(), /历史同步失败：读取失败/);
+  await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, false);
+  view.setSync({ phase: 'idle', completed: 2, failed: 0, error: null });
+  await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, true);
 });
 
 test('conflicting sources stay separate from uncertain proxy requests', async () => {

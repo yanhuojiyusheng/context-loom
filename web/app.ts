@@ -1696,38 +1696,32 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
   return button;
 }
 function renderPiSync(status: PiSyncStatus | null) {
-  const panel = el('pi-sync');
-  panel.replaceChildren(node('strong', 'pi 历史同步'));
-  const phase: Record<string, string> = { idle: '已完成', scanning: '扫描中', importing: '导入中' };
-  panel.append(
-    node(
-      'span',
-      status
-        ? `${phase[status.phase ?? ''] ?? status.phase ?? '未知'} · 已完成 ${status.completed ?? 0} · 失败 ${status.failed ?? 0}${status.error ? ` · ${status.error}` : ''}`
-        : '同步状态不可用',
-    ),
+  const panel = el('pi-hidden-sessions');
+  panel.replaceChildren();
+  const hiddenSources = piSources.filter((item) => item.hidden);
+  panel.hidden = hiddenSources.length === 0;
+  const button = node(
+    'button',
+    status?.phase === 'scanning' || status?.phase === 'importing' ? '同步中…' : '立即同步',
   );
-  for (const [label, mode] of [
-    ['立即同步', 'all'],
-    ['重试失败', 'failed'],
-  ]) {
-    const button = node('button', label);
-    button.type = 'button';
-    button.addEventListener('click', async () => {
-      try {
-        await api('/api/pi/sync', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode }),
-        });
-        await refreshPi();
-      } catch (error) {
-        showError(error);
-      }
-    });
-    panel.append(button);
-  }
-  for (const source of piSources.filter((item) => item.hidden)) {
+  button.type = 'button';
+  button.disabled = status?.phase === 'scanning' || status?.phase === 'importing';
+  button.addEventListener('click', async () => {
+    try {
+      await api('/api/pi/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'all' }),
+      });
+      syncActionError = '';
+      await refreshPi();
+    } catch (error) {
+      syncActionError = `历史同步失败：${error instanceof Error ? error.message : String(error)}`;
+      updatePiSyncError(null);
+    }
+  });
+  el('pi-sync').replaceChildren(button);
+  for (const source of hiddenSources) {
     const row = node('div', undefined, 'pi-hidden');
     row.append(
       node('span', `已隐藏：${source.sessionId} · ${source.path ?? source.id}`),
@@ -2163,7 +2157,21 @@ interface HomeCostTotal {
 let homeCostTotals: HomeCostTotal[] | null = null;
 let homeCostError = false;
 let piSyncKey = '';
-let piSourcesErrorShown = false;
+let syncActionError = '';
+let syncStatusError = '';
+let piSourcesError = '';
+function updatePiSyncError(status: PiSyncStatus | null) {
+  if (status) {
+    syncStatusError =
+      status.phase === 'failed' || (status.failed ?? 0) > 0 || status.error
+        ? `历史同步失败：${status.error || `${status.failed ?? 0} 个来源未同步`}`
+        : '';
+  }
+  const messages = [syncActionError, syncStatusError, piSourcesError].filter(Boolean);
+  const warning = el('pi-sync-error');
+  warning.textContent = messages.join('\n');
+  warning.hidden = messages.length === 0;
+}
 async function refreshPi() {
   const [sourcesResult, syncResult, costsResult] = await Promise.allSettled([
     api<PiSource[]>('/api/pi/sessions'),
@@ -2196,10 +2204,10 @@ async function refreshPi() {
     piSyncKey = syncKey;
     renderPiSync(status);
   }
-  if (sourcesResult.status === 'rejected' && !piSourcesErrorShown) {
-    piSourcesErrorShown = true;
-    el('pi-sync').append(node('p', 'pi 历史来源读取失败；现有请求仍可查看。', 'pi-warning'));
-  } else if (sourcesResult.status === 'fulfilled') piSourcesErrorShown = false;
+  piSourcesError =
+    sourcesResult.status === 'rejected' ? 'pi 历史来源读取失败；现有请求仍可查看。' : '';
+  if (syncResult.status === 'rejected') syncStatusError = '历史同步状态读取失败。';
+  updatePiSyncError(status);
   if (
     previous !== `${piSourcesAvailable}:${piListKey}` ||
     previousCosts !== JSON.stringify([homeCostTotals, homeCostError])
