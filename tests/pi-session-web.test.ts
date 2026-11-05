@@ -722,6 +722,7 @@ test('history and captured requests share the chart without duplicating a matche
   await view.poll();
   const chart = view.el('cache-chart');
   assert.equal(dots(chart), 2);
+  assert.match(chart.text(), /2 条记录（捕获 1 次）/);
   assert.match(chart.text(), /命中率 90\.0%/);
   assert.match(chart.text(), /命中率 50\.0%/);
   assert.match(chart.text(), /route → backend-new/);

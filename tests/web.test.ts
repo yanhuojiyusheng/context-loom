@@ -977,7 +977,10 @@ test('cache chart plots requests oldest first and switches the view when a dot i
   const svg = () =>
     element('cache-chart').children.find((child) => child.tagName === 'svg') as Element;
   const dots = () => svg().children.filter((child) => child.tagName === 'circle');
-  assert.equal(element('cache-chart').children[0]?.textContent, '缓存命中率走势 · 3 次请求');
+  assert.equal(
+    element('cache-chart').children[0]?.textContent,
+    '缓存命中率走势 · 3 条记录（捕获 3 次）',
+  );
   // A carries no usage, so it has no dot; B (50%) sits left and lower than C (80%).
   assert.deepEqual(
     dots().map((dot) => dot.dataset.id),

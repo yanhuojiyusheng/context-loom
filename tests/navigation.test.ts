@@ -284,7 +284,7 @@ test('storage warnings and in-progress records are visible without usage data', 
   assert.match(el('warning').text(), /待写入.*2.*2048/);
   assert.match(el('warning').text(), /磁盘写入失败/);
   assert.match(el('warning').text(), /缺失.*1/);
-  assert.match(el('request-list').text(), /进行中/);
+  assert.match(el('cache-chart').text(), /1 条记录（捕获 1 次）/u);
   assert.match(el('content').text(), /进行中/);
   assert.doesNotMatch(el('content').text(), /记录不完整/);
 });
@@ -338,7 +338,7 @@ test('polling clears pending warnings and reloads completed request', async () =
   poll();
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(el('warning').hidden, true);
-  assert.match(el('request-list').text(), /已完成/);
+  assert.match(el('cache-chart').text(), /1 条记录（捕获 1 次）/u);
   assert.doesNotMatch(el('content').text(), /进行中/);
 });
 
@@ -350,7 +350,6 @@ test('interrupted and legacy incomplete requests are identified as incomplete', 
     response: { ...record('A', 'first').response, complete: false },
   };
   const { el } = await page('?session=first', [interrupted]);
-  assert.match(el('request-list').text(), /已中断/);
   assert.match(el('content').text(), /记录不完整/);
   const legacy = {
     ...record('B', 'first'),
@@ -358,6 +357,5 @@ test('interrupted and legacy incomplete requests are identified as incomplete', 
     response: { ...record('B', 'first').response, complete: false },
   };
   const old = await page('?session=first', [legacy]);
-  assert.match(old.el('request-list').text(), /记录残缺/);
   assert.match(old.el('content').text(), /记录不完整/);
 });

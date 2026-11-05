@@ -1160,10 +1160,7 @@ function renderChart(retry = true) {
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
   section.replaceChildren(
-    node(
-      'h2',
-      `缓存命中率走势 · ${items.length} ${historyItems.length ? '条记录（含 pi 历史）' : '次请求'}`,
-    ),
+    node('h2', `缓存命中率走势 · ${items.length} 条记录（捕获 ${actual.length} 次）`),
   );
   if (!items.length) {
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
@@ -2165,27 +2162,6 @@ function renderList() {
   }
   const items = currentRecords();
   applySessionTitle(items);
-  const requestList = el('request-list');
-  requestList.replaceChildren(node('h2', '实际捕获的请求记录'));
-  for (const item of items) {
-    const state =
-      item.state === 'in_progress'
-        ? '进行中'
-        : item.state === 'interrupted'
-          ? '已中断'
-          : item.complete
-            ? '已完成'
-            : '记录残缺';
-    const button = node(
-      'button',
-      `${new Date(item.createdAt).toLocaleString()} · ${item.model ?? '未知模型'} · ${state}`,
-      'request-item',
-    );
-    button.type = 'button';
-    button.setAttribute('aria-pressed', String(item.id === selected));
-    button.addEventListener('click', () => void select(item.id));
-    requestList.append(button);
-  }
   renderChart();
   if (!historyViewLeaf && !items.some((record) => record.id === selected)) {
     if (items[0]) void select(items[0].id, true, true);

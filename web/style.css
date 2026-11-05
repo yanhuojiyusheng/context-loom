@@ -748,20 +748,6 @@ summary:focus-visible {
   }
 }
 
-#request-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  margin: 1rem 0;
-}
-#request-list h2 {
-  width: 100%;
-  margin-bottom: 0.25rem;
-}
-.request-item {
-  text-align: left;
-}
-
 .pi-panel {
   margin: 1rem auto;
   padding: 1rem;
