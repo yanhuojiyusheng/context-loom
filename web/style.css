@@ -617,7 +617,36 @@ details pre {
   color: #185f50;
 }
 .message[data-role="system"] > .content-block > summary > .badge,
-.message[data-role="developer"] > .content-block > summary > .badge,
+.message[data-role="developer"] > .content-block > summary > .badge {
+  background: #e8e5f4;
+  color: #554579;
+}
+/* 系统指令的分类使用不同的紫色，保持同一色系。 */
+.message:is([data-role="system"], [data-role="developer"])
+  > .content-block
+  > summary
+  > .badge-skills {
+  background: #d6b6f0;
+  color: #51266f;
+}
+.message:is([data-role="system"], [data-role="developer"]) > .content-block > summary > .badge-mcp {
+  background: #bfc4ed;
+  color: #34396f;
+}
+.message:is([data-role="system"], [data-role="developer"])
+  > .content-block
+  > summary
+  > .badge-plugin {
+  background: #eab9de;
+  color: #702d62;
+}
+.message:is([data-role="system"], [data-role="developer"])
+  > .content-block
+  > summary
+  > .badge-memory {
+  background: #c8b6dc;
+  color: #49335f;
+}
 .message[data-role="branchSummary"] > .content-block > summary > .badge,
 .message[data-role="compactionSummary"] > .content-block > summary > .badge,
 .message[data-role="custom"] > .content-block > summary > .badge {
