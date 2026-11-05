@@ -87,6 +87,7 @@ async function page(
     setTimeout: () => {},
     fetch: async (path: string) => {
       requested.push(path);
+      if (path === '/api/cost-totals') return Response.json([]);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json(status);
       if (path === '/api/pi/sessions') return Response.json([]);
@@ -145,7 +146,7 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(el('sessions').children.length, 2);
   assert.deepEqual(
     requested.filter((path) => !path.startsWith('/api/pi/')),
-    ['/api/requests', '/api/status'],
+    ['/api/requests', '/api/status', '/api/cost-totals'],
   );
   const link = el('sessions').children[1]?.children[0]?.children[0];
   assert(link);

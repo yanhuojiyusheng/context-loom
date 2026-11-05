@@ -91,6 +91,62 @@ async function json(base: string, path: string, init?: RequestInit) {
   const text = await response.text();
   return { status: response.status, text, body: text ? JSON.parse(text) : undefined };
 }
+test('cost totals API reads persistent per-session totals', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await storage.putPiSource({
+      id: 'cost',
+      sessionId: 's',
+      path: join(dir, 'cost.jsonl'),
+      root: dir,
+      identity: 'synthetic-cost',
+      status: 'available',
+    });
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        responseId: 'response',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    };
+    await storage.commitPiBatch({
+      sourceId: 'cost',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 0,
+          raw,
+        },
+      ],
+    });
+    await storage.create({
+      id: 'capture',
+      sessionId: 's',
+      createdAt: '2026-11-01T00:00:00Z',
+      request: {},
+    });
+    await storage.complete('capture', {
+      status: 'complete',
+      response: {},
+      rawResponse: '',
+      summary: { responseId: 'response', complete: true },
+    });
+    assert.deepEqual((await json(base, '/api/cost-totals')).body, [
+      { amount: 2, covered: 1, count: 1 },
+    ]);
+    assert.deepEqual((await json(base, '/api/cost-totals')).body, [
+      { amount: 2, covered: 1, count: 1 },
+    ]);
+  });
+});
+
 const post = (body?: unknown): RequestInit => ({
   method: 'POST',
   ...(body === undefined

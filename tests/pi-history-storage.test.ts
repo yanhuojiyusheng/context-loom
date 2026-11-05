@@ -30,6 +30,7 @@ test('checkpoint and entries commit atomically and survive worker restart', asyn
   let storage = new AsyncStorage(path);
   try {
     await storage.putPiSource(source);
+    assert.deepEqual(await storage.listPiSourceRefs(), [{ ...source, activeGeneration: 0 }]);
     await storage.commitPiBatch({
       sourceId: source.id,
       generation: 0,
@@ -38,6 +39,21 @@ test('checkpoint and entries commit atomically and survive worker restart', asyn
       entries: [entry('a', 0)],
       checkpoint: { hash: 'prefix-10' },
     });
+    await assert.rejects(
+      storage.commitPiBatch({
+        sourceId: source.id,
+        generation: 0,
+        expectedOffset: 10,
+        offset: 10,
+        entries: [],
+        checkpoint: {
+          hash: 'prefix-10',
+          segments: [{ offset: 0, length: 10, hash: 'a'.repeat(64) }],
+          segmentFingerprint: 'wrong',
+        },
+      }),
+      /Invalid pi segment fingerprint/,
+    );
     await assert.rejects(
       storage.commitPiBatch({
         sourceId: source.id,
@@ -193,7 +209,9 @@ test('version 5 upgrade backs up sync state and persists failure locations', () 
     storage.setPiSyncState({ phase: 'failed', completed: 2, failed: 1, error: 'Unavailable' });
     storage.close();
     const old = new DatabaseSync(path);
-    old.exec('ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 5');
+    old.exec(
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 5',
+    );
     old.close();
     storage = new Storage(path);
     assert.deepEqual(storage.getPiSyncState()?.failures, []);
@@ -236,7 +254,7 @@ test('version 4 upgrade retains hidden sessions without inventing a hash', () =>
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 4',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 4',
     );
     old.close();
     storage = new Storage(path);
@@ -269,7 +287,7 @@ test('version 2 upgrade preserves pi history and creates a version 2 backup', ()
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 2',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 2',
     );
     old.close();
     storage = new Storage(path);
@@ -296,7 +314,7 @@ test('version 1 upgrade backs up and retains captured requests', () => {
     storage.close();
     const db = new DatabaseSync(path);
     db.exec(
-      'DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
     );
     db.close();
     storage = new Storage(path);
@@ -497,7 +515,9 @@ test('cleaned sources require explicit rebind before importing again', () => {
   const storage = new Storage(':memory:');
   try {
     storage.putPiSource({ ...source, status: 'missing' });
+    assert.equal(storage.listPiSourceRefs()[0]?.status, 'missing');
     assert.equal(storage.cleanupMissingPiSource(source.id, source.identity, 0), true);
+    assert.equal(storage.listPiSourceRefs()[0]?.status, 'cleaned');
     assert.throws(() => storage.putPiSource(source));
     assert.throws(() => storage.beginPiGeneration(source.id));
     assert.equal(storage.rebindCleanedPiSource(source.id, source.identity), true);

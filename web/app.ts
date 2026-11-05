@@ -66,6 +66,16 @@ interface PiSource {
   cachePairedReadTokens?: number | null;
   totalTokens?: number | null;
   replies?: number | null;
+  parentPath?: string | null;
+  parentAvailable?: number | boolean | null;
+  inheritedTokens?: number | null;
+  inheritedReplies?: number | null;
+  inheritedTokenReplies?: number | null;
+  tokenReplies?: number | null;
+  cloneCosts?: {
+    inherited: { amount: number; covered: number; count: number };
+    current: { amount: number; covered: number; count: number };
+  };
 }
 interface PiDetail {
   tools?: unknown[];
@@ -1030,12 +1040,22 @@ function renderOverview(
   const section = el(home ? 'home-overview' : 'session-overview');
   section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
   const grid = node('div', undefined, 'overview-grid');
+  const cloneTotals =
+    home && homeCostTotals?.length && homeCostTotals.every((item) => item.inputCount !== undefined)
+      ? homeCostTotals
+      : null;
   const metric = (label: string, value: string, count: number) => {
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', label, 'overview-label'),
       node('strong', value, 'overview-value'),
-      node('small', `${count}/${items.length} 次请求有数据`, 'overview-coverage'),
+      node(
+        'small',
+        cloneTotals
+          ? `${count}/${cloneTotals.reduce((total, item) => total + item.count, 0)} 条记录有数据`
+          : `${count}/${items.length} 次请求有数据`,
+        'overview-coverage',
+      ),
     );
     grid.append(card);
   };
@@ -1053,6 +1073,31 @@ function renderOverview(
   const cached = paired.map((stat) => stat.cached ?? 0);
   const pairedInput = sum(paired.map((stat) => stat.input ?? 0));
   const selectedSource = currentPiSource();
+  if (!home && selectedSource?.parentPath) {
+    const inherited = tokenCount(selectedSource.inheritedTokens);
+    const total = tokenCount(selectedSource.totalTokens);
+    const complete =
+      selectedSource.inheritedReplies != null &&
+      selectedSource.inheritedTokenReplies === selectedSource.inheritedReplies &&
+      selectedSource.tokenReplies === selectedSource.replies;
+    const details = !selectedSource.parentAvailable
+      ? '原会话不可用，无法确认继承用量。'
+      : inherited === undefined || !complete
+        ? '部分 pi 历史缺少 token 用量，无法完整区分继承与新增。'
+        : `原会话继承 ${inherited.toLocaleString('en-US')} token；本次新增 ${total !== undefined && total >= inherited ? (total - inherited).toLocaleString('en-US') : '未知'} token。`;
+    section.append(node('p', `克隆会话 · ${details}`, 'muted overview-hint'));
+    if (selectedSource.cloneCosts) {
+      const price = (item: { amount: number; covered: number; count: number }) =>
+        `${item.count === 0 ? '$0.0000' : item.covered ? (item.amount > 0 && item.amount < 0.0001 ? '<$0.0001' : `$${item.amount.toFixed(4)}`) : '未知'}（${item.covered}/${item.count} 条有费用）`;
+      section.append(
+        node(
+          'p',
+          `估算费用 · 继承 ${price(selectedSource.cloneCosts.inherited)}；新增 ${price(selectedSource.cloneCosts.current)}。按当前历史分支与捕获记录统计。`,
+          'muted overview-hint',
+        ),
+      );
+    }
+  }
   const histories = home
     ? piSources.filter((source) => !source.hidden)
     : selectedSource && !selectedSource.hidden
@@ -1088,35 +1133,74 @@ function renderOverview(
       stat.cached !== undefined &&
       stat.cached <= stat.pairedInput,
   );
-  metric('输入 token', format([...input, ...historyInput]), input.length);
-  metric('输出 token', format([...output, ...historyOutput]), output.length);
-  metric('总 token', format([...totals, ...historyTotal]), totals.length);
+  const cloneMetric = (
+    valueKey: 'inputTokens' | 'outputTokens' | 'totalTokens' | 'cachedTokens',
+    countKey: 'inputCount' | 'outputCount' | 'totalCount' | 'cachedCount',
+  ) => {
+    const count = sum((cloneTotals ?? []).map((item) => item[countKey] ?? 0));
+    return {
+      count,
+      value: count
+        ? sum((cloneTotals ?? []).map((item) => item[valueKey] ?? 0)).toLocaleString('en-US')
+        : '未知',
+    };
+  };
+  const cloneInput = cloneMetric('inputTokens', 'inputCount');
+  const cloneOutput = cloneMetric('outputTokens', 'outputCount');
+  const cloneTotal = cloneMetric('totalTokens', 'totalCount');
+  const cloneCached = cloneMetric('cachedTokens', 'cachedCount');
+  metric(
+    '输入 token',
+    cloneTotals ? cloneInput.value : format([...input, ...historyInput]),
+    cloneTotals ? cloneInput.count : input.length,
+  );
+  metric(
+    '输出 token',
+    cloneTotals ? cloneOutput.value : format([...output, ...historyOutput]),
+    cloneTotals ? cloneOutput.count : output.length,
+  );
+  metric(
+    '总 token',
+    cloneTotals ? cloneTotal.value : format([...totals, ...historyTotal]),
+    cloneTotals ? cloneTotal.count : totals.length,
+  );
   const allCached = [...cached, ...historyPaired.map((stat) => stat.cached ?? 0)];
   const allPairedInput = pairedInput + sum(historyPaired.map((stat) => stat.pairedInput ?? 0));
-  metric('缓存命中 token', format(allCached), cached.length);
+  const displayedPairedInput = cloneTotals
+    ? sum(cloneTotals.map((item) => item.pairedInputTokens ?? 0))
+    : allPairedInput;
+  const displayedCached = cloneTotals
+    ? sum(cloneTotals.map((item) => item.cachedTokens ?? 0))
+    : sum(allCached);
+  metric(
+    '缓存命中 token',
+    cloneTotals ? cloneCached.value : format(allCached),
+    cloneTotals ? cloneCached.count : cached.length,
+  );
   metric(
     '总缓存命中率',
-    allPairedInput > 0 ? `${((sum(allCached) / allPairedInput) * 100).toFixed(1)}%` : '未知',
-    paired.length,
+    displayedPairedInput > 0
+      ? `${((displayedCached / displayedPairedInput) * 100).toFixed(1)}%`
+      : '未知',
+    cloneTotals ? cloneCached.count : paired.length,
   );
   {
     const values = costItems.flatMap((item) => {
       const amount = item.cost?.amount;
       return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? [amount] : [];
     });
+    const total = home ? sum((homeCostTotals ?? []).map((item) => item.amount)) : sum(values);
+    const covered = home ? sum((homeCostTotals ?? []).map((item) => item.covered)) : values.length;
+    const count = home ? sum((homeCostTotals ?? []).map((item) => item.count)) : costItems.length;
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', '估算费用（美元）', 'overview-label'),
       node(
         'strong',
-        values.length
-          ? sum(values) > 0 && sum(values) < 0.0001
-            ? '<$0.0001'
-            : `$${sum(values).toFixed(4)}`
-          : '未知',
+        covered ? (total > 0 && total < 0.0001 ? '<$0.0001' : `$${total.toFixed(4)}`) : '未知',
         'overview-value',
       ),
-      node('small', `${values.length}/${costItems.length} 条记录有费用`, 'overview-coverage'),
+      node('small', `${covered}/${count} 条记录有费用`, 'overview-coverage'),
     );
     grid.append(card);
   }
@@ -1159,23 +1243,56 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
       h.output === a.output
     );
   };
-  const history = historyItems.filter((item) => {
-    const candidates = actual.filter((record) => matching(item, record));
-    const candidate = candidates[0];
-    return (
-      candidates.length !== 1 ||
-      !candidate ||
-      historyItems.filter((other) => matching(other, candidate)).length !== 1
+  const fallbackKey = (item: Summary, historical: boolean): string | undefined => {
+    const branch = historical ? item.historyParentId : item.branchId;
+    const stats = cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id));
+    if (
+      !branch ||
+      (!historical && !item.complete) ||
+      stats.input === undefined ||
+      stats.cached === undefined ||
+      stats.output === undefined
+    )
+      return undefined;
+    return JSON.stringify([branch, stats.input, stats.cached, stats.output]);
+  };
+  const index = (items: Summary[], historical: boolean) => {
+    const ids = new Map<string, Summary[]>(),
+      keys = new Map<string, Summary[]>();
+    const add = (map: Map<string, Summary[]>, key: string, item: Summary) => {
+      const bucket = map.get(key);
+      if (bucket) bucket.push(item);
+      else map.set(key, [item]);
+    };
+    for (const item of items) {
+      if (item.responseId) add(ids, item.responseId, item);
+      const key = fallbackKey(item, historical);
+      if (key) add(keys, key, item);
+    }
+    return { ids, keys };
+  };
+  const actualIndex = index(actual, false),
+    historyIndex = index(historyItems, true);
+  const candidatesFor = (item: Summary, historical: boolean) => {
+    const other = historical ? actualIndex : historyIndex;
+    const key = fallbackKey(item, historical);
+    const candidates = new Set<Summary>([
+      ...(item.responseId ? (other.ids.get(item.responseId) ?? []) : []),
+      ...(key ? (other.keys.get(key) ?? []) : []),
+    ]);
+    return [...candidates].filter((candidate) =>
+      historical ? matching(item, candidate) : matching(candidate, item),
     );
+  };
+  const history = historyItems.filter((item) => {
+    const candidates = candidatesFor(item, true);
+    const candidate = candidates[0];
+    return candidates.length !== 1 || !candidate || candidatesFor(candidate, false).length !== 1;
   });
   const actualForChart = actual.map((record) => {
-    const candidates = historyItems.filter((item) => matching(item, record));
+    const candidates = candidatesFor(record, false);
     const candidate = candidates[0];
-    if (
-      !candidate ||
-      candidates.length !== 1 ||
-      actual.filter((other) => matching(candidate, other)).length !== 1
-    )
+    if (!candidate || candidates.length !== 1 || candidatesFor(candidate, true).length !== 1)
       return record;
     return {
       ...record,
@@ -2028,13 +2145,38 @@ async function renderPiHistory() {
   content.replaceChildren(...build.children);
 }
 
+interface HomeCostTotal {
+  amount: number;
+  covered: number;
+  count: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cachedTokens?: number;
+  pairedInputTokens?: number;
+  inputCount?: number;
+  outputCount?: number;
+  totalCount?: number;
+  cachedCount?: number;
+}
+let homeCostTotals: HomeCostTotal[] | null = null;
+let homeCostError = false;
 let piSyncKey = '';
 let piSourcesErrorShown = false;
 async function refreshPi() {
-  const [sourcesResult, syncResult] = await Promise.allSettled([
+  const [sourcesResult, syncResult, costsResult] = await Promise.allSettled([
     api<PiSource[]>('/api/pi/sessions'),
     api<PiSyncStatus>('/api/pi/sync'),
+    sessionId === null ? api<HomeCostTotal[]>('/api/cost-totals') : Promise.resolve(null),
   ]);
+  const previousCosts = JSON.stringify([homeCostTotals, homeCostError]);
+  if (sessionId === null) {
+    homeCostTotals =
+      costsResult.status === 'fulfilled' && Array.isArray(costsResult.value)
+        ? costsResult.value
+        : null;
+    homeCostError = costsResult.status === 'rejected';
+  }
   const previous = `${piSourcesAvailable}:${piListKey}`;
   if (sourcesResult.status === 'fulfilled' && Array.isArray(sourcesResult.value)) {
     piSources = sourcesResult.value;
@@ -2057,59 +2199,13 @@ async function refreshPi() {
     piSourcesErrorShown = true;
     el('pi-sync').append(node('p', 'pi 历史来源读取失败；现有请求仍可查看。', 'pi-warning'));
   } else if (sourcesResult.status === 'fulfilled') piSourcesErrorShown = false;
-  if (previous !== `${piSourcesAvailable}:${piListKey}`) renderList();
+  if (
+    previous !== `${piSourcesAvailable}:${piListKey}` ||
+    previousCosts !== JSON.stringify([homeCostTotals, homeCostError])
+  )
+    renderList();
   renderPiBar();
   if (sessionId !== null) await renderPiHistory();
-}
-const homeCosts = new Map<string, { key: string; items: Summary[] | null }>();
-let homeCostPending = 0;
-function loadHomeCosts(sources: PiSource[]): void {
-  for (const source of sources) {
-    const key = JSON.stringify(source);
-    if (homeCosts.get(source.id)?.key === key) continue;
-    homeCosts.set(source.id, { key, items: null });
-    homeCostPending++;
-    void api<PiDetail>(`/api/pi/sessions/${encodeURIComponent(source.id)}`)
-      .then((result) => {
-        if (homeCosts.get(source.id)?.key !== key) return;
-        const items: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
-          const entry = object(value),
-            data = object(entry?.data),
-            message = object(data?.message);
-          if (entry?.type !== 'message' || message?.role !== 'assistant') return [];
-          const usage = object(message.usage);
-          const input = tokenCount(usage?.input),
-            cached = tokenCount(usage?.cacheRead),
-            write = tokenCount(usage?.cacheWrite);
-          return [
-            {
-              id: String(entry.id ?? ''),
-              history: true,
-              sessionId: source.sessionId,
-              historyParentId: typeof entry.parentId === 'string' ? entry.parentId : null,
-              createdAt: typeof data?.timestamp === 'string' ? data.timestamp : '',
-              complete: true,
-              ...(typeof message.responseId === 'string' ? { responseId: message.responseId } : {}),
-              ...(object(entry.cost) ? { cost: object(entry.cost) as { amount?: number } } : {}),
-              usage: {
-                prompt_tokens:
-                  input !== undefined && cached !== undefined && write !== undefined
-                    ? input + cached + write
-                    : undefined,
-                cached_tokens: cached,
-                completion_tokens: tokenCount(usage?.output),
-              },
-            },
-          ];
-        });
-        homeCosts.set(source.id, { key, items });
-      })
-      .catch(() => {})
-      .finally(() => {
-        homeCostPending--;
-        if (sessionId === null) renderList();
-      });
-  }
 }
 function renderList() {
   if (sessionId === null) {
@@ -2150,31 +2246,13 @@ function renderList() {
       })),
       ...isolated.map((source) => ({ id: source.sessionId, items: [], source })),
     ];
-    const visibleSources = piSources.filter((source) => !source.hidden);
-    loadHomeCosts(visibleSources);
-    const homeCostItems = [
-      ...rows.flatMap(({ items, source }) => {
-        const history = source ? (homeCosts.get(source.id)?.items ?? []) : [];
-        return mergeCostRecords(items, history);
-      }),
-    ];
     renderOverview(
       records,
       records.map((item) => cacheStats(item.usage)),
       true,
-      homeCostItems,
     );
-    const unavailableCosts = visibleSources.filter(
-      (source) => !homeCosts.get(source.id)?.items,
-    ).length;
-    if (unavailableCosts)
-      el('home-overview').append(
-        node(
-          'p',
-          `${homeCostPending ? '历史费用加载中' : '历史费用读取失败'}：${unavailableCosts} 个来源尚未计入。`,
-          'muted overview-hint',
-        ),
-      );
+    if (homeCostError)
+      el('home-overview').append(node('p', '费用汇总读取失败。', 'muted overview-hint'));
     el('session-count').textContent = `${rows.length} 个会话`;
     const list = el('sessions');
     list.replaceChildren();

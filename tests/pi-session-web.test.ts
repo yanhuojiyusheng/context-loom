@@ -160,6 +160,20 @@ async function page(search = '', records: unknown[] = [request]) {
   let sessions = [piSource];
   let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
   let projection = detail;
+  let costTotals: {
+    amount: number;
+    covered: number;
+    count: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    cachedTokens?: number;
+    pairedInputTokens?: number;
+    inputCount?: number;
+    outputCount?: number;
+    totalCount?: number;
+    cachedCount?: number;
+  }[] = [];
   let poll: (() => void) | undefined;
   let confirmation = true;
   const prompts: string[] = [];
@@ -193,6 +207,7 @@ async function page(search = '', records: unknown[] = [request]) {
     fetch: async (path: string, options?: { method?: string; body?: string }) => {
       const method = options?.method ?? 'GET';
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
+      if (path === '/api/cost-totals') return Response.json(costTotals);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json({ warnings: [] });
       if (path === '/api/requests/request-1') return Response.json(request);
@@ -249,6 +264,9 @@ async function page(search = '', records: unknown[] = [request]) {
     setSync: (next: typeof sync) => {
       sync = next;
     },
+    setCostTotals: (next: typeof costTotals) => {
+      costTotals = next;
+    },
     setProjection: (next: typeof projection) => {
       projection = next;
     },
@@ -288,11 +306,36 @@ test('home cost merges history and captured replies without double counting', as
       ],
     },
   });
+  view.setCostTotals([{ amount: 0.75, covered: 2, count: 2 }]);
   view.setSessions([{ ...piSource, updatedAt: 'changed' }]);
   await view.poll();
   await tick();
   assert.match(view.el('home-overview').text(), /估算费用（美元）\$0\.7500/);
   assert.match(view.el('home-overview').text(), /2\/2 条记录有费用/);
+});
+
+test('home overview uses deduplicated clone token totals', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 1,
+      covered: 1,
+      count: 1,
+      inputTokens: 100,
+      outputTokens: 10,
+      totalTokens: 110,
+      cachedTokens: 40,
+      pairedInputTokens: 100,
+      inputCount: 1,
+      outputCount: 1,
+      totalCount: 1,
+      cachedCount: 1,
+    },
+  ]);
+  await view.poll();
+  assert.match(view.el('home-overview').text(), /输入 token100/);
+  assert.match(view.el('home-overview').text(), /总 token110/);
+  assert.match(view.el('home-overview').text(), /总缓存命中率40\.0%/);
 });
 
 test('pure pi history is listed without manufacturing proxy requests or usage', async () => {
@@ -301,6 +344,32 @@ test('pure pi history is listed without manufacturing proxy requests or usage', 
   assert.match(view.el('home-overview').text(), /0 次请求/);
   assert.doesNotMatch(view.el('home-overview').text(), /999,?999/);
   assert.equal(view.calls.filter((call) => call.path.startsWith('/api/requests/')).length, 0);
+});
+
+test('clone session labels inherited and newly used tokens', async () => {
+  const view = await page('?session=session', []);
+  const clone = {
+    ...piSource,
+    parentPath: '/fake/original',
+    parentAvailable: 1,
+    inheritedTokens: 100,
+    inheritedReplies: 1,
+    inheritedTokenReplies: 1,
+    replies: 2,
+    tokenReplies: 2,
+    cloneCosts: {
+      inherited: { amount: 1, covered: 1, count: 1 },
+      current: { amount: 2, covered: 1, count: 1 },
+    },
+    totalTokens: 140,
+  };
+  view.setSessions([clone]);
+  await view.poll();
+  assert.match(view.el('session-overview').text(), /原会话继承 100 token；本次新增 40 token/);
+  assert.match(
+    view.el('session-overview').text(),
+    /估算费用 · 继承 \$1\.0000（1\/1 条有费用）；新增 \$2\.0000（1\/1 条有费用）/,
+  );
 });
 
 test('history never changes actual request count, usage or chart', async () => {

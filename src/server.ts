@@ -455,6 +455,10 @@ export function createLoomServer({
           return;
         }
       }
+      if (req.method === 'GET' && path === '/api/cost-totals') {
+        json(res, 200, await storage.listSessionCostTotals());
+        return;
+      }
       if (req.method === 'GET' && path === '/api/requests') {
         const records = (await storage.list()).map((row) => ({
           id: row.id,

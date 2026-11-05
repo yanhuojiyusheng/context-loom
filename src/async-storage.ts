@@ -175,6 +175,9 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['discardPiGeneration']>> {
     return this.call('discardPiGeneration', ...args);
   }
+  listSessionCostTotals(): Promise<ReturnType<Storage['listSessionCostTotals']>> {
+    return this.call('listSessionCostTotals');
+  }
   listPiEntries(
     ...args: Parameters<Storage['listPiEntries']>
   ): Promise<ReturnType<Storage['listPiEntries']>> {

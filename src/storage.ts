@@ -3,7 +3,9 @@ import { chmodSync, closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { snapshotCapturedReply, snapshotPiReply } from './cost.ts';
+import { reconcileClonedHistory } from './clone-usage.ts';
+import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
+import { reconcileSessionRecords, sumSessionCosts } from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 
 export type RequestBody = Record<string, unknown>;
@@ -99,8 +101,8 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 7) throw new Error(`Unsupported database version ${version}`);
-        if (version >= 2 && version <= 6 && !memory) this.backup(path);
+        if (version > 8) throw new Error(`Unsupported database version ${version}`);
+        if (version >= 2 && version <= 7 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();
@@ -188,6 +190,19 @@ export class Storage {
             );
             PRAGMA user_version = 7;
           `);
+        }
+        if (version < 8) {
+          this.db.exec(`CREATE TABLE pi_cost_views (
+            source_id TEXT PRIMARY KEY REFERENCES pi_sources(id) ON DELETE CASCADE,
+            generation INTEGER NOT NULL, offset INTEGER NOT NULL, version TEXT NOT NULL, records TEXT NOT NULL
+          );
+          CREATE TABLE request_cost_unavailable (
+            record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+            version TEXT NOT NULL
+          );
+          CREATE TABLE session_cost_totals (
+            scope TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, summary TEXT NOT NULL
+          ); PRAGMA user_version = 8;`);
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
       });
@@ -500,6 +515,8 @@ export class Storage {
           'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
         )
         .run(sourceId, entryId, contentHash, JSON.stringify(snapshot));
+      this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
+      this.db.exec('DELETE FROM session_cost_totals');
       const row = this.db
         .prepare(
           'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
@@ -513,15 +530,19 @@ export class Storage {
   list() {
     const rows = this.db
       .prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
-        c.snapshot AS cost_snapshot,
-        CASE WHEN c.record_id IS NULL THEN json_extract(r.response, '$.model') END AS actual_model,
-        CASE WHEN c.record_id IS NULL THEN json_extract(r.response, '$.usage') END AS actual_usage
+        c.snapshot AS cost_snapshot, u.version AS unavailable_version,
+        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.model') END AS actual_model,
+        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.usage') END AS actual_usage
         FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
+        LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
         ORDER BY r.created_at DESC, r.id DESC`)
-      .all();
+      .all(costCacheVersion, costCacheVersion);
     const insert = this.db.prepare(
       'INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)',
     );
+    const unavailable =
+      this.db.prepare(`INSERT INTO request_cost_unavailable (record_id,version) VALUES (?,?)
+      ON CONFLICT(record_id) DO UPDATE SET version=excluded.version`);
     return this.transaction(() =>
       rows.map((row) => {
         const item = this.summary(row);
@@ -537,6 +558,8 @@ export class Storage {
           );
           if (cost) insert.run(item.id, JSON.stringify(cost));
         }
+        if (!cost && item.status !== 'in_progress' && row.unavailable_version !== costCacheVersion)
+          unavailable.run(item.id, costCacheVersion);
         if (cost) item.summary.cost = cost;
         return item;
       }),
@@ -621,7 +644,7 @@ export class Storage {
 
   // 网页显示标题与用量：名字取最后一条 session_info，
   // 标题退回首条用户文本（与 pi 的会话名规则一致），用量只汇总 assistant 消息自带的 usage。
-  listPiSources() {
+  listPiSources(): Array<Record<string, unknown>> {
     const cacheEligible = `json_extract(e.raw, '$.message.role') = 'assistant' AND
       json_type(e.raw, '$.message.usage.input') IN ('integer', 'real') AND
       json_type(e.raw, '$.message.usage.cacheRead') IN ('integer', 'real') AND
@@ -629,9 +652,25 @@ export class Storage {
       json_extract(e.raw, '$.message.usage.input') >= 0 AND
       json_extract(e.raw, '$.message.usage.cacheRead') >= 0 AND
       json_extract(e.raw, '$.message.usage.cacheWrite') >= 0`;
-    return this.db
+    const inherited = `CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NULL
+      OR json_extract(e.raw, '$.message.role') IS NOT 'assistant' THEN 0 ELSE EXISTS (
+      SELECT 1 FROM pi_sources p JOIN pi_entries pe ON pe.source_id = p.id AND pe.generation = p.active_generation
+      WHERE p.path = json_extract(g.checkpoint, '$.header.parentSession') AND p.status <> 'cleaned'
+        AND p.id <> s.id AND (SELECT COUNT(*) FROM pi_sources q WHERE q.path = p.path AND q.status <> 'cleaned') = 1
+        AND pe.id = e.id AND pe.raw = e.raw
+    ) END`;
+    const sources = this.db
       .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
-      s.active_generation AS activeGeneration,
+      json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
+      CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NOT NULL THEN
+        (SELECT COUNT(*) FROM pi_sources p WHERE p.path = json_extract(g.checkpoint, '$.header.parentSession') AND p.status <> 'cleaned') = 1
+        AND json_extract(g.checkpoint, '$.header.parentSession') <> s.path
+      END AS parentAvailable,
+      SUM(CASE WHEN ${inherited} THEN json_extract(e.raw, '$.message.usage.totalTokens') END) AS inheritedTokens,
+      SUM(CASE WHEN ${inherited} THEN 1 ELSE 0 END) AS inheritedReplies,
+      SUM(CASE WHEN ${inherited} AND json_type(e.raw, '$.message.usage.totalTokens') IN ('integer', 'real') THEN 1 ELSE 0 END) AS inheritedTokenReplies,
+      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' AND json_type(e.raw, '$.message.usage.totalTokens') IN ('integer', 'real') THEN 1 ELSE 0 END) AS tokenReplies,
+      s.active_generation AS activeGeneration, g.offset AS activeOffset,
       (SELECT json_extract(e.raw, '$.name') FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'session_info'
         ORDER BY e.offset DESC LIMIT 1) AS sessionName,
@@ -668,10 +707,80 @@ export class Storage {
         json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cachePairedInputTokens,
       SUM(CASE WHEN ${cacheEligible} THEN json_extract(e.raw, '$.message.usage.cacheRead') END) AS cachePairedReadTokens,
       SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' THEN 1 ELSE 0 END) AS replies
-      FROM pi_sources s LEFT JOIN pi_entries e
+      FROM pi_sources s LEFT JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
+      LEFT JOIN pi_entries e
         ON e.source_id = s.id AND e.generation = s.active_generation
       GROUP BY s.id ORDER BY s.id`)
       .all();
+    if (!sources.some((source) => source.parentAvailable === 1)) return sources;
+    const captures = this.list();
+    const parentEntries = new Map<string, Set<string>>();
+    const readCache = this.db.prepare(
+      'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
+    );
+    const writeCache =
+      this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
+    return sources.map((source) => {
+      if (source.parentAvailable !== 1) return source;
+      const parent = sources.find(
+        (candidate) => candidate.path === source.parentPath && candidate.status !== 'cleaned',
+      );
+      if (!parent) return source;
+      const actual = captures
+        .filter((record) => record.sessionId === source.sessionId)
+        .map((record) => ({
+          ...record.summary,
+          branchId: record.branchId,
+          createdAt: record.createdAt,
+        }));
+      const fingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            costCacheVersion,
+            source.id,
+            source.activeGeneration,
+            source.activeOffset,
+            parent.id,
+            parent.activeGeneration,
+            parent.activeOffset,
+            actual,
+          ]),
+        )
+        .digest('hex');
+      const cacheKey = `clone:source:${source.id}`;
+      const cached = readCache.get(cacheKey);
+      if (cached?.fingerprint === fingerprint)
+        return { ...source, cloneCosts: JSON.parse(String(cached.summary)) };
+      let original = parentEntries.get(String(parent.id));
+      if (!original) {
+        original = new Set(
+          this.listPiEntries(String(parent.id)).map((entry) =>
+            JSON.stringify([
+              entry.id,
+              createHash('sha256').update(JSON.stringify(entry.raw)).digest('hex'),
+            ]),
+          ),
+        );
+        parentEntries.set(String(parent.id), original);
+      }
+      const records = reconcileSessionRecords(this.listPiCostRecords(String(source.id)), actual);
+      const inherited: typeof records = [],
+        current: typeof records = [];
+      for (const record of records) {
+        const identity = record as Record<string, unknown>;
+        (original.has(JSON.stringify([identity.id, identity.contentHash]))
+          ? inherited
+          : current
+        ).push(record);
+      }
+      const cloneCosts = {
+        inherited: sumSessionCosts(inherited, []),
+        current: sumSessionCosts(current, []),
+      };
+      writeCache.run(cacheKey, fingerprint, JSON.stringify(cloneCosts));
+      return { ...source, cloneCosts };
+    });
   }
 
   beginPiGeneration(sourceId: string): number {
@@ -988,6 +1097,289 @@ export class Storage {
     );
   }
 
+  /** Compact, durable index of the latest history branch for cost reconciliation. */
+  listPiCostRecords(sourceId: string) {
+    const source = this.db
+      .prepare(`SELECT s.active_generation AS generation, g.offset
+      FROM pi_sources s JOIN pi_generations g
+      ON g.source_id = s.id AND g.generation = s.active_generation WHERE s.id = ?`)
+      .get(sourceId);
+    if (!source) throw new Error('Unknown pi source');
+    const cached = this.db
+      .prepare('SELECT generation, offset, version, records FROM pi_cost_views WHERE source_id = ?')
+      .get(sourceId);
+    if (
+      cached &&
+      cached.generation === source.generation &&
+      cached.offset === source.offset &&
+      cached.version === costCacheVersion
+    )
+      return JSON.parse(String(cached.records)) as Array<Record<string, unknown>>;
+    const rows = this.listPiEntries(sourceId);
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const path = [] as typeof rows;
+    const seen = new Set<string>();
+    let entry = rows.at(-1);
+    while (entry) {
+      if (seen.has(entry.id)) throw new Error('Cycle in pi history');
+      seen.add(entry.id);
+      path.push(entry);
+      if (entry.parentId === null) break;
+      const parent = byId.get(entry.parentId);
+      if (!parent) throw new Error('Missing pi history parent');
+      entry = parent;
+    }
+    const records = path.reverse().flatMap((row) => {
+      const raw = row.raw as Record<string, unknown>;
+      const message = raw?.message as Record<string, unknown> | undefined;
+      if (row.type !== 'message' || message?.role !== 'assistant') return [];
+      const usage = message.usage as Record<string, unknown> | undefined;
+      const number = (value: unknown) =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const input = number(usage?.input),
+        cached = number(usage?.cacheRead),
+        write = number(usage?.cacheWrite);
+      return [
+        {
+          id: row.id,
+          contentHash: createHash('sha256').update(JSON.stringify(raw)).digest('hex'),
+          history: true,
+          historyParentId: row.parentId,
+          createdAt: row.timestamp ?? '',
+          complete: true,
+          responseId: message.responseId,
+          cost: row.cost ?? null,
+          usage: {
+            prompt_tokens:
+              input !== undefined && cached !== undefined && write !== undefined
+                ? input + cached + write
+                : undefined,
+            cached_tokens: cached,
+            completion_tokens: number(usage?.output),
+          },
+        },
+      ];
+    });
+    this.db
+      .prepare(`INSERT INTO pi_cost_views (source_id,generation,offset,version,records) VALUES (?,?,?,?,?)
+      ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,version=excluded.version,records=excluded.records`)
+      .run(
+        sourceId,
+        source.generation as number,
+        source.offset as number,
+        costCacheVersion,
+        JSON.stringify(records),
+      );
+    return JSON.parse(JSON.stringify(records)) as Array<Record<string, unknown>>;
+  }
+
+  /** Persist each session total against its active history and captured request summaries. */
+  listSessionCostTotals() {
+    const sources = this.db
+      .prepare(`SELECT s.id, s.session_id AS sessionId, s.active_generation AS generation,
+      g.offset, s.path, json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
+      EXISTS(SELECT 1 FROM pi_hidden h WHERE h.session_id = s.session_id) AS hidden
+      FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+      WHERE s.status <> 'cleaned'`)
+      .all();
+    const captures = this.list();
+    const grouped = new Map<string, typeof captures>();
+    for (const record of captures) {
+      const id = record.sessionId ?? `request:${record.id}`;
+      const bucket = grouped.get(id) ?? [];
+      bucket.push(record);
+      grouped.set(id, bucket);
+    }
+    const sourcesBySession = new Map<string, typeof sources>();
+    for (const source of sources) {
+      const session = String(source.sessionId);
+      const bucket = sourcesBySession.get(session) ?? [];
+      bucket.push(source);
+      sourcesBySession.set(session, bucket);
+    }
+    const scopes: {
+      scope: string;
+      source: (typeof sources)[number] | undefined;
+      captures: typeof captures;
+    }[] = [];
+    for (const [session, records] of grouped) {
+      const matching = sourcesBySession.get(session) ?? [];
+      if (matching.length === 1 && matching[0]?.hidden) continue;
+      scopes.push({
+        scope: `session:${session}`,
+        source: matching.length === 1 ? matching[0] : undefined,
+        captures: records,
+      });
+    }
+    for (const source of sources) {
+      const session = String(source.sessionId);
+      if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
+      if (sourcesBySession.get(session)?.length === 1 && grouped.has(session)) continue;
+      scopes.push({ scope: `source:${String(source.id)}`, source, captures: [] });
+    }
+    const readCache = this.db.prepare(
+      'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
+    );
+    const writeCache =
+      this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
+    if (sources.some((source) => typeof source.parentPath === 'string')) {
+      const globalFingerprint = createHash('sha256')
+        .update(JSON.stringify([costCacheVersion, sources, captures]))
+        .digest('hex');
+      const cached = readCache.get('clones:global');
+      if (cached?.fingerprint === globalFingerprint)
+        return JSON.parse(String(cached.summary)) as ReturnType<typeof sumSessionCosts>[];
+      const historyBySource = sources.map((source) => this.listPiCostRecords(String(source.id)));
+      // Clone files contain all branches, including replies no longer on the parent's current branch.
+      const identityBySource = sources.map((source) =>
+        this.listPiEntries(String(source.id)).flatMap((entry) => {
+          const raw = entry.raw as Record<string, unknown>;
+          const message = raw?.message as Record<string, unknown> | undefined;
+          return entry.type === 'message' && message?.role === 'assistant'
+            ? [
+                {
+                  id: entry.id,
+                  contentHash: createHash('sha256').update(JSON.stringify(raw)).digest('hex'),
+                },
+              ]
+            : [];
+        }),
+      );
+      const cloned = reconcileClonedHistory(
+        sources.map((source, index) => ({
+          path: String(source.path),
+          ...(typeof source.parentPath === 'string' ? { parentPath: source.parentPath } : {}),
+          records: identityBySource[index]!,
+        })),
+      );
+      const indexById = new Map(sources.map((source, index) => [String(source.id), index]));
+      const seen = new Set<string>();
+      const totals = scopes.map(({ source, captures: records }) => {
+        const index = source ? indexById.get(String(source.id)) : undefined;
+        const history = index === undefined ? [] : historyBySource[index]!;
+        const keys = new Map(
+          (index === undefined ? [] : cloned[index]!).map((item) => [
+            JSON.stringify([item.id, item.contentHash]),
+            item.globalKey,
+          ]),
+        );
+        const actual = records.map((record) => ({
+          ...record.summary,
+          branchId: record.branchId,
+          createdAt: record.createdAt,
+        }));
+        const matched = reconcileSessionRecords(history, actual);
+        const unique = matched.filter((record) => {
+          const raw = record as Record<string, unknown>;
+          const key = keys.get(JSON.stringify([raw.id, raw.contentHash]));
+          if (!key) return true;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        let amount = 0,
+          covered = 0;
+        let inputTokens = 0,
+          outputTokens = 0,
+          cachedTokens = 0,
+          pairedInputTokens = 0;
+        let inputCount = 0,
+          outputCount = 0,
+          cachedCount = 0,
+          totalCount = 0,
+          totalTokens = 0;
+        for (const record of unique) {
+          const usage =
+            record.usage && typeof record.usage === 'object'
+              ? (record.usage as Record<string, unknown>)
+              : {};
+          const details =
+            usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
+              ? (usage.prompt_tokens_details as Record<string, unknown>)
+              : {};
+          const valid = (value: unknown): value is number =>
+            typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+          const input = usage.prompt_tokens,
+            output = usage.completion_tokens;
+          const cached = [
+            details.cached_tokens,
+            usage.prompt_cache_hit_tokens,
+            usage.cached_read_tokens,
+            usage.cached_tokens,
+          ].find(valid);
+          if (valid(input)) {
+            inputTokens += input;
+            inputCount++;
+          }
+          if (valid(output)) {
+            outputTokens += output;
+            outputCount++;
+          }
+          if (valid(input) && valid(output)) {
+            totalTokens += input + output;
+            totalCount++;
+          }
+          if (valid(input) && valid(cached) && cached <= input) {
+            cachedTokens += cached;
+            pairedInputTokens += input;
+            cachedCount++;
+          }
+          const cost = record.cost as { amount?: unknown } | null | undefined;
+          if (
+            typeof cost?.amount === 'number' &&
+            Number.isFinite(cost.amount) &&
+            cost.amount >= 0
+          ) {
+            amount += cost.amount;
+            covered++;
+          }
+        }
+        return {
+          amount,
+          covered,
+          count: unique.length,
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          cachedTokens,
+          pairedInputTokens,
+          inputCount,
+          outputCount,
+          totalCount,
+          cachedCount,
+        };
+      });
+      writeCache.run('clones:global', globalFingerprint, JSON.stringify(totals));
+      return totals;
+    }
+    return scopes.map(({ scope, source, captures: records }) => {
+      const actual = records.map((record) => ({
+        ...record.summary,
+        branchId: record.branchId,
+        createdAt: record.createdAt,
+      }));
+      const fingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            costCacheVersion,
+            source?.id,
+            source?.generation,
+            source?.offset,
+            actual,
+          ]),
+        )
+        .digest('hex');
+      const cached = readCache.get(scope);
+      if (cached?.fingerprint === fingerprint)
+        return JSON.parse(String(cached.summary)) as ReturnType<typeof sumSessionCosts>;
+      const history = source ? this.listPiCostRecords(String(source.id)) : [];
+      const total = sumSessionCosts(history, actual);
+      writeCache.run(scope, fingerprint, JSON.stringify(total));
+      return total;
+    });
+  }
+
   hidePiSession(
     sessionId: string,
     baseline?: {
@@ -1117,6 +1509,8 @@ export class Storage {
         'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
       );
       for (const unit of units) cleanup.run(unit.unit_id as number);
+      this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
+      this.db.exec('DELETE FROM session_cost_totals');
       this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);

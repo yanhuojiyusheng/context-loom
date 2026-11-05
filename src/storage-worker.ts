@@ -86,6 +86,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
           ...(args as Parameters<Storage['discardPiGeneration']>),
         );
         break;
+      case 'listSessionCostTotals':
+        result = storage.listSessionCostTotals();
+        break;
       case 'listPiEntries':
         result = storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));
         break;

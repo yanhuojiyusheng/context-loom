@@ -8,6 +8,357 @@ import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { Storage } from '../src/storage.ts';
 
+test('unknown captured costs are cached per price version and never treated as zero', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-unknown-cost-'));
+  const path = join(dir, 'db.sqlite');
+  const storage = new Storage(path);
+  try {
+    storage.create({ id: 'r', createdAt: '2026-11-01T00:00:00Z', request: {} });
+    storage.complete('r', {
+      status: 'complete',
+      response: { model: 'not-in-catalog', usage: { prompt_tokens: 1, completion_tokens: 1 } },
+      rawResponse: '',
+    });
+    assert.equal(storage.list()[0]?.summary.cost, undefined);
+    const check = new DatabaseSync(path);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM request_cost_unavailable').get()?.n, 1);
+    assert.equal(storage.list()[0]?.summary.cost, undefined);
+    check.close();
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('old unknown cost caches are recalculated after model lookup changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cost-version-'));
+  const path = join(dir, 'db.sqlite');
+  let storage = new Storage(path);
+  try {
+    const timestamp = '2026-11-01T01:00:00Z';
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 'history',
+      path: '/fake/a',
+      root: '/fake',
+      identity: 'i',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp,
+          offset: 0,
+          raw: {
+            type: 'message',
+            message: {
+              role: 'assistant',
+              model: 'workbuddy/deepseek-v4.1-flash',
+              usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+            },
+          },
+        },
+      ],
+    });
+    storage.create({ id: 'r', sessionId: 'capture', createdAt: timestamp, request: {} });
+    storage.complete('r', {
+      status: 'complete',
+      response: {
+        model: 'deepseek/deepseek-v4.1-flash-1017',
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      },
+      rawResponse: '',
+    });
+    storage.listSessionCostTotals();
+    storage.close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "DELETE FROM request_costs; DELETE FROM pi_costs; INSERT OR REPLACE INTO request_cost_unavailable (record_id,version) VALUES ('r','old'); UPDATE pi_cost_views SET version='old', records=json_set(records,'$[0].cost',null); UPDATE session_cost_totals SET fingerprint='old',summary='{\"amount\":0,\"covered\":0,\"count\":1}'",
+      );
+    } finally {
+      db.close();
+    }
+    storage = new Storage(path);
+    const totals = storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((n, item) => n + item.count, 0),
+      2,
+    );
+    assert.equal(
+      totals.reduce((n, item) => n + item.covered, 0),
+      2,
+    );
+    assert.equal(
+      totals.reduce((n, item) => n + item.amount, 0),
+      0.3,
+    );
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('clone history is counted once in overall cost', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const message = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    for (const [id, path, parent] of [
+      ['p', '/a', undefined],
+      ['c', '/b', '/a'],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: {
+          hash: id,
+          header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+        },
+        entries: [
+          { id: 'shared', parentId: null, type: 'message', timestamp, offset: 0, raw: message },
+        ],
+      });
+    }
+    const clone = storage.listPiSources().find((source) => source.id === 'c');
+    assert.equal(clone?.parentPath, '/a');
+    assert.equal(clone?.parentAvailable, 1);
+    assert.equal(clone?.inheritedTokens, 1_000_000);
+    assert.deepEqual(clone?.cloneCosts, {
+      inherited: { amount: 2, covered: 1, count: 1 },
+      current: { amount: 0, covered: 0, count: 0 },
+    });
+    const totals = storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.amount, 0),
+      2,
+    );
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.count, 0),
+      1,
+    );
+    assert.deepEqual(storage.listSessionCostTotals(), totals);
+    assert.equal(
+      totals.reduce((sum, item) => sum + ('inputTokens' in item ? Number(item.inputTokens) : 0), 0),
+      1_000_000,
+    );
+    assert.equal(
+      totals.reduce((sum, item) => sum + ('totalTokens' in item ? Number(item.totalTokens) : 0), 0),
+      1_000_000,
+    );
+    storage.commitPiBatch({
+      sourceId: 'c',
+      generation: 0,
+      expectedOffset: 1,
+      offset: 2,
+      checkpoint: {
+        hash: 'updated',
+        header: { type: 'session', id: 'c', version: 3, parentSession: '/a' },
+      },
+      entries: [
+        { id: 'new', parentId: 'shared', type: 'message', timestamp, offset: 1, raw: message },
+      ],
+    });
+    const updated = storage.listSessionCostTotals();
+    assert.equal(
+      updated.reduce((sum, item) => sum + item.count, 0),
+      2,
+    );
+    assert.equal(
+      updated.reduce((sum, item) => sum + item.amount, 0),
+      4,
+    );
+    const updatedClone = storage.listPiSources().find((source) => source.id === 'c');
+    assert.equal(updatedClone?.inheritedTokens, 1_000_000);
+    assert.deepEqual(updatedClone?.cloneCosts, {
+      inherited: { amount: 2, covered: 1, count: 1 },
+      current: { amount: 2, covered: 1, count: 1 },
+    });
+    storage.hidePiSession('p');
+    assert.equal(
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.count, 0),
+      2,
+    );
+    storage.restorePiSession('p');
+    assert.equal(
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.count, 0),
+      2,
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('session totals persist, deduplicate, refresh and respect hidden sources', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/s',
+      root: '/',
+      identity: 'i',
+      status: 'available',
+    });
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        responseId: 'r',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    };
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 0,
+          raw,
+        },
+      ],
+    });
+    storage.create({ id: 'r', sessionId: 's', createdAt: '2026-11-01T00:00:00Z', request: {} });
+    storage.complete('r', {
+      status: 'complete',
+      response: {},
+      rawResponse: '',
+      summary: { responseId: 'r', complete: true },
+    });
+    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    storage.delete('r');
+    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    storage.hidePiSession('s');
+    assert.deepEqual(storage.listSessionCostTotals(), []);
+    storage.restorePiSession('s');
+    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+  } finally {
+    storage.close();
+  }
+});
+
+test('cost index follows latest branch when the active generation changes', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/synthetic/a',
+      root: '/synthetic',
+      identity: 'i',
+      status: 'available',
+    });
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+      },
+    };
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 2,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 0,
+          raw,
+        },
+        {
+          id: 'b',
+          parentId: 'a',
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 1,
+          raw,
+        },
+      ],
+    });
+    assert.deepEqual(
+      storage.listPiCostRecords('p').map((row) => row.id),
+      ['a', 'b'],
+    );
+    const generation = storage.beginPiGeneration('p');
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation,
+      expectedOffset: 0,
+      offset: 2,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 0,
+          raw,
+        },
+        {
+          id: 'c',
+          parentId: 'a',
+          type: 'message',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 1,
+          raw,
+        },
+      ],
+    });
+    assert.deepEqual(
+      storage.listPiCostRecords('p').map((row) => row.id),
+      ['a', 'b'],
+    );
+    storage.activatePiGeneration('p', generation);
+    assert.deepEqual(
+      storage.listPiCostRecords('p').map((row) => row.id),
+      ['a', 'c'],
+    );
+  } finally {
+    storage.close();
+  }
+});
+
 test('captured request list backfills and exposes previously saved response costs', () => {
   const storage = new Storage(':memory:');
   try {
@@ -120,8 +471,32 @@ test('previously imported pi replies are backfilled and remain frozen across res
     const cost = migrated.listPiEntries('p')[0]?.cost;
     assert.equal(cost?.amount, 2);
     assert.equal(cost?.model, 'gpt-6.1-terra');
+    const index = migrated.listPiCostRecords('p');
+    assert.deepEqual(
+      index.map((row) => row.cost),
+      [cost],
+    );
+    assert.doesNotMatch(JSON.stringify(index), /group\/sol/);
     migrated.close();
     const reopened = new Storage(path);
+    assert.deepEqual(reopened.listPiCostRecords('p'), index);
+    reopened.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 1,
+      offset: 2,
+      entries: [
+        {
+          id: 'b',
+          parentId: 'a',
+          type: 'message',
+          timestamp: '2026-11-01T01:00:00Z',
+          offset: 1,
+          raw,
+        },
+      ],
+    });
+    assert.equal(reopened.listPiCostRecords('p').length, 2);
     assert.deepEqual(reopened.listPiEntries('p')[0]?.cost, cost);
     reopened.close();
   } finally {
@@ -219,7 +594,9 @@ test('version 6 upgrade and worker preserve snapshots across restart', async () 
   try {
     new Storage(path).close();
     const old = new DatabaseSync(path);
-    old.exec('DROP TABLE request_costs; DROP TABLE pi_costs; PRAGMA user_version = 6');
+    old.exec(
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; PRAGMA user_version = 6',
+    );
     old.close();
     storage = new AsyncStorage(path);
     await storage.create({ id: 'r', createdAt: '2026-01-01', request: {} });
