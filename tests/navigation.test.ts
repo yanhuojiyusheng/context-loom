@@ -63,6 +63,7 @@ async function page(
     record('B', '会话 &/?#+'),
   ],
   status: object = { warnings: [] },
+  sources: object[] = [],
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -90,7 +91,7 @@ async function page(
       if (path === '/api/cost-totals') return Response.json([]);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json(status);
-      if (path === '/api/pi/sessions') return Response.json([]);
+      if (path === '/api/pi/sessions') return Response.json(sources);
       if (path === '/api/pi/sync')
         return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
       const item = records.find((record) => path === `/api/requests/${record.id}`);
@@ -162,6 +163,23 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
   assert.deepEqual(reloaded.requested, opened.requested);
+});
+
+test('home shows per-session estimated costs and incomplete coverage', async () => {
+  const items = [
+    { ...record('A', 'actual'), cost: { amount: 0.25 } },
+    record('B', 'actual'),
+    record('C', 'unknown'),
+  ];
+  const sources = [
+    { id: 'clone', sessionId: 'clone', sessionCosts: { amount: 2, covered: 1, count: 1 } },
+    { id: 'mixed', sessionId: 'actual', sessionCosts: { amount: 1.25, covered: 2, count: 3 } },
+  ];
+  const { el } = await page('', items, { warnings: [] }, sources);
+  const rows = el('sessions').children;
+  assert.match(rows[0]!.text(), /\$1\.2500.*2\/3/);
+  assert.match(rows[1]!.text(), /未知/);
+  assert.match(rows[2]!.text(), /\$2\.0000/);
 });
 
 test('home paginates sessions and retains links', async () => {

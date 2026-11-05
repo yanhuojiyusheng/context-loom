@@ -72,6 +72,7 @@ interface PiSource {
   inheritedReplies?: number | null;
   inheritedTokenReplies?: number | null;
   tokenReplies?: number | null;
+  sessionCosts?: { amount: number; covered: number; count: number };
   cloneCosts?: {
     inherited: { amount: number; covered: number; count: number };
     current: { amount: number; covered: number; count: number };
@@ -2306,10 +2307,37 @@ function renderList() {
       const requestCell = node('td', String(items.length));
       if (typeof source?.replies === 'number' && source.replies > 0)
         requestCell.append(node('small', ` · pi ${source.replies} 条回复`, 'session-coverage'));
+      const amounts = items.flatMap((item) => {
+        const amount = item.cost?.amount;
+        return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? [amount] : [];
+      });
+      const cost = source
+        ? source.sessionCosts
+        : piSourcesAvailable
+          ? {
+              amount: amounts.reduce((sum, value) => sum + value, 0),
+              covered: amounts.length,
+              count: items.length,
+            }
+          : undefined;
+      const costCell = node(
+        'td',
+        cost?.covered
+          ? cost.amount > 0 && cost.amount < 0.0001
+            ? '<$0.0001'
+            : `$${cost.amount.toFixed(4)}`
+          : '未知',
+      );
+      if (cost?.covered && cost.covered < cost.count)
+        costCell.append(node('small', `（${cost.covered}/${cost.count}）`, 'session-coverage'));
+      costCell.title = cost
+        ? `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`
+        : '费用数据暂不可用。';
       row.append(
         title,
         requestCell,
         tokenCell,
+        costCell,
         node('td', latest?.model ?? source?.lastModel ?? '—'),
         node(
           'td',
@@ -2329,7 +2357,7 @@ function renderList() {
         '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。',
         'empty',
       );
-      cell.setAttribute('colspan', '5');
+      cell.setAttribute('colspan', '6');
       row.append(cell);
       list.append(row);
     }

@@ -148,7 +148,14 @@ test('clone history is counted once in overall cost', () => {
         ],
       });
     }
-    const clone = storage.listPiSources().find((source) => source.id === 'c');
+    const sources = storage.listPiSources();
+    const clone = sources.find((source) => source.id === 'c');
+    assert.deepEqual(sources.find((source) => source.id === 'p')?.sessionCosts, {
+      amount: 2,
+      covered: 1,
+      count: 1,
+    });
+    assert.deepEqual(clone?.sessionCosts, { amount: 2, covered: 1, count: 1 });
     assert.equal(clone?.parentPath, '/a');
     assert.equal(clone?.parentAvailable, 1);
     assert.equal(clone?.inheritedTokens, 1_000_000);

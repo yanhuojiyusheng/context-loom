@@ -712,7 +712,6 @@ export class Storage {
         ON e.source_id = s.id AND e.generation = s.active_generation
       GROUP BY s.id ORDER BY s.id`)
       .all();
-    if (!sources.some((source) => source.parentAvailable === 1)) return sources;
     const captures = this.list();
     const parentEntries = new Map<string, Set<string>>();
     const readCache = this.db.prepare(
@@ -722,18 +721,43 @@ export class Storage {
       this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
     return sources.map((source) => {
-      if (source.parentAvailable !== 1) return source;
+      if (source.activeOffset === null || source.status === 'cleaned') return source;
+      const uniqueSession =
+        sources.filter(
+          (candidate) => candidate.sessionId === source.sessionId && candidate.status !== 'cleaned',
+        ).length === 1;
+      const actual = (
+        uniqueSession ? captures.filter((record) => record.sessionId === source.sessionId) : []
+      ).map((record) => ({
+        ...record.summary,
+        branchId: record.branchId,
+        createdAt: record.createdAt,
+      }));
+      const sessionFingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            costCacheVersion,
+            source.id,
+            source.activeGeneration,
+            source.activeOffset,
+            actual,
+          ]),
+        )
+        .digest('hex');
+      const sessionKey = `row:source:${source.id}`;
+      const cachedSession = readCache.get(sessionKey);
+      const sessionCosts =
+        cachedSession?.fingerprint === sessionFingerprint
+          ? JSON.parse(String(cachedSession.summary))
+          : sumSessionCosts(this.listPiCostRecords(String(source.id)), actual);
+      if (cachedSession?.fingerprint !== sessionFingerprint)
+        writeCache.run(sessionKey, sessionFingerprint, JSON.stringify(sessionCosts));
+      const withCosts = { ...source, sessionCosts };
+      if (source.parentAvailable !== 1) return withCosts;
       const parent = sources.find(
         (candidate) => candidate.path === source.parentPath && candidate.status !== 'cleaned',
       );
-      if (!parent) return source;
-      const actual = captures
-        .filter((record) => record.sessionId === source.sessionId)
-        .map((record) => ({
-          ...record.summary,
-          branchId: record.branchId,
-          createdAt: record.createdAt,
-        }));
+      if (!parent) return withCosts;
       const fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
@@ -751,7 +775,7 @@ export class Storage {
       const cacheKey = `clone:source:${source.id}`;
       const cached = readCache.get(cacheKey);
       if (cached?.fingerprint === fingerprint)
-        return { ...source, cloneCosts: JSON.parse(String(cached.summary)) };
+        return { ...withCosts, cloneCosts: JSON.parse(String(cached.summary)) };
       let original = parentEntries.get(String(parent.id));
       if (!original) {
         original = new Set(
@@ -779,7 +803,7 @@ export class Storage {
         current: sumSessionCosts(current, []),
       };
       writeCache.run(cacheKey, fingerprint, JSON.stringify(cloneCosts));
-      return { ...source, cloneCosts };
+      return { ...withCosts, cloneCosts };
     });
   }
 
