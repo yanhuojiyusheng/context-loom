@@ -506,7 +506,7 @@ details pre {
   border-left-color: var(--accent);
 }
 .chart-jump-highlight {
-  animation: chart-jump 2.5s ease-out;
+  animation: chart-jump 3s ease-out;
 }
 @keyframes chart-jump {
   0%,

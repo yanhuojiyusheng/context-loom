@@ -161,6 +161,8 @@ async function page(search = '', records: unknown[] = [request]) {
   let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
   let syncPostFails = false;
   let projection = detail;
+  let historicalProjection: typeof detail | undefined;
+  let latestRequestMessages: Record<string, unknown>[] | undefined;
   let costTotals: {
     amount: number;
     covered: number;
@@ -217,7 +219,10 @@ async function page(search = '', records: unknown[] = [request]) {
           ...request,
           id: 'request-2',
           request: {
-            messages: [...request.request.messages, { role: 'user', content: '后续问题' }],
+            messages: latestRequestMessages ?? [
+              ...request.request.messages,
+              { role: 'user', content: '后续问题' },
+            ],
           },
         });
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
@@ -234,6 +239,8 @@ async function page(search = '', records: unknown[] = [request]) {
           }
           return Response.json({});
         }
+        if (path.includes('leaf=old') && historicalProjection)
+          return Response.json(historicalProjection);
         if (path.includes('leaf=branch-a')) {
           return Response.json({
             ...projection,
@@ -276,6 +283,12 @@ async function page(search = '', records: unknown[] = [request]) {
     },
     setProjection: (next: typeof projection) => {
       projection = next;
+    },
+    setHistoricalProjection: (next: typeof detail) => {
+      historicalProjection = next;
+    },
+    setLatestRequestMessages: (next: Record<string, unknown>[]) => {
+      latestRequestMessages = next;
     },
     poll: async () => {
       assert(poll);
@@ -548,7 +561,14 @@ test('following a new request retains the open state of existing content', async
 
 test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
-  // 有代理请求时会自动选中一条：上下文区只显示这次请求，历史不能并排出现。
+  assert.match(view.el('content').text(), /历史分支 B/);
+  const dot = view
+    .el('cache-chart')
+    .children.find((child) => child.tagName === 'svg')
+    ?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.click);
+  dot.listeners.click();
+  await tick();
   const content = view.el('content').text();
   assert.match(content, /代理请求/);
   assert.doesNotMatch(content, /历史分支 B/);
@@ -567,7 +587,13 @@ test('double clicking a captured point preserves selection and highlights its la
   const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
   assert(dot?.listeners.click && dot.listeners.dblclick);
   dot.listeners.click();
+  await tick();
+  assert.equal(
+    view.el('cache-chart').children.find((child) => child.tagName === 'svg'),
+    chart,
+  );
   dot.listeners.click();
+  await tick();
   dot.listeners.dblclick();
   await tick();
   const round = view.el('content').querySelectorAll('.block-round').at(-1);
@@ -644,7 +670,88 @@ test('double clicking a historical chart point opens and highlights its historic
   assert.doesNotMatch(round.className, /chart-jump-highlight/);
 });
 
-test('a compacted historical point keeps the current context and explains the missing target', async () => {
+test('jump retains all eight uncompressed historical turns in order', async () => {
+  const view = await page('?session=session');
+  const projectedEntries = Array.from({ length: 8 }, (_, index) => {
+    const number = index + 1;
+    const question = { role: 'user', content: `question ${number}` };
+    const answer = {
+      role: 'assistant',
+      content: `answer ${number}`,
+      usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+    };
+    return [
+      { sourceEntry: { id: `question-${number}` }, messages: [question] },
+      { sourceEntry: { id: `answer-${number}` }, messages: [answer] },
+    ];
+  }).flat();
+  const path = projectedEntries.map(({ sourceEntry, messages }) => ({
+    id: sourceEntry.id,
+    type: 'message',
+    data: { message: messages[0] },
+  }));
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: projectedEntries.flatMap((entry) => entry.messages),
+      diagnostics: [],
+      projectedEntries,
+      path,
+    },
+  });
+  await view.poll();
+  assert.equal(view.el('content').querySelectorAll('.block-round').length, 8);
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'answer-1');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 8);
+  rounds.forEach((round, index) => {
+    assert.match(round.text(), new RegExp(`question ${index + 1}`));
+    assert.match(round.text(), new RegExp(`answer ${index + 1}`));
+  });
+});
+
+test('a matched captured point falls back to its historical reply when the request context changed', async () => {
+  const first = { ...request, responseId: 'same-response' };
+  const view = await page('?session=session', [
+    { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
+    first,
+  ]);
+  view.setLatestRequestMessages([{ role: 'user', content: '压缩后的新问题' }]);
+  const message = {
+    role: 'assistant',
+    content: '原来的回答',
+    responseId: 'same-response',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'user', content: '原来的问题' }, message],
+      diagnostics: [],
+      projectedEntries: [
+        { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: '原来的问题' }] },
+        { sourceEntry: { id: 'answer' }, messages: [message] },
+      ],
+      path: [{ id: 'answer', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const target = view.el('content').querySelectorAll('.message')[1];
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+  assert.match(target.text(), /原来的回答/);
+});
+
+test('a compacted historical point opens its original context without changing the chart', async () => {
   const view = await page('?session=session', []);
   const message = {
     role: 'assistant',
@@ -661,6 +768,62 @@ test('a compacted historical point keeps the current context and explains the mi
       path: [{ id: 'old', type: 'message', data: { message } }],
     },
   });
+  view.setHistoricalProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'user', content: 'old question' }, message],
+      diagnostics: [],
+      projectedEntries: [
+        { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'old question' }] },
+        { sourceEntry: { id: 'old' }, messages: [message] },
+      ],
+      path: [{ id: 'old', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'old');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  assert.match(view.el('content').text(), /old question/);
+  assert.match(view.el('content').text(), /正在查看当前历史上下文/);
+  assert.match(view.el('content').text(), /current question/);
+  const target = view.el('content').querySelectorAll('.message')[1];
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+  assert.equal(
+    view.el('cache-chart').children.find((child) => child.tagName === 'svg'),
+    chart,
+  );
+  await view.poll();
+  assert.match(view.el('content').text(), /old question/);
+  const back = descendants(view.elements.values()).find(
+    (element) => element.text() === '返回当前历史',
+  );
+  assert(back?.listeners.click);
+  back.listeners.click();
+  await tick();
+  assert.match(view.el('content').text(), /current question/);
+});
+
+test('a missing historical target keeps the current context and reports the failure', async () => {
+  const view = await page('?session=session', []);
+  const old = {
+    role: 'assistant',
+    content: 'old answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  const current = { role: 'user', content: 'current question' };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [current],
+      diagnostics: [],
+      projectedEntries: [{ sourceEntry: { id: 'current' }, messages: [current] }],
+      path: [{ id: 'old', type: 'message', data: { message: old } }],
+    },
+  });
   await view.poll();
   const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
   const dot = chart?.children.find((child) => child.dataset.id === 'old');
@@ -669,7 +832,6 @@ test('a compacted historical point keeps the current context and explains the mi
   await tick();
   assert.match(view.el('content').text(), /current question/);
   assert.match(view.el('meta').text(), /无法在当前上下文中定位/);
-  assert.ok(!view.el('content').querySelectorAll('.block-round')[0]?.scrolled);
 });
 
 test('polling keeps a selected historical point when sources or requests change', async () => {
@@ -861,6 +1023,12 @@ test('history and captured requests share the chart without duplicating a matche
   assert.match(chart.text(), /命中率 90\.0%/);
   assert.match(chart.text(), /命中率 50\.0%/);
   assert.match(chart.text(), /route → backend-new/);
+  const dot = chart.children
+    .find((child) => child.tagName === 'svg')
+    ?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.click);
+  dot.listeners.click();
+  await tick();
   assert.match(view.el('content').text(), /代理请求/);
 });
 

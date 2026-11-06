@@ -3,6 +3,7 @@ interface Summary {
   sessionId: string;
   branchId?: string | null;
   historyParentId?: string | null;
+  historyEntryId?: string;
   history?: boolean;
   createdAt: string;
   model?: string;
@@ -104,6 +105,8 @@ let piLeaf: string | undefined;
 let piDetailSequence = 0;
 let piChart: { sourceId: string; items: Summary[] } | undefined;
 let historyViewLeaf: string | undefined;
+let historyJumpLeaf: string | undefined;
+let requestSelectedByUser = false;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
@@ -1297,6 +1300,7 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
       return record;
     return {
       ...record,
+      historyEntryId: candidate.id,
       ...(candidate.model ? { model: candidate.model } : {}),
       cost: record.cost ?? candidate.cost ?? null,
     };
@@ -1505,8 +1509,10 @@ function renderChart(retry = true) {
 }
 // Keep the plot as wide as its column when the window is resized.
 if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
-async function select(id: string, updateChart = true, preserveOpen = false) {
+async function select(id: string, updateChart = true, preserveOpen = false, automatic = false) {
+  if (!automatic) requestSelectedByUser = true;
   historyViewLeaf = undefined;
+  historyJumpLeaf = undefined;
   selected = id;
   const version = ++sequence;
   deleteButton.disabled = true;
@@ -1531,10 +1537,15 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   }
 }
 async function jumpToChartPoint(item: Summary) {
+  if (!item.history && item.historyEntryId) {
+    await jumpToChartPoint({ ...item, id: item.historyEntryId, history: true });
+    return;
+  }
   let requestRound: number | undefined;
   let requestMessageIndex: number | undefined;
   if (item.history) {
     historyViewLeaf = item.id;
+    historyJumpLeaf = undefined;
     sequence++;
     selected = null;
     detail = null;
@@ -1571,24 +1582,41 @@ async function jumpToChartPoint(item: Summary) {
       }
     }
   }
-  const rounds = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'));
-  const round = item.history
-    ? rounds.find((candidate) =>
-        Array.from(candidate.querySelectorAll<HTMLElement>('.message')).some(
-          (message) => message.dataset.historyEntry === item.id,
-        ),
-      )
-    : requestRound === undefined
-      ? undefined
-      : rounds[requestRound];
-  const target =
-    round &&
-    Array.from(round.querySelectorAll<HTMLElement>('.message')).find((message) =>
-      item.history
-        ? message.dataset.historyEntry === item.id
-        : message.dataset.messageIndex === String(requestMessageIndex),
-    );
+  const findTarget = () => {
+    const rounds = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'));
+    const round = item.history
+      ? rounds.find((candidate) =>
+          Array.from(candidate.querySelectorAll<HTMLElement>('.message')).some(
+            (message) => message.dataset.historyEntry === item.id,
+          ),
+        )
+      : requestRound === undefined
+        ? undefined
+        : rounds[requestRound];
+    const target =
+      round &&
+      Array.from(round.querySelectorAll<HTMLElement>('.message')).find((message) =>
+        item.history
+          ? message.dataset.historyEntry === item.id
+          : message.dataset.messageIndex === String(requestMessageIndex),
+      );
+    return { round, target };
+  };
+  let { round, target } = findTarget();
+  if (item.history && (!round || !target)) {
+    historyJumpLeaf = item.id;
+    piDetailKey = '';
+    await renderPiHistory();
+    if (historyViewLeaf !== item.id || historyJumpLeaf !== item.id) return;
+    ({ round, target } = findTarget());
+  }
   if (!round || !target) {
+    if (item.history && historyJumpLeaf) {
+      historyJumpLeaf = undefined;
+      piDetailKey = '';
+      await renderPiHistory();
+      if (historyViewLeaf !== item.id) return;
+    }
     el('meta').textContent = '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。';
     return;
   }
@@ -1922,6 +1950,13 @@ async function renderPiHistory() {
     return null;
   });
   if (result === null || version !== piDetailSequence) return;
+  const jumpLeaf = historyJumpLeaf;
+  const historical = jumpLeaf
+    ? await api<PiDetail>(
+        `/api/pi/sessions/${encodeURIComponent(source.id)}?leaf=${encodeURIComponent(jumpLeaf)}`,
+      ).catch(() => null)
+    : null;
+  if (version !== piDetailSequence || jumpLeaf !== historyJumpLeaf) return;
   const replies: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
     const entry = object(value);
     const data = object(entry?.data);
@@ -1965,7 +2000,7 @@ async function renderPiHistory() {
   // 看起来就是页面在跳动。
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
   const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
-  const key = JSON.stringify([source, peers, piLeaf, result]);
+  const key = JSON.stringify([source, peers, piLeaf, result, jumpLeaf, historical]);
   if (key === piDetailKey) return;
   piDetailKey = key;
   // 先在游离节点里搭好再一次性替换：中间没有「内容已清空、新内容还没到」的高度塌陷。
@@ -1982,7 +2017,8 @@ async function renderPiHistory() {
     }
     select.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
     select.addEventListener('change', () => {
-      historyViewLeaf = undefined;
+      historyViewLeaf = 'current';
+      historyJumpLeaf = undefined;
       piLeaf = select.value;
       piChart = undefined;
       renderChart();
@@ -1991,15 +2027,14 @@ async function renderPiHistory() {
     selector = [node('label', '历史分支 '), select];
   }
   build.append(piSourceBar(source, selector));
-  if (historyViewLeaf) {
+  if (historyViewLeaf && historyViewLeaf !== 'current') {
     const back = node('button', '返回当前历史');
     back.type = 'button';
     back.addEventListener('click', () => {
-      historyViewLeaf = undefined;
+      historyViewLeaf = 'current';
+      historyJumpLeaf = undefined;
       piDetailKey = '';
-      const latest = currentRecords()[0];
-      if (latest) void select(latest.id);
-      else void renderPiHistory();
+      void renderPiHistory();
     });
     build.append(node('p', '正在查看当前历史上下文。', 'muted'), back);
   }
@@ -2022,14 +2057,33 @@ async function renderPiHistory() {
         'pi-usage',
       ),
     );
-  const projection = result.projection;
+  const currentProjection = result.projection;
+  const currentEntries = currentProjection?.projectedEntries ?? [];
+  const currentIds = new Set(currentEntries.map((entry) => object(object(entry)?.sourceEntry)?.id));
+  const earlierEntries = (historical?.projection?.projectedEntries ?? []).filter((entry) => {
+    const id = object(object(entry)?.sourceEntry)?.id;
+    return typeof id === 'string' && !currentIds.has(id);
+  });
+  const projection = earlierEntries.length
+    ? {
+        ...currentProjection,
+        projectedEntries: [...earlierEntries, ...currentEntries],
+        messages: [
+          ...earlierEntries.flatMap((entry) => {
+            const messages = object(entry)?.messages;
+            return Array.isArray(messages) ? messages : [];
+          }),
+          ...(currentProjection?.messages ?? []),
+        ],
+      }
+    : currentProjection;
   // 历史会话按真实请求的排版显示：连续的 system 消息折成「系统指令」，之后每条 user 开启一轮，
   // 该轮里的 assistant / toolResult 按原始顺序挂在轮内。最新一轮默认展开。
   const messages = (projection?.messages ?? [])
     .map((message) => object(message))
     .filter((message): message is Record<string, unknown> => message !== undefined);
   // 和请求视图用同一套分块估算：服务端按同样的 JSON 路径算出 units，这里只负责取数和换算。
-  const estimate = result.tokens;
+  const estimate = earlierEntries.length ? undefined : result.tokens;
   tokenUnits = estimate?.units ?? {};
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
@@ -2191,6 +2245,21 @@ async function refreshPi() {
     piSources = sourcesResult.value;
     piSourcesAvailable = true;
     piListKey = JSON.stringify(piSources);
+    const source = currentPiSource();
+    if (
+      sessionId !== null &&
+      source &&
+      !source.hidden &&
+      !requestSelectedByUser &&
+      !historyViewLeaf
+    ) {
+      historyViewLeaf = 'current';
+      sequence++;
+      selected = null;
+      detail = null;
+      deleteButton.disabled = true;
+      piDetailKey = '';
+    }
   }
   // 同步状态没变就不重建面板：按钮和已隐藏行每 2 秒重来一次会让页面闪动。
   const status = syncResult.status === 'fulfilled' ? syncResult.value : null;
@@ -2394,7 +2463,7 @@ function renderList() {
   applySessionTitle(items);
   renderChart();
   if (!historyViewLeaf && !items.some((record) => record.id === selected)) {
-    if (items[0]) void select(items[0].id, true, true);
+    if (items[0]) void select(items[0].id, true, true, true);
     else {
       sequence++;
       selected = null;
