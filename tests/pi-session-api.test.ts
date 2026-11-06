@@ -143,6 +143,15 @@ test('cost totals API reads persistent per-session totals', async () => {
         amount: 2,
         covered: 1,
         count: 1,
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        totalTokens: 1_000_000,
+        cachedTokens: 0,
+        pairedInputTokens: 1_000_000,
+        inputCount: 1,
+        outputCount: 1,
+        totalCount: 1,
+        cachedCount: 1,
         modelUsage: [
           {
             day: '2026-11-01',

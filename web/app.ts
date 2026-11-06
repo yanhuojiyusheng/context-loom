@@ -1406,14 +1406,12 @@ function renderOverview(
   stats: CacheStats[],
   home = false,
   costItems: Summary[] = items,
+  capturedCount = items.length,
 ) {
   const section = el(home ? 'home-overview' : 'session-overview');
   section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
   const grid = node('div', undefined, 'overview-grid');
-  const cloneTotals =
-    home && homeCostTotals?.length && homeCostTotals.every((item) => item.inputCount !== undefined)
-      ? homeCostTotals
-      : null;
+  const cloneTotals = home ? (homeCostTotals ?? []) : null;
   const metric = (label: string, value: string, count: number) => {
     const card = node('div', undefined, 'overview-metric');
     card.append(
@@ -1423,7 +1421,7 @@ function renderOverview(
         'small',
         cloneTotals
           ? `${count}/${cloneTotals.reduce((total, item) => total + item.count, 0)} 条记录有数据`
-          : `${count}/${items.length} 次请求有数据`,
+          : `${count}/${items.length} 条记录有数据`,
         'overview-coverage',
       ),
     );
@@ -1473,36 +1471,6 @@ function renderOverview(
     : selectedSource && !selectedSource.hidden
       ? [selectedSource]
       : [];
-  const historyStats = histories.map((history) => {
-    const parts = [history.inputTokens, history.cacheReadTokens, history.cacheWriteTokens].map(
-      tokenCount,
-    );
-    const input = parts.every((value) => value !== undefined)
-      ? sum(parts.map((value) => value ?? 0))
-      : undefined;
-    return {
-      input,
-      output: tokenCount(history.outputTokens),
-      total: tokenCount(history.totalTokens),
-      pairedInput: tokenCount(history.cachePairedInputTokens),
-      cached: tokenCount(history.cachePairedReadTokens),
-    };
-  });
-  const historyInput = historyStats.flatMap((stat) =>
-    stat.input === undefined ? [] : [stat.input],
-  );
-  const historyOutput = historyStats.flatMap((stat) =>
-    stat.output === undefined ? [] : [stat.output],
-  );
-  const historyTotal = historyStats.flatMap((stat) =>
-    stat.total === undefined ? [] : [stat.total],
-  );
-  const historyPaired = historyStats.filter(
-    (stat) =>
-      stat.pairedInput !== undefined &&
-      stat.cached !== undefined &&
-      stat.cached <= stat.pairedInput,
-  );
   const cloneMetric = (
     valueKey: 'inputTokens' | 'outputTokens' | 'totalTokens' | 'cachedTokens',
     countKey: 'inputCount' | 'outputCount' | 'totalCount' | 'cachedCount',
@@ -1521,21 +1489,21 @@ function renderOverview(
   const cloneCached = cloneMetric('cachedTokens', 'cachedCount');
   metric(
     '输入 token',
-    cloneTotals ? cloneInput.value : format([...input, ...historyInput]),
+    cloneTotals ? cloneInput.value : format(input),
     cloneTotals ? cloneInput.count : input.length,
   );
   metric(
     '输出 token',
-    cloneTotals ? cloneOutput.value : format([...output, ...historyOutput]),
+    cloneTotals ? cloneOutput.value : format(output),
     cloneTotals ? cloneOutput.count : output.length,
   );
   metric(
     '总 token',
-    cloneTotals ? cloneTotal.value : format([...totals, ...historyTotal]),
+    cloneTotals ? cloneTotal.value : format(totals),
     cloneTotals ? cloneTotal.count : totals.length,
   );
-  const allCached = [...cached, ...historyPaired.map((stat) => stat.cached ?? 0)];
-  const allPairedInput = pairedInput + sum(historyPaired.map((stat) => stat.pairedInput ?? 0));
+  const allCached = cached;
+  const allPairedInput = pairedInput;
   const displayedPairedInput = cloneTotals
     ? sum(cloneTotals.map((item) => item.pairedInputTokens ?? 0))
     : allPairedInput;
@@ -1578,7 +1546,7 @@ function renderOverview(
     grid,
     node(
       'p',
-      `共 ${items.length} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量，与实际请求可能重复计入；输入包含缓存读取与写入，缺失数据未计入。' : ''}`,
+      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${!home && selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}${home && !homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
       'muted overview-hint',
     ),
   );
@@ -1665,9 +1633,15 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
     const candidate = candidates[0];
     if (!candidate || candidates.length !== 1 || candidatesFor(candidate, true).length !== 1)
       return record;
+    const historyUsage = cacheStats(candidate.usage);
     return {
       ...record,
       historyEntryId: candidate.id,
+      ...(historyUsage.input !== undefined ||
+      historyUsage.output !== undefined ||
+      historyUsage.cached !== undefined
+        ? { usage: candidate.usage }
+        : {}),
       ...(candidate.model ? { model: candidate.model } : {}),
       cost: record.cost ?? candidate.cost ?? null,
     };
@@ -1681,17 +1655,14 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
 function renderChart(retry = true) {
   const section = el('cache-chart');
   const actual = currentRecords().reverse();
-  const actualStats = actual.map((item) =>
-    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
-  );
   const source = currentPiSource();
   const historyItems =
     source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
   const items = mergeCostRecords(actual, historyItems);
-  renderOverview(actual, actualStats, false, items);
   const stats = items.map((item) =>
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
+  renderOverview(items, stats, false, items, actual.length);
   section.replaceChildren(
     node('h2', `缓存命中率走势 · ${items.length} 条记录（捕获 ${actual.length} 次）`),
   );

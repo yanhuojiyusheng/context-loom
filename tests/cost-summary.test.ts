@@ -82,6 +82,16 @@ test('paired records retain clone identity and prefer the captured cost', () => 
   ]);
 });
 
+test('matched history with missing usage keeps captured usage', () => {
+  const usage = { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 };
+  const records = reconcileSessionRecords(
+    [{ responseId: 'x', usage: {} }],
+    [{ responseId: 'x', usage }],
+  );
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0]?.usage, usage);
+});
+
 test('legacy fallback matches branch time and complete token usage', () => {
   const usage = { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 };
   const history = [

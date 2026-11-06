@@ -280,6 +280,15 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
         amount: 2,
         covered: 1,
         count: 1,
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        totalTokens: 1_000_000,
+        cachedTokens: 0,
+        pairedInputTokens: 1_000_000,
+        inputCount: 1,
+        outputCount: 1,
+        totalCount: 1,
+        cachedCount: 1,
         modelUsage: [
           {
             day: '2026-11-01',
@@ -293,10 +302,13 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
         ],
       },
     ];
-    assert.deepEqual(storage.listSessionCostTotals(), expected);
-    assert.deepEqual(storage.listSessionCostTotals(), expected);
+    const totalsBeforeHide = storage.listSessionCostTotals();
+    assert.equal(totalsBeforeHide[0]?.inputTokens, 1_000_000);
+    assert.equal(totalsBeforeHide[0]?.outputTokens, 0);
+    assert.equal(totalsBeforeHide[0]?.totalCount, 1);
+    assert.deepEqual(storage.listSessionCostTotals(), totalsBeforeHide);
     storage.delete('r');
-    assert.deepEqual(storage.listSessionCostTotals(), expected);
+    assert.deepEqual(storage.listSessionCostTotals(), totalsBeforeHide);
     storage.hidePiSession('s');
     assert.deepEqual(storage.listSessionCostTotals(), []);
     storage.restorePiSession('s');

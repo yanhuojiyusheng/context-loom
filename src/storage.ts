@@ -5,13 +5,20 @@ import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { reconcileClonedHistory } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
-import { modelUsageByDay, reconcileSessionRecords, sumSessionCosts } from './cost-summary.ts';
+import {
+  modelUsageByDay,
+  reconcileSessionRecords,
+  sumSessionCosts,
+  sumUsage,
+} from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
-type SessionCostTotal = ReturnType<typeof sumSessionCosts> & {
-  modelUsage: ReturnType<typeof modelUsageByDay>;
-};
+const sessionTotalsVersion = `${piCostViewVersion}:usage-v1`;
+type SessionCostTotal = ReturnType<typeof sumSessionCosts> &
+  ReturnType<typeof sumUsage> & {
+    modelUsage: ReturnType<typeof modelUsageByDay>;
+  };
 
 export type RequestBody = Record<string, unknown>;
 export type CreateRecord = {
@@ -1258,7 +1265,7 @@ export class Storage {
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
     if (sources.some((source) => typeof source.parentPath === 'string')) {
       const globalFingerprint = createHash('sha256')
-        .update(JSON.stringify([piCostViewVersion, sources, captures]))
+        .update(JSON.stringify([sessionTotalsVersion, sources, captures]))
         .digest('hex');
       const cached = readCache.get('clones:global');
       if (cached?.fingerprint === globalFingerprint)
@@ -1396,7 +1403,7 @@ export class Storage {
       const fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
-            piCostViewVersion,
+            sessionTotalsVersion,
             source?.id,
             source?.generation,
             source?.offset,
@@ -1408,9 +1415,11 @@ export class Storage {
       if (cached?.fingerprint === fingerprint)
         return JSON.parse(String(cached.summary)) as SessionCostTotal;
       const history = source ? this.listPiCostRecords(String(source.id)) : [];
+      const matched = reconcileSessionRecords(history, actual);
       const total = {
         ...sumSessionCosts(history, actual),
-        modelUsage: modelUsageByDay(reconcileSessionRecords(history, actual)),
+        ...sumUsage(matched),
+        modelUsage: modelUsageByDay(matched),
       };
       writeCache.run(scope, fingerprint, JSON.stringify(total));
       return total;

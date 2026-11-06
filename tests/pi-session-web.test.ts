@@ -332,7 +332,13 @@ test('home cost merges history and captured replies without double counting', as
           id: 'a',
           type: 'message',
           cost: { amount: 0.25 },
-          data: { message: { role: 'assistant', responseId: 'same' } },
+          data: {
+            message: {
+              role: 'assistant',
+              responseId: 'same',
+              usage: { input: 5, cacheRead: 5, cacheWrite: 0, output: 5 },
+            },
+          },
         },
         {
           id: 'b',
@@ -722,6 +728,24 @@ test('session overview combines pi usage with captured requests', async () => {
       replies: 2,
     },
   ]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      ...detail.projection,
+      path: [
+        {
+          id: 'history',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              usage: { input: 100, cacheRead: 50, cacheWrite: 10, output: 20 },
+            },
+          },
+        },
+      ],
+    },
+  });
   await view.poll();
   const overview = view.el('session-overview').text();
   assert.match(overview, /输入 token170/);
@@ -732,17 +756,32 @@ test('session overview combines pi usage with captured requests', async () => {
   assert.doesNotMatch(overview, /pi 历史输入 token/);
   assert.match(overview, /可能重复计入/);
   assert.match(overview, /共 1 次请求/);
-  assert.equal(dots(view.el('cache-chart')), 1);
+  assert.equal(dots(view.el('cache-chart')), 2);
 });
 
 test('history-only overview shows pi usage and preserves unknown values', async () => {
   const view = await page('?session=session', []);
   view.setSessions([{ ...piSource, inputTokens: 100, outputTokens: 0, totalTokens: 100 }]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      ...detail.projection,
+      path: [
+        {
+          id: 'history',
+          type: 'message',
+          data: {
+            message: { role: 'assistant', usage: { input: 100, output: 0 } },
+          },
+        },
+      ],
+    },
+  });
   await view.poll();
   const overview = view.el('session-overview').text();
   assert.match(overview, /输入 token未知/);
   assert.match(overview, /输出 token0/);
-  assert.match(overview, /总 token100/);
+  assert.match(overview, /总 token未知/);
   assert.match(overview, /共 0 次请求/);
 });
 
@@ -784,11 +823,27 @@ test('home overview combines visible histories and only complete cache data', as
       totalTokens: 1998,
     },
   ]);
+  view.setCostTotals([
+    {
+      amount: 0,
+      covered: 0,
+      count: 4,
+      inputTokens: 190,
+      outputTokens: 37,
+      totalTokens: 220,
+      cachedTokens: 55,
+      pairedInputTokens: 190,
+      inputCount: 3,
+      outputCount: 4,
+      totalCount: 3,
+      cachedCount: 3,
+    },
+  ]);
   await view.poll();
   const overview = view.el('home-overview').text();
   assert.match(overview, /输入 token190/);
   assert.match(overview, /输出 token37/);
-  assert.match(overview, /总 token290/);
+  assert.match(overview, /总 token220/);
   assert.match(overview, /缓存命中 token55/);
   assert.match(overview, /总缓存命中率28\.9%/);
   assert.match(overview, /可能重复计入/);
@@ -1268,7 +1323,13 @@ test('overview counts matched responses once and uses the history cost when need
           id: 'one',
           type: 'message',
           cost: { amount: 0.25 },
-          data: { message: { role: 'assistant', responseId: 'same' } },
+          data: {
+            message: {
+              role: 'assistant',
+              responseId: 'same',
+              usage: { input: 5, cacheRead: 5, cacheWrite: 0, output: 5 },
+            },
+          },
         },
         {
           id: 'two',
@@ -1281,6 +1342,10 @@ test('overview counts matched responses once and uses the history cost when need
   });
   await view.poll();
   const text = view.el('session-overview').text();
+  assert.match(text, /输入 token101\/2 条记录有数据/);
+  assert.match(text, /输出 token51\/2 条记录有数据/);
+  assert.match(text, /总 token151\/2 条记录有数据/);
+  assert.match(text, /缓存命中 token51\/2 条记录有数据/);
   assert.match(text, /估算费用（美元）/);
   assert.match(text, /\$0\.7500/);
   assert.match(text, /2\/2 条记录有费用/);

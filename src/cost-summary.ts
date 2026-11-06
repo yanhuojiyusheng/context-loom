@@ -121,6 +121,9 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
     values.push({
       ...item,
       ...(matched ?? {}),
+      ...(matched && tokens(matched.usage).every((value) => value === undefined)
+        ? { usage: item.usage }
+        : {}),
       ...(model === undefined ? {} : { model }),
       cost: item.cost ?? matched?.cost,
     });
@@ -162,6 +165,41 @@ export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
   return [...groups.values()].sort(
     (a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model),
   );
+}
+
+export function sumUsage(records: readonly CostRecord[]) {
+  const result = {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    pairedInputTokens: 0,
+    inputCount: 0,
+    outputCount: 0,
+    totalCount: 0,
+    cachedCount: 0,
+  };
+  for (const record of records) {
+    const [input, cached, output] = tokens(record.usage);
+    if (input !== undefined) {
+      result.inputTokens += input;
+      result.inputCount++;
+    }
+    if (output !== undefined) {
+      result.outputTokens += output;
+      result.outputCount++;
+    }
+    if (input !== undefined && output !== undefined) {
+      result.totalTokens += input + output;
+      result.totalCount++;
+    }
+    if (input !== undefined && cached !== undefined && cached <= input) {
+      result.cachedTokens += cached;
+      result.pairedInputTokens += input;
+      result.cachedCount++;
+    }
+  }
+  return result;
 }
 
 export function sumSessionCosts(history: CostRecord[], actual: CostRecord[]): CostTotal {

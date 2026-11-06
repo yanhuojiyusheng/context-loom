@@ -64,6 +64,7 @@ async function page(
   ],
   status: object = { warnings: [] },
   sources: object[] = [],
+  totals: object[] = [],
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -88,7 +89,7 @@ async function page(
     setTimeout: () => {},
     fetch: async (path: string) => {
       requested.push(path);
-      if (path === '/api/cost-totals') return Response.json([]);
+      if (path === '/api/cost-totals') return Response.json(totals);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json(status);
       if (path === '/api/pi/sessions') return Response.json(sources);
@@ -132,11 +133,11 @@ test('session overview aggregates reported usage with weighted cache coverage', 
   ];
   const { el } = await page('?session=first', items);
   const overview = el('session-overview').text();
-  assert.match(overview, /输入 token1,0503\/3 次请求有数据/u);
-  assert.match(overview, /输出 token302\/3 次请求有数据/u);
-  assert.match(overview, /总 token1,0302\/3 次请求有数据/u);
-  assert.match(overview, /缓存命中 token902\/3 次请求有数据/u);
-  assert.match(overview, /总缓存命中率9\.0%2\/3 次请求有数据/u);
+  assert.match(overview, /输入 token1,0503\/3 条记录有数据/u);
+  assert.match(overview, /输出 token302\/3 条记录有数据/u);
+  assert.match(overview, /总 token1,0302\/3 条记录有数据/u);
+  assert.match(overview, /缓存命中 token902\/3 条记录有数据/u);
+  assert.match(overview, /总缓存命中率9\.0%2\/3 条记录有数据/u);
   assert.match(overview, /历史上下文会重复计入/u);
 });
 
@@ -207,12 +208,33 @@ test('home overview includes all sessions across pages and reports partial usage
     ...record(`r${index}`, `s${index}`),
     usage: index === 20 ? null : { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 50 },
   }));
-  const { el } = await page('', items);
+  const { el } = await page(
+    '',
+    items,
+    undefined,
+    [],
+    [
+      {
+        amount: 0,
+        covered: 0,
+        count: 21,
+        inputTokens: 2000,
+        outputTokens: 200,
+        totalTokens: 2200,
+        cachedTokens: 1000,
+        pairedInputTokens: 2000,
+        inputCount: 20,
+        outputCount: 20,
+        totalCount: 20,
+        cachedCount: 20,
+      },
+    ],
+  );
   const overview = el('home-overview').text();
   assert.match(overview, /所有会话总览/u);
-  assert.match(overview, /输入 token2,00020\/21 次请求有数据/u);
-  assert.match(overview, /总 token2,20020\/21 次请求有数据/u);
-  assert.match(overview, /总缓存命中率50\.0%20\/21 次请求有数据/u);
+  assert.match(overview, /输入 token2,00020\/21 条记录有数据/u);
+  assert.match(overview, /总 token2,20020\/21 条记录有数据/u);
+  assert.match(overview, /总缓存命中率50\.0%20\/21 条记录有数据/u);
   el('session-pagination').children[2]?.listeners.click?.();
   assert.equal(el('home-overview').text(), overview);
 });
