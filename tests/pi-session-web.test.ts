@@ -1610,6 +1610,34 @@ test('home list shows elapsed update times and refreshes them while polling', as
   assert.equal(times()[1], '1m');
 });
 
+test('home list orders all session sources by their newest update', async () => {
+  const view = await page('', [
+    { ...request, sessionId: 'combined', createdAt: '2026-01-02T00:00:00Z' },
+    { ...request, id: 'other', sessionId: 'proxy', createdAt: '2026-01-03T00:00:00Z' },
+  ]);
+  view.setSessions([
+    { ...piSource, id: 'a', sessionId: 'old', updatedAt: '2026-01-01T00:00:00Z' },
+    { ...piSource, id: 'b', sessionId: 'combined', updatedAt: '2026-01-05T00:00:00Z' },
+    { ...piSource, id: 'c', sessionId: 'history', updatedAt: '2026-01-04T00:00:00Z' },
+    {
+      ...piSource,
+      id: 'd',
+      sessionId: 'conflict',
+      conflict: true,
+      updatedAt: '2026-01-06T00:00:00Z',
+    },
+    { ...piSource, id: 'e', sessionId: 'unknown', updatedAt: 'invalid' },
+  ]);
+  await view.poll();
+  const rows = view.el('sessions').children;
+  assert.deepEqual(
+    rows.map((row) => row.children[0]?.children[0]?.title),
+    ['conflict', 'combined', 'history', 'proxy', 'old', 'unknown'],
+  );
+  assert.equal(rows[1]?.children[5]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
+  assert.equal(rows[5]?.children[5]?.text(), '—');
+});
+
 test('polling updates synchronization state even when requests do not change', async () => {
   const view = await page();
   view.setSync({ phase: 'importing', completed: 2, failed: 1, error: '来源不可访问' });

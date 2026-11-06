@@ -2742,6 +2742,21 @@ function renderList() {
       })),
       ...isolated.map((source) => ({ id: source.sessionId, items: [], source })),
     ];
+    const updatedAt = (row: (typeof rows)[number]) => {
+      const times = [row.items[0]?.createdAt, row.source?.updatedAt]
+        .filter((value): value is string => Boolean(value))
+        .map((value) => ({ value, time: Date.parse(value) }))
+        .filter(({ time }) => Number.isFinite(time));
+      return times.reduce<(typeof times)[number] | undefined>(
+        (latest, item) => (!latest || item.time > latest.time ? item : latest),
+        undefined,
+      );
+    };
+    rows.sort((a, b) => {
+      const aTime = updatedAt(a)?.time ?? -Infinity;
+      const bTime = updatedAt(b)?.time ?? -Infinity;
+      return aTime === bTime ? 0 : aTime > bTime ? -1 : 1;
+    });
     renderOverview(
       records,
       records.map((item) => cacheStats(item.usage)),
@@ -2755,7 +2770,8 @@ function renderList() {
     const pages = Math.max(1, Math.ceil(rows.length / sessionsPerPage));
     sessionPage = Math.min(sessionPage, pages - 1);
     const visible = rows.slice(sessionPage * sessionsPerPage, (sessionPage + 1) * sessionsPerPage);
-    for (const { id, items, source } of visible) {
+    for (const rowData of visible) {
+      const { id, items, source } = rowData;
       const latest = items[0];
       const row = node('tr', undefined, 'session-row');
       const link = node('a', sessionTitle(items, id, source), 'session-link');
@@ -2828,11 +2844,11 @@ function renderList() {
       costCell.title = cost
         ? `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`
         : '费用数据暂不可用。';
-      const updatedAt = latest?.createdAt ?? source?.updatedAt;
+      const time = updatedAt(rowData);
       const timeCell = node('td', '—');
-      if (updatedAt) {
-        timeCell.dataset.updatedAt = updatedAt;
-        const date = new Date(updatedAt);
+      if (time) {
+        timeCell.dataset.updatedAt = time.value;
+        const date = new Date(time.time);
         if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString();
       }
       row.append(
