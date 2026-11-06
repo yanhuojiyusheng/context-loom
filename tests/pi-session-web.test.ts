@@ -141,8 +141,8 @@ const detail: {
   // 服务端对投影消息算出的分块估算；路径必须与页面渲染出的块一一对应。
   tokens: {
     units: {
-      'messages[0].content.sections[0]': 300,
-      'messages[0].content.sections[1]': 120,
+      'messages[0].content[0].sections[0]': 300,
+      'messages[0].content[1].sections[0]': 120,
       'messages[1].content': 40,
       'messages[2].content[0]': 60,
       'messages[2].content[1]': 80,
@@ -1536,7 +1536,7 @@ test('pi history shows the model, system prompt and pi-reported usage', async ()
   await view.poll();
   const panel = view.el('content').text();
   assert.match(panel, /系统指令/);
-  assert.match(panel, /你是 pi 助手 · 10 字符/);
+  assert.match(panel, /你是 pi 助手 · 8 字符/);
   assert.match(panel, /第 1 轮/);
   assert.match(panel, /模型 group\/sol → deepseek\/v4/);
   assert.match(panel, /结束 toolUse/);
@@ -1544,15 +1544,100 @@ test('pi history shows the model, system prompt and pi-reported usage', async ()
   assert.match(panel, /read · call_1/);
   assert.match(panel, /文件内容/);
   assert.match(panel, /工具调用/);
-  // 子块也要有 token 数和占比，和实际请求的渲染一致（分母是最后一条 assistant 的输入 token）。
+  // 历史投影不是某次请求快照，保留估算值但不拿某次真实输入量当分母。
   assert.match(panel, /300 token/);
-  assert.match(panel, /2\.7%/);
   assert.match(panel, /260 token/);
-  assert.match(panel, /2\.3%/);
+  assert.doesNotMatch(panel, /2\.7%|2\.3%/);
+  assert.match(panel, /历史投影.*不显示.*占比/);
   assert.match(panel, /分块估算合计 ≈680 token/);
   assert.doesNotMatch(panel, /NaN/);
   // 内容块必须是渲染结果或原文切换，不能把整条消息当成 JSON 打印出来。
   assert.doesNotMatch(panel, /"role": "assistant"/);
+});
+
+test('pi history renders thinking text and keeps the full original object on double click', async () => {
+  const view = await page('?session=session', []);
+  const thinking = {
+    type: 'thinking',
+    thinking: '**Updating image source rules**',
+    thinkingSignature: 'reasoning_content',
+  };
+  const redacted = { type: 'thinking', thinking: '', redacted: true, thinkingSignature: 'opaque' };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        { role: 'user', content: 'question' },
+        { role: 'assistant', content: [thinking, redacted] },
+      ],
+      diagnostics: [],
+    },
+    tokens: {
+      ...detail.tokens,
+      units: { 'messages[1].content[0]': 21, 'messages[1].content[1]': 5 },
+      estimated: 26,
+    },
+  });
+  await view.poll();
+  const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+  const blocks = all(view.el('content')).filter(
+    (item) => item.className === 'content-block block-thinking',
+  );
+  assert.equal(blocks.length, 2);
+  const body = blocks[0]?.children[1];
+  assert(body?.listeners.dblclick);
+  assert.equal(body.dataset.view, 'rendered');
+  assert.equal(body.text(), 'Updating image source rules');
+  assert.ok(all(body).some((item) => item.tagName === 'strong'));
+  assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
+  assert.doesNotMatch(blocks[0]?.children[0]?.text() ?? '', /thinkingSignature/);
+  body.listeners.dblclick();
+  assert.equal(body.dataset.view, 'raw');
+  assert.equal(body.text(), JSON.stringify(thinking, null, 2));
+  body.listeners.dblclick();
+  assert.equal(body.dataset.view, 'rendered');
+  assert.equal(body.text(), 'Updating image source rules');
+  assert.equal(blocks[1]?.children[1]?.text(), JSON.stringify(redacted, null, 2));
+});
+
+test('history raw blocks retain each saved system section and the original toolCall object', async () => {
+  const view = await page('?session=session', []);
+  const sections = { first: 'first section\n', second: '  second section\n' };
+  const call = {
+    type: 'toolCall',
+    id: 'call_1',
+    name: 'read',
+    arguments: { path: 'a.ts' },
+    thoughtSignature: 'signature',
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        { role: 'system', sections },
+        { role: 'user', content: 'question' },
+        { role: 'assistant', content: [call] },
+      ],
+      diagnostics: [],
+    },
+  });
+  await view.poll();
+  const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+  const blocks = all(view.el('content'));
+  const system = blocks.filter((item) => item.className === 'content-block block-system');
+  assert.equal(system.length, 2);
+  for (const [index, original] of Object.values(sections).entries()) {
+    const body = system[index]?.children[1];
+    assert(body?.listeners.dblclick);
+    body.listeners.dblclick();
+    assert.equal(body.text(), original);
+  }
+  const callBlock = blocks.find((item) => item.className === 'content-block block-call');
+  const body = callBlock?.children[1];
+  assert(body?.listeners.dblclick);
+  body.listeners.dblclick();
+  assert.equal(body.text(), JSON.stringify(call, null, 2));
+  assert.match(view.el('content').text(), /历史来自 pi，不代表实际发送的完整请求/);
 });
 
 test('pi source summary supplies list title, model and usage without proxy records', async () => {

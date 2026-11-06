@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { createLoomServer } from '../src/server.ts';
+import { countTokens } from '../src/tokens.ts';
 
 // Every path, database, and listening socket belongs to this test. In particular,
 // background sync must never discover the developer's real pi sessions.
@@ -212,6 +213,31 @@ test('history API exposes persisted costs on the projected reply', async () => {
     assert.equal(result.status, 200);
     assert.equal(result.body.projection.path[0].cost.amount, 0.15);
     assert.equal(result.body.projection.path[0].cost.model, 'deepseek-flash');
+  });
+});
+
+test('captured request token estimates use the saved forwarded version', async () => {
+  await fixture(async ({ base, storage }) => {
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const received = { messages: [{ role: 'user', content: 'short' }] };
+    const forwarded = {
+      messages: [{ role: 'user', content: 'a completely different longer sentence' }],
+    };
+    await storage.create({
+      id,
+      sessionId: 'session',
+      createdAt: '2026-01-01',
+      request: received,
+      forwardedRequest: forwarded,
+    });
+    const response = await json(base, `/api/requests/${id}`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.request, received);
+    assert.deepEqual(response.body.forwardedRequest, forwarded);
+    assert.equal(
+      response.body.tokens.units['messages[0].content'],
+      countTokens(forwarded.messages[0]?.content ?? ''),
+    );
   });
 });
 

@@ -74,8 +74,8 @@ export function inferUserTokenDelta(
 ): { index: number; tokens: number } | undefined {
   const a = object(previous);
   const b = object(current);
-  const ar = object(a.request);
-  const br = object(b.request);
+  const ar = object(a.forwardedRequest ?? a.request);
+  const br = object(b.forwardedRequest ?? b.request);
   const ap = object(a.response);
   const bp = object(b.response);
   const model = backendOf(a);

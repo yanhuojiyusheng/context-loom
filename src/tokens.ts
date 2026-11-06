@@ -125,6 +125,10 @@ function contentUnits(
   value.forEach((part, index) => {
     const item = object(part);
     const partPath = `${path}[${index}]`;
+    if (typeof part === 'string') {
+      total += contentUnits(partPath, part, split, units, imageUnits, unknownImages);
+      return;
+    }
     if (['image', 'image_url', 'input_image'].includes(String(item.type))) {
       const url = typeof item.image_url === 'string' ? item.image_url : object(item.image_url).url;
       const source =
@@ -160,7 +164,7 @@ function contentUnits(
     total +=
       text === undefined
         ? estimate(partPath, part, units)
-        : contentUnits(partPath, text, split, units, imageUnits, unknownImages);
+        : contentUnits(partPath, text, false, units, imageUnits, unknownImages);
   });
   return total;
 }

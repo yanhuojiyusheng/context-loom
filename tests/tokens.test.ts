@@ -97,6 +97,26 @@ test('blocks are keyed by the JSON path the page renders', () => {
   assert.ok(messages > 0);
 });
 
+test('structured instruction parts and saved history sections use their rendered block paths', () => {
+  const text = 'head<skills>skills text</skills>tail';
+  const estimate = requestTokens(
+    {
+      messages: [
+        { role: 'system', content: [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] },
+        { role: 'system', content: ['first', '<skills>saved skills</skills>'] },
+      ],
+    },
+    null,
+  );
+  assert.equal(estimate.units['messages[0].content[0]'], countTokens(text));
+  assert.equal(estimate.units['messages[0].content[0].sections[0]'], undefined);
+  assert.equal(estimate.units['messages[1].content[0].sections[0]'], countTokens('first'));
+  assert.equal(
+    estimate.units['messages[1].content[1].sections[0]'],
+    countTokens('<skills>saved skills</skills>'),
+  );
+});
+
 test('skill estimates do not add child counts to the section total', () => {
   const entry = '<skill><name>read</name><description>read files</description></skill>';
   const text = `<skills>\n${entry}\n${entry}\n</skills>`;

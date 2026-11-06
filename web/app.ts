@@ -448,7 +448,14 @@ function block(
   );
   // 字符数放在缩略内容之后：先读内容，再决定要不要点开看全文。
   const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
-  const preview = kind === 'image' ? '' : clipped ? `${snippet} · ${text.length} 字符` : '';
+  const preview =
+    kind === 'image'
+      ? ''
+      : clipped
+        ? `${snippet} · ${text.length} 字符`
+        : text.length
+          ? `空白字符 · ${text.length} 字符`
+          : '';
   summary.append(
     blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
@@ -795,9 +802,14 @@ function renderMessage(
       return;
     }
     if (typeof value === 'string') {
-      // Raw view keeps the exact shape the request carried, including a part's JSON envelope.
-      const rawValue = envelope ?? value;
+      // Empty placeholders carry no text; whitespace is retained because it can consume tokens.
+      if (!value.length) return;
       if (role === 'system' || role === 'developer') {
+        // A structured part is one source object, even when its text contains section markers.
+        if (envelope !== undefined) {
+          add('system', value, '', undefined, path);
+          return;
+        }
         // Explicit section delimiters only. Untagged plugin additions cannot be attributed.
         const markers =
           /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
@@ -821,21 +833,17 @@ function renderMessage(
         }
         if (offset < value.length || !value.length)
           add('system', value.slice(offset), '', undefined, sectionPath());
-      } else add(result ? 'result' : 'text', value, association, rawValue, path);
+      } else add(result ? 'result' : 'text', value, association, undefined, path);
       return;
     }
     const part = object(value);
     const type = String(part?.type ?? 'unknown');
     if (type === 'text' && typeof part?.text === 'string') {
       content(part.text, part, path);
-      const extra = Object.fromEntries(
-        Object.entries(part).filter(([key]) => !['type', 'text'].includes(key)),
-      );
-      if (Object.keys(extra).length) add('unknown', extra, '文本附加字段');
     } else {
       const kind = ['thinking', 'reasoning', 'redacted_thinking'].includes(type)
         ? 'thinking'
-        : ['tool_call', 'tool_use'].includes(type)
+        : ['tool_call', 'toolCall', 'tool_use'].includes(type)
           ? 'call'
           : ['tool_result'].includes(type)
             ? 'result'
@@ -849,7 +857,14 @@ function renderMessage(
           : kind === 'image' && path && tokenUnknownImages.includes(path)
             ? '图片 token 未知'
             : type;
-      add(kind, value, description, value, path);
+      // 思考块的正文用于渲染，双击时仍展示包含签名等字段的完整原始对象。
+      const thinkingText =
+        kind === 'thinking' && type !== 'redacted_thinking'
+          ? [part?.thinking, part?.text].find(
+              (text): text is string => typeof text === 'string' && text.length > 0,
+            )
+          : undefined;
+      add(kind, thinkingText ?? value, description, value, path);
     }
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
@@ -870,7 +885,7 @@ function renderMessage(
     if (key === 'content') {
       if (value !== null) content(value, undefined, `${base}.content`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
-      add('thinking', value, key, value, `${base}.${key}`);
+      if (value !== '') add('thinking', value, key, value, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {
       for (const [position, call] of value.entries()) {
         add('call', call, callDescription(call), call, `${base}.tool_calls[${position}]`);
@@ -886,24 +901,37 @@ function renderMessage(
   }
   return item;
 }
+function renderTabs() {
+  el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
+  el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
+}
 function render() {
   if (!detail) return;
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
+  const missingForwarded = detail.forwardedRequest == null;
+  const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
   tokenUnits = estimate?.units ?? {};
   tokenImageUnits = estimate?.imageUnits ?? {};
   tokenUnknownImages = estimate?.unknownImages ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
   tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
-  el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
-  el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
+  renderTabs();
   el('meta').textContent =
-    `${new Date(detail.createdAt).toLocaleString()} · ${detail.request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
+    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
   // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
   renderPiBar();
   const content = el('content');
   content.replaceChildren();
+  if (missingForwarded)
+    content.append(
+      node('p', '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。', 'note'),
+    );
+  else if (!object(detail.forwardedRequest))
+    content.append(
+      node('p', '实际转发请求的格式不是对象，无法按分块显示；请查看原始请求视图。', 'note'),
+    );
   // 下一次回到「没有选中请求」的状态时要重新构建历史（它自己的缓存键已经不成立了）。
   piDetailKey = '';
   const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
@@ -953,7 +981,7 @@ function render() {
     stats.append(
       node(
         'p',
-        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && detail.request.model ? `（请求里写的是 ${detail.request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${hidden}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${hidden}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
         'muted',
       ),
     );
@@ -978,7 +1006,7 @@ function render() {
       'muted',
     ),
   );
-  const meta = requestMeta(detail.request);
+  const meta = requestMeta(request);
   if (meta) content.append(meta);
   content.append(stats);
   if (mode === 'raw') {
@@ -994,17 +1022,17 @@ function render() {
   content.append(
     node(
       'p',
-      '按模型实际输入的顺序显示所选请求携带的上下文：工具定义 → 系统指令 → 对话，并追加本次模型回复。请求体里 tools 排在 messages 之后，但服务端先渲染工具定义、再渲染指令、最后才是对话；两侧顺序不一致，所以不能按请求体字段顺序推断。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
+      '按页面整理顺序显示所选请求携带的上下文：工具定义 → 系统指令 → 对话，并追加本次模型回复。上游如何组织模型输入取决于服务端。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
       'note',
     ),
   );
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
-  const messages = detail.request.messages;
-  const toolCount = Array.isArray(detail.request.tools) ? detail.request.tools.length : 0;
-  // Model input order, not JSON field order: the serving stack renders tool definitions before the
-  // instructions and the conversation. Instruction messages stay first (pi folds them into
-  // messages[0]); a system message that appears later in the array keeps its original position.
+  const messages = Array.isArray(request.messages)
+    ? request.messages.map((message) => object(message) ?? {})
+    : [];
+  const toolCount = Array.isArray(request.tools) ? request.tools.length : 0;
+  // Show leading instructions together; later instruction messages keep their original positions.
   const instruction = (message: Record<string, unknown>) =>
     message.role === 'system' || message.role === 'developer';
   let split = 0;
@@ -1037,7 +1065,7 @@ function render() {
     (last, message, index) => (message.role === 'user' ? index : last),
     -1,
   );
-  if (detail.request.tools !== undefined) received.append(toolsBlock(detail.request.tools));
+  if (request.tools !== undefined) received.append(toolsBlock(request.tools));
   // The leading instruction run is one foldable block; a system message further down stays in place.
   if (split > 0) {
     const tokens = messageTokens(Array.from({ length: split }, (_, index) => index));
@@ -2127,35 +2155,27 @@ function renderPiSync(status: PiSyncStatus | null) {
     panel.append(row);
   }
 }
-// pi 的 system 消息把提示词切成 sections，content 是空串；直接读 content 会得到一片空白。
-// 这里按 pi 写入的顺序拼回去，renderMessage 再把 skills/mcp/project_context 拆成独立块。
-function piSystemText(message: Record<string, unknown>): string {
+// pi saves system instructions as independent sections; keep their original boundaries.
+function piSystemContent(message: Record<string, unknown>): string | string[] {
   const sections = object(message.sections);
   if (!sections) return typeof message.content === 'string' ? message.content : '';
-  return Object.entries(sections)
-    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
-    .map(([, text]) => text)
-    .join('\n\n');
+  return Object.values(sections).filter((value): value is string => typeof value === 'string');
 }
-// pi 用 camelCase 的内容段（toolCall），请求视图认的是 tool_call；只改类型名，其余字段保持 pi 原样。
 function piContent(value: unknown, calls: Map<string, string>): unknown {
-  if (!Array.isArray(value)) return value;
-  return value.map((part) => {
-    const item = object(part);
-    const type = String(item?.type ?? '');
-    if (type === 'toolCall') {
-      if (typeof item?.id === 'string' && typeof item?.name === 'string')
+  if (Array.isArray(value)) {
+    for (const part of value) {
+      const item = object(part);
+      if (item?.type === 'toolCall' && typeof item.id === 'string' && typeof item.name === 'string')
         calls.set(item.id, item.name);
-      return { ...item, type: 'tool_call' };
     }
-    return part;
-  });
+  }
+  return value;
 }
 // 把一条 pi 历史消息转成请求视图认识的形状；其余字段（模型、用量、耗时）另做一行元信息，
 // 否则 renderMessage 会把它们当成未知内容块铺满页面。
 function piDisplay(message: Record<string, unknown>, calls: Map<string, string>) {
   const role = String(message.role ?? 'unknown');
-  if (role === 'system') return { role: 'system', content: piSystemText(message) };
+  if (role === 'system') return { role: 'system', content: piSystemContent(message) };
   if (role === 'toolResult')
     return {
       role: 'tool',
@@ -2174,27 +2194,6 @@ const piUsageLabels = [
   ['cacheWrite', '缓存写'],
   ['totalTokens', '合计'],
 ] as const;
-// 最后一次真实请求的输入 token 数：pi 的 input 不含缓存读写，prompt 总量要加回去。
-function piPromptTokens(messages: Record<string, unknown>[]): number | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index];
-    if (
-      message?.role !== 'assistant' ||
-      message.stopReason === 'error' ||
-      message.stopReason === 'aborted'
-    )
-      continue;
-    const usage = object(message.usage);
-    if (!usage) continue;
-    const input = tokenCount(usage.input);
-    if (input === undefined) continue;
-    const cached = ['cacheRead', 'cacheWrite']
-      .map((key) => tokenCount(usage[key]) ?? 0)
-      .reduce((total, value) => total + value, 0);
-    return input + cached;
-  }
-  return undefined;
-}
 function piUsageText(usage: Record<string, unknown>): string {
   return piUsageLabels
     .map(([key, label]) => {
@@ -2467,11 +2466,8 @@ async function renderPiHistory() {
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
   tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
-  // 占比的分母取最后一次真实请求的输入（pi 的 input 不含缓存，要把缓存读写加回去），
-  // 没有可用 usage 时退回估算合计，避免整页的百分比全部消失。
-  tokenInput =
-    piPromptTokens(messages) ?? (tokenUnknownImages.length ? undefined : estimate?.estimated);
-  let historyTotal: number | undefined;
+  // 历史投影不对应某一次完整请求，不能用某次请求的输入量计算各块占比。
+  tokenInput = undefined;
   if (estimate) {
     const tools = tokenUnits.tools ?? 0;
     const estimated = estimate.estimated ?? 0;
@@ -2480,7 +2476,6 @@ async function renderPiHistory() {
       Math.round(tools * tokenProfile.tools) +
       Math.round((estimated - tools - images) * tokenProfile.messages) +
       images;
-    historyTotal = tokenUnknownImages.length ? undefined : scaled;
     const notes = [
       `分块估算合计 ≈${scaled.toLocaleString('en-US')} token${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
     ];
@@ -2489,7 +2484,7 @@ async function renderPiHistory() {
       notes.push(`基线估算值 ≈${tokenProfile.hidden.toLocaleString('en-US')} token`);
     else notes.push('该后端未标定，按 1:1 计数');
     build.append(
-      node('p', `${notes.join(' · ')}；分块值是本地估算，总量以 pi 上报为准。`, 'pi-usage'),
+      node('p', `${notes.join(' · ')}；历史投影不对应单次请求，不显示输入占比。`, 'pi-usage'),
     );
   }
   piInferredUserTokens = earlierEntries.length ? {} : (result.inferredUserTokens ?? {});
@@ -2526,9 +2521,15 @@ async function renderPiHistory() {
         'block-instructions',
         'badge-system',
         '系统指令',
-        `${systemCount} 条消息 · ${messages
-          .slice(0, systemCount)
-          .reduce((total, message) => total + piSystemText(message).length, 0)} 字符`,
+        `${systemCount} 条消息 · ${messages.slice(0, systemCount).reduce((total, message) => {
+          const content = piSystemContent(message);
+          return (
+            total +
+            (Array.isArray(content)
+              ? content.reduce((sum, part) => sum + part.length, 0)
+              : content.length)
+          );
+        }, 0)} 字符`,
         false,
         messages,
         Array.from({ length: systemCount }, (_, index) => index),
@@ -2565,8 +2566,6 @@ async function renderPiHistory() {
     });
     context.append(round);
   });
-  const remainder = contextRemainder(historyTotal, tokenInput);
-  if (remainder) context.append(remainder);
   if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
   build.append(context);
   if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));

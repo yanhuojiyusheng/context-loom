@@ -450,11 +450,9 @@ export function piHistoryTools(messages: unknown[]): Record<string, unknown>[] {
   return [...tools.values()];
 }
 
-export function piSystemText(message: PiRecord): string {
+export function piSystemContent(message: PiRecord): string | string[] {
   const sections = message.sections;
   if (!sections || typeof sections !== 'object' || Array.isArray(sections))
     return typeof message.content === 'string' ? message.content : '';
-  return Object.values(sections)
-    .filter((value): value is string => typeof value === 'string')
-    .join('\n\n');
+  return Object.values(sections).filter((value): value is string => typeof value === 'string');
 }

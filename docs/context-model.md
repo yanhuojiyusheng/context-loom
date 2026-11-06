@@ -1,36 +1,32 @@
-# 上下文模型：按模型实际输入设计
+# 上下文模型：请求内容与展示
 
-本文约束两件事：页面怎么显示上下文，以及后期编辑上下文时怎么算缓存影响。两者的依据只有一个——**模型实际读到的渲染结果**，不是请求体 JSON 的字段顺序，也不是我们记录的字段名。
+本文说明页面如何展示请求内容，以及未来编辑上下文时需要考虑的缓存影响。代理能记录实际转发的请求，但无法观察上游服务端最终渲染给模型的模板。
 
-## 1. 模型实际输入由哪些内容组成
+## 1. 请求内容如何展示
 
-OpenAI Chat Completions 请求体里 `tools` 与 `messages` 是两个平级字段，但服务端渲染 prompt 时按固定层级拼装：
+OpenAI Chat Completions 请求体里 `tools` 与 `messages` 是两个平级字段。页面为了阅读方便按以下顺序整理：
 
 ```
 [工具定义]  →  [system / developer 指令]  →  [messages 依次渲染]
 ```
 
-- 工具定义排在指令之前：Anthropic 明文写出缓存前缀顺序是 `tools, system, then messages`；OpenAI 说明 prompt 前几项的排列由服务端决定（《Unrolling the Codex agent loop》），工具与 schema 在 developer instructions 之前注入。
-- 请求体里 `tools` 出现在 `messages` 之后（pi 在 `packages/ai/src/api/openai-completions.ts` 的对象字面量里固定这个顺序），这是序列化顺序，不参与渲染。
-- 传输参数（`model`、`stream`、`stream_options`、`store`、`max_completion_tokens`、`reasoning_effort`、`prompt_cache_key`）不进入 prompt，页面只在顶部 chip 行显示，不占内容块。
+- 这是页面展示顺序；不同上游可能使用不同的模型输入模板，不能仅凭请求或页面顺序确定实际拼装顺序。
+- 页面将 `model`、`stream`、`stream_options`、`store`、`max_completion_tokens`、`reasoning_effort`、`prompt_cache_key` 等请求参数与内容块分开显示；部分参数仍可能影响上游处理。
+- `system`／`developer` 只取开头连续的那一段作为“指令”，出现在对话之后的消息保留原位。
 
-因此页面在「请求上下文」段里的顺序是：**工具定义 → 系统指令 → 对话**。`system`／`developer` 只取开头连续的那一段作为“指令”，出现在对话之后的消息保留原位（真实记录里未出现过，但规则不隐藏它）。
-
-单条消息内部同样按生成顺序显示，而不是按字段出现顺序：
+单条消息内部也按页面整理的顺序显示，而不是按字段出现顺序：
 
 ```
 assistant: 思考（reasoning_content / reasoning_details） → 正文（content） → 工具调用（tool_calls）
 ```
 
-理由：JSON 对象的成员顺序没有语义（RFC 8259），上游序列化常常把 `content` 写在 `reasoning_content` 前面；而推理模型的思考确实产生在正文之前。pi 在部分上游会把思考作为 `reasoning_details` 数组回传并进入后续请求（本机记录 `26503c1a` 中有实例），所以请求上下文里的“思考”块是真实上下文，不只是展示品。
-
-**不确定性的边界**：Chat Completions 的最终模板由各上游实现，我们只能断言层级顺序（工具 → 指令 → 消息、思考 → 正文 → 调用），不能断言 token 级拼装细节（例如某个上游是否给工具添加额外包装文本）。页面和文档都不假装知道这一层。
+JSON 对象成员顺序不表示模型输入顺序；pi 在部分上游会把思考作为 `reasoning_details` 数组回传并进入后续请求。页面可以展示记录的字段，但不能据此确定上游的 token 顺序或包装方式。
 
 ## 2. 内存模型（编辑功能的基础）
 
-上下文在代码里表示为一条**有序 unit 列表**，顺序即渲染顺序：
+页面目前按请求的 JSON 路径展示内容。未来的编辑功能需要建立可回写的 unit，示例来源如下：
 
-| unit                      | 来源 JSON 路径（示例）                                                       | 渲染成           |
+| unit                      | 来源 JSON 路径（示例）                                                       | 页面展示         |
 | ------------------------- | ---------------------------------------------------------------------------- | ---------------- |
 | 工具定义                  | `tools[i].function.name` / `.description` / `.parameters`                    | 一段函数 schema  |
 | 指令正文                  | `messages[0].content` 中未被标记切分的部分                                   | system 文本      |
@@ -44,12 +40,12 @@ assistant: 思考（reasoning_content / reasoning_details） → 正文（conten
 每个 unit 必须携带：
 
 - **稳定 id**（顺序位置 + 类别，例如 `t1`、`m0`、`m0.p0`），用于编辑草稿与前后对比；
-- **原文**：请求里实际携带的字节/JSON（分段内容保存整段 JSON，不抽干结构）；
-- **渲染文本**：进入 prompt 的形态（例如工具 schema 由 name/description/parameters 组合，而不是三者分开计）；
-- **顺序键**：它在渲染序列中的位置，页面顺序、编辑面板顺序、缓存前缀计算共用同一份列表；
-- **token 估算**：`src/tokens.ts` 里的 `requestTokens()` 已经按这套 id 产出 `units` 表，键就是上表的 JSON 路径——`tools`（整块合计）、`tools[3]`（单个工具）、`messages[2].content`、`messages[2].content[1]`（分段）、`messages[0].content.sections[2]`（指令分段）、`messages[6].tool_calls[0]`、`messages[1].reasoning_content`。页面按同一批键取值，显示各块估算值及占实测输入 token 的比例。
+- **原文**：记录中保存实际转发请求的完整内容，包括结构化分段和附加字段；文本块双击只显示对应文本，其他结构化块显示对应对象。完整请求可在请求／响应视图查看。记录保存解析后的 JSON，无法保证原始网络字节格式；
+- **展示文本**：页面用于阅读的内容，上游实际渲染形态未知；
+- **顺序键**：它在请求和页面中的位置；缓存影响不能直接假定页面顺序就是上游模板顺序；
+- **token 估算**：`src/tokens.ts` 里的 `requestTokens()` 已经按这套 id 产出 `units` 表，键就是上表的 JSON 路径——`tools`（整块合计）、`tools[3]`（单个工具）、`messages[2].content`、`messages[2].content[1]`（分段）、`messages[0].content.sections[2]`（指令分段）、`messages[6].tool_calls[0]`、`messages[1].reasoning_content`。页面按同一批键取值，显示各块估算值；代理请求有实测输入 token 时还显示估算占比。pi 历史投影不对应单次请求，不显示该占比。
 
-页面渲染、编辑清单、缓存影响都从这一份列表派生，不允许各算一套顺序——否则“显示的顺序”和“计算的顺序”会漂移。
+编辑功能尚未实现。届时需要保留来源路径和原始值，并明确区分页面顺序与上游模板顺序。pi 历史来自会话记录，不保证与任一次实际发送的请求一致。
 
 ## 3. 编辑语义（后期实现）
 
@@ -62,16 +58,16 @@ assistant: 思考（reasoning_content / reasoning_details） → 正文（conten
 
 缓存是**渲染后 token 前缀**的精确匹配（Anthropic：前缀缓存；OpenAI：自动前缀缓存，默认开启）。因此：
 
-- 编辑第 k 个 unit，会使**第 k 个及其后**的所有内容失效；k 之前的内容仍可能命中。
+- 如果已知上游渲染顺序，编辑某个位置会影响该位置及之后的缓存前缀；未知模板下不能从页面位置确定精确失效范围。
 - 会改变前缀的典型操作：换模型（缓存域变了）、增删/重排工具、改工具 schema、改指令文本、改写或裁剪历史、改任何会被渲染进 prompt 的参数。
 - 请求体顶层字段的书写顺序不影响缓存；数组顺序（工具、消息）才影响。
 
 可计算的：
 
-- 每个 unit 的**估算 token**（本地分词器计数 × 该后端口径系数：消息 × `messages`、工具定义 × `tools`）、按模型输入顺序累计的前缀 token、占实测 `prompt_tokens` 的比例；
+- 每个 unit 的**估算 token**（本地分词器计数 × 该后端口径系数：消息 × `messages`、工具定义 × `tools`）及占实测 `prompt_tokens` 的比例；
 - 上一次请求的 `usage`（`prompt_tokens`、缓存命中 token 及其回退字段）作为真实基准；
 - **基线估算值** = 用只含一句「hi」的极小请求实测到的 `prompt_tokens` 减去那句「hi」本身（gpt-6.1-terra 4,094、deepseek-flash 30、glm 12，见 §7）。这是经验基线，页面单列、不摊到任何 unit；差额的来源、位置和缓存作用尚未确定；
-- 编辑后的“仍可复用前缀”= 第 k 个 unit 之前的累计估算 token；由于上游模板未知，无法据此确定实际缓存位置；
+- 已知具体上游模板时，可尝试估计编辑前的前缀；模板未知时不能确定实际可复用的缓存位置；
 - “残差” = 实测 `prompt_tokens` − 分块估算合计 − 基线估算值，标定正确的后端应接近 0；偏大说明后端没标定或口径变了。
 
 不能计算、因此不显示的：
@@ -81,8 +77,8 @@ assistant: 思考（reasoning_content / reasoning_details） → 正文（conten
 
 展示方式（现状与后期）：
 
-1. 当前页面为每个内容块显示估算 token 和其占实测输入的比例；编辑面板未来还需计算编辑位置之前的估算前缀；
-2. 修改某 unit 时提示“其后 X 个 unit（≈Y token）将无法命中前缀缓存”；
+1. 当前页面为有估算值的内容块显示估算 token；代理请求有实测输入时显示占比，pi 历史投影不显示占比。未来可在掌握上游模板时计算估算前缀；
+2. 修改某 unit 时，只有掌握对应上游模板才能估计其后的缓存影响，否则应说明范围未知；
 3. 应用后在新记录上并列显示：上次缓存命中 token、本次 `usage`、以及被改动的 unit 位置，让人自己对比，而不是由工具下“缓存已损坏”的结论（用户已否决自动风险判定）。
 
 ## 5. 明确不做的事
@@ -123,7 +119,7 @@ assistant: 思考（reasoning_content / reasoning_details） → 正文（conten
 | deepseek/deepseek-v4.1-flash-1017-cm | 31         | 30         | 与 deepseek-flash 逐 token 相同 | 同上          | 1.038    | 1.18     |
 | z-ai/glm-5.3-flash                   | 13         | 12         | 588 / 2,338 / 9,313             | 252 / 972     | 1.00     | 1.11     |
 
-同一段英文 `countTokens` 得 576 / 2,326 / 9,301，斜率 0.1773 token/字符与三个后端**完全一致**——o200k 计数与这些上游的可见 token 近似 1:1，差别只在截距和工具渲染。补充观测：terra 加两条消息 +12 token（每条约 6）、加一条 system +5、加一个空工具后 `cached_tokens` 由 3,968 掉到 0（工具在最前，换工具就换前缀）。
+同一段英文 `countTokens` 得 576 / 2,326 / 9,301，斜率 0.1773 token/字符与三个后端**完全一致**——o200k 计数与这些上游的可见 token 近似 1:1，差别只在截距和工具渲染。补充观测：terra 加两条消息 +12 token（每条约 6）、加一条 system +5、加一个空工具后 `cached_tokens` 由 3,968 掉到 0（与工具变化影响前缀一致，但不足以确定上游的完整拼装顺序）。
 
 回代（记录 `07c493fa`，估算 tools 3,383 + messages 2,765）：
 

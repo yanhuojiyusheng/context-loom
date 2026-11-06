@@ -53,6 +53,33 @@ test('pi deltas require contiguous messages, matching model, and complete usage'
   );
 });
 
+test('inferred deltas compare forwarded requests rather than received requests', () => {
+  const forwardedPrevious = {
+    ...previous,
+    forwardedRequest: {
+      ...previous.request,
+      messages: [first, { role: 'assistant', content: 'edited' }],
+    },
+  };
+  const forwardedCurrent = { ...current, forwardedRequest: current.request };
+  assert.equal(inferUserTokenDelta(forwardedPrevious, forwardedCurrent), undefined);
+  assert.deepEqual(
+    inferUserTokenDelta(
+      {
+        ...previous,
+        request: { ...previous.request, messages: [] },
+        forwardedRequest: previous.request,
+      },
+      {
+        ...current,
+        request: { ...current.request, messages: [] },
+        forwardedRequest: current.request,
+      },
+    ),
+    { index: 2, tokens: 30 },
+  );
+});
+
 test('infer new user tokens only from aligned captured requests', () => {
   assert.deepEqual(inferUserTokenDelta(previous, current), { index: 2, tokens: 30 });
   assert.equal(

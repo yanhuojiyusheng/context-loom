@@ -56,7 +56,6 @@ function record(id: string) {
     branchId: null,
     error: null,
     request: { messages: [{ role: 'user', content: `message-${id}` }] },
-    forwardedRequest: {},
     response: { complete: true, messages: [], raw: `response-${id}`, usage: null },
     usage: {
       prompt_tokens: 100,
@@ -341,7 +340,7 @@ test('image blocks preview image data and URLs and toggle their original content
   assert.equal(bodies[3]?.text(), JSON.stringify(parts[3], null, 2));
 });
 
-test('raw view keeps structured content exactly as received, including part envelopes', async () => {
+test('raw view shows text content without its part envelope and preserves image JSON', async () => {
   const { element, pending } = await page();
   const parts = [
     { type: 'text', text: '你好（括号）' },
@@ -359,7 +358,10 @@ test('raw view keeps structured content exactly as received, including part enve
   for (const [index, body] of bodies.entries()) {
     for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
     assert.equal(body?.dataset.view, 'raw');
-    assert.equal(body?.text(), JSON.stringify(parts[index], null, 2));
+    assert.equal(
+      body?.text(),
+      index === 0 ? '你好（括号）' : JSON.stringify(parts[index], null, 2),
+    );
   }
   for (const body of bodies) {
     for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
@@ -369,7 +371,188 @@ test('raw view keeps structured content exactly as received, including part enve
   assert.doesNotMatch(text, /"type": "text"/);
 });
 
-test('context renders typed blocks in model input order: tools, instructions, then messages', async () => {
+test('conversation blocks show the actual forwarded request while raw mode preserves both versions', async () => {
+  const { element, pending } = await page();
+  const received = {
+    model: 'received-model',
+    messages: [{ role: 'user', content: 'received text' }],
+    tools: [{ type: 'function', function: { name: 'received-tool' } }],
+  };
+  const forwarded = {
+    model: 'forwarded-model',
+    messages: [{ role: 'user', content: 'forwarded text\n  unchanged' }],
+    tools: [{ type: 'function', function: { name: 'forwarded-tool' } }],
+  };
+  pending.resolve(
+    Response.json({ ...record('B'), request: received, forwardedRequest: forwarded }),
+  );
+  await settle();
+  assert.match(element('content').text(), /forwarded-tool/);
+  assert.doesNotMatch(element('content').text(), /received-tool|received text/);
+  assert.match(element('meta').text(), /forwarded-model/);
+  const body = descendants(element('content')).find((item) => item.className === 'block-body');
+  assert(body);
+  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.text(), forwarded.messages[0]?.content);
+  await element('raw').click();
+  assert.match(element('content').text(), /收到的原始请求/);
+  assert.match(element('content').text(), /实际转发的请求/);
+  assert.ok(
+    element('content')
+      .text()
+      .includes(JSON.stringify(received, null, 2)),
+  );
+  assert.ok(
+    element('content')
+      .text()
+      .includes(JSON.stringify(forwarded, null, 2)),
+  );
+});
+
+test('missing forwarded request is identified and an empty forwarded object is never replaced', async () => {
+  const legacy = await page();
+  legacy.pending.resolve(Response.json(record('B')));
+  await settle();
+  assert.match(legacy.element('content').text(), /未保存实际转发请求/);
+  assert.match(legacy.element('content').text(), /message-B/);
+
+  const empty = await page();
+  empty.pending.resolve(Response.json({ ...record('B'), forwardedRequest: {} }));
+  await settle();
+  assert.doesNotMatch(empty.element('content').text(), /message-B/);
+  assert.match(empty.element('content').text(), /0 条消息/);
+});
+
+test('structured instruction parts show original text without their JSON envelopes', async () => {
+  const { element, pending } = await page();
+  const system = {
+    type: 'text',
+    text: 'first\n<skills>skill list</skills>\nlast',
+    cache_control: { type: 'ephemeral' },
+  };
+  const developer = { type: 'text', text: 'developer instruction', extra: 'kept' };
+  const user = { type: 'text', text: 'question', extra: 'user metadata' };
+  const forwardedRequest = {
+    messages: [
+      { role: 'system', content: [system] },
+      { role: 'developer', content: [developer] },
+      { role: 'user', content: [user] },
+    ],
+  };
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      forwardedRequest,
+      tokens: {
+        estimated: 12,
+        units: {
+          'messages[0].content[0]': 7,
+          'messages[1].content[0]': 3,
+          'messages[2].content[0]': 2,
+        },
+        scale: 1,
+      },
+    }),
+  );
+  await settle();
+  const blocks = leafBlocks(element('content'));
+  assert.equal(blocks.length, 3);
+  assert.match(blocks[0]?.text() ?? '', /7 token/);
+  for (const [index, part] of [system, developer, user].entries()) {
+    const body = blocks[index]?.children[1];
+    assert(body);
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body.text(), part.text);
+  }
+  await element('raw').click();
+  assert.ok(
+    element('content')
+      .text()
+      .includes(JSON.stringify(forwardedRequest, null, 2)),
+  );
+});
+
+test('empty text placeholders do not create blocks, but whitespace and JSON text remain visible', async () => {
+  const { element, pending } = await page();
+  const forwardedRequest = {
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '' },
+          { type: 'text', text: '  ' },
+          { type: 'text', text: '{"a":1}' },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: '',
+        tool_calls: [
+          { id: 'call-1', type: 'function', function: { name: 'read', arguments: '{"x":1}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call-1', content: '' },
+    ],
+  };
+  pending.resolve(Response.json({ ...record('B'), forwardedRequest }));
+  await settle();
+  const blocks = leafBlocks(element('content'));
+  assert.equal(blocks.length, 3);
+  assert.match(blocks[0]?.text() ?? '', /空白字符/);
+  for (const [index, expected] of ['  ', '{"a":1}'].entries()) {
+    const body = blocks[index]?.children[1];
+    assert(body);
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body.text(), expected);
+  }
+  assert.match(blocks[2]?.text() ?? '', /call-1/);
+  assert.match(blocks[2]?.text() ?? '', /read/);
+  await element('raw').click();
+  assert.ok(
+    element('content')
+      .text()
+      .includes(JSON.stringify(forwardedRequest, null, 2)),
+  );
+});
+
+test('structured thinking in a captured request renders text and preserves the original object', async () => {
+  const { element, pending } = await page();
+  const thinking = { type: 'thinking', thinking: '**think first**', signature: 'saved' };
+  const reasoning = { type: 'reasoning', text: '**think next**', extra: 'saved' };
+  const redacted = { type: 'redacted_thinking', data: 'opaque' };
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      forwardedRequest: {
+        messages: [{ role: 'assistant', content: [thinking, reasoning, redacted] }],
+      },
+      tokens: {
+        units: { 'messages[0].content[0]': 21, 'messages[0].content[1]': 8 },
+        estimated: 29,
+        scale: 1,
+      },
+    }),
+  );
+  await settle();
+  const blocks = leafBlocks(element('content'));
+  assert.equal(blocks.length, 3);
+  for (const [index, original] of [thinking, reasoning].entries()) {
+    const body = blocks[index]?.children[1];
+    assert(body);
+    assert.equal(body.dataset.view, 'rendered');
+    assert.ok(descendants(body).some((item) => item.tagName === 'strong'));
+    assert.equal(body.text(), index === 0 ? 'think first' : 'think next');
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body.text(), JSON.stringify(original, null, 2));
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body.text(), index === 0 ? 'think first' : 'think next');
+  }
+  assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
+  assert.equal(blocks[2]?.children[1]?.text(), JSON.stringify(redacted, null, 2));
+});
+
+test('context displays typed blocks in page order: tools, instructions, then messages', async () => {
   const { element, pending } = await page();
   const messages = [
     { role: 'system', content: 'system-first' },
