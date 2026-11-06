@@ -1,7 +1,7 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,6 +82,7 @@ test('start, status, stop and restart manage one service process', async () => {
     const status = await run(port, dir, 'status');
     assert.equal(status.code, 0, status.output);
     assert.match(status.output, new RegExp(`pid ${pid} · port ${port} · running`));
+    assert.match(status.output, /data size: .* \(\d+ bytes\)/);
 
     const stopped = await run(port, dir, 'stop');
     assert.equal(stopped.code, 0, stopped.output);
@@ -140,6 +141,35 @@ test('status reports a stopped service without starting one', async () => {
     assert.equal(status.code, 0, status.output);
     assert.match(status.output, new RegExp(`not running · port ${port}`));
     assert.equal(await responds(port), false, 'status must not start a service');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('status reports data directory file sizes even when stopped', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-size-'));
+  const port = await freePort();
+  try {
+    await mkdir(join(dir, 'nested'));
+    await writeFile(join(dir, 'loom.sqlite'), Buffer.alloc(1024));
+    await writeFile(join(dir, 'nested', 'service.log'), Buffer.alloc(512));
+    const status = await run(port, dir, 'status');
+    assert.equal(status.code, 0, status.output);
+    assert.match(status.output, /data size: 1\.5 KiB \(1536 bytes\)/);
+    assert.ok(status.output.includes(dir));
+    assert.equal(await responds(port), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('status reports unknown size when the data directory is missing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-size-missing-'));
+  const port = await freePort();
+  try {
+    const status = await run(port, join(dir, 'missing'), 'status');
+    assert.equal(status.code, 0, status.output);
+    assert.match(status.output, /data size: unknown/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

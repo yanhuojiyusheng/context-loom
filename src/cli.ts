@@ -1,3 +1,4 @@
+import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { installPi, uninstallPi } from './install.ts';
 import {
@@ -31,6 +32,33 @@ function report(info: ServiceInfo, options: ServiceOptions, state: string): void
   console.log(`panel: ${options.baseUrl}`);
   console.log(`records: ${info.dataDir}`);
 }
+async function dataSize(dir: string): Promise<number> {
+  let total = 0;
+  for (const name of await readdir(dir)) {
+    const path = join(dir, name);
+    const stat = await lstat(path);
+    if (stat.isDirectory()) total += await dataSize(path);
+    else if (stat.isFile()) total += stat.size;
+  }
+  return total;
+}
+
+async function reportDataSize(dir: string): Promise<void> {
+  try {
+    const bytes = await dataSize(dir);
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    console.log(`data size: ${Number(value.toFixed(1))} ${units[unit]} (${bytes} bytes)`);
+  } catch (error) {
+    console.log(`data size: unknown (${error instanceof Error ? error.message : String(error)})`);
+  }
+}
+
 function noArgs(command: string, args: string[]): void {
   if (args.length !== 1) throw new Error(`Usage: loom ${command}`);
 }
@@ -80,9 +108,11 @@ async function main(args: string[]): Promise<void> {
     const info = await findService(options.baseUrl);
     if (!info) {
       console.log(`service: not running · port ${portOf(options)}`);
-      return;
+      console.log(`records: ${options.dataDir}`);
+    } else {
+      report(info, options, 'running');
     }
-    report(info, options, 'running');
+    await reportDataSize(info?.dataDir ?? options.dataDir);
     return;
   }
 
