@@ -230,8 +230,8 @@ test('usage shows reported tokens and cache rate in both views, with unknown for
     },
   ];
   for (const { usage, expected } of cases) {
-    const { element, pending } = await page();
-    const value = record('B');
+    const { element, pending } = await page('A');
+    const value = record('A');
     pending.resolve(Response.json({ ...value, response: { ...value.response, usage } }));
     await settle();
     for (const mode of ['conversation', 'raw']) {

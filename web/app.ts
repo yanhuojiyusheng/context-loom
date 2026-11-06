@@ -116,7 +116,7 @@ let piDetailSequence = 0;
 let piChart: { sourceId: string; items: Summary[] } | undefined;
 let historyViewLeaf: string | undefined;
 let historyJumpLeaf: string | undefined;
-let requestSelectedByUser = false;
+let waitingForLatest = false;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
@@ -1886,8 +1886,8 @@ function renderChart(retry = true) {
     node(
       'p',
       historyItems.length
-        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击圆点定位上下文。'
-        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位上下文；残缺记录的圆点用虚线边框。',
+        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
+        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。',
       'muted chart-hint',
     ),
   );
@@ -1904,13 +1904,20 @@ function renderChart(retry = true) {
 }
 // Keep the plot as wide as its column when the window is resized.
 if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
-async function select(id: string, updateChart = true, preserveOpen = false, automatic = false) {
-  if (!automatic) requestSelectedByUser = true;
+async function select(id: string, updateChart = true, preserveOpen = false) {
+  waitingForLatest = false;
+  const fromHistory = historyViewLeaf !== undefined;
   historyViewLeaf = undefined;
   historyJumpLeaf = undefined;
+  piDetailSequence++;
   selected = id;
   const version = ++sequence;
   deleteButton.disabled = true;
+  if (fromHistory || detail === null || (!preserveOpen && detail.id !== id)) {
+    el('meta').textContent = '';
+    el('content').replaceChildren(node('p', '正在加载所选请求…', 'empty'));
+    renderPiBar();
+  }
   if (updateChart) renderChart();
   try {
     const next = await api<Detail>(`/api/requests/${id}`);
@@ -1928,17 +1935,21 @@ async function select(id: string, updateChart = true, preserveOpen = false, auto
       });
     deleteButton.disabled = detail.id !== selected;
   } catch (error) {
-    if (version === sequence) showError(error);
+    if (version === sequence) {
+      showError(error);
+      if (detail?.id !== id) {
+        el('meta').textContent = '';
+        el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
+      }
+    }
   }
 }
 async function jumpToChartPoint(item: Summary) {
-  if (!item.history && item.historyEntryId) {
-    await jumpToChartPoint({ ...item, id: item.historyEntryId, history: true });
-    return;
-  }
-  let requestRound: number | undefined;
+  mode = 'conversation';
+  renderTabs();
   let requestMessageIndex: number | undefined;
   if (item.history) {
+    waitingForLatest = false;
     historyViewLeaf = item.id;
     historyJumpLeaf = undefined;
     sequence++;
@@ -1946,66 +1957,42 @@ async function jumpToChartPoint(item: Summary) {
     detail = null;
     deleteButton.disabled = true;
     piDetailKey = '';
+    renderPiBar();
     await renderPiHistory();
     if (historyViewLeaf !== item.id) return;
   } else {
-    mode = 'conversation';
-    const version = ++sequence;
-    let original: Detail;
-    try {
-      original = await api<Detail>(`/api/requests/${item.id}`);
-    } catch (error) {
-      if (version === sequence) showError(error);
-      return;
-    }
-    if (version !== sequence) return;
-    const latest = currentRecords()[0];
-    if (!latest) return;
-    await select(latest.id, false);
-    if (selected !== latest.id || detail?.id !== latest.id) return;
-    const oldMessages = original.request.messages;
-    const currentMessages = detail.request.messages;
-    if (
-      oldMessages.every(
-        (message, index) => JSON.stringify(message) === JSON.stringify(currentMessages[index]),
-      )
-    ) {
-      const users = oldMessages.filter((message) => message.role === 'user').length;
-      if (users) {
-        requestRound = users - 1;
-        requestMessageIndex = oldMessages.length - 1;
-      }
-    }
+    const loading = select(item.id);
+    const version = sequence;
+    await loading;
+    if (version !== sequence || selected !== item.id || detail?.id !== item.id) return;
+    const request = object(detail.forwardedRequest ?? detail.request);
+    if (Array.isArray(request?.messages) && request.messages.length)
+      requestMessageIndex = request.messages.length - 1;
   }
   const findTarget = () => {
-    const rounds = Array.from(el('content').querySelectorAll<HTMLDetailsElement>('.block-round'));
-    const round = item.history
-      ? rounds.find((candidate) =>
-          Array.from(candidate.querySelectorAll<HTMLElement>('.message')).some(
-            (message) => message.dataset.historyEntry === item.id,
-          ),
+    const content = el('content');
+    const target = Array.from(content.querySelectorAll<HTMLElement>('.message')).find((message) =>
+      item.history
+        ? message.dataset.historyEntry === item.id
+        : requestMessageIndex !== undefined &&
+          message.dataset.messageIndex === String(requestMessageIndex),
+    );
+    const containers = target
+      ? Array.from(content.querySelectorAll<HTMLDetailsElement>('details')).filter((candidate) =>
+          Array.from(candidate.querySelectorAll<HTMLElement>('.message')).includes(target),
         )
-      : requestRound === undefined
-        ? undefined
-        : rounds[requestRound];
-    const target =
-      round &&
-      Array.from(round.querySelectorAll<HTMLElement>('.message')).find((message) =>
-        item.history
-          ? message.dataset.historyEntry === item.id
-          : message.dataset.messageIndex === String(requestMessageIndex),
-      );
-    return { round, target };
+      : [];
+    return { containers, target };
   };
-  let { round, target } = findTarget();
-  if (item.history && (!round || !target)) {
+  let { containers, target } = findTarget();
+  if (item.history && !target) {
     historyJumpLeaf = item.id;
     piDetailKey = '';
     await renderPiHistory();
     if (historyViewLeaf !== item.id || historyJumpLeaf !== item.id) return;
-    ({ round, target } = findTarget());
+    ({ containers, target } = findTarget());
   }
-  if (!round || !target) {
+  if (!target) {
     if (item.history && historyJumpLeaf) {
       historyJumpLeaf = undefined;
       piDetailKey = '';
@@ -2016,7 +2003,9 @@ async function jumpToChartPoint(item: Summary) {
     return;
   }
   if (item.history) el('meta').textContent = '';
-  round.open = true;
+  containers.forEach((container) => {
+    container.open = true;
+  });
   target.classList.remove('chart-jump-highlight');
   void target.offsetWidth;
   target.classList.add('chart-jump-highlight');
@@ -2080,7 +2069,26 @@ function renderPiBar() {
   piBarKey = key;
   bar.hidden = hidden;
   bar.replaceChildren();
-  if (visible && source) bar.append(piSourceBar(source));
+  if (visible && source) {
+    const history = node('button', '查看 pi 历史');
+    history.type = 'button';
+    history.addEventListener('click', () => {
+      mode = 'conversation';
+      renderTabs();
+      waitingForLatest = false;
+      historyViewLeaf = 'current';
+      historyJumpLeaf = undefined;
+      sequence++;
+      selected = null;
+      detail = null;
+      deleteButton.disabled = true;
+      el('meta').textContent = '';
+      piDetailKey = '';
+      renderPiBar();
+      void renderPiHistory();
+    });
+    bar.append(piSourceBar(source, [history]));
+  }
 }
 function piActionButton(label: string, source: PiSource, action: string): HTMLButtonElement {
   const button = node('button', label);
@@ -2371,7 +2379,8 @@ async function renderPiHistory() {
     piChart = { sourceId: source.id, items: replies };
     renderChart();
   }
-  if (!historyViewLeaf && (detail !== null || currentRecords().length)) return;
+  if (mode === 'raw' || (!historyViewLeaf && (detail !== null || currentRecords().length))) return;
+  renderTabs();
   // 页面每 2 秒轮询一次；内容没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被重置，
   // 看起来就是页面在跳动。
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
@@ -2393,6 +2402,7 @@ async function renderPiHistory() {
     }
     select.value = piLeaf ?? result.selectedLeaf ?? leaves[leaves.length - 1] ?? '';
     select.addEventListener('change', () => {
+      waitingForLatest = false;
       historyViewLeaf = 'current';
       historyJumpLeaf = undefined;
       piLeaf = select.value;
@@ -2640,21 +2650,6 @@ async function refreshPi() {
     piSources = sourcesResult.value;
     piSourcesAvailable = true;
     piListKey = JSON.stringify(piSources);
-    const source = currentPiSource();
-    if (
-      sessionId !== null &&
-      source &&
-      !source.hidden &&
-      !requestSelectedByUser &&
-      !historyViewLeaf
-    ) {
-      historyViewLeaf = 'current';
-      sequence++;
-      selected = null;
-      detail = null;
-      deleteButton.disabled = true;
-      piDetailKey = '';
-    }
   }
   // 同步状态没变就不重建面板：按钮和已隐藏行每 2 秒重来一次会让页面闪动。
   const status = syncResult.status === 'fulfilled' ? syncResult.value : null;
@@ -2943,9 +2938,10 @@ function renderList() {
   }
   const items = currentRecords();
   applySessionTitle(items);
+  if (waitingForLatest && items[0]) void select(items[0].id, false, false);
   renderChart();
   if (!historyViewLeaf && !items.some((record) => record.id === selected)) {
-    if (items[0]) void select(items[0].id, true, true, true);
+    if (items[0]) void select(items[0].id, true, true);
     else {
       sequence++;
       selected = null;
@@ -3014,11 +3010,44 @@ async function refresh() {
 }
 el('conversation').addEventListener('click', () => {
   mode = 'conversation';
-  render();
+  renderTabs();
+  const latest = currentRecords()[0];
+  if (latest) {
+    waitingForLatest = false;
+    if (!historyViewLeaf && selected === latest.id && detail?.id === selected) render();
+    else void select(latest.id);
+    return;
+  }
+  waitingForLatest = true;
+  historyViewLeaf = 'current';
+  historyJumpLeaf = undefined;
+  piLeaf = undefined;
+  sequence++;
+  selected = null;
+  detail = null;
+  deleteButton.disabled = true;
+  el('meta').textContent = '';
+  piDetailKey = '';
+  if (currentPiSource()) void renderPiHistory();
+  else el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
 });
 el('raw').addEventListener('click', () => {
   mode = 'raw';
-  render();
+  waitingForLatest = false;
+  renderTabs();
+  if (!historyViewLeaf && selected) {
+    if (detail?.id === selected) render();
+    else void select(selected);
+    return;
+  }
+  const latest = currentRecords()[0];
+  if (latest) {
+    void select(latest.id);
+    return;
+  }
+  piDetailSequence++;
+  el('meta').textContent = '';
+  el('content').replaceChildren(node('p', '此会话没有可查看的代理请求记录。', 'empty'));
 });
 deleteButton.addEventListener('click', async () => {
   if (!detail || detail.id !== selected || deleteButton.disabled) return;

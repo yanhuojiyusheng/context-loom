@@ -153,7 +153,13 @@ const detail: {
     scale: { hidden: null, messages: 1, tools: 1 },
   },
 };
-async function page(search = '', records: unknown[] = [request], clock?: { now: number }) {
+async function page(
+  search = '',
+  records: unknown[] = [request],
+  clock?: { now: number },
+  initialSessions: (typeof piSource)[] = [piSource],
+  initialResponses: Record<string, unknown> = {},
+) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
     let item = elements.get(id);
@@ -163,12 +169,13 @@ async function page(search = '', records: unknown[] = [request], clock?: { now: 
     }
     return item;
   };
-  let sessions = [piSource];
+  let sessions = initialSessions;
   let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
   let syncPostFails = false;
   let projection = detail;
   let historicalProjection: typeof detail | undefined;
   let latestRequestMessages: Record<string, unknown>[] | undefined;
+  const delayedRequests = new Map<string, Promise<Response>>();
   let costTotals: {
     amount: number;
     covered: number;
@@ -235,6 +242,9 @@ async function page(search = '', records: unknown[] = [request], clock?: { now: 
       if (path === '/api/cost-totals') return Response.json(costTotals);
       if (path === '/api/requests') return Response.json(records);
       if (path === '/api/status') return Response.json({ warnings: [] });
+      const delayed = delayedRequests.get(path);
+      if (delayed) return delayed;
+      if (Object.hasOwn(initialResponses, path)) return Response.json(initialResponses[path]);
       if (path === '/api/requests/request-1') return Response.json(request);
       if (path === '/api/requests/request-2')
         return Response.json({
@@ -312,12 +322,25 @@ async function page(search = '', records: unknown[] = [request], clock?: { now: 
     setLatestRequestMessages: (next: Record<string, unknown>[]) => {
       latestRequestMessages = next;
     },
+    delayRequest: (id: string) => {
+      const pending = Promise.withResolvers<Response>();
+      delayedRequests.set(`/api/requests/${id}`, pending.promise);
+      return pending;
+    },
     poll: async () => {
       assert(poll);
       poll();
       await tick();
     },
   };
+}
+async function openHistory(view: Awaited<ReturnType<typeof page>>) {
+  const button = descendants([view.el('pi-context-bar')]).find(
+    (element) => element.text() === '查看 pi 历史',
+  );
+  assert(button?.listeners.click);
+  button.listeners.click();
+  await tick();
 }
 function dots(element: Element): number {
   return element.children.reduce(
@@ -925,8 +948,80 @@ test('following a new request retains the open state of existing content', async
   assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, false);
 });
 
+test('opening a sourced session shows the latest forwarded context including ACP markers', async () => {
+  const newer = { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' };
+  const forwardedText = '<acp tokens="2" type="text">m12345</acp>\n最新问题';
+  const view = await page(
+    `?session=session&source=${encodeURIComponent(piSource.id)}`,
+    [newer, request],
+    undefined,
+    [piSource],
+    {
+      '/api/requests/request-2': {
+        ...newer,
+        request: { messages: [{ role: 'user', content: '收到的原文' }] },
+        forwardedRequest: { messages: [{ role: 'user', content: forwardedText }] },
+      },
+    },
+  );
+  assert.match(view.el('content').text(), /m12345/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B|收到的原文/);
+  const block = descendants([view.el('content')]).find((element) =>
+    element.className.split(' ').includes('block-text'),
+  );
+  const body = block?.children.find((element) => element.className === 'block-body');
+  assert(body?.listeners.dblclick);
+  body.listeners.dblclick();
+  assert.equal(body.children[0]?.textContent, forwardedText);
+});
+
+test('a source arriving later selects the latest capture without requiring a click', async () => {
+  const view = await page(
+    `?session=session&source=${encodeURIComponent(piSource.id)}`,
+    [request],
+    undefined,
+    [],
+  );
+  view.setSessions([piSource]);
+  await view.poll();
+  assert.match(view.el('content').text(), /代理请求/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B/);
+});
+
+test('a history-only session follows its first capture until the user chooses history', async () => {
+  const view = await page('?session=session', []);
+  assert.match(view.el('content').text(), /历史分支 B/);
+  const delayed = view.delayRequest('request-1');
+  view.setRecords([request]);
+  await view.poll();
+  assert.match(view.el('content').text(), /正在加载.*请求/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B/);
+  delayed.resolve(Response.json(request));
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
+  await openHistory(view);
+  view.setRecords([{ ...request, id: 'request-2' }, request]);
+  view.setSessions([{ ...piSource, updatedAt: 'changed' }]);
+  await view.poll();
+  assert.match(view.el('content').text(), /历史分支 B/);
+  assert.doesNotMatch(view.el('content').text(), /后续问题/);
+});
+
+test('an ambiguous source does not associate another session capture by default', async () => {
+  const view = await page(
+    `?session=session&source=${encodeURIComponent(piSource.id)}`,
+    [request],
+    undefined,
+    [piSource, { ...piSource, id: 'another-source' }],
+  );
+  assert.match(view.el('content').text(), /历史分支 B/);
+  assert.match(view.el('content').text(), /实际请求归属不确定/);
+  assert.doesNotMatch(view.el('content').text(), /代理请求/);
+});
+
 test('a selected request shows its own context instead of the pi history', async () => {
   const view = await page('?session=session');
+  await openHistory(view);
   assert.match(view.el('content').text(), /历史分支 B/);
   const dot = view
     .el('cache-chart')
@@ -945,6 +1040,154 @@ test('a selected request shows its own context instead of the pi history', async
   assert.match(view.el('session-overview').text(), /共 1 次请求/);
   assert.match(view.el('session-overview').text(), /输入 token10/);
   assert.equal(dots(view.el('cache-chart')), 1);
+});
+
+test('request tab opens the latest capture from history and context returns to the latest capture', async () => {
+  const newer = { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' };
+  const view = await page('?session=session', [newer, request]);
+  await openHistory(view);
+  assert.match(view.el('content').text(), /历史分支 B/);
+  view.el('raw').listeners.click?.();
+  await tick();
+  assert.equal(view.el('raw').attributes['aria-pressed'], 'true');
+  assert.match(view.el('content').text(), /实际转发的请求/);
+  assert.match(view.el('content').text(), /后续问题/);
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const old = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(old?.listeners.click);
+  old.listeners.click();
+  await tick();
+  assert.doesNotMatch(view.el('content').text(), /后续问题/);
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.equal(view.el('conversation').attributes['aria-pressed'], 'true');
+  assert.match(view.el('content').text(), /后续问题/);
+  assert.doesNotMatch(view.el('content').text(), /实际转发的请求/);
+  // Returning to latest also resumes following newly captured requests.
+  view.setRecords([{ ...request, createdAt: '2026-01-03T00:00:00Z' }, newer]);
+  await view.poll();
+  assert.match(view.el('content').text(), /代理请求/);
+  assert.doesNotMatch(view.el('content').text(), /后续问题/);
+});
+
+for (const tab of ['conversation', 'raw'] as const) {
+  test(`choosing ${tab} keeps the selected request when a pi source appears later`, async () => {
+    const view = await page('?session=session', [request], undefined, []);
+    assert.match(view.el('content').text(), /代理请求/);
+    view.el(tab).listeners.click?.();
+    view.setSessions([piSource]);
+    await view.poll();
+    assert.doesNotMatch(view.el('content').text(), /历史分支 B/);
+    assert.equal(view.el('delete').disabled, false);
+    if (tab === 'raw') assert.match(view.el('content').text(), /实际转发的请求/);
+    else assert.match(view.el('content').text(), /代理请求/);
+  });
+}
+
+test('history-only request tab explains the missing capture and returns to current history', async () => {
+  const view = await page('?session=session', []);
+  view.el('raw').listeners.click?.();
+  await tick();
+  assert.equal(view.el('raw').attributes['aria-pressed'], 'true');
+  assert.match(view.el('content').text(), /没有.*代理请求/);
+  await view.poll();
+  assert.match(view.el('content').text(), /没有.*代理请求/);
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.equal(view.el('conversation').attributes['aria-pressed'], 'true');
+  assert.match(view.el('content').text(), /历史分支 B/);
+});
+
+test('latest context follows the first capture when a history-only session gains a request', async () => {
+  const view = await page('?session=session', []);
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /历史分支 B/);
+  view.setRecords([request]);
+  await view.poll();
+  assert.match(view.el('content').text(), /代理请求/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B/);
+});
+
+test('loading a captured point from history does not keep the history presented as that request', async () => {
+  const view = await page('?session=session');
+  await openHistory(view);
+  const delayed = view.delayRequest('request-1');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const point = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(point?.listeners.dblclick);
+  point.listeners.dblclick();
+  await tick();
+  assert.match(view.el('content').text(), /正在加载.*请求/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B/);
+  assert.equal(view.el('delete').disabled, true);
+  delayed.resolve(Response.json(request));
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
+});
+
+test('failed double click can be retried from both request and context tabs', async () => {
+  const view = await page('?session=session');
+  await openHistory(view);
+  let delayed = view.delayRequest('request-1');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const point = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(point?.listeners.click && point.listeners.dblclick);
+  // A browser dispatches two click events before a dblclick event.
+  point.listeners.click();
+  point.listeners.click();
+  point.listeners.dblclick();
+  delayed.resolve(new Response(null, { status: 503 }));
+  await tick();
+  assert.match(view.el('content').text(), /请求读取失败.*重试/);
+
+  delayed = view.delayRequest('request-1');
+  view.el('raw').listeners.click?.();
+  assert.match(view.el('content').text(), /正在加载.*请求/);
+  delayed.resolve(new Response(null, { status: 503 }));
+  await tick();
+  assert.match(view.el('content').text(), /请求读取失败.*重试/);
+
+  delayed = view.delayRequest('request-1');
+  view.el('conversation').listeners.click?.();
+  assert.match(view.el('content').text(), /正在加载.*请求/);
+  delayed.resolve(Response.json(request));
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
+});
+
+test('latest context wins over an earlier chart jump whose request loads later', async () => {
+  const newer = { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' };
+  const view = await page('?session=session', [newer, request]);
+  const delayed = view.delayRequest('request-1');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const old = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(old?.listeners.dblclick);
+  old.listeners.dblclick();
+  await tick();
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /后续问题/);
+  delayed.resolve(Response.json(request));
+  await tick();
+  assert.match(view.el('content').text(), /后续问题/);
+});
+
+test('the pi history remains accessible after opening a captured request', async () => {
+  const view = await page('?session=session');
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
+  const history = descendants([view.el('pi-context-bar')]).find(
+    (element) => element.text() === '查看 pi 历史',
+  );
+  assert(history?.listeners.click);
+  history.listeners.click();
+  await tick();
+  assert.match(view.el('content').text(), /历史分支 B/);
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
 });
 
 test('double clicking a captured point preserves selection and highlights its latest turn', async () => {
@@ -971,7 +1214,7 @@ test('double clicking a captured point preserves selection and highlights its la
   assert.match(message.text(), /代理请求/);
 });
 
-test('double clicking an older captured point keeps later context', async () => {
+test('double clicking an older captured point shows and highlights that request snapshot', async () => {
   const view = await page('?session=session', [
     { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
     request,
@@ -982,8 +1225,9 @@ test('double clicking an older captured point keeps later context', async () => 
   dot.listeners.dblclick();
   await tick();
   const rounds = view.el('content').querySelectorAll('.block-round');
-  assert.equal(rounds.length, 2);
-  assert.match(rounds[1]?.text() ?? '', /后续问题/);
+  assert.equal(rounds.length, 1);
+  assert.match(rounds[0]?.text() ?? '', /代理请求/);
+  assert.doesNotMatch(view.el('content').text(), /后续问题/);
   assert(rounds[0]?.querySelectorAll('.message')[0]?.scrolled);
 });
 
@@ -1038,6 +1282,7 @@ test('double clicking a historical chart point opens and highlights its historic
 
 test('jump retains all eight uncompressed historical turns in order', async () => {
   const view = await page('?session=session');
+  await openHistory(view);
   const projectedEntries = Array.from({ length: 8 }, (_, index) => {
     const number = index + 1;
     const question = { role: 'user', content: `question ${number}` };
@@ -1080,7 +1325,7 @@ test('jump retains all eight uncompressed historical turns in order', async () =
   });
 });
 
-test('a matched captured point falls back to its historical reply when the request context changed', async () => {
+test('a matched captured point opens its own request even when history and later requests differ', async () => {
   const first = { ...request, responseId: 'same-response' };
   const view = await page('?session=session', [
     { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
@@ -1111,10 +1356,11 @@ test('a matched captured point falls back to its historical reply when the reque
   assert(dot?.listeners.dblclick);
   dot.listeners.dblclick();
   await tick();
-  const target = view.el('content').querySelectorAll('.message')[1];
+  const target = view.el('content').querySelectorAll('.message')[0];
   assert(target?.scrolled);
   assert.match(target.className, /chart-jump-highlight/);
-  assert.match(target.text(), /原来的回答/);
+  assert.match(target.text(), /代理请求/);
+  assert.doesNotMatch(view.el('content').text(), /原来的回答|压缩后的新问题/);
 });
 
 test('a compacted historical point opens its original context without changing the chart', async () => {
