@@ -172,6 +172,14 @@ test('clone history is counted once in overall cost', () => {
       totals.reduce((sum, item) => sum + item.count, 0),
       1,
     );
+    assert.equal(
+      totals.flatMap((item) => item.modelUsage).reduce((sum, row) => sum + row.tokens, 0),
+      1_000_000,
+    );
+    assert.equal(
+      totals.flatMap((item) => item.modelUsage).reduce((sum, row) => sum + row.amount, 0),
+      2,
+    );
     assert.deepEqual(storage.listSessionCostTotals(), totals);
     assert.equal(
       totals.reduce((sum, item) => sum + ('inputTokens' in item ? Number(item.inputTokens) : 0), 0),
@@ -267,14 +275,32 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
       rawResponse: '',
       summary: { responseId: 'r', complete: true },
     });
-    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
-    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    const expected = [
+      {
+        amount: 2,
+        covered: 1,
+        count: 1,
+        modelUsage: [
+          {
+            day: '2026-11-01',
+            model: 'codex/gpt-6.1-terra',
+            tokens: 1000000,
+            tokenCount: 1,
+            amount: 2,
+            costCount: 1,
+            count: 1,
+          },
+        ],
+      },
+    ];
+    assert.deepEqual(storage.listSessionCostTotals(), expected);
+    assert.deepEqual(storage.listSessionCostTotals(), expected);
     storage.delete('r');
-    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    assert.deepEqual(storage.listSessionCostTotals(), expected);
     storage.hidePiSession('s');
     assert.deepEqual(storage.listSessionCostTotals(), []);
     storage.restorePiSession('s');
-    assert.deepEqual(storage.listSessionCostTotals(), [{ amount: 2, covered: 1, count: 1 }]);
+    assert.deepEqual(storage.listSessionCostTotals(), expected);
   } finally {
     storage.close();
   }

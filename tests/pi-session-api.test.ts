@@ -138,12 +138,26 @@ test('cost totals API reads persistent per-session totals', async () => {
       rawResponse: '',
       summary: { responseId: 'response', complete: true },
     });
-    assert.deepEqual((await json(base, '/api/cost-totals')).body, [
-      { amount: 2, covered: 1, count: 1 },
-    ]);
-    assert.deepEqual((await json(base, '/api/cost-totals')).body, [
-      { amount: 2, covered: 1, count: 1 },
-    ]);
+    const expected = [
+      {
+        amount: 2,
+        covered: 1,
+        count: 1,
+        modelUsage: [
+          {
+            day: '2026-11-01',
+            model: 'codex/gpt-6.1-terra',
+            tokens: 1000000,
+            tokenCount: 1,
+            amount: 2,
+            costCount: 1,
+            count: 1,
+          },
+        ],
+      },
+    ];
+    assert.deepEqual((await json(base, '/api/cost-totals')).body, expected);
+    assert.deepEqual((await json(base, '/api/cost-totals')).body, expected);
   });
 });
 

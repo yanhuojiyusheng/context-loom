@@ -21,6 +21,8 @@ class Element {
   attributes: Record<string, string> = {};
   listeners: Record<string, () => void> = {};
   open = false;
+  clientWidth = 800;
+  style: Record<string, string> = {};
   scrolled = false;
   classList = {
     toggle: () => {},
@@ -34,6 +36,9 @@ class Element {
         .join(' ');
     },
   };
+  getBoundingClientRect() {
+    return { right: 100, top: 20, width: 340, height: 120 };
+  }
   scrollIntoView() {
     this.scrolled = true;
   }
@@ -167,6 +172,15 @@ async function page(search = '', records: unknown[] = [request]) {
     amount: number;
     covered: number;
     count: number;
+    modelUsage?: {
+      day: string;
+      model: string;
+      tokens: number;
+      tokenCount: number;
+      amount: number;
+      costCount: number;
+      count: number;
+    }[];
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
@@ -200,6 +214,8 @@ async function page(search = '', records: unknown[] = [request]) {
     },
     URLSearchParams,
     document,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
+    clearTimeout: () => {},
     setTimeout: (callback: () => void) => {
       poll = callback;
     },
@@ -332,6 +348,284 @@ test('home cost merges history and captured replies without double counting', as
   await tick();
   assert.match(view.el('home-overview').text(), /估算费用（美元）\$0\.7500/);
   assert.match(view.el('home-overview').text(), /2\/2 条记录有费用/);
+});
+
+test('home model chart stacks deduplicated summaries and switches metrics', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 1.25,
+      covered: 2,
+      count: 2,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'model-a',
+          tokens: 100,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          model: 'model-b',
+          tokens: 20,
+          tokenCount: 1,
+          amount: 0.25,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+    {
+      amount: 0.5,
+      covered: 1,
+      count: 1,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'model-a',
+          tokens: 50,
+          tokenCount: 1,
+          amount: 0.5,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  let nodes = descendants([view.el('home-overview')]);
+  assert.match(view.el('home-overview').text(), /模型用量/);
+  assert.match(view.el('home-overview').text(), /model-a/);
+  assert.match(view.el('home-overview').text(), /model-b/);
+  let legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
+  assert.match(legendRows[0]?.text() ?? '', /model-a15088\.2%/);
+  assert.match(legendRows[1]?.text() ?? '', /model-b2011\.8%/);
+  assert(
+    nodes.some((item) => item.tagName === 'title' && item.text().includes('model-a · 150 · 2/2')),
+  );
+  let hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.mouseenter);
+  hit.listeners.mouseenter();
+  let tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert(tooltip && !tooltip.hidden);
+  assert.match(tooltip.text(), /2026-01-01 UTC1703 条记录 · 3\/3 条有数据/);
+  assert.match(tooltip.text(), /model-a150/);
+  assert.match(tooltip.text(), /model-b20/);
+  const cost = nodes.find((item) => item.tagName === 'button' && item.text() === '费用');
+  assert(cost?.listeners.click);
+  cost.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
+  assert.match(legendRows[0]?.text() ?? '', /model-a\$1\.500085\.7%/);
+  assert.match(legendRows[1]?.text() ?? '', /model-b\$0\.250014\.3%/);
+  assert(
+    nodes.some(
+      (item) => item.tagName === 'title' && item.text().includes('model-a · $1.5000 · 2/2'),
+    ),
+  );
+  hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.focus);
+  hit.listeners.focus();
+  tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert(tooltip && !tooltip.hidden);
+  assert.match(tooltip.text(), /2026-01-01 UTC\$1\.75003 条记录/);
+  assert.match(tooltip.text(), /model-a\$1\.5000/);
+  assert.match(tooltip.text(), /model-b\$0\.2500/);
+  const tokens = nodes.find((item) => item.tagName === 'button' && item.text() === 'Token');
+  assert(tokens?.listeners.click);
+  tokens.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  assert(
+    nodes.some((item) => item.tagName === 'title' && item.text().includes('model-a · 150 · 2/2')),
+  );
+  assert.equal(
+    nodes.find((item) => item.tagName === 'button' && item.text() === 'Token')?.attributes[
+      'aria-pressed'
+    ],
+    'true',
+  );
+  const choose = nodes.find(
+    (item) => item.className === 'model-chart-legend-item' && item.text().includes('model-b'),
+  );
+  assert(choose?.listeners.click);
+  choose.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
+  assert.equal(legendRows.length, 1);
+  assert.match(legendRows[0]?.text() ?? '', /model-b/);
+  assert.equal(
+    nodes.find(
+      (item) => item.className === 'model-chart-legend-item' && item.text().includes('model-b'),
+    )?.attributes['aria-pressed'],
+    'true',
+  );
+  let titles = nodes.filter((item) => item.tagName === 'title').map((item) => item.text());
+  assert(titles.some((title) => title.includes('model-b · 20')));
+  assert(!titles.some((title) => title.includes('model-a ·')));
+  hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.mouseenter);
+  hit.listeners.mouseenter();
+  tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert(tooltip);
+  assert.match(tooltip.text(), /model-b20/);
+  assert.doesNotMatch(tooltip.text(), /model-a/);
+  const switchCost = nodes.find((item) => item.tagName === 'button' && item.text() === '费用');
+  assert(switchCost?.listeners.click);
+  switchCost.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
+  assert.equal(legendRows.length, 1);
+  assert.match(legendRows[0]?.text() ?? '', /model-b/);
+  titles = nodes.filter((item) => item.tagName === 'title').map((item) => item.text());
+  assert(titles.some((title) => title.includes('model-b · $0.2500')));
+  assert(!titles.some((title) => title.includes('model-a ·')));
+  const reset = nodes.find((item) => item.tagName === 'button' && item.text() === '显示全部模型');
+  assert(reset?.listeners.click);
+  reset.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
+  assert.equal(legendRows.length, 2);
+  assert(legendRows.some((item) => item.text().includes('model-a')));
+  assert(legendRows.some((item) => item.text().includes('model-b')));
+  titles = nodes.filter((item) => item.tagName === 'title').map((item) => item.text());
+  assert(titles.some((title) => title.includes('model-a · $1.5000')));
+  assert(titles.some((title) => title.includes('model-b · $0.2500')));
+});
+
+test('model chart filters UTC calendar days and keeps model selection', async () => {
+  const view = await page('', []);
+  const midnight = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  const day = (daysAgo: number) =>
+    new Date(midnight - daysAgo * 86_400_000).toISOString().slice(0, 10);
+  view.setCostTotals([
+    {
+      amount: 5,
+      covered: 5,
+      count: 5,
+      modelUsage: [0, 6, 7, 29, 30].map((n) => ({
+        day: day(n),
+        model: 'model-a',
+        tokens: n + 1,
+        tokenCount: 1,
+        amount: 1,
+        costCount: 1,
+        count: 1,
+      })),
+    },
+  ]);
+  await view.poll();
+  const click = (text: string) => {
+    const button = descendants([view.el('home-overview')]).find(
+      (item) => item.tagName === 'button' && item.text() === text,
+    );
+    assert(button?.listeners.click);
+    button.listeners.click();
+  };
+  const dates = () =>
+    descendants([view.el('home-overview')])
+      .filter((item) => item.attributes.class === 'model-chart-hit')
+      .map((item) => item.attributes['aria-label']?.slice(0, 10));
+  assert.equal(dates().length, 5);
+  click('1天');
+  assert.deepEqual(dates(), [day(0)]);
+  click('7天');
+  assert.deepEqual(dates(), [day(6), day(0)]);
+  click('30天');
+  assert.deepEqual(dates(), [day(29), day(7), day(6), day(0)]);
+  const choose = descendants([view.el('home-overview')]).find(
+    (item) => item.className === 'model-chart-legend-item',
+  );
+  assert(choose?.listeners.click);
+  choose.listeners.click();
+  click('费用');
+  assert.equal(
+    descendants([view.el('home-overview')]).find(
+      (item) => item.className === 'model-chart-legend-item',
+    )?.attributes['aria-pressed'],
+    'true',
+  );
+  click('所有');
+  assert.equal(dates().length, 5);
+  assert.equal(
+    descendants([view.el('home-overview')]).find(
+      (item) => item.className === 'model-chart-legend-item',
+    )?.attributes['aria-pressed'],
+    'true',
+  );
+});
+
+test('model chart hides known zero-token groups and preserves unknown usage', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 1,
+      covered: 3,
+      count: 4,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'used',
+          tokens: 100,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          model: 'zero',
+          tokens: 0,
+          tokenCount: 1,
+          amount: 0,
+          costCount: 0,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          model: 'unknown',
+          tokens: 0,
+          tokenCount: 0,
+          amount: 0,
+          costCount: 0,
+          count: 1,
+        },
+        {
+          day: '2026-01-02',
+          model: 'zero-only-day',
+          tokens: 0,
+          tokenCount: 1,
+          amount: 0,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  let nodes = descendants([view.el('home-overview')]);
+  assert.doesNotMatch(view.el('home-overview').text(), /zero/);
+  assert.match(view.el('home-overview').text(), /unknown/);
+  let hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.mouseenter);
+  hit.listeners.mouseenter();
+  let tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert(tooltip && !tooltip.hidden);
+  assert.doesNotMatch(tooltip.text(), /zero/);
+  assert.match(tooltip.text(), /unknown未知/);
+  const cost = nodes.find((item) => item.tagName === 'button' && item.text() === '费用');
+  assert(cost?.listeners.click);
+  cost.listeners.click();
+  nodes = descendants([view.el('home-overview')]);
+  hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.mouseenter);
+  hit.listeners.mouseenter();
+  tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert(tooltip && !tooltip.hidden);
+  assert.doesNotMatch(tooltip.text(), /zero/);
+  assert.match(tooltip.text(), /unknown未知/);
 });
 
 test('home overview uses deduplicated clone token totals', async () => {

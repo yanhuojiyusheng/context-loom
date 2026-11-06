@@ -1,6 +1,51 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { reconcileSessionRecords, sumSessionCosts } from '../src/cost-summary.ts';
+import { modelUsageByDay, reconcileSessionRecords, sumSessionCosts } from '../src/cost-summary.ts';
+
+test('model usage groups by UTC date and retains missing-data coverage', () => {
+  assert.deepEqual(
+    modelUsageByDay([
+      {
+        createdAt: '2026-01-01T23:30:00-02:00',
+        model: 'model-a',
+        usage: { prompt_tokens: 10, completion_tokens: 3 },
+        cost: { amount: 0.25 },
+      },
+      {
+        createdAt: '2026-01-02T01:45:00Z',
+        model: 'model-a',
+        usage: { prompt_tokens: 4 },
+        cost: null,
+      },
+      {
+        createdAt: '2026-01-02T03:00:00Z',
+        usage: { prompt_tokens: 5, completion_tokens: 1 },
+        cost: { amount: 0 },
+      },
+      { createdAt: 'bad', model: 'model-a', usage: { prompt_tokens: 9, completion_tokens: 1 } },
+    ]),
+    [
+      {
+        day: '2026-01-02',
+        model: 'model-a',
+        tokens: 13,
+        tokenCount: 1,
+        amount: 0.25,
+        costCount: 1,
+        count: 2,
+      },
+      {
+        day: '2026-01-02',
+        model: '未知模型',
+        tokens: 6,
+        tokenCount: 1,
+        amount: 0,
+        costCount: 1,
+        count: 1,
+      },
+    ],
+  );
+});
 
 test('session totals merge only unambiguous replies and preserve unknown cost coverage', () => {
   const history = [

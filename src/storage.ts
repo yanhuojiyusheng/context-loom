@@ -5,8 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { reconcileClonedHistory } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
-import { reconcileSessionRecords, sumSessionCosts } from './cost-summary.ts';
+import { modelUsageByDay, reconcileSessionRecords, sumSessionCosts } from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+
+const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
+type SessionCostTotal = ReturnType<typeof sumSessionCosts> & {
+  modelUsage: ReturnType<typeof modelUsageByDay>;
+};
 
 export type RequestBody = Record<string, unknown>;
 export type CreateRecord = {
@@ -1136,7 +1141,7 @@ export class Storage {
       cached &&
       cached.generation === source.generation &&
       cached.offset === source.offset &&
-      cached.version === costCacheVersion
+      cached.version === piCostViewVersion
     )
       return JSON.parse(String(cached.records)) as Array<Record<string, unknown>>;
     const rows = this.listPiEntries(sourceId);
@@ -1172,6 +1177,10 @@ export class Storage {
           createdAt: row.timestamp ?? '',
           complete: true,
           responseId: message.responseId,
+          model:
+            typeof message.responseModel === 'string' && message.responseModel.trim()
+              ? message.responseModel
+              : message.model,
           cost: row.cost ?? null,
           usage: {
             prompt_tokens:
@@ -1191,7 +1200,7 @@ export class Storage {
         sourceId,
         source.generation as number,
         source.offset as number,
-        costCacheVersion,
+        piCostViewVersion,
         JSON.stringify(records),
       );
     return JSON.parse(JSON.stringify(records)) as Array<Record<string, unknown>>;
@@ -1249,11 +1258,11 @@ export class Storage {
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
     if (sources.some((source) => typeof source.parentPath === 'string')) {
       const globalFingerprint = createHash('sha256')
-        .update(JSON.stringify([costCacheVersion, sources, captures]))
+        .update(JSON.stringify([piCostViewVersion, sources, captures]))
         .digest('hex');
       const cached = readCache.get('clones:global');
       if (cached?.fingerprint === globalFingerprint)
-        return JSON.parse(String(cached.summary)) as ReturnType<typeof sumSessionCosts>[];
+        return JSON.parse(String(cached.summary)) as SessionCostTotal[];
       const historyBySource = sources.map((source) => this.listPiCostRecords(String(source.id)));
       // Clone files contain all branches, including replies no longer on the parent's current branch.
       const identityBySource = sources.map((source) =>
@@ -1360,6 +1369,7 @@ export class Storage {
           }
         }
         return {
+          modelUsage: modelUsageByDay(unique),
           amount,
           covered,
           count: unique.length,
@@ -1386,7 +1396,7 @@ export class Storage {
       const fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
-            costCacheVersion,
+            piCostViewVersion,
             source?.id,
             source?.generation,
             source?.offset,
@@ -1396,9 +1406,12 @@ export class Storage {
         .digest('hex');
       const cached = readCache.get(scope);
       if (cached?.fingerprint === fingerprint)
-        return JSON.parse(String(cached.summary)) as ReturnType<typeof sumSessionCosts>;
+        return JSON.parse(String(cached.summary)) as SessionCostTotal;
       const history = source ? this.listPiCostRecords(String(source.id)) : [];
-      const total = sumSessionCosts(history, actual);
+      const total = {
+        ...sumSessionCosts(history, actual),
+        modelUsage: modelUsageByDay(reconcileSessionRecords(history, actual)),
+      };
       writeCache.run(scope, fingerprint, JSON.stringify(total));
       return total;
     });

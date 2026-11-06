@@ -6,6 +6,16 @@ export interface CostRecord {
   createdAt?: unknown;
   usage?: unknown;
   cost?: unknown;
+  model?: unknown;
+}
+export interface ModelUsage {
+  day: string;
+  model: string;
+  tokens: number;
+  tokenCount: number;
+  amount: number;
+  costCount: number;
+  count: number;
 }
 export interface CostTotal {
   amount: number;
@@ -107,9 +117,51 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
     const candidates = actualMatches[i];
     const h = candidates?.length === 1 ? candidates[0] : undefined;
     const matched = h !== undefined && historyMatches[h]?.length === 1 ? history[h] : undefined;
-    values.push({ ...item, ...(matched ?? {}), cost: item.cost ?? matched?.cost });
+    const model = matched?.model ?? item.model;
+    values.push({
+      ...item,
+      ...(matched ?? {}),
+      ...(model === undefined ? {} : { model }),
+      cost: item.cost ?? matched?.cost,
+    });
   }
   return values;
+}
+
+export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
+  const groups = new Map<string, ModelUsage>();
+  for (const record of records) {
+    const time = typeof record.createdAt === 'string' ? Date.parse(record.createdAt) : NaN;
+    if (!Number.isFinite(time)) continue;
+    const day = new Date(time).toISOString().slice(0, 10);
+    const model =
+      typeof record.model === 'string' && record.model.trim() ? record.model.trim() : '未知模型';
+    const key = JSON.stringify([day, model]);
+    const bucket = groups.get(key) ?? {
+      day,
+      model,
+      tokens: 0,
+      tokenCount: 0,
+      amount: 0,
+      costCount: 0,
+      count: 0,
+    };
+    bucket.count++;
+    const [input, , output] = tokens(record.usage);
+    if (input !== undefined && output !== undefined) {
+      bucket.tokens += input + output;
+      bucket.tokenCount++;
+    }
+    const amount = object(record.cost).amount;
+    if (typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) {
+      bucket.amount += amount;
+      bucket.costCount++;
+    }
+    groups.set(key, bucket);
+  }
+  return [...groups.values()].sort(
+    (a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model),
+  );
 }
 
 export function sumSessionCosts(history: CostRecord[], actual: CostRecord[]): CostTotal {
