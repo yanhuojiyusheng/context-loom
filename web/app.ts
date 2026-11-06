@@ -2876,6 +2876,13 @@ function renderList() {
     const pagination = el('session-pagination');
     pagination.replaceChildren();
     if (rows.length > sessionsPerPage) {
+      const first = node('button', '首页');
+      first.type = 'button';
+      first.disabled = sessionPage === 0;
+      first.addEventListener('click', () => {
+        sessionPage = 0;
+        renderList();
+      });
       const previous = node('button', '上一页');
       previous.type = 'button';
       previous.disabled = sessionPage === 0;
@@ -2890,7 +2897,48 @@ function renderList() {
         sessionPage++;
         renderList();
       });
-      pagination.append(previous, node('span', `第 ${sessionPage + 1} / ${pages} 页`), next);
+      const last = node('button', '尾页');
+      last.type = 'button';
+      last.disabled = sessionPage === pages - 1;
+      last.addEventListener('click', () => {
+        sessionPage = pages - 1;
+        renderList();
+      });
+      const label = node('label', '跳至 ');
+      const input = node('input');
+      input.type = 'number';
+      input.min = '1';
+      input.max = String(pages);
+      input.step = '1';
+      input.setAttribute('aria-label', '跳转页码');
+      label.append(input);
+      const jump = node('button', '跳转');
+      jump.type = 'button';
+      const error = node('span', '', 'pagination-error');
+      error.setAttribute('role', 'status');
+      const go = () => {
+        const page = Number(input.value);
+        if (!input.value.trim() || !Number.isInteger(page) || page < 1 || page > pages) {
+          error.textContent = `请输入 1 到 ${pages} 的整数页码`;
+          return;
+        }
+        sessionPage = page - 1;
+        renderList();
+      };
+      jump.addEventListener('click', go);
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') go();
+      });
+      pagination.append(
+        first,
+        previous,
+        node('span', `第 ${sessionPage + 1} / ${pages} 页`),
+        next,
+        last,
+        label,
+        jump,
+        error,
+      );
     }
     return;
   }

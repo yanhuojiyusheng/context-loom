@@ -10,6 +10,7 @@ class Element {
   tagName = '';
   href = '';
   title = '';
+  value = '';
   hidden = false;
   disabled = false;
   dataset: Record<string, string> = {};
@@ -190,17 +191,41 @@ test('home paginates sessions and retains links', async () => {
   assert.equal(el('sessions').children[0]?.children[1]?.textContent, '1');
   let controls = el('session-pagination').children;
   assert.equal(controls[0]?.disabled, true);
-  assert.equal(controls[1]?.textContent, '第 1 / 3 页');
-  controls[2]?.listeners.click?.();
+  assert.equal(controls[1]?.disabled, true);
+  assert.equal(controls[2]?.textContent, '第 1 / 3 页');
+  controls[3]?.listeners.click?.();
   assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.textContent, 's20');
   controls = el('session-pagination').children;
-  controls[2]?.listeners.click?.();
+  controls[3]?.listeners.click?.();
   assert.equal(el('sessions').children.length, 1);
   assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.href, '/?session=s40');
   controls = el('session-pagination').children;
-  assert.equal(controls[2]?.disabled, true);
-  controls[0]?.listeners.click?.();
-  assert.equal(el('session-pagination').children[1]?.textContent, '第 2 / 3 页');
+  assert.equal(controls[3]?.disabled, true);
+  assert.equal(controls[4]?.disabled, true);
+  controls[1]?.listeners.click?.();
+  assert.equal(el('session-pagination').children[2]?.textContent, '第 2 / 3 页');
+});
+
+test('home pagination jumps to first, last and a specified page', async () => {
+  const items = Array.from({ length: 61 }, (_, index) => record(`r${index}`, `s${index}`));
+  const { el } = await page('', items);
+  const controls = () => el('session-pagination').children;
+  const firstTitle = () => el('sessions').children[0]?.children[0]?.children[0]?.textContent;
+  controls()[4]?.listeners.click?.();
+  assert.equal(firstTitle(), 's60');
+  controls()[0]?.listeners.click?.();
+  assert.equal(firstTitle(), 's0');
+  let input = controls()[5]?.children[0];
+  assert(input);
+  input.value = '3';
+  controls()[6]?.listeners.click?.();
+  assert.equal(firstTitle(), 's40');
+  input = controls()[5]?.children[0];
+  assert(input);
+  input.value = '5';
+  controls()[6]?.listeners.click?.();
+  assert.equal(firstTitle(), 's40');
+  assert.match(controls()[7]?.textContent ?? '', /1.*4/);
 });
 
 test('home overview includes all sessions across pages and reports partial usage', async () => {
@@ -235,7 +260,7 @@ test('home overview includes all sessions across pages and reports partial usage
   assert.match(overview, /输入 token2,00020\/21 条记录有数据/u);
   assert.match(overview, /总 token2,20020\/21 条记录有数据/u);
   assert.match(overview, /总缓存命中率50\.0%20\/21 条记录有数据/u);
-  el('session-pagination').children[2]?.listeners.click?.();
+  el('session-pagination').children[3]?.listeners.click?.();
   assert.equal(el('home-overview').text(), overview);
 });
 
