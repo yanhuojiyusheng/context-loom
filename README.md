@@ -4,12 +4,16 @@
 
 ## 安装到 pi
 
+需要 Node.js 24+ 和 pnpm 11，并确保 pnpm 的全局命令目录在 PATH 中。
+
 ```sh
 pnpm install --frozen-lockfile
 pnpm build          # 生成网页资源
-pnpm link --global   # 让 `loom` 进入 PATH
+pnpm add --global .  # pnpm 11：让 `loom` 进入 PATH
 loom install pi      # 写入 pi 扩展入口并启动服务
 ```
+
+安装完成后重启已经运行的 pi，再打开 `http://127.0.0.1:18900`。
 
 `loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
 
