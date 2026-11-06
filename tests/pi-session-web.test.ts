@@ -118,6 +118,7 @@ const request = {
   },
 };
 const detail: {
+  inferredUserTokens?: Record<string, number>;
   tools?: Record<string, unknown>[];
   source: FixtureSource;
   leaves: string[];
@@ -650,6 +651,17 @@ test('home overview uses deduplicated clone token totals', async () => {
   assert.match(view.el('home-overview').text(), /输入 token100/);
   assert.match(view.el('home-overview').text(), /总 token110/);
   assert.match(view.el('home-overview').text(), /总缓存命中率40\.0%/);
+});
+
+test('pi history labels inferred message usage as an estimate', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    inferredUserTokens: { '0': 30 },
+    projection: { messages: [{ role: 'user', content: 'question' }], diagnostics: [] },
+  });
+  await view.poll();
+  assert.match(view.el('content').text(), /按 pi 历史用量差值反推 ≈30 token（请求内容未完全验证）/);
 });
 
 test('pure pi history is listed without manufacturing proxy requests or usage', async () => {

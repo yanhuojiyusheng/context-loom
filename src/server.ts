@@ -14,6 +14,7 @@ import { piHistoryTools, piSystemText, projectPiBranch } from './pi-history.ts';
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
+import { inferPiUserTokenDeltas, inferUserTokenDelta } from './token-delta.ts';
 import { backendOf, requestTokens } from './tokens.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
@@ -334,6 +335,7 @@ export function createLoomServer({
             leaves,
             projection,
             tools: piHistoryTools(projection.messages),
+            inferredUserTokens: inferPiUserTokenDeltas(projection.projectedEntries),
             tokens: piHistoryTokens(projection.messages),
           });
           return;
@@ -483,7 +485,18 @@ export function createLoomServer({
             json(res, 404, { error: 'Record not found' });
             return;
           }
-          json(res, 200, { ...record, tokens: requestTokens(record.request, backendOf(record)) });
+          const sameSession = (await storage.list()).filter(
+            (row) => row.sessionId === record.sessionId,
+          );
+          const position = sameSession.findIndex((row) => row.id === id);
+          const previousId = position >= 0 ? sameSession[position + 1]?.id : undefined;
+          const previous = previousId ? await load(previousId) : undefined;
+          const inferredUserTokens = previous ? inferUserTokenDelta(previous, record) : undefined;
+          json(res, 200, {
+            ...record,
+            tokens: requestTokens(record.request, backendOf(record)),
+            inferredUserTokens,
+          });
           return;
         }
         if (req.method === 'DELETE') {

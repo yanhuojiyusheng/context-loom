@@ -10,6 +10,9 @@ importers:
       gpt-tokenizer:
         specifier: ^4.1.0
         version: 4.1.0
+      image-size:
+        specifier: ^2.0.4
+        version: 2.0.4
     devDependencies:
       "@biomejs/biome":
         specifier: ^2.6.3
@@ -316,6 +319,14 @@ packages:
         integrity: sha512-r7Op7S3iPy9vGpcfHmfIlLN/+/mNL2kXDy3N/ppp2xC2pm57pyYTt3fqsncMZ/yfIT+d3mTGhd7H6fcF/qiqWg==,
       }
 
+  image-size@2.0.4:
+    resolution:
+      {
+        integrity: sha512-QRUkFFsRV/6fuESxb9Vkq+a0LkSrgKXuc2NEqfikiXxxN/G3tjWt5EVUlMaImRBZRZK/jRBEbYvpPYZL8t08Zw==,
+      }
+    engines: { node: ">=18" }
+    hasBin: true
+
   typescript@7.0.2:
     resolution:
       {
@@ -439,6 +450,8 @@ snapshots:
     optional: true
 
   gpt-tokenizer@4.1.0: {}
+
+  image-size@2.0.4: {}
 
   typescript@7.0.2:
     optionalDependencies:

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   backendOf,
   countTokens,
+  imageTokenEstimate,
   requestTokens,
   responseModel,
   sectionSpans,
@@ -11,6 +12,37 @@ import {
 // The numbers below come from the pinned tokenizer (gpt-tokenizer 4.1.0, o200k_base). They exist to
 // catch an encoding swap, not to claim the upstream counts the same way: only usage.prompt_tokens is
 // measured, everything per block is an estimate.
+test('GPT-5.4 image estimate uses dimensions and detail, not base64 length', () => {
+  assert.equal(imageTokenEstimate(1024, 1024, 'high'), 1229);
+  assert.equal(imageTokenEstimate(2048, 2048, 'high'), 3000);
+  assert.equal(imageTokenEstimate(2048, 2048, 'original'), 4916);
+  assert.equal(imageTokenEstimate(0, 1024, 'high'), undefined);
+});
+
+test('image bytes are counted separately from text and URLs stay unknown', () => {
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const result = requestTokens(
+    {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'hello' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${png}` } },
+            { type: 'image_url', image_url: { url: 'https://example.test/image.png' } },
+          ],
+        },
+      ],
+    },
+    null,
+  );
+  assert.equal(result.units['messages[0].content[0]'], 1);
+  assert.equal(result.imageUnits['messages[0].content[1]'], 2);
+  assert.deepEqual(result.unknownImages, ['messages[0].content[2]']);
+  assert.equal(result.estimated, 3);
+});
+
 test('the local tokenizer counts latin and CJK text', () => {
   assert.equal(countTokens(''), 0);
   assert.equal(countTokens('hello world'), 2);
@@ -42,6 +74,7 @@ test('blocks are keyed by the JSON path the page renders', () => {
   assert.equal(estimate.backend, 'gpt-6.1-terra');
   // 实测标定：terra 的可见内容口径与 o200k 一致，但工具定义会多算 15%，另有 4094 token 的固定前缀。
   assert.deepEqual(estimate.scale, { hidden: 4094, messages: 1, tools: 0.85 });
+  assert.deepEqual(estimate.unknownImages, ['messages[2].content[1]']);
   const keys = Object.keys(estimate.units).sort();
   assert.deepEqual(keys, [
     'messages[0].content.sections[0]',
@@ -49,7 +82,6 @@ test('blocks are keyed by the JSON path the page renders', () => {
     'messages[0].content.sections[2]',
     'messages[1].content',
     'messages[2].content[0]',
-    'messages[2].content[1]',
     'messages[3].reasoning_content',
     'messages[3].tool_calls[0]',
     'tools',

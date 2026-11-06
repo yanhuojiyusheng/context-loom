@@ -28,6 +28,8 @@ interface TokenEstimate {
   // 新服务返回 { hidden, messages, tools }；旧服务返回一个数（所有块同乘），重启服务后才会变。
   scale: BackendProfile | number;
   units: Record<string, number>;
+  imageUnits?: Record<string, number>;
+  unknownImages?: string[];
   estimated: number;
 }
 interface Detail extends Summary {
@@ -37,6 +39,7 @@ interface Detail extends Summary {
   request: { model?: string; messages: Record<string, unknown>[]; tools?: unknown };
   forwardedRequest: unknown;
   response: { complete: boolean; messages: Record<string, unknown>[]; raw: string; usage: unknown };
+  inferredUserTokens?: { index: number; tokens: number };
   tokens?: TokenEstimate;
 }
 function el(id: string): HTMLElement {
@@ -80,6 +83,7 @@ interface PiSource {
   };
 }
 interface PiDetail {
+  inferredUserTokens?: Record<string, number>;
   tools?: unknown[];
   leaves?: string[];
   selectedLeaf?: string;
@@ -90,7 +94,13 @@ interface PiDetail {
     projectedEntries?: unknown[];
   };
   // 历史没有 Loom 请求记录可算 token，服务端按与请求相同的方式对投影消息做本地估算。
-  tokens?: { units?: Record<string, number>; scale?: unknown; estimated?: number };
+  tokens?: {
+    units?: Record<string, number>;
+    imageUnits?: Record<string, number>;
+    unknownImages?: string[];
+    scale?: unknown;
+    estimated?: number;
+  };
 }
 interface PiSyncStatus {
   phase?: string;
@@ -207,6 +217,8 @@ function cacheStats(usage: unknown): CacheStats {
 }
 // 分块 token 由服务端用本地分词器估算，再按真实后端的标定换算；只有 usage 里的总量是实测值。
 let tokenUnits: Record<string, number> = {};
+let tokenImageUnits: Record<string, number> = {};
+let tokenUnknownImages: string[] = [];
 let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
 // 旧服务只返回一个数，没有按后端标定的基线估算值与工具口径，页面据实说明而不是装作已标定。
 let tokenLegacy = false;
@@ -262,7 +274,8 @@ function profileOf(scale: unknown): BackendProfile {
 
 // 内容块与 JSON 路径一一对应；拿不到路径（例如本次响应、图片）就不显示数字。
 function unitTokens(path: string | undefined): number | undefined {
-  if (path === undefined) return undefined;
+  if (path === undefined || tokenUnknownImages.includes(path)) return undefined;
+  if (tokenImageUnits[path] !== undefined) return tokenImageUnits[path];
   const value = tokenUnits[path];
   if (value === undefined) return undefined;
   const factor =
@@ -273,14 +286,19 @@ function unitTokens(path: string | undefined): number | undefined {
 function messageTokens(indexes: number[]): number | undefined {
   if (!tokenReady) return undefined;
   let total = 0;
+  let images = 0;
   for (const index of indexes) {
     const stem = `messages[${index}]`;
+    if (tokenUnknownImages.some((path) => path.startsWith(`${stem}.`))) return undefined;
+    for (const [path, value] of Object.entries(tokenImageUnits)) {
+      if (path.startsWith(`${stem}.`)) images += value;
+    }
     for (const [path, value] of Object.entries(tokenUnits)) {
       if ((path === stem || path.startsWith(`${stem}.`)) && !/\.skills\[\d+\]$/.test(path))
         total += value;
     }
   }
-  return Math.round(total * tokenProfile.messages);
+  return Math.round(total * tokenProfile.messages) + images;
 }
 const blockLabels: Record<string, string> = {
   text: '文本',
@@ -712,6 +730,15 @@ function renderMessage(
       `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
     ),
   );
+  if (role === 'user' && detail?.inferredUserTokens?.index === index && !historyViewLeaf) {
+    item.append(
+      node(
+        'p',
+        `基于相邻请求差值反推 ≈${detail.inferredUserTokens.tokens.toLocaleString('en-US')} token`,
+        'muted',
+      ),
+    );
+  }
   const base = `messages[${index}]`;
   const add = (
     kind: string,
@@ -787,7 +814,13 @@ function renderMessage(
               ? 'image'
               : 'unknown';
       // 非文本分段也带上路径，分块 token 才能落到思考、工具调用、图片这些子块上。
-      add(kind, value, kind === 'call' ? callDescription(value) : type, value, path);
+      const description =
+        kind === 'call'
+          ? callDescription(value)
+          : kind === 'image' && path && tokenUnknownImages.includes(path)
+            ? '图片 token 未知'
+            : type;
+      add(kind, value, description, value, path);
     }
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
@@ -829,9 +862,11 @@ function render() {
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   tokenUnits = estimate?.units ?? {};
+  tokenImageUnits = estimate?.imageUnits ?? {};
+  tokenUnknownImages = estimate?.unknownImages ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
-  tokenReady = Object.keys(tokenUnits).length > 0;
+  tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('meta').textContent =
@@ -869,12 +904,17 @@ function render() {
   let contextTotal: number | undefined;
   if (estimate) {
     const toolsRaw = estimate.units.tools ?? 0;
+    const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
     const total =
       Math.round(toolsRaw * tokenProfile.tools) +
-      Math.round((estimate.estimated - toolsRaw) * tokenProfile.messages);
-    contextTotal = total;
+      Math.round((estimate.estimated - toolsRaw - images) * tokenProfile.messages) +
+      images;
+    contextTotal = tokenUnknownImages.length ? undefined : total;
     const hidden = tokenProfile.hidden ?? 0;
-    const parts = [`分块估算合计 ${tokenLabel(total)}`];
+    const parts = [
+      `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
+    ];
+    if (images) parts.push('图片按 GPT-5.4 规则参考估算');
     if (hidden > 0) parts.push(`基线估算值 ≈${hidden.toLocaleString('en-US')} token`);
     if (input !== undefined) {
       const diff = input - total - hidden;
@@ -2202,6 +2242,7 @@ function piMetaLines(message: Record<string, unknown>): string[] {
   }
   return lines;
 }
+let piInferredUserTokens: Record<string, number> = {};
 function piMessageView(
   message: Record<string, unknown>,
   index: number,
@@ -2212,6 +2253,15 @@ function piMessageView(
     message.role === 'assistant' &&
     (message.stopReason === 'error' || message.stopReason === 'aborted');
   const item = renderMessage(piDisplay(message, calls), index, calls, expanded, excluded);
+  if (message.role === 'user' && piInferredUserTokens[index] !== undefined) {
+    item.append(
+      node(
+        'p',
+        `按 pi 历史用量差值反推 ≈${piInferredUserTokens[index]?.toLocaleString('en-US')} token（请求内容未完全验证）`,
+        'muted',
+      ),
+    );
+  }
   if (excluded) {
     item.className += ' pi-excluded';
     item.append(
@@ -2412,21 +2462,29 @@ async function renderPiHistory() {
   // 和请求视图用同一套分块估算：服务端按同样的 JSON 路径算出 units，这里只负责取数和换算。
   const estimate = earlierEntries.length ? undefined : result.tokens;
   tokenUnits = estimate?.units ?? {};
+  tokenImageUnits = estimate?.imageUnits ?? {};
+  tokenUnknownImages = estimate?.unknownImages ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
-  tokenReady = Object.keys(tokenUnits).length > 0;
+  tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
   // 占比的分母取最后一次真实请求的输入（pi 的 input 不含缓存，要把缓存读写加回去），
   // 没有可用 usage 时退回估算合计，避免整页的百分比全部消失。
-  tokenInput = piPromptTokens(messages) ?? estimate?.estimated ?? undefined;
+  tokenInput =
+    piPromptTokens(messages) ?? (tokenUnknownImages.length ? undefined : estimate?.estimated);
   let historyTotal: number | undefined;
   if (estimate) {
     const tools = tokenUnits.tools ?? 0;
     const estimated = estimate.estimated ?? 0;
+    const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
     const scaled =
       Math.round(tools * tokenProfile.tools) +
-      Math.round((estimated - tools) * tokenProfile.messages);
-    historyTotal = scaled;
-    const notes = [`分块估算合计 ≈${scaled.toLocaleString('en-US')} token`];
+      Math.round((estimated - tools - images) * tokenProfile.messages) +
+      images;
+    historyTotal = tokenUnknownImages.length ? undefined : scaled;
+    const notes = [
+      `分块估算合计 ≈${scaled.toLocaleString('en-US')} token${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
+    ];
+    if (images) notes.push('图片按 GPT-5.4 规则参考估算');
     if (tokenProfile.hidden !== null)
       notes.push(`基线估算值 ≈${tokenProfile.hidden.toLocaleString('en-US')} token`);
     else notes.push('该后端未标定，按 1:1 计数');
@@ -2434,6 +2492,7 @@ async function renderPiHistory() {
       node('p', `${notes.join(' · ')}；分块值是本地估算，总量以 pi 上报为准。`, 'pi-usage'),
     );
   }
+  piInferredUserTokens = earlierEntries.length ? {} : (result.inferredUserTokens ?? {});
   const calls = new Map<string, string>();
   const rounds: number[][] = [];
   let systemCount = 0;

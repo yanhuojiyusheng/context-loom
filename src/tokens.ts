@@ -1,4 +1,5 @@
 import { encode } from 'gpt-tokenizer/encoding/o200k_base';
+import { imageSize } from 'image-size';
 import { object } from './protocol.ts';
 
 // 本地分词器只能近似上游：同一份内容在 group/sol 路由到的不同后端实测能差到 1.5 倍
@@ -47,6 +48,34 @@ export function sectionSpans(value: string): string[] {
   return spans;
 }
 
+export function imageTokenEstimate(
+  width: number,
+  height: number,
+  detail: string = 'auto',
+): number | undefined {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)
+    return undefined;
+  if (!['auto', 'high', 'low', 'original'].includes(detail)) return undefined;
+  const maxEdge = detail === 'original' ? 6000 : 2048;
+  const budget = detail === 'original' ? 10000 : detail === 'low' ? 6144 : 2500;
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  width = Math.max(1, Math.round(width * scale));
+  height = Math.max(1, Math.round(height * scale));
+  if (Math.ceil(width / 32) * Math.ceil(height / 32) > budget) {
+    const shrink = Math.sqrt((1024 * budget) / (width * height));
+    const adjusted =
+      shrink *
+      Math.min(
+        Math.floor((width * shrink) / 32) / ((width * shrink) / 32),
+        Math.floor((height * shrink) / 32) / ((height * shrink) / 32),
+      );
+    if (adjusted <= 0) return undefined;
+    width = Math.max(1, Math.floor(width * adjusted));
+    height = Math.max(1, Math.floor(height * adjusted));
+  }
+  return Math.ceil(Math.ceil(width / 32) * Math.ceil(height / 32) * 1.2);
+}
+
 export interface TokenEstimate {
   // SSE 原始响应里暴露的真实后端模型；请求里的 model 只是路由名（group/sol）。
   backend: string | null;
@@ -55,6 +84,8 @@ export interface TokenEstimate {
   // JSON 路径 → 本地估算 token，例如 tools、tools[3]、messages[2].content[1]、
   // messages[0].content.sections[2]、messages[6].tool_calls[0]。系数未乘，由调用方按类别换算。
   units: Record<string, number>;
+  imageUnits: Record<string, number>;
+  unknownImages: string[];
   // 分块合计（本地口径，未乘系数、不含基线估算值）。
   estimated: number;
 }
@@ -71,6 +102,8 @@ function contentUnits(
   value: unknown,
   split: boolean,
   units: Record<string, number>,
+  imageUnits: Record<string, number>,
+  unknownImages: string[],
 ): number {
   if (typeof value === 'string') {
     if (!split) return estimate(path, value, units);
@@ -92,12 +125,42 @@ function contentUnits(
   value.forEach((part, index) => {
     const item = object(part);
     const partPath = `${path}[${index}]`;
-    // 文本分段按正文计费；图片、工具结果等结构化分段按整段 JSON 计。
+    if (['image', 'image_url', 'input_image'].includes(String(item.type))) {
+      const url = typeof item.image_url === 'string' ? item.image_url : object(item.image_url).url;
+      const source =
+        typeof url === 'string'
+          ? url
+          : typeof item.data === 'string'
+            ? item.data
+            : object(item.source).data;
+      const data =
+        typeof source === 'string'
+          ? source.startsWith('data:')
+            ? source.split(',')[1]
+            : item.type === 'image'
+              ? source
+              : undefined
+          : undefined;
+      let estimateValue: number | undefined;
+      if (data && /^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+        try {
+          const dimensions = imageSize(Buffer.from(data, 'base64'));
+          const detail = object(item.image_url).detail ?? item.detail ?? 'auto';
+          estimateValue = imageTokenEstimate(dimensions.width, dimensions.height, String(detail));
+        } catch {
+          /* Image dimensions unavailable. */
+        }
+      }
+      if (estimateValue === undefined) unknownImages.push(partPath);
+      else imageUnits[partPath] = estimateValue;
+      return;
+    }
+    // Non-image structured blocks are estimated as JSON.
     const text = item.type === 'text' && typeof item.text === 'string' ? item.text : undefined;
     total +=
       text === undefined
         ? estimate(partPath, part, units)
-        : contentUnits(partPath, text, split, units);
+        : contentUnits(partPath, text, split, units, imageUnits, unknownImages);
   });
   return total;
 }
@@ -106,9 +169,18 @@ function messageUnits(
   base: string,
   message: Record<string, unknown>,
   units: Record<string, number>,
+  imageUnits: Record<string, number>,
+  unknownImages: string[],
 ) {
   const split = message.role === 'system' || message.role === 'developer';
-  let total = contentUnits(`${base}.content`, message.content, split, units);
+  let total = contentUnits(
+    `${base}.content`,
+    message.content,
+    split,
+    units,
+    imageUnits,
+    unknownImages,
+  );
   for (const key of reasoningKeys) {
     if (message[key] !== undefined) total += estimate(`${base}.${key}`, message[key], units);
   }
@@ -128,6 +200,8 @@ function messageUnits(
 export function requestTokens(request: unknown, backend: string | null): TokenEstimate {
   const payload = object(request);
   const units: Record<string, number> = {};
+  const imageUnits: Record<string, number> = {};
+  const unknownImages: string[] = [];
   let estimated = 0;
   if (Array.isArray(payload.tools)) {
     estimated += estimate('tools', payload.tools, units);
@@ -139,10 +213,23 @@ export function requestTokens(request: unknown, backend: string | null): TokenEs
   }
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
   messages.forEach((message, index) => {
-    estimated += messageUnits(`messages[${index}]`, object(message), units);
+    estimated += messageUnits(
+      `messages[${index}]`,
+      object(message),
+      units,
+      imageUnits,
+      unknownImages,
+    );
   });
   const scale = backend === null ? UNMEASURED : (PROFILES[backend] ?? UNMEASURED);
-  return { backend, scale, units, estimated };
+  return {
+    backend,
+    scale,
+    units,
+    imageUnits,
+    unknownImages,
+    estimated: estimated + Object.values(imageUnits).reduce((sum, n) => sum + n, 0),
+  };
 }
 
 // 真实后端只出现在响应里：SSE 每个 chunk 的顶层 model，或非流式响应体的 model。
