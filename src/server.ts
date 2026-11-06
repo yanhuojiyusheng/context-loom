@@ -204,7 +204,7 @@ export function createLoomServer({
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
           'content-security-policy':
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            "default-src 'self'; img-src 'self' data: http: https:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         });
         res.end(body);
         return;

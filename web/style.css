@@ -653,6 +653,12 @@ details pre {
   padding: 8px 0 4px;
   overflow-wrap: anywhere;
 }
+.image-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 600px;
+  object-fit: contain;
+}
 .block-body:focus-visible {
   outline: 2px solid var(--accent);
 }

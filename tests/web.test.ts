@@ -301,6 +301,46 @@ function leafBlocks(element: Element): Element[] {
   );
 }
 
+test('image blocks preview image data and URLs and toggle their original content', async () => {
+  const { element, pending } = await page();
+  const parts = [
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } },
+    { type: 'image', data: 'aGVsbG8=', mimeType: 'image/jpeg' },
+    { type: 'input_image', image_url: 'https://example.com/image.png' },
+    { type: 'image', data: 'invalid' },
+  ];
+  pending.resolve(
+    Response.json({ ...record('B'), request: { messages: [{ role: 'user', content: parts }] } }),
+  );
+  await settle();
+  const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
+  for (const [index, url] of [
+    'data:image/png;base64,aGVsbG8=',
+    'data:image/jpeg;base64,aGVsbG8=',
+    'https://example.com/image.png',
+  ].entries()) {
+    const body = bodies[index];
+    assert(body);
+    if (index === 2) {
+      assert.equal(
+        descendants(body).some((item) => item.tagName === 'img'),
+        false,
+      );
+      const load = descendants(body).find((item) => item.tagName === 'button');
+      assert(load);
+      await load.click();
+    }
+    const image = descendants(body).find((item) => item.tagName === 'img');
+    assert(image);
+    assert.equal(image.attributes.src, url);
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body.text(), JSON.stringify(parts[index], null, 2));
+    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+    assert.ok(descendants(body).some((item) => item.tagName === 'img'));
+  }
+  assert.equal(bodies[3]?.text(), JSON.stringify(parts[3], null, 2));
+});
+
 test('raw view keeps structured content exactly as received, including part envelopes', async () => {
   const { element, pending } = await page();
   const parts = [

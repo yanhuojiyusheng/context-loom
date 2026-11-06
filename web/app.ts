@@ -448,7 +448,7 @@ function block(
   );
   // 字符数放在缩略内容之后：先读内容，再决定要不要点开看全文。
   const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
-  const preview = clipped ? `${snippet} · ${text.length} 字符` : '';
+  const preview = kind === 'image' ? '' : clipped ? `${snippet} · ${text.length} 字符` : '';
   summary.append(
     blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
@@ -459,18 +459,47 @@ function block(
   const body = node('div', undefined, 'block-body');
   body.tabIndex = 0;
   let raw = false;
+  let remoteImageLoaded = false;
   const renderBody = () => {
     body.dataset.view = raw ? 'raw' : 'rendered';
     box.dataset.view = body.dataset.view;
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
-    body.replaceChildren(
-      raw || typeof value !== 'string'
-        ? node('pre', rawText)
-        : kind === 'skills'
-          ? (skillsContent(text, path) ?? renderedContent(text))
-          : renderedContent(text),
-    );
+    const image = kind === 'image' ? object(value) : undefined;
+    const source = object(image?.source);
+    const url =
+      typeof image?.image_url === 'string' ? image.image_url : object(image?.image_url)?.url;
+    const data = image?.data ?? source?.data;
+    const mime = image?.mimeType ?? image?.media_type ?? source?.media_type;
+    const src =
+      typeof url === 'string'
+        ? url
+        : typeof data === 'string' && typeof mime === 'string'
+          ? `data:${mime};base64,${data}`
+          : '';
+    if (!raw && /^https?:\/\//i.test(src) && !remoteImageLoaded) {
+      const load = node('button', '加载外部图片');
+      load.setAttribute('type', 'button');
+      load.addEventListener('click', () => {
+        remoteImageLoaded = true;
+        renderBody();
+      });
+      body.replaceChildren(load);
+    } else if (!raw && /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
+      const preview = node('img', undefined, 'image-preview');
+      preview.setAttribute('src', src);
+      preview.setAttribute('alt', '图片');
+      preview.addEventListener('error', () => body.replaceChildren(node('pre', rawText)));
+      body.replaceChildren(preview);
+    } else {
+      body.replaceChildren(
+        raw || typeof value !== 'string'
+          ? node('pre', rawText)
+          : kind === 'skills'
+            ? (skillsContent(text, path) ?? renderedContent(text))
+            : renderedContent(text),
+      );
+    }
   };
   const toggle = () => {
     raw = !raw;
