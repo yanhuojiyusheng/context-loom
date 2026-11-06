@@ -153,7 +153,7 @@ const detail: {
     scale: { hidden: null, messages: 1, tools: 1 },
   },
 };
-async function page(search = '', records: unknown[] = [request]) {
+async function page(search = '', records: unknown[] = [request], clock?: { now: number }) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
     let item = elements.get(id);
@@ -214,6 +214,11 @@ async function page(search = '', records: unknown[] = [request]) {
       },
     },
     URLSearchParams,
+    Date: class extends Date {
+      static now() {
+        return clock?.now ?? Date.now();
+      }
+    },
     document,
     window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
     clearTimeout: () => {},
@@ -1572,6 +1577,37 @@ test('pi source summary supplies list title, model and usage without proxy recor
   assert.match(list, /pi 历史/);
   assert.match(list, /group\/sol/);
   assert.match(view.el('home-overview').text(), /0 次请求/);
+});
+
+test('home list shows elapsed update times and refreshes them while polling', async () => {
+  const clock = { now: Date.parse('2026-01-10T00:00:00Z') };
+  const view = await page('', [], clock);
+  const ages = [0, 59, 60, 3599, 3600, 86399, 86400, 604800, 604801];
+  view.setSessions(
+    ages.map((age, index) => ({
+      ...piSource,
+      id: `source-${index}`,
+      sessionId: `session-${index}`,
+      updatedAt: new Date(clock.now - age * 1000).toISOString(),
+    })),
+  );
+  await view.poll();
+  const times = () => view.el('sessions').children.map((row) => row.children[5]?.text());
+  assert.deepEqual(times(), [
+    '0s',
+    '59s',
+    '1m',
+    '59m',
+    '1h',
+    '23h',
+    '1d',
+    '7d',
+    new Date(clock.now - 604801000).toLocaleString(),
+  ]);
+  clock.now += 2000;
+  await view.poll();
+  assert.equal(times()[0], '2s');
+  assert.equal(times()[1], '1m');
 });
 
 test('polling updates synchronization state even when requests do not change', async () => {

@@ -2678,8 +2678,30 @@ async function refreshPi() {
     previousCosts !== JSON.stringify([homeCostTotals, homeCostError])
   )
     renderList();
+  if (sessionId === null) refreshSessionTimes();
   renderPiBar();
   if (sessionId !== null) await renderPiHistory();
+}
+function refreshSessionTimes() {
+  for (const row of Array.from(el('sessions').children)) {
+    const cell = Array.from(row.children).at(-1) as HTMLElement | undefined;
+    const value = cell?.dataset.updatedAt;
+    if (!cell || !value) continue;
+    const date = new Date(value);
+    const elapsed = Date.now() - date.getTime();
+    const seconds = Math.max(0, Math.floor(elapsed / 1000));
+    cell.textContent = !Number.isFinite(seconds)
+      ? '—'
+      : elapsed > 7 * 86400000
+        ? date.toLocaleString()
+        : seconds >= 86400
+          ? `${Math.floor(seconds / 86400)}d`
+          : seconds >= 3600
+            ? `${Math.floor(seconds / 3600)}h`
+            : seconds >= 60
+              ? `${Math.floor(seconds / 60)}m`
+              : `${seconds}s`;
+  }
 }
 function renderList() {
   if (sessionId === null) {
@@ -2806,23 +2828,24 @@ function renderList() {
       costCell.title = cost
         ? `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`
         : '费用数据暂不可用。';
+      const updatedAt = latest?.createdAt ?? source?.updatedAt;
+      const timeCell = node('td', '—');
+      if (updatedAt) {
+        timeCell.dataset.updatedAt = updatedAt;
+        const date = new Date(updatedAt);
+        if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString();
+      }
       row.append(
         title,
         requestCell,
         tokenCell,
         costCell,
         node('td', latest?.model ?? source?.lastModel ?? '—'),
-        node(
-          'td',
-          latest
-            ? new Date(latest.createdAt).toLocaleString()
-            : source?.updatedAt
-              ? new Date(source.updatedAt).toLocaleString()
-              : '—',
-        ),
+        timeCell,
       );
       list.append(row);
     }
+    refreshSessionTimes();
     if (!rows.length) {
       const row = node('tr');
       const cell = node(
