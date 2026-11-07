@@ -68,6 +68,26 @@ test('blocks input and never routes models after service startup fails', async (
   );
 });
 
+test('checks the service again before every provider request', async () => {
+  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+  let checks = 0;
+  createPiProxyExtension(
+    { registerProvider: () => {}, on: (event, handler) => handlers.set(event, handler) },
+    async () => {
+      checks++;
+    },
+  );
+  const ctx = {
+    model: { provider: 'custom', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
+    modelRegistry: { getModelsOfType: () => [] },
+    sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
+  };
+  await handlers.get('session_start')?.({}, ctx);
+  await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+  await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+  assert.equal(checks, 3);
+});
+
 test('routes only openai-completions models and updates session and branch headers per request', async () => {
   const registrations: Array<[string, Parameters<PiExtensionApi['registerProvider']>[1]]> = [];
   const handlers = new Map<
@@ -128,22 +148,22 @@ test('routes only openai-completions models and updates session and branch heade
   ]);
 
   const headers: Record<string, string> = {};
-  beforeHeaders({ headers }, context('session-a', 'leaf-1'));
+  await beforeHeaders({ headers }, context('session-a', 'leaf-1'));
   assert.equal(headers['x-loom-session'], 'session-a');
   assert.equal(headers['x-loom-branch'], 'leaf-1');
-  beforeHeaders({ headers }, context('session-b', 'leaf-2'));
+  await beforeHeaders({ headers }, context('session-b', 'leaf-2'));
   assert.equal(headers['x-loom-session'], 'session-b');
   assert.equal(headers['x-loom-branch'], 'leaf-2');
-  beforeHeaders({ headers }, context('session-c', null));
+  await beforeHeaders({ headers }, context('session-c', null));
   assert.equal(headers['x-loom-session'], 'session-c');
   assert.equal(headers['x-loom-branch'], undefined);
   assert.equal(headers['x-loom-session-name'], undefined, 'unnamed sessions send no title');
 
-  beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重构缓存图'));
+  await beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重构缓存图'));
   assert.equal(decodeURIComponent(headers['x-loom-session-name'] ?? ''), '重构缓存图');
-  beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重命名\n过的'));
+  await beforeHeaders({ headers }, context('session-e', 'leaf-4', model, '重命名\n过的'));
   assert.equal(decodeURIComponent(headers['x-loom-session-name'] ?? ''), '重命名 过的');
-  beforeHeaders({ headers }, context('session-e', 'leaf-4'));
+  await beforeHeaders({ headers }, context('session-e', 'leaf-4'));
   assert.equal(headers['x-loom-session-name'], undefined, 'clearing the name drops the header');
 
   modelSelect(

@@ -43,10 +43,16 @@ export function createPiProxyExtension(
 ): void {
   let ready = false;
   // pi catches event-handler errors; handled explicitly stops prompt dispatch.
-  pi.on('input', (_event, ctx) => {
+  pi.on('input', async (_event, ctx) => {
     if (ready || ctx.model?.api !== 'openai-completions') return;
-    console.error('[context-loom] Request blocked: local service is unavailable.');
-    return { action: 'handled' };
+    try {
+      await ensure();
+      ready = true;
+      routeModel(ctx.model, ctx);
+    } catch {
+      console.error('[context-loom] Request blocked: local service is unavailable.');
+      return { action: 'handled' };
+    }
   });
   const routedProviders = new Set<string>();
   const routeModel = (model: PiExtensionModel | undefined, ctx: PiExtensionContext): void => {
@@ -84,8 +90,17 @@ export function createPiProxyExtension(
   pi.on('model_select', (event, ctx) => {
     routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model, ctx);
   });
-  pi.on('before_provider_headers', (event, ctx) => {
+  pi.on('before_provider_headers', async (event, ctx) => {
     if (ctx.model?.api !== 'openai-completions') return;
+    try {
+      await ensure();
+      ready = true;
+    } catch (error) {
+      ready = false;
+      console.error(
+        `[context-loom] Local service is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     const headers = (event as { headers: Record<string, string | null> }).headers;
     headers['x-loom-session'] = ctx.sessionManager.getSessionId();
     const leafId = ctx.sessionManager.getLeafId();
