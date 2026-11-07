@@ -240,7 +240,46 @@ async function page(
       const method = options?.method ?? 'GET';
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
       if (path === '/api/cost-totals') return Response.json(costTotals);
-      if (path === '/api/requests') return Response.json(records);
+      if (path === '/api/requests' || path.startsWith('/api/requests?session='))
+        return Response.json(
+          records.filter(
+            (record) =>
+              !path.includes('?session=') ||
+              (record as { sessionId?: string }).sessionId ===
+                new URL(path, 'http://localhost').searchParams.get('session'),
+          ),
+        );
+      if (path.startsWith('/api/home/sessions?')) {
+        const params = new URL(path, 'http://localhost').searchParams;
+        const page = Number(params.get('page'));
+        const limit = Number(params.get('limit'));
+        const pageRecords = records as Array<{ sessionId: string; createdAt: string }>;
+        const hidden = sessions.filter((s) => s.hidden);
+        const visible = sessions.filter((s) => !s.hidden);
+        const ids = new Set(
+          [
+            ...visible.map((s) => String(s.sessionId)),
+            ...pageRecords.map((r) => r.sessionId),
+          ].filter((id) => !hidden.some((s) => s.sessionId === id)),
+        );
+        const ordered = [...ids].sort((a, b) => {
+          const updated = (id: string) =>
+            [
+              ...visible.filter((s) => s.sessionId === id).map((s) => String(s.updatedAt ?? '')),
+              ...pageRecords.filter((r) => r.sessionId === id).map((r) => r.createdAt),
+            ]
+              .sort()
+              .at(-1) ?? '';
+          return updated(b).localeCompare(updated(a)) || a.localeCompare(b);
+        });
+        const chosen = ordered.slice(page * limit, (page + 1) * limit);
+        return Response.json({
+          total: ordered.length,
+          sources: visible.filter((s) => chosen.includes(String(s.sessionId))),
+          records: pageRecords.filter((r) => chosen.includes(r.sessionId)),
+          hidden,
+        });
+      }
       if (path === '/api/status') return Response.json({ warnings: [] });
       const delayed = delayedRequests.get(path);
       if (delayed) return delayed;
@@ -257,6 +296,17 @@ async function page(
             ],
           },
         });
+      if (path.startsWith('/api/pi/sessions?') && method === 'GET') {
+        const params = new URL(path, 'http://localhost').searchParams;
+        const selected = params.get('session');
+        return Response.json({
+          sources:
+            selected === null
+              ? sessions
+              : sessions.filter((source) => source.sessionId === selected),
+          next: null,
+        });
+      }
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
       if (path === '/api/pi/sync' && method === 'GET') return Response.json(sync);
       if (path === '/api/pi/sync' && method === 'POST') {
@@ -875,7 +925,7 @@ test('home overview combines visible histories and only complete cache data', as
   assert.match(overview, /缓存命中 token55/);
   assert.match(overview, /总缓存命中率28\.9%/);
   assert.match(overview, /可能重复计入/);
-  assert.match(overview, /共 1 次请求/);
+  assert.match(overview, /当前页 1 次请求/);
 });
 
 test('failed history replies are marked as excluded with zero context share', async () => {
@@ -2008,7 +2058,8 @@ test('branch selection requests the encoded source and displays only the selecte
   await tick();
   assert(
     view.calls.some(
-      (call) => call.path === `/api/pi/sessions/${encodeURIComponent(piSource.id)}?leaf=branch-a`,
+      (call) =>
+        call.path === `/api/pi/sessions/${encodeURIComponent(piSource.id)}?compact=1&leaf=branch-a`,
     ),
   );
   const text = descendants(view.elements.values())

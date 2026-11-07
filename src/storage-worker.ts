@@ -33,7 +33,13 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
         result = storage.savePiCost(...(args as Parameters<Storage['savePiCost']>));
         break;
       case 'list':
-        result = storage.list();
+        result = storage.list(...(args as Parameters<Storage['list']>));
+        break;
+      case 'homeSessionPage':
+        result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
+        break;
+      case 'previousRecordId':
+        result = storage.previousRecordId(args[0] as string);
         break;
       case 'get':
         result = storage.get(args[0] as string);
@@ -62,6 +68,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'getPiCheckpoint':
         result = storage.getPiCheckpoint(...(args as Parameters<Storage['getPiCheckpoint']>));
         break;
+      case 'savePiVerifiedFile':
+        result = storage.savePiVerifiedFile(...(args as Parameters<Storage['savePiVerifiedFile']>));
+        break;
       case 'listPiGenerations':
         result = storage.listPiGenerations(...(args as Parameters<Storage['listPiGenerations']>));
         break;
@@ -86,8 +95,39 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
           ...(args as Parameters<Storage['discardPiGeneration']>),
         );
         break;
+      case 'lastSessionCostTotals':
+        result = storage.lastSessionCostTotals();
+        break;
+      case 'sessionCostPreparation':
+        result = storage.sessionCostPreparation();
+        break;
+      case 'prepareSessionCostSource':
+        result = storage.prepareSessionCostSource(args[0] as string, args[1] as boolean);
+        break;
+      case 'prepareSessionCostBatch':
+        result = storage.prepareSessionCostBatch(
+          args[0] as string,
+          args[1] as string,
+          args[2] as boolean,
+        );
+        break;
+      case 'cancelCostBatch':
+        storage.cancelCostBatch(args[0] as string);
+        break;
+      case 'listPreparedSessionCostTotals':
+        result = storage.listPreparedSessionCostTotals();
+        break;
+      case 'nextTotalsBatch':
+        result = storage.nextTotalsBatch(args[0] as string);
+        break;
+      case 'cancelTotalsBatch':
+        storage.cancelTotalsBatch(args[0] as string);
+        break;
       case 'listSessionCostTotals':
         result = storage.listSessionCostTotals();
+        break;
+      case 'listPiEntryPreview':
+        result = storage.listPiEntryPreview(...(args as Parameters<Storage['listPiEntryPreview']>));
         break;
       case 'listPiEntries':
         result = storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));

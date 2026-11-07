@@ -66,6 +66,12 @@ async function page(
   status: object = { warnings: [] },
   sources: object[] = [],
   totals: object[] = [],
+  blockedRequests = false,
+  blockedSources = false,
+  blockedNextPage = false,
+  blockedDetail = false,
+  blockedCosts = false,
+  snapshot: object[] | null = null,
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -77,6 +83,7 @@ async function page(
     return item;
   };
   const requested: string[] = [];
+  let timer: (() => void) | undefined;
   const doc = {
     title: '',
     getElementById: el,
@@ -87,13 +94,71 @@ async function page(
     location: { search },
     URLSearchParams,
     document: doc,
-    setTimeout: () => {},
+    setTimeout: (callback: () => void) => {
+      timer = callback;
+    },
     fetch: async (path: string) => {
       requested.push(path);
-      if (path === '/api/cost-totals') return Response.json(totals);
-      if (path === '/api/requests') return Response.json(records);
+      if (path === '/api/cost-totals/snapshot') return Response.json(snapshot);
+      if (path === '/api/cost-totals') {
+        if (blockedCosts) return new Promise<Response>(() => {});
+        return Response.json(totals);
+      }
+      if (path === '/api/requests' || path.startsWith('/api/requests?session=')) {
+        if (blockedRequests) return new Promise<Response>(() => {});
+        const session = new URL(path, 'http://localhost').searchParams.get('session');
+        return Response.json(
+          session === null ? records : records.filter((record) => record.sessionId === session),
+        );
+      }
+      if (path.startsWith('/api/home/sessions?')) {
+        if (blockedRequests || blockedSources) return new Promise<Response>(() => {});
+        const params = new URLSearchParams(path.split('?')[1]);
+        const pageIndex = Number(params.get('page'));
+        const limit = Number(params.get('limit'));
+        const ids = [
+          ...new Set([
+            ...records.map((record) => record.sessionId),
+            ...sources.map((source) => (source as { sessionId: string }).sessionId),
+          ]),
+        ];
+        const selected = ids.slice(pageIndex * limit, (pageIndex + 1) * limit);
+        return Response.json({
+          total: ids.length,
+          sources: sources.filter((source) =>
+            selected.includes((source as { sessionId: string }).sessionId),
+          ),
+          records: records.filter((record) => selected.includes(record.sessionId)),
+          hidden: [],
+        });
+      }
       if (path === '/api/status') return Response.json(status);
-      if (path === '/api/pi/sessions') return Response.json(sources);
+      if (path.startsWith('/api/pi/sessions?session=')) {
+        const session = decodeURIComponent(path.split('=')[1] ?? '');
+        return Response.json({
+          sources: sources.filter(
+            (source) => (source as { sessionId?: string }).sessionId === session,
+          ),
+          next: null,
+        });
+      }
+      if (path === '/api/pi/sessions?after=') {
+        if (blockedSources) return new Promise<Response>(() => {});
+        return Response.json({ sources, next: blockedNextPage ? 'next' : null });
+      }
+      if (path === '/api/pi/sessions?after=next' && blockedNextPage)
+        return new Promise<Response>(() => {});
+      if (path.endsWith('/preview'))
+        return Response.json({
+          entries: [{ id: 'e', type: 'message', timestamp: null, text: '历史预览内容' }],
+        });
+      if (path.startsWith('/api/pi/sessions/') && blockedDetail)
+        return new Promise<Response>(() => {});
+      if (path.startsWith('/api/pi/sessions/'))
+        return Response.json({
+          projection: { path: [], messages: [], projectedEntries: [] },
+          leaves: [],
+        });
       if (path === '/api/pi/sync')
         return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
       const item = records.find((record) => path === `/api/requests/${record.id}`);
@@ -102,8 +167,124 @@ async function page(
     },
   });
   await new Promise<void>((resolve) => setImmediate(resolve));
-  return { el, requested, doc };
+  return { el, requested, doc, tick: () => timer?.() };
 }
+
+test('shows the last overview while fresh totals are still loading', async () => {
+  const totals = [{ count: 1, covered: 1, inputTokens: 123, inputCount: 1, modelUsage: [] }];
+  const { el } = await page(
+    '',
+    [],
+    { warnings: [] },
+    [],
+    [],
+    false,
+    false,
+    false,
+    false,
+    true,
+    totals,
+  );
+  assert.match(el('home-overview').text(), /显示上次汇总，正在更新/);
+  assert.match(el('home-overview').text(), /123/);
+});
+
+test('polling does not start another cost request while the first is pending', async () => {
+  const { requested, tick } = await page(
+    '',
+    [],
+    { warnings: [] },
+    [],
+    [],
+    false,
+    false,
+    false,
+    false,
+    true,
+  );
+  tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(requested.filter((path) => path === '/api/cost-totals').length, 1);
+  assert.ok(requested.filter((path) => path === '/api/status').length >= 3);
+});
+
+test('polling continues while historical sources are blocked', async () => {
+  const { requested, tick } = await page('', [], { warnings: [] }, [], [], false, true);
+  const count = (path: string) => requested.filter((item) => item === path).length;
+  const before = [
+    count('/api/home/sessions?page=0&limit=20'),
+    count('/api/status'),
+    count('/api/pi/sync'),
+  ];
+  tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(count('/api/home/sessions?page=0&limit=20'), before[0]);
+  assert.ok(count('/api/status') > before[1]!);
+  assert.ok(count('/api/pi/sync') > before[2]!);
+  assert.equal(count('/api/pi/sessions?after='), 0);
+});
+
+test('connection status is visible while the request list is still loading', async () => {
+  const { el } = await page('', [], { warnings: ['存储繁忙'] }, [], [], true);
+  assert.match(el('connection').textContent, /本地已连接/u);
+  assert.match(el('warning').textContent, /存储繁忙/u);
+});
+
+test('sync button appears while requests and historical sources are loading', async () => {
+  const { el } = await page('', [], { warnings: [] }, [], [], true, true);
+  assert.match(el('pi-sync').text(), /立即同步/u);
+});
+
+test('home loads only the requested session page', async () => {
+  const { el, requested } = await page(
+    '',
+    [],
+    { warnings: [] },
+    [{ id: 's1', sessionId: 'visible' }],
+    [],
+    false,
+    false,
+    true,
+  );
+  assert.match(el('sessions').text(), /visible/u);
+  assert.equal(requested.filter((path) => path.startsWith('/api/home/sessions?')).length, 1);
+  assert.equal(
+    requested.some((path) => path.startsWith('/api/pi/sessions?after=')),
+    false,
+  );
+});
+
+test('selected history starts loading while the full source list is blocked', async () => {
+  const { requested } = await page(
+    '?session=selected',
+    [],
+    { warnings: [] },
+    [{ id: 'source-id', sessionId: 'selected' }],
+    [],
+    false,
+    true,
+  );
+  assert.ok(requested.includes('/api/pi/sessions/source-id?compact=1'));
+});
+
+test('session preview is visibly incomplete while full history loads', async () => {
+  const { el } = await page(
+    '?session=selected',
+    [],
+    { warnings: [] },
+    [{ id: 'source-id', sessionId: 'selected' }],
+    [],
+    false,
+    true,
+    false,
+    true,
+  );
+  assert.match(el('content').text(), /历史预览内容/u);
+  assert.match(el('content').text(), /未按分支投影/u);
+  assert.match(el('content').text(), /完整上下文仍在加载/u);
+});
 
 test('session overview aggregates reported usage with weighted cache coverage', async () => {
   const items = [
@@ -149,7 +330,12 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(el('sessions').children.length, 2);
   assert.deepEqual(
     requested.filter((path) => !path.startsWith('/api/pi/')),
-    ['/api/requests', '/api/status', '/api/cost-totals'],
+    [
+      '/api/home/sessions?page=0&limit=20',
+      '/api/status',
+      '/api/cost-totals/snapshot',
+      '/api/cost-totals',
+    ],
   );
   const link = el('sessions').children[1]?.children[0]?.children[0];
   assert(link);
@@ -160,7 +346,7 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(opened.el('session-title').textContent, '会话 &/?#+');
   assert.deepEqual(
     opened.requested.filter((path) => !path.startsWith('/api/pi/')),
-    ['/api/requests', '/api/status', '/api/requests/B'],
+    [`/api/requests?session=${encodeURIComponent('会话 &/?#+')}`, '/api/status', '/api/requests/B'],
   );
   assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
@@ -194,15 +380,18 @@ test('home paginates sessions and retains links', async () => {
   assert.equal(controls[1]?.disabled, true);
   assert.equal(controls[2]?.textContent, '第 1 / 3 页');
   controls[3]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.textContent, 's20');
   controls = el('session-pagination').children;
   controls[3]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(el('sessions').children.length, 1);
   assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.href, '/?session=s40');
   controls = el('session-pagination').children;
   assert.equal(controls[3]?.disabled, true);
   assert.equal(controls[4]?.disabled, true);
   controls[1]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(el('session-pagination').children[2]?.textContent, '第 2 / 3 页');
 });
 
@@ -212,13 +401,16 @@ test('home pagination jumps to first, last and a specified page', async () => {
   const controls = () => el('session-pagination').children;
   const firstTitle = () => el('sessions').children[0]?.children[0]?.children[0]?.textContent;
   controls()[4]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(firstTitle(), 's60');
   controls()[0]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(firstTitle(), 's0');
   let input = controls()[5]?.children[0];
   assert(input);
   input.value = '3';
   controls()[6]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(firstTitle(), 's40');
   input = controls()[5]?.children[0];
   assert(input);
@@ -320,7 +512,7 @@ test('unknown or empty session stays on its page without selecting another sessi
     assert.equal(el('delete').disabled, true);
     assert.deepEqual(
       requested.filter((path) => !path.startsWith('/api/pi/')),
-      ['/api/requests', '/api/status'],
+      [`/api/requests${search}`, '/api/status'],
     );
   }
   const { el } = await page('', []);
@@ -382,9 +574,11 @@ test('polling clears pending warnings and reloads completed request', async () =
     },
     fetch: async (path: string) => {
       if (path === '/api/status') return Response.json({ warnings: [], storage });
-      if (path === '/api/requests') return Response.json([current]);
+      if (path.startsWith('/api/requests?session=')) return Response.json([current]);
       if (path === '/api/requests/A') return Response.json(current);
-      if (path === '/api/pi/sessions') return Response.json([]);
+      if (path.startsWith('/api/pi/sessions?session='))
+        return Response.json({ sources: [], next: null });
+      if (path === '/api/pi/sessions?after=') return Response.json({ sources: [], next: null });
       if (path === '/api/pi/sync')
         return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
       throw new Error(`Unexpected fetch ${path}`);

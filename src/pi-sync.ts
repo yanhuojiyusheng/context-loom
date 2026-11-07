@@ -54,6 +54,7 @@ const identity = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`;
 const digestOf = (hash: ReturnType<typeof createHash>) => hash.digest('hex');
 const readChunk = 1024 * 1024;
 const fullVerificationInterval = 24 * 60 * 60 * 1000;
+const defaultSyncInterval = 6 * 60 * 60 * 1000;
 
 export function canReuseVerifiedFile(
   saved: { identity: string; size: number; mtimeMs: number; ctimeMs: number; checkedAt: number },
@@ -306,6 +307,7 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
       for await (const entry of await opendir(dirs[index]!)) {
         const path = join(dirs[index]!, entry.name);
         if (entry.isDirectory()) {
+          if (entry.name === 'subagent-artifacts') continue;
           if (dirs.length >= maxFiles) throw new Error('Directory limit');
           dirs.push(path);
         } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
@@ -447,6 +449,7 @@ type Store = Pick<
   | 'bindPiRoot'
   | 'listPiSourceRefs'
   | 'listPiGenerations'
+  | 'savePiVerifiedFile'
   | 'putPiSource'
   | 'beginPiGeneration'
   | 'commitPiBatch'
@@ -470,8 +473,11 @@ export type PiSyncOptions = {
 /** Explicit roots only. Does not start until start() or scan() is called. */
 export class PiSync {
   private running: Promise<void> | undefined;
+  private activeOnly = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
+  private prioritySession: string | undefined;
+  private readonly pendingPrioritySessions = new Set<string>();
   private controller = new AbortController();
   private readonly storage: Store;
   private readonly options: PiSyncOptions;
@@ -494,15 +500,38 @@ export class PiSync {
   constructor(storage: Store, options: PiSyncOptions) {
     this.storage = storage;
     this.options = options;
-    this.maxFileBytes = options.maxFileBytes ?? 256 * 1024 * 1024;
+    this.maxFileBytes = options.maxFileBytes ?? 512 * 1024 * 1024;
     this.batchEntries = options.batchEntries ?? 256;
     this.maxFiles = options.maxFiles ?? 10000;
     if (
-      ![this.maxFileBytes, this.batchEntries, this.maxFiles, options.intervalMs ?? 30000].every(
-        (n) => Number.isSafeInteger(n) && n > 0,
-      )
+      ![
+        this.maxFileBytes,
+        this.batchEntries,
+        this.maxFiles,
+        options.intervalMs ?? defaultSyncInterval,
+      ].every((n) => Number.isSafeInteger(n) && n > 0)
     )
       throw new Error('Invalid sync limits');
+  }
+  prioritizeSession(sessionId: string): void {
+    this.pendingPrioritySessions.add(sessionId);
+    if (!this.activeOnly) this.prioritySession = sessionId;
+    if (this.timer && !this.running && !this.stopped) this.startPriorityScan();
+  }
+  private startPriorityScan(): void {
+    if (this.running || this.stopped || !this.timer) return;
+    const session = this.pendingPrioritySessions.values().next().value;
+    if (!session) return;
+    this.pendingPrioritySessions.delete(session);
+    this.prioritySession = session;
+    this.controller = new AbortController();
+    this.activeOnly = this.options.roots.length === 1;
+    this.running = this.run(this.activeOnly ? 'active' : 'all').finally(() => {
+      this.running = undefined;
+      this.activeOnly = false;
+      this.startPriorityScan();
+    });
+    void this.running.catch(() => {});
   }
   start(): void {
     if (this.timer) return;
@@ -510,15 +539,19 @@ export class PiSync {
     void this.scan().catch(() => {});
     this.timer = setInterval(() => {
       void this.scan().catch(() => {});
-    }, this.options.intervalMs ?? 30000);
+    }, this.options.intervalMs ?? defaultSyncInterval);
     this.timer.unref();
   }
   scan(mode: 'all' | 'failed' = 'all'): Promise<void> {
-    if (this.running) return this.running;
+    if (this.running) {
+      if (!this.activeOnly) return this.running;
+      return this.running.then(() => (this.stopped ? undefined : this.scan(mode)));
+    }
     this.stopped = false;
     this.controller = new AbortController();
     this.running = this.run(mode).finally(() => {
       this.running = undefined;
+      this.startPriorityScan();
     });
     return this.running;
   }
@@ -588,9 +621,14 @@ export class PiSync {
       return false;
     }
   }
-  private async run(mode: 'all' | 'failed'): Promise<void> {
+  private async run(
+    mode: 'all' | 'failed' | 'active',
+    priorityTargets?: { root: string; path: string }[],
+    priorityResult?: PiSyncState[],
+  ): Promise<void> {
     const previousState = await this.storage.getPiSyncState();
-    const retry = mode === 'failed' ? (previousState?.failures ?? []) : undefined;
+    const retry =
+      priorityTargets ?? (mode === 'failed' ? (previousState?.failures ?? []) : undefined);
     const state: PiSyncState = {
       phase: 'scanning',
       completed: 0,
@@ -600,7 +638,8 @@ export class PiSync {
     };
     const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) =>
       readSnapshot(job, onBatch, this.controller.signal);
-    const update = () => this.storage.setPiSyncState({ ...state });
+    const update = () =>
+      priorityTargets ? Promise.resolve() : this.storage.setPiSyncState({ ...state });
     const fail = (root: string, path?: string) => {
       if (state.failures!.some((item) => item.root === root && item.path === path)) return;
       state.failures!.push({ root, ...(path ? { path } : {}) });
@@ -613,6 +652,7 @@ export class PiSync {
       root: string;
       configured: string;
       snapshot: Snapshot;
+      mtimeMs: number;
       fast?: {
         segments: IntegritySegment[];
         fingerprint: string;
@@ -629,6 +669,75 @@ export class PiSync {
       const hiddenSessions = new Set(
         (await this.storage.listHiddenPiSessions()).map((item) => item.sessionId),
       );
+      const handledPriorities = new Set<string>();
+      let latestPriorityResult: PiSyncState | undefined;
+      const runPriority = async (paths: string[]) => {
+        const session = this.prioritySession;
+        if (priorityTargets || mode === 'failed' || !session || handledPriorities.has(session))
+          return;
+        handledPriorities.add(session);
+        const matches = previousSources.filter(
+          (source) => source.sessionId === session && source.status !== 'cleaned',
+        );
+        if (matches.length > 1 || hiddenSessions.has(session)) return;
+        const source = matches[0];
+        // An undiscovered file can carry the same session ID. Inspect every first line
+        // before using a partial scan; otherwise a conflict could briefly look unique.
+        // With several roots the normal complete scan retains the safety proof.
+        if (this.options.roots.length !== 1) return;
+        const root = this.options.roots[0]!;
+        const resolvedRoot = await realpath(root);
+        const matchingFiles = new Map<string, string>();
+        for (const path of paths) {
+          if (this.stopped) return;
+          let handle: Awaited<ReturnType<typeof open>> | undefined;
+          try {
+            if (!isInsideSyncRoot(resolvedRoot, await realpath(path))) return;
+            handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+            const file = await handle.stat();
+            if (!file.isFile()) return;
+            const bytes = Buffer.allocUnsafe(Math.min(file.size, 64 * 1024));
+            const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+            const newline = bytes.indexOf(10, 0);
+            if (newline < 0 || newline >= bytesRead) {
+              if (file.size > bytesRead) return;
+              continue; // An incomplete first line cannot yet identify a session.
+            }
+            try {
+              const header = JSON.parse(bytes.subarray(0, newline).toString('utf8')) as unknown;
+              if (header && typeof header === 'object' && !Array.isArray(header)) {
+                const record = header as Record<string, unknown>;
+                if (record.type === 'session' && record.id === session) {
+                  const fileIdentity = identity(file);
+                  if (source && fileIdentity !== source.identity) return;
+                  if (!matchingFiles.has(fileIdentity) || path === source?.path)
+                    matchingFiles.set(fileIdentity, path);
+                }
+              }
+            } catch {
+              // The regular scan reports malformed headers.
+            }
+          } catch {
+            return;
+          } finally {
+            await handle?.close();
+          }
+        }
+        if (matchingFiles.size !== 1) return;
+        if ((await realpath(root)) !== resolvedRoot || (source && resolvedRoot !== source.root))
+          return;
+        const path = matchingFiles.values().next().value;
+        if (!path) return;
+        const result: PiSyncState[] = [];
+        await this.run('all', [{ root, path }], result);
+        latestPriorityResult = result[0];
+        if (mode !== 'active' && latestPriorityResult) {
+          state.completed += latestPriorityResult.completed;
+          for (const failure of latestPriorityResult.failures ?? [])
+            fail(failure.root, failure.path);
+          await update();
+        }
+      };
       const previousByPath = new Map<string, (typeof previousSources)[number]>();
       for (const source of previousSources) {
         const key = JSON.stringify([source.root, source.path]);
@@ -647,7 +756,32 @@ export class PiSync {
             throw new Error('Sync root identity changed');
           let rootComplete = true;
           const paths = await discoverFiles(root, this.maxFiles, this.controller.signal);
+          if (mode === 'active') {
+            await runPriority(paths);
+            const result = latestPriorityResult;
+            for (const failure of [...(previousState?.failures ?? []), ...(result?.failures ?? [])])
+              fail(failure.root, failure.path);
+            if (!state.failed && previousState?.error) {
+              state.failed = Math.max(1, previousState.failed);
+              state.error = previousState.error;
+            }
+            state.completed = previousState?.completed ?? result?.completed ?? 0;
+            state.phase = this.stopped ? 'stopped' : state.failed ? 'failed' : 'idle';
+            await update();
+            return;
+          }
+          paths.sort(
+            (a, b) =>
+              Number(
+                previousByPath.get(JSON.stringify([root, b]))?.sessionId === this.prioritySession,
+              ) -
+              Number(
+                previousByPath.get(JSON.stringify([root, a]))?.sessionId === this.prioritySession,
+              ),
+          );
           for (const path of paths) {
+            if (this.stopped) break;
+            await runPriority(paths);
             if (this.stopped) break;
             if (partial && !retry?.some((item) => item.root === configured && item.path === path))
               continue;
@@ -676,7 +810,27 @@ export class PiSync {
                 mtimeMs: before.mtimeMs,
                 ctimeMs: before.ctimeMs,
               };
-              const verified = this.verifiedFiles.get(path);
+              let verified = this.verifiedFiles.get(path);
+              const persisted = active?.checkpoint?.verifiedFile as typeof verified;
+              if (
+                !verified &&
+                previous?.status === 'available' &&
+                !hiddenSessions.has(previous.sessionId) &&
+                persisted &&
+                persisted.root === root &&
+                persisted.snapshot?.hash === active?.checkpoint?.hash &&
+                persisted.snapshot?.offset === active.offset &&
+                persisted.snapshot?.sessionId === previous.sessionId &&
+                canReuseVerifiedFile(persisted, signature, Date.now())
+              ) {
+                verified = persisted;
+                this.verifiedFiles.set(path, persisted);
+                this.committed.set(String(previous.id), {
+                  hash: persisted.snapshot.hash,
+                  path,
+                  root,
+                });
+              }
               const committed = previous && this.committed.get(String(previous.id));
               let value: Snapshot | undefined =
                 verified &&
@@ -720,8 +874,14 @@ export class PiSync {
                     resumeOffset: fast.offset,
                     resumeLine: fast.line,
                     fastCheckpoint: { segments: fast.segments, fingerprint: fast.fingerprint },
+                    verifyCheckpoint: { segments: fast.segments, offset: fast.offset },
                   });
-                  value.prefixHash = fast.hash;
+                  if (!value.segmentsValid) {
+                    value = undefined;
+                    fast = undefined;
+                  } else {
+                    value.prefixHash = fast.hash;
+                  }
                 } catch {
                   fast = undefined;
                 }
@@ -776,6 +936,7 @@ export class PiSync {
                   path,
                   root,
                   configured,
+                  mtimeMs: before.mtimeMs,
                   ...(fast ? { fast } : {}),
                   snapshot: {
                     sessionId: value.sessionId,
@@ -800,7 +961,12 @@ export class PiSync {
           // A partial retry cannot certify disappearance or establish a hidden-activity proof.
           if (partial) {
             for (const target of retry ?? []) {
-              if (target.root === configured && target.path && !paths.includes(target.path))
+              if (
+                target.root === configured &&
+                target.path &&
+                !relative(configured, target.path).split(/[\\/]/).includes('subagent-artifacts') &&
+                !paths.includes(target.path)
+              )
                 fail(configured, target.path);
             }
           }
@@ -845,8 +1011,13 @@ export class PiSync {
       }
       state.phase = 'importing';
       await update();
-      for (const candidate of candidates) {
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+      while (candidates.length) {
         if (this.stopped) break;
+        const priorityIndex = candidates.findIndex(
+          (candidate) => candidate.snapshot.sessionId === this.prioritySession,
+        );
+        const candidate = candidates.splice(priorityIndex < 0 ? 0 : priorityIndex, 1)[0]!;
         const metadata = candidate.snapshot;
         const id = createHash('sha256').update(metadata.identity).digest('hex');
         // Cleanup tombstones also reject late writes. Rediscovery cannot lift that fence.
@@ -866,6 +1037,18 @@ export class PiSync {
           cached.path === candidate.path &&
           cached.root === candidate.root
         ) {
+          const verified = this.verifiedFiles.get(candidate.path);
+          const active = (await this.storage.listPiGenerations(id)).find((item) => item.active);
+          const saved = active?.checkpoint?.verifiedFile as { checkedAt?: number } | undefined;
+          if (
+            verified &&
+            active &&
+            verified.snapshot.hash === metadata.hash &&
+            (saved?.checkedAt ?? 0) < verified.checkedAt
+          )
+            await this.storage
+              .savePiVerifiedFile(id, active.generation, metadata.hash, verified)
+              .catch(() => {});
           while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
             await new Promise<void>((resolve) => setImmediate(resolve));
           state.completed++;
@@ -903,6 +1086,11 @@ export class PiSync {
               path: candidate.path,
               root: candidate.root,
             });
+            const verified = this.verifiedFiles.get(candidate.path);
+            if (verified && verified.snapshot.hash === metadata.hash)
+              await this.storage
+                .savePiVerifiedFile(id, current.generation, metadata.hash, verified)
+                .catch(() => {});
             state.completed++;
             continue;
           }
@@ -1013,13 +1201,21 @@ export class PiSync {
                     segments: candidate.fast.segments,
                     fingerprint: candidate.fast.fingerprint,
                   },
+                  verifyCheckpoint: {
+                    segments: candidate.fast.segments,
+                    offset: candidate.fast.offset,
+                  },
                 }
               : !metadata.legacy
                 ? { header: metadata.header, resumeOffset: value.offset, resumeLine: value.line }
                 : {}),
             ...(canVerifyBaseline ? { prefixLength: baselineOffset } : {}),
           });
-          if (check.identity !== value.identity || check.hash !== value.hash)
+          if (
+            check.identity !== value.identity ||
+            check.hash !== value.hash ||
+            (candidate.fast && !check.segmentsValid)
+          )
             throw new Error('File changed during import');
           const proof =
             canVerifyBaseline && check.prefixHash === hidden.baselineHash
@@ -1052,7 +1248,13 @@ export class PiSync {
             });
           }
           await this.storage.activatePiGeneration(id, generation, proof);
+          const activatedGeneration = generation;
           generation = undefined;
+          const verified = this.verifiedFiles.get(candidate.path);
+          if (verified && verified.snapshot.hash === value.hash)
+            await this.storage
+              .savePiVerifiedFile(id, activatedGeneration, value.hash, verified)
+              .catch(() => {});
           while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
             await new Promise<void>((resolve) => setImmediate(resolve));
           // Retry a hidden session when a failed scan prevented proving its baseline.
@@ -1074,10 +1276,15 @@ export class PiSync {
     } catch {
       for (const root of this.options.roots) fail(root);
     }
-    if (this.stopped) {
+    if (this.stopped || mode === 'active') {
       for (const target of previousState?.failures ?? []) fail(target.root, target.path);
+      if (!state.failed && previousState?.error) {
+        state.failed = Math.max(1, previousState.failed);
+        state.error = previousState.error;
+      }
     }
     state.phase = this.stopped ? 'stopped' : state.failed ? 'failed' : 'idle';
+    if (priorityResult) priorityResult.push({ ...state });
     await update();
   }
 }

@@ -9,14 +9,49 @@ import {
 import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from './async-storage.ts';
-import { piHistoryTools, piSystemContent, projectPiBranch } from './pi-history.ts';
+import { buildPiDetail, type PiDetailJob } from './pi-detail-worker.ts';
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
-import { inferPiUserTokenDeltas, inferUserTokenDelta } from './token-delta.ts';
+import { inferUserTokenDelta } from './token-delta.ts';
 import { backendOf, requestTokens } from './tokens.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
+
+let largeDetailBusy = false;
+const largeDetailQueue: (() => void)[] = [];
+async function acquireLargeDetail(): Promise<boolean> {
+  if (!largeDetailBusy) {
+    largeDetailBusy = true;
+    return true;
+  }
+  if (largeDetailQueue.length >= 8) return false;
+  await new Promise<void>((resolve) => largeDetailQueue.push(resolve));
+  return true;
+}
+function releaseLargeDetail(): void {
+  const next = largeDetailQueue.shift();
+  if (next) next();
+  else largeDetailBusy = false;
+}
+
+function largePiDetail(job: PiDetailJob): Promise<{ status: number; bytes: Uint8Array }> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./pi-detail-worker.ts', import.meta.url), {
+      workerData: job,
+    });
+    worker.once('message', (message: { status?: number; bytes?: Uint8Array; error?: string }) => {
+      if (message.error || !message.bytes || !message.status)
+        reject(new Error(message.error ?? 'Historical projection failed'));
+      else resolve({ status: message.status, bytes: message.bytes });
+    });
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      reject(new Error(`Historical projection worker exited without a result (code ${code})`));
+    });
+  });
+}
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -64,32 +99,6 @@ function messageText(content: unknown): string {
     .join(' ');
 }
 
-// 历史没有请求体可读，但投影消息的形状与请求一致：用同一个分词器估算，
-// 网页就能像请求视图一样给每个子块标 token 数和占比。
-function piHistoryTokens(messages: unknown[]) {
-  let backend: string | null = null;
-  const prepared = messages.map((message) => {
-    const item = object(message) ?? {};
-    const role = typeof item.role === 'string' ? item.role : 'unknown';
-    if (role === 'assistant' && (item.stopReason === 'error' || item.stopReason === 'aborted'))
-      return { role, content: [] };
-    if (role === 'assistant') {
-      const model =
-        typeof item.responseModel === 'string' && item.responseModel
-          ? item.responseModel
-          : item.model;
-      if (typeof model === 'string' && model) backend = model;
-    }
-    const content =
-      role === 'system'
-        ? piSystemContent(item)
-        : role === 'branchSummary' || role === 'compactionSummary'
-          ? item.summary
-          : item.content;
-    return { role, content };
-  });
-  return requestTokens({ messages: prepared, tools: piHistoryTools(messages) }, backend);
-}
 export function firstUserText(messages: unknown): string | null {
   if (!Array.isArray(messages)) return null;
   for (const message of messages) {
@@ -139,6 +148,7 @@ export function createLoomServer({
   ];
   const sync = new PiSync(storage, { roots });
   let piMutation = false;
+  let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
   const blockedSessions = new Set<string>();
   const sessionRequests = new Map<string, number>();
@@ -269,7 +279,89 @@ export function createLoomServer({
           return;
         }
       }
+      if (path === '/api/home/sessions' && req.method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        const page = Number(params.get('page') ?? '0');
+        const limit = Number(params.get('limit') ?? '20');
+        if (
+          !Number.isSafeInteger(page) ||
+          page < 0 ||
+          !Number.isSafeInteger(limit) ||
+          limit < 1 ||
+          limit > 100
+        ) {
+          json(res, 400, { error: 'Invalid page' });
+          return;
+        }
+        const result = await storage.homeSessionPage(page, limit);
+        const sources = [];
+        for (const row of result.rows) {
+          if (typeof row.sourceId !== 'string') continue;
+          const [source] = await storage.listPiSources(row.sourceId);
+          if (source)
+            sources.push({
+              ...source,
+              updatedAt: row.updated || null,
+              conflict: Boolean(row.conflict),
+              hidden: false,
+            });
+        }
+        const ids = result.rows.filter((row) => !row.conflict).map((row) => String(row.sessionId));
+        const records = (await storage.list(ids)).map((row) => ({
+          id: row.id,
+          sessionId: row.sessionId,
+          branchId: row.branchId,
+          createdAt: row.createdAt,
+          ...row.summary,
+          ...displayState(row.id, row.status, row.error),
+        }));
+        json(res, 200, {
+          total: result.total,
+          sources,
+          records,
+          hidden: result.hidden.map((row) => ({
+            ...row,
+            hidden: true,
+            hiddenBaselineEstablished: Boolean(row.hiddenBaselineEstablished),
+          })),
+        });
+        return;
+      }
       if (path === '/api/pi/sessions' && req.method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        if (params.has('after') || params.has('session')) {
+          const after = params.get('after') ?? '';
+          const session = params.get('session');
+          const refs = (await storage.listPiSourceRefs()).filter(
+            (source) => source.status !== 'cleaned',
+          );
+          const page =
+            session === null
+              ? refs.filter((source) => String(source.id) > after).slice(0, 20)
+              : refs.filter((source) => source.sessionId === session);
+          const hidden = await storage.listHiddenPiSessions();
+          const sources = [];
+          for (const ref of page) {
+            const [source] = await storage.listPiSources(String(ref.id));
+            if (!source || source.status === 'cleaned') continue;
+            const peers = refs.filter((other) => other.sessionId === source.sessionId).length;
+            sources.push({
+              ...source,
+              hidden: peers === 1 && hidden.some((item) => item.sessionId === source.sessionId),
+              hiddenBaselineEstablished: hidden.some(
+                (item) => item.sessionId === source.sessionId && item.baselineOffset !== null,
+              ),
+              conflict: peers > 1,
+            });
+          }
+          const last = page.at(-1);
+          const next =
+            session === null && last && refs.some((source) => String(source.id) > String(last.id))
+              ? String(last.id)
+              : null;
+          json(res, 200, { sources, next });
+          return;
+        }
         const sources = (await storage.listPiSources()).filter(
           (source) => source.status !== 'cleaned',
         );
@@ -300,44 +392,63 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid source ID' });
           return;
         }
-        const sources = await storage.listPiSources();
-        const source = sources.find((item) => item.id === id);
+        const [source] = await storage.listPiSources(id);
         if (!source || source.status === 'cleaned') {
           json(res, 404, { error: 'Source not found' });
           return;
         }
+        if (req.method === 'GET' && parts.length === 2 && parts[1] === 'preview') {
+          json(res, 200, { entries: await storage.listPiEntryPreview(id) });
+          return;
+        }
         if (req.method === 'GET' && parts.length === 1) {
+          const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+          if (Number(source.activeOffset) > 4 * 1024 * 1024) {
+            if (!(await acquireLargeDetail())) {
+              json(res, 503, { error: 'Historical details are busy; please retry' });
+              return;
+            }
+            try {
+              if (res.destroyed) return;
+              const rows = await storage.listPiEntries(id);
+              const header = (await storage.listPiGenerations(id)).find((item) => item.active)
+                ?.checkpoint?.header;
+              const result = await largePiDetail({
+                rows,
+                source,
+                header,
+                leaf: params.get('leaf'),
+                compact: params.has('compact'),
+              });
+              res.writeHead(result.status, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+                'x-content-type-options': 'nosniff',
+              });
+              res.end(result.bytes);
+              await new Promise<void>((resolve) => {
+                if (res.writableFinished || res.destroyed) resolve();
+                else {
+                  res.once('finish', resolve);
+                  res.once('close', resolve);
+                }
+              });
+            } finally {
+              releaseLargeDetail();
+            }
+            return;
+          }
           const rows = await storage.listPiEntries(id);
           const header = (await storage.listPiGenerations(id)).find((item) => item.active)
             ?.checkpoint?.header;
-          const legacy = header && (header.version === undefined || header.version === 1);
-          const migrateHooks = legacy || header?.version === 2;
-          const entries = rows.map((row, index) => {
-            const raw = row.raw as Record<string, unknown>;
-            const data = { ...raw };
-            const message = object(raw.message);
-            if (migrateHooks && raw.type === 'message' && message?.role === 'hookMessage')
-              data.message = { ...message, role: 'custom' };
-            if (legacy && raw.type === 'compaction' && typeof raw.firstKeptEntryIndex === 'number')
-              data.firstKeptEntryId = rows[raw.firstKeptEntryIndex - 1]?.id;
-            return { ...row, line: index + 2, raw, data };
-          });
-          const leaf = new URL(req.url ?? '/', 'http://localhost').searchParams.get('leaf');
-          if (leaf !== null && !entries.some((entry) => entry.id === leaf)) {
-            json(res, 404, { error: 'Branch not found' });
-            return;
-          }
-          const parents = new Set(entries.map((entry) => entry.parentId));
-          const leaves = entries.filter((entry) => !parents.has(entry.id)).map((entry) => entry.id);
-          const projection = projectPiBranch(entries, leaf ?? undefined);
-          json(res, 200, {
+          const result = buildPiDetail({
+            rows,
             source,
-            leaves,
-            projection,
-            tools: piHistoryTools(projection.messages),
-            inferredUserTokens: inferPiUserTokenDeltas(projection.projectedEntries),
-            tokens: piHistoryTokens(projection.messages),
+            header,
+            leaf: params.get('leaf'),
+            compact: params.has('compact'),
           });
+          json(res, result ? 200 : 404, result ?? { error: 'Branch not found' });
           return;
         }
         if (
@@ -457,19 +568,31 @@ export function createLoomServer({
           return;
         }
       }
+      if (req.method === 'GET' && path === '/api/cost-totals/snapshot') {
+        json(res, 200, await storage.lastSessionCostTotals());
+        return;
+      }
       if (req.method === 'GET' && path === '/api/cost-totals') {
-        json(res, 200, await storage.listSessionCostTotals());
+        if (!costTotalsPending) {
+          costTotalsPending = storage.listSessionCostTotals().finally(() => {
+            costTotalsPending = undefined;
+          });
+        }
+        json(res, 200, await costTotalsPending);
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
-        const records = (await storage.list()).map((row) => ({
-          id: row.id,
-          sessionId: row.sessionId,
-          branchId: row.branchId,
-          createdAt: row.createdAt,
-          ...row.summary,
-          ...displayState(row.id, row.status, row.error),
-        }));
+        const session = new URL(req.url ?? '/', 'http://localhost').searchParams.get('session');
+        const records = (await storage.list(session === null ? undefined : [session])).map(
+          (row) => ({
+            id: row.id,
+            sessionId: row.sessionId,
+            branchId: row.branchId,
+            createdAt: row.createdAt,
+            ...row.summary,
+            ...displayState(row.id, row.status, row.error),
+          }),
+        );
         json(res, 200, records);
         return;
       }
@@ -485,11 +608,7 @@ export function createLoomServer({
             json(res, 404, { error: 'Record not found' });
             return;
           }
-          const sameSession = (await storage.list()).filter(
-            (row) => row.sessionId === record.sessionId,
-          );
-          const position = sameSession.findIndex((row) => row.id === id);
-          const previousId = position >= 0 ? sameSession[position + 1]?.id : undefined;
+          const previousId = await storage.previousRecordId(id);
           const previous = previousId ? await load(previousId) : undefined;
           const inferredUserTokens = previous ? inferUserTokenDelta(previous, record) : undefined;
           json(res, 200, {
@@ -539,6 +658,7 @@ export function createLoomServer({
           json(res, 409, { error: 'Session cleanup in progress; retry the request' });
           return;
         }
+        sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;
         releaseRequest = () => {
@@ -733,13 +853,28 @@ export function createLoomServer({
     },
     async shutdown(): Promise<void> {
       syncStarted = false;
-      await sync.stop();
-      const drained = await queue?.close();
-      if (drained === false) {
-        warn('存储队列排空超时，记录可能缺失。');
-        throw new Error('Storage queue drain timed out');
+      const errors: unknown[] = [];
+      try {
+        await sync.stop();
+      } catch (error) {
+        errors.push(error);
       }
-      await storage.close();
+      try {
+        const drained = await queue?.close();
+        if (drained === false) {
+          warn('存储队列排空超时，记录可能缺失。');
+          throw new Error('Storage queue drain timed out');
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await storage.close();
+      } catch (error) {
+        errors.push(error);
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'Loom shutdown failed');
     },
   });
 }

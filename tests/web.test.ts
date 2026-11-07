@@ -121,7 +121,8 @@ async function page(target = 'B') {
         deleted.push(path);
         return new Response(null, { status: 204 });
       }
-      if (path === '/api/requests') return Response.json([record('A'), record('B')]);
+      if (path.startsWith('/api/requests?session='))
+        return Response.json([record('A'), record('B')]);
       if (path === '/api/status') return Response.json({ warnings: [] });
       if (path === '/api/requests/A' && !loadedA) {
         loadedA = true;
@@ -1189,7 +1190,7 @@ test('cache chart plots requests oldest first and switches the view when a dot i
     },
     setTimeout: () => {},
     fetch: async (path: string) => {
-      if (path === '/api/requests') return Response.json(list);
+      if (path.startsWith('/api/requests?session=')) return Response.json(list);
       if (path === '/api/status') return Response.json({ warnings: [] });
       const found = list.find((item) => path === `/api/requests/${item.id}`);
       if (!found) throw new Error(`Unexpected request: ${path}`);
@@ -1274,7 +1275,7 @@ test('cache chart marks a hit-rate drop with an orange dot on a dashed stem', as
     },
     setTimeout: () => {},
     fetch: async (path: string) => {
-      if (path === '/api/requests') return Response.json(list);
+      if (path.startsWith('/api/requests?session=')) return Response.json(list);
       if (path === '/api/status') return Response.json({ warnings: [] });
       const found = list.find((item) => path === `/api/requests/${item.id}`);
       if (!found) throw new Error(`Unexpected request: ${path}`);
@@ -1342,7 +1343,7 @@ test('cache chart reads usage from request details when the list omits it', asyn
     },
     setTimeout: () => {},
     fetch: async (path: string) => {
-      if (path === '/api/requests') return Response.json(list);
+      if (path.startsWith('/api/requests?session=')) return Response.json(list);
       if (path === '/api/status') return Response.json({ warnings: [] });
       const found = list.find((item) => path === `/api/requests/${item.id}`);
       if (!found) throw new Error(`Unexpected request: ${path}`);

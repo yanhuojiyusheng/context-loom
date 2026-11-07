@@ -115,8 +115,11 @@ export async function listen({
   console.log(`Records: ${resolve(dataDir)}`);
   return Object.assign(server, {
     shutdown: async () => {
-      await loom.shutdown();
-      releaseLock?.();
+      try {
+        await loom.shutdown();
+      } finally {
+        releaseLock?.();
+      }
     },
   });
 }

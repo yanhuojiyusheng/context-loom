@@ -102,6 +102,33 @@ interface PiDetail {
     estimated?: number;
   };
 }
+function expandPiDetail(result: PiDetail & { compact?: boolean }): PiDetail {
+  if (!result.compact || !result.projection) return result;
+  const projection = result.projection;
+  const path = (projection.path ?? []).map((value) => {
+    const entry = object(value);
+    if (!entry) throw new Error('Invalid historical entry');
+    return { ...entry, data: entry.data ?? entry.raw };
+  });
+  const projectedEntries = (projection.projectedEntries ?? []).map((value) => {
+    const item = object(value);
+    const index = item?.sourceIndex;
+    if (!item || typeof index !== 'number' || !path[index] || !Array.isArray(item.messages))
+      throw new Error('Invalid historical projection');
+    const sourceEntry = path[index];
+    const data = object(sourceEntry.data);
+    const messages = item.messages.map((message: unknown) => {
+      if (message !== null) return message;
+      if (!data?.message) throw new Error('Invalid historical message');
+      return data.message;
+    });
+    return { sourceEntry, messages };
+  });
+  projection.path = path;
+  projection.projectedEntries = projectedEntries;
+  projection.messages = projectedEntries.flatMap((entry) => entry.messages);
+  return result;
+}
 interface PiSyncStatus {
   phase?: string;
   completed?: number;
@@ -154,6 +181,9 @@ let sequence = 0;
 let listKey = '';
 const sessionsPerPage = 20;
 let sessionPage = 0;
+let homeSessionTotal = 0;
+let homeHiddenSources: PiSource[] = [];
+let homePageSequence = 0;
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, options);
@@ -170,12 +200,20 @@ function node<K extends keyof HTMLElementTagNameMap>(
   if (className) result.className = className;
   return result;
 }
-function dump(title: string, value: unknown) {
+function dump(title: string, value: unknown, lazy = false) {
   const box = node('details');
-  box.append(
-    node('summary', title),
-    node('pre', typeof value === 'string' ? value : JSON.stringify(value, null, 2)),
-  );
+  box.append(node('summary', title));
+  const populate = () =>
+    box.append(node('pre', typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
+  if (lazy) {
+    let populated = false;
+    box.addEventListener('toggle', () => {
+      if (box.open && !populated) {
+        populated = true;
+        populate();
+      }
+    });
+  } else populate();
   return box;
 }
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -1212,7 +1250,15 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   );
   if (!allRows.length) {
     panel.append(
-      node('p', homeCostError ? '模型用量读取失败。' : '暂无可按日期统计的模型用量。', 'muted'),
+      node(
+        'p',
+        homeCostError
+          ? '模型用量读取失败。'
+          : homeCostTotals === null
+            ? '正在加载模型用量…'
+            : '暂无可按日期统计的模型用量。',
+        'muted',
+      ),
     );
     if (selectedChartModel) {
       const reset = node('button', '显示全部模型', 'model-chart-reset');
@@ -1467,6 +1513,14 @@ function renderOverview(
 ) {
   const section = el(home ? 'home-overview' : 'session-overview');
   section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
+  if (home && homeCostStale && homeCostTotals !== null)
+    section.append(
+      node(
+        'p',
+        homeCostError ? '显示上次汇总；更新失败，将继续重试。' : '显示上次汇总，正在更新。',
+        'muted overview-hint',
+      ),
+    );
   const grid = node('div', undefined, 'overview-grid');
   const cloneTotals = home ? (homeCostTotals ?? []) : null;
   const metric = (label: string, value: string, count: number) => {
@@ -1603,7 +1657,7 @@ function renderOverview(
     grid,
     node(
       'p',
-      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${!home && selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}${home && !homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
+      `${home ? '当前页' : '共'} ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${!home && selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}${home && !homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
       'muted overview-hint',
     ),
   );
@@ -2112,6 +2166,9 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
           : {}),
       });
       if (action === 'delete-missing' || action === 'hide') {
+        homeSnapshotRevision++;
+        homeCostTotals = null;
+        homeCostStale = false;
         // 清理后该会话已不存在；隐藏后它也不再出现在列表里。留在原地址只会看到空页。
         if (source.sessionId === sessionId) {
           location.href = '/';
@@ -2120,16 +2177,20 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
         if (action === 'delete-missing') await refresh();
       }
       await refreshPi();
+      if (sessionId === null) await refresh();
     } catch (error) {
       showError(error);
     }
   });
   return button;
 }
+let latestPiSyncStatus: PiSyncStatus | null = null;
 function renderPiSync(status: PiSyncStatus | null) {
+  latestPiSyncStatus = status;
   const panel = el('pi-hidden-sessions');
   panel.replaceChildren();
-  const hiddenSources = piSources.filter((item) => item.hidden);
+  const hiddenSources =
+    sessionId === null ? homeHiddenSources : piSources.filter((item) => item.hidden);
   panel.hidden = hiddenSources.length === 0;
   const button = node(
     'button',
@@ -2309,14 +2370,50 @@ function piGroup(
   );
 }
 let piDetailKey = '';
+const pendingPiDetails = new Map<string, Promise<PiDetail>>();
+function getPiDetail(path: string): Promise<PiDetail> {
+  const pending = pendingPiDetails.get(path);
+  if (pending) return pending;
+  const request = api<PiDetail>(path)
+    .then(expandPiDetail)
+    .finally(() => pendingPiDetails.delete(path));
+  pendingPiDetails.set(path, request);
+  return request;
+}
 // 历史只在没有选中请求时占据上下文区；选中请求时同一块区域显示请求上下文，两者不并排。
 async function renderPiHistory() {
   const content = el('content');
   const source = currentPiSource();
   const version = ++piDetailSequence;
   if (sessionId === null || !source || source.hidden) return;
-  const query = piLeaf === undefined ? '' : `?leaf=${encodeURIComponent(piLeaf)}`;
-  const result = await api<PiDetail>(
+  if (detail === null && currentRecords().length === 0 && !piDetailKey) {
+    content.replaceChildren(node('p', '正在加载历史上下文…', 'empty'));
+    void api<{
+      entries: { id: string; type: string; timestamp: string | null; text: string | null }[];
+    }>(`/api/pi/sessions/${encodeURIComponent(source.id)}/preview`)
+      .then((preview) => {
+        if (
+          version !== piDetailSequence ||
+          detail !== null ||
+          currentRecords().length ||
+          piDetailKey ||
+          !Array.isArray(preview.entries) ||
+          !preview.entries.length
+        )
+          return;
+        const items = preview.entries.map((entry) =>
+          node('p', `${entry.timestamp ?? ''} ${entry.type}: ${entry.text ?? entry.id}`),
+        );
+        content.replaceChildren(
+          node('p', '最近历史条目预览（未按分支投影）；完整上下文仍在加载。', 'pi-warning'),
+          ...items,
+        );
+      })
+      .catch(() => {});
+  }
+  const query =
+    piLeaf === undefined ? '?compact=1' : `?compact=1&leaf=${encodeURIComponent(piLeaf)}`;
+  const result = await getPiDetail(
     `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
   ).catch((error): null => {
     if (version !== piDetailSequence) return null;
@@ -2336,8 +2433,8 @@ async function renderPiHistory() {
   if (result === null || version !== piDetailSequence) return;
   const jumpLeaf = historyJumpLeaf;
   const historical = jumpLeaf
-    ? await api<PiDetail>(
-        `/api/pi/sessions/${encodeURIComponent(source.id)}?leaf=${encodeURIComponent(jumpLeaf)}`,
+    ? await getPiDetail(
+        `/api/pi/sessions/${encodeURIComponent(source.id)}?compact=1&leaf=${encodeURIComponent(jumpLeaf)}`,
       ).catch(() => null)
     : null;
   if (version !== piDetailSequence || jumpLeaf !== historyJumpLeaf) return;
@@ -2579,7 +2676,8 @@ async function renderPiHistory() {
   if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
   build.append(context);
   if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
-  if (projection?.path?.length) build.append(dump('原始历史条目（含未知类型）', projection.path));
+  if (projection?.path?.length)
+    build.append(dump('原始历史条目（含未知类型）', projection.path, true));
   // 重建时沿用当前展开的块：数据只是追加了新消息，用户正读的那一轮不应该自己合上。
   const opened = Array.from(content.querySelectorAll('details'), (item) => item.open);
   const fresh = Array.from(build.querySelectorAll('details'));
@@ -2615,6 +2713,10 @@ interface HomeCostTotal {
 }
 let homeCostTotals: HomeCostTotal[] | null = null;
 let homeCostError = false;
+let homeCostPending = false;
+let homeCostStale = false;
+let homeSnapshotRequested = false;
+let homeSnapshotRevision = 0;
 let piSyncKey = '';
 let syncActionError = '';
 let syncStatusError = '';
@@ -2632,21 +2734,106 @@ function updatePiSyncError(status: PiSyncStatus | null) {
   warning.hidden = messages.length === 0;
 }
 async function refreshPi() {
-  const [sourcesResult, syncResult, costsResult] = await Promise.allSettled([
-    api<PiSource[]>('/api/pi/sessions'),
-    api<PiSyncStatus>('/api/pi/sync'),
-    sessionId === null ? api<HomeCostTotal[]>('/api/cost-totals') : Promise.resolve(null),
-  ]);
-  const previousCosts = JSON.stringify([homeCostTotals, homeCostError]);
-  if (sessionId === null) {
-    homeCostTotals =
-      costsResult.status === 'fulfilled' && Array.isArray(costsResult.value)
-        ? costsResult.value
-        : null;
-    homeCostError = costsResult.status === 'rejected';
+  if (!el('pi-sync').children.length) renderPiSync(null);
+  let historyStarted = false;
+  if (sessionId !== null) piSourcesError = '正在加载历史来源，列表尚未完整。';
+  updatePiSyncError(null);
+  const sourcesRequest = (async () => {
+    const sources: PiSource[] = [];
+    if (sessionId === null) return piSources;
+    if (sessionId !== null) {
+      try {
+        const selected = await api<{ sources: PiSource[] }>(
+          `/api/pi/sessions?session=${encodeURIComponent(sessionId)}`,
+        );
+        if (!Array.isArray(selected.sources)) throw new Error('Invalid session sources');
+        sources.push(...selected.sources);
+        piSources = [...sources];
+        piSourcesAvailable = true;
+        renderPiBar();
+        if (currentPiSource()) {
+          historyStarted = true;
+          void renderPiHistory();
+        }
+      } catch {
+        piSourcesError = '当前会话来源读取失败。';
+        updatePiSyncError(null);
+      }
+    }
+    return sources;
+  })();
+  void sourcesRequest.then(
+    () => {
+      if (sessionId === null || piSourcesAvailable) piSourcesError = '';
+      updatePiSyncError(null);
+    },
+    () => {
+      piSourcesError = 'pi 历史来源读取失败；现有请求仍可查看。';
+      updatePiSyncError(null);
+    },
+  );
+  const syncRequest = api<PiSyncStatus>('/api/pi/sync');
+  if (sessionId === null && !homeSnapshotRequested) {
+    homeSnapshotRequested = true;
+    const snapshotRevision = homeSnapshotRevision;
+    void api<HomeCostTotal[] | null>('/api/cost-totals/snapshot')
+      .then((snapshot) => {
+        if (
+          snapshotRevision === homeSnapshotRevision &&
+          homeCostTotals === null &&
+          Array.isArray(snapshot)
+        ) {
+          homeCostTotals = snapshot;
+          homeCostStale = true;
+          renderList();
+        }
+      })
+      .catch(() => {});
   }
+  if (sessionId === null && !homeCostPending) {
+    homeCostPending = true;
+    void api<HomeCostTotal[]>('/api/cost-totals')
+      .then(
+        (totals) => {
+          const next = Array.isArray(totals) ? totals : null;
+          const changed =
+            homeCostError ||
+            homeCostStale ||
+            JSON.stringify(homeCostTotals) !== JSON.stringify(next);
+          homeCostTotals = next;
+          homeCostError = false;
+          homeCostStale = false;
+          if (changed) renderList();
+        },
+        () => {
+          homeCostError = true;
+          homeCostStale = homeCostTotals !== null;
+          renderList();
+        },
+      )
+      .finally(() => {
+        homeCostPending = false;
+      });
+  }
+  const syncTask = syncRequest.then(
+    (status) => {
+      renderPiSync(status);
+      updatePiSyncError(status);
+    },
+    () => {
+      syncStatusError = '历史同步状态读取失败。';
+      updatePiSyncError(null);
+    },
+  );
+  const [sourcesResult, syncResult] = await Promise.allSettled([sourcesRequest, syncRequest]);
+  void syncTask;
+  const previousCosts = JSON.stringify([homeCostTotals, homeCostError]);
   const previous = `${piSourcesAvailable}:${piListKey}`;
-  if (sourcesResult.status === 'fulfilled' && Array.isArray(sourcesResult.value)) {
+  if (
+    sessionId !== null &&
+    sourcesResult.status === 'fulfilled' &&
+    Array.isArray(sourcesResult.value)
+  ) {
     piSources = sourcesResult.value;
     piSourcesAvailable = true;
     piListKey = JSON.stringify(piSources);
@@ -2674,7 +2861,7 @@ async function refreshPi() {
     renderList();
   if (sessionId === null) refreshSessionTimes();
   renderPiBar();
-  if (sessionId !== null) await renderPiHistory();
+  if (sessionId !== null && !historyStarted) await renderPiHistory();
 }
 function refreshSessionTimes() {
   for (const row of Array.from(el('sessions').children)) {
@@ -2758,12 +2945,11 @@ function renderList() {
     );
     if (homeCostError)
       el('home-overview').append(node('p', '费用汇总读取失败。', 'muted overview-hint'));
-    el('session-count').textContent = `${rows.length} 个会话`;
+    el('session-count').textContent = `${homeSessionTotal} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
-    const pages = Math.max(1, Math.ceil(rows.length / sessionsPerPage));
-    sessionPage = Math.min(sessionPage, pages - 1);
-    const visible = rows.slice(sessionPage * sessionsPerPage, (sessionPage + 1) * sessionsPerPage);
+    const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
+    const visible = rows;
     for (const rowData of visible) {
       const { id, items, source } = rowData;
       const latest = items[0];
@@ -2869,34 +3055,34 @@ function renderList() {
     }
     const pagination = el('session-pagination');
     pagination.replaceChildren();
-    if (rows.length > sessionsPerPage) {
+    if (homeSessionTotal > sessionsPerPage) {
       const first = node('button', '首页');
       first.type = 'button';
       first.disabled = sessionPage === 0;
       first.addEventListener('click', () => {
         sessionPage = 0;
-        renderList();
+        void refresh();
       });
       const previous = node('button', '上一页');
       previous.type = 'button';
       previous.disabled = sessionPage === 0;
       previous.addEventListener('click', () => {
         sessionPage--;
-        renderList();
+        void refresh();
       });
       const next = node('button', '下一页');
       next.type = 'button';
       next.disabled = sessionPage === pages - 1;
       next.addEventListener('click', () => {
         sessionPage++;
-        renderList();
+        void refresh();
       });
       const last = node('button', '尾页');
       last.type = 'button';
       last.disabled = sessionPage === pages - 1;
       last.addEventListener('click', () => {
         sessionPage = pages - 1;
-        renderList();
+        void refresh();
       });
       const label = node('label', '跳至 ');
       const input = node('input');
@@ -2917,7 +3103,7 @@ function renderList() {
           return;
         }
         sessionPage = page - 1;
-        renderList();
+        void refresh();
       };
       jump.addEventListener('click', go);
       input.addEventListener('keydown', (event) => {
@@ -2971,22 +3157,45 @@ function showError(error: unknown) {
 }
 async function refresh() {
   try {
-    const [next, status] = await Promise.all([
-      api<Summary[]>('/api/requests'),
-      api<{
-        warnings?: string[];
-        storage?: { pending: number; pendingBytes: number; error: string | null; missing: number };
-      }>('/api/status'),
-    ]);
-    el('connection').textContent = '本地已连接 · 每 2 秒更新';
-    const messages = [...(status.warnings ?? [])];
-    const storage = status.storage;
-    if (storage?.pending)
-      messages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
-    if (storage?.error) messages.push(`存储失败：${storage.error}`);
-    if (storage?.missing) messages.push(`记录可能缺失：${storage.missing} 条`);
-    el('warning').hidden = messages.length === 0;
-    el('warning').textContent = messages.join('\n');
+    if (sessionId === null) {
+      const seq = ++homePageSequence;
+      const page = await api<{
+        total: number;
+        sources: PiSource[];
+        records: Summary[];
+        hidden: PiSource[];
+      }>(`/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}`);
+      if (seq !== homePageSequence) return;
+      if (
+        !Array.isArray(page.sources) ||
+        !Array.isArray(page.records) ||
+        !Number.isSafeInteger(page.total) ||
+        page.total < 0
+      )
+        throw new Error('Invalid session page');
+      const totalChanged = homeSessionTotal !== page.total || !piSourcesAvailable;
+      homeSessionTotal = page.total;
+      const lastPage = Math.max(0, Math.ceil(homeSessionTotal / sessionsPerPage) - 1);
+      if (sessionPage > lastPage) {
+        sessionPage = lastPage;
+        void refresh();
+        return;
+      }
+      const changed =
+        totalChanged ||
+        JSON.stringify([piSources, records, homeHiddenSources]) !==
+          JSON.stringify([page.sources, page.records, page.hidden ?? []]);
+      piSources = page.sources;
+      homeHiddenSources = page.hidden ?? [];
+      if (changed) renderPiSync(latestPiSyncStatus);
+      piSourcesAvailable = true;
+      piListKey = JSON.stringify(piSources);
+      records = page.records;
+      if (changed) renderList();
+      refreshSessionTimes();
+      return;
+    }
+    const next = await api<Summary[]>(`/api/requests?session=${encodeURIComponent(sessionId)}`);
     const key = JSON.stringify(next);
     if (key === listKey) return;
     const previousSelected = records.find((record) => record.id === selected);
@@ -3060,9 +3269,61 @@ deleteButton.addEventListener('click', async () => {
     showError(error);
   }
 });
-async function poll() {
-  await refresh();
-  await refreshPi();
+let refreshPending = false;
+let historyRefreshPending = false;
+let statusPending = false;
+let syncStatusPending = false;
+function poll() {
   setTimeout(poll, 2000);
+  if (!refreshPending) {
+    refreshPending = true;
+    void refresh().finally(() => {
+      refreshPending = false;
+    });
+  }
+  if (!statusPending) {
+    statusPending = true;
+    void api<{
+      warnings?: string[];
+      storage?: { pending: number; pendingBytes: number; error: string | null; missing: number };
+    }>('/api/status')
+      .then((status) => {
+        el('connection').textContent = '本地已连接 · 每 2 秒更新';
+        const messages = [...(status.warnings ?? [])];
+        if (status.storage?.pending)
+          messages.push(
+            `待写入：${status.storage.pending} 条，${status.storage.pendingBytes} 字节`,
+          );
+        if (status.storage?.error) messages.push(`存储失败：${status.storage.error}`);
+        if (status.storage?.missing) messages.push(`记录可能缺失：${status.storage.missing} 条`);
+        el('warning').hidden = messages.length === 0;
+        el('warning').textContent = messages.join('\n');
+      })
+      .catch(showError)
+      .finally(() => {
+        statusPending = false;
+      });
+  }
+  if (!historyRefreshPending) {
+    historyRefreshPending = true;
+    void refreshPi().finally(() => {
+      historyRefreshPending = false;
+    });
+  }
+  if (!syncStatusPending) {
+    syncStatusPending = true;
+    void api<PiSyncStatus>('/api/pi/sync')
+      .then((status) => {
+        renderPiSync(status);
+        updatePiSyncError(status);
+      })
+      .catch(() => {
+        syncStatusError = '历史同步状态读取失败。';
+        updatePiSyncError(null);
+      })
+      .finally(() => {
+        syncStatusPending = false;
+      });
+  }
 }
-void poll();
+poll();

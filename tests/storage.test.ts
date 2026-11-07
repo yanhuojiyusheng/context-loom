@@ -100,6 +100,30 @@ test('同会话共享内容，不同会话和无会话互相隔离，删除仅�
     assert.equal(storage.delete('missing'), false);
   }));
 
+test('会话过滤及上一条记录只匹配同一会话并处理相同时间', () =>
+  fixture((storage) => {
+    const request = { messages: [] };
+    for (const [id, sessionId, createdAt] of [
+      ['a', 's', '1'],
+      ['b', 's', '2'],
+      ['c', 's', '2'],
+      ['d', 'other', '2'],
+      ['e', null, '1'],
+      ['f', null, '2'],
+    ] as const)
+      storage.create({ id, sessionId, createdAt, request });
+    assert.deepEqual(
+      storage.list(['s']).map((item) => item.id),
+      ['c', 'b', 'a'],
+    );
+    assert.deepEqual(storage.list([]), []);
+    assert.equal(storage.previousRecordId('c'), 'b');
+    assert.equal(storage.previousRecordId('b'), 'a');
+    assert.equal(storage.previousRecordId('a'), undefined);
+    assert.equal(storage.previousRecordId('f'), 'e');
+    assert.equal(storage.previousRecordId('missing'), undefined);
+  }));
+
 test('写入失败时事务回滚且重启恢复只影响进行中记录', () =>
   fixture((storage, db) => {
     const request = { messages: [{ content: 'first' }] };

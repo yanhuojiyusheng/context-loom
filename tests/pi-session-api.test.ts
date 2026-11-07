@@ -51,12 +51,151 @@ async function fixture(
   }
 }
 
+test('overlapping cost requests share one calculation and failures can be retried', async () => {
+  await fixture(async ({ base, storage }) => {
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const original = storage.listSessionCostTotals.bind(storage);
+    let calls = 0;
+    storage.listSessionCostTotals = async () => {
+      calls++;
+      if (calls === 1) {
+        started();
+        await gate;
+        throw new Error('test cost failure');
+      }
+      return original();
+    };
+    const first = fetch(`${base}/api/cost-totals`);
+    await entered;
+    const second = fetch(`${base}/api/cost-totals`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    const responses = await Promise.all([first, second]);
+    assert.deepEqual(
+      responses.map((response) => response.status),
+      [500, 500],
+    );
+    assert.equal(calls, 1);
+    assert.equal((await fetch(`${base}/api/cost-totals`)).status, 200);
+    assert.equal(calls, 2);
+  });
+});
+
+test('home pages return only requested sessions in most recent order', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    for (let i = 0; i < 3; i++) {
+      await seed(storage, dir, `source-${i}`, `session-${i}`);
+      await storage.create({
+        id: `record-${i}`,
+        sessionId: `session-${i}`,
+        createdAt: `2026-01-0${i + 1}T00:00:00Z`,
+        request: { model: 'test', messages: [] },
+        summary: {},
+      });
+    }
+    const first = await json(base, '/api/home/sessions?page=0&limit=2');
+    assert.equal(first.status, 200);
+    assert.equal(first.body.total, 3);
+    assert.deepEqual(
+      first.body.sources.map((source: { sessionId: string }) => source.sessionId),
+      ['session-2', 'session-1'],
+    );
+    const second = await json(base, '/api/home/sessions?page=1&limit=2');
+    assert.equal(second.body.total, 3);
+    assert.deepEqual(
+      second.body.sources.map((source: { sessionId: string }) => source.sessionId),
+      ['session-0'],
+    );
+    assert.deepEqual(
+      second.body.records.map((record: { sessionId: string }) => record.sessionId),
+      ['session-0'],
+    );
+  });
+});
+
+test('request list can be scoped to a single session', async () => {
+  await fixture(async ({ base, storage }) => {
+    const request = { model: 'test', messages: [] };
+    await storage.create({ id: 'a', sessionId: 'a &?', createdAt: '2026-01-01', request });
+    await storage.create({ id: 'b', sessionId: 'other', createdAt: '2026-01-02', request });
+    const scoped = await json(base, '/api/requests?session=a%20%26%3F');
+    assert.deepEqual(
+      scoped.body.map((item: { id: string }) => item.id),
+      ['a'],
+    );
+    const all = await json(base, '/api/requests');
+    assert.deepEqual(
+      all.body.map((item: { id: string }) => item.id),
+      ['b', 'a'],
+    );
+  });
+});
+
+test('session update time ignores later history metadata', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    await storage.commitPiBatch({
+      sourceId: 'source',
+      generation: 0,
+      expectedOffset: 30,
+      offset: 50,
+      entries: [
+        {
+          id: 'reply',
+          parentId: 'right',
+          type: 'message',
+          offset: 30,
+          timestamp: '2026-01-02T00:00:00Z',
+          raw: { type: 'message', message: { role: 'assistant' } },
+        },
+        {
+          id: 'name',
+          parentId: 'reply',
+          type: 'session_info',
+          offset: 40,
+          timestamp: '2026-02-01T00:00:00Z',
+          raw: { type: 'session_info', name: 'new name' },
+        },
+      ],
+    });
+    const historyOnly = await json(base, '/api/home/sessions?page=0&limit=1');
+    assert.equal(historyOnly.body.sources[0].updatedAt, null);
+    await storage.create({
+      id: 'old-request',
+      sessionId: 'session',
+      createdAt: '2026-01-01T00:00:00Z',
+      request: { model: 'test', messages: [] },
+      summary: {},
+    });
+    await seed(storage, dir, 'newer', 'newer-session');
+    await storage.create({
+      id: 'request',
+      sessionId: 'newer-session',
+      createdAt: '2026-01-03T00:00:00Z',
+      request: { model: 'test', messages: [] },
+      summary: {},
+    });
+    const result = await json(base, '/api/home/sessions?page=0&limit=1');
+    assert.equal(result.body.sources[0].sessionId, 'newer-session');
+    const older = await json(base, '/api/home/sessions?page=1&limit=1');
+    assert.equal(older.body.sources[0].updatedAt, '2026-01-01T00:00:00Z');
+  });
+});
+
 async function seed(
   storage: AsyncStorage,
   dir: string,
   id: string,
   sessionId: string,
   suffix = '',
+  activeOffset = 30,
 ) {
   await storage.putPiSource({
     id,
@@ -78,7 +217,7 @@ async function seed(
     sourceId: id,
     generation: 0,
     expectedOffset: 0,
-    offset: 30,
+    offset: activeOffset,
     entries: [
       message('root', null, `root-${suffix}`, 0),
       message('left', 'root', `left-${suffix}`, 10),
@@ -92,6 +231,90 @@ async function json(base: string, path: string, init?: RequestInit) {
   const text = await response.text();
   return { status: response.status, text, body: text ? JSON.parse(text) : undefined };
 }
+test('compact history preserves the projected branch and avoids repeating message contents', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    const full = (await json(base, '/api/pi/sessions/source?leaf=right')).body;
+    const compact = (await json(base, '/api/pi/sessions/source?compact=1&leaf=right')).body;
+    assert.equal(compact.compact, true);
+    const path = compact.projection.path.map((entry: Record<string, unknown>) => ({
+      ...entry,
+      data: entry.data ?? entry.raw,
+    }));
+    const projected = compact.projection.projectedEntries.map(
+      (item: { sourceIndex: number; messages: unknown[] }) => {
+        const sourceEntry = path[item.sourceIndex];
+        return {
+          sourceEntry,
+          messages: item.messages.map((message) =>
+            message === null ? sourceEntry.data.message : message,
+          ),
+        };
+      },
+    );
+    assert.deepEqual(path, full.projection.path);
+    assert.deepEqual(projected, full.projection.projectedEntries);
+    assert.deepEqual(
+      projected.flatMap((item: { messages: unknown[] }) => item.messages),
+      full.projection.messages,
+    );
+    assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);
+  });
+});
+
+test('history preview returns a small labelled slice without full projection', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'preview', 'session');
+    const result = await json(base, '/api/pi/sessions/preview/preview');
+    assert.equal(result.status, 200);
+    assert.ok(result.body.entries.length > 0);
+    assert.ok(result.body.entries.length <= 5);
+    assert.equal(result.body.entries.at(-1).id, 'right');
+    assert.equal('raw' in result.body.entries[0], false);
+  });
+});
+
+test('large-source worker keeps branch responses and errors equivalent', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'large', 'session', '', 4 * 1024 * 1024 + 1);
+    const full = await json(base, '/api/pi/sessions/large?leaf=right');
+    const compact = await json(base, '/api/pi/sessions/large?compact=1&leaf=right');
+    assert.equal(full.status, 200);
+    assert.equal(compact.status, 200);
+    assert.deepEqual(compact.body.leaves, full.body.leaves);
+    assert.deepEqual(compact.body.tokens, full.body.tokens);
+    assert.equal((await json(base, '/api/pi/sessions/large?leaf=missing')).status, 404);
+    const concurrent = await Promise.all([
+      json(base, '/api/pi/sessions/large?compact=1'),
+      json(base, '/api/pi/sessions/large?compact=1'),
+    ]);
+    assert.deepEqual(
+      concurrent.map((response) => response.status),
+      [200, 200],
+    );
+  });
+});
+
+test('paged session lists report conflicts across pages and retain every source', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    for (let i = 0; i < 21; i++) {
+      const id = `s${String(i).padStart(2, '0')}`;
+      await seed(storage, dir, id, i === 0 || i === 20 ? 'duplicate' : id);
+    }
+    const first = await json(base, '/api/pi/sessions?after=');
+    assert.equal(first.status, 200);
+    assert.equal(first.body.sources.length, 20);
+    assert.equal(first.body.sources[0].conflict, true);
+    const second = await json(base, `/api/pi/sessions?after=${first.body.next}`);
+    assert.equal(second.body.sources.length, 1);
+    assert.equal(second.body.sources[0].conflict, true);
+    assert.equal(second.body.next, null);
+    const selected = await json(base, '/api/pi/sessions?session=duplicate');
+    assert.equal(selected.body.sources.length, 2);
+    assert.ok(selected.body.sources.every((source: { conflict: boolean }) => source.conflict));
+  });
+});
+
 test('cost totals API reads persistent per-session totals', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await storage.putPiSource({

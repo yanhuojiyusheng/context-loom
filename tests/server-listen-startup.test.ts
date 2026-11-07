@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { lockDataDirectory } from '../src/data-directory-lock.ts';
+import { PiSync } from '../src/pi-sync.ts';
 import { listen, shutdownServer } from '../src/server-listen.ts';
 import { findService } from '../src/service.ts';
 
@@ -66,6 +68,129 @@ test('requests during storage startup receive a response and later requests are 
     started ??= await starting.catch(() => undefined);
     if (started) await shutdownServer(started);
     AsyncStorage.prototype.waitUntilReady = originalReady;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync stop failure still closes storage and releases the data directory lock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shutdown-error-'));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const originalStop = PiSync.prototype.stop;
+  const originalClose = AsyncStorage.prototype.close;
+  let storage: AsyncStorage | undefined;
+  const originalReady = AsyncStorage.prototype.waitUntilReady;
+  AsyncStorage.prototype.waitUntilReady = function () {
+    storage = this;
+    return originalReady.call(this);
+  };
+  const server = await listen({
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    port: address.port,
+    dataDir: dir,
+  });
+  PiSync.prototype.stop = async function () {
+    await originalStop.call(this);
+    throw new Error('simulated sync stop failure');
+  };
+  try {
+    await assert.rejects(shutdownServer(server), /simulated sync stop failure/);
+    const release = lockDataDirectory(dir);
+    release();
+  } finally {
+    PiSync.prototype.stop = originalStop;
+    AsyncStorage.prototype.waitUntilReady = originalReady;
+    if (storage) await originalClose.call(storage);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('shutdown drains a pending proxy write, releases the lock, and permits restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shutdown-pending-'));
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamAddress = upstream.address();
+  assert(upstreamAddress && typeof upstreamAddress !== 'string');
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let releaseSync!: () => void;
+  let enteredSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => {
+    releaseSync = resolve;
+  });
+  const syncWaiting = new Promise<void>((resolve) => {
+    enteredSync = resolve;
+  });
+  const originalCreate = AsyncStorage.prototype.create;
+  const originalRefs = AsyncStorage.prototype.listPiSourceRefs;
+  let blockSync = true;
+  AsyncStorage.prototype.listPiSourceRefs = async function () {
+    if (blockSync) {
+      blockSync = false;
+      enteredSync();
+      await syncGate;
+    }
+    return originalRefs.call(this);
+  };
+  AsyncStorage.prototype.create = async function (...args) {
+    entered();
+    await gate;
+    return originalCreate.apply(this, args);
+  };
+  let server: Awaited<ReturnType<typeof listen>> | undefined;
+  try {
+    server = await listen({ baseUrl, port: address.port, dataDir: dir });
+    await syncWaiting;
+    const upstreamUrl = `http://127.0.0.1:${upstreamAddress.port}`;
+    const response = fetch(`${baseUrl}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'shutdown-test' },
+      body: JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    await waiting;
+    assert.equal((await response).status, 200);
+    const stopping = shutdownServer(server);
+    releaseSync();
+    release();
+    await stopping;
+    server = undefined;
+    const restarted = await listen({ baseUrl, port: address.port, dataDir: dir });
+    server = restarted;
+    const records = (await (await fetch(`${baseUrl}/api/requests`)).json()) as {
+      sessionId: string;
+      complete: boolean;
+    }[];
+    assert.ok(records.some((record) => record.sessionId === 'shutdown-test' && record.complete));
+  } finally {
+    release();
+    releaseSync();
+    AsyncStorage.prototype.create = originalCreate;
+    AsyncStorage.prototype.listPiSourceRefs = originalRefs;
+    if (server) await shutdownServer(server);
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
 });

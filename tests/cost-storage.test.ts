@@ -8,6 +8,91 @@ import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { Storage } from '../src/storage.ts';
 
+test('persists the last completed overview across storage restarts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-overview-snapshot-'));
+  const path = join(dir, 'db.sqlite');
+  let storage = new Storage(path);
+  try {
+    assert.equal(storage.lastSessionCostTotals(), null);
+    const expected = storage.listSessionCostTotals();
+    storage.close();
+    storage = new Storage(path);
+    assert.deepEqual(storage.lastSessionCostTotals(), expected);
+    storage.hidePiSession('hidden');
+    assert.equal(storage.lastSessionCostTotals(), null);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('batched cost preparation discards a source changed between batches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cost-batch-'));
+  const storage = new Storage(join(dir, 'db.sqlite'));
+  try {
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/p',
+      root: '/',
+      identity: 'i',
+      status: 'available',
+    });
+    const makeEntry = (n: number) => ({
+      id: `e${n}`,
+      parentId: n ? `e${n - 1}` : null,
+      type: 'message',
+      timestamp: '2026-01-01T00:00:00Z',
+      offset: n,
+      raw: {
+        type: 'message',
+        message: { role: 'assistant', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } },
+      },
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 40,
+      entries: Array.from({ length: 40 }, (_, n) => makeEntry(n)),
+    });
+    assert.equal(storage.prepareSessionCostBatch('old', 'p', false), false);
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 40,
+      offset: 41,
+      entries: [makeEntry(40)],
+    });
+    assert.equal(storage.prepareSessionCostBatch('old', 'p', false), true);
+    assert.equal(storage.listPreparedSessionCostTotals(), null);
+    while (!storage.prepareSessionCostBatch('new', 'p', false)) {
+      /* yield between batches in AsyncStorage */
+    }
+    assert.equal(storage.listPiCostRecords('p').length, 41);
+    const expected = storage.listPreparedSessionCostTotals();
+    assert.notEqual(expected, null);
+    let step = storage.nextTotalsBatch('totals');
+    assert.equal(step.done, false);
+    while (!step.done) step = storage.nextTotalsBatch('totals');
+    assert.deepEqual(step.result, expected);
+    step = storage.nextTotalsBatch('changed');
+    assert.equal(step.done, false);
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 41,
+      offset: 42,
+      entries: [makeEntry(41)],
+    });
+    while (!step.done) step = storage.nextTotalsBatch('changed');
+    assert.equal(step.result, null);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('unknown captured costs are cached per price version and never treated as zero', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-unknown-cost-'));
   const path = join(dir, 'db.sqlite');
@@ -163,7 +248,18 @@ test('clone history is counted once in overall cost', () => {
       inherited: { amount: 2, covered: 1, count: 1 },
       current: { amount: 0, covered: 0, count: 0 },
     });
-    const totals = storage.listSessionCostTotals();
+    assert.deepEqual(storage.listPiSources('c'), [clone]);
+    assert.equal(storage.listPreparedSessionCostTotals(), null);
+    const preparation = storage.sessionCostPreparation();
+    assert.deepEqual(new Set(preparation.map((source) => source.id)), new Set(['c', 'p']));
+    assert.ok(preparation.every((source) => source.identity));
+    for (const source of preparation) {
+      while (
+        !storage.prepareSessionCostBatch(`initial-${source.id}`, source.id, source.identity)
+      ) {}
+    }
+    const totals = storage.listPreparedSessionCostTotals()!;
+    assert.notEqual(totals, null);
     assert.equal(
       totals.reduce((sum, item) => sum + item.amount, 0),
       2,
@@ -181,6 +277,7 @@ test('clone history is counted once in overall cost', () => {
       2,
     );
     assert.deepEqual(storage.listSessionCostTotals(), totals);
+    assert.deepEqual(storage.sessionCostPreparation(), []);
     assert.equal(
       totals.reduce((sum, item) => sum + ('inputTokens' in item ? Number(item.inputTokens) : 0), 0),
       1_000_000,
@@ -202,7 +299,13 @@ test('clone history is counted once in overall cost', () => {
         { id: 'new', parentId: 'shared', type: 'message', timestamp, offset: 1, raw: message },
       ],
     });
-    const updated = storage.listSessionCostTotals();
+    assert.equal(storage.listPreparedSessionCostTotals(), null);
+    for (const source of storage.sessionCostPreparation()) {
+      while (
+        !storage.prepareSessionCostBatch(`updated-${source.id}`, source.id, source.identity)
+      ) {}
+    }
+    const updated = storage.listPreparedSessionCostTotals()!;
     assert.equal(
       updated.reduce((sum, item) => sum + item.count, 0),
       2,
