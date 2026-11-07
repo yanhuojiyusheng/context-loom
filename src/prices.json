@@ -1,5 +1,6 @@
 {
   "source": "pi packages/ai/src/providers/data",
+  "additionalSources": ["https://mimo.mi.com/models/zh-CN/mimo-v2.5"],
   "revision": "d57c2d21916eaad1158031526ac6ec860eae5f14",
   "currency": "USD",
   "perTokens": 1000000,
@@ -1103,6 +1104,12 @@
       }
     },
     "xiaomi": {
+      "mimo-v2.5": {
+        "input": 0.14,
+        "output": 0.28,
+        "cacheRead": 0.0028,
+        "cacheWrite": 0
+      },
       "mimo-v2.6-flash": {
         "input": 0.14,
         "output": 0.28,

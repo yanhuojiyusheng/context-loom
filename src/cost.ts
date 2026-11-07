@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v2:clone-v2`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v4:clone-v2`;
 
 // 已验证的别名映射到原厂目录，其余名称仍要求精确匹配。
 export function officialPrice(
@@ -40,7 +40,7 @@ export function officialPrice(
 ): { provider: string; model: string; version: string; rates: CostRates } | null {
   const name = model.trim().toLowerCase();
   const canonical =
-    /^(?:(?:deepseek|workbuddy|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
+    /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
       name,
     )
       ? 'deepseek/deepseek-flash'
@@ -107,7 +107,17 @@ export function makeCostSnapshot(
   holiday?: boolean,
 ): CostSnapshot | null {
   const price = officialPrice(model);
-  if (!price || !Number.isFinite(Date.parse(timestamp))) return null;
+  const time = Date.parse(timestamp);
+  if (!price || !Number.isFinite(time)) return null;
+  // 小米 2026-05-27 调价，V2.5 于 2026-10-21 下线，均以北京时间为准。
+  // https://mimo.mi.com/docs/en-US/news/v2.5-price-update
+  // https://mimo.mi.com/models/zh-CN/mimo-v2.5
+  if (
+    price.provider === 'xiaomi' &&
+    price.model === 'mimo-v2.5' &&
+    (time < Date.parse('2026-05-26T16:00:00Z') || time >= Date.parse('2026-10-21T02:00:00Z'))
+  )
+    return null;
   const period = price.provider === 'deepseek' ? deepSeekPeriod(timestamp, holiday) : 'standard';
   if (period === 'unknown') return null;
   const factor = period === 'off-peak' ? 0.5 : 1;

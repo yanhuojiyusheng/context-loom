@@ -50,12 +50,20 @@ test('official price lookup rejects unknown and ambiguous model names', () => {
   assert.equal(officialPrice('unknown-model'), null);
 });
 
+test('MiMo V2.5 uses the official price only during its published period', () => {
+  const usage = { input: 1000000, output: 1000000, cacheRead: 1000000, cacheWrite: 0 };
+  assert.equal(makeCostSnapshot('mimo-v2.5', '2026-05-26T15:59:59Z', usage), null);
+  assert.equal(makeCostSnapshot('mimo-v2.5', '2026-09-03T13:15:30Z', usage)?.amount, 0.4228);
+  assert.equal(makeCostSnapshot('xiaomi/mimo-v2.5', '2026-10-21T02:00:00Z', usage), null);
+});
+
 test('DeepSeek V4.1 Flash variants use DeepSeek official Flash pricing', () => {
   const aliases = [
     'deepseek/deepseek-v4.1-flash-1017',
     'commandcode/deepseek/deepseek-v4.1-flash',
     'deepseek/deepseek-v4.1-flash-1017-cm',
     'workbuddy/deepseek-v4.1-flash',
+    'opendesign/deepseek-v4.1-flash',
     'deepseek-v4.1-flash',
   ];
   const canonical = officialPrice('deepseek/deepseek-flash');
