@@ -47,3 +47,48 @@ test('live request writes overtake queued history operations and close drains th
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('an interactive detail read overtakes queued history batches while live writes stay ahead', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-interactive-'));
+  const store = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const order: string[] = [];
+  try {
+    await store.waitUntilReady();
+    const history = Array.from({ length: 12 }, (_, index) =>
+      store
+        .setPiSyncState({ phase: 'importing', completed: index, failed: 0, error: null })
+        .then(() => {
+          order.push(`history-${index}`);
+        }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const detail = store.listPiSourceRefs().then((refs) => {
+      order.push('detail');
+      return refs;
+    });
+    const live = store
+      .create({
+        id: 'live',
+        createdAt: new Date().toISOString(),
+        request: { model: 'test', messages: [] },
+        summary: {},
+      })
+      .then(() => {
+        order.push('create');
+      });
+    await Promise.all([...history, detail, live]);
+    assert.deepEqual(await detail, []);
+    assert.ok(order.indexOf('detail') < order.indexOf('history-1'), order.join(', '));
+    assert.ok(order.indexOf('create') < order.indexOf('detail'), order.join(', '));
+    assert.ok(order.indexOf('create') < order.indexOf('history-1'), order.join(', '));
+    assert.equal(
+      order.filter((entry) => entry.startsWith('history-')).length,
+      12,
+      'every history batch still runs',
+    );
+    await store.close();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

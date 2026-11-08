@@ -69,6 +69,8 @@ export type PiCheckpoint = {
   segments?: IntegritySegment[];
   segmentFingerprint?: string;
   verifiedFile?: unknown;
+  /** Present only on a staging generation; records the active prefix it appends to. */
+  staged?: { generation: number; offset: number; hash: string };
 };
 export type PiGeneration = {
   generation: number;
@@ -83,6 +85,14 @@ export type PiBatch = {
   offset: number;
   entries: PiEntry[];
   checkpoint?: PiCheckpoint;
+};
+export type PiMerge = {
+  sourceId: string;
+  generation: number;
+  /** Active generation and prefix the staged rows were parsed from. */
+  baseGeneration: number;
+  baseOffset: number;
+  baseHash: string;
 };
 export type PiSyncState = {
   phase: string;
@@ -908,6 +918,14 @@ export class Storage {
     });
   }
 
+  /** One lightweight source row, so a detail request does not need a full source scan. */
+  getPiSourceRef(sourceId: string) {
+    return this.db
+      .prepare(`SELECT id, session_id AS sessionId, path, root, identity, status,
+      active_generation AS activeGeneration FROM pi_sources WHERE id = ?`)
+      .get(sourceId);
+  }
+
   beginPiGeneration(sourceId: string): number {
     return this.transaction(() => {
       if (
@@ -1041,13 +1059,26 @@ export class Storage {
             batch.checkpoint.segmentFingerprint)
       )
         throw new Error('Invalid pi segment fingerprint');
+      // Keep the append marker across batches so a restart still knows the base prefix.
+      const saved = this.db
+        .prepare('SELECT checkpoint FROM pi_generations WHERE source_id = ? AND generation = ?')
+        .get(batch.sourceId, batch.generation);
+      const marker = saved?.checkpoint
+        ? (JSON.parse(String(saved.checkpoint)) as PiCheckpoint).staged
+        : undefined;
+      const checkpoint =
+        batch.checkpoint === undefined
+          ? undefined
+          : marker && !batch.checkpoint.staged
+            ? { ...batch.checkpoint, staged: marker }
+            : batch.checkpoint;
       this.db
         .prepare(
           'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',
         )
         .run(
           batch.offset,
-          batch.checkpoint === undefined ? null : JSON.stringify(batch.checkpoint),
+          checkpoint === undefined ? null : JSON.stringify(checkpoint),
           batch.sourceId,
           batch.generation,
         );
@@ -1104,6 +1135,117 @@ export class Storage {
         )
         .run(offset, JSON.stringify(checkpoint), sourceId, generation);
       return offset;
+    });
+  }
+
+  /** Create a staging generation that only appends to an existing active prefix. */
+  stagePiAppend(
+    sourceId: string,
+    baseGeneration: number,
+    baseOffset: number,
+    baseHash: string,
+  ): number {
+    if (!Number.isSafeInteger(baseOffset) || baseOffset <= 0 || !baseHash)
+      throw new Error('Invalid pi append base');
+    return this.transaction(() => {
+      const source = this.db
+        .prepare("SELECT active_generation FROM pi_sources WHERE id = ? AND status <> 'cleaned'")
+        .get(sourceId);
+      if (!source || Number(source.active_generation) !== baseGeneration)
+        throw new Error('Pi append base changed');
+      const base = this.db
+        .prepare(
+          'SELECT offset, checkpoint FROM pi_generations WHERE source_id = ? AND generation = ?',
+        )
+        .get(sourceId, baseGeneration);
+      const baseCheckpoint = base?.checkpoint
+        ? (JSON.parse(String(base.checkpoint)) as PiCheckpoint)
+        : undefined;
+      if (!base || Number(base.offset) !== baseOffset || baseCheckpoint?.hash !== baseHash)
+        throw new Error('Pi append base changed');
+      const row = this.db
+        .prepare(
+          'SELECT COALESCE(MAX(generation), -1) + 1 AS generation FROM pi_generations WHERE source_id = ?',
+        )
+        .get(sourceId);
+      const generation = Number(row?.generation);
+      this.db
+        .prepare(
+          'INSERT INTO pi_generations (source_id, generation, offset, checkpoint) VALUES (?, ?, ?, ?)',
+        )
+        .run(
+          sourceId,
+          generation,
+          baseOffset,
+          JSON.stringify({
+            hash: baseHash,
+            ...(baseCheckpoint?.header ? { header: baseCheckpoint.header } : {}),
+            staged: { generation: baseGeneration, offset: baseOffset, hash: baseHash },
+          }),
+        );
+      return generation;
+    });
+  }
+
+  /**
+   * Atomically move a staged suffix into its base generation. Everything happens in one
+   * transaction, so a crash or a failed guard leaves the active generation byte-for-byte
+   * unchanged and the staged rows unreachable.
+   */
+  mergePiGeneration(merge: PiMerge): void {
+    const { sourceId, generation, baseGeneration, baseOffset, baseHash } = merge;
+    if (generation === baseGeneration || !baseHash) throw new Error('Invalid pi merge generation');
+    this.transaction(() => {
+      const source = this.db
+        .prepare("SELECT active_generation FROM pi_sources WHERE id = ? AND status <> 'cleaned'")
+        .get(sourceId);
+      if (!source || Number(source.active_generation) !== baseGeneration)
+        throw new Error('Pi merge base changed');
+      const rows = this.db
+        .prepare(
+          'SELECT generation, offset, checkpoint FROM pi_generations WHERE source_id = ? AND generation IN (?, ?)',
+        )
+        .all(sourceId, baseGeneration, generation);
+      const base = rows.find((row) => Number(row.generation) === baseGeneration);
+      const staged = rows.find((row) => Number(row.generation) === generation);
+      if (!base || !staged) throw new Error('Pi merge generation is gone');
+      const baseCheckpoint = base.checkpoint
+        ? (JSON.parse(String(base.checkpoint)) as PiCheckpoint)
+        : undefined;
+      const stagedCheckpoint = staged.checkpoint
+        ? (JSON.parse(String(staged.checkpoint)) as PiCheckpoint)
+        : undefined;
+      const marker = stagedCheckpoint?.staged;
+      if (
+        Number(base.offset) !== baseOffset ||
+        baseCheckpoint?.hash !== baseHash ||
+        !marker ||
+        marker.generation !== baseGeneration ||
+        marker.offset !== baseOffset ||
+        marker.hash !== baseHash ||
+        Number(staged.offset) < baseOffset
+      )
+        throw new Error('Pi merge base changed');
+      // The resumed parser cannot see prefix IDs, so the merge itself rejects a reused id.
+      if (
+        this.db
+          .prepare(`SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND id IN
+            (SELECT id FROM pi_entries WHERE source_id = ? AND generation = ?) LIMIT 1`)
+          .get(sourceId, baseGeneration, sourceId, generation)
+      )
+        throw new Error('Duplicate pi entry id');
+      this.db
+        .prepare('UPDATE pi_entries SET generation = ? WHERE source_id = ? AND generation = ?')
+        .run(baseGeneration, sourceId, generation);
+      const { staged: _staged, ...next } = stagedCheckpoint ?? { hash: baseHash };
+      this.db
+        .prepare(
+          'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',
+        )
+        .run(Number(staged.offset), JSON.stringify(next), sourceId, baseGeneration);
+      this.db
+        .prepare('DELETE FROM pi_generations WHERE source_id = ? AND generation = ?')
+        .run(sourceId, generation);
     });
   }
 

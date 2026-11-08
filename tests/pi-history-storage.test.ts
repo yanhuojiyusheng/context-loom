@@ -555,3 +555,121 @@ test('worker exposes cleanup and explicit rebind', async () => {
     await storage.close();
   }
 });
+
+test('a staged append merges into the active generation atomically and rejects a moved base', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-merge-'));
+  const path = join(dir, 'db.sqlite');
+  let storage = new AsyncStorage(path);
+  try {
+    await storage.putPiSource(source);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 10,
+      entries: [entry('a', 0)],
+      checkpoint: { hash: 'prefix-10', line: 2 },
+    });
+    const staging = await storage.stagePiAppend(source.id, 0, 10, 'prefix-10');
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: staging,
+      expectedOffset: 10,
+      offset: 20,
+      entries: [entry('b', 10)],
+      checkpoint: { hash: 'prefix-20', line: 3 },
+    });
+    // The staged row is invisible to the active view and cannot leak through a partial read.
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((e) => e.id),
+      ['a'],
+    );
+    await assert.rejects(
+      storage.mergePiGeneration({
+        sourceId: source.id,
+        generation: staging,
+        baseGeneration: 0,
+        baseOffset: 11,
+        baseHash: 'prefix-10',
+      }),
+      /Pi merge base changed/,
+    );
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((e) => e.id),
+      ['a'],
+    );
+    await storage.mergePiGeneration({
+      sourceId: source.id,
+      generation: staging,
+      baseGeneration: 0,
+      baseOffset: 10,
+      baseHash: 'prefix-10',
+    });
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((e) => e.id),
+      ['a', 'b'],
+    );
+    const [generation] = await storage.listPiGenerations(source.id);
+    assert.equal(generation?.generation, 0);
+    assert.equal(generation?.offset, 20);
+    assert.deepEqual(generation?.checkpoint, { hash: 'prefix-20', line: 3 });
+    assert.equal((await storage.listPiGenerations(source.id)).length, 1);
+    await storage.close();
+    storage = new AsyncStorage(path);
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((e) => e.id),
+      ['a', 'b'],
+    );
+    assert.deepEqual(await storage.getPiSourceRef(source.id), {
+      ...source,
+      activeGeneration: 0,
+    });
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a staged append with a reused entry id is rejected and leaves the active rows untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-merge-duplicate-'));
+  const path = join(dir, 'db.sqlite');
+  try {
+    const storage = new AsyncStorage(path);
+    await storage.putPiSource(source);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 10,
+      entries: [entry('a', 0)],
+      checkpoint: { hash: 'prefix-10' },
+    });
+    const staging = await storage.stagePiAppend(source.id, 0, 10, 'prefix-10');
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: staging,
+      expectedOffset: 10,
+      offset: 15,
+      entries: [entry('a', 10)],
+      checkpoint: { hash: 'prefix-15' },
+    });
+    await assert.rejects(
+      storage.mergePiGeneration({
+        sourceId: source.id,
+        generation: staging,
+        baseGeneration: 0,
+        baseOffset: 10,
+        baseHash: 'prefix-10',
+      }),
+      /Duplicate pi entry id/,
+    );
+    assert.deepEqual(
+      (await storage.listPiEntries(source.id)).map((e) => e.id),
+      ['a'],
+    );
+    assert.equal((await storage.listPiGenerations(source.id))[0]?.offset, 10);
+    await storage.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

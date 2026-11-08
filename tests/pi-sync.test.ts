@@ -200,9 +200,9 @@ test('a repeated request during an active sync schedules another sync', async ()
     await sync.scan();
     const id = String((await store.listPiSourceRefs())[0]!.id);
     await appendFile(file, entry('b', 'a'));
-    const original = store.activatePiGeneration.bind(store);
+    const original = store.mergePiGeneration.bind(store);
     let blocked = false;
-    store.activatePiGeneration = async (...args) => {
+    store.mergePiGeneration = async (...args) => {
       if (!blocked) {
         blocked = true;
         entered();
@@ -251,9 +251,9 @@ test('multiple sessions requested during an active scan are all synchronized', a
     const refs = await store.listPiSourceRefs();
     for (const id of ['a', 'b', 'c'])
       await appendFile(join(root, `${id}.jsonl`), entry(`${id}2`, `${id}1`));
-    const original = store.activatePiGeneration.bind(store);
+    const original = store.mergePiGeneration.bind(store);
     let blocked = false;
-    store.activatePiGeneration = async (...args) => {
+    store.mergePiGeneration = async (...args) => {
       if (!blocked) {
         blocked = true;
         entered();
@@ -1566,6 +1566,145 @@ test('a restart with an unchanged file does not re-import the whole session', as
       ['a', 'b'],
     );
   } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an append stages only new entries and merges them into the active generation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-append-merge-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root], batchEntries: 2 });
+  try {
+    const initial = header('s') + Array.from({ length: 40 }, (_, i) => entry(`old-${i}`)).join('');
+    await writeFile(file, initial);
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    const before = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(before);
+    let copies = 0;
+    const copy = store.copyPiGenerationBatch.bind(store);
+    store.copyPiGenerationBatch = async (...args) => {
+      copies++;
+      return copy(...args);
+    };
+    const merge = store.mergePiGeneration.bind(store);
+    store.mergePiGeneration = async (...args) => {
+      // The active generation must still hold every previously stored row at merge time.
+      const visible = await store.listPiEntries(id);
+      assert.equal(visible.length, 40);
+      assert.equal(visible[0]?.id, 'old-0');
+      assert.equal(visible.at(-1)?.id, 'old-39');
+      return merge(...args);
+    };
+    const staged: string[] = [];
+    const commit = store.commitPiBatch.bind(store);
+    store.commitPiBatch = async (batch) => {
+      staged.push(...batch.entries.map((item) => item.id));
+      return commit(batch);
+    };
+    const appended = entry('new-0', 'old-39') + entry('new-1', 'new-0');
+    await appendFile(file, appended);
+    await sync.scan();
+    assert.equal(copies, 0, 'an append must not copy the existing prefix');
+    assert.deepEqual(staged, ['new-0', 'new-1']);
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    const after = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(after);
+    assert.equal(after.generation, before.generation, 'the active generation is reused');
+    assert.equal(after.offset, before.offset + Buffer.byteLength(appended));
+    assert.equal(after.checkpoint?.line, (before.checkpoint?.line ?? 0) + 2);
+    const ids = (await store.listPiEntries(id)).map((item) => item.id);
+    assert.equal(ids.length, 42);
+    assert.deepEqual(ids.slice(-2), ['new-0', 'new-1']);
+    assert.equal((await store.listPiGenerations(id)).length, 1, 'the staging generation is gone');
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed append leaves the active generation exactly as it was', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-append-failed-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root], batchEntries: 1 });
+  try {
+    await writeFile(file, header('s') + entry('a') + entry('b', 'a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    const before = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(before);
+    const commit = store.commitPiBatch.bind(store);
+    let batches = 0;
+    store.commitPiBatch = async (batch) => {
+      if (batch.entries.length && ++batches === 2) throw new Error('storage failure');
+      return commit(batch);
+    };
+    await appendFile(file, entry('c', 'b') + entry('d', 'c'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b'],
+    );
+    const unchanged = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert.equal(unchanged?.generation, before.generation);
+    assert.equal(unchanged?.offset, before.offset);
+    assert.deepEqual(unchanged?.checkpoint, before.checkpoint);
+    assert.equal(
+      (await store.listPiGenerations(id)).some((item) => item.checkpoint?.staged),
+      false,
+      'the staging generation is gone',
+    );
+    store.commitPiBatch = commit;
+    await sync.scan();
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b', 'c', 'd'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a rejected duplicate suffix keeps the active history and recovers on rewrite', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-append-duplicate-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a') + entry('b', 'a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    const before = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert(before);
+    await appendFile(file, entry('a'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b'],
+    );
+    const unchanged = (await store.listPiGenerations(id)).find((item) => item.active);
+    assert.equal(unchanged?.offset, before.offset);
+    assert.deepEqual(unchanged?.checkpoint, before.checkpoint);
+    assert.equal(
+      (await store.listPiGenerations(id)).some((item) => item.checkpoint?.staged),
+      false,
+    );
+  } finally {
+    await sync.stop();
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }

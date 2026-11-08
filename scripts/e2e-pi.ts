@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -416,7 +416,10 @@ try {
     await waitForSync();
     assert.deepEqual((await (await fetch(historyUrl)).json()).projection, updated.projection);
     assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 7);
-    await rm(sessionFile);
+    // Keep the file identity: deleting and recreating can allocate another inode, which is
+    // deliberately treated as a separate source rather than recovery of this source.
+    const missingSessionFile = join(root, 'temporarily missing session.jsonl');
+    await rename(sessionFile, missingSessionFile);
     await scan();
     assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'missing');
     assert.deepEqual(
@@ -424,7 +427,7 @@ try {
       updated.projection,
       'source disappearance must retain history',
     );
-    await writeFile(sessionFile, appendedBytes);
+    await rename(missingSessionFile, sessionFile);
     await scan();
     assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'available');
     assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));

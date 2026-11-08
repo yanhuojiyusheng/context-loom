@@ -62,6 +62,15 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'beginPiGeneration':
         result = storage.beginPiGeneration(...(args as Parameters<Storage['beginPiGeneration']>));
         break;
+      case 'stagePiAppend':
+        result = storage.stagePiAppend(...(args as Parameters<Storage['stagePiAppend']>));
+        break;
+      case 'mergePiGeneration':
+        result = storage.mergePiGeneration(...(args as Parameters<Storage['mergePiGeneration']>));
+        break;
+      case 'getPiSourceRef':
+        result = storage.getPiSourceRef(...(args as Parameters<Storage['getPiSourceRef']>));
+        break;
       case 'getPiProgress':
         result = storage.getPiProgress(...(args as Parameters<Storage['getPiProgress']>));
         break;

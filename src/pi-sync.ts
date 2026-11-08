@@ -452,6 +452,8 @@ type Store = Pick<
   | 'savePiVerifiedFile'
   | 'putPiSource'
   | 'beginPiGeneration'
+  | 'stagePiAppend'
+  | 'mergePiGeneration'
   | 'commitPiBatch'
   | 'copyPiGenerationBatch'
   | 'activatePiGeneration'
@@ -1099,21 +1101,44 @@ export class PiSync {
             : generations.findLast(
                 (item) =>
                   !item.active &&
+                  !item.checkpoint?.staged &&
                   item.checkpoint?.hash === metadata.hash &&
                   item.offset <= metadata.offset,
               );
           const active = generations.find((item) => item.active);
           const reusePrefix = !metadata.legacy && active?.checkpoint?.hash === metadata.prefixHash;
-          generation = resumed?.generation ?? (await this.storage.beginPiGeneration(id));
-          const currentGeneration = generation;
-          let offset = resumed?.offset ?? 0;
+          // A verified prefix of a plain session is never re-copied: the new tail lands in a
+          // staging generation and is merged into the untouched active one after verification.
+          const appendBase =
+            !resumed &&
+            reusePrefix &&
+            active &&
+            active.offset > 0 &&
+            active.checkpoint?.hash &&
+            !hiddenSessions.has(metadata.sessionId)
+              ? active
+              : undefined;
+          const chosenGeneration =
+            resumed?.generation ??
+            (appendBase
+              ? await this.storage.stagePiAppend(
+                  id,
+                  appendBase.generation,
+                  appendBase.offset,
+                  String(appendBase.checkpoint?.hash),
+                )
+              : await this.storage.beginPiGeneration(id));
+          generation = chosenGeneration;
+          const currentGeneration = chosenGeneration;
+          let offset = resumed?.offset ?? appendBase?.offset ?? 0;
           const checkpoint = { hash: metadata.hash, header: metadata.header };
-          while (reusePrefix && active && offset < active.offset) {
+          // A staged append already sits on the verified prefix, so there is nothing to copy.
+          while (!appendBase && reusePrefix && active && offset < active.offset) {
             if (this.stopped) throw new Error('Sync stopped');
             offset = await this.storage.copyPiGenerationBatch(
               id,
               active.generation,
-              generation,
+              currentGeneration,
               offset,
               this.batchEntries,
               checkpoint,
@@ -1165,7 +1190,7 @@ export class PiSync {
           if (offset < value.offset)
             await this.storage.commitPiBatch({
               sourceId: id,
-              generation,
+              generation: currentGeneration,
               expectedOffset: offset,
               offset: value.offset,
               entries: [],
@@ -1234,7 +1259,7 @@ export class PiSync {
             ];
             await this.storage.commitPiBatch({
               sourceId: id,
-              generation,
+              generation: currentGeneration,
               expectedOffset: value.offset,
               offset: value.offset,
               entries: [],
@@ -1247,8 +1272,36 @@ export class PiSync {
               },
             });
           }
-          await this.storage.activatePiGeneration(id, generation, proof);
-          const activatedGeneration = generation;
+          if (this.stopped) break;
+          if (appendBase && value.offset > appendBase.offset) {
+            const base = appendBase;
+            await this.storage.mergePiGeneration({
+              sourceId: id,
+              generation: currentGeneration,
+              baseGeneration: base.generation,
+              baseOffset: base.offset,
+              baseHash: String(base.checkpoint?.hash),
+            });
+            const mergedGeneration = base.generation;
+            generation = undefined;
+            const verified = this.verifiedFiles.get(candidate.path);
+            if (verified && verified.snapshot.hash === value.hash)
+              await this.storage
+                .savePiVerifiedFile(id, mergedGeneration, value.hash, verified)
+                .catch(() => {});
+            while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            this.committed.set(id, {
+              hash: value.hash,
+              path: candidate.path,
+              root: candidate.root,
+            });
+            state.completed++;
+            await update();
+            continue;
+          }
+          await this.storage.activatePiGeneration(id, currentGeneration, proof);
+          const activatedGeneration = currentGeneration;
           generation = undefined;
           const verified = this.verifiedFiles.get(candidate.path);
           if (verified && verified.snapshot.hash === value.hash)

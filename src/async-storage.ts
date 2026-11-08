@@ -1,6 +1,8 @@
 import { Worker } from 'node:worker_threads';
 import type { Completion, CreateRecord, Storage } from './storage.ts';
 
+export type StoragePriority = 'live' | 'interactive' | 'background';
+
 export class AsyncStorage {
   private readonly worker: Worker;
   private readonly ready: Promise<void>;
@@ -11,6 +13,7 @@ export class AsyncStorage {
   private closing = false;
   private closed: Promise<void> | undefined;
   private readonly live: { id: number; method: string; args: unknown[] }[] = [];
+  private readonly interactive: { id: number; method: string; args: unknown[] }[] = [];
   private readonly background: { id: number; method: string; args: unknown[] }[] = [];
   private readonly pending = new Map<
     number,
@@ -33,6 +36,7 @@ export class AsyncStorage {
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
       this.live.length = 0;
+      this.interactive.length = 0;
       this.background.length = 0;
       this.inFlight = undefined;
     };
@@ -65,7 +69,8 @@ export class AsyncStorage {
   }
   private pump(): void {
     if (this.inFlight !== undefined || this.failure) return;
-    const job = this.live.shift() ?? this.background.shift();
+    // Delivery order: request writes, then what the user is reading, then history and costs.
+    const job = this.live.shift() ?? this.interactive.shift() ?? this.background.shift();
     if (!job) return;
     this.inFlight = job.id;
     try {
@@ -77,7 +82,11 @@ export class AsyncStorage {
       setImmediate(() => this.pump());
     }
   }
-  private async call<T>(method: string, ...args: unknown[]): Promise<T> {
+  private async call<T>(
+    method: string,
+    args: unknown[],
+    priority: StoragePriority = 'background',
+  ): Promise<T> {
     await this.ready;
     if (this.failure) throw this.failure;
     if (this.closing) throw new Error('Storage is closing');
@@ -85,60 +94,64 @@ export class AsyncStorage {
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
-      const queue = method === 'create' || method === 'complete' ? this.live : this.background;
+      const queue = method === 'close' ? this.background : this[priority];
       queue.push({ id, method, args });
       this.pump();
     });
   }
   create(input: CreateRecord): Promise<void> {
-    return this.call('create', input);
+    return this.call('create', [input], 'live');
   }
   complete(id: string, completion: Completion): Promise<void> {
-    return this.call('complete', id, completion);
+    return this.call('complete', [id, completion], 'live');
   }
   saveRequestCost(
     ...args: Parameters<Storage['saveRequestCost']>
   ): Promise<ReturnType<Storage['saveRequestCost']>> {
-    return this.call('saveRequestCost', ...args);
+    return this.call('saveRequestCost', args);
   }
   savePiCost(
     ...args: Parameters<Storage['savePiCost']>
   ): Promise<ReturnType<Storage['savePiCost']>> {
-    return this.call('savePiCost', ...args);
+    return this.call('savePiCost', args);
   }
   list(sessionIds?: string[]): Promise<ReturnType<Storage['list']>> {
-    return this.call('list', sessionIds);
+    return this.call('list', [sessionIds], 'interactive');
   }
   homeSessionPage(page: number, limit: number): Promise<ReturnType<Storage['homeSessionPage']>> {
-    return this.call('homeSessionPage', page, limit);
+    return this.call('homeSessionPage', [page, limit], 'interactive');
   }
   previousRecordId(id: string): Promise<string | undefined> {
-    return this.call('previousRecordId', id);
+    return this.call('previousRecordId', [id], 'interactive');
   }
   get(id: string): Promise<ReturnType<Storage['get']>> {
-    return this.call('get', id);
+    return this.call('get', [id], 'interactive');
   }
   delete(id: string): Promise<boolean> {
-    return this.call('delete', id);
+    return this.call('delete', [id], 'interactive');
   }
   bindPiRoot(...args: Parameters<Storage['bindPiRoot']>): Promise<boolean> {
-    return this.call('bindPiRoot', ...args);
+    return this.call('bindPiRoot', args);
   }
   putPiSource(
     ...args: Parameters<Storage['putPiSource']>
   ): Promise<ReturnType<Storage['putPiSource']>> {
-    return this.call('putPiSource', ...args);
+    return this.call('putPiSource', args);
   }
   listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
-    return this.call('listPiSourceRefs');
+    return this.call('listPiSourceRefs', [], 'interactive');
   }
   async listPiSources(sourceId?: string): Promise<ReturnType<Storage['listPiSources']>> {
-    if (sourceId !== undefined) return this.call('listPiSources', sourceId);
+    if (sourceId !== undefined) return this.call('listPiSources', [sourceId], 'interactive');
     const refs = await this.listPiSourceRefs();
     const sources: ReturnType<Storage['listPiSources']> = [];
     for (const ref of refs) {
       sources.push(
-        ...(await this.call<ReturnType<Storage['listPiSources']>>('listPiSources', String(ref.id))),
+        ...(await this.call<ReturnType<Storage['listPiSources']>>(
+          'listPiSources',
+          [String(ref.id)],
+          'interactive',
+        )),
       );
     }
     return sources;
@@ -146,89 +159,104 @@ export class AsyncStorage {
   beginPiGeneration(
     ...args: Parameters<Storage['beginPiGeneration']>
   ): Promise<ReturnType<Storage['beginPiGeneration']>> {
-    return this.call('beginPiGeneration', ...args);
+    return this.call('beginPiGeneration', args);
+  }
+  stagePiAppend(
+    ...args: Parameters<Storage['stagePiAppend']>
+  ): Promise<ReturnType<Storage['stagePiAppend']>> {
+    return this.call('stagePiAppend', args);
+  }
+  mergePiGeneration(
+    ...args: Parameters<Storage['mergePiGeneration']>
+  ): Promise<ReturnType<Storage['mergePiGeneration']>> {
+    return this.call('mergePiGeneration', args);
+  }
+  getPiSourceRef(
+    ...args: Parameters<Storage['getPiSourceRef']>
+  ): Promise<ReturnType<Storage['getPiSourceRef']>> {
+    return this.call('getPiSourceRef', args, 'interactive');
   }
   getPiProgress(
     ...args: Parameters<Storage['getPiProgress']>
   ): Promise<ReturnType<Storage['getPiProgress']>> {
-    return this.call('getPiProgress', ...args);
+    return this.call('getPiProgress', args, 'interactive');
   }
   getPiCheckpoint(
     ...args: Parameters<Storage['getPiCheckpoint']>
   ): Promise<ReturnType<Storage['getPiCheckpoint']>> {
-    return this.call('getPiCheckpoint', ...args);
+    return this.call('getPiCheckpoint', args, 'interactive');
   }
   savePiVerifiedFile(
     ...args: Parameters<Storage['savePiVerifiedFile']>
   ): Promise<ReturnType<Storage['savePiVerifiedFile']>> {
-    return this.call('savePiVerifiedFile', ...args);
+    return this.call('savePiVerifiedFile', args);
   }
 
   listPiGenerations(
     ...args: Parameters<Storage['listPiGenerations']>
   ): Promise<ReturnType<Storage['listPiGenerations']>> {
-    return this.call('listPiGenerations', ...args);
+    return this.call('listPiGenerations', args, 'interactive');
   }
   commitPiBatch(
     ...args: Parameters<Storage['commitPiBatch']>
   ): Promise<ReturnType<Storage['commitPiBatch']>> {
-    return this.call('commitPiBatch', ...args);
+    return this.call('commitPiBatch', args);
   }
   copyPiGenerationBatch(
     ...args: Parameters<Storage['copyPiGenerationBatch']>
   ): Promise<ReturnType<Storage['copyPiGenerationBatch']>> {
-    return this.call('copyPiGenerationBatch', ...args);
+    return this.call('copyPiGenerationBatch', args);
   }
   activatePiGeneration(
     ...args: Parameters<Storage['activatePiGeneration']>
   ): Promise<ReturnType<Storage['activatePiGeneration']>> {
-    return this.call('activatePiGeneration', ...args);
+    return this.call('activatePiGeneration', args);
   }
   prunePiGenerations(
     ...args: Parameters<Storage['prunePiGenerations']>
   ): Promise<ReturnType<Storage['prunePiGenerations']>> {
-    return this.call('prunePiGenerations', ...args);
+    return this.call('prunePiGenerations', args);
   }
   discardPiGeneration(
     ...args: Parameters<Storage['discardPiGeneration']>
   ): Promise<ReturnType<Storage['discardPiGeneration']>> {
-    return this.call('discardPiGeneration', ...args);
+    return this.call('discardPiGeneration', args);
   }
   lastSessionCostTotals(): Promise<ReturnType<Storage['lastSessionCostTotals']>> {
-    return this.call('lastSessionCostTotals');
+    return this.call('lastSessionCostTotals', []);
   }
   async listSessionCostTotals(): Promise<ReturnType<Storage['listSessionCostTotals']>> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const sources =
-        await this.call<ReturnType<Storage['sessionCostPreparation']>>('sessionCostPreparation');
+      const sources = await this.call<ReturnType<Storage['sessionCostPreparation']>>(
+        'sessionCostPreparation',
+        [],
+      );
       for (const source of sources) {
         const token = String(++this.costBatchId);
         try {
           while (
-            !(await this.call<boolean>(
-              'prepareSessionCostBatch',
+            !(await this.call<boolean>('prepareSessionCostBatch', [
               token,
               source.id,
               source.identity,
-            ))
+            ]))
           ) {}
         } finally {
-          await this.call('cancelCostBatch', token);
+          await this.call('cancelCostBatch', [token]);
         }
       }
       const token = String(++this.costBatchId);
       try {
         for (;;) {
-          const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>(
-            'nextTotalsBatch',
+          const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>('nextTotalsBatch', [
             token,
-          );
+          ]);
           if (!step.done) continue;
           if (step.result != null) return step.result;
           break;
         }
       } finally {
-        await this.call('cancelTotalsBatch', token);
+        await this.call('cancelTotalsBatch', [token]);
       }
     }
     throw new Error('Session history changed during cost calculation; please retry');
@@ -236,11 +264,11 @@ export class AsyncStorage {
   listPiEntryPreview(
     ...args: Parameters<Storage['listPiEntryPreview']>
   ): Promise<ReturnType<Storage['listPiEntryPreview']>> {
-    return this.call('listPiEntryPreview', ...args);
+    return this.call('listPiEntryPreview', args, 'interactive');
   }
   async listPiEntries(sourceId: string): Promise<ReturnType<Storage['listPiEntries']>> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const before = (await this.listPiSourceRefs()).find((ref) => ref.id === sourceId);
+      const before = await this.getPiSourceRef(sourceId);
       const beforeOffset =
         typeof before?.activeGeneration === 'number'
           ? await this.getPiProgress(sourceId, before.activeGeneration)
@@ -250,15 +278,15 @@ export class AsyncStorage {
       for (;;) {
         const batch = await this.call<ReturnType<Storage['listPiEntries']>>(
           'listPiEntries',
-          sourceId,
-          after,
-          32,
+          [sourceId, after, 32],
+          'interactive',
         );
         entries.push(...batch);
-        if (batch.length < 32) break;
-        after = batch[batch.length - 1]!.offset;
+        const last = batch.at(-1);
+        if (batch.length < 32 || !last) break;
+        after = last.offset;
       }
-      const current = (await this.listPiSourceRefs()).find((ref) => ref.id === sourceId);
+      const current = await this.getPiSourceRef(sourceId);
       const currentOffset =
         typeof current?.activeGeneration === 'number'
           ? await this.getPiProgress(sourceId, current.activeGeneration)
@@ -271,48 +299,48 @@ export class AsyncStorage {
   hidePiSession(
     ...args: Parameters<Storage['hidePiSession']>
   ): Promise<ReturnType<Storage['hidePiSession']>> {
-    return this.call('hidePiSession', ...args);
+    return this.call('hidePiSession', args);
   }
   listHiddenPiSessions(
     ...args: Parameters<Storage['listHiddenPiSessions']>
   ): Promise<ReturnType<Storage['listHiddenPiSessions']>> {
-    return this.call('listHiddenPiSessions', ...args);
+    return this.call('listHiddenPiSessions', args);
   }
   restorePiSession(
     ...args: Parameters<Storage['restorePiSession']>
   ): Promise<ReturnType<Storage['restorePiSession']>> {
-    return this.call('restorePiSession', ...args);
+    return this.call('restorePiSession', args);
   }
   restorePiSessionForActivity(
     ...args: Parameters<Storage['restorePiSessionForActivity']>
   ): Promise<ReturnType<Storage['restorePiSessionForActivity']>> {
-    return this.call('restorePiSessionForActivity', ...args);
+    return this.call('restorePiSessionForActivity', args);
   }
   cleanupMissingPiSource(
     ...args: Parameters<Storage['cleanupMissingPiSource']>
   ): Promise<ReturnType<Storage['cleanupMissingPiSource']>> {
-    return this.call('cleanupMissingPiSource', ...args);
+    return this.call('cleanupMissingPiSource', args);
   }
   rebindCleanedPiSource(
     ...args: Parameters<Storage['rebindCleanedPiSource']>
   ): Promise<ReturnType<Storage['rebindCleanedPiSource']>> {
-    return this.call('rebindCleanedPiSource', ...args);
+    return this.call('rebindCleanedPiSource', args);
   }
   setPiSyncState(
     ...args: Parameters<Storage['setPiSyncState']>
   ): Promise<ReturnType<Storage['setPiSyncState']>> {
-    return this.call('setPiSyncState', ...args);
+    return this.call('setPiSyncState', args);
   }
   getPiSyncState(
     ...args: Parameters<Storage['getPiSyncState']>
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
-    return this.call('getPiSyncState', ...args);
+    return this.call('getPiSyncState', args);
   }
   close(): Promise<void> {
     this.closed ??= (async () => {
       try {
         await this.ready.catch(() => {});
-        if (!this.failure) await this.call('close');
+        if (!this.failure) await this.call('close', []);
       } finally {
         await this.worker.terminate();
       }
