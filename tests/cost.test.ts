@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   deepSeekPeriod,
   estimateCost,
   makeCostSnapshot,
   officialPrice,
+  snapshotCapturedReply,
   snapshotPiReply,
 } from '../src/cost.ts';
 
@@ -126,4 +128,85 @@ test('rejects invalid token counts and rates', () => {
     null,
   );
   assert.equal(estimateCost({ input: 1, output: -1, cacheRead: 0, cacheWrite: 0 }, rates), null);
+});
+
+test('captured replies read cached_tokens when cache write was explicitly reported', () => {
+  // 网页和 usage 汇总早就认 cached_tokens；同一份 usage 不能在费用解析里变成未知。
+  const usage = {
+    prompt_tokens: 1_000_000,
+    completion_tokens: 0,
+    cached_tokens: 400_000,
+    cache_write_tokens: 0,
+  };
+  const viaAlias = snapshotCapturedReply('deepseek-flash', usage, '2026-11-02T01:00:00Z');
+  const viaDetails = snapshotCapturedReply(
+    'deepseek-flash',
+    {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 400_000, cache_write_tokens: 0 },
+    },
+    '2026-11-02T01:00:00Z',
+  );
+  assert.deepEqual(viaAlias, viaDetails);
+  assert.equal(viaAlias?.amount, 0.1824);
+});
+
+test('captured replies keep cache fields unknown when the protocol omits them', () => {
+  assert.equal(
+    snapshotCapturedReply(
+      'deepseek-flash',
+      { prompt_tokens: 1_000_000, completion_tokens: 0 },
+      '2026-11-02T01:00:00Z',
+    ),
+    null,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'deepseek-flash',
+      {
+        prompt_tokens: 1_000_000,
+        completion_tokens: 0,
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+      '2026-11-02T01:00:00Z',
+    ),
+    null,
+  );
+});
+
+test('catalog index keeps free and ambiguous models unpriced', () => {
+  // 免费模型（全零价）仍按未知处理，不能因为建了索引就变成 $0。
+  assert.equal(officialPrice('zai/glm-5.2-highspeed'), null);
+  assert.equal(officialPrice('glm-5.2-highspeed'), null);
+  assert.equal(
+    makeCostSnapshot('zai/glm-5.3-highspeed', '2026-11-02T01:00:00Z', {
+      input: 1_000_000,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    }),
+    null,
+  );
+});
+
+test('indexed price lookup resolves every catalog entry and qualified name', () => {
+  const catalog = JSON.parse(
+    readFileSync(new URL('../src/prices.json', import.meta.url), 'utf8'),
+  ) as { providers: Record<string, Record<string, unknown>> };
+  for (const [provider, models] of Object.entries(catalog.providers))
+    for (const model of Object.keys(models)) {
+      const entry = officialPrice(`${provider}/${model}`);
+      if (entry) {
+        assert.equal(entry.provider, provider, model);
+        assert.equal(entry.model, model, model);
+      } else {
+        // 只有全零价的免费模型允许返回 null。
+        const rates = models[model] as Record<string, number>;
+        assert.ok(
+          ['input', 'output', 'cacheRead', 'cacheWrite'].every((key) => rates[key] === 0),
+          `${provider}/${model}`,
+        );
+      }
+    }
 });

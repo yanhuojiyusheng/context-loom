@@ -1,3 +1,5 @@
+import { officialPrice } from './cost.ts';
+
 export interface CostRecord {
   responseId?: unknown;
   branchId?: unknown;
@@ -45,6 +47,36 @@ function tokens(usage: unknown): [number | undefined, number | undefined, number
       .find((x) => x !== undefined),
     count(data.completion_tokens),
   ];
+}
+/** 两侧口径相同，只用另一方补齐缺失的字段，不覆盖已知值。 */
+function mergedUsage(primary: unknown, secondary: unknown): unknown {
+  const left = object(primary),
+    right = object(secondary);
+  // 捕获侧没有 usage 时才整份沿用历史；有两份时只补缺，不丢任何已知字段。
+  if (typeof primary !== 'object' || primary === null) return secondary ?? primary;
+  if (!Object.keys(right).length) return primary;
+  const [prompt, cached, output] = tokens(primary);
+  const [otherPrompt, otherCached, otherOutput] = tokens(secondary);
+  const patch = {
+    ...(prompt === undefined && otherPrompt !== undefined ? { prompt_tokens: otherPrompt } : {}),
+    ...(cached === undefined && otherCached !== undefined ? { cached_tokens: otherCached } : {}),
+    ...(output === undefined && otherOutput !== undefined
+      ? { completion_tokens: otherOutput }
+      : {}),
+  };
+  return Object.keys(patch).length ? { ...left, ...patch } : primary;
+}
+function priced(cost: unknown): boolean {
+  const amount = object(cost).amount;
+  return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0;
+}
+/** 历史可能只记路由别名；费用跟着可定价的模型走，两边都不可定价时保留捕获侧原名。 */
+function attributedModel(historyModel: unknown, capturedModel: unknown): unknown {
+  const known = (model: unknown) =>
+    typeof model === 'string' && model.trim() !== '' && officialPrice(model) !== null;
+  return known(capturedModel) || !known(historyModel)
+    ? (capturedModel ?? historyModel)
+    : historyModel;
 }
 function matches(history: CostRecord, actual: CostRecord): boolean {
   if (
@@ -117,15 +149,20 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
     const candidates = actualMatches[i];
     const h = candidates?.length === 1 ? candidates[0] : undefined;
     const matched = h !== undefined && historyMatches[h]?.length === 1 ? history[h] : undefined;
-    const model = matched?.model ?? item.model;
+    const cost = item.cost ?? matched?.cost;
+    // 历史价格快照只能和它自己的模型一起用，否则页面会拿捕获模型解释历史金额。
+    const model = !matched
+      ? item.model
+      : item.cost === undefined && priced(matched.cost)
+        ? matched.model
+        : attributedModel(matched.model, item.model);
     values.push({
       ...item,
       ...(matched ?? {}),
-      ...(matched && tokens(matched.usage).every((value) => value === undefined)
-        ? { usage: item.usage }
-        : {}),
+      // 历史里不完整的 usage（例如只有 prompt_tokens）不能盖掉更完整的捕获 usage。
+      ...(matched ? { usage: mergedUsage(item.usage, matched.usage) } : {}),
       ...(model === undefined ? {} : { model }),
-      cost: item.cost ?? matched?.cost,
+      cost,
     });
   }
   return values;

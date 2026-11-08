@@ -100,3 +100,58 @@ test('legacy fallback matches branch time and complete token usage', () => {
   const actual = [{ branchId: 'a', complete: true, createdAt: '2026-01-01T00:00:00Z', usage }];
   assert.deepEqual(sumSessionCosts(history, actual), { amount: 1, covered: 1, count: 1 });
 });
+
+test('partial history usage never replaces a fuller captured usage', () => {
+  const captured = { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 };
+  const records = reconcileSessionRecords(
+    [{ responseId: 'x', usage: { prompt_tokens: 100 } }],
+    [{ responseId: 'x', usage: captured }],
+  );
+  assert.equal(records.length, 1);
+  const usage = records[0]?.usage as Record<string, unknown>;
+  assert.deepEqual(
+    { ...usage, ...(usage.prompt_tokens_details ?? {}) },
+    { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80 },
+  );
+});
+
+test('captured and history usage fill each other without overwriting known fields', () => {
+  const records = reconcileSessionRecords(
+    [{ responseId: 'x', usage: { prompt_tokens: 100, cached_tokens: 40 } }],
+    [{ responseId: 'x', usage: { prompt_tokens: 999, completion_tokens: 10 } }],
+  );
+  assert.equal(records.length, 1);
+  const usage = records[0]?.usage as Record<string, unknown>;
+  assert.equal(usage.prompt_tokens, 999);
+  assert.equal(usage.completion_tokens, 10);
+  assert.equal(usage.cached_tokens, 40);
+});
+
+test('captured priced model wins over an unpriced routing alias from history', () => {
+  const records = reconcileSessionRecords(
+    [{ responseId: 'x', model: 'group/sol', cost: null }],
+    [{ responseId: 'x', model: 'codex/gpt-6.1-terra' }],
+  );
+  assert.equal(records[0]?.model, 'codex/gpt-6.1-terra');
+  const bothKnown = reconcileSessionRecords(
+    [{ responseId: 'y', model: 'deepseek-flash' }],
+    [{ responseId: 'y', model: 'codex/gpt-4.1' }],
+  );
+  // 费用快照是按捕获响应算的，模型归属不能与金额来源相反。
+  assert.equal(bothKnown[0]?.model, 'codex/gpt-4.1');
+  const unknown = reconcileSessionRecords(
+    [{ responseId: 'z', model: 'group/sol' }],
+    [{ responseId: 'z' }],
+  );
+  assert.equal(unknown[0]?.model, 'group/sol');
+});
+
+test('history cost snapshot keeps the model its amount was priced with', () => {
+  const records = reconcileSessionRecords(
+    [{ responseId: 'x', model: 'deepseek-flash', cost: { amount: 3 } }],
+    [{ responseId: 'x', model: 'codex/gpt-6.1-terra' }],
+  );
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0]?.cost, { amount: 3 });
+  assert.equal(records[0]?.model, 'deepseek-flash');
+});

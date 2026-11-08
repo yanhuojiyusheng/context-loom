@@ -789,3 +789,37 @@ test('version 6 upgrade and worker preserve snapshots across restart', async () 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('captured usage that reports cached_tokens is priced instead of cached as unknown', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cached-alias-'));
+  const path = join(dir, 'db.sqlite');
+  const storage = new Storage(path);
+  try {
+    storage.create({ id: 'r', createdAt: '2026-11-02T01:00:00Z', request: {} });
+    storage.complete('r', {
+      status: 'complete',
+      response: {
+        model: 'deepseek-flash',
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 0,
+          cached_tokens: 400_000,
+          cache_write_tokens: 0,
+        },
+      },
+      rawResponse: '',
+    });
+    const cost = storage.list()[0]?.summary.cost as { amount: number } | undefined;
+    assert.equal(cost?.amount, 0.1824);
+    const check = new DatabaseSync(path);
+    try {
+      // 价格已知就不能留下「费用未知」的缓存行，否则页面会一直显示未知。
+      assert.equal(check.prepare('SELECT count(*) AS n FROM request_cost_unavailable').get()?.n, 0);
+    } finally {
+      check.close();
+    }
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

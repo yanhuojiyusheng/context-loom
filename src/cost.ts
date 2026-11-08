@@ -32,12 +32,30 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v4:clone-v2`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v5:reconcile-v1:clone-v2`;
+
+type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
+
+// 目录在启动时只建一次索引；逐条回复计费不再扫描整张价格表。
+const catalogIndex = (() => {
+  const byModel = new Map<string, CatalogEntry[]>(),
+    byQualified = new Map<string, CatalogEntry[]>();
+  const add = (map: Map<string, CatalogEntry[]>, key: string, entry: CatalogEntry) => {
+    const bucket = map.get(key);
+    if (bucket) bucket.push(entry);
+    else map.set(key, [entry]);
+  };
+  for (const [provider, models] of Object.entries(catalog.providers))
+    for (const [id, rates] of Object.entries(models)) {
+      const entry = { provider, model: id, version: catalog.revision, rates };
+      add(byModel, id.toLowerCase(), entry);
+      add(byQualified, `${provider}/${id}`.toLowerCase(), entry);
+    }
+  return { byModel, byQualified };
+})();
 
 // 已验证的别名映射到原厂目录，其余名称仍要求精确匹配。
-export function officialPrice(
-  model: string,
-): { provider: string; model: string; version: string; rates: CostRates } | null {
+export function officialPrice(model: string): CatalogEntry | null {
   const name = model.trim().toLowerCase();
   const canonical =
     /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
@@ -49,13 +67,13 @@ export function officialPrice(
         : name.startsWith('codex/')
           ? `openai/${name.slice(6)}`
           : name;
-  const candidates = Object.entries(catalog.providers).flatMap(([provider, models]) =>
-    Object.entries(models)
-      .filter(
-        ([id]) => id.toLowerCase() === canonical || `${provider}/${id}`.toLowerCase() === canonical,
-      )
-      .map(([id, rates]) => ({ provider, model: id, version: catalog.revision, rates })),
-  );
+  // 同一目录名可能同时命中未限定名和 provider/id；按对象去重后仍要求唯一候选。
+  const candidates = [
+    ...new Set([
+      ...(catalogIndex.byModel.get(canonical) ?? []),
+      ...(catalogIndex.byQualified.get(canonical) ?? []),
+    ]),
+  ];
   if (candidates.length !== 1) return null;
   const result = candidates[0];
   if (
@@ -200,8 +218,12 @@ export function snapshotCapturedReply(
   const details = asObject(usage.prompt_tokens_details);
   const prompt = usage.prompt_tokens;
   const output = usage.completion_tokens;
+  // usage 汇总与网页早已支持 cached_tokens；费用解析必须认同一个别名。
   const cacheRead =
-    details.cached_tokens ?? usage.prompt_cache_hit_tokens ?? usage.cached_read_tokens;
+    details.cached_tokens ??
+    usage.prompt_cache_hit_tokens ??
+    usage.cached_read_tokens ??
+    usage.cached_tokens;
   const cacheWrite =
     details.cache_write_tokens ?? usage.cache_creation_input_tokens ?? usage.cache_write_tokens;
   const values = [prompt, output, cacheRead, cacheWrite];
