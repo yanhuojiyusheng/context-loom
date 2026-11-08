@@ -3055,7 +3055,9 @@ function updatePiSyncError(status: PiSyncStatus | null) {
 async function refreshPi() {
   if (!el('pi-sync').children.length) renderPiSync(null);
   let historyStarted = false;
-  if (sessionId !== null) piSourcesError = '正在加载历史来源，列表尚未完整。';
+  // 已加载的来源继续显示；后台轮询不再插入初次加载提示，避免页面每两秒跳动。
+  if (sessionId !== null && !piSourcesAvailable)
+    piSourcesError = '正在加载历史来源，列表尚未完整。';
   updatePiSyncError(null);
   const sourcesRequest = (async () => {
     const sources: PiSource[] = [];
@@ -3074,9 +3076,10 @@ async function refreshPi() {
           historyStarted = true;
           void renderPiHistory();
         }
-      } catch {
+      } catch (error) {
         piSourcesError = '当前会话来源读取失败。';
         updatePiSyncError(null);
+        throw error;
       }
     }
     return sources;
@@ -3148,7 +3151,6 @@ async function refreshPi() {
   }
   const syncTask = syncRequest.then(
     (status) => {
-      renderPiSync(status);
       updatePiSyncError(status);
     },
     () => {

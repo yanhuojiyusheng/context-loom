@@ -395,6 +395,13 @@ async function page(
       delayedRequests.set(`/api/requests/${id}`, pending.promise);
       return pending;
     },
+    delaySources: () => {
+      const path = '/api/pi/sessions?session=session';
+      const pending = Promise.withResolvers<Response>();
+      delayedRequests.set(path, pending.promise);
+      void pending.promise.finally(() => delayedRequests.delete(path));
+      return pending;
+    },
     delayDetail: (path: string) => {
       const pending = Promise.withResolvers<Response>();
       delayedDetails.set(path, pending.promise);
@@ -2073,6 +2080,56 @@ test('home list orders all session sources by their newest update', async () => 
   );
   assert.equal(rows[1]?.children[5]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
   assert.equal(rows[5]?.children[5]?.text(), '—');
+});
+
+for (const search of ['', '?session=session']) {
+  test(`unchanged polling preserves synchronization controls on ${search ? 'session' : 'home'}`, async () => {
+    const view = await page(search);
+    const button = view.el('pi-sync').children[0];
+    assert(button);
+    await view.poll();
+    await view.poll();
+    assert.equal(view.el('pi-sync').children[0], button, 'polling must retain the focused button');
+    view.setSync({ phase: 'importing', completed: 0, failed: 0, error: null });
+    await view.poll();
+    assert.equal(view.el('pi-sync').children[0]?.disabled, true);
+    assert.match(view.el('pi-sync').text(), /同步中/);
+    view.setSync({ phase: 'idle', completed: 1, failed: 0, error: null });
+    await view.poll();
+    assert.equal(view.el('pi-sync').children[0]?.disabled, false);
+  });
+}
+
+test('background source refresh keeps the loaded context and warning area stable', async () => {
+  const view = await page('?session=session');
+  const content = [...view.el('content').children];
+  const pending = view.delaySources();
+  const polling = view.poll();
+  try {
+    assert.equal(
+      view.el('pi-sync-error').hidden,
+      true,
+      'a background refresh must not flash the initial loading warning',
+    );
+    await tick();
+    assert.equal(view.el('pi-sync-error').hidden, true);
+    assert.deepEqual(view.el('content').children, content);
+  } finally {
+    pending.resolve(Response.json({ sources: [piSource] }));
+    await polling;
+  }
+});
+
+test('a failed source refresh stays visible until a successful retry', async () => {
+  const view = await page('?session=session');
+  const pending = view.delaySources();
+  const polling = view.poll();
+  pending.resolve(new Response(null, { status: 503 }));
+  await polling;
+  assert.equal(view.el('pi-sync-error').hidden, false);
+  assert.match(view.el('pi-sync-error').text(), /来源读取失败/);
+  await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, true);
 });
 
 test('polling updates synchronization state even when requests do not change', async () => {
