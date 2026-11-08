@@ -295,6 +295,59 @@ test('large-source worker keeps branch responses and errors equivalent', async (
   });
 });
 
+test('repeated large details share one projection instead of exhausting the worker', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'large', 'session', '', 4 * 1024 * 1024 + 1);
+    // Eleven identical opens used to queue nine fresh workers and answer 503 to the last two.
+    const responses = await Promise.all(
+      Array.from({ length: 11 }, () => json(base, '/api/pi/sessions/large?compact=1&leaf=right')),
+    );
+    assert.deepEqual(
+      responses.map((response) => response.status),
+      Array.from({ length: 11 }, () => 200),
+    );
+    for (const response of responses) assert.deepEqual(response.body, responses[0]?.body);
+    // A cached projection must be served again without recomputing (still one worker).
+    const warm = await json(base, '/api/pi/sessions/large?compact=1&leaf=right');
+    assert.equal(warm.status, 200);
+    assert.deepEqual(warm.body, responses[0]?.body);
+  });
+});
+
+test('a cached detail is not reused after the source advances', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    const first = await json(base, '/api/pi/sessions/source?leaf=right');
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body.leaves, ['left', 'right']);
+    await storage.commitPiBatch({
+      sourceId: 'source',
+      generation: 0,
+      expectedOffset: 30,
+      offset: 40,
+      entries: [
+        {
+          id: 'tail',
+          parentId: 'right',
+          type: 'message',
+          timestamp: null,
+          offset: 30,
+          raw: {
+            type: 'message',
+            id: 'tail',
+            parentId: 'right',
+            message: { role: 'user', content: 'tail' },
+          },
+        },
+      ],
+    });
+    const second = await json(base, '/api/pi/sessions/source?leaf=tail');
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.body.leaves, ['left', 'tail']);
+    assert.equal(second.body.projection.path.at(-1).id, 'tail');
+  });
+});
+
 test('paged session lists report conflicts across pages and retain every source', async () => {
   await fixture(async ({ base, storage, dir }) => {
     for (let i = 0; i < 21; i++) {
@@ -914,7 +967,7 @@ test('cleanup waits for upstream completion and pending response persistence', a
   });
 });
 
-test('cleanup blocks new requests until its transaction has finished', async () => {
+test('a starting request is forwarded while a cleanup is already running', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const { file, path } = await importSource(base, storage, dir);
     await rm(file);
@@ -935,7 +988,9 @@ test('cleanup blocks new requests until its transaction has finished', async () 
     const deleting = json(base, path, post({ confirm: true }));
     try {
       await started;
-      const blocked = await json(
+      // The proxy never refuses a model request because history cleanup is running; only the
+      // unreachable upstream fails here.
+      const forwarded = await json(
         base,
         `/proxy/${encodeURIComponent('http://127.0.0.1:1')}/chat/completions`,
         {
@@ -943,8 +998,8 @@ test('cleanup blocks new requests until its transaction has finished', async () 
           headers: { 'content-type': 'application/json', 'x-loom-session': 'cleanup-session' },
         },
       );
-      assert.equal(blocked.status, 409);
-      assert.deepEqual(await storage.list(), []);
+      assert.equal(forwarded.status, 502);
+      assert.equal((await storage.list()).length, 1, 'cleanup still finishes its own work');
     } finally {
       release();
     }

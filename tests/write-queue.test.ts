@@ -51,6 +51,41 @@ test('capacity includes active writes and uses UTF-8 bytes', async () => {
   assert.deepEqual(await limited.create(input).done, { ok: false, reason: 'full' });
 });
 
+test('a request repeated as forwardedRequest is serialized once', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const payload = { messages: [{ role: 'user', content: '重复'.repeat(1000) }] };
+  const input = {
+    id: 'same',
+    createdAt: '2026-01-01',
+    request: payload,
+    forwardedRequest: payload,
+  };
+  const once = Buffer.byteLength(JSON.stringify({ ...input, forwardedRequest: undefined }));
+  let seen: unknown;
+  const queue = new WriteQueue(
+    {
+      create(value) {
+        seen = value;
+        return gate;
+      },
+      complete() {},
+    },
+    { maxBytes: once },
+  );
+  const ticket = queue.create(input);
+  assert.equal(ticket.accepted, true, 'the duplicated payload must not double the queued bytes');
+  assert.deepEqual(queue.pending, { items: 1, bytes: once });
+  release();
+  assert.equal((await ticket.done).ok, true);
+  // Storage falls back to `request`, so dropping the identical copy keeps the saved version.
+  assert.equal((seen as { forwardedRequest?: unknown }).forwardedRequest, undefined);
+  assert.deepEqual((seen as { request: unknown }).request, payload);
+  assert.equal(await queue.close(), true);
+});
+
 test('a failed creation prevents its response write', async () => {
   let attempts = 0;
   let completions = 0;

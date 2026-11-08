@@ -22,15 +22,60 @@ async function close(server: Server) {
   if ('shutdown' in server && typeof server.shutdown === 'function') await server.shutdown();
 }
 type RecordDetail = {
+  state: string;
   error: string | null;
-  response: { complete: boolean; raw: string; messages: Array<{ content?: string }> };
+  sessionName?: string | null;
+  firstUser?: string | null;
+  sessionId?: string;
+  status?: number;
+  request?: unknown;
+  tokens: {
+    backend: string | null;
+    scale: unknown;
+    units: Record<string, number>;
+    estimated: number;
+  };
+  response: {
+    complete: boolean;
+    raw: string;
+    model?: string | null;
+    parseError?: boolean;
+    messages: Array<{ content?: string }>;
+  };
 };
-// 记录在响应结束后才落盘，这里轮询列表直到它出现，再取详情。
+// 响应流结束后还要解码并落盘，这里等到目标条数都进入终态（不是 in_progress）。
+async function waitForRecords(
+  base: string,
+  count: number,
+): Promise<Array<RecordDetail & { id: string }>> {
+  for (let i = 0; i < 200; i++) {
+    const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{
+      id: string;
+      state: string;
+    }>;
+    if (list.length >= count && list.every((record) => record.state !== 'in_progress'))
+      return Promise.all(
+        list.slice(0, count).map(async (record) => {
+          const detail = (await (
+            await fetch(`${base}/api/requests/${record.id}`)
+          ).json()) as RecordDetail;
+          return { ...detail, id: record.id };
+        }),
+      );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`expected ${count} finished records`);
+}
+// 响应流结束后还要解码并落盘，这里轮询到记录进入终态（不是 in_progress）再返回。
 async function latestRecord(base: string): Promise<RecordDetail> {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 200; i++) {
     const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{ id: string }>;
-    if (list[0])
-      return (await (await fetch(`${base}/api/requests/${list[0].id}`)).json()) as RecordDetail;
+    if (list[0]) {
+      const detail = (await (
+        await fetch(`${base}/api/requests/${list[0].id}`)
+      ).json()) as RecordDetail;
+      if (detail.state !== 'in_progress') return detail;
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error('no record was saved');
@@ -95,20 +140,14 @@ test('streams upstream bytes and persists request plus latest response without c
     while (!(await reader.read()).done) {
       /* drain */
     }
-    let records: Array<{ id: string; sessionName?: string | null; firstUser?: string | null }> = [];
-    for (let i = 0; i < 50; i++) {
-      records = await (await fetch(`${base}/api/requests`)).json();
-      if (records.length) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal(records.length, 1);
-    assert.equal(records[0]?.sessionName, '我的 会话');
-    assert.equal(records[0]?.firstUser, '你好');
-    const record = await (await fetch(`${base}/api/requests/${records[0]?.id}`)).json();
+    const [record] = await waitForRecords(base, 1);
+    assert(record);
+    assert.equal(record.sessionName, '我的 会话');
+    assert.equal(record.firstUser, '你好');
     assert.equal(record.sessionName, '我的 会话');
     assert.deepEqual(record.request, body);
     assert.equal(record.sessionId, 'session-one');
-    assert.equal(record.response.messages[0].content, '你好世界');
+    assert.equal(record.response.messages[0]?.content, '你好世界');
     assert.equal(record.response.complete, true);
     assert.equal(record.status, 200);
     // The response model is the real backend; the detail endpoint estimates per-block tokens for it.
@@ -242,17 +281,8 @@ test('preserves upstream errors and marks interrupted responses as incomplete', 
     fail = false;
     const partial = await send();
     await assert.rejects(partial.text());
-    let list: Array<{ id: string; complete: boolean }> = [];
-    for (let i = 0; i < 50; i++) {
-      list = await (await fetch(`${base}/api/requests`)).json();
-      if (list.length === 2) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal(list.length, 2);
-    assert(list.every((record) => record.complete === false));
-    const details = await Promise.all(
-      list.map(async (record) => (await fetch(`${base}/api/requests/${record.id}`)).json()),
-    );
+    const details = await waitForRecords(base, 2);
+    assert(details.every((record) => record.response.complete === false));
     assert(
       details.some(
         (record) =>
@@ -288,20 +318,14 @@ test('persists HTTP 200 stream errors as incomplete while preserving upstream by
     );
     assert.equal(response.status, 200);
     assert.equal(await response.text(), raw);
-    let list: Array<{ id: string; complete: boolean; error: string }> = [];
-    for (let i = 0; i < 50; i++) {
-      list = await (await fetch(`${base}/api/requests`)).json();
-      if (list.length) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal(list.length, 1);
-    assert.equal(list[0]?.complete, false);
-    assert.match(list[0]?.error ?? '', /generation failed/);
-    const record = await (await fetch(`${base}/api/requests/${list[0]?.id}`)).json();
+    const [record] = await waitForRecords(base, 1);
+    assert(record);
+    assert.equal(record.response.complete, false);
+    assert.match(record.error ?? '', /generation failed/);
     assert.equal(record.response.raw, raw);
-    assert.equal(record.response.messages[0].content, 'partial');
+    assert.equal(record.response.messages[0]?.content, 'partial');
     assert.equal(record.response.parseError, false);
-    assert.match(record.error, /generation failed/);
+    assert.match(record.error ?? '', /generation failed/);
   } finally {
     await close(loom);
     await close(upstream);
@@ -517,7 +541,7 @@ test('a client hanging up mid-stream still records an interrupted response', asy
   }
 });
 
-test('a stalled request write does not block upstream and is reported', async () => {
+test('a blocked request write delays neither upstream nor the stream, then lands complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-stalled-'));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
   await storage.waitUntilReady();
@@ -530,23 +554,52 @@ test('a stalled request write does not block upstream and is reported', async ()
     await gate;
     await originalCreate(input);
   };
-  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  let upstreamArrived = -1;
+  const started = performance.now();
+  const upstream = createServer((_req, res) => {
+    upstreamArrived = performance.now() - started;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"前半"}}]}\n\n');
+    res.end(
+      'data: {"choices":[{"delta":{"content":"后半"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  });
   const upstreamUrl = await listen(upstream);
-  const loom = createLoomServer({ dataDir: dir, storage, writeWaitMs: 20 });
+  const loom = createLoomServer({ dataDir: dir, storage });
   const base = await listen(loom);
   try {
     const response = await fetch(
       `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
       {
         method: 'POST',
-        body: JSON.stringify({ messages: [] }),
-        signal: AbortSignal.timeout(1000),
+        headers: { 'content-type': 'application/json', 'x-loom-session': 'gated' },
+        body: JSON.stringify({ messages: [], stream: true }),
+        signal: AbortSignal.timeout(2000),
       },
     );
     assert.equal(response.status, 200);
-    const status = await (await fetch(`${base}/api/status`)).json();
-    assert.equal(status.storage.missing, 1);
-    assert.match(status.warnings.join(' '), /记录/);
+    // The write is still gated, so upstream must already have been contacted and the stream
+    // must reach its terminal chunk without the record being on disk.
+    assert.ok(upstreamArrived >= 0, 'upstream was never contacted while storage was blocked');
+    assert.ok(
+      upstreamArrived < 200,
+      `upstream waited ${Math.round(upstreamArrived)} ms for storage`,
+    );
+    assert.match(await response.text(), /\[DONE\]/);
+    let status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 0, 'a slow write is not a missing record');
+    assert.equal(status.storage.error, null);
+    assert.deepEqual(status.warnings, []);
+    assert.ok(status.storage.pending >= 1, 'the blocked write is still reported as pending');
+
+    release();
+    const detail = await latestRecord(base);
+    assert.equal(detail.error, null);
+    assert.equal(detail.response.complete, true);
+    assert.equal(detail.response.messages[0]?.content, '前半后半');
+    status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 0);
+    assert.deepEqual(status.warnings, []);
   } finally {
     release();
     await close(loom);

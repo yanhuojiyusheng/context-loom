@@ -1,9 +1,9 @@
-import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { isMainThread, parentPort } from 'node:worker_threads';
 import { piHistoryTools, piSystemContent, projectPiBranch } from './pi-history.ts';
-import { object } from './protocol.ts';
+import { decodeResponse, object } from './protocol.ts';
 import type { Storage } from './storage.ts';
-import { inferPiUserTokenDeltas } from './token-delta.ts';
-import { requestTokens } from './tokens.ts';
+import { inferPiUserTokenDeltas, inferUserTokenDelta } from './token-delta.ts';
+import { backendOf, requestTokens } from './tokens.ts';
 
 export type PiDetailJob = {
   rows: ReturnType<Storage['listPiEntries']>;
@@ -11,6 +11,20 @@ export type PiDetailJob = {
   header: Record<string, unknown> | undefined;
   leaf: string | null;
   compact: boolean;
+};
+
+/** Only the fields token estimation reads, so the clone stays small. */
+export type RecordFacts = {
+  sessionId?: string | null;
+  request?: unknown;
+  forwardedRequest?: unknown;
+  response?: unknown;
+};
+export type RecordDetailJob = { record: RecordFacts; previous: RecordFacts | undefined };
+
+export type RecordDetailResult = {
+  tokens: ReturnType<typeof requestTokens>;
+  inferredUserTokens: ReturnType<typeof inferUserTokenDelta>;
 };
 
 export function buildPiDetail(job: PiDetailJob) {
@@ -85,12 +99,45 @@ export function buildPiDetail(job: PiDetailJob) {
   };
 }
 
-if (!isMainThread) {
-  try {
-    const result = buildPiDetail(workerData as PiDetailJob);
-    const bytes = new TextEncoder().encode(JSON.stringify(result ?? { error: 'Branch not found' }));
-    parentPort?.postMessage({ status: result ? 200 : 404, bytes }, [bytes.buffer]);
-  } catch (error) {
-    parentPort?.postMessage({ error: error instanceof Error ? error.message : String(error) });
-  }
+/** Token estimates for one captured request, computed away from the HTTP thread. */
+export function buildRecordDetail(job: RecordDetailJob): RecordDetailResult {
+  const record = job.record as Record<string, unknown>;
+  return {
+    tokens: requestTokens(record.forwardedRequest ?? record.request, backendOf(record)),
+    inferredUserTokens: job.previous ? inferUserTokenDelta(job.previous, job.record) : undefined,
+  };
+}
+
+export type DetailWorkerMessage =
+  | { id: number; kind: 'pi'; job: PiDetailJob }
+  | ({ id: number; kind: 'record' } & RecordDetailJob)
+  | { id: number; kind: 'decode'; raw: string; streaming: boolean };
+
+if (!isMainThread && parentPort) {
+  const port = parentPort;
+  port.on('message', (message: DetailWorkerMessage) => {
+    try {
+      if (message.kind === 'decode') {
+        port.postMessage({
+          id: message.id,
+          response: decodeResponse(message.raw, message.streaming),
+        });
+        return;
+      }
+      if (message.kind === 'record') {
+        port.postMessage({ id: message.id, record: buildRecordDetail(message) });
+        return;
+      }
+      const result = buildPiDetail(message.job);
+      const bytes = new TextEncoder().encode(
+        JSON.stringify(result ?? { error: 'Branch not found' }),
+      );
+      port.postMessage({ id: message.id, status: result ? 200 : 404, bytes }, [bytes.buffer]);
+    } catch (error) {
+      port.postMessage({
+        id: message.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
 }

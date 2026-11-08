@@ -9,49 +9,17 @@ import {
 import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from './async-storage.ts';
-import { buildPiDetail, type PiDetailJob } from './pi-detail-worker.ts';
+import {
+  DetailService,
+  isDetailBusyError,
+  isDetailCancelled,
+  type PiDetailResult,
+} from './detail-service.ts';
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
-import { inferUserTokenDelta } from './token-delta.ts';
-import { backendOf, requestTokens } from './tokens.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
-
-let largeDetailBusy = false;
-const largeDetailQueue: (() => void)[] = [];
-async function acquireLargeDetail(): Promise<boolean> {
-  if (!largeDetailBusy) {
-    largeDetailBusy = true;
-    return true;
-  }
-  if (largeDetailQueue.length >= 8) return false;
-  await new Promise<void>((resolve) => largeDetailQueue.push(resolve));
-  return true;
-}
-function releaseLargeDetail(): void {
-  const next = largeDetailQueue.shift();
-  if (next) next();
-  else largeDetailBusy = false;
-}
-
-function largePiDetail(job: PiDetailJob): Promise<{ status: number; bytes: Uint8Array }> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./pi-detail-worker.ts', import.meta.url), {
-      workerData: job,
-    });
-    worker.once('message', (message: { status?: number; bytes?: Uint8Array; error?: string }) => {
-      if (message.error || !message.bytes || !message.status)
-        reject(new Error(message.error ?? 'Historical projection failed'));
-      else resolve({ status: message.status, bytes: message.bytes });
-    });
-    worker.once('error', reject);
-    worker.once('exit', (code) => {
-      reject(new Error(`Historical projection worker exited without a result (code ${code})`));
-    });
-  });
-}
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -126,13 +94,11 @@ function json(res: ServerResponse, status: number, value: unknown) {
 export function createLoomServer({
   dataDir,
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
-  writeWaitMs = 1000,
   queueOptions,
   piRoots,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
-  writeWaitMs?: number;
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
 }) {
@@ -150,7 +116,6 @@ export function createLoomServer({
   let piMutation = false;
   let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
-  const blockedSessions = new Set<string>();
   const sessionRequests = new Map<string, number>();
   const warnings: string[] = [];
   const warn = (message: string) => {
@@ -162,6 +127,9 @@ export function createLoomServer({
   let storageError: string | null = null;
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
+  const details = new DetailService();
+  // Decodes still owed a completion write; shutdown drains these before closing the queue.
+  const pendingFinishes = new Set<Promise<void>>();
   const failed = (id: string, error: unknown) => {
     missing++;
     storageError = String(error);
@@ -403,52 +371,46 @@ export function createLoomServer({
         }
         if (req.method === 'GET' && parts.length === 1) {
           const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
-          if (Number(source.activeOffset) > 4 * 1024 * 1024) {
-            if (!(await acquireLargeDetail())) {
-              json(res, 503, { error: 'Historical details are busy; please retry' });
+          const leaf = params.get('leaf');
+          const compact = params.has('compact');
+          // The cache key names the exact stored version, so an appended or switched
+          // generation can never be answered from an older projection.
+          const key = [
+            id,
+            String(source.activeGeneration ?? ''),
+            String(source.activeOffset ?? ''),
+            leaf ?? '',
+            compact ? 'compact' : 'full',
+          ].join('|');
+          const detail = details.piDetail(key, async () => {
+            const rows = await storage.listPiEntries(id);
+            const header = (await storage.listPiGenerations(id)).find((item) => item.active)
+              ?.checkpoint?.header;
+            return { rows, source, header, leaf, compact };
+          });
+          // A browser that aborted while the projection is still queued frees its slot.
+          res.once('close', detail.cancel);
+          let result: PiDetailResult;
+          try {
+            result = await detail.promise;
+          } catch (error) {
+            // The browser went away (or the projection was dropped because nobody waits for it):
+            // nothing to answer, and not a storage failure.
+            if (res.destroyed || isDetailCancelled(error)) return;
+            if (isDetailBusyError(error)) {
+              json(res, 503, { error: (error as Error).message });
               return;
             }
-            try {
-              if (res.destroyed) return;
-              const rows = await storage.listPiEntries(id);
-              const header = (await storage.listPiGenerations(id)).find((item) => item.active)
-                ?.checkpoint?.header;
-              const result = await largePiDetail({
-                rows,
-                source,
-                header,
-                leaf: params.get('leaf'),
-                compact: params.has('compact'),
-              });
-              res.writeHead(result.status, {
-                'content-type': 'application/json; charset=utf-8',
-                'cache-control': 'no-store',
-                'x-content-type-options': 'nosniff',
-              });
-              res.end(result.bytes);
-              await new Promise<void>((resolve) => {
-                if (res.writableFinished || res.destroyed) resolve();
-                else {
-                  res.once('finish', resolve);
-                  res.once('close', resolve);
-                }
-              });
-            } finally {
-              releaseLargeDetail();
-            }
-            return;
+            throw error;
+          } finally {
+            res.off('close', detail.cancel);
           }
-          const rows = await storage.listPiEntries(id);
-          const header = (await storage.listPiGenerations(id)).find((item) => item.active)
-            ?.checkpoint?.header;
-          const result = buildPiDetail({
-            rows,
-            source,
-            header,
-            leaf: params.get('leaf'),
-            compact: params.has('compact'),
+          res.writeHead(result.status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
           });
-          json(res, result ? 200 : 404, result ?? { error: 'Branch not found' });
+          res.end(result.bytes);
           return;
         }
         if (
@@ -481,7 +443,6 @@ export function createLoomServer({
           }
           piMutation = true;
           const session = String(source.sessionId);
-          if (deleting) blockedSessions.add(session);
           try {
             await sync.stop();
             if (deleting) {
@@ -535,6 +496,12 @@ export function createLoomServer({
                 });
                 return;
               }
+              if (sessionRequests.has(session)) {
+                json(res, 409, {
+                  error: 'Session requests are still arriving or pending; data retained',
+                });
+                return;
+              }
               let cleaned = false;
               try {
                 cleaned = await storage.cleanupMissingPiSource(
@@ -561,7 +528,6 @@ export function createLoomServer({
               json(res, 200, { ok: true });
             }
           } finally {
-            if (deleting) blockedSessions.delete(session);
             piMutation = false;
             if (syncStarted) sync.start();
           }
@@ -610,11 +576,32 @@ export function createLoomServer({
           }
           const previousId = await storage.previousRecordId(id);
           const previous = previousId ? await load(previousId) : undefined;
-          const inferredUserTokens = previous ? inferUserTokenDelta(previous, record) : undefined;
+          // A completion changes stored state in the same transaction as the response. Key
+          // estimates on those loaded states, including the predecessor used for token deltas.
+          const key = [id, record.state, previousId ?? '', previous?.state ?? ''].join('|');
+          const estimate = details.recordDetail(key, {
+            record: {
+              sessionId: record.sessionId,
+              request: record.request,
+              forwardedRequest: record.forwardedRequest,
+              response: record.response,
+            },
+            previous: previous
+              ? {
+                  sessionId: previous.sessionId,
+                  request: previous.request,
+                  forwardedRequest: previous.forwardedRequest,
+                  response: previous.response,
+                }
+              : undefined,
+          });
+          res.once('close', estimate.cancel);
+          const estimated = await estimate.promise;
+          res.off('close', estimate.cancel);
           json(res, 200, {
             ...record,
-            tokens: requestTokens(record.forwardedRequest ?? record.request, backendOf(record)),
-            inferredUserTokens,
+            tokens: estimated.tokens,
+            inferredUserTokens: estimated.inferredUserTokens,
           });
           return;
         }
@@ -654,10 +641,8 @@ export function createLoomServer({
       }
       const sessionHeader = req.headers['x-loom-session'];
       if (typeof sessionHeader === 'string') {
-        if (blockedSessions.has(sessionHeader)) {
-          json(res, 409, { error: 'Session cleanup in progress; retry the request' });
-          return;
-        }
+        // A cleanup that is already running must give way to this request; the cleanup re-checks
+        // activity before it removes anything and retains the data if the session is busy.
         sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;
@@ -729,18 +714,11 @@ export function createLoomServer({
           failed(id, error);
         }
       };
+      // Forwarding never waits for the disk. The queued create owns ordering: its completion
+      // write depends on `requestTicket.done`, and a real failure is reported below.
       void requestTicket.done.then((result) => {
         if (!result.ok) reportFailure(result.error ?? result.reason);
       });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const waiting = new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          reportFailure('存储写入等待超时');
-          resolve();
-        }, writeWaitMs);
-      });
-      await Promise.race([requestTicket.done, waiting]);
-      if (timer) clearTimeout(timer);
       const headers = headersWithoutHop(req.headers);
       for (const key of Object.keys(headers)) if (key.startsWith('x-loom-')) delete headers[key];
       headers.host = upstream.host;
@@ -752,17 +730,37 @@ export function createLoomServer({
       let capturedBytes = 0;
       let truncated = false;
       const capturedText = () => Buffer.concat(captured).toString('utf8');
-      const finish = (error: string | null) => {
+      // `clientClosed` defers the "was the stream actually complete?" decision to the decoded
+      // result so a hang-up after the terminal chunk is not recorded as an interruption.
+      const finish = (error: string | null, clientClosed = false) => {
         if (finished) return;
         finished = true;
-        active.delete(id);
         const raw = capturedText();
-        record.response = {
-          raw,
-          ...decodeResponse(raw, payload.stream === true),
-        };
+        // Parsing up to 32 MiB of SSE belongs in the worker; only a worker failure falls back.
+        const pending = details
+          .decode(raw, payload.stream === true)
+          .catch(() => decodeResponse(raw, payload.stream === true))
+          .then((decoded) => persist(raw, decoded, error, clientClosed));
+        // Shutdown waits for this so the last response still reaches the queue before it closes.
+        pendingFinishes.add(pending);
+        void pending.then(
+          () => pendingFinishes.delete(pending),
+          () => pendingFinishes.delete(pending),
+        );
+      };
+      const persist = (
+        raw: string,
+        decoded: ReturnType<typeof decodeResponse>,
+        error: string | null,
+        clientClosed: boolean,
+      ) => {
+        record.response = { raw, ...decoded };
         record.error =
-          error ??
+          (clientClosed && decoded.complete
+            ? null
+            : clientClosed
+              ? 'Client disconnected'
+              : error) ??
           (truncated ? 'Response exceeds 32 MiB capture limit' : record.response.upstreamError);
         if (record.error || record.status >= 400) record.response.complete = false;
         if (requestTicket.accepted) {
@@ -784,13 +782,22 @@ export function createLoomServer({
             },
           };
           const ticket = requestTicket.complete(completion);
-          void Promise.all([requestTicket.done, ticket.done]).then(([, result]) => {
-            if (!result.ok && result.reason !== 'dependency')
-              reportFailure(result.error ?? result.reason);
+          void Promise.all([requestTicket.done, ticket.done])
+            .then(([, result]) => {
+              if (!result.ok && result.reason !== 'dependency')
+                reportFailure(result.error ?? result.reason);
+            })
+            .finally(() => {
+              // Stay "in progress" until the completion is actually on disk, otherwise a client
+              // polling during the final write would be told the response is missing.
+              active.delete(id);
+              releaseRequest();
+            });
+        } else {
+          void requestTicket.done.finally(() => {
+            active.delete(id);
             releaseRequest();
           });
-        } else {
-          void requestTicket.done.then(releaseRequest);
         }
       };
       const outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
@@ -819,18 +826,14 @@ export function createLoomServer({
       outgoing.setTimeout(300_000, () => outgoing.destroy(new Error('Upstream idle timeout')));
       outgoing.on('error', () => {
         finish('Upstream connection failed or timed out');
-        if (!res.headersSent) json(res, 502, { error: record.error });
+        if (!res.headersSent) json(res, 502, { error: 'Upstream connection failed or timed out' });
         else res.destroy();
       });
       res.on('close', () => {
         if (!res.writableFinished) {
           // pi 收到 [DONE] 后会立刻挂断，而上游可能还开着连接：流已经完整结束就不算中断，
           // 否则每次正常回答都会被记成「客户端断开」。
-          finish(
-            decodeResponse(capturedText(), payload.stream === true).complete
-              ? null
-              : 'Client disconnected',
-          );
+          finish(null, true);
           incoming?.destroy();
           outgoing.destroy();
         }
@@ -856,6 +859,7 @@ export function createLoomServer({
       const errors: unknown[] = [];
       try {
         await sync.stop();
+        while (pendingFinishes.size) await Promise.allSettled([...pendingFinishes]);
       } catch (error) {
         errors.push(error);
       }
@@ -865,6 +869,11 @@ export function createLoomServer({
           warn('存储队列排空超时，记录可能缺失。');
           throw new Error('Storage queue drain timed out');
         }
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await details.close();
       } catch (error) {
         errors.push(error);
       }

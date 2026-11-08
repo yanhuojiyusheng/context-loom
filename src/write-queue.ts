@@ -111,7 +111,14 @@ export class WriteQueue {
 
   create(input: CreateRecord): RequestTicket {
     const id = input.id;
-    const ticket = this.enqueue(input, (snapshot) => this.storage.create(snapshot));
+    // Storage falls back to `request` when `forwardedRequest` is absent, so an unchanged
+    // request does not need to be serialized twice in the queued snapshot.
+    let value = input;
+    if (input.forwardedRequest === input.request) {
+      const { forwardedRequest: _same, ...rest } = input;
+      value = rest;
+    }
+    const ticket = this.enqueue(value, (snapshot) => this.storage.create(snapshot));
     return {
       ...ticket,
       complete: (completion) => {

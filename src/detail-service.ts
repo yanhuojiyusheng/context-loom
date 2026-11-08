@@ -1,0 +1,334 @@
+import { Worker } from 'node:worker_threads';
+import type {
+  DetailWorkerMessage,
+  PiDetailJob,
+  RecordDetailJob,
+  RecordDetailResult,
+} from './pi-detail-worker.ts';
+import type { decodeResponse } from './protocol.ts';
+
+export type PiDetailResult = { status: number; bytes: Uint8Array };
+export type DecodedResponse = ReturnType<typeof decodeResponse>;
+
+type Task = {
+  id: number;
+  pi: boolean;
+  live: boolean;
+  message: (id: number) => DetailWorkerMessage;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  cancelled: boolean;
+};
+
+type Shared<T> = { promise: Promise<T>; cancel: () => void; waiters: number };
+
+/** Distinct large projections waiting or running; further requests are told to retry. */
+const maxPiJobs = 8;
+const maxPiCacheEntries = 8;
+const maxPiCacheBytes = 64 * 1024 * 1024;
+const maxRecordCacheEntries = 64;
+const busy = 'Historical details are busy; please retry';
+const cancelled = 'Detail request cancelled';
+
+export class DetailBusyError extends Error {
+  constructor() {
+    super(busy);
+  }
+}
+
+export function isDetailBusyError(error: unknown): boolean {
+  return error instanceof DetailBusyError || (error as Error | undefined)?.message === busy;
+}
+
+export function isDetailCancelled(error: unknown): boolean {
+  return (error as Error | undefined)?.message === cancelled;
+}
+
+/**
+ * One reusable worker computes history projections and request token estimates, so large JSON
+ * does not run on the HTTP thread. Identical concurrent work is shared and finished results are
+ * cached by content version under a memory bound; a queued job that all waiters cancelled is
+ * skipped when its turn comes.
+ */
+export class DetailService {
+  private worker: Worker | undefined;
+  private nextId = 0;
+  // Live tasks (response decoding after a stream ends) jump ahead of queued UI projections.
+  private tasks: Task[] = [];
+  private liveTasks: Task[] = [];
+  private piReservations = 0;
+  private readonly active = new Map<number, Task>();
+  private readonly piCache = new Map<string, PiDetailResult>();
+  private piCacheBytes = 0;
+  private readonly recordCache = new Map<string, RecordDetailResult>();
+  private readonly piShared = new Map<string, Shared<PiDetailResult>>();
+  private readonly recordShared = new Map<string, Shared<RecordDetailResult>>();
+  private closed = false;
+
+  constructor() {
+    this.worker = this.spawn();
+  }
+
+  private spawn(): Worker {
+    const worker = new Worker(new URL('./pi-detail-worker.ts', import.meta.url));
+    // A background helper must never keep the process alive on its own.
+    worker.unref();
+    worker.on(
+      'message',
+      (message: {
+        id?: number;
+        status?: number;
+        bytes?: Uint8Array;
+        record?: RecordDetailResult;
+        response?: DecodedResponse;
+        error?: string;
+      }) => {
+        if (message.id === undefined) return;
+        const task = this.active.get(message.id);
+        if (!task) return;
+        this.active.delete(message.id);
+        if (message.error !== undefined) task.reject(new Error(message.error));
+        else task.resolve(message.record ?? message.response ?? message);
+        this.pump();
+      },
+    );
+    const fail = (error: Error) => {
+      // Both error and exit can fire for one worker; a late exit must not reject its successor.
+      if (this.worker !== worker) return;
+      this.worker = undefined;
+      const tasks = [...this.active.values(), ...this.liveTasks.splice(0), ...this.tasks.splice(0)];
+      this.active.clear();
+      for (const task of tasks) task.reject(error);
+      void worker.terminate();
+    };
+    worker.on('error', fail);
+    worker.on('exit', (code) => {
+      if (code !== 0) fail(new Error(`Detail worker exited without a result (code ${code})`));
+    });
+    return worker;
+  }
+
+  private nextTask(): Task | undefined {
+    return this.liveTasks.shift() ?? this.tasks.shift();
+  }
+
+  private pump(): void {
+    if (this.closed) return;
+    if (!this.worker) this.worker = this.spawn();
+    const worker = this.worker;
+    while (this.active.size === 0) {
+      const task = this.nextTask();
+      if (!task) return;
+      if (task.cancelled) {
+        task.reject(new Error(cancelled));
+        continue;
+      }
+      this.active.set(task.id, task);
+      try {
+        worker.postMessage(task.message(task.id));
+      } catch (error) {
+        this.active.delete(task.id);
+        task.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+  }
+
+  private pendingPiJobs(): number {
+    let count =
+      this.piReservations + this.tasks.filter((task) => task.pi && !task.cancelled).length;
+    for (const task of this.active.values()) if (task.pi) count++;
+    return count;
+  }
+
+  /** Reserve projection capacity before reading storage, so a 503 costs nothing. */
+  private reservePi(): (() => void) | undefined {
+    if (this.pendingPiJobs() >= maxPiJobs) return undefined;
+    this.piReservations++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.piReservations--;
+    };
+  }
+
+  private submit<T>(
+    message: (id: number) => DetailWorkerMessage,
+    pi: boolean,
+    reserved = false,
+    live = false,
+  ): { promise: Promise<T>; cancel: () => void } {
+    if (this.closed)
+      return { promise: Promise.reject(new Error('Detail worker is closed')), cancel() {} };
+    if (pi && !reserved && this.pendingPiJobs() >= maxPiJobs)
+      return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
+    let task!: Task;
+    const promise = new Promise<T>((resolve, reject) => {
+      task = {
+        id: ++this.nextId,
+        pi,
+        live,
+        message,
+        resolve: (value) => resolve(value as T),
+        reject,
+        cancelled: false,
+      };
+    });
+    (live ? this.liveTasks : this.tasks).push(task);
+    this.pump();
+    return {
+      promise,
+      cancel: () => {
+        task.cancelled = true;
+        const queue = task.live ? this.liveTasks : this.tasks;
+        const index = queue.indexOf(task);
+        if (index >= 0) {
+          queue.splice(index, 1);
+          task.reject(new Error(cancelled));
+        }
+      },
+    };
+  }
+
+  private share<T>(
+    key: string,
+    map: Map<string, Shared<T>>,
+    start: () => { promise: Promise<T>; cancel: () => void },
+  ): { promise: Promise<T>; cancel: () => void } {
+    let entry = map.get(key);
+    if (!entry) {
+      const started = start();
+      entry = { ...started, waiters: 0 };
+      const created = entry;
+      map.set(key, created);
+      void created.promise
+        .catch(() => {})
+        .finally(() => {
+          if (map.get(key) === created) map.delete(key);
+        });
+    }
+    const shared = entry;
+    shared.waiters++;
+    let waiting = true;
+    return {
+      promise: shared.promise,
+      cancel: () => {
+        if (!waiting) return;
+        waiting = false;
+        shared.waiters--;
+        if (shared.waiters <= 0) {
+          if (map.get(key) === shared) map.delete(key);
+          shared.cancel();
+        }
+      },
+    };
+  }
+
+  /** Project a pi branch; `load` reads storage and runs only on a cache miss. */
+  piDetail(key: string, load: () => Promise<PiDetailJob | null>) {
+    const cached = this.piCache.get(key);
+    if (cached) {
+      // Keep a repeatedly opened history at the young end of the cache.
+      this.piCache.delete(key);
+      this.piCache.set(key, cached);
+      return { promise: Promise.resolve(cached), cancel() {} };
+    }
+    return this.share(key, this.piShared, () => {
+      const release = this.reservePi();
+      if (!release) return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
+      let cancelJob = () => {};
+      let abandoned = false;
+      const promise = (async () => {
+        try {
+          const job = await load();
+          // Everyone stopped waiting while storage was read; never start the projection.
+          if (abandoned) throw new Error(cancelled);
+          if (!job)
+            return {
+              status: 404,
+              bytes: new TextEncoder().encode('{"error":"Branch not found"}'),
+            };
+          // Transfer this reservation to the submitted task without counting it twice.
+          release();
+          const submitted = this.submit<PiDetailResult>(
+            (id) => ({ id, kind: 'pi', job }),
+            true,
+            true,
+          );
+          cancelJob = submitted.cancel;
+          const result = await submitted.promise;
+          this.cachePiDetail(key, result);
+          return result;
+        } finally {
+          release();
+        }
+      })();
+      return {
+        promise,
+        cancel: () => {
+          abandoned = true;
+          cancelJob();
+        },
+      };
+    });
+  }
+
+  private cachePiDetail(key: string, result: PiDetailResult): void {
+    if (result.status !== 200) return;
+    this.piCacheBytes -= this.piCache.get(key)?.bytes.byteLength ?? 0;
+    this.piCache.delete(key);
+    this.piCache.set(key, result);
+    this.piCacheBytes += result.bytes.byteLength;
+    while (this.piCache.size > maxPiCacheEntries || this.piCacheBytes > maxPiCacheBytes) {
+      const oldest = this.piCache.keys().next();
+      if (oldest.done) break;
+      this.piCacheBytes -= this.piCache.get(oldest.value)?.bytes.byteLength ?? 0;
+      this.piCache.delete(oldest.value);
+    }
+  }
+
+  /** Token estimates for one captured request and its predecessor, keyed by content version. */
+  recordDetail(key: string, job: RecordDetailJob) {
+    const cached = this.recordCache.get(key);
+    if (cached) {
+      this.recordCache.delete(key);
+      this.recordCache.set(key, cached);
+      return { promise: Promise.resolve(cached), cancel() {} };
+    }
+    return this.share(key, this.recordShared, () => {
+      const submitted = this.submit<RecordDetailResult>(
+        (id) => ({ id, kind: 'record', ...job }),
+        false,
+      );
+      const promise = submitted.promise.then((result) => {
+        if (this.recordCache.size >= maxRecordCacheEntries) {
+          const oldest = this.recordCache.keys().next();
+          if (!oldest.done) this.recordCache.delete(oldest.value);
+        }
+        this.recordCache.set(key, result);
+        return result;
+      });
+      return { promise, cancel: submitted.cancel };
+    });
+  }
+
+  /** Reconstruct a response off the HTTP thread; 32 MiB of SSE must not stall other requests. */
+  decode(raw: string, streaming: boolean): Promise<DecodedResponse> {
+    return this.submit<DecodedResponse>(
+      (id) => ({ id, kind: 'decode', raw, streaming }),
+      false,
+      false,
+      true,
+    ).promise;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const worker = this.worker;
+    this.worker = undefined;
+    const tasks = [...this.liveTasks.splice(0), ...this.tasks.splice(0), ...this.active.values()];
+    this.active.clear();
+    for (const task of tasks) task.reject(new Error('Detail worker is closed'));
+    await worker?.terminate();
+  }
+}
