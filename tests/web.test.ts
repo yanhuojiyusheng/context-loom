@@ -293,6 +293,28 @@ function descendants(element: Element): Element[] {
   return [element, ...element.children.flatMap(descendants)];
 }
 
+// 折叠组只建标题：测试按真实展开路径先打开组，再检查里面的消息。
+// 只展开组（没有 dataset.view 的 details），里面的块仍保持折叠，便于断言默认状态。
+function revealGroups(element: Element) {
+  for (;;) {
+    const closed = descendants(element).filter(
+      (item) =>
+        item.tagName === 'details' &&
+        !item.open &&
+        /block-round|block-instructions/.test(item.className),
+    );
+    if (!closed.length) return;
+    for (const item of closed) openBlock(item);
+  }
+}
+
+// 折叠块只建标题：正文在第一次展开（真实点击）时才构造，测试也走同一条路径。
+function openBlock(block: Element | undefined) {
+  assert(block);
+  block.open = true;
+  for (const listener of block.listeners.get('toggle') ?? []) listener();
+}
+
 // Content blocks that hold content themselves; the round/instruction groups only wrap them, so they
 // carry no raw/rendered view of their own.
 function leafBlocks(element: Element): Element[] {
@@ -398,6 +420,16 @@ test('conversation blocks show the actual forwarded request while raw mode prese
   await element('raw').click();
   assert.match(element('content').text(), /收到的原始请求/);
   assert.match(element('content').text(), /实际转发的请求/);
+  const rawDumps = descendants(element('content')).filter((item) => item.tagName === 'details');
+  assert.equal(
+    descendants(element('content')).filter((item) => item.tagName === 'pre').length,
+    0,
+    'collapsed raw sections must not build their full JSON before expansion',
+  );
+  for (const rawDump of rawDumps) {
+    rawDump.open = true;
+    for (const toggle of rawDump.listeners.get('toggle') ?? []) toggle();
+  }
   assert.ok(
     element('content')
       .text()
@@ -456,6 +488,7 @@ test('structured instruction parts show original text without their JSON envelop
     }),
   );
   await settle();
+  revealGroups(element('content'));
   const blocks = leafBlocks(element('content'));
   assert.equal(blocks.length, 3);
   assert.match(blocks[0]?.text() ?? '', /7 token/);
@@ -466,6 +499,8 @@ test('structured instruction parts show original text without their JSON envelop
     assert.equal(body.text(), part.text);
   }
   await element('raw').click();
+  for (const section of element('content').children.filter((item) => item.tagName === 'details'))
+    openBlock(section);
   assert.ok(
     element('content')
       .text()
@@ -510,6 +545,8 @@ test('empty text placeholders do not create blocks, but whitespace and JSON text
   assert.match(blocks[2]?.text() ?? '', /call-1/);
   assert.match(blocks[2]?.text() ?? '', /read/);
   await element('raw').click();
+  for (const section of element('content').children.filter((item) => item.tagName === 'details'))
+    openBlock(section);
   assert.ok(
     element('content')
       .text()
@@ -538,6 +575,7 @@ test('structured thinking in a captured request renders text and preserves the o
   await settle();
   const blocks = leafBlocks(element('content'));
   assert.equal(blocks.length, 3);
+  for (const block of blocks) openBlock(block);
   for (const [index, original] of [thinking, reasoning].entries()) {
     const body = blocks[index]?.children[1];
     assert(body);
@@ -587,6 +625,7 @@ test('context displays typed blocks in page order: tools, instructions, then mes
   };
   pending.resolve(Response.json(fixture));
   await settle();
+  revealGroups(element('content'));
   const all = descendants(element('content'));
   const articles = all.filter((item) => item.className.split(' ').includes('message'));
   assert.equal(articles.length, 6);
@@ -621,6 +660,8 @@ test('context displays typed blocks in page order: tools, instructions, then mes
     'image URLs must not be fetched automatically',
   );
   await element('raw').click();
+  for (const section of element('content').children.filter((item) => item.tagName === 'details'))
+    openBlock(section);
   assert(
     element('content')
       .text()
@@ -709,6 +750,9 @@ test('tool definitions render one entry per tool in request order with a raw tog
     items.map((item) => item.open),
     [false, false],
   );
+  // 参数和描述在条目展开后才序列化，折叠时正文是空的。
+  assert.equal(bodies[0]?.text(), '');
+  openBlock(items[0]);
   assert.match(bodies[0]?.text() ?? '', /Read a file.*"path": "string"/s);
   for (const listener of bodies[0]?.listeners.get('dblclick') ?? []) listener();
   assert.equal(bodies[0]?.dataset.view, 'raw');
@@ -743,8 +787,10 @@ test('skills list shows named entries in order and retains the exact raw section
     }),
   );
   await settle();
+  revealGroups(element('content'));
   const box = findClass(element('content'), 'block-skills');
   assert(box);
+  openBlock(box);
   const list = findClass(box, 'skill-list');
   assert(list);
   const entries = list.children.filter((child) => child.className === 'tool-item');
@@ -813,6 +859,7 @@ test('collapsed content and tool headings toggle raw independently', async () =>
     }),
   );
   await settle();
+  revealGroups(element('content'));
   const system = findClass(element('content'), 'block-system');
   const tool = findClass(element('content'), 'tool-item');
   assert(system && tool);
@@ -844,6 +891,7 @@ test('system sections distinguish Skills, MCP and plugin messages without losing
     Response.json({ ...record('B'), request: { messages: [{ role: 'system', content: prompt }] } }),
   );
   await settle();
+  revealGroups(element('content'));
   const article = descendants(element('content')).find((item) => item.className === 'message');
   assert(article);
   const blocks = article.children.filter((item) => item.className.includes('content-block'));
@@ -886,6 +934,7 @@ test('pi markers split instructions in place without classifying ordinary chat o
     }),
   );
   await settle();
+  revealGroups(element('content'));
   const articles = descendants(element('content')).filter((item) => item.className === 'message');
   const blocks = (item: Element | undefined) => {
     assert(item);
@@ -917,6 +966,7 @@ test('pi markers split instructions in place without classifying ordinary chat o
   assert.equal(folded.open, false);
   // 折叠标题先显示缩略内容，字符数跟在内容之后。
   assert.match(folded.children[0]?.text() ?? '', /long-text.*字符/s);
+  openBlock(folded);
   assert.equal(folded.children[1]?.text(), long);
   assert.equal(
     descendants(element('content')).some((item) => item.tagName === 'script'),
@@ -945,6 +995,15 @@ test('only the newest answered turn opens by default', async () => {
     }),
   );
   await settle();
+  const rounds = descendants(element('content')).filter((item) =>
+    item.className.includes('block-round'),
+  );
+  assert.deepEqual(
+    rounds.map((round) => round.open),
+    [false, true],
+    'older turns start folded',
+  );
+  revealGroups(element('content'));
   const articles = descendants(element('content')).filter((item) =>
     item.className.split(' ').includes('message'),
   );
@@ -1020,6 +1079,7 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   );
   assert.match(label(groups[0] as Element), /^第 1 轮\|first-question · 4 条消息 · \d+ 字符/);
   assert.match(label(groups[1] as Element), /^第 2 轮\|second-question · 1 条消息 · \d+ 字符/);
+  revealGroups(element('content'));
   // The tool call and its result belong to the turn that issued them, in the order they were sent.
   const heads = (group: Element) =>
     descendants(group)
@@ -1111,6 +1171,7 @@ test('leading instruction messages fold into one block', async () => {
   assert.equal(group.open, false, 'the whole instruction prefix starts folded');
   const summary = group.children.find((child) => child.tagName === 'summary');
   assert.match(summary?.text() ?? '', /系统指令.*2 条消息 · \d+ 字符/s);
+  revealGroups(element('content'));
   // The messages inside keep their own headings and their own content blocks.
   const inner = descendants(group).filter((item) => item.className.split(' ').includes('message'));
   assert.deepEqual(
@@ -1400,6 +1461,7 @@ test('blocks report estimated tokens and their share of measured input', async (
     }),
   );
   await settle();
+  revealGroups(element('content'));
   const content = element('content');
   const counters = (className: string) => {
     const box = findClass(content, className);
@@ -1529,4 +1591,42 @@ test('a record without an estimate shows no token numbers and no header line', a
   assert.ok(!content.text().includes('≈'));
   assert.ok(!content.text().includes('分块估算合计'));
   assert.ok(!content.text().includes('上游实际后端'));
+});
+
+test('closed turns and their long messages are only built when opened', async () => {
+  const { element, pending } = await page();
+  const long = '很长的历史正文 '.repeat(400);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: 'first-question' },
+          { role: 'assistant', content: long },
+          { role: 'user', content: 'second-question' },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const rounds = descendants(element('content')).filter((item) =>
+    item.className.includes('block-round'),
+  );
+  assert.equal(rounds.length, 2);
+  const messages = (round: Element) =>
+    descendants(round).filter((item) => item.className.split(' ').includes('message'));
+  // 折叠的旧轮次只有标题：轮次、条数和字符数都能读，但消息和正文都还没构造。
+  assert.match(rounds[0]?.text() ?? '', /第 1 轮.*first-question.*2 条消息.*\d+ 字符/s);
+  assert.equal(messages(rounds[0] as Element).length, 0);
+  assert.equal(messages(rounds[1] as Element).length, 1);
+  openBlock(rounds[0]);
+  assert.equal(messages(rounds[0] as Element).length, 2);
+  // 消息里的正文块同样是展开时才建：折叠块的标题带预览，但正文还没有进 DOM。
+  const text = descendants(rounds[0] as Element)
+    .filter((item) => item.className.includes('block-text'))
+    .at(-1);
+  assert(text);
+  assert.equal(text.children[1]?.text(), '', 'a collapsed block keeps its body empty');
+  openBlock(text);
+  assert.match(text.children[1]?.text() ?? '', /很长的历史正文 很长的历史正文/);
 });

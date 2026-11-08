@@ -514,6 +514,19 @@ main {
   padding: 12vh 0;
   max-width: 560px;
 }
+/* 点击后先显示列表里的摘要，提示行只占一行，不要撑出整屏空白。 */
+.pending-preview {
+  margin: 0 0 10px;
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.pending-usage {
+  margin: 0 0 10px;
+}
+.empty.pending-note {
+  padding: 12px 0;
+}
 h1 {
   font-size: 26px;
   font-weight: 600;
@@ -556,6 +569,8 @@ details pre {
   padding: 0 16px 16px;
   max-height: 65vh;
   overflow: auto;
+  white-space: pre;
+  overflow-wrap: normal;
 }
 .message-section > h2,
 .request-metadata > h2 {

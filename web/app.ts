@@ -57,6 +57,9 @@ interface PiSource {
   hidden?: boolean;
   hiddenBaselineEstablished?: boolean;
   conflict?: boolean;
+  // 当前 generation 的文件偏移：追加条目时会变，用它判断历史有没有更新。
+  activeGeneration?: string | number | null;
+  activeOffset?: number | null;
   // 由服务端从导入的 pi 条目汇总；历史会话没有 Loom 请求记录也能显示标题与用量。
   sessionName?: string | null;
   firstUser?: string | null;
@@ -178,6 +181,11 @@ let selected: string | null = null;
 let detail: Detail | null = null;
 let mode = 'conversation';
 let sequence = 0;
+let detailAbort: AbortController | undefined;
+function cancelDetailRequest() {
+  detailAbort?.abort();
+  detailAbort = undefined;
+}
 let listKey = '';
 const sessionsPerPage = 20;
 let sessionPage = 0;
@@ -190,6 +198,13 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
   if (!response.ok) throw new Error(`读取失败（${response.status}）`);
   return (response.status === 204 ? null : await response.json()) as T;
 }
+// 切换选择后旧请求的结果不能再覆写新选择；调用方 abort 后要能认出这次失败不是真错误。
+function isAbort(error: unknown): boolean {
+  return (error as { name?: string } | null)?.name === 'AbortError';
+}
+function newAbortController(): AbortController | undefined {
+  return typeof AbortController === 'function' ? new AbortController() : undefined;
+}
 function node<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   text?: string,
@@ -200,7 +215,7 @@ function node<K extends keyof HTMLElementTagNameMap>(
   if (className) result.className = className;
   return result;
 }
-function dump(title: string, value: unknown, lazy = false) {
+function dump(title: string, value: unknown, lazy = true) {
   const box = node('details');
   box.append(node('summary', title));
   const populate = () =>
@@ -221,8 +236,58 @@ function object(value: unknown): Record<string, unknown> | undefined {
     ? (value as Record<string, unknown>)
     : undefined;
 }
+// 长列表分批插入：每帧只做几毫秒，输入和点击不会排在一整次同步渲染后面。新一轮渲染开始后
+// 旧批次立刻作废，避免旧内容补进已经换过的页面。
+const appendChunk = 8;
+let appendGeneration = 0;
+function appendBatched(target: HTMLElement, items: HTMLElement[], generation: number): void {
+  if (items.length <= appendChunk || typeof requestAnimationFrame !== 'function') {
+    target.append(...items);
+    return;
+  }
+  let index = 0;
+  const step = () => {
+    if (generation !== appendGeneration) return;
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    while (index < items.length) {
+      target.append(...items.slice(index, index + appendChunk));
+      index += appendChunk;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - started >= 8) break;
+    }
+    if (index < items.length) requestAnimationFrame(step);
+  };
+  step();
+}
 function textOf(value: unknown): string {
   return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
+}
+// 标题预览只读开头一段：正文可能上百万字符，整段 split/压平会让渲染本身变成瓶颈。
+const previewHeadLimit = 4096;
+function previewOf(text: string): string {
+  if (!text.length) return '';
+  const head = text.length > previewHeadLimit ? text.slice(0, previewHeadLimit) : text;
+  // 缩略内容只取第一行：整段文本（尤其工具结果）会撑满标题行，折叠状态下反而更难扫。
+  const firstLine = (head.split('\n').find((line) => line.trim()) ?? '').trim();
+  // JSON 的第一行通常只有一个「{」，没有信息量；这时退回压平后的开头一段。
+  const clipped = (firstLine.length >= 20 ? firstLine : head.replace(/\s+/g, ' ').trim()).replace(
+    /\s+/g,
+    ' ',
+  );
+  const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
+  if (clipped) return `${snippet} · ${text.length} 字符`;
+  return text.length ? `空白字符 · ${text.length} 字符` : '';
+}
+// 分组标题里的字符数只要数量级：递归累加字符串长度，不必对每条消息做一遍 JSON 序列化。
+function messageChars(value: unknown): number {
+  if (typeof value === 'string') return value.length;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
+  if (Array.isArray(value))
+    return value.reduce<number>((total, item) => total + messageChars(item), 0);
+  const data = object(value);
+  return data
+    ? Object.values(data).reduce<number>((total, item) => total + messageChars(item), 0)
+    : 0;
 }
 interface CacheStats {
   input: number | undefined;
@@ -320,21 +385,58 @@ function unitTokens(path: string | undefined): number | undefined {
     path === 'tools' || path.startsWith('tools[') ? tokenProfile.tools : tokenProfile.messages;
   return Math.round(value * factor);
 }
+// Index each unit once: collapsed rounds must not rescan every token unit for every message.
+let indexedTokenUnits: typeof tokenUnits | undefined;
+let indexedImageUnits: typeof tokenImageUnits | undefined;
+let indexedUnknownImages: typeof tokenUnknownImages | undefined;
+let tokensByMessage = new Map<number, { text: number; images: number; unknown: boolean }>();
+function indexMessageTokens() {
+  if (
+    indexedTokenUnits === tokenUnits &&
+    indexedImageUnits === tokenImageUnits &&
+    indexedUnknownImages === tokenUnknownImages
+  )
+    return;
+  indexedTokenUnits = tokenUnits;
+  indexedImageUnits = tokenImageUnits;
+  indexedUnknownImages = tokenUnknownImages;
+  tokensByMessage = new Map();
+  const unit = (path: string) => {
+    const match = /^messages\[(\d+)\](?:\.|$)/.exec(path);
+    if (!match) return undefined;
+    const index = Number(match[1]);
+    let value = tokensByMessage.get(index);
+    if (!value) {
+      value = { text: 0, images: 0, unknown: false };
+      tokensByMessage.set(index, value);
+    }
+    return value;
+  };
+  for (const [path, count] of Object.entries(tokenUnits)) {
+    if (/\.skills\[\d+\]$/.test(path)) continue;
+    const value = unit(path);
+    if (value) value.text += count;
+  }
+  for (const [path, count] of Object.entries(tokenImageUnits)) {
+    const value = unit(path);
+    if (value) value.images += count;
+  }
+  for (const path of tokenUnknownImages) {
+    const value = unit(path);
+    if (value) value.unknown = true;
+  }
+}
 // 一条消息的估算值 = 该消息名下所有单元之和（正文分段、思考、工具调用等）。
 function messageTokens(indexes: number[]): number | undefined {
   if (!tokenReady) return undefined;
+  indexMessageTokens();
   let total = 0;
   let images = 0;
   for (const index of indexes) {
-    const stem = `messages[${index}]`;
-    if (tokenUnknownImages.some((path) => path.startsWith(`${stem}.`))) return undefined;
-    for (const [path, value] of Object.entries(tokenImageUnits)) {
-      if (path.startsWith(`${stem}.`)) images += value;
-    }
-    for (const [path, value] of Object.entries(tokenUnits)) {
-      if ((path === stem || path.startsWith(`${stem}.`)) && !/\.skills\[\d+\]$/.test(path))
-        total += value;
-    }
+    const value = tokensByMessage.get(index);
+    if (value?.unknown) return undefined;
+    total += value?.text ?? 0;
+    images += value?.images ?? 0;
   }
   return Math.round(total * tokenProfile.messages) + images;
 }
@@ -471,29 +573,17 @@ function block(
   tokens?: number,
   path?: string,
 ) {
-  const text = textOf(value);
-  const rawText = rawValue === value ? text : textOf(rawValue);
   const box = node('details', undefined, `content-block block-${kind}`);
   // Collapsed by default; only the newest answered turn is opened by render().
   box.open = expanded;
   const summary = node('summary');
-  // 缩略内容只取第一行：整段文本（尤其工具结果）会撑满标题行，折叠状态下反而更难扫。
-  const firstLine = (text.split('\n').find((line) => line.trim()) ?? '').trim();
-  // JSON 的第一行通常只有一个「{」，没有信息量；这时退回压平后的开头一段。
-  const clipped = (firstLine.length >= 20 ? firstLine : text.replace(/\s+/g, ' ').trim()).replace(
-    /\s+/g,
-    ' ',
-  );
+  // 正文、原始 JSON 和图片标记都等到第一次展开再构造：折叠时只建标题里的预览。
+  let text: string | undefined;
+  const textOfValue = () => (text ??= textOf(value));
+  let rawText: string | undefined;
+  const textOfRaw = () => (rawText ??= rawValue === value ? textOfValue() : textOf(rawValue));
   // 字符数放在缩略内容之后：先读内容，再决定要不要点开看全文。
-  const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
-  const preview =
-    kind === 'image'
-      ? ''
-      : clipped
-        ? `${snippet} · ${text.length} 字符`
-        : text.length
-          ? `空白字符 · ${text.length} 字符`
-          : '';
+  const preview = kind === 'image' ? '' : previewOf(textOfValue());
   summary.append(
     blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
@@ -505,7 +595,9 @@ function block(
   body.tabIndex = 0;
   let raw = false;
   let remoteImageLoaded = false;
+  let populated = false;
   const renderBody = () => {
+    populated = true;
     body.dataset.view = raw ? 'raw' : 'rendered';
     box.dataset.view = body.dataset.view;
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
@@ -534,15 +626,15 @@ function block(
       const preview = node('img', undefined, 'image-preview');
       preview.setAttribute('src', src);
       preview.setAttribute('alt', '图片');
-      preview.addEventListener('error', () => body.replaceChildren(node('pre', rawText)));
+      preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));
       body.replaceChildren(preview);
     } else {
       body.replaceChildren(
         raw || typeof value !== 'string'
-          ? node('pre', rawText)
+          ? node('pre', textOfRaw())
           : kind === 'skills'
-            ? (skillsContent(text, path) ?? renderedContent(text))
-            : renderedContent(text),
+            ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue()))
+            : renderedContent(textOfValue()),
       );
     }
   };
@@ -552,7 +644,12 @@ function block(
   };
   // Closing the block hides the content, so the dashed raw border must not survive it.
   box.addEventListener('toggle', () => {
-    if (box.open || !raw) return;
+    // 第一次展开才建正文；已经建过就保持用户当前的视图。
+    if (box.open) {
+      if (!populated) renderBody();
+      return;
+    }
+    if (!raw) return;
     raw = false;
     renderBody();
   });
@@ -561,7 +658,8 @@ function block(
     event.stopPropagation();
     // 折叠状态下双击标题：展开并切到原文，否则只能看到虚线边框却没有内容。
     box.open = true;
-    toggle();
+    raw = !raw;
+    renderBody();
   });
   body.addEventListener('dblclick', toggle);
   body.addEventListener('keydown', (event) => {
@@ -570,7 +668,12 @@ function block(
       toggle();
     }
   });
-  renderBody();
+  // 折叠时也要能看出当前视图；正文节点等真正展开时再建。
+  body.dataset.view = 'rendered';
+  box.dataset.view = 'rendered';
+  body.title = '渲染内容 · 双击或按 Enter 查看原文';
+  body.setAttribute('aria-label', body.title);
+  if (expanded) renderBody();
   box.append(summary, body);
   return box;
 }
@@ -613,7 +716,9 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   const body = node('div', undefined, 'tool-body');
   body.tabIndex = 0;
   let raw = false;
+  let populated = false;
   const renderBody = () => {
+    populated = true;
     body.dataset.view = raw ? 'raw' : 'rendered';
     item.dataset.view = body.dataset.view;
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
@@ -632,7 +737,12 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   };
   // Closing the block hides the content, so the dashed raw border must not survive it.
   item.addEventListener('toggle', () => {
-    if (item.open || !raw) return;
+    if (item.open) {
+      // 工具定义可能很大（几十个参数）：第一次展开才序列化。
+      if (!populated) renderBody();
+      return;
+    }
+    if (!raw) return;
     raw = false;
     renderBody();
   });
@@ -640,7 +750,8 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
     event.preventDefault();
     event.stopPropagation();
     item.open = true;
-    toggle();
+    raw = !raw;
+    renderBody();
   });
   body.addEventListener('dblclick', toggle);
   body.addEventListener('keydown', (event) => {
@@ -649,7 +760,8 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
       toggle();
     }
   });
-  renderBody();
+  body.dataset.view = 'rendered';
+  item.dataset.view = 'rendered';
   item.append(summary, body);
   return item;
 }
@@ -685,6 +797,7 @@ function groupBlock(
   opened: boolean,
   fill: (body: HTMLElement) => void,
   tokens?: number,
+  covers?: (key: string) => boolean,
 ) {
   const box = node('details', undefined, `content-block ${boxClass}`);
   box.open = opened;
@@ -697,9 +810,40 @@ function groupBlock(
     node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'fold-list');
-  fill(body);
+  // 一轮旧对话可能包含几百条消息：折叠时只建标题，第一次展开才构造消息和自己的正文。
+  let populated = false;
+  const populate = () => {
+    if (populated) return;
+    populated = true;
+    fill(body);
+  };
+  if (opened) populate();
+  box.addEventListener('toggle', () => {
+    if (box.open) populate();
+  });
+  if (covers) {
+    groupCovers.set(box, covers);
+    groupPopulate.set(box, populate);
+  }
   box.append(summary, body);
   return box;
+}
+// 跳转前要知道目标在哪一组：折叠组按标题里的轮次信息回答，命中后再展开并建内容。
+const groupCovers = new WeakMap<HTMLElement, (key: string) => boolean>();
+const groupPopulate = new WeakMap<HTMLElement, () => void>();
+function groupKeyOf(box: HTMLElement): string | undefined {
+  const badge = box.children[0]?.children[1]?.textContent;
+  return badge === undefined ? undefined : `${box.className}|${badge}`;
+}
+function revealGroups(key: string | undefined): void {
+  if (key === undefined) return;
+  const boxes = el('content').querySelectorAll<HTMLElement>('details');
+  for (const box of boxes) {
+    if (!box.className.includes('content-block')) continue;
+    if (!groupCovers.get(box)?.(key)) continue;
+    (box as HTMLDetailsElement).open = true;
+    groupPopulate.get(box)?.();
+  }
 }
 // The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
 // (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
@@ -710,7 +854,7 @@ function instructionsBlock(
   lastUser: number,
   tokens?: number,
 ) {
-  const chars = messages.reduce((total, message) => total + textOf(message).length, 0);
+  const chars = messages.reduce((total, message) => total + messageChars(message), 0);
   return groupBlock(
     'block-instructions',
     'badge-system',
@@ -723,6 +867,7 @@ function instructionsBlock(
       });
     },
     tokens,
+    (key) => messages.some((_, index) => String(index) === key),
   );
 }
 function userPreview(message: Record<string, unknown>): string {
@@ -753,7 +898,7 @@ function roundBlock(
   tokens?: number,
 ) {
   const first = messages[indexes[0] ?? 0] ?? {};
-  const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
+  const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
   const description = `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`;
   return groupBlock(
     'block-round',
@@ -774,6 +919,7 @@ function roundBlock(
       });
     },
     tokens,
+    (key) => indexes.some((index) => String(index) === key),
   );
 }
 function callDescription(value: unknown): string {
@@ -1131,7 +1277,12 @@ function render() {
   });
   const remainder = contextRemainder(contextTotal, input);
   if (remainder) received.append(remainder);
+  // 一轮长会话可能有几百个块：先插首屏，再按帧补齐，点击和输入不用排队等整棵 DOM。
+  const generation = ++appendGeneration;
+  const parts = Array.from(received.children, (item) => item as HTMLElement);
+  received.replaceChildren();
   content.append(received);
+  appendBatched(received, parts, generation);
   // A request without a user message has no turn to attach the reply to, so it keeps its own section.
   if (!rounds.length && replyMessages.length) {
     const reply = node('section', undefined, 'message-section');
@@ -1956,8 +2107,21 @@ function renderChart(retry = true) {
       if (Math.round(section.clientWidth) !== width) renderChart(false);
     });
 }
-// Keep the plot as wide as its column when the window is resized.
-if (typeof window !== 'undefined') window.addEventListener('resize', () => renderChart());
+// Keep the plot as wide as its column when the window is resized; one frame of drag = one redraw.
+if (typeof window !== 'undefined') {
+  let resizeFrame: number | undefined;
+  window.addEventListener('resize', () => {
+    if (typeof requestAnimationFrame !== 'function') {
+      renderChart();
+      return;
+    }
+    if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = undefined;
+      renderChart();
+    });
+  });
+}
 async function select(id: string, updateChart = true, preserveOpen = false) {
   waitingForLatest = false;
   const fromHistory = historyViewLeaf !== undefined;
@@ -1966,15 +2130,19 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   piDetailSequence++;
   selected = id;
   const version = ++sequence;
+  cancelDetailRequest();
+  const controller = newAbortController();
+  detailAbort = controller;
   deleteButton.disabled = true;
   if (fromHistory || detail === null || (!preserveOpen && detail.id !== id)) {
-    el('meta').textContent = '';
-    el('content').replaceChildren(node('p', '正在加载所选请求…', 'empty'));
-    renderPiBar();
+    // 点击后用列表里已有的摘要先画一屏：详情还在路上时页面已经可读，不是一片空白。
+    renderPending(id);
   }
   if (updateChart) renderChart();
   try {
-    const next = await api<Detail>(`/api/requests/${id}`);
+    const next = await api<Detail>(`/api/requests/${id}`, {
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     if (version !== sequence) return;
     const opened =
       preserveOpen && detail
@@ -1989,14 +2157,42 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       });
     deleteButton.disabled = detail.id !== selected;
   } catch (error) {
-    if (version === sequence) {
+    // 用户已经切走（abort）时不报错，也不用旧失败覆写新选择。
+    if (version === sequence && !isAbort(error)) {
       showError(error);
       if (detail?.id !== id) {
         el('meta').textContent = '';
         el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
       }
     }
+  } finally {
+    if (detailAbort === controller) detailAbort = undefined;
   }
+}
+// 摘要里已有时间、模型和用量：先显示这些，完整上下文到达后再替换。
+function renderPending(id: string) {
+  appendGeneration++;
+  const summary = records.find((item) => item.id === id);
+  el('meta').textContent = summary
+    ? `${new Date(summary.createdAt).toLocaleString()} · ${summary.model ?? '未知模型'}`
+    : '';
+  const content = el('content');
+  const parts: HTMLElement[] = [];
+  if (summary?.firstUser) parts.push(node('p', summary.firstUser, 'pending-preview'));
+  const stats = cacheStats(summary?.usage);
+  if (stats.input !== undefined || stats.output !== undefined || stats.cached !== undefined)
+    parts.push(
+      node(
+        'p',
+        `输入 token：${stats.input ?? '未知'} · 输出 token：${stats.output ?? '未知'} · 缓存命中 token：${stats.cached ?? '未知'}`,
+        'muted pending-usage',
+      ),
+    );
+  parts.push(
+    node('p', summary ? '正在加载完整请求上下文…' : '正在加载所选请求…', 'empty pending-note'),
+  );
+  content.replaceChildren(...parts);
+  renderPiBar();
 }
 async function jumpToChartPoint(item: Summary) {
   mode = 'conversation';
@@ -2008,6 +2204,7 @@ async function jumpToChartPoint(item: Summary) {
     historyJumpLeaf = undefined;
     sequence++;
     selected = null;
+    cancelDetailRequest();
     detail = null;
     deleteButton.disabled = true;
     piDetailKey = '';
@@ -2025,6 +2222,14 @@ async function jumpToChartPoint(item: Summary) {
   }
   const findTarget = () => {
     const content = el('content');
+    // 折叠的轮次只有标题；先展开目标所在的那一组，再找它的消息节点。
+    revealGroups(
+      item.history
+        ? item.id
+        : requestMessageIndex === undefined
+          ? undefined
+          : String(requestMessageIndex),
+    );
     const target = Array.from(content.querySelectorAll<HTMLElement>('.message')).find((message) =>
       item.history
         ? message.dataset.historyEntry === item.id
@@ -2134,6 +2339,7 @@ function renderPiBar() {
       historyJumpLeaf = undefined;
       sequence++;
       selected = null;
+      cancelDetailRequest();
       detail = null;
       deleteButton.disabled = true;
       el('meta').textContent = '';
@@ -2353,6 +2559,7 @@ function piGroup(
   indexes: number[],
   calls: Map<string, string>,
   lastUser: number,
+  sourceIds?: (string | undefined)[],
 ) {
   // 轮次标题也带估算值，与请求视图的轮次块一致；没有估算时传 undefined，不会印出 0。
   return groupBlock(
@@ -2363,30 +2570,101 @@ function piGroup(
     opened,
     (body) => {
       indexes.forEach((index) => {
-        body.append(piMessageView(messages[index] ?? {}, index, calls, index === lastUser));
+        const view = piMessageView(messages[index] ?? {}, index, calls, index === lastUser);
+        const sourceId = sourceIds?.[index];
+        // 图表跳转按来源条目定位：消息和条目 id 一起建，折叠组晚一点构造也不影响。
+        if (sourceId !== undefined) view.dataset.historyEntry = sourceId;
+        body.append(view);
       });
     },
     messageTokens(indexes),
+    (key) => indexes.some((index) => String(index) === key || sourceIds?.[index] === key),
   );
 }
+// 已渲染输入的指纹。轮询每 2 秒调用一次 renderPiHistory，输入没变就直接返回：既不再下载
+// 整份历史，也不推进版本号（推进版本号会打断正在进行的图表跳转）。
 let piDetailKey = '';
-const pendingPiDetails = new Map<string, Promise<PiDetail>>();
-function getPiDetail(path: string): Promise<PiDetail> {
+let piChartKey = '';
+const piDetailCache = new Map<string, { revision: string; detail: PiDetail }>();
+const pendingPiDetails = new Map<
+  string,
+  { revision: string; promise: Promise<PiDetail>; controller?: AbortController }
+>();
+// 每个路径最近一次请求的序号：晚到的旧版本不能覆盖新版本写进缓存的结果。
+const piDetailRequestSeq = new Map<string, number>();
+let piDetailSeq = 0;
+// 汇总行的字段都随新条目变化；用它判断「历史有没有变」，不必比对展开后的整棵投影。
+function piSourceRevision(source: PiSource): string {
+  return [
+    source.id,
+    source.status,
+    source.hidden,
+    source.activeGeneration,
+    source.activeOffset,
+    source.updatedAt,
+    source.replies,
+    source.totalTokens,
+    source.sessionName,
+    source.lastModel,
+  ].join('|');
+}
+// 同一份来源内容只取一次：轮询、切回历史、从请求视图返回都复用已完成的详情。
+function getPiDetail(path: string, revision: string): Promise<PiDetail> {
+  const cached = piDetailCache.get(path);
+  if (cached && cached.revision === revision) return Promise.resolve(cached.detail);
+  // 同一个路径上的在途请求只在输入版本一致时复用：文件刚变过就重新取，别拿旧结果。
   const pending = pendingPiDetails.get(path);
-  if (pending) return pending;
-  const request = api<PiDetail>(path)
-    .then(expandPiDetail)
-    .finally(() => pendingPiDetails.delete(path));
-  pendingPiDetails.set(path, request);
+  if (pending?.revision === revision) return pending.promise;
+  // 同一路径换了版本：旧请求的结果已经没人要，直接取消，别再占着后端一次只跑一个的队列。
+  pending?.controller?.abort();
+  const controller = newAbortController();
+  const seq = ++piDetailSeq;
+  piDetailRequestSeq.set(path, seq);
+  const request = api<PiDetail>(path, { ...(controller ? { signal: controller.signal } : {}) })
+    .then((result) => {
+      const expanded = expandPiDetail(result);
+      if (piDetailRequestSeq.get(path) === seq) {
+        piDetailCache.set(path, { revision, detail: expanded });
+        // 只留最近几个分支：翻历史时不会无限堆积。
+        const oldest = piDetailCache.keys().next().value;
+        if (piDetailCache.size > 6 && oldest !== undefined) piDetailCache.delete(oldest);
+      }
+      return expanded;
+    })
+    .finally(() => {
+      if (pendingPiDetails.get(path)?.promise === request) pendingPiDetails.delete(path);
+    });
+  pendingPiDetails.set(path, { revision, promise: request, ...(controller ? { controller } : {}) });
   return request;
+}
+// 换分支或不再需要这份历史时，把还在排队的详情请求取消掉：后端并发只有 1，旧的重任务会
+// 挡住新的一次点击。同一版本的在途请求不受影响，正在进行的跳转也不会被轮询打断。
+function cancelPiDetails(keepPath?: string): void {
+  for (const [path, entry] of pendingPiDetails) {
+    if (path === keepPath) continue;
+    entry.controller?.abort();
+  }
 }
 // 历史只在没有选中请求时占据上下文区；选中请求时同一块区域显示请求上下文，两者不并排。
 async function renderPiHistory() {
   const content = el('content');
   const source = currentPiSource();
-  const version = ++piDetailSequence;
   if (sessionId === null || !source || source.hidden) return;
-  if (detail === null && currentRecords().length === 0 && !piDetailKey) {
+  const revision = piSourceRevision(source);
+  // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入指纹。
+  const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
+  const key = [revision, peers, piLeaf ?? '', historyViewLeaf ?? '', historyJumpLeaf ?? ''].join(
+    '|',
+  );
+  if (key === piDetailKey) return;
+  // 被后来的渲染取代时把指纹还回去，否则同一份输入再也不会重试（历史点会永远空着）。
+  const abandon = () => {
+    if (piDetailKey === key) piDetailKey = '';
+  };
+  const firstRender = piDetailKey === '';
+  const version = ++piDetailSequence;
+  piDetailKey = key;
+  if (detail === null && currentRecords().length === 0 && firstRender) {
     content.replaceChildren(node('p', '正在加载历史上下文…', 'empty'));
     void api<{
       entries: { id: string; type: string; timestamp: string | null; text: string | null }[];
@@ -2396,7 +2674,7 @@ async function renderPiHistory() {
           version !== piDetailSequence ||
           detail !== null ||
           currentRecords().length ||
-          piDetailKey ||
+          piDetailKey !== key ||
           !Array.isArray(preview.entries) ||
           !preview.entries.length
         )
@@ -2413,10 +2691,16 @@ async function renderPiHistory() {
   }
   const query =
     piLeaf === undefined ? '?compact=1' : `?compact=1&leaf=${encodeURIComponent(piLeaf)}`;
-  const result = await getPiDetail(
-    `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`,
-  ).catch((error): null => {
+  const detailPath = `/api/pi/sessions/${encodeURIComponent(source.id)}${query}`;
+  // 前一次渲染遗留的在途请求已经没用了，先取消，免得占住后端的单并发队列。
+  cancelPiDetails(detailPath);
+  const result = await getPiDetail(detailPath, revision).catch((error): null => {
     if (version !== piDetailSequence) return null;
+    // 被我们自己取消：把指纹还回去，下一次轮询重新拉取，页面不会停在空白。
+    if (isAbort(error)) {
+      abandon();
+      return null;
+    }
     piDetailKey = '';
     piChart = undefined;
     renderChart();
@@ -2430,14 +2714,22 @@ async function renderPiHistory() {
     );
     return null;
   });
-  if (result === null || version !== piDetailSequence) return;
+  if (result === null) return;
+  if (version !== piDetailSequence) {
+    abandon();
+    return;
+  }
   const jumpLeaf = historyJumpLeaf;
   const historical = jumpLeaf
     ? await getPiDetail(
         `/api/pi/sessions/${encodeURIComponent(source.id)}?compact=1&leaf=${encodeURIComponent(jumpLeaf)}`,
+        revision,
       ).catch(() => null)
     : null;
-  if (version !== piDetailSequence || jumpLeaf !== historyJumpLeaf) return;
+  if (version !== piDetailSequence || jumpLeaf !== historyJumpLeaf) {
+    abandon();
+    return;
+  }
   const replies: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
     const entry = object(value);
     const data = object(entry?.data);
@@ -2471,20 +2763,25 @@ async function renderPiHistory() {
       },
     ];
   });
-  const chartKey = JSON.stringify([source.id, replies]);
-  if (chartKey !== JSON.stringify(piChart && [piChart.sourceId, piChart.items])) {
+  // 图表指纹只需每条回复的少量标量：文件原地改写（同一 id、同一条数）也要让图表跟着更新。
+  const chartKey = [
+    revision,
+    source.id,
+    replies.length,
+    ...replies.map((reply) => {
+      const usage = object(reply.usage);
+      return `${reply.id}:${reply.model ?? ''}:${reply.cost?.amount ?? ''}:${usage?.prompt_tokens ?? ''}:${usage?.cached_tokens ?? ''}:${usage?.completion_tokens ?? ''}`;
+    }),
+  ].join('|');
+  if (chartKey !== piChartKey) {
+    piChartKey = chartKey;
     piChart = { sourceId: source.id, items: replies };
     renderChart();
   }
   if (mode === 'raw' || (!historyViewLeaf && (detail !== null || currentRecords().length))) return;
   renderTabs();
-  // 页面每 2 秒轮询一次；内容没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被重置，
-  // 看起来就是页面在跳动。
-  // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入缓存键。
-  const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
-  const key = JSON.stringify([source, peers, piLeaf, result, jumpLeaf, historical]);
-  if (key === piDetailKey) return;
-  piDetailKey = key;
+  // 页面每 2 秒轮询一次；指纹没变就不动 DOM。否则折叠状态、展开的块和滚动位置每轮都会被
+  // 重置，看起来就是页面在跳动。
   // 先在游离节点里搭好再一次性替换：中间没有「内容已清空、新内容还没到」的高度塌陷。
   const build = node('div', undefined, 'pi-build');
   const leaves = Array.isArray(result.leaves) ? result.leaves : [];
@@ -2655,23 +2952,21 @@ async function renderPiHistory() {
   }
   rounds.forEach((indexes, position) => {
     const first = messages[indexes[0] ?? 0] ?? {};
-    const chars = indexes.reduce((total, index) => total + textOf(messages[index] ?? {}).length, 0);
-    const round = piGroup(
-      'block-round',
-      'badge-round',
-      `第 ${position + 1} 轮`,
-      `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
-      position === rounds.length - 1,
-      messages,
-      indexes,
-      calls,
-      lastUser,
+    const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
+    context.append(
+      piGroup(
+        'block-round',
+        'badge-round',
+        `第 ${position + 1} 轮`,
+        `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
+        position === rounds.length - 1,
+        messages,
+        indexes,
+        calls,
+        lastUser,
+        sourceIds,
+      ),
     );
-    round.querySelectorAll<HTMLElement>('.message').forEach((message) => {
-      const sourceId = sourceIds[Number(message.dataset.messageIndex)];
-      if (sourceId !== undefined) message.dataset.historyEntry = sourceId;
-    });
-    context.append(round);
   });
   if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
   build.append(context);
@@ -2679,12 +2974,34 @@ async function renderPiHistory() {
   if (projection?.path?.length)
     build.append(dump('原始历史条目（含未知类型）', projection.path, true));
   // 重建时沿用当前展开的块：数据只是追加了新消息，用户正读的那一轮不应该自己合上。
-  const opened = Array.from(content.querySelectorAll('details'), (item) => item.open);
-  const fresh = Array.from(build.querySelectorAll('details'));
+  // 组按标题（「第 N 轮」「系统指令」）对位：投影整个换掉时，序号对不上也不会把展开状态和
+  // 内容错配到别的轮上，更不会因此把折叠的旧轮次全部构造出来。
+  const previous = Array.from(content.querySelectorAll<HTMLDetailsElement>('details'));
+  const previousGroups = new Map<string, boolean>();
+  for (const item of previous) {
+    if (!groupPopulate.has(item)) continue;
+    const key = groupKeyOf(item);
+    if (key !== undefined) previousGroups.set(key, item.open);
+  }
+  const fresh = Array.from(build.querySelectorAll<HTMLDetailsElement>('details'));
   fresh.forEach((item, index) => {
-    if (opened[index] !== undefined) item.open = opened[index] as boolean;
+    if (groupPopulate.has(item)) {
+      const key = groupKeyOf(item);
+      const wasOpen = key === undefined ? undefined : previousGroups.get(key);
+      if (wasOpen === undefined) return;
+      item.open = wasOpen;
+      if (wasOpen) groupPopulate.get(item)?.();
+      return;
+    }
+    const before = previous[index];
+    if (before === undefined || before.className !== item.className) return;
+    item.open = before.open;
   });
-  content.replaceChildren(...build.children);
+  const generation = ++appendGeneration;
+  const roundsToAppend = Array.from(context.children, (item) => item as HTMLElement);
+  context.replaceChildren();
+  content.replaceChildren(...Array.from(build.children));
+  appendBatched(context, roundsToAppend, generation);
 }
 
 interface ModelUsage {
@@ -2715,6 +3032,8 @@ let homeCostTotals: HomeCostTotal[] | null = null;
 let homeCostError = false;
 let homeCostPending = false;
 let homeCostStale = false;
+let homeCostKey = '';
+let homeCostFetchedAt = 0;
 let homeSnapshotRequested = false;
 let homeSnapshotRevision = 0;
 let piSyncKey = '';
@@ -2790,30 +3109,42 @@ async function refreshPi() {
       })
       .catch(() => {});
   }
+  // 费用汇总要扫全库并重算缓存；每 2 秒跑一次会拖慢所有接口。数据指纹变了才重取，
+  // 另外每 30 秒兜底刷新一次，新记录和迟到的费用最终都会出现。
   if (sessionId === null && !homeCostPending) {
-    homeCostPending = true;
-    void api<HomeCostTotal[]>('/api/cost-totals')
-      .then(
-        (totals) => {
-          const next = Array.isArray(totals) ? totals : null;
-          const changed =
-            homeCostError ||
-            homeCostStale ||
-            JSON.stringify(homeCostTotals) !== JSON.stringify(next);
-          homeCostTotals = next;
-          homeCostError = false;
-          homeCostStale = false;
-          if (changed) renderList();
-        },
-        () => {
-          homeCostError = true;
-          homeCostStale = homeCostTotals !== null;
-          renderList();
-        },
-      )
-      .finally(() => {
-        homeCostPending = false;
-      });
+    const costKey = JSON.stringify([
+      records.map((item) => [item.id, item.cost?.amount ?? null]),
+      piSources.map((item) => [item.id, item.hidden, item.replies ?? 0, item.totalTokens ?? 0]),
+    ]);
+    if (homeCostKey !== costKey || Date.now() - homeCostFetchedAt >= 30000) {
+      homeCostKey = costKey;
+      homeCostFetchedAt = Date.now();
+      homeCostPending = true;
+      void api<HomeCostTotal[]>('/api/cost-totals')
+        .then(
+          (totals) => {
+            const next = Array.isArray(totals) ? totals : null;
+            const changed =
+              homeCostError ||
+              homeCostStale ||
+              JSON.stringify(homeCostTotals) !== JSON.stringify(next);
+            homeCostTotals = next;
+            homeCostError = false;
+            homeCostStale = false;
+            if (changed) renderList();
+          },
+          () => {
+            // 失败后清掉指纹：下一次轮询立刻重试，而不是等 30 秒兜底。
+            homeCostKey = '';
+            homeCostError = true;
+            homeCostStale = homeCostTotals !== null;
+            renderList();
+          },
+        )
+        .finally(() => {
+          homeCostPending = false;
+        });
+    }
   }
   const syncTask = syncRequest.then(
     (status) => {
@@ -3131,6 +3462,7 @@ function renderList() {
     else {
       sequence++;
       selected = null;
+      cancelDetailRequest();
       detail = null;
       deleteButton.disabled = true;
       el('meta').textContent = '';
@@ -3272,7 +3604,6 @@ deleteButton.addEventListener('click', async () => {
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
-let syncStatusPending = false;
 function poll() {
   setTimeout(poll, 2000);
   if (!refreshPending) {
@@ -3309,21 +3640,6 @@ function poll() {
     void refreshPi().finally(() => {
       historyRefreshPending = false;
     });
-  }
-  if (!syncStatusPending) {
-    syncStatusPending = true;
-    void api<PiSyncStatus>('/api/pi/sync')
-      .then((status) => {
-        renderPiSync(status);
-        updatePiSyncError(status);
-      })
-      .catch(() => {
-        syncStatusError = '历史同步状态读取失败。';
-        updatePiSyncError(null);
-      })
-      .finally(() => {
-        syncStatusPending = false;
-      });
   }
 }
 poll();

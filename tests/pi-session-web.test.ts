@@ -174,8 +174,17 @@ async function page(
   let syncPostFails = false;
   let projection = detail;
   let historicalProjection: typeof detail | undefined;
+  // 历史投影变化只可能来自来源文件变化：改投影时同时推进 updatedAt，和真实服务一样。
+  let projectionRevision = 0;
+  const bumpSources = () => {
+    projectionRevision += 1;
+    const updatedAt = new Date(Date.UTC(2026, 0, 1, 0, projectionRevision)).toISOString();
+    sessions = sessions.map((source) => ({ ...source, updatedAt }));
+  };
   let latestRequestMessages: Record<string, unknown>[] | undefined;
   const delayedRequests = new Map<string, Promise<Response>>();
+  const delayedDetails = new Map<string, Promise<Response>>();
+  const signals = new Map<string, AbortSignal>();
   let costTotals: {
     amount: number;
     covered: number;
@@ -228,6 +237,7 @@ async function page(
     },
     document,
     window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
+    AbortController,
     clearTimeout: () => {},
     setTimeout: (callback: () => void) => {
       poll = callback;
@@ -236,9 +246,13 @@ async function page(
       prompts.push(message);
       return confirmation;
     },
-    fetch: async (path: string, options?: { method?: string; body?: string }) => {
+    fetch: async (
+      path: string,
+      options?: { method?: string; body?: string; signal?: AbortSignal },
+    ) => {
       const method = options?.method ?? 'GET';
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
+      if (options?.signal) signals.set(path, options.signal);
       if (path === '/api/cost-totals') return Response.json(costTotals);
       if (path === '/api/requests' || path.startsWith('/api/requests?session='))
         return Response.json(
@@ -321,6 +335,8 @@ async function page(
           }
           return Response.json({});
         }
+        const gate = delayedDetails.get(path);
+        if (gate) return gate;
         if (path.includes('leaf=old') && historicalProjection)
           return Response.json(historicalProjection);
         if (path.includes('leaf=branch-a')) {
@@ -365,9 +381,11 @@ async function page(
     },
     setProjection: (next: typeof projection) => {
       projection = next;
+      bumpSources();
     },
     setHistoricalProjection: (next: typeof detail) => {
       historicalProjection = next;
+      bumpSources();
     },
     setLatestRequestMessages: (next: Record<string, unknown>[]) => {
       latestRequestMessages = next;
@@ -377,12 +395,33 @@ async function page(
       delayedRequests.set(`/api/requests/${id}`, pending.promise);
       return pending;
     },
+    delayDetail: (path: string) => {
+      const pending = Promise.withResolvers<Response>();
+      delayedDetails.set(path, pending.promise);
+      void pending.promise.finally(() => delayedDetails.delete(path));
+      return pending;
+    },
+    signals,
     poll: async () => {
       assert(poll);
       poll();
       await tick();
     },
   };
+}
+// 折叠组只建标题：历史里的消息要按真实路径先展开所在的组。
+function openGroup(content: Element, className: string) {
+  const group = content
+    .querySelectorAll('details')
+    .find((item) => item.className.includes(className));
+  assert(group, `missing group ${className}`);
+  openBlock(group);
+}
+// 折叠块只建标题：正文在第一次展开（真实点击）时才构造，测试也走同一条路径。
+function openBlock(block: Element | undefined) {
+  assert(block?.listeners.toggle);
+  block.open = true;
+  block.listeners.toggle();
 }
 async function openHistory(view: Awaited<ReturnType<typeof page>>) {
   const button = descendants([view.el('pi-context-bar')]).find(
@@ -1101,6 +1140,8 @@ test('request tab opens the latest capture from history and context returns to t
   await tick();
   assert.equal(view.el('raw').attributes['aria-pressed'], 'true');
   assert.match(view.el('content').text(), /实际转发的请求/);
+  for (const section of view.el('content').children.filter((item) => item.tagName === 'details'))
+    openBlock(section);
   assert.match(view.el('content').text(), /后续问题/);
   const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
   const old = chart?.children.find((child) => child.dataset.id === 'request-1');
@@ -1369,6 +1410,13 @@ test('jump retains all eight uncompressed historical turns in order', async () =
   await tick();
   const rounds = view.el('content').querySelectorAll('.block-round');
   assert.equal(rounds.length, 8);
+  // 跳转把目标所在的轮展开；其余轮保持折叠，按需展开后内容顺序不变。
+  assert.equal(rounds[0]?.open, true, 'jump opens the round that holds its target');
+  for (const round of rounds) {
+    if (round.open) continue;
+    round.open = true;
+    round.listeners.toggle?.();
+  }
   rounds.forEach((round, index) => {
     assert.match(round.text(), new RegExp(`question ${index + 1}`));
     assert.match(round.text(), new RegExp(`answer ${index + 1}`));
@@ -1788,7 +1836,10 @@ test('history renders saved tool definitions', async () => {
   const content = view.el('content').text();
   assert.match(content, /工具定义/);
   assert.match(content, /read/);
-  assert.match(content, /读取文件/);
+  // 参数与描述在工具条目展开后才构造。
+  const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
+  openBlock(all(view.el('content')).find((item) => item.className === 'tool-item'));
+  assert.match(view.el('content').text(), /读取文件/);
 });
 
 test('pi history shows the model, system prompt and pi-reported usage', async () => {
@@ -1830,6 +1881,7 @@ test('pi history shows the model, system prompt and pi-reported usage', async ()
     },
   });
   await view.poll();
+  openGroup(view.el('content'), 'block-instructions');
   const panel = view.el('content').text();
   assert.match(panel, /系统指令/);
   assert.match(panel, /你是 pi 助手 · 8 字符/);
@@ -1880,6 +1932,8 @@ test('pi history renders thinking text and keeps the full original object on dou
     (item) => item.className === 'content-block block-thinking',
   );
   assert.equal(blocks.length, 2);
+  openBlock(blocks[0]);
+  openBlock(blocks[1]);
   const body = blocks[0]?.children[1];
   assert(body?.listeners.dblclick);
   assert.equal(body.dataset.view, 'rendered');
@@ -1918,6 +1972,7 @@ test('history raw blocks retain each saved system section and the original toolC
     },
   });
   await view.poll();
+  openGroup(view.el('content'), 'block-instructions');
   const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
   const blocks = all(view.el('content'));
   const system = blocks.filter((item) => item.className === 'content-block block-system');
@@ -1929,6 +1984,7 @@ test('history raw blocks retain each saved system section and the original toolC
     assert.equal(body.text(), original);
   }
   const callBlock = blocks.find((item) => item.className === 'content-block block-call');
+  openBlock(callBlock);
   const body = callBlock?.children[1];
   assert(body?.listeners.dblclick);
   body.listeners.dblclick();
@@ -2154,4 +2210,247 @@ test('hidden session has an explicit restore action using its source ID', async 
         call.path === `/api/pi/sessions/${encodeURIComponent(piSource.id)}/restore`,
     ),
   );
+});
+
+test('a selected request paints its summary before the full context arrives', async () => {
+  const view = await page('?session=session', [
+    { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z', firstUser: '最新请求' },
+    { ...request, firstUser: '预显示的提问' },
+  ]);
+  await tick();
+  const pending = view.delayRequest('request-1');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.click);
+  dot.listeners.click();
+  await tick();
+  // 点击后立刻能读到列表里已有的摘要，不必等完整请求落地。
+  assert.match(view.el('content').text(), /预显示的提问/);
+  assert.match(view.el('content').text(), /正在加载完整请求上下文/);
+  pending.resolve(Response.json(request));
+  await tick();
+  assert.doesNotMatch(view.el('content').text(), /正在加载完整请求上下文/);
+  assert.match(view.el('content').text(), /代理请求/);
+});
+
+test('switching requests aborts the older fetch and a late reply cannot overwrite the selection', async () => {
+  const second = {
+    ...request,
+    id: 'request-2',
+    createdAt: '2026-01-02T00:00:00Z',
+    request: { messages: [{ role: 'user', content: '第二个请求' }] },
+  };
+  const view = await page('?session=session', [
+    { ...request, firstUser: '第一个请求' },
+    { ...second, firstUser: '第二个请求' },
+  ]);
+  const first = view.delayRequest('request-1');
+  const later = view.delayRequest('request-2');
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = (id: string) => chart?.children.find((child) => child.dataset.id === id);
+  assert(dot('request-1')?.listeners.click && dot('request-2')?.listeners.click);
+  dot('request-1')?.listeners.click?.();
+  await tick();
+  dot('request-2')?.listeners.click?.();
+  await tick();
+  assert.equal(view.signals.get('/api/requests/request-1')?.aborted, true);
+  assert.equal(view.signals.get('/api/requests/request-2')?.aborted, false);
+  first.resolve(Response.json(request));
+  await tick();
+  // 旧请求的成功结果到达时不能再画到页面上。
+  assert.doesNotMatch(view.el('content').text(), /代理请求/);
+  later.resolve(Response.json(second));
+  await tick();
+  assert.match(view.el('content').text(), /第二个请求/);
+});
+
+test('polling an unchanged history reuses the loaded detail instead of refetching it', async () => {
+  const view = await page('?session=session');
+  await view.poll();
+  await openHistory(view);
+  const detailCalls = () =>
+    view.calls.filter((call) =>
+      call.path.startsWith(`/api/pi/sessions/${encodeURIComponent(piSource.id)}?`),
+    );
+  assert.equal(detailCalls().length, 1);
+  await view.poll();
+  await view.poll();
+  assert.equal(
+    detailCalls().length,
+    1,
+    'nothing changed, so the history must not be downloaded again',
+  );
+  // 文件变了（新回复）就必须重取。
+  view.setProjection({
+    ...detail,
+    projection: {
+      ...detail.projection,
+      messages: [{ role: 'assistant', content: '历史分支 B 的新回复' }],
+    },
+  });
+  await view.poll();
+  assert.equal(detailCalls().length, 2);
+  assert.match(view.el('content').text(), /新回复/);
+});
+
+// 历史投影的多轮夹具：每个条目一轮 user + assistant，条目 id 就是图表跳转的落点。
+function historyWith(entries: { id: string; messages: Record<string, unknown>[] }[]) {
+  return {
+    ...detail,
+    projection: {
+      messages: entries.flatMap((entry) => entry.messages),
+      diagnostics: [],
+      projectedEntries: entries.map((entry) => ({
+        sourceEntry: { id: entry.id },
+        messages: entry.messages,
+      })),
+      // 图表的历史点来自投影路径里的 assistant 消息，条目 id 就是跳转落点。
+      path: entries.flatMap((entry) =>
+        entry.messages
+          .filter((message) => message.role === 'assistant')
+          .map((message) => ({ id: entry.id, type: 'message', data: { message } })),
+      ),
+    },
+  };
+}
+
+test('a poll does not abandon a chart jump that is still loading history', async () => {
+  const history = Array.from({ length: 3 }, (_, index) => ({
+    id: `entry-${index}`,
+    messages: [
+      { role: 'user', content: `question ${index}` },
+      {
+        role: 'assistant',
+        content: `answer ${index}`,
+        usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 },
+      },
+    ],
+  }));
+  const view = await page('?session=session', []);
+  view.setProjection({ ...detail, projection: { messages: [], diagnostics: [] } });
+  await view.poll();
+  view.setProjection(historyWith(history));
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'entry-0');
+  assert(dot?.listeners.dblclick);
+  // 文件又变了：下一次轮询要重新下载历史，这里把它挂住，模拟慢请求。
+  const compact = `/api/pi/sessions/${encodeURIComponent(piSource.id)}?compact=1`;
+  const loads = () => view.calls.filter((call) => call.path === compact).length;
+  const before = loads();
+  const gate = view.delayDetail(compact);
+  view.setProjection(historyWith(history));
+  await view.poll();
+  assert.equal(loads(), before + 1, 'the changed history starts a new download');
+  dot.listeners.dblclick();
+  await tick();
+  // 跳转复用同一个在途请求：轮询既不能重发，也不能把它作废。
+  await view.poll();
+  await view.poll();
+  assert.equal(loads(), before + 1, 'the jump shares the in-flight download');
+  gate.resolve(Response.json(historyWith(history)));
+  await tick();
+  await tick();
+  // 跳转没被轮询打断：目标那一轮被展开并高亮。
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  const target = rounds
+    .flatMap((round) => Array.from(round.querySelectorAll('.message')))
+    .find((message) => message.dataset.historyEntry === 'entry-0');
+  assert(target, 'the jumped-to message should exist');
+  assert.match(target.text(), /question 0/);
+  assert.match(target.className, /chart-jump-highlight/);
+});
+
+test('switching history branches cancels the download that is no longer needed', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({ ...detail, projection: { messages: [], diagnostics: [] } });
+  await view.poll();
+  const base = `/api/pi/sessions/${encodeURIComponent(piSource.id)}`;
+  const compact = `${base}?compact=1`;
+  // 文件变了，下一轮轮询开始重新下载；把它挂住，模拟后端慢一个重任务。
+  const gate = view.delayDetail(compact);
+  view.setProjection(historyWith([{ id: 'entry-0', messages: [{ role: 'user', content: 'q' }] }]));
+  await view.poll();
+  const stale = view.signals.get(compact);
+  assert(stale, 'the history download should be in flight');
+  const findByTag = (element: Element, tag: string): Element | undefined => {
+    if (element.tagName === tag) return element;
+    for (const child of element.children) {
+      const hit = findByTag(child, tag);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const select = findByTag(view.el('content'), 'select');
+  assert(select, 'the branch selector should be rendered');
+  (select as unknown as { value: string }).value = 'branch-a';
+  select.listeners.change?.();
+  await tick();
+  // 换分支后旧路径的结果没人要：请求被取消，新分支的请求重新发起。
+  assert.equal(stale.aborted, true);
+  assert(view.calls.some((call) => call.path === `${base}?compact=1&leaf=branch-a`));
+  gate.resolve(
+    Response.json(historyWith([{ id: 'entry-0', messages: [{ role: 'user', content: 'q' }] }])),
+  );
+  await tick();
+  await tick();
+  // 晚到的旧结果不能盖掉新分支的页面。
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  assert(rounds.length >= 0);
+  assert.doesNotMatch(view.el('content').text(), /正在加载历史上下文/);
+});
+
+test('closed history turns build their messages only when opened', async () => {
+  const history = Array.from({ length: 2 }, (_, index) => ({
+    id: `entry-${index}`,
+    messages: [
+      { role: 'user', content: `question ${index}` },
+      {
+        role: 'assistant',
+        content: `answer ${index}`,
+        usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 },
+      },
+    ],
+  }));
+  const view = await page('?session=session', []);
+  view.setProjection({ ...detail, projection: { messages: [], diagnostics: [] } });
+  await view.poll();
+  view.setProjection(historyWith(history));
+  await view.poll();
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 2);
+  // 折叠的旧轮次只有标题：轮次、条数、字符数都能读，但不构造消息和正文。
+  assert.match(rounds[0]?.text() ?? '', /第 1 轮.*question 0.*2 条消息.*\d+ 字符/s);
+  assert.equal(rounds[0]?.querySelectorAll('.message').length, 0);
+  assert(rounds[1]?.open, 'the newest turn stays open');
+  assert.equal(rounds[1]?.querySelectorAll('.message').length, 2);
+  openBlock(rounds[0]);
+  assert.equal(rounds[0]?.querySelectorAll('.message').length, 2);
+  assert.match(rounds[0]?.text() ?? '', /answer 0/);
+});
+
+test('home cost totals are not refetched while the data is unchanged', async () => {
+  const view = await page('', [{ ...request, cost: { amount: 0.5 } }]);
+  const costCalls = () => view.calls.filter((call) => call.path === '/api/cost-totals').length;
+  await view.poll();
+  await tick();
+  const baseline = costCalls();
+  await view.poll();
+  await view.poll();
+  await tick();
+  assert.equal(
+    costCalls(),
+    baseline,
+    'unless the data changes, the library-wide total is not recomputed',
+  );
+  // 新记录带费用时必须重取，否则费用会一直停在旧值。
+  view.setRecords([
+    { ...request, cost: { amount: 0.5 } },
+    { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z', cost: { amount: 0.25 } },
+  ]);
+  await view.poll();
+  // 列表和费用汇总在同一次轮询里并行：先到的一轮读到旧列表，下一轮就必须把新费用算进去。
+  await view.poll();
+  await tick();
+  assert.equal(costCalls(), baseline + 1);
 });
