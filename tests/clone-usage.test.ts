@@ -46,3 +46,24 @@ test('missing parents, rewritten records and cycles never cause unproven inherit
   );
   assert.equal(new Set(result.flat().map((r) => r.globalKey)).size, 5);
 });
+
+test('long clone chains finish in linear time', () => {
+  const chain = (length: number) =>
+    Array.from({ length }, (_, index) => ({
+      path: `/chain/${index}`,
+      ...(index ? { parentPath: `/chain/${index - 1}` } : {}),
+      records: [
+        { id: 'shared', contentHash: 'hash' },
+        { id: `own${index}`, contentHash: 'hash' },
+      ],
+    }));
+  const started = performance.now();
+  const result = reconcileClonedHistory(chain(5_000));
+  const elapsed = performance.now() - started;
+  assert.deepEqual(
+    result.at(-1)?.map((row) => row.inherited),
+    [true, false],
+  );
+  // 旧实现每个节点重走整条祖先链，5000 层要 28 秒；线性实现应在秒级以内完成。
+  assert.ok(elapsed < 2_000, `clone chain took ${elapsed.toFixed(0)}ms`);
+});
