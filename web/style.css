@@ -464,6 +464,11 @@ button:disabled {
   stroke-linejoin: round;
   stroke-linecap: round;
 }
+.chart-cache-area {
+  fill: var(--accent);
+  fill-opacity: 0.18;
+  pointer-events: none;
+}
 .chart-line.chart-gap {
   stroke-dasharray: 4 4;
 }

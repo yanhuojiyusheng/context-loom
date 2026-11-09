@@ -1900,13 +1900,29 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
     if (!candidate || candidates.length !== 1 || candidatesFor(candidate, true).length !== 1)
       return record;
     const historyUsage = cacheStats(candidate.usage);
+    const capturedUsage = cacheStats(
+      Object.hasOwn(record, 'usage') ? record.usage : usageById.get(record.id),
+    );
     return {
       ...record,
       historyEntryId: candidate.id,
       ...(historyUsage.input !== undefined ||
       historyUsage.output !== undefined ||
       historyUsage.cached !== undefined
-        ? { usage: candidate.usage }
+        ? {
+            usage: {
+              ...object(candidate.usage),
+              ...(historyUsage.input === undefined && capturedUsage.input !== undefined
+                ? { prompt_tokens: capturedUsage.input }
+                : {}),
+              ...(historyUsage.output === undefined && capturedUsage.output !== undefined
+                ? { completion_tokens: capturedUsage.output }
+                : {}),
+              ...(historyUsage.cached === undefined && capturedUsage.cached !== undefined
+                ? { cached_tokens: capturedUsage.cached }
+                : {}),
+            },
+          }
         : {}),
       ...(candidate.model ? { model: candidate.model } : {}),
       cost: record.cost ?? candidate.cost ?? null,
@@ -1922,9 +1938,18 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
 let chartWindowCount: number | undefined;
 let chartWindowStart = 0;
 let cancelChartDrag: (() => void) | undefined;
+let chartDots: { element: SVGCircleElement; item: Summary; dip: boolean }[] = [];
+function refreshChartDots() {
+  for (const { element, item, dip } of chartDots) {
+    element.setAttribute(
+      'class',
+      `chart-dot${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
+    );
+    element.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
+  }
+}
 function renderChart(retry = true) {
   cancelChartDrag?.();
-  const section = el('cache-chart');
   const actual = currentRecords().reverse();
   const source = currentPiSource();
   const historyItems =
@@ -1934,14 +1959,47 @@ function renderChart(retry = true) {
     cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
   );
   renderOverview(items, stats, false, items, actual.length);
+  chartDots = [];
+  const cacheWidth = renderMetricChart(
+    'cache',
+    items,
+    stats,
+    actual.length,
+    historyItems.length > 0,
+  );
+  const contextWidth = renderMetricChart(
+    'context',
+    items,
+    stats,
+    actual.length,
+    historyItems.length > 0,
+  );
+  if (actual.length) void fillUsage(actual);
+  // Adding either chart can introduce a scrollbar and change the other chart's width.
+  const widthChanged = () =>
+    (cacheWidth > 0 && Math.round(el('cache-chart').clientWidth) !== cacheWidth) ||
+    (contextWidth > 0 && Math.round(el('context-chart').clientWidth) !== contextWidth);
+  if (retry && typeof requestAnimationFrame === 'function' && widthChanged())
+    requestAnimationFrame(() => {
+      if (widthChanged()) renderChart(false);
+    });
+}
+function renderMetricChart(
+  metric: 'cache' | 'context',
+  items: Summary[],
+  stats: CacheStats[],
+  actualCount: number,
+  hasHistory: boolean,
+): number {
+  const section = el(`${metric}-chart`);
+  const title = metric === 'cache' ? '缓存命中率走势' : '上下文大小走势';
   section.replaceChildren(
-    node('h2', `缓存命中率走势 · ${items.length} 条记录（捕获 ${actual.length} 次）`),
+    node('h2', `${title} · ${items.length} 条记录（捕获 ${actualCount} 次）`),
   );
   if (!items.length) {
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
-    return;
+    return 0;
   }
-  void fillUsage(items);
   // The plot fills the column; measuring the real width keeps axis text at its own size.
   const measured = Math.round(section.clientWidth);
   const width = measured > 0 ? measured : chartBox.width;
@@ -1954,12 +2012,31 @@ function renderChart(retry = true) {
   const end = start + count - 1;
   const x = (index: number) =>
     chartBox.left + (count === 1 ? innerWidth / 2 : ((index - start) / (count - 1)) * innerWidth);
-  const y = (percent: number) => chartBox.top + (1 - percent / 100) * innerHeight;
+  const plotted: { item: Summary; index: number; value: number }[] = [];
+  items.forEach((item, index) => {
+    const value = metric === 'cache' ? stats[index]?.rate : stats[index]?.input;
+    if (value !== undefined) plotted.push({ item, index, value });
+  });
+  const firstVisible = plotted.findIndex((point) => point.index >= start);
+  const afterVisible = plotted.findIndex((point) => point.index > end);
+  const first = firstVisible < 0 ? plotted.length : firstVisible;
+  const after = afterVisible < 0 ? plotted.length : afterVisible;
+  const visiblePoints = plotted.slice(first, after);
+  // Keep the neighbouring measurements so a line spanning the viewport stays visible.
+  const linePoints = plotted.slice(Math.max(0, first - 1), Math.min(plotted.length, after + 1));
+  const maxValue =
+    metric === 'cache'
+      ? 100
+      : (visiblePoints.length ? visiblePoints : linePoints).reduce(
+          (maximum, point) => Math.max(maximum, point.value),
+          0,
+        ) || 1;
+  const y = (value: number) => chartBox.top + (1 - value / maxValue) * innerHeight;
   const chart = svg('svg');
   chart.setAttribute('class', 'chart');
   chart.setAttribute('viewBox', `0 0 ${width} ${chartBox.height}`);
   chart.setAttribute('role', 'img');
-  chart.setAttribute('aria-label', `缓存命中率走势，共 ${items.length} 次请求`);
+  chart.setAttribute('aria-label', `${title}，共 ${items.length} 次请求`);
   // An invisible background makes empty plot areas draggable as well as the lines and dots.
   const hit = svg('rect');
   hit.setAttribute('class', 'chart-hit');
@@ -1968,28 +2045,33 @@ function renderChart(retry = true) {
   hit.setAttribute('width', String(innerWidth));
   hit.setAttribute('height', String(innerHeight));
   chart.append(hit);
-  for (const percent of [100, 75, 50, 25, 0]) {
+  const formatTokenAxis = new Intl.NumberFormat('en-US', {
+    notation: 'compact',
+    maximumFractionDigits: 2,
+  });
+  for (const fraction of [1, 0.75, 0.5, 0.25, 0]) {
+    const value = maxValue * fraction;
     const grid = svg('line');
     grid.setAttribute('class', 'chart-grid');
     grid.setAttribute('x1', String(chartBox.left));
     grid.setAttribute('x2', String(width - chartBox.right));
-    grid.setAttribute('y1', String(y(percent)));
-    grid.setAttribute('y2', String(y(percent)));
+    grid.setAttribute('y1', String(y(value)));
+    grid.setAttribute('y2', String(y(value)));
     const label = svg('text');
     label.setAttribute('class', 'chart-axis-label');
     label.setAttribute('x', String(chartBox.left - 8));
-    label.setAttribute('y', String(y(percent) + 4));
+    label.setAttribute('y', String(y(value) + 4));
     label.setAttribute('text-anchor', 'end');
-    label.textContent = `${percent}%`;
+    label.textContent = metric === 'cache' ? `${value}%` : formatTokenAxis.format(value);
     chart.append(grid, label);
   }
-  // Y is the hit rate; the x axis carries request numbers plus the wall clock at both ends.
+  // The x axis carries request numbers plus the wall clock at both ends.
   const yTitle = svg('text');
   yTitle.setAttribute('class', 'chart-axis-label');
   yTitle.setAttribute('x', String(chartBox.left - 8));
   yTitle.setAttribute('y', String(chartBox.top - 10));
   yTitle.setAttribute('text-anchor', 'end');
-  yTitle.textContent = '命中率';
+  yTitle.textContent = metric === 'cache' ? '命中率' : 'token';
   chart.append(yTitle);
   // Thin the tick labels so they stay readable when a session grows long.
   const step = Math.max(1, Math.ceil(count / 12));
@@ -2024,17 +2106,6 @@ function renderChart(retry = true) {
     label.textContent = clock(source.createdAt);
     chart.append(label);
   }
-  const plotted: { item: Summary; index: number; rate: number }[] = [];
-  items.forEach((item, index) => {
-    const rate = stats[index]?.rate;
-    if (rate === undefined) return;
-    plotted.push({ item, index, rate });
-  });
-  const firstVisible = plotted.findIndex((point) => point.index >= start);
-  const afterVisible = plotted.findIndex((point) => point.index > end);
-  const first = firstVisible < 0 ? plotted.length : firstVisible;
-  const after = afterVisible < 0 ? plotted.length : afterVisible;
-  const visiblePoints = plotted.slice(first, after);
   // The 10px minimum leaves enough room to distinguish and double-click neighbouring markers.
   const showDots = visiblePoints.every((point, index) => {
     const previous = visiblePoints[index - 1];
@@ -2043,7 +2114,7 @@ function renderChart(retry = true) {
   if (count < items.length) {
     const defs = svg('defs');
     const clip = svg('clipPath');
-    clip.setAttribute('id', 'cache-chart-plot-clip');
+    clip.setAttribute('id', `${metric}-chart-plot-clip`);
     const rect = svg('rect');
     rect.setAttribute('x', String(chartBox.left));
     rect.setAttribute('y', String(chartBox.top));
@@ -2053,12 +2124,45 @@ function renderChart(retry = true) {
     defs.append(clip);
     chart.append(defs);
   }
-  const clipLine = (line: SVGPolylineElement) => {
-    if (count < items.length) line.setAttribute('clip-path', 'url(#cache-chart-plot-clip)');
+  const clipLine = (line: SVGElement) => {
+    if (count < items.length) line.setAttribute('clip-path', `url(#${metric}-chart-plot-clip)`);
   };
-  // Keep the neighbouring measurements so a line spanning the viewport stays visible.
+  // Cached tokens are a measured part of the input; shade each unbroken run at the same scale.
+  if (metric === 'context') {
+    let cachedRun: { index: number; value: number }[] = [];
+    const flushCached = () => {
+      const first = cachedRun[0];
+      const last = cachedRun[cachedRun.length - 1];
+      if (cachedRun.length > 1 && first !== undefined && last !== undefined) {
+        const area = svg('path');
+        area.setAttribute('class', 'chart-cache-area');
+        area.setAttribute(
+          'd',
+          `M${x(first.index)},${y(first.value)} ${cachedRun
+            .slice(1)
+            .map((point) => `L${x(point.index)},${y(point.value)}`)
+            .join(' ')} L${x(last.index)},${y(0)} L${x(first.index)},${y(0)} Z`,
+        );
+        clipLine(area);
+        chart.append(area);
+      }
+      cachedRun = [];
+    };
+    linePoints.forEach((point, order) => {
+      const previous = linePoints[order - 1];
+      const cached = stats[point.index]?.cached;
+      // A count above the input is inconsistent, not a full cache hit.
+      const share = cached !== undefined && cached <= point.value ? cached : undefined;
+      if (share === undefined) {
+        flushCached();
+        return;
+      }
+      if (previous !== undefined && point.index !== previous.index + 1) flushCached();
+      cachedRun.push({ index: point.index, value: share });
+    });
+    flushCached();
+  }
   // Missing measurements are bridged with a dashed line, without adding estimated points.
-  const linePoints = plotted.slice(Math.max(0, first - 1), Math.min(plotted.length, after + 1));
   let run: string[] = [];
   const flush = () => {
     if (run.length > 1) {
@@ -2078,35 +2182,25 @@ function renderChart(retry = true) {
       bridge.setAttribute('class', 'chart-line chart-gap');
       bridge.setAttribute(
         'points',
-        `${x(previous.index)},${y(previous.rate)} ${x(point.index)},${y(point.rate)}`,
+        `${x(previous.index)},${y(previous.value)} ${x(point.index)},${y(point.value)}`,
       );
       clipLine(bridge);
       chart.append(bridge);
     }
-    run.push(`${x(point.index)},${y(point.rate)}`);
+    run.push(`${x(point.index)},${y(point.value)}`);
   });
   flush();
-  // A drop of 5 points or more against the previous measured request is a dip worth pointing at.
-  const chartDots: { element: SVGCircleElement; item: Summary; dip: boolean }[] = [];
-  const refreshDots = () => {
-    for (const { element, item, dip } of chartDots) {
-      element.setAttribute(
-        'class',
-        `chart-dot${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
-      );
-      element.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
-    }
-  };
+  // A cache drop of 5 points or more is marked against the previous measured request.
   plotted.forEach((point, order) => {
     if (!showDots || point.index < start || point.index > end) return;
     const previous = plotted[order - 1];
-    const dip = previous !== undefined && point.rate <= previous.rate - 5;
+    const dip = metric === 'cache' && previous !== undefined && point.value <= previous.value - 5;
     if (dip) {
       const drop = svg('line');
       drop.setAttribute('class', 'chart-drop');
       drop.setAttribute('x1', String(x(point.index)));
       drop.setAttribute('x2', String(x(point.index)));
-      drop.setAttribute('y1', String(y(point.rate)));
+      drop.setAttribute('y1', String(y(point.value)));
       drop.setAttribute('y2', String(y(0)));
       chart.append(drop);
     }
@@ -2116,18 +2210,23 @@ function renderChart(retry = true) {
       `chart-dot${dip ? ' dip' : ''}${point.item.id === selected ? ' selected' : ''}${point.item.complete ? '' : ' incomplete'}`,
     );
     dot.setAttribute('cx', String(x(point.index)));
-    dot.setAttribute('cy', String(y(point.rate)));
+    dot.setAttribute('cy', String(y(point.value)));
     dot.setAttribute('r', point.item.id === selected ? '5' : dip ? '3.5' : '2.5');
     dot.dataset.id = point.item.id;
     if (!point.item.history) dot.setAttribute('tabindex', '0');
     const title = svg('title');
-    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''} · 命中率 ${point.rate.toFixed(1)}% · 输入 ${stats[point.index]?.input ?? '未知'} · 缓存 ${stats[point.index]?.cached ?? '未知'}`;
+    const pointStats = stats[point.index];
+    const cachedShare =
+      metric === 'context' && pointStats?.rate !== undefined
+        ? ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`
+        : '';
+    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${pointStats?.input ?? '未知'} · 缓存 ${pointStats?.cached ?? '未知'}${cachedShare}`;
     dot.append(title);
     chartDots.push({ element: dot, item: point.item, dip });
     if (!point.item.history) {
       dot.addEventListener('click', () => {
         void select(point.item.id, false);
-        refreshDots();
+        refreshChartDots();
       });
       dot.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -2192,38 +2291,34 @@ function renderChart(retry = true) {
   });
   if (count < items.length) {
     const status = node('div', undefined, 'chart-status');
-    const reset = node('button', '回到原始');
-    reset.type = 'button';
-    reset.addEventListener('click', () => {
-      chartWindowCount = undefined;
-      chartWindowStart = 0;
-      renderChart();
-    });
-    status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`), reset);
+    status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`));
+    if (metric === 'cache') {
+      const reset = node('button', '回到原始');
+      reset.type = 'button';
+      reset.addEventListener('click', () => {
+        chartWindowCount = undefined;
+        chartWindowStart = 0;
+        renderChart();
+      });
+      status.append(reset);
+    }
     section.append(status);
   }
   section.append(
     chart,
     node(
       'p',
-      `${showDots ? '' : '数据密集，圆点和掉点标记已隐藏；继续放大可查看。'}按住鼠标拖动图表可放大选中范围。${
-        historyItems.length
-          ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
-          : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
-      }`,
+      metric === 'cache'
+        ? `${showDots ? '' : '数据密集，圆点和掉点标记已隐藏；继续放大可查看。'}按住鼠标拖动图表可放大选中范围。${
+            hasHistory
+              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
+              : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
+          }`
+        : `${visiblePoints.length ? '' : '当前范围没有输入 token 数据。'}${showDots ? '' : '数据密集，圆点已隐藏；继续放大可查看。'}每点为该次请求的输入 token（含缓存，不含输出）；浅色填充为其中缓存命中的部分，按同一纵轴比例绘制；虚线表示中间缺少数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。`,
       'muted chart-hint',
     ),
   );
-  // The first measurement runs before the page grows a scrollbar; re-measure once it settles.
-  if (
-    retry &&
-    measured > 0 &&
-    typeof requestAnimationFrame === 'function' &&
-    Math.round(section.clientWidth) !== width
-  )
-    requestAnimationFrame(() => {
-      if (Math.round(section.clientWidth) !== width) renderChart(false);
-    });
+  return measured;
 }
 // Keep the plot as wide as its column when the window is resized; one frame of drag = one redraw.
 if (typeof window !== 'undefined') {

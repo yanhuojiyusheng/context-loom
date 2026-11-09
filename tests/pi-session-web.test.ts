@@ -1888,9 +1888,10 @@ async function denseChartPage(records: { id: string }[]) {
 }
 
 type ChartPage = Awaited<ReturnType<typeof page>>;
-function chart(view: ChartPage): Element {
-  const result = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
-  assert(result);
+type ChartId = 'cache-chart' | 'context-chart';
+function chart(view: ChartPage, id: ChartId = 'cache-chart'): Element {
+  const result = view.el(id).children.find((child) => child.tagName === 'svg');
+  assert(result, `missing ${id} plot`);
   return result;
 }
 function chartButtons(view: ChartPage): Element[] {
@@ -1901,11 +1902,26 @@ function chartX(graph: Element, index: number, count: number): number {
   const rect = graph.getBoundingClientRect();
   return rect.left + ((46 + (index / (count - 1)) * (width - 60)) / width) * rect.width;
 }
+function chartYScale(graph: Element, max: number): (value: number) => number {
+  const grid = graph.children.filter((child) => child.attributes.class === 'chart-grid');
+  const top = Number(grid[0]?.attributes.y1);
+  const bottom = Number(grid[grid.length - 1]?.attributes.y1);
+  return (value) => bottom - (value / max) * (bottom - top);
+}
+function chartAreas(graph: Element): Element[] {
+  return graph.children.filter((child) => child.attributes.class === 'chart-cache-area');
+}
 function mouse(clientX: number, button = 0): TestMouseEvent {
   return { clientX, button, preventDefault: () => {} };
 }
-function dragChart(view: ChartPage, from: number, to: number, count: number): void {
-  const graph = chart(view);
+function dragChart(
+  view: ChartPage,
+  from: number,
+  to: number,
+  count: number,
+  id: ChartId = 'cache-chart',
+): void {
+  const graph = chart(view, id);
   assert(graph.listeners.mousedown, 'dragging starts on the chart');
   graph.listeners.mousedown(mouse(chartX(graph, from, count)));
   view.dispatchDocument('mousemove', mouse(chartX(graph, (from + to) / 2, count)));
@@ -1923,6 +1939,246 @@ function resetChart(view: ChartPage): void {
   assert(buttons[0]?.listeners.click);
   buttons[0].listeners.click();
 }
+
+test('context size chart plots measured input, including zero, and leaves missing values unknown', async () => {
+  assert(html.indexOf('id="cache-chart"') < html.indexOf('id="context-chart"'));
+  const usage = [
+    { prompt_tokens: 0 },
+    { prompt_tokens: 100 },
+    null,
+    { prompt_tokens: 200, cached_tokens: 0 },
+    { prompt_tokens: -1 },
+  ];
+  const records = denseChartRecords(5).map((record) => ({
+    ...record,
+    usage: usage[Number(record.id.split('-')[1])],
+  }));
+  const view = await denseChartPage(records);
+  const graph = chart(view, 'context-chart');
+  assert.match(view.el('context-chart').text(), /上下文大小/);
+  assert.match(view.el('context-chart').text(), /输入 token/);
+  assert.equal(dots(graph), 3);
+  assert.equal(dots(chart(view)), 1, 'input can be known even when cache data is missing');
+  const points = ['zoom-0', 'zoom-1', 'zoom-3'].map((id) =>
+    graph.children.find((child) => child.dataset.id === id),
+  );
+  assert(points.every(Boolean));
+  const [zero, middle, largest] = points.map((point) => Number(point?.attributes.cy));
+  assert(zero !== undefined && middle !== undefined && largest !== undefined);
+  assert(zero > middle && middle > largest);
+  assert.equal(middle, (zero + largest) / 2, 'the vertical position reflects input tokens');
+  assert.match(points[0]?.text() ?? '', /输入 0/);
+  assert.match(points[2]?.text() ?? '', /输入 200/);
+  assert(
+    graph.children.some((child) => child.attributes.class === 'chart-line chart-gap'),
+    'a missing input is bridged by a dashed line without inventing a measurement',
+  );
+});
+
+test('context size chart shades cached tokens at their share of the input', async () => {
+  const usage = [
+    { prompt_tokens: 100, cached_tokens: 25 },
+    { prompt_tokens: 200, cached_tokens: 150 },
+    { prompt_tokens: 300, cached_tokens: 0 },
+  ];
+  const records = denseChartRecords(3).map((record) => ({
+    ...record,
+    usage: usage[Number(record.id.split('-')[1])],
+  }));
+  const view = await denseChartPage(records);
+  const graph = chart(view, 'context-chart');
+  const areas = chartAreas(graph);
+  assert.equal(areas.length, 1);
+  const scale = chartYScale(graph, 300);
+  const numbers = (areas[0]?.attributes.d ?? '').match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  assert(numbers.length >= 6);
+  const [firstY, secondY, thirdY] = [numbers[1], numbers[3], numbers[5]];
+  assert(firstY !== undefined && secondY !== undefined && thirdY !== undefined);
+  assert(Math.abs(firstY - scale(25)) < 0.01);
+  assert(Math.abs(secondY - scale(150)) < 0.01);
+  assert(Math.abs(thirdY - scale(0)) < 0.01);
+  assert.equal(chartAreas(chart(view)).length, 0, 'only the context chart has a cached share');
+  const second = graph.children.find((child) => child.dataset.id === 'zoom-1');
+  assert.match(second?.text() ?? '', /缓存占比 75\.0%/);
+});
+
+test('context size chart leaves missing and inconsistent cache counts unpainted', async () => {
+  const usage = [
+    { prompt_tokens: 100, cached_tokens: 20 },
+    { prompt_tokens: 200, cached_tokens: 100 },
+    { prompt_tokens: 300 },
+    { prompt_tokens: 400, cached_tokens: 150 },
+    { prompt_tokens: 500, cached_tokens: 250 },
+    { prompt_tokens: 50, cached_tokens: 80 },
+  ];
+  const records = denseChartRecords(6).map((record) => ({
+    ...record,
+    usage: usage[Number(record.id.split('-')[1])],
+  }));
+  const view = await denseChartPage(records);
+  const graph = chart(view, 'context-chart');
+  const areas = chartAreas(graph);
+  assert.equal(areas.length, 2, 'a missing count breaks the filled band instead of drawing zero');
+  const scale = chartYScale(graph, 500);
+  const first = (areas[0]?.attributes.d ?? '').match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  const second = (areas[1]?.attributes.d ?? '').match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  const firstY = first[1];
+  const secondY = second[1];
+  assert(firstY !== undefined && secondY !== undefined);
+  assert(Math.abs(firstY - scale(20)) < 0.01);
+  assert(Math.abs(secondY - scale(150)) < 0.01);
+  assert.equal(second.length, 8, 'the cached count above the input is not painted');
+});
+
+test('context size chart includes pi cached input and preserves incomplete usage as unknown', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'complete',
+          type: 'message',
+          data: {
+            message: { role: 'assistant', usage: { input: 10, cacheRead: 90, cacheWrite: 5 } },
+          },
+        },
+        {
+          id: 'partial',
+          type: 'message',
+          data: { message: { role: 'assistant', usage: { input: 30, cacheRead: 10 } } },
+        },
+        {
+          id: 'zero',
+          type: 'message',
+          data: {
+            message: { role: 'assistant', usage: { input: 0, cacheRead: 0, cacheWrite: 0 } },
+          },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  const graph = chart(view, 'context-chart');
+  assert.equal(dots(graph), 2);
+  assert.match(
+    graph.children.find((child) => child.dataset.id === 'complete')?.text() ?? '',
+    /输入 105/,
+  );
+  assert.match(graph.children.find((child) => child.dataset.id === 'zero')?.text() ?? '', /输入 0/);
+  assert(!graph.children.some((child) => child.dataset.id === 'partial'));
+});
+
+test('context size chart keeps captured input when matched pi usage is incomplete', async () => {
+  const view = await page('?session=session', [
+    { ...request, responseId: 'same', usage: { prompt_tokens: 120, cached_tokens: 90 } },
+  ]);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [],
+      diagnostics: [],
+      path: [
+        {
+          id: 'history',
+          type: 'message',
+          data: {
+            message: {
+              role: 'assistant',
+              responseId: 'same',
+              usage: { input: 20, cacheRead: 50, output: 10 },
+            },
+          },
+        },
+      ],
+    },
+  });
+  await view.poll();
+  const graph = chart(view, 'context-chart');
+  assert.equal(dots(graph), 1);
+  assert.match(
+    graph.children.find((child) => child.dataset.id === 'request-1')?.text() ?? '',
+    /输入 120/,
+  );
+});
+
+test('context size chart shares brush zoom, reset and point selection with the cache chart', async () => {
+  const view = await denseChartPage(denseChartRecords(256));
+  assert.equal(dots(chart(view, 'context-chart')), 0);
+  dragChart(view, 96, 159, 256, 'context-chart');
+  assert.equal(dots(chart(view)), 64);
+  assert.equal(dots(chart(view, 'context-chart')), 64);
+  assert.match(view.el('cache-chart').text(), /97.*160/);
+  assert.match(view.el('context-chart').text(), /97.*160/);
+  const shaded = chartAreas(chart(view, 'context-chart'));
+  assert(shaded.length, 'the cached share survives zooming');
+  assert.match(shaded[0]?.attributes['clip-path'] ?? '', /url\(#context-chart-plot-clip\)/);
+  dragChart(view, 30, 10, 64);
+  assert.equal(dots(chart(view, 'context-chart')), 21);
+  assert.match(view.el('context-chart').text(), /107.*127/);
+  const cache = chart(view);
+  const context = chart(view, 'context-chart');
+  const cachePoint = cache.children.find((child) => child.dataset.id === 'zoom-106');
+  const contextPoint = context.children.find((child) => child.dataset.id === 'zoom-106');
+  assert(cachePoint && contextPoint?.listeners.click && contextPoint.listeners.dblclick);
+  contextPoint.listeners.click();
+  await tick();
+  assert.equal(chart(view), cache, 'a click preserves both double-click targets');
+  assert.equal(chart(view, 'context-chart'), context);
+  assert.match(cachePoint.attributes.class ?? '', /selected/);
+  assert.match(contextPoint.attributes.class ?? '', /selected/);
+  contextPoint.listeners.dblclick();
+  await tick();
+  assert.match(view.el('content').text(), /缩放请求 106/);
+  assert(
+    view
+      .el('content')
+      .querySelectorAll('.message')
+      .some((item) => item.scrolled),
+  );
+  assert.equal(
+    descendants([view.el('context-chart')]).filter((item) => item.tagName === 'button').length,
+    0,
+  );
+  resetChart(view);
+  assert.equal(dots(chart(view)), 0);
+  assert.equal(dots(chart(view, 'context-chart')), 0);
+});
+
+test('both charts remeasure when the second chart changes the available width', async () => {
+  const records = denseChartRecords(25);
+  const responses = Object.fromEntries(
+    records.map((record) => [`/api/requests/${record.id}`, record]),
+  );
+  const frames: (() => void)[] = [];
+  const view = await page('?session=session', records, undefined, [piSource], responses, frames);
+  while (frames.length) {
+    frames.shift()?.();
+    await tick();
+  }
+  const cache = view.el('cache-chart');
+  const context = view.el('context-chart');
+  let contextRendered = false;
+  Object.defineProperty(cache, 'clientWidth', {
+    get: () => (contextRendered ? 600 : 800),
+  });
+  context.clientWidth = 600;
+  const replaceContext = context.replaceChildren.bind(context);
+  context.replaceChildren = (...children) => {
+    contextRendered = true;
+    replaceContext(...children);
+  };
+  view.resize();
+  assert(frames.length);
+  frames.shift()?.();
+  assert.equal(chart(view).attributes.viewBox?.split(' ')[2], '800');
+  assert(frames.length, 'the first chart must be remeasured after both charts render');
+  frames.shift()?.();
+  assert.equal(chart(view).attributes.viewBox?.split(' ')[2], '600');
+  assert.equal(chart(view, 'context-chart').attributes.viewBox?.split(' ')[2], '600');
+});
 
 test('dragging a dense chart zooms the selection and keeps double click working', async () => {
   const records = denseChartRecords(256);
@@ -2028,6 +2284,19 @@ test('zoomed historical points still locate the corresponding pi message', async
     .find((message) => message.dataset.historyEntry === 'history-100');
   assert(target?.scrolled);
   assert.match(target.text(), /历史问题 100/);
+
+  const contextDot = chart(view, 'context-chart').children.find(
+    (child) => child.dataset.id === 'history-101',
+  );
+  assert(contextDot?.listeners.dblclick);
+  contextDot.listeners.dblclick();
+  await tick();
+  const contextTarget = view
+    .el('content')
+    .querySelectorAll('.message')
+    .find((message) => message.dataset.historyEntry === 'history-101');
+  assert(contextTarget?.scrolled);
+  assert.match(contextTarget.text(), /历史问题 101/);
 });
 
 test('marker density adapts when the chart column is resized', async () => {
