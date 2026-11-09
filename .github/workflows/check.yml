@@ -20,6 +20,9 @@ jobs:
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm test
+      # 覆盖率只观察、不设门槛；worker 线程里的代码可能不计入，数字仅用于发现明显盲区。
+      - run: pnpm test:coverage
+        if: matrix.os == 'ubuntu-latest'
 
   arm:
     # Linux ARM64 catches 32/64-bit assumptions in the SQLite and hashing paths.
