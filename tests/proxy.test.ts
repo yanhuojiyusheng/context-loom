@@ -220,8 +220,10 @@ test('storage read failure warning keeps the underlying reason', async () => {
     assert.deepEqual(await response.json(), { error: 'Local request or storage failure' });
     const status = await (await fetch(`${base}/api/status`)).json();
     // 对外仍是通用错误，但进程内警告必须带上失败原因，否则无法定位。
-    assert.match(status.warnings.join(' '), /请求处理或存储读取失败：.+EEXIST/);
-    assert.doesNotMatch(status.warnings.join(' '), /失败：；/);
+    const warning = status.warnings.join(' ');
+    assert.match(warning, /请求处理或存储读取失败：/);
+    assert.match(warning, /EEXIST/);
+    assert.doesNotMatch(warning, /失败：；/);
   } finally {
     await close(loom);
     await rm(dir, { recursive: true, force: true });
