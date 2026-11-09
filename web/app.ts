@@ -962,6 +962,21 @@ function groupBlock(
     groupCovers.set(box, covers);
     groupPopulate.set(box, populate);
   }
+  if (boxClass === 'block-round') {
+    box.addEventListener('dblclick', (event) => {
+      const target = event.target as Element | null;
+      const classes = target?.className?.split(' ') ?? [];
+      // Blank padding lives on the group, its header row and the message article. Text and
+      // rendered content still keep their own double-click actions, such as the raw view.
+      if (
+        !box.open ||
+        (target !== box && target !== summary && target !== body && !classes.includes('message'))
+      )
+        return;
+      event.preventDefault();
+      box.open = false;
+    });
+  }
   box.append(summary, body);
   return box;
 }

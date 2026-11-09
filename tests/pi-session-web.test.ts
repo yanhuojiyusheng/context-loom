@@ -10,6 +10,7 @@ import { runInNewContext } from 'node:vm';
 interface TestMouseEvent {
   clientX: number;
   button: number;
+  target?: unknown;
   preventDefault(): void;
 }
 class Element {
@@ -1228,6 +1229,30 @@ test('following a new request retains the open state of existing content', async
   view.setRecords([{ ...request, id: 'request-2' }, request]);
   await view.poll();
   assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, false);
+});
+
+test('double clicking blank space in a round collapses it', async () => {
+  const view = await page('?session=session');
+  const round = view.el('content').querySelectorAll('.block-round')[0];
+  assert(round);
+  round.open = true;
+  const list = round.children.find((child) => child.className === 'fold-list');
+  assert(list);
+  assert(round.listeners.dblclick);
+  round.listeners.dblclick({ target: list, clientX: 0, button: 0, preventDefault() {} });
+  assert.equal(round.open, false);
+
+  round.open = true;
+  const message = list.children.find((child) => child.className.split(' ').includes('message'));
+  assert(message);
+  round.listeners.dblclick({ target: message, clientX: 0, button: 0, preventDefault() {} });
+  assert.equal(round.open, false);
+
+  round.open = true;
+  const heading = message.children.find((child) => child.tagName === 'h3');
+  assert(heading);
+  round.listeners.dblclick({ target: heading, clientX: 0, button: 0, preventDefault() {} });
+  assert.equal(round.open, true);
 });
 
 test('opening a sourced session shows the latest forwarded context including ACP markers', async () => {
