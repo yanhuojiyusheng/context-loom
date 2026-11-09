@@ -173,7 +173,7 @@ export function createLoomServer({
       ? { state: 'interrupted', error: '响应记录尚未写入或已缺失' }
       : { state, error };
   const load = async (id: string) => {
-    const row = await storage.get(id);
+    const row = await storage.getDetail(id);
     if (!row) return undefined;
     const response = object(row.response);
     const restored = restoreReasoning(response.messages, response.raw);
@@ -690,29 +690,41 @@ export function createLoomServer({
             return;
           }
           const previousId = await storage.previousRecordId(id);
-          const previous = previousId ? await load(previousId) : undefined;
           // A completion changes stored state in the same transaction as the response. Key
-          // estimates on those loaded states, including the predecessor used for token deltas.
-          const key = [id, record.state, previousId ?? '', previous?.state ?? ''].join('|');
-          const estimate = details.recordDetail(key, {
-            record: {
-              sessionId: record.sessionId,
-              request: record.request,
-              forwardedRequest: record.forwardedRequest,
-              response: record.response,
-            },
-            previous: previous
-              ? {
-                  sessionId: previous.sessionId,
-                  request: previous.request,
-                  forwardedRequest: previous.forwardedRequest,
-                  response: previous.response,
-                }
-              : undefined,
+          // estimates on those stored states, including the predecessor used for token deltas;
+          // only the status is read here, so a cache hit never loads the previous record.
+          const previousStatus = previousId ? await storage.recordStatus(previousId) : undefined;
+          const key = [id, record.state, previousId ?? '', previousStatus ?? ''].join('|');
+          const estimate = details.recordDetail(key, async () => {
+            const previous = previousId ? await load(previousId) : undefined;
+            return {
+              record: {
+                sessionId: record.sessionId,
+                request: record.request,
+                forwardedRequest: record.forwardedRequest,
+                response: record.response,
+              },
+              previous: previous
+                ? {
+                    sessionId: previous.sessionId,
+                    request: previous.request,
+                    forwardedRequest: previous.forwardedRequest,
+                    response: previous.response,
+                  }
+                : undefined,
+            };
           });
           res.once('close', estimate.cancel);
-          const estimated = await estimate.promise;
-          res.off('close', estimate.cancel);
+          let estimated: Awaited<typeof estimate.promise>;
+          try {
+            estimated = await estimate.promise;
+          } catch (error) {
+            // The browser went away (or the estimate was dropped because nobody waits for it).
+            if (res.destroyed || isDetailCancelled(error)) return;
+            throw error;
+          } finally {
+            res.off('close', estimate.cancel);
+          }
           json(res, 200, {
             ...record,
             tokens: estimated.tokens,

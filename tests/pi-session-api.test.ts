@@ -583,6 +583,68 @@ test('paged session lists report hidden and conflict state per session', async (
   });
 });
 
+test('detail estimates reuse the cache instead of reloading the previous record', async () => {
+  await fixture(async ({ base, storage }) => {
+    const request = { model: 'test', messages: [{ role: 'user', content: 'hello' }] };
+    const response = {
+      complete: true,
+      messages: [],
+      usage: { prompt_tokens: 10, completion_tokens: 1 },
+    };
+    const summary = { complete: true, usage: { prompt_tokens: 10, completion_tokens: 1 } };
+    await storage.create({
+      id: '11111111-1111-1111-1111-111111111111',
+      sessionId: 'session',
+      createdAt: '2026-01-01T00:00:00Z',
+      request,
+      summary: {},
+    });
+    await storage.complete('11111111-1111-1111-1111-111111111111', {
+      status: 'complete',
+      response,
+      rawResponse: '',
+      summary,
+    });
+    await storage.create({
+      id: '22222222-2222-2222-2222-222222222222',
+      sessionId: 'session',
+      createdAt: '2026-01-01T00:00:01Z',
+      request,
+      summary: {},
+    });
+    await storage.complete('22222222-2222-2222-2222-222222222222', {
+      status: 'complete',
+      response,
+      rawResponse: '',
+      summary,
+    });
+    const loaded: string[] = [];
+    const original = storage.getDetail.bind(storage);
+    storage.getDetail = (id: string) => {
+      loaded.push(id);
+      return original(id);
+    };
+    assert.equal(
+      (await json(base, '/api/requests/22222222-2222-2222-2222-222222222222')).status,
+      200,
+    );
+    assert.deepEqual(loaded, [
+      '22222222-2222-2222-2222-222222222222',
+      '11111111-1111-1111-1111-111111111111',
+    ]);
+    // 估算命中缓存后只为当前记录读一次，不再重读前序记录。
+    assert.equal(
+      (await json(base, '/api/requests/22222222-2222-2222-2222-222222222222')).status,
+      200,
+    );
+    assert.deepEqual(loaded, [
+      '22222222-2222-2222-2222-222222222222',
+      '11111111-1111-1111-1111-111111111111',
+      '22222222-2222-2222-2222-222222222222',
+    ]);
+  });
+});
+
 test('cost totals API reads persistent per-session totals', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await storage.putPiSource({

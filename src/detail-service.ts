@@ -287,8 +287,9 @@ export class DetailService {
     }
   }
 
-  /** Token estimates for one captured request and its predecessor, keyed by content version. */
-  recordDetail(key: string, job: RecordDetailJob) {
+  /** Token estimates for one captured request and its predecessor, keyed by content version.
+   * `load` runs only on a cache miss, so a warm entry never re-reads the previous record. */
+  recordDetail(key: string, load: () => Promise<RecordDetailJob>) {
     const cached = this.recordCache.get(key);
     if (cached) {
       this.recordCache.delete(key);
@@ -296,19 +297,32 @@ export class DetailService {
       return { promise: Promise.resolve(cached), cancel() {} };
     }
     return this.share(key, this.recordShared, () => {
-      const submitted = this.submit<RecordDetailResult>(
-        (id) => ({ id, kind: 'record', ...job }),
-        false,
-      );
-      const promise = submitted.promise.then((result) => {
+      let cancelJob = () => {};
+      let abandoned = false;
+      const promise = (async () => {
+        const job = await load();
+        // The browser stopped waiting while storage was being read; skip the worker job.
+        if (abandoned) throw new Error(cancelled);
+        const submitted = this.submit<RecordDetailResult>(
+          (id) => ({ id, kind: 'record', ...job }),
+          false,
+        );
+        cancelJob = submitted.cancel;
+        const result = await submitted.promise;
         if (this.recordCache.size >= maxRecordCacheEntries) {
           const oldest = this.recordCache.keys().next();
           if (!oldest.done) this.recordCache.delete(oldest.value);
         }
         this.recordCache.set(key, result);
         return result;
-      });
-      return { promise, cancel: submitted.cancel };
+      })();
+      return {
+        promise,
+        cancel: () => {
+          abandoned = true;
+          cancelJob();
+        },
+      };
     });
   }
 

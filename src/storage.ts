@@ -645,6 +645,27 @@ export class Storage {
     };
   }
 
+  /** Like get(), but skips the inflated raw response that only the raw view needs. */
+  getDetail(id: string) {
+    const row = this.db
+      .prepare(`SELECT id, session_id, branch_id, created_at, status, error, summary, request,
+        forwarded_request, response FROM records WHERE id = ?`)
+      .get(id);
+    if (!row) return undefined;
+    return {
+      ...this.summary(row),
+      request: this.restore(String(row.request)),
+      forwardedRequest: this.restore(String(row.forwarded_request)),
+      response: row.response === null ? null : (JSON.parse(String(row.response)) as unknown),
+    };
+  }
+
+  /** Status only: detail caching needs the stored state without loading the record. */
+  recordStatus(id: string): string | undefined {
+    const row = this.db.prepare('SELECT status FROM records WHERE id = ?').get(id);
+    return row ? String(row.status) : undefined;
+  }
+
   delete(id: string): boolean {
     return this.transaction(() => {
       const units = this.db.prepare('SELECT unit_id FROM refs WHERE record_id = ?').all(id);

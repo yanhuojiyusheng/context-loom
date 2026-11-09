@@ -129,6 +129,12 @@ export class AsyncStorage {
   get(id: string): Promise<ReturnType<Storage['get']>> {
     return this.call('get', [id], 'interactive');
   }
+  getDetail(id: string): Promise<ReturnType<Storage['getDetail']>> {
+    return this.call('getDetail', [id], 'interactive');
+  }
+  recordStatus(id: string): Promise<ReturnType<Storage['recordStatus']>> {
+    return this.call('recordStatus', [id], 'interactive');
+  }
   delete(id: string): Promise<boolean> {
     return this.call('delete', [id], 'interactive');
   }

@@ -44,6 +44,12 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'get':
         result = storage.get(args[0] as string);
         break;
+      case 'getDetail':
+        result = storage.getDetail(args[0] as string);
+        break;
+      case 'recordStatus':
+        result = storage.recordStatus(args[0] as string);
+        break;
       case 'delete':
         result = storage.delete(args[0] as string);
         break;

@@ -46,10 +46,10 @@ test('reopening a context after cancelling its storage read starts a fresh read'
 test('a failed worker message cannot prevent the next response from being decoded', async () => {
   const details = new DetailService();
   try {
-    const invalid = details.recordDetail('uncloneable', {
+    const invalid = details.recordDetail('uncloneable', async () => ({
       record: { request: { messages: [{ role: 'user', content: () => 'not JSON' }] } },
       previous: undefined,
-    });
+    }));
     await assert.rejects(invalid.promise, /clone/i);
     const response = await details.decode(
       JSON.stringify({
