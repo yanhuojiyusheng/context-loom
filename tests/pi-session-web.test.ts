@@ -7,6 +7,11 @@ import { runInNewContext } from 'node:vm';
 // This harness runs the real page script with an in-memory DOM and a closed fake API.
 // The fixtures assume the list contains PiSource fields and the detail includes
 // leaves, selectedLeaf and a projection containing messages.
+interface TestMouseEvent {
+  clientX: number;
+  button: number;
+  preventDefault(): void;
+}
 class Element {
   textContent = '';
   className = '';
@@ -19,7 +24,7 @@ class Element {
   dataset: Record<string, string> = {};
   children: Element[] = [];
   attributes: Record<string, string> = {};
-  listeners: Record<string, () => void> = {};
+  listeners: Record<string, (event?: TestMouseEvent) => void> = {};
   open = false;
   clientWidth = 800;
   style: Record<string, string> = {};
@@ -37,11 +42,12 @@ class Element {
     },
   };
   getBoundingClientRect() {
-    return { right: 100, top: 20, width: 340, height: 120 };
+    return { left: -240, right: 100, top: 20, width: 340, height: 120 };
   }
   scrollIntoView() {
     this.scrolled = true;
   }
+  focus() {}
   append(...children: Element[]) {
     this.children.push(...children);
   }
@@ -51,7 +57,7 @@ class Element {
   setAttribute(name: string, value: string) {
     this.attributes[name] = value;
   }
-  addEventListener(name: string, listener: () => void) {
+  addEventListener(name: string, listener: (event?: TestMouseEvent) => void) {
     this.listeners[name] = listener;
   }
   querySelectorAll(selector: string): Element[] {
@@ -213,9 +219,16 @@ async function page(
   let confirmation = true;
   const prompts: string[] = [];
   const navigations: string[] = [];
+  const windowListeners = new Map<string, () => void>();
+  const documentListeners = new Map<string, (event: TestMouseEvent) => void>();
   const calls: { path: string; method: string; body?: string }[] = [];
   const document = {
     title: '',
+    addEventListener: (name: string, listener: (event: TestMouseEvent) => void) =>
+      documentListeners.set(name, listener),
+    removeEventListener: (name: string, listener: (event: TestMouseEvent) => void) => {
+      if (documentListeners.get(name) === listener) documentListeners.delete(name);
+    },
     getElementById: el,
     createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
     createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
@@ -237,7 +250,11 @@ async function page(
       }
     },
     document,
-    window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
+    window: {
+      innerWidth: 1200,
+      innerHeight: 800,
+      addEventListener: (name: string, listener: () => void) => windowListeners.set(name, listener),
+    },
     ...(animationFrames && {
       requestAnimationFrame: (callback: () => void) => animationFrames.push(callback),
       // Each chunk consumes its frame budget, as it can in a slow browser or a long session.
@@ -370,6 +387,9 @@ async function page(
     el,
     elements,
     calls,
+    resize: () => windowListeners.get('resize')?.(),
+    dispatchDocument: (name: string, event: TestMouseEvent) => documentListeners.get(name)?.(event),
+    documentListening: (name: string) => documentListeners.has(name),
     prompts,
     navigations,
     setConfirmation: (next: boolean) => {
@@ -1846,6 +1866,206 @@ test('chart bridges missing usage with a dashed line without inventing a point',
   assert.equal(bridges.length, 1);
   assert.equal(bridges[0]?.attributes.points?.split(' ').length, 2);
   assert.match(view.el('cache-chart').text(), /虚线/);
+});
+
+function denseChartRecords(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    ...request,
+    id: `zoom-${index}`,
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    request: { messages: [{ role: 'user', content: `缩放请求 ${index}` }] },
+  })).reverse();
+}
+
+async function denseChartPage(records: { id: string }[]) {
+  return page(
+    '?session=session',
+    records,
+    undefined,
+    [],
+    Object.fromEntries(records.map((record) => [`/api/requests/${record.id}`, record])),
+  );
+}
+
+type ChartPage = Awaited<ReturnType<typeof page>>;
+function chart(view: ChartPage): Element {
+  const result = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  assert(result);
+  return result;
+}
+function chartButtons(view: ChartPage): Element[] {
+  return descendants([view.el('cache-chart')]).filter((element) => element.tagName === 'button');
+}
+function chartX(graph: Element, index: number, count: number): number {
+  const width = Number(graph.attributes.viewBox?.split(' ')[2]);
+  const rect = graph.getBoundingClientRect();
+  return rect.left + ((46 + (index / (count - 1)) * (width - 60)) / width) * rect.width;
+}
+function mouse(clientX: number, button = 0): TestMouseEvent {
+  return { clientX, button, preventDefault: () => {} };
+}
+function dragChart(view: ChartPage, from: number, to: number, count: number): void {
+  const graph = chart(view);
+  assert(graph.listeners.mousedown, 'dragging starts on the chart');
+  graph.listeners.mousedown(mouse(chartX(graph, from, count)));
+  view.dispatchDocument('mousemove', mouse(chartX(graph, (from + to) / 2, count)));
+  const brush = graph.children.find((child) => child.attributes.class === 'chart-brush');
+  assert(brush, 'the selected range is shown during the drag');
+  assert.equal(brush.attributes.visibility, 'visible');
+  assert(Number(brush.attributes.width) > 0);
+  view.dispatchDocument('mouseup', mouse(chartX(graph, to, count)));
+  assert(!view.documentListening('mousemove') && !view.documentListening('mouseup'));
+}
+function resetChart(view: ChartPage): void {
+  const buttons = chartButtons(view);
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0]?.textContent, '回到原始');
+  assert(buttons[0]?.listeners.click);
+  buttons[0].listeners.click();
+}
+
+test('dragging a dense chart zooms the selection and keeps double click working', async () => {
+  const records = denseChartRecords(256);
+  const view = await denseChartPage(records);
+  const section = view.el('cache-chart');
+  assert.equal(dots(chart(view)), 0);
+  const background = chart(view).children.find((child) => child.attributes.class === 'chart-hit');
+  assert(background && Number(background.attributes.width) > 0);
+  assert(chart(view).children.some((child) => child.attributes.class === 'chart-line'));
+  assert.match(section.text(), /圆点.*隐藏/);
+  assert.equal(chartButtons(view).length, 0, 'the full chart needs no controls');
+
+  dragChart(view, 96, 159, 256);
+  assert.equal(dots(chart(view)), 64);
+  assert.match(section.text(), /97.*160/);
+  dragChart(view, 30, 10, 64);
+  assert.equal(dots(chart(view)), 21, 'reverse drags zoom inside the current range');
+  assert.match(section.text(), /107.*127/);
+  const zoomed = chart(view);
+  const point = zoomed.children.find((child) => child.dataset.id === 'zoom-106');
+  assert(point?.listeners.click && point.listeners.dblclick && zoomed.listeners.mousedown);
+  for (let click = 0; click < 2; click++) {
+    const at = mouse(chartX(zoomed, 0, 21));
+    zoomed.listeners.mousedown(at); // The point's mousedown bubbles to the chart.
+    view.dispatchDocument('mouseup', at);
+    point.listeners.click();
+    await tick();
+    assert.equal(chart(view), zoomed, 'a click does not replace the double-click target');
+  }
+  point.listeners.dblclick();
+  await tick();
+  assert.match(view.el('content').text(), /缩放请求 106/);
+  assert(
+    view
+      .el('content')
+      .querySelectorAll('.message')
+      .some((item) => item.scrolled),
+  );
+
+  const newest = records[0];
+  assert(newest);
+  view.setRecords([{ ...newest, id: 'zoom-new', createdAt: '2026-01-01T01:00:00Z' }, ...records]);
+  await view.poll();
+  assert.equal(dots(chart(view)), 21, 'new requests do not change the zoomed range');
+  assert.match(section.text(), /107.*127/);
+  resetChart(view);
+  assert.equal(dots(chart(view)), 0);
+  assert.equal(chartButtons(view).length, 0);
+});
+
+test('short and full-width drags do not interfere with chart clicks', async () => {
+  const view = await denseChartPage(denseChartRecords(256));
+  const original = chart(view);
+  dragChart(view, 100, 102, 256);
+  assert.equal(chart(view), original, 'a narrow selection is treated as a click');
+  dragChart(view, 0, 255, 256);
+  assert.equal(chart(view), original, 'selecting the whole range does not zoom');
+  original.listeners.mousedown?.(mouse(chartX(original, 20, 256), 2));
+  assert(!view.documentListening('mousemove'), 'the right mouse button does not start a drag');
+});
+
+test('a chart refresh cancels an unfinished drag and releases its listeners', async () => {
+  const records = denseChartRecords(256);
+  const view = await denseChartPage(records);
+  const original = chart(view);
+  assert(original.listeners.mousedown);
+  original.listeners.mousedown(mouse(chartX(original, 60, 256)));
+  view.dispatchDocument('mousemove', mouse(chartX(original, 150, 256)));
+  assert(view.documentListening('mousemove') && view.documentListening('mouseup'));
+  const newest = records[0];
+  assert(newest);
+  view.setRecords([{ ...newest, id: 'zoom-new', createdAt: '2026-01-01T01:00:00Z' }, ...records]);
+  await view.poll();
+  assert.notEqual(chart(view), original);
+  assert(!view.documentListening('mousemove') && !view.documentListening('mouseup'));
+  view.dispatchDocument('mouseup', mouse(chartX(original, 150, 256)));
+  assert.equal(chartButtons(view).length, 0, 'a stale drag cannot zoom the refreshed chart');
+});
+
+test('zoomed historical points still locate the corresponding pi message', async () => {
+  const entries = Array.from({ length: 256 }, (_, index) => ({
+    id: `history-${index}`,
+    messages: [
+      { role: 'user', content: `历史问题 ${index}` },
+      {
+        role: 'assistant',
+        content: `历史回答 ${index}`,
+        usage: { input: 10, cacheRead: 10, cacheWrite: 0 },
+      },
+    ],
+  }));
+  const view = await page('?session=session', []);
+  view.setProjection(historyWith(entries));
+  await view.poll();
+  dragChart(view, 96, 159, 256);
+  const dot = chart(view).children.find((child) => child.dataset.id === 'history-100');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const target = view
+    .el('content')
+    .querySelectorAll('.message')
+    .find((message) => message.dataset.historyEntry === 'history-100');
+  assert(target?.scrolled);
+  assert.match(target.text(), /历史问题 100/);
+});
+
+test('marker density adapts when the chart column is resized', async () => {
+  const view = await denseChartPage(denseChartRecords(50));
+  const section = view.el('cache-chart');
+  assert.equal(dots(section), 50);
+  section.clientWidth = 300;
+  view.resize();
+  assert.equal(dots(section), 0);
+  section.clientWidth = 800;
+  view.resize();
+  assert.equal(dots(section), 50);
+});
+
+test('sparse measurements stay visible and missing data remains dashed when zoomed', async () => {
+  const records = denseChartRecords(256).map((record) => ({
+    ...record,
+    usage:
+      record.id === 'zoom-0'
+        ? { prompt_tokens: 100, cached_tokens: 90 }
+        : record.id === 'zoom-255'
+          ? { prompt_tokens: 100, cached_tokens: 20 }
+          : null,
+  }));
+  const view = await denseChartPage(records);
+  assert.equal(dots(chart(view)), 2, 'only measured points count toward marker density');
+  dragChart(view, 96, 159, 256);
+  assert.equal(dots(chart(view)), 0);
+  const gap = chart(view).children.find(
+    (child) => child.attributes.class === 'chart-line chart-gap',
+  );
+  assert(gap, 'the dashed connection remains visible when both measurements are outside the view');
+  assert.match(gap.attributes['clip-path'] ?? '', /url\(#.+\)/);
+  resetChart(view);
+  dragChart(view, 200, 255, 256);
+  const last = chart(view).children.find((child) => child.dataset.id === 'zoom-255');
+  assert(last);
+  assert.match(last.attributes.class ?? '', /dip/, 'the previous measurement may be off-screen');
 });
 
 test('overview counts matched responses once and uses the history cost when needed', async () => {

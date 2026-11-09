@@ -1918,7 +1918,12 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
     return Number.isFinite(left) && Number.isFinite(right) ? left - right : 0;
   });
 }
+// Undefined means the whole session; a zoomed view keeps its size when new requests arrive.
+let chartWindowCount: number | undefined;
+let chartWindowStart = 0;
+let cancelChartDrag: (() => void) | undefined;
 function renderChart(retry = true) {
+  cancelChartDrag?.();
   const section = el('cache-chart');
   const actual = currentRecords().reverse();
   const source = currentPiSource();
@@ -1940,17 +1945,29 @@ function renderChart(retry = true) {
   // The plot fills the column; measuring the real width keeps axis text at its own size.
   const measured = Math.round(section.clientWidth);
   const width = measured > 0 ? measured : chartBox.width;
-  const innerWidth = width - chartBox.left - chartBox.right;
+  const innerWidth = Math.max(1, width - chartBox.left - chartBox.right);
   const innerHeight = chartBox.height - chartBox.top - chartBox.bottom;
+  const count = Math.min(items.length, Math.max(2, chartWindowCount ?? items.length));
+  if (count === items.length) chartWindowCount = undefined;
+  chartWindowStart = Math.max(0, Math.min(chartWindowStart, items.length - count));
+  const start = chartWindowStart;
+  const end = start + count - 1;
   const x = (index: number) =>
-    chartBox.left +
-    (items.length === 1 ? innerWidth / 2 : (index / (items.length - 1)) * innerWidth);
+    chartBox.left + (count === 1 ? innerWidth / 2 : ((index - start) / (count - 1)) * innerWidth);
   const y = (percent: number) => chartBox.top + (1 - percent / 100) * innerHeight;
   const chart = svg('svg');
   chart.setAttribute('class', 'chart');
   chart.setAttribute('viewBox', `0 0 ${width} ${chartBox.height}`);
   chart.setAttribute('role', 'img');
   chart.setAttribute('aria-label', `缓存命中率走势，共 ${items.length} 次请求`);
+  // An invisible background makes empty plot areas draggable as well as the lines and dots.
+  const hit = svg('rect');
+  hit.setAttribute('class', 'chart-hit');
+  hit.setAttribute('x', String(chartBox.left));
+  hit.setAttribute('y', String(chartBox.top));
+  hit.setAttribute('width', String(innerWidth));
+  hit.setAttribute('height', String(innerHeight));
+  chart.append(hit);
   for (const percent of [100, 75, 50, 25, 0]) {
     const grid = svg('line');
     grid.setAttribute('class', 'chart-grid');
@@ -1975,9 +1992,9 @@ function renderChart(retry = true) {
   yTitle.textContent = '命中率';
   chart.append(yTitle);
   // Thin the tick labels so they stay readable when a session grows long.
-  const step = Math.max(1, Math.ceil(items.length / 12));
-  items.forEach((_item, index) => {
-    if (index % step !== 0 && index !== items.length - 1) return;
+  const step = Math.max(1, Math.ceil(count / 12));
+  for (let index = start; index <= end; index++) {
+    if ((index - start) % step !== 0 && index !== end) continue;
     const tick = svg('text');
     tick.setAttribute('class', 'chart-axis-label');
     tick.setAttribute('x', String(x(index)));
@@ -1985,7 +2002,7 @@ function renderChart(retry = true) {
     tick.setAttribute('text-anchor', 'middle');
     tick.textContent = String(index + 1);
     chart.append(tick);
-  });
+  }
   // The range in wall-clock time, so a session's span is readable at a glance.
   const clock = (value: string) => {
     const at = new Date(value);
@@ -1997,7 +2014,7 @@ function renderChart(retry = true) {
     ['first', 'start'],
     ['last', 'end'],
   ] as const) {
-    const source = edge === 'first' ? items[0] : items[items.length - 1];
+    const source = edge === 'first' ? items[start] : items[end];
     if (!source) continue;
     const label = svg('text');
     label.setAttribute('class', 'chart-axis-label');
@@ -2013,19 +2030,48 @@ function renderChart(retry = true) {
     if (rate === undefined) return;
     plotted.push({ item, index, rate });
   });
+  const firstVisible = plotted.findIndex((point) => point.index >= start);
+  const afterVisible = plotted.findIndex((point) => point.index > end);
+  const first = firstVisible < 0 ? plotted.length : firstVisible;
+  const after = afterVisible < 0 ? plotted.length : afterVisible;
+  const visiblePoints = plotted.slice(first, after);
+  // The 10px minimum leaves enough room to distinguish and double-click neighbouring markers.
+  const showDots = visiblePoints.every((point, index) => {
+    const previous = visiblePoints[index - 1];
+    return !previous || x(point.index) - x(previous.index) >= 10;
+  });
+  if (count < items.length) {
+    const defs = svg('defs');
+    const clip = svg('clipPath');
+    clip.setAttribute('id', 'cache-chart-plot-clip');
+    const rect = svg('rect');
+    rect.setAttribute('x', String(chartBox.left));
+    rect.setAttribute('y', String(chartBox.top));
+    rect.setAttribute('width', String(innerWidth));
+    rect.setAttribute('height', String(innerHeight));
+    clip.append(rect);
+    defs.append(clip);
+    chart.append(defs);
+  }
+  const clipLine = (line: SVGPolylineElement) => {
+    if (count < items.length) line.setAttribute('clip-path', 'url(#cache-chart-plot-clip)');
+  };
+  // Keep the neighbouring measurements so a line spanning the viewport stays visible.
   // Missing measurements are bridged with a dashed line, without adding estimated points.
+  const linePoints = plotted.slice(Math.max(0, first - 1), Math.min(plotted.length, after + 1));
   let run: string[] = [];
   const flush = () => {
     if (run.length > 1) {
       const line = svg('polyline');
       line.setAttribute('class', 'chart-line');
       line.setAttribute('points', run.join(' '));
+      clipLine(line);
       chart.append(line);
     }
     run = [];
   };
-  plotted.forEach((point, order) => {
-    const previous = plotted[order - 1];
+  linePoints.forEach((point, order) => {
+    const previous = linePoints[order - 1];
     if (previous !== undefined && point.index !== previous.index + 1) {
       flush();
       const bridge = svg('polyline');
@@ -2034,6 +2080,7 @@ function renderChart(retry = true) {
         'points',
         `${x(previous.index)},${y(previous.rate)} ${x(point.index)},${y(point.rate)}`,
       );
+      clipLine(bridge);
       chart.append(bridge);
     }
     run.push(`${x(point.index)},${y(point.rate)}`);
@@ -2051,6 +2098,7 @@ function renderChart(retry = true) {
     }
   };
   plotted.forEach((point, order) => {
+    if (!showDots || point.index < start || point.index > end) return;
     const previous = plotted[order - 1];
     const dip = previous !== undefined && point.rate <= previous.rate - 5;
     if (dip) {
@@ -2090,13 +2138,79 @@ function renderChart(retry = true) {
     dot.addEventListener('dblclick', () => void jumpToChartPoint(point.item));
     chart.append(dot);
   });
+  // Match the chart's SVG coordinates even when CSS scales it to a different width.
+  const localX = (event: MouseEvent) => {
+    const bounds = chart.getBoundingClientRect();
+    if (bounds.width <= 0) return undefined;
+    const position = ((event.clientX - bounds.left) / bounds.width) * width;
+    return Math.max(chartBox.left, Math.min(width - chartBox.right, position));
+  };
+  const brush = svg('rect');
+  brush.setAttribute('class', 'chart-brush');
+  brush.setAttribute('visibility', 'hidden');
+  brush.setAttribute('y', String(chartBox.top));
+  brush.setAttribute('height', String(innerHeight));
+  chart.append(brush);
+  chart.addEventListener('mousedown', (event) => {
+    if (event.button !== 0 || count < 5) return;
+    const origin = localX(event);
+    if (origin === undefined) return;
+    event.preventDefault();
+    cancelChartDrag?.();
+    const move = (next: MouseEvent) => {
+      const position = localX(next);
+      if (position === undefined) return;
+      brush.setAttribute('x', String(Math.min(origin, position)));
+      brush.setAttribute('width', String(Math.abs(position - origin)));
+      brush.setAttribute('visibility', 'visible');
+    };
+    const cancel = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', finish);
+      brush.setAttribute('visibility', 'hidden');
+      if (cancelChartDrag === cancel) cancelChartDrag = undefined;
+    };
+    const finish = (next: MouseEvent) => {
+      const position = localX(next);
+      const bounds = chart.getBoundingClientRect();
+      cancel();
+      if (position === undefined || (Math.abs(position - origin) * bounds.width) / width < 4)
+        return;
+      const index = (value: number) =>
+        Math.round(((value - chartBox.left) / innerWidth) * (count - 1));
+      const first = index(Math.min(origin, position));
+      const last = index(Math.max(origin, position));
+      const nextCount = last - first + 1;
+      if (nextCount < 5 || nextCount >= count) return;
+      chartWindowStart = start + first;
+      chartWindowCount = nextCount;
+      renderChart();
+    };
+    cancelChartDrag = cancel;
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', finish);
+  });
+  if (count < items.length) {
+    const status = node('div', undefined, 'chart-status');
+    const reset = node('button', '回到原始');
+    reset.type = 'button';
+    reset.addEventListener('click', () => {
+      chartWindowCount = undefined;
+      chartWindowStart = 0;
+      renderChart();
+    });
+    status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`), reset);
+    section.append(status);
+  }
   section.append(
     chart,
     node(
       'p',
-      historyItems.length
-        ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
-        : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。',
+      `${showDots ? '' : '数据密集，圆点和掉点标记已隐藏；继续放大可查看。'}按住鼠标拖动图表可放大选中范围。${
+        historyItems.length
+          ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
+          : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
+      }`,
       'muted chart-hint',
     ),
   );

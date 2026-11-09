@@ -419,12 +419,35 @@ button:disabled {
 .cache-chart h2 {
   margin-top: 0;
 }
+.chart-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.chart-status button {
+  padding: 5px 10px;
+}
 .chart {
   display: block;
   width: 100%;
   height: auto;
   margin-top: 8px;
   overflow: visible;
+  cursor: crosshair;
+  user-select: none;
+}
+.chart-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+.chart-brush {
+  fill: var(--accent);
+  fill-opacity: 0.14;
+  stroke: var(--accent);
+  stroke-width: 1;
+  pointer-events: none;
 }
 .chart-grid {
   stroke: var(--line);
