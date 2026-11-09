@@ -323,6 +323,42 @@ function leafBlocks(element: Element): Element[] {
   );
 }
 
+test('JSON content blocks are highlighted and pretty-printed while raw keeps original text', async () => {
+  const { element, pending } = await page();
+  const raw = '{"alpha":1,"nested":{"ok":true,"none":null},"items":["x",2]}';
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: raw }] },
+    }),
+  );
+  await settle();
+  const body = descendants(element('content')).find((item) => item.className === 'block-body');
+  assert(body);
+  const view = descendants(body).find((item) => item.className === 'json-view');
+  assert(view);
+  const pretty = JSON.stringify(JSON.parse(raw), null, 2);
+  assert.equal(view.text(), pretty);
+  const lines = descendants(view).filter((item) => item.className === 'json-line');
+  assert.equal(lines.length, pretty.split('\n').length);
+  assert.equal(lines[0]?.dataset.line, '1');
+  for (const className of [
+    'json-key',
+    'json-string',
+    'json-number',
+    'json-boolean',
+    'json-null',
+    'json-punctuation',
+  ])
+    assert.ok(
+      descendants(view).some((item) => item.className === className),
+      className,
+    );
+  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.dataset.view, 'raw');
+  assert.equal(body.text(), raw);
+});
+
 test('image blocks preview image data and URLs and toggle their original content', async () => {
   const { element, pending } = await page();
   const parts = [

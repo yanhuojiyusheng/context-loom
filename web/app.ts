@@ -252,7 +252,11 @@ function dump(title: string, value: unknown, lazy = true) {
   const box = node('details');
   box.append(node('summary', title));
   const populate = () =>
-    box.append(node('pre', typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
+    box.append(
+      typeof value === 'string'
+        ? jsonOrPre(value, true)
+        : jsonOrPre(JSON.stringify(value, null, 2) ?? String(value)),
+    );
   if (lazy) {
     let populated = false;
     box.addEventListener('toggle', () => {
@@ -263,6 +267,61 @@ function dump(title: string, value: unknown, lazy = true) {
     });
   } else populate();
   return box;
+}
+const jsonHighlightLimit = 200_000;
+// 只对对象／数组启用；超过上限直接按纯文本显示，避免一次展开卡住页面。
+function jsonText(text: string, pretty = false): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length > jsonHighlightLimit || (trimmed[0] !== '{' && trimmed[0] !== '['))
+    return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    // 已经排过版的原文保持不动；压缩成一行的内容才重新缩进。
+    return pretty && !trimmed.includes('\n') ? JSON.stringify(parsed, null, 2) : text;
+  } catch {
+    return undefined;
+  }
+}
+function jsonView(text: string): HTMLElement {
+  const pre = node('pre', undefined, 'json-view');
+  if (text.length > jsonHighlightLimit) {
+    pre.textContent = text;
+    return pre;
+  }
+  const token =
+    /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],:])/g;
+  const lines = text.split('\n');
+  for (const [index, line] of lines.entries()) {
+    const row = node('span', undefined, 'json-line');
+    row.dataset.line = String(index + 1);
+    let offset = 0;
+    for (const match of line.matchAll(token)) {
+      if (match.index > offset) row.append(node('span', line.slice(offset, match.index)));
+      const className =
+        match[1] !== undefined
+          ? 'json-key'
+          : match[2] !== undefined
+            ? 'json-string'
+            : match[3] !== undefined
+              ? 'json-boolean'
+              : match[4] !== undefined
+                ? 'json-null'
+                : match[5] !== undefined
+                  ? 'json-number'
+                  : 'json-punctuation';
+      row.append(node('span', match[0], className));
+      offset = match.index + match[0].length;
+    }
+    if (offset < line.length) row.append(node('span', line.slice(offset)));
+    pre.append(row);
+    // 纯展示用的换行：复制时仍是完整 JSON，但不会占一个可见行。
+    if (index < lines.length - 1) pre.append(node('span', '\n', 'json-eol'));
+  }
+  return pre;
+}
+function jsonOrPre(text: string, pretty = false): HTMLElement {
+  const json = jsonText(text, pretty);
+  return json === undefined ? node('pre', text) : jsonView(json);
 }
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -504,6 +563,8 @@ const blockLabels: Record<string, string> = {
 };
 // A small safe Markdown subset: never interpret model output as HTML.
 function renderedContent(text: string): HTMLElement {
+  const json = jsonText(text, true);
+  if (json !== undefined) return jsonView(json);
   const body = node('div', undefined, 'rendered-content');
   let code: string[] | null = null;
   function inline(parent: HTMLElement, value: string) {
@@ -679,7 +740,7 @@ function block(
     } else {
       body.replaceChildren(
         raw || typeof value !== 'string'
-          ? node('pre', textOfRaw())
+          ? jsonOrPre(textOfRaw())
           : kind === 'skills'
             ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue()))
             : renderedContent(textOfValue()),
@@ -772,11 +833,11 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
     if (raw) {
-      body.replaceChildren(node('pre', textOf(tool)));
+      body.replaceChildren(jsonOrPre(textOf(tool)));
       return;
     }
     const parts: HTMLElement[] = [node('p', description || '无描述', 'tool-description')];
-    parts.push(node('pre', textOf(fn?.parameters ?? {}), 'code-block'));
+    parts.push(jsonOrPre(textOf(fn?.parameters ?? {})));
     body.replaceChildren(...parts);
   };
   const toggle = () => {

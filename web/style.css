@@ -627,6 +627,55 @@ details pre {
   white-space: pre;
   overflow-wrap: normal;
 }
+.json-view {
+  padding: 8px 16px 16px 0;
+  background: #fbfcfb;
+  counter-reset: json-line;
+}
+.json-line {
+  position: relative;
+  display: block;
+  min-height: 1.75em;
+  padding-left: 4.4em;
+}
+.json-line::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3.1em;
+  padding-right: 0.7em;
+  border-right: 1px solid #edf1ee;
+  color: #9aa49c;
+  text-align: right;
+  counter-increment: json-line;
+  content: counter(json-line);
+  user-select: none;
+}
+.json-line:hover {
+  background: #f2f7f2;
+}
+.json-eol {
+  display: none;
+}
+.json-key {
+  color: #0451a5;
+}
+.json-string {
+  color: #a31515;
+}
+.json-number {
+  color: #098658;
+}
+.json-boolean {
+  color: #0000ff;
+}
+.json-null {
+  color: #7a3e9d;
+}
+.json-punctuation {
+  color: #5b675f;
+}
 .message-section > h2,
 .request-metadata > h2 {
   margin: 24px 0 12px;
