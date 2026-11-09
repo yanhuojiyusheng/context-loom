@@ -84,11 +84,19 @@ async function page(
   };
   const requested: string[] = [];
   let timer: (() => void) | undefined;
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+  const documentListeners = new Map<string, (() => unknown)[]>();
   const doc = {
     title: '',
     getElementById: el,
     createElement: () => new Element(),
     createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    get visibilityState() {
+      return visibilityState;
+    },
+    addEventListener: (name: string, listener: () => unknown) => {
+      documentListeners.set(name, [...(documentListeners.get(name) ?? []), listener]);
+    },
   };
   runInNewContext(source, {
     location: { search },
@@ -167,8 +175,31 @@ async function page(
     },
   });
   await new Promise<void>((resolve) => setImmediate(resolve));
-  return { el, requested, doc, tick: () => timer?.() };
+  const setVisibility = (state: 'visible' | 'hidden') => {
+    visibilityState = state;
+    if (state === 'hidden') return;
+    for (const listener of documentListeners.get('visibilitychange') ?? []) listener();
+  };
+  return { el, requested, doc, tick: () => timer?.(), setVisibility };
 }
+
+test('polling pauses while the page is hidden and resumes when visible', async () => {
+  const { requested, tick, setVisibility } = await page('');
+  await new Promise((resolve) => setImmediate(resolve));
+  const before = requested.length;
+  assert.ok(before > 0, 'the initial render loads data');
+  setVisibility('hidden');
+  tick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requested.length, before, 'a hidden page issues no polling requests');
+  setVisibility('visible');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(requested.length > before, 'becoming visible refreshes right away');
+  const resumed = requested.length;
+  tick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(requested.length > resumed, 'the timer keeps polling after resume');
+});
 
 test('shows the last overview while fresh totals are still loading', async () => {
   const totals = [{ count: 1, covered: 1, inputTokens: 123, inputCount: 1, modelUsage: [] }];

@@ -4033,8 +4033,19 @@ deleteButton.addEventListener('click', async () => {
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+// 同一时刻只有一个定时器：后台标签页触发的旧定时器不会和恢复可见后的刷新叠加成两个循环。
+function schedulePoll() {
+  if (pollTimer !== undefined) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    poll();
+  }, 2000);
+}
 function poll() {
-  setTimeout(poll, 2000);
+  // 页面不可见时停止轮询；回到页面由 visibilitychange 立即补一次刷新。
+  if (document.visibilityState === 'hidden') return;
+  schedulePoll();
   if (!refreshPending) {
     refreshPending = true;
     void refresh().finally(() => {
@@ -4070,5 +4081,10 @@ function poll() {
       historyRefreshPending = false;
     });
   }
+}
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden') poll();
+  });
 }
 poll();
