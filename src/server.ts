@@ -336,10 +336,20 @@ export function createLoomServer({
           await costTotalsPending;
         }
         const result = await storage.homeSessionPage(page, limit, sort, direction);
+        // 一页里的来源一次查完，逐行查询会让 20 行的页面等 20 次数据库往返。
+        const pageSourceIds = result.rows
+          .map((row) => row.sourceId)
+          .filter((id): id is string => typeof id === 'string');
+        const sourceById = new Map(
+          (pageSourceIds.length ? await storage.listPiSources(pageSourceIds) : []).map((source) => [
+            String(source.id),
+            source,
+          ]),
+        );
         const sources = [];
         for (const row of result.rows) {
           if (typeof row.sourceId !== 'string') continue;
-          const [source] = await storage.listPiSources(row.sourceId);
+          const source = sourceById.get(row.sourceId);
           if (source)
             sources.push({
               ...source,

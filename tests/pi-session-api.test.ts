@@ -120,6 +120,32 @@ test('home pages return only requested sessions in most recent order', async () 
   });
 });
 
+test('home page loads every page source with one storage query', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    for (let i = 0; i < 20; i++) {
+      await seed(storage, dir, `source-${i}`, `session-${i}`);
+      await storage.create({
+        id: `record-${i}`,
+        sessionId: `session-${i}`,
+        createdAt: `2026-01-01T00:00:${String(i).padStart(2, '0')}Z`,
+        request: { model: 'test', messages: [] },
+        summary: {},
+      });
+    }
+    const original = storage.listPiSources.bind(storage);
+    let calls = 0;
+    storage.listPiSources = (...args: Parameters<typeof original>) => {
+      calls++;
+      return original(...args);
+    };
+    const page = await json(base, '/api/home/sessions?page=0&limit=20');
+    assert.equal(page.status, 200);
+    assert.equal(page.body.sources.length, 20);
+    // 一页 20 行共享一次来源查询，不再每行一次（N+1）。
+    assert.equal(calls, 1);
+  });
+});
+
 test('home pages sort every column in both directions', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const request = { model: 'test', messages: [] };

@@ -143,20 +143,11 @@ export class AsyncStorage {
   listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
     return this.call('listPiSourceRefs', [], 'interactive');
   }
-  async listPiSources(sourceId?: string): Promise<ReturnType<Storage['listPiSources']>> {
-    if (sourceId !== undefined) return this.call('listPiSources', [sourceId], 'interactive');
-    const refs = await this.listPiSourceRefs();
-    const sources: ReturnType<Storage['listPiSources']> = [];
-    for (const ref of refs) {
-      sources.push(
-        ...(await this.call<ReturnType<Storage['listPiSources']>>(
-          'listPiSources',
-          [String(ref.id)],
-          'interactive',
-        )),
-      );
-    }
-    return sources;
+  listPiSources(
+    sourceIds?: Parameters<Storage['listPiSources']>[0],
+  ): Promise<ReturnType<Storage['listPiSources']>> {
+    // 一次 worker 往返：批量与全量都由 Storage 内部处理，不再逐来源循环。
+    return this.call('listPiSources', [sourceIds], 'interactive');
   }
   beginPiGeneration(
     ...args: Parameters<Storage['beginPiGeneration']>

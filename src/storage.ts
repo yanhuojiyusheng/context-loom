@@ -848,7 +848,10 @@ export class Storage {
 
   // 网页显示标题与用量：名字取最后一条 session_info，
   // 标题退回首条用户文本（与 pi 的会话名规则一致），用量只汇总 assistant 消息自带的 usage。
-  listPiSources(sourceId?: string): Array<Record<string, unknown>> {
+  // 传数组时一次查询返回多个来源，避免首页逐行调用造成 N+1。
+  listPiSources(filter?: string | string[]): Array<Record<string, unknown>> {
+    const ids = filter === undefined ? null : Array.isArray(filter) ? filter : [filter];
+    const filterArg = ids === null ? null : JSON.stringify(ids);
     const cacheEligible = `json_extract(e.raw, '$.message.role') = 'assistant' AND
       json_type(e.raw, '$.message.usage.input') IN ('integer', 'real') AND
       json_type(e.raw, '$.message.usage.cacheRead') IN ('integer', 'real') AND
@@ -915,11 +918,11 @@ export class Storage {
       FROM pi_sources s LEFT JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
       LEFT JOIN pi_entries e
         ON e.source_id = s.id AND e.generation = s.active_generation
-      WHERE (? IS NULL OR s.id = ?)
+      WHERE (? IS NULL OR s.id IN (SELECT value FROM json_each(?)))
       GROUP BY s.id ORDER BY s.id`)
-      .all(sourceId ?? null, sourceId ?? null);
+      .all(filterArg, filterArg);
     const refs =
-      sourceId === undefined
+      ids === null
         ? sources
         : this.db
             .prepare(`SELECT s.id, s.session_id AS sessionId,
@@ -928,7 +931,7 @@ export class Storage {
       ON g.source_id = s.id AND g.generation = s.active_generation`)
             .all();
     const captures = this.list(
-      sourceId === undefined ? undefined : sources.map((source) => String(source.sessionId)),
+      ids === null ? undefined : sources.map((source) => String(source.sessionId)),
     );
     const parentEntries = new Map<string, Set<string>>();
     const readCache = this.db.prepare(
