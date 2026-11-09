@@ -710,13 +710,21 @@ function block(
   const textOfValue = () => (text ??= textOf(value));
   let rawText: string | undefined;
   const textOfRaw = () => (rawText ??= rawValue === value ? textOfValue() : textOf(rawValue));
-  // 字符数放在缩略内容之后：先读内容，再决定要不要点开看全文。
-  const preview = kind === 'image' ? '' : previewOf(textOfValue());
+  const previewSource =
+    kind === 'image' ? '' : kind === 'call' ? callPreview(value) : textOfValue();
+  const preview = previewOf(previewSource);
+  const previewNode = node(
+    'span',
+    preview,
+    kind === 'call' ? 'block-preview call-command' : 'block-preview',
+  );
+  // 命令可能很长，标题只显示截断后的预览，悬停仍能拿到完整命令。
+  if (kind === 'call' && previewSource) previewNode.title = previewSource;
   summary.append(
     blockShare(tokens),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
-    node('span', preview, 'block-preview'),
+    previewNode,
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'block-body');
@@ -1055,7 +1063,28 @@ function roundBlock(
 function callDescription(value: unknown): string {
   const call = object(value);
   const fn = object(call?.function);
-  return `${fn?.name ?? call?.name ?? '未知工具'} · ${call?.id ?? '无 call id'}`;
+  return `${fn?.name ?? call?.name ?? '未知工具'}`;
+}
+// 工具调用的参数可能是 JSON 字符串（OpenAI），也可能已经是对象（pi／Anthropic）。
+function callArguments(value: unknown): unknown {
+  const call = object(value);
+  const fn = object(call?.function) ?? call;
+  const raw = fn?.arguments ?? fn?.input;
+  if (typeof raw !== 'string') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+// 标题只展示真正要做的事：bash 显示命令本身，其他工具显示参数对象。
+function callPreview(value: unknown): string {
+  const args = callArguments(value);
+  const data = object(args);
+  const command = data?.command ?? data?.cmd;
+  if (typeof command === 'string') return command;
+  if (typeof args === 'string') return args;
+  return args === undefined ? '' : textOf(args);
 }
 function renderMessage(
   message: Record<string, unknown>,

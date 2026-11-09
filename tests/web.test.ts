@@ -625,8 +625,8 @@ test('empty text placeholders do not create blocks, but whitespace and JSON text
     for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
     assert.equal(body.text(), expected);
   }
-  assert.match(blocks[2]?.text() ?? '', /call-1/);
-  assert.match(blocks[2]?.text() ?? '', /read/);
+  assert.match(blocks[2]?.text() ?? '', /工具调用.*read/s);
+  assert.doesNotMatch(blocks[2]?.text() ?? '', /call-1/);
   await element('raw').click();
   for (const section of element('content').children.filter((item) => item.tagName === 'details'))
     openBlock(section);
@@ -717,7 +717,7 @@ test('context displays typed blocks in page order: tools, instructions, then mes
   assert.match(articles[1]?.text() ?? '', /02 {2}system.*developer-second/s);
   assert.match(
     articles[2]?.text() ?? '',
-    /思考.*think-third.*文本.*text-fourth.*图片.*未知内容.*unknown-fifth.*工具调用.*read.*call-1/s,
+    /思考.*think-third.*文本.*text-fourth.*图片.*未知内容.*unknown-fifth.*工具调用.*read/s,
   );
   assert.match(articles[3]?.text() ?? '', /between-call-and-result/);
   assert.match(articles[4]?.text() ?? '', /工具结果.*read.*call-1.*result-last/s);
@@ -750,6 +750,37 @@ test('context displays typed blocks in page order: tools, instructions, then mes
       .text()
       .includes(JSON.stringify(fixture.request, null, 2)),
   );
+});
+
+test('tool call headings preview parsed commands instead of raw JSON', async () => {
+  const { element, pending } = await page();
+  const command = `git add README.md tests/web.test.ts web/app.ts web/style.css && git commit -m "feat(web): JSON 块支持自动换行"`;
+  const call = {
+    id: 'call-bash',
+    type: 'function',
+    function: { name: 'bash', arguments: JSON.stringify({ command }) },
+  };
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [{ role: 'assistant', content: null, tool_calls: [call] }],
+      },
+    }),
+  );
+  await settle();
+  revealGroups(element('content'));
+  const block = findClass(element('content'), 'block-call');
+  assert(block);
+  const title = block.children[0]?.text() ?? '';
+  assert.match(title, /工具调用.*bash/s);
+  assert.doesNotMatch(title, /call-bash/);
+  assert.match(title, /git add README\.md tests\/web\.test\.ts/);
+  assert.doesNotMatch(title, /"arguments"|\\"command\\"|"function"/);
+  const preview = block.children[0]?.children.find((item) =>
+    item.className.includes('call-command'),
+  );
+  assert.equal(preview?.title, command, 'hovering exposes the full command');
 });
 
 test('request fields that never become context are chips and tools still precede messages', async () => {
