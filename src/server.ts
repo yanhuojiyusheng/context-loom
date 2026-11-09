@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -92,6 +92,27 @@ function errorReason(error: unknown): string {
   }
   return String(error);
 }
+// 网页脚本是编译产物；缺失或过期时给页面一句能看懂的话，而不是空白页或 500。
+async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready'> {
+  let builtAt: number;
+  try {
+    builtAt = (await stat(join(root, 'dist/web/app.js'))).mtimeMs;
+  } catch {
+    return 'missing';
+  }
+  try {
+    let newest = 0;
+    for (const name of await readdir(join(root, 'web'))) {
+      if (!name.endsWith('.ts')) continue;
+      newest = Math.max(newest, (await stat(join(root, 'web', name))).mtimeMs);
+    }
+    return newest > builtAt ? 'stale' : 'ready';
+  } catch {
+    return 'ready';
+  }
+}
+const missingBuildScript =
+  "document.body.textContent = '网页资源尚未构建：请在项目目录运行 pnpm build 后刷新页面。';";
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -105,11 +126,13 @@ export function createLoomServer({
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
   queueOptions,
   piRoots,
+  webRoot = projectRoot,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
+  webRoot?: string;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -133,6 +156,7 @@ export function createLoomServer({
     console.error(`[loom] ${message}`);
   };
   const active = new Set<string>();
+  let buildWarning = false;
   let storageError: string | null = null;
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
@@ -190,13 +214,29 @@ export function createLoomServer({
       };
       const asset = assets[path];
       if (req.method === 'GET' && asset) {
+        const build = path === '/app.js' ? await webBuildState(webRoot) : null;
+        if (build === 'missing') {
+          res.writeHead(200, {
+            'content-type': 'text/javascript; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'x-loom-build': build,
+          });
+          res.end(missingBuildScript);
+          return;
+        }
+        if (build === 'stale' && !buildWarning) {
+          buildWarning = true;
+          warn('网页资源比 web/*.ts 旧：请运行 pnpm build 后刷新页面。');
+        }
         const body = await readFile(
-          join(projectRoot, path === '/app.js' ? 'dist/web/app.js' : `web/${asset[0]}`),
+          join(webRoot, path === '/app.js' ? 'dist/web/app.js' : `web/${asset[0]}`),
         );
         res.writeHead(200, {
           'content-type': asset[1],
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
+          ...(build ? { 'x-loom-build': build } : {}),
           'content-security-policy':
             "default-src 'self'; img-src 'self' data: http: https:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         });
