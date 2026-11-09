@@ -84,6 +84,14 @@ export function firstUserText(messages: unknown): string | null {
   }
   return null;
 }
+// 告警要留下原因，否则只剩一句通用提示，无法定位是哪个存储或同步调用失败。
+function errorReason(error: unknown): string {
+  if (error instanceof Error) {
+    const cause = error.cause instanceof Error ? `: ${error.cause.message}` : '';
+    return `${error.message}${cause}`;
+  }
+  return String(error);
+}
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -134,7 +142,7 @@ export function createLoomServer({
   const failed = (id: string, error: unknown) => {
     missing++;
     storageError = String(error);
-    warn(`记录失败：${id}；模型通信继续，磁盘历史可能缺失。`);
+    warn(`记录失败：${id}（${errorReason(error)}）；模型通信继续，磁盘历史可能缺失。`);
   };
   const displayState = (id: string, state: string, error: string | null) =>
     state === 'in_progress' && !active.has(id)
@@ -250,7 +258,7 @@ export function createLoomServer({
             json(res, 409, { error: 'Session operation in progress' });
             return;
           }
-          void sync.scan(mode).catch(() => warn('pi 同步失败。'));
+          void sync.scan(mode).catch((error) => warn(`pi 同步失败：${errorReason(error)}`));
           json(res, 202, { accepted: true });
           return;
         }
@@ -870,8 +878,8 @@ export function createLoomServer({
       });
       responseOwnsRequest = true;
       outgoing.end(body);
-    } catch {
-      warn('请求处理或存储读取失败，请检查本地数据目录。');
+    } catch (error) {
+      warn(`请求处理或存储读取失败：${errorReason(error)}；请检查本地数据目录。`);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
     } finally {
