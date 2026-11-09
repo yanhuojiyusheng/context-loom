@@ -364,11 +364,22 @@ let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
 let tokenLegacy = false;
 let tokenReady = false;
 let tokenInput: number | undefined;
+function formatTokens(value: number): string {
+  if (value >= 3_000_000_000) return `${(value / 1_000_000_000).toFixed(3)}B`;
+  if (value >= 3_000_000) return `${(value / 1_000_000).toFixed(3)}M`;
+  return value.toLocaleString('en-US');
+}
+function formatTokenChange(value: number): string {
+  return `${value < 0 ? '-' : '+'}${formatTokens(Math.abs(value))}`;
+}
+function tokenOrUnknown(value: number | undefined): string {
+  return value === undefined ? '未知' : formatTokens(value);
+}
 function tokenLabel(tokens: number): string {
-  return `≈${tokens.toLocaleString('en-US')} token`;
+  return `≈${formatTokens(tokens)} token`;
 }
 function blockTokenLabel(tokens: number | undefined): string {
-  return tokens === undefined ? '' : `${tokens.toLocaleString('en-US')} token`;
+  return tokens === undefined ? '' : `${formatTokens(tokens)} token`;
 }
 function blockShare(tokens: number | undefined): HTMLElement {
   const ratio =
@@ -393,7 +404,7 @@ function contextRemainder(
   const share = (missing / input) * 100;
   return node(
     'p',
-    `未归入内容块 ≈${missing.toLocaleString('en-US')} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
+    `未归入内容块 ≈${formatTokens(missing)} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
     'context-remainder',
   );
 }
@@ -991,7 +1002,7 @@ function renderMessage(
     item.append(
       node(
         'p',
-        `基于相邻请求差值反推 ≈${detail.inferredUserTokens.tokens.toLocaleString('en-US')} token`,
+        `基于相邻请求差值反推 ≈${formatTokens(detail.inferredUserTokens.tokens)} token`,
         'muted',
       ),
     );
@@ -1176,7 +1187,7 @@ function render() {
     node('h2', '本次请求用量'),
     node(
       'p',
-      `输入 token：${input ?? '未知'} · 输出 token：${output ?? '未知'} · 缓存命中 token：${cached ?? '未知'} · 缓存命中率：${rate}`,
+      `输入 token：${tokenOrUnknown(input)} · 输出 token：${tokenOrUnknown(output)} · 缓存命中 token：${tokenOrUnknown(cached)} · 缓存命中率：${rate}`,
     ),
   );
   let contextTotal: number | undefined;
@@ -1193,16 +1204,16 @@ function render() {
       `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
     ];
     if (images) parts.push('图片按 GPT-5.4 规则参考估算');
-    if (hidden > 0) parts.push(`基线估算值 ≈${hidden.toLocaleString('en-US')} token`);
+    if (hidden > 0) parts.push(`基线估算值 ≈${formatTokens(hidden)} token`);
     if (input !== undefined) {
       const diff = input - total - hidden;
-      parts.push(`实测输入 ${input} token`, `残差 ${diff >= 0 ? '+' : ''}${diff} token`);
+      parts.push(`实测输入 ${formatTokens(input)} token`, `残差 ${formatTokenChange(diff)} token`);
     }
     stats.append(node('p', parts.join(' · ')));
     stats.append(
       node(
         'p',
-        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${hidden}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
         'muted',
       ),
     );
@@ -1214,7 +1225,7 @@ function render() {
           : tokenProfile.hidden === null
             ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
             : tokenProfile.hidden > 0
-              ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${(tokenProfile.hidden + 1).toLocaleString('en-US')} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
+              ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenProfile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
               : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
         'muted',
       ),
@@ -1481,7 +1492,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   const max = Math.max(...totals, 0);
   const format = (value: number) =>
     modelChartMetric === 'tokens'
-      ? value.toLocaleString('en-US')
+      ? formatTokens(value)
       : value > 0 && value < 0.0001
         ? '<$0.0001'
         : `$${value.toFixed(4)}`;
@@ -1515,9 +1526,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     label.setAttribute('class', 'chart-axis-label');
     label.textContent =
       modelChartMetric === 'tokens'
-        ? Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(
-            (max * i) / 4,
-          )
+        ? formatTokens(Math.round((max * i) / 4))
         : `$${((max * i) / 4).toFixed(2)}`;
     chart.append(label);
   }
@@ -1727,8 +1736,7 @@ function renderOverview(
     grid.append(card);
   };
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
-  const format = (values: number[]) =>
-    values.length ? sum(values).toLocaleString('en-US') : '未知';
+  const format = (values: number[]) => (values.length ? formatTokens(sum(values)) : '未知');
   const input = stats.flatMap((stat) => (stat.input === undefined ? [] : [stat.input]));
   const output = stats.flatMap((stat) => (stat.output === undefined ? [] : [stat.output]));
   const totals = stats.flatMap((stat) =>
@@ -1751,7 +1759,7 @@ function renderOverview(
       ? '原会话不可用，无法确认继承用量。'
       : inherited === undefined || !complete
         ? '部分 pi 历史缺少 token 用量，无法完整区分继承与新增。'
-        : `原会话继承 ${inherited.toLocaleString('en-US')} token；本次新增 ${total !== undefined && total >= inherited ? (total - inherited).toLocaleString('en-US') : '未知'} token。`;
+        : `原会话继承 ${formatTokens(inherited)} token；本次新增 ${total !== undefined && total >= inherited ? formatTokens(total - inherited) : '未知'} token。`;
     section.append(node('p', `克隆会话 · ${details}`, 'muted overview-hint'));
     if (selectedSource.cloneCosts) {
       const price = (item: { amount: number; covered: number; count: number }) =>
@@ -1778,7 +1786,7 @@ function renderOverview(
     return {
       count,
       value: count
-        ? sum((cloneTotals ?? []).map((item) => item[valueKey] ?? 0)).toLocaleString('en-US')
+        ? formatTokens(sum((cloneTotals ?? []).map((item) => item[valueKey] ?? 0)))
         : '未知',
     };
   };
@@ -2078,10 +2086,6 @@ function renderMetricChart(
   hit.setAttribute('width', String(innerWidth));
   hit.setAttribute('height', String(innerHeight));
   chart.append(hit);
-  const formatTokenAxis = new Intl.NumberFormat('en-US', {
-    notation: 'compact',
-    maximumFractionDigits: 2,
-  });
   for (const fraction of [1, 0.75, 0.5, 0.25, 0]) {
     const value = maxValue * fraction;
     const grid = svg('line');
@@ -2095,7 +2099,7 @@ function renderMetricChart(
     label.setAttribute('x', String(chartBox.left - 8));
     label.setAttribute('y', String(y(value) + 4));
     label.setAttribute('text-anchor', 'end');
-    label.textContent = metric === 'cache' ? `${value}%` : formatTokenAxis.format(value);
+    label.textContent = metric === 'cache' ? `${value}%` : formatTokens(Math.round(value));
     chart.append(grid, label);
   }
   // The x axis carries request numbers plus the wall clock at both ends.
@@ -2253,7 +2257,7 @@ function renderMetricChart(
       metric === 'context' && pointStats?.rate !== undefined
         ? ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`
         : '';
-    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${pointStats?.input ?? '未知'} · 缓存 ${pointStats?.cached ?? '未知'}${cachedShare}`;
+    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
     dot.append(title);
     chartDots.push({ element: dot, item: point.item, dip });
     if (!point.item.history) {
@@ -2430,7 +2434,7 @@ function renderPending(id: string) {
     parts.push(
       node(
         'p',
-        `输入 token：${stats.input ?? '未知'} · 输出 token：${stats.output ?? '未知'} · 缓存命中 token：${stats.cached ?? '未知'}`,
+        `输入 token：${tokenOrUnknown(stats.input)} · 输出 token：${tokenOrUnknown(stats.output)} · 缓存命中 token：${tokenOrUnknown(stats.cached)}`,
         'muted pending-usage',
       ),
     );
@@ -2738,7 +2742,7 @@ function piUsageText(usage: Record<string, unknown>): string {
   return piUsageLabels
     .map(([key, label]) => {
       const value = usage[key];
-      return `${label} ${typeof value === 'number' ? value.toLocaleString('en-US') : '—'}`;
+      return `${label} ${typeof value === 'number' ? formatTokens(value) : '—'}`;
     })
     .join(' · ');
 }
@@ -2796,7 +2800,7 @@ function piMessageView(
     item.append(
       node(
         'p',
-        `按 pi 历史用量差值反推 ≈${piInferredUserTokens[index]?.toLocaleString('en-US')} token（请求内容未完全验证）`,
+        `按 pi 历史用量差值反推 ≈${formatTokens(piInferredUserTokens[index] ?? 0)} token（请求内容未完全验证）`,
         'muted',
       ),
     );
@@ -3087,7 +3091,7 @@ async function renderPiHistory() {
   const summaryParts: string[] = [];
   const addTotal = (label: string, value: number | null | undefined) => {
     if (typeof value === 'number' && value > 0)
-      summaryParts.push(`${label} ${value.toLocaleString('en-US')}`);
+      summaryParts.push(`${label} ${formatTokens(value)}`);
   };
   addTotal('输入', source.inputTokens);
   addTotal('输出', source.outputTokens);
@@ -3146,11 +3150,11 @@ async function renderPiHistory() {
       Math.round((estimated - tools - images) * tokenProfile.messages) +
       images;
     const notes = [
-      `分块估算合计 ≈${scaled.toLocaleString('en-US')} token${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
+      `分块估算合计 ≈${formatTokens(scaled)} token${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
     ];
     if (images) notes.push('图片按 GPT-5.4 规则参考估算');
     if (tokenProfile.hidden !== null)
-      notes.push(`基线估算值 ≈${tokenProfile.hidden.toLocaleString('en-US')} token`);
+      notes.push(`基线估算值 ≈${formatTokens(tokenProfile.hidden)} token`);
     else notes.push('该后端未标定，按 1:1 计数');
     build.append(
       node('p', `${notes.join(' · ')}；历史投影不对应单次请求，不显示输入占比。`, 'pi-usage'),
@@ -3589,9 +3593,9 @@ function renderList() {
       const tokenCell = node(
         'td',
         totals.length
-          ? sum.toLocaleString('en-US')
+          ? formatTokens(sum)
           : historyTotal !== undefined
-            ? historyTotal.toLocaleString('en-US')
+            ? formatTokens(historyTotal)
             : '未知',
       );
       tokenCell.title = totals.length

@@ -884,6 +884,91 @@ test('home overview uses deduplicated clone token totals', async () => {
   assert.match(view.el('home-overview').text(), /总缓存命中率40\.0%/);
 });
 
+test('token totals switch to M and B at three million with three decimals', async () => {
+  const usage = (prompt: number, completion: number) => ({
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+  });
+  const view = await page('', [
+    {
+      ...request,
+      id: 'small',
+      sessionId: 'small',
+      createdAt: '2026-01-01T00:00:00Z',
+      usage: usage(1_000_000, 1_999_999),
+    },
+    {
+      ...request,
+      id: 'million',
+      sessionId: 'million',
+      createdAt: '2026-01-02T00:00:00Z',
+      usage: usage(1_000_000, 2_000_000),
+    },
+    {
+      ...request,
+      id: 'billion',
+      sessionId: 'billion',
+      createdAt: '2026-01-03T00:00:00Z',
+      usage: usage(2_000_000_000, 1_000_000_000),
+    },
+  ]);
+  view.setCostTotals([
+    {
+      amount: 0,
+      covered: 0,
+      count: 3,
+      inputTokens: 2_002_000_000,
+      outputTokens: 1_003_999_999,
+      totalTokens: 3_005_999_999,
+      cachedTokens: 0,
+      pairedInputTokens: 0,
+      inputCount: 3,
+      outputCount: 3,
+      totalCount: 3,
+      cachedCount: 0,
+    },
+  ]);
+  await view.poll();
+  const tokens = new Map(
+    view
+      .el('sessions')
+      .children.map((row) => [row.children[0]?.children[0]?.title, row.children[2]?.text()]),
+  );
+  assert.equal(tokens.get('small'), '2,999,999');
+  assert.equal(tokens.get('million'), '3.000M');
+  assert.equal(tokens.get('billion'), '3.000B');
+  const overview = view.el('home-overview').text();
+  assert.match(overview, /输入 token2002\.000M/);
+  assert.match(overview, /总 token3\.006B/);
+});
+
+test('model chart uses M and B units for token values', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 0,
+      covered: 0,
+      count: 1,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'big',
+          tokens: 3_000_000,
+          tokenCount: 1,
+          amount: 0,
+          costCount: 0,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  const nodes = descendants([view.el('home-overview')]);
+  const legend = nodes.find((item) => item.className === 'model-chart-legend-item');
+  assert.match(legend?.text() ?? '', /big3\.000M/);
+  assert(nodes.some((item) => item.tagName === 'text' && item.text() === '3.000M'));
+});
+
 test('pi history labels inferred message usage as an estimate', async () => {
   const view = await page('?session=session', []);
   view.setProjection({
