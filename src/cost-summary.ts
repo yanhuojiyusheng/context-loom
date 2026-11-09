@@ -134,16 +134,18 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
       ...(typeof item.responseId === 'string' ? (index.ids.get(item.responseId) ?? []) : []),
       ...(k ? (index.keys.get(k) ?? []) : []),
     ]);
-    return [...choices].filter((i) =>
-      isHistory ? matches(item, others[i]!) : matches(others[i]!, item),
-    );
+    return [...choices].filter((i) => {
+      const other = others[i];
+      return other !== undefined && (isHistory ? matches(item, other) : matches(other, item));
+    });
   };
   const historyMatches = history.map((item) => candidates(item, true));
   const actualMatches = actual.map((item) => candidates(item, false));
   const values: CostRecord[] = [];
   for (const [i, item] of history.entries()) {
     const target = historyMatches[i];
-    if (target?.length === 1 && actualMatches[target[0]!]?.length === 1) continue;
+    const only = target?.length === 1 ? target[0] : undefined;
+    if (only !== undefined && actualMatches[only]?.length === 1) continue;
     values.push(item);
   }
   for (const [i, item] of actual.entries()) {

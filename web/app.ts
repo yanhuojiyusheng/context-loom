@@ -1611,8 +1611,12 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     '#b66f68',
     '#668b85',
     '#a27d87',
-  ];
-  const colorsByModel = new Map(models.map((model, i) => [model, colors[i % colors.length]!]));
+  ] as const;
+  // 模型数量不固定，颜色按顺序循环；索引越界时回到第一个色板颜色。
+  const modelColor = (model: string) => {
+    const index = models.indexOf(model);
+    return colors[index < 0 ? 0 : index % colors.length] ?? colors[0];
+  };
   const totals = days.map((day) =>
     rows.filter((row) => row.day === day).reduce((sum, row) => sum + row[modelChartMetric], 0),
   );
@@ -1671,7 +1675,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     for (const model of models) {
       if (selectedChartModel && model !== selectedChartModel) continue;
       const row = groups.get(JSON.stringify([day, model]));
-      if (!row || !row[modelChartMetric] || !max) continue;
+      if (!row?.[modelChartMetric] || !max) continue;
       const height = (row[modelChartMetric] / max) * 160;
       y -= height;
       const bar = svg('rect');
@@ -1679,7 +1683,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       bar.setAttribute('y', String(y));
       bar.setAttribute('width', String(barWidth));
       bar.setAttribute('height', String(height));
-      bar.setAttribute('fill', colorsByModel.get(model)!);
+      bar.setAttribute('fill', modelColor(model));
       const title = svg('title');
       const count = modelChartMetric === 'tokens' ? row.tokenCount : row.costCount;
       title.textContent = `${day} UTC · ${model} · ${format(row[modelChartMetric])} · ${count}/${row.count} 条有数据`;
@@ -1726,7 +1730,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       for (const row of daily) {
         const item = node('div', undefined, 'model-tooltip-row');
         const swatch = node('span', undefined, 'model-chart-swatch');
-        swatch.style.backgroundColor = colorsByModel.get(row.model)!;
+        swatch.style.backgroundColor = modelColor(row.model);
         const name = node('span', row.model, 'model-tooltip-name');
         const valid = modelChartMetric === 'tokens' ? row.tokenCount : row.costCount;
         item.append(swatch, name, node('strong', valid ? format(row[modelChartMetric]) : '未知'));
@@ -1798,14 +1802,14 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     });
     const label = node('div', undefined, 'model-chart-legend-label');
     const swatch = node('span', undefined, 'model-chart-swatch');
-    swatch.style.backgroundColor = colorsByModel.get(model)!;
+    swatch.style.backgroundColor = modelColor(model);
     const name = node('span', model, 'model-chart-model');
     name.title = model;
     const valueLabel = node('strong', covered ? format(value) : '未知', 'model-chart-model-value');
     label.append(swatch, name, valueLabel);
     const track = node('div', undefined, 'model-chart-track');
     const fill = node('span', undefined, 'model-chart-track-fill');
-    fill.style.backgroundColor = colorsByModel.get(model)!;
+    fill.style.backgroundColor = modelColor(model);
     fill.style.width = `${grandTotal > 0 ? (value / grandTotal) * 100 : 0}%`;
     track.append(fill);
     const details = node(

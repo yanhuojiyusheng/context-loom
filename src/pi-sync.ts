@@ -304,8 +304,10 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
     const dirs = [root];
     const paths: string[] = [];
     for (let index = 0; index < dirs.length; index++) {
-      for await (const entry of await opendir(dirs[index]!)) {
-        const path = join(dirs[index]!, entry.name);
+      const dir = dirs[index];
+      if (!dir) break;
+      for await (const entry of await opendir(dir)) {
+        const path = join(dir, entry.name);
         if (entry.isDirectory()) {
           if (entry.name === 'subagent-artifacts') continue;
           if (dirs.length >= maxFiles) throw new Error('Directory limit');
@@ -345,7 +347,8 @@ function discoverFiles(root: string, maxFiles: number, signal: AbortSignal): Pro
       signal.removeEventListener('abort', abort);
       void worker.terminate();
       if (error) reject(error);
-      else resolve(paths!);
+      else if (paths) resolve(paths);
+      else reject(new Error('Directory discovery returned no paths'));
     };
     const abort = () => finish(new Error('Sync stopped'));
     signal.addEventListener('abort', abort, { once: true });
@@ -409,8 +412,9 @@ function readSnapshot(
       (message: { value?: Snapshot; batch?: EntryBatch; error?: string; detail?: string }) => {
         if (settled) return;
         if (message.batch) {
+          const batch = message.batch;
           batchPending = Promise.resolve().then(() => {
-            if (!signal?.aborted) return onBatch?.(message.batch!);
+            if (!signal?.aborted) return onBatch?.(batch);
           });
           void batchPending.then(
             () => {
@@ -583,8 +587,7 @@ export class PiSync {
       const sources = await this.storage.listPiSourceRefs();
       const source = sources.find((item) => item.id === sourceId);
       if (
-        !source ||
-        source.status !== 'available' ||
+        source?.status !== 'available' ||
         sources.filter((item) => item.sessionId === source.sessionId).length !== 1
       )
         return false;
@@ -643,9 +646,11 @@ export class PiSync {
     const update = () =>
       priorityTargets ? Promise.resolve() : this.storage.setPiSyncState({ ...state });
     const fail = (root: string, path?: string) => {
-      if (state.failures!.some((item) => item.root === root && item.path === path)) return;
-      state.failures!.push({ root, ...(path ? { path } : {}) });
-      state.failed = state.failures!.length;
+      state.failures ??= [];
+      const failures = state.failures;
+      if (failures.some((item) => item.root === root && item.path === path)) return;
+      failures.push({ root, ...(path ? { path } : {}) });
+      state.failed = failures.length;
       state.error = 'One or more sources could not be synced';
     };
     await update();
@@ -687,7 +692,8 @@ export class PiSync {
         // before using a partial scan; otherwise a conflict could briefly look unique.
         // With several roots the normal complete scan retains the safety proof.
         if (this.options.roots.length !== 1) return;
-        const root = this.options.roots[0]!;
+        const [root] = this.options.roots;
+        if (!root) return;
         const resolvedRoot = await realpath(root);
         const matchingFiles = new Map<string, string>();
         for (const path of paths) {
@@ -860,7 +866,8 @@ export class PiSync {
                 active.checkpoint.line !== undefined &&
                 active.checkpoint.segments &&
                 active.checkpoint.segments.length < 512 &&
-                active.checkpoint.segmentFingerprint
+                active.checkpoint.segmentFingerprint &&
+                active.checkpoint.header
               ) {
                 fast = {
                   segments: active.checkpoint.segments,
@@ -872,7 +879,7 @@ export class PiSync {
                 try {
                   value = await read({
                     ...job,
-                    header: active.checkpoint.header!,
+                    header: active.checkpoint.header,
                     resumeOffset: fast.offset,
                     resumeLine: fast.line,
                     fastCheckpoint: { segments: fast.segments, fingerprint: fast.fingerprint },
@@ -888,15 +895,14 @@ export class PiSync {
                   fast = undefined;
                 }
               }
-              if (!value && modern && active) {
+              const checkpoint = active?.checkpoint;
+              if (!value && modern && active && checkpoint?.header) {
                 try {
                   const resumed = await read({
                     ...job,
-                    header: active.checkpoint!.header!,
+                    header: checkpoint.header,
                     resumeOffset: active.offset,
-                    ...(active.checkpoint?.line !== undefined
-                      ? { resumeLine: active.checkpoint.line }
-                      : {}),
+                    ...(checkpoint.line !== undefined ? { resumeLine: checkpoint.line } : {}),
                     prefixLength: active.offset,
                   });
                   if (
@@ -929,7 +935,7 @@ export class PiSync {
                   ...signature,
                   root,
                   snapshot: value,
-                  checkedAt: fast ? verified!.checkedAt : Date.now(),
+                  checkedAt: fast && verified ? verified.checkedAt : Date.now(),
                 });
               }
               if (!seen.has(value.identity)) {
@@ -1003,13 +1009,15 @@ export class PiSync {
       for (const source of sources) {
         const session = String(source.sessionId),
           id = String(source.identity);
-        if (!counts.has(session)) counts.set(session, new Set());
-        counts.get(session)!.add(id);
+        const set = counts.get(session) ?? new Set<string>();
+        set.add(id);
+        counts.set(session, set);
       }
       for (const candidate of candidates) {
         const { sessionId, identity: id } = candidate.snapshot;
-        if (!counts.has(sessionId)) counts.set(sessionId, new Set());
-        counts.get(sessionId)!.add(id);
+        const set = counts.get(sessionId) ?? new Set<string>();
+        set.add(id);
+        counts.set(sessionId, set);
       }
       state.phase = 'importing';
       await update();
@@ -1019,7 +1027,8 @@ export class PiSync {
         const priorityIndex = candidates.findIndex(
           (candidate) => candidate.snapshot.sessionId === this.prioritySession,
         );
-        const candidate = candidates.splice(priorityIndex < 0 ? 0 : priorityIndex, 1)[0]!;
+        const candidate = candidates.splice(Math.max(0, priorityIndex), 1)[0];
+        if (!candidate) break;
         const metadata = candidate.snapshot;
         const id = createHash('sha256').update(metadata.identity).digest('hex');
         // Cleanup tombstones also reject late writes. Rediscovery cannot lift that fence.

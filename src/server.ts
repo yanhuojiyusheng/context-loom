@@ -536,7 +536,7 @@ export function createLoomServer({
             }
             await sync.scan();
             const state = await storage.getPiSyncState();
-            if (!state || state.phase !== 'idle' || Number(state.failed) !== 0) {
+            if (state?.phase !== 'idle' || Number(state.failed) !== 0) {
               json(res, 409, { error: 'Sync incomplete or source conflict; operation refused' });
               return;
             }
@@ -553,7 +553,11 @@ export function createLoomServer({
               return;
             }
             if (deleting) {
-              const currentSource = matching[0]!;
+              const currentSource = matching[0];
+              if (!currentSource) {
+                json(res, 409, { error: 'Source disappeared; operation refused' });
+                return;
+              }
               let absent = false;
               try {
                 await lstat(String(source.path));

@@ -577,9 +577,9 @@ test('restart fully verifies a previously segmented checkpoint', async () => {
   }
 });
 
-const header = (id: string) => JSON.stringify({ type: 'session', id, version: 3 }) + '\n';
+const header = (id: string) => `${JSON.stringify({ type: 'session', id, version: 3 })}\n`;
 const entry = (id: string, parentId: string | null = null) =>
-  JSON.stringify({ type: 'message', id, parentId, message: { role: 'user', content: id } }) + '\n';
+  `${JSON.stringify({ type: 'message', id, parentId, message: { role: 'user', content: id } })}\n`;
 
 async function snapshotInWorker(job: Record<string, unknown>) {
   const worker = new Worker(new URL('../src/pi-sync.ts', import.meta.url), {
@@ -659,7 +659,7 @@ test('snapshot fast resume returns segmented proof for complete appended lines',
     },
   ];
   try {
-    await writeFile(file, prefix + suffix + '{"type":');
+    await writeFile(file, `${prefix}${suffix}{"type":`);
     const result = await snapshotInWorker({
       path: file,
       root: dir,
@@ -671,7 +671,7 @@ test('snapshot fast resume returns segmented proof for complete appended lines',
         fingerprint: segmentFingerprint(segments, Buffer.byteLength(prefix)),
       },
     });
-    assert.equal(result.parsedBytes, Buffer.byteLength(suffix + '{"type":'));
+    assert.equal(result.parsedBytes, Buffer.byteLength(`${suffix}{"type":`));
     assert.equal(result.offset, Buffer.byteLength(prefix + suffix));
     assert.deepEqual(
       result.entries.map((item) => item.id),
@@ -711,7 +711,7 @@ test('snapshot rejects a checkpoint inside a line and retains legacy full parsin
       /complete-line boundary/,
     );
     const legacyHeader = { type: 'session', id: 's', version: 1 };
-    const prefix = `${JSON.stringify(legacyHeader)}\n` + entry('ignored-id');
+    const prefix = `${JSON.stringify(legacyHeader)}\n${entry('ignored-id')}`;
     const suffix = `${JSON.stringify({ type: 'compaction', firstKeptEntryId: 1, summary: 'legacy' })}\n`;
     await writeFile(file, prefix + suffix);
     const result = await snapshotInWorker({
@@ -812,7 +812,7 @@ test('isolated sync imports, retries partial lines and safely replaces rewritten
   const file = join(root, 'one.jsonl');
   const store = new AsyncStorage(join(dir, 'store.db'));
   try {
-    await writeFile(file, header('s') + entry('a') + '{"type":');
+    await writeFile(file, `${header('s')}${entry('a')}{"type":`);
     const sync = new PiSync(store, { roots: [root], batchEntries: 1 });
     await sync.scan();
     let sources = await store.listPiSources();
@@ -928,7 +928,7 @@ test('legacy checkpoints without a line count can resume and acquire one', async
   const store = new AsyncStorage(join(dir, 'store.db'));
   const sync = new PiSync(store, { roots: [root] });
   try {
-    await writeFile(file, header('s') + '\n' + entry('a'));
+    await writeFile(file, `${header('s')}\n${entry('a')}`);
     await sync.scan();
     const id = String((await store.listPiSources())[0]!.id);
     const active = (await store.listPiGenerations(id)).find((item) => item.active);
@@ -1157,7 +1157,7 @@ test('imports a history file larger than four MiB', async () => {
         message: { role: 'user', content: 'x'.repeat(900) },
       }),
     );
-    await writeFile(join(root, 'large.jsonl'), header('large') + entries.join('\n') + '\n');
+    await writeFile(join(root, 'large.jsonl'), `${header('large')}${entries.join('\n')}\n`);
     await new PiSync(store, { roots: [root] }).scan();
     const sources = await store.listPiSources();
     assert.equal(sources.length, 1);
@@ -1194,7 +1194,7 @@ test('limits batches by bytes as well as entry count', async () => {
         message: { role: 'user', content: 'x'.repeat(400_000) },
       }),
     );
-    await writeFile(join(root, 'a.jsonl'), header('s') + rows.join('\n') + '\n');
+    await writeFile(join(root, 'a.jsonl'), `${header('s')}${rows.join('\n')}\n`);
     await new PiSync(wrapped, { roots: [root], batchEntries: 64 }).scan();
     assert.equal((await store.getPiSyncState())?.phase, 'idle');
     assert.equal(batches.flatMap((batch) => batch.entries).length, 5);

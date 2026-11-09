@@ -1690,7 +1690,8 @@ export class Storage {
       }
     }
     if (rows.length === 32) {
-      batch.after = rows[rows.length - 1]!.offset;
+      const last = rows.at(-1);
+      if (last) batch.after = last.offset;
       return false;
     }
     try {
@@ -1945,7 +1946,7 @@ export class Storage {
         sources.map((source, index) => ({
           path: String(source.path),
           ...(typeof source.parentPath === 'string' ? { parentPath: source.parentPath } : {}),
-          records: identityBySource[index]!,
+          records: identityBySource[index] ?? [],
         })),
       );
       const indexById = new Map(sources.map((source, index) => [String(source.id), index]));
@@ -1953,9 +1954,9 @@ export class Storage {
       const totals: SessionCostTotal[] = [];
       for (const { source, captures: records } of scopes) {
         const index = source ? indexById.get(String(source.id)) : undefined;
-        const history = index === undefined ? [] : historyBySource[index]!;
+        const history = index === undefined ? [] : (historyBySource[index] ?? []);
         const keys = new Map(
-          (index === undefined ? [] : cloned[index]!).map((item) => [
+          (index === undefined ? [] : (cloned[index] ?? [])).map((item) => [
             JSON.stringify([item.id, item.contentHash]),
             item.globalKey,
           ]),

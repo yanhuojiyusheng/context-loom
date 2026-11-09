@@ -5,5 +5,20 @@
   "formatter": { "enabled": true, "indentStyle": "space", "lineWidth": 100 },
   "javascript": { "formatter": { "quoteStyle": "single" } },
   "linter": { "enabled": true, "rules": { "preset": "recommended" } },
-  "assist": { "actions": { "source": { "organizeImports": "on" } } }
+  "assist": { "actions": { "source": { "organizeImports": "on" } } },
+  "overrides": [
+    {
+      "includes": ["web/style.css"],
+      // 这张手写样式表按「先分区、后覆盖」组织：后面的通用选择器（label、button 等）
+      // 本来就不应该覆盖前面更具体的组件样式。规则在本文件里只报跨组件的特异性对比，
+      // 没有实际冲突，逐条调序反而有改变层叠结果的风险。
+      "linter": { "rules": { "style": { "noDescendingSpecificity": "off" } } }
+    },
+    {
+      "includes": ["tests/**"],
+      // 测试常见 `assert(x); x!` 写法：断言函数不收窄类型，去掉 `!` 只会换来
+      // 无意义的运行时判空。实现代码（src、web、extensions）仍然禁止非空断言。
+      "linter": { "rules": { "style": { "noNonNullAssertion": "off" } } }
+    }
+  ]
 }
