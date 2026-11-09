@@ -395,7 +395,7 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
         modelUsage: [
           {
             day: '2026-11-01',
-            model: 'codex/gpt-6.1-terra',
+            model: 'gpt-6.1-terra',
             tokens: 1000000,
             tokenCount: 1,
             amount: 2,

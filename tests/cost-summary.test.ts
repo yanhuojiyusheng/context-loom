@@ -47,6 +47,37 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
   );
 });
 
+test('model usage merges provider prefixes and priced aliases', () => {
+  const rows = modelUsageByDay([
+    { createdAt: '2026-01-01T01:00:00Z', model: 'codex/gpt-6.1-terra' },
+    { createdAt: '2026-01-01T02:00:00Z', model: 'gpt-6.1-terra' },
+    {
+      createdAt: '2026-01-01T03:00:00Z',
+      model: 'group/sol',
+      cost: { model: 'gpt-6.1-terra' },
+    },
+    {
+      createdAt: '2026-01-01T04:00:00Z',
+      model: 'group/sol',
+      responseModel: 'gpt-6.1-terra',
+    },
+    { createdAt: '2026-01-01T05:00:00Z', model: 'deepseek/deepseek-v4.1-flash-1017' },
+    { createdAt: '2026-01-01T06:00:00Z', model: 'deepseek-flash' },
+    { createdAt: '2026-01-01T07:00:00Z', model: 'workbuddy/deepseek-v4.1-flash' },
+    { createdAt: '2026-01-01T08:00:00Z', model: 'codex/gpt-6.1-sol' },
+    { createdAt: '2026-01-01T09:00:00Z', model: 'custom-route/foo' },
+  ]);
+  assert.deepEqual(
+    rows.map((row) => [row.model, row.count]),
+    [
+      ['custom-route/foo', 1],
+      ['deepseek-flash', 3],
+      ['gpt-6.1-sol', 1],
+      ['gpt-6.1-terra', 4],
+    ],
+  );
+});
+
 test('session totals merge only unambiguous replies and preserve unknown cost coverage', () => {
   const history = [
     { responseId: 'x', cost: { amount: 1 } },

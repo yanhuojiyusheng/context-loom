@@ -14,7 +14,7 @@ import {
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
-const sessionTotalsVersion = `${piCostViewVersion}:usage-v1`;
+const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
 type SessionCostTotal = ReturnType<typeof sumSessionCosts> &
   ReturnType<typeof sumUsage> & {
     modelUsage: ReturnType<typeof modelUsageByDay>;

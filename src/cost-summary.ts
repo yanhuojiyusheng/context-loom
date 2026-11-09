@@ -2,6 +2,7 @@ import { officialPrice } from './cost.ts';
 
 export interface CostRecord {
   responseId?: unknown;
+  responseModel?: unknown;
   branchId?: unknown;
   historyParentId?: unknown;
   complete?: unknown;
@@ -168,14 +169,24 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
   return values;
 }
 
+export function modelLabel(record: CostRecord): string {
+  const candidates = [object(record.cost).model, record.responseModel, record.model]
+    .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+    .map((value) => value.trim());
+  for (const candidate of candidates) {
+    const price = officialPrice(candidate);
+    if (price) return price.model;
+  }
+  return candidates[0] ?? '未知模型';
+}
+
 export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
   const groups = new Map<string, ModelUsage>();
   for (const record of records) {
     const time = typeof record.createdAt === 'string' ? Date.parse(record.createdAt) : NaN;
     if (!Number.isFinite(time)) continue;
     const day = new Date(time).toISOString().slice(0, 10);
-    const model =
-      typeof record.model === 'string' && record.model.trim() ? record.model.trim() : '未知模型';
+    const model = modelLabel(record);
     const key = JSON.stringify([day, model]);
     const bucket = groups.get(key) ?? {
       day,
