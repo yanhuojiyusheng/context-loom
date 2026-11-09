@@ -548,6 +548,41 @@ test('paged session lists report conflicts across pages and retain every source'
   });
 });
 
+test('paged session lists report hidden and conflict state per session', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-hid', 'session-hid');
+    await seed(storage, dir, 'source-open', 'session-open');
+    await seed(storage, dir, 'dup-a', 'session-dup');
+    await seed(storage, dir, 'dup-b', 'session-dup');
+    await storage.hidePiSession('session-hid');
+    await storage.hidePiSession('session-dup');
+    const paged = await json(base, '/api/pi/sessions?after=');
+    assert.equal(paged.status, 200);
+    const byId = new Map(
+      paged.body.sources.map((source: { id: string }) => [source.id, source] as const),
+    );
+    const hidden = byId.get('source-hid') as
+      | { hidden: boolean; conflict: boolean; hiddenBaselineEstablished: boolean }
+      | undefined;
+    assert.ok(hidden);
+    assert.equal(hidden.hidden, true);
+    assert.equal(hidden.conflict, false);
+    assert.equal(hidden.hiddenBaselineEstablished, false);
+    const open = byId.get('source-open') as { hidden: boolean } | undefined;
+    assert.ok(open);
+    assert.equal(open.hidden, false);
+    // 同一会话有多个来源时不推测归属，保持可见并标记冲突。
+    const dup = await json(base, '/api/pi/sessions?session=session-dup');
+    assert.equal(dup.body.sources.length, 2);
+    assert.ok(
+      dup.body.sources.every(
+        (source: { hidden: boolean; conflict: boolean }) =>
+          Boolean(source.conflict) && !source.hidden,
+      ),
+    );
+  });
+});
+
 test('cost totals API reads persistent per-session totals', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await storage.putPiSource({

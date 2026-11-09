@@ -396,17 +396,32 @@ export function createLoomServer({
               ? refs.filter((source) => String(source.id) > after).slice(0, 20)
               : refs.filter((source) => source.sessionId === session);
           const hidden = await storage.listHiddenPiSessions();
+          const hiddenBySession = new Map(hidden.map((item) => [String(item.sessionId), item]));
+          // 每个会话的来源数只数一次，后续按会话查表。
+          const peersBySession = new Map<string, number>();
+          for (const ref of refs) {
+            const sessionId = String(ref.sessionId);
+            peersBySession.set(sessionId, (peersBySession.get(sessionId) ?? 0) + 1);
+          }
+          const pageIds = page.map((ref) => String(ref.id));
+          const sourceById = new Map(
+            (pageIds.length ? await storage.listPiSources(pageIds) : []).map((source) => [
+              String(source.id),
+              source,
+            ]),
+          );
           const sources = [];
           for (const ref of page) {
-            const [source] = await storage.listPiSources(String(ref.id));
+            const source = sourceById.get(String(ref.id));
             if (!source || source.status === 'cleaned') continue;
-            const peers = refs.filter((other) => other.sessionId === source.sessionId).length;
+            const sessionId = String(source.sessionId);
+            const hiddenItem = hiddenBySession.get(sessionId);
+            const peers = peersBySession.get(sessionId) ?? 0;
             sources.push({
               ...source,
-              hidden: peers === 1 && hidden.some((item) => item.sessionId === source.sessionId),
-              hiddenBaselineEstablished: hidden.some(
-                (item) => item.sessionId === source.sessionId && item.baselineOffset !== null,
-              ),
+              hidden: peers === 1 && hiddenItem !== undefined,
+              hiddenBaselineEstablished:
+                hiddenItem !== undefined && hiddenItem.baselineOffset !== null,
               conflict: peers > 1,
             });
           }
@@ -422,19 +437,27 @@ export function createLoomServer({
           (source) => source.status !== 'cleaned',
         );
         const hidden = await storage.listHiddenPiSessions();
+        const hiddenBySession = new Map(hidden.map((item) => [String(item.sessionId), item]));
+        const peersBySession = new Map<string, number>();
+        for (const source of sources) {
+          const sessionId = String(source.sessionId);
+          peersBySession.set(sessionId, (peersBySession.get(sessionId) ?? 0) + 1);
+        }
         json(
           res,
           200,
-          sources.map((source) => ({
-            ...source,
-            hidden:
-              sources.filter((other) => other.sessionId === source.sessionId).length === 1 &&
-              hidden.some((item) => item.sessionId === source.sessionId),
-            hiddenBaselineEstablished: hidden.some(
-              (item) => item.sessionId === source.sessionId && item.baselineOffset !== null,
-            ),
-            conflict: sources.filter((other) => other.sessionId === source.sessionId).length > 1,
-          })),
+          sources.map((source) => {
+            const sessionId = String(source.sessionId);
+            const hiddenItem = hiddenBySession.get(sessionId);
+            const peers = peersBySession.get(sessionId) ?? 0;
+            return {
+              ...source,
+              hidden: peers === 1 && hiddenItem !== undefined,
+              hiddenBaselineEstablished:
+                hiddenItem !== undefined && hiddenItem.baselineOffset !== null,
+              conflict: peers > 1,
+            };
+          }),
         );
         return;
       }
