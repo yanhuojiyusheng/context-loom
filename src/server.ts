@@ -19,6 +19,7 @@ import {
 import { PiSync } from './pi-sync.ts';
 import { decodeResponse, object } from './protocol.ts';
 import { projectRoot } from './service.ts';
+import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
@@ -261,7 +262,25 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid page' });
           return;
         }
-        const result = await storage.homeSessionPage(page, limit);
+        const sort = (params.get('sort') ?? 'updated') as HomeSessionSort;
+        const direction = (params.get('dir') ?? 'desc') as HomeSortDirection;
+        if (
+          !['requests', 'tokens', 'cost', 'model', 'updated'].includes(sort) ||
+          (direction !== 'asc' && direction !== 'desc')
+        ) {
+          json(res, 400, { error: 'Invalid sort' });
+          return;
+        }
+        // 费用排序需要全库汇总；已有首页总览时直接复用，避免每个分页都等待。
+        if (sort === 'cost' && !(await storage.lastSessionCostTotals())) {
+          if (!costTotalsPending) {
+            costTotalsPending = storage.listSessionCostTotals().finally(() => {
+              costTotalsPending = undefined;
+            });
+          }
+          await costTotalsPending;
+        }
+        const result = await storage.homeSessionPage(page, limit, sort, direction);
         const sources = [];
         for (const row of result.rows) {
           if (typeof row.sourceId !== 'string') continue;
@@ -269,7 +288,7 @@ export function createLoomServer({
           if (source)
             sources.push({
               ...source,
-              updatedAt: row.updated || null,
+              updatedAt: row.updated || source.updatedAt || null,
               conflict: Boolean(row.conflict),
               hidden: false,
             });
@@ -285,6 +304,10 @@ export function createLoomServer({
         }));
         json(res, 200, {
           total: result.total,
+          order: result.rows.map((row) => ({
+            sessionId: String(row.sessionId),
+            sourceId: typeof row.sourceId === 'string' ? row.sourceId : null,
+          })),
           sources,
           records,
           hidden: result.hidden.map((row) => ({

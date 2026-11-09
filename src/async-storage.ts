@@ -118,8 +118,10 @@ export class AsyncStorage {
   list(sessionIds?: string[]): Promise<ReturnType<Storage['list']>> {
     return this.call('list', [sessionIds], 'interactive');
   }
-  homeSessionPage(page: number, limit: number): Promise<ReturnType<Storage['homeSessionPage']>> {
-    return this.call('homeSessionPage', [page, limit], 'interactive');
+  homeSessionPage(
+    ...args: Parameters<Storage['homeSessionPage']>
+  ): Promise<ReturnType<Storage['homeSessionPage']>> {
+    return this.call('homeSessionPage', args, 'interactive');
   }
   previousRecordId(id: string): Promise<string | undefined> {
     return this.call('previousRecordId', [id], 'interactive');

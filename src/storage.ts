@@ -15,6 +15,9 @@ import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
+export type HomeSessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
+export type HomeSortDirection = 'asc' | 'desc';
+
 type SessionCostTotal = ReturnType<typeof sumSessionCosts> &
   ReturnType<typeof sumUsage> & {
     modelUsage: ReturnType<typeof modelUsageByDay>;
@@ -698,14 +701,37 @@ export class Storage {
     });
   }
 
-  homeSessionPage(page: number, limit: number) {
+  homeSessionPage(
+    page: number,
+    limit: number,
+    sort: HomeSessionSort = 'updated',
+    direction: HomeSortDirection = 'desc',
+  ) {
+    const tokenColumns =
+      sort === 'tokens'
+        ? `,
+        SUM(CASE WHEN json_type(summary, '$.usage.prompt_tokens') IN ('integer', 'real')
+          AND json_type(summary, '$.usage.completion_tokens') IN ('integer', 'real')
+          THEN json_extract(summary, '$.usage.prompt_tokens') + json_extract(summary, '$.usage.completion_tokens')
+          ELSE 0 END) AS tokens,
+        SUM(CASE WHEN json_type(summary, '$.usage.prompt_tokens') IN ('integer', 'real')
+          AND json_type(summary, '$.usage.completion_tokens') IN ('integer', 'real')
+          THEN 1 ELSE 0 END) AS tokenCount`
+        : '';
+    const modelColumn =
+      sort === 'model'
+        ? `,
+        (SELECT json_extract(r.summary, '$.model') FROM records r
+          WHERE r.session_id = records.session_id ORDER BY r.created_at DESC LIMIT 1) AS model`
+        : '';
     const cte = `WITH source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
       SELECT s.id, s.session_id, c.n
       FROM pi_sources s JOIN source_counts c ON c.session_id=s.session_id WHERE s.status <> 'cleaned'
     ), captured AS (
-      SELECT session_id, MAX(created_at) AS updated FROM records WHERE session_id IS NOT NULL GROUP BY session_id
+      SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
+      FROM records WHERE session_id IS NOT NULL GROUP BY session_id
     ), normal_ids AS (
       SELECT session_id FROM captured UNION SELECT session_id FROM source_rows WHERE n=1
     ), rows AS (
@@ -717,19 +743,99 @@ export class Storage {
       UNION ALL
       SELECT s.session_id, s.id, 1, '' FROM source_rows s WHERE s.n>1
     )`;
-    const total = Number(this.db.prepare(`${cte} SELECT COUNT(*) AS n FROM rows`).get()?.n ?? 0);
-    const rows = this.db
+    const sourceUpdated = `(SELECT MAX(e.timestamp) FROM pi_entries e
+      WHERE e.source_id = rows.sourceId
+        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
+    const sourceReplies = `(SELECT COUNT(*) FROM pi_entries e
+      WHERE e.source_id = rows.sourceId
+        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
+    const sourceTokens = `(SELECT SUM(json_extract(e.raw, '$.message.usage.totalTokens')) FROM pi_entries e
+      WHERE e.source_id = rows.sourceId
+        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
+    const sourceModel = `(SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
+        NULLIF(json_extract(e.raw, '$.message.model'), '')) FROM pi_entries e
+      WHERE e.source_id = rows.sourceId
+        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
+      ORDER BY e.offset DESC LIMIT 1)`;
+    const sortKeys: Record<HomeSessionSort, string> = {
+      updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
+      requests: `MAX(COALESCE(c.requests, 0), COALESCE(${sourceReplies}, 0))`,
+      tokens: `CASE WHEN COALESCE(c.tokenCount, 0) > 0 THEN c.tokens ELSE NULLIF(${sourceTokens}, 0) END`,
+      cost: `CASE WHEN COALESCE(json_extract(t.summary, '$.covered'), 0) > 0
+        THEN json_extract(t.summary, '$.amount') ELSE NULL END`,
+      model: `COALESCE(c.model, ${sourceModel})`,
+    };
+    const order = direction === 'asc' ? 'ASC' : 'DESC';
+    const sorted = this.db
       .prepare(
-        `${cte} SELECT * FROM rows ORDER BY updated DESC, sessionId, sourceId LIMIT ? OFFSET ?`,
+        `${cte} SELECT * FROM (
+          SELECT rows.sessionId, rows.sourceId, rows.conflict,
+            c.updated AS capturedUpdated, ${sortKeys[sort]} AS sortKey,
+            COUNT(*) OVER () AS total
+          FROM rows
+          LEFT JOIN captured c ON rows.conflict = 0 AND c.session_id = rows.sessionId
+          LEFT JOIN session_cost_totals t ON t.scope = CASE
+            WHEN rows.conflict = 1 OR COALESCE(c.requests, 0) = 0 THEN 'source:' || rows.sourceId
+            ELSE 'session:' || rows.sessionId END
+        ) ORDER BY (sortKey IS NULL) ASC, sortKey ${order}, capturedUpdated DESC, sessionId, sourceId
+        LIMIT ? OFFSET ?`,
       )
       .all(limit, page * limit);
+    const first = sorted[0];
+    const total = first
+      ? Number(first.total)
+      : Number(this.db.prepare(`${cte} SELECT COUNT(*) AS total FROM rows`).get()?.total ?? 0);
+    // 只有分页出现的少量行需要合并来源的最近回复时间。
+    const sourceIds = sorted.flatMap((row) =>
+      typeof row.sourceId === 'string' ? [row.sourceId] : [],
+    );
+    const updatedBySource = new Map<string, string>();
+    if (sourceIds.length) {
+      const placeholders = sourceIds.map(() => '?').join(',');
+      const updated = this.db
+        .prepare(
+          `SELECT e.source_id AS sourceId, MAX(e.timestamp) AS updated FROM pi_entries e
+          WHERE e.source_id IN (${placeholders})
+            AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = e.source_id)
+            AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
+          GROUP BY e.source_id`,
+        )
+        .all(...sourceIds);
+      for (const row of updated)
+        if (typeof row.sourceId === 'string' && typeof row.updated === 'string')
+          updatedBySource.set(row.sourceId, row.updated);
+    }
     const hidden = this.db
-      .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.status,
+      .prepare(`WITH counts AS (
+        SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
+      ) SELECT s.id, s.session_id AS sessionId, s.path, s.status,
       1 AS hidden, (h.baseline_hash IS NOT NULL) AS hiddenBaselineEstablished
       FROM pi_hidden h JOIN pi_sources s ON s.session_id=h.session_id
-      WHERE s.status <> 'cleaned' AND (SELECT COUNT(*) FROM pi_sources p WHERE p.session_id=s.session_id AND p.status <> 'cleaned')=1`)
+      JOIN counts c ON c.session_id=s.session_id AND c.n=1
+      WHERE s.status <> 'cleaned'`)
       .all();
-    return { total, rows, hidden };
+    return {
+      total,
+      rows: sorted.map((row) => ({
+        sessionId: row.sessionId,
+        sourceId: row.sourceId,
+        conflict: Number(row.conflict),
+        updated:
+          [
+            typeof row.capturedUpdated === 'string' ? row.capturedUpdated : '',
+            typeof row.sourceId === 'string' ? (updatedBySource.get(row.sourceId) ?? '') : '',
+          ]
+            .filter((value) => value)
+            .map((value) => ({ value, time: Date.parse(value) }))
+            .filter(({ time }) => Number.isFinite(time))
+            .sort((a, b) => b.time - a.time)[0]?.value ?? '',
+      })),
+      hidden,
+    };
   }
 
   // 扫描只需要来源身份，避免读取和汇总全部历史消息。

@@ -120,6 +120,160 @@ test('home pages return only requested sessions in most recent order', async () 
   });
 });
 
+test('home pages sort every column in both directions', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const request = { model: 'test', messages: [] };
+    await storage.create({
+      id: 'a1',
+      sessionId: 'session-a',
+      createdAt: '2026-01-01T00:00:00Z',
+      request,
+      summary: {
+        usage: { prompt_tokens: 10, completion_tokens: 0 },
+        model: 'zeta',
+        cost: { amount: 1, covered: 1, count: 1 },
+      },
+    });
+    await storage.create({
+      id: 'a2',
+      sessionId: 'session-a',
+      createdAt: '2026-01-02T00:00:00Z',
+      request,
+      summary: {
+        usage: { prompt_tokens: 20, completion_tokens: 0 },
+        model: 'zeta',
+        cost: { amount: 1, covered: 1, count: 1 },
+      },
+    });
+    await storage.create({
+      id: 'b1',
+      sessionId: 'session-b',
+      createdAt: '2026-01-03T00:00:00Z',
+      request,
+      summary: {
+        usage: { prompt_tokens: 100, completion_tokens: 0 },
+        model: 'alpha',
+        cost: { amount: 5, covered: 1, count: 1 },
+      },
+    });
+    await seed(storage, dir, 'history', 'session-c');
+    const orderFor = async (query: string) => {
+      const result = await json(base, `/api/home/sessions?page=0&limit=10&${query}`);
+      assert.equal(result.status, 200);
+      return result.body.order.map((item: { sessionId: string }) => item.sessionId);
+    };
+    assert.deepEqual(await orderFor('sort=requests&dir=desc'), [
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    assert.deepEqual(await orderFor('sort=requests&dir=asc'), [
+      'session-c',
+      'session-b',
+      'session-a',
+    ]);
+    assert.deepEqual(await orderFor('sort=tokens&dir=desc'), [
+      'session-b',
+      'session-a',
+      'session-c',
+    ]);
+    assert.deepEqual(await orderFor('sort=tokens&dir=asc'), [
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    assert.deepEqual(await orderFor('sort=cost&dir=desc'), ['session-b', 'session-a', 'session-c']);
+    assert.deepEqual(await orderFor('sort=cost&dir=asc'), ['session-a', 'session-b', 'session-c']);
+    assert.deepEqual(await orderFor('sort=model&dir=asc'), ['session-b', 'session-a', 'session-c']);
+    assert.deepEqual(await orderFor('sort=model&dir=desc'), [
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    assert.deepEqual(await orderFor('sort=updated&dir=desc'), [
+      'session-b',
+      'session-a',
+      'session-c',
+    ]);
+    assert.deepEqual(await orderFor('sort=updated&dir=asc'), [
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    const invalid = await json(base, '/api/home/sessions?page=0&limit=10&sort=nope');
+    assert.equal(invalid.status, 400);
+  });
+});
+
+test('home session sorting falls back to history replies and usage', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'history', 'session-history');
+    await storage.commitPiBatch({
+      sourceId: 'history',
+      generation: 0,
+      expectedOffset: 30,
+      offset: 50,
+      entries: [
+        {
+          id: 'reply-1',
+          parentId: 'right',
+          type: 'message',
+          offset: 30,
+          timestamp: '2026-01-04T00:00:00Z',
+          raw: {
+            type: 'message',
+            message: {
+              role: 'assistant',
+              model: 'history-model',
+              usage: { totalTokens: 7 },
+            },
+          },
+        },
+        {
+          id: 'reply-2',
+          parentId: 'reply-1',
+          type: 'message',
+          offset: 40,
+          timestamp: '2026-01-05T00:00:00Z',
+          raw: {
+            type: 'message',
+            message: {
+              role: 'assistant',
+              model: 'history-model',
+              usage: { totalTokens: 7 },
+            },
+          },
+        },
+      ],
+    });
+    await storage.create({
+      id: 'captured',
+      sessionId: 'session-captured',
+      createdAt: '2026-01-01T00:00:00Z',
+      request: { model: 'test', messages: [] },
+      summary: { usage: { prompt_tokens: 3, completion_tokens: 0 }, model: 'alpha' },
+    });
+    const orderFor = async (query: string) => {
+      const result = await json(base, `/api/home/sessions?page=0&limit=10&${query}`);
+      assert.equal(result.status, 200);
+      return result.body.order.map((item: { sessionId: string }) => item.sessionId);
+    };
+    assert.deepEqual(await orderFor('sort=requests&dir=desc'), [
+      'session-history',
+      'session-captured',
+    ]);
+    assert.deepEqual(await orderFor('sort=tokens&dir=desc'), [
+      'session-history',
+      'session-captured',
+    ]);
+    assert.deepEqual(await orderFor('sort=model&dir=asc'), ['session-captured', 'session-history']);
+    assert.deepEqual(await orderFor('sort=updated&dir=desc'), [
+      'session-history',
+      'session-captured',
+    ]);
+  });
+});
+
 test('request list can be scoped to a single session', async () => {
   await fixture(async ({ base, storage }) => {
     const request = { model: 'test', messages: [] };
@@ -138,7 +292,7 @@ test('request list can be scoped to a single session', async () => {
   });
 });
 
-test('session update time ignores later history metadata', async () => {
+test('session update time uses replies but ignores later history metadata', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await seed(storage, dir, 'source', 'session');
     await storage.commitPiBatch({
@@ -166,7 +320,7 @@ test('session update time ignores later history metadata', async () => {
       ],
     });
     const historyOnly = await json(base, '/api/home/sessions?page=0&limit=1');
-    assert.equal(historyOnly.body.sources[0].updatedAt, null);
+    assert.equal(historyOnly.body.sources[0].updatedAt, '2026-01-02T00:00:00Z');
     await storage.create({
       id: 'old-request',
       sessionId: 'session',
@@ -185,7 +339,7 @@ test('session update time ignores later history metadata', async () => {
     const result = await json(base, '/api/home/sessions?page=0&limit=1');
     assert.equal(result.body.sources[0].sessionId, 'newer-session');
     const older = await json(base, '/api/home/sessions?page=1&limit=1');
-    assert.equal(older.body.sources[0].updatedAt, '2026-01-01T00:00:00Z');
+    assert.equal(older.body.sources[0].updatedAt, '2026-01-02T00:00:00Z');
   });
 });
 
