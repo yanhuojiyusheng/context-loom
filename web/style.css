@@ -835,7 +835,7 @@ details pre {
   border-color: #7f9689;
 }
 .block-body {
-  padding: 8px 0 4px;
+  padding: 8px 14px 4px;
   overflow-wrap: anywhere;
 }
 .image-preview {
