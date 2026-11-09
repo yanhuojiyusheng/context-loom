@@ -710,9 +710,8 @@ function block(
   const textOfValue = () => (text ??= textOf(value));
   let rawText: string | undefined;
   const textOfRaw = () => (rawText ??= rawValue === value ? textOfValue() : textOf(rawValue));
-  const previewSource =
-    kind === 'image' ? '' : kind === 'call' ? callPreview(value) : textOfValue();
-  const preview = previewOf(previewSource);
+  const previewSource = kind === 'call' ? callPreview(value) : textOfValue();
+  const preview = kind === 'image' ? '' : previewOf(previewSource);
   const previewNode = node(
     'span',
     preview,
@@ -1100,9 +1099,9 @@ function renderMessage(
   item.dataset.role = role;
   item.dataset.messageIndex = String(index);
   const result = role === 'tool' || role === 'function';
-  const association = result
-    ? `${message.name ?? calls.get(String(message.tool_call_id)) ?? '未知工具'} · ${message.tool_call_id ?? '无 call id'}`
-    : '';
+  const toolName = message.name ?? calls.get(String(message.tool_call_id));
+  const tool = typeof toolName === 'string' ? toolName : '未知工具';
+  const association = result ? tool : '';
   item.append(
     node(
       'h3',
@@ -1227,6 +1226,8 @@ function renderMessage(
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
       if (value !== null) content(value, undefined, `${base}.content`);
+    } else if (key === 'output') {
+      add('result', value, association, value, `${base}.${key}`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
       if (value !== '') add('thinking', value, key, value, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {

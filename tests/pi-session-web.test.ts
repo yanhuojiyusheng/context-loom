@@ -2721,7 +2721,8 @@ test('pi history shows the model, system prompt and pi-reported usage', async ()
   assert.match(panel, /模型 group\/sol → deepseek\/v4/);
   assert.match(panel, /结束 toolUse/);
   assert.match(panel, /用量（pi 上报）：输入 11,254 · 输出 52/);
-  assert.match(panel, /read · call_1/);
+  assert.match(panel, /工具结果.*read.*文件内容/s);
+  assert.doesNotMatch(panel, /call_1/);
   assert.match(panel, /文件内容/);
   assert.match(panel, /工具调用/);
   // 历史投影不是某次请求快照，保留估算值但不拿某次真实输入量当分母。

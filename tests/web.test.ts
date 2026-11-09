@@ -720,7 +720,8 @@ test('context displays typed blocks in page order: tools, instructions, then mes
     /思考.*think-third.*文本.*text-fourth.*图片.*未知内容.*unknown-fifth.*工具调用.*read/s,
   );
   assert.match(articles[3]?.text() ?? '', /between-call-and-result/);
-  assert.match(articles[4]?.text() ?? '', /工具结果.*read.*call-1.*result-last/s);
+  assert.match(articles[4]?.text() ?? '', /工具结果.*read.*result-last/s);
+  assert.doesNotMatch(articles[4]?.text() ?? '', /call-1/);
   assert.equal(
     articles[4]?.children.some((item) => item.className.includes('block-unknown')),
     false,
@@ -1202,7 +1203,7 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   assert.deepEqual(heads(groups[0] as Element), [
     '02  user',
     '03  assistant',
-    '04  tool read · call-1',
+    '04  tool read',
     '05  assistant',
   ]);
   assert.deepEqual(heads(groups[1] as Element), ['06  user', '07  assistant']);
