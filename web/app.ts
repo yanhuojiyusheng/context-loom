@@ -251,11 +251,12 @@ function node<K extends keyof HTMLElementTagNameMap>(
 function dump(title: string, value: unknown, lazy = true) {
   const box = node('details');
   box.append(node('summary', title));
+  const state: JsonWrapState = { wrapped: false };
   const populate = () =>
     box.append(
       typeof value === 'string'
-        ? jsonOrPre(value, true)
-        : jsonOrPre(JSON.stringify(value, null, 2) ?? String(value)),
+        ? jsonOrPre(value, true, state)
+        : jsonOrPre(JSON.stringify(value, null, 2) ?? String(value), false, state),
     );
   if (lazy) {
     let populated = false;
@@ -269,6 +270,7 @@ function dump(title: string, value: unknown, lazy = true) {
   return box;
 }
 const jsonHighlightLimit = 200_000;
+type JsonWrapState = { wrapped: boolean };
 // 只对对象／数组启用；超过上限直接按纯文本显示，避免一次展开卡住页面。
 function jsonText(text: string, pretty = false): string | undefined {
   const trimmed = text.trim();
@@ -282,11 +284,28 @@ function jsonText(text: string, pretty = false): string | undefined {
     return undefined;
   }
 }
-function jsonView(text: string): HTMLElement {
+function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTMLElement {
+  const wrap = node('div', undefined, 'json-view-wrap');
   const pre = node('pre', undefined, 'json-view');
+  pre.dataset.wrap = String(state.wrapped);
+  const button = node('button', undefined, 'json-wrap');
+  button.type = 'button';
+  button.setAttribute('aria-label', '自动换行');
+  button.setAttribute('aria-pressed', String(state.wrapped));
+  button.title = state.wrapped ? '取消自动换行' : '自动换行';
+  button.addEventListener('click', () => {
+    state.wrapped = !state.wrapped;
+    pre.dataset.wrap = String(state.wrapped);
+    button.setAttribute('aria-pressed', String(state.wrapped));
+    button.title = state.wrapped ? '取消自动换行' : '自动换行';
+  });
+  button.addEventListener('dblclick', (event) => event.stopPropagation());
+  const toolbar = node('div', undefined, 'json-toolbar');
+  toolbar.append(button);
+  wrap.append(toolbar, pre);
   if (text.length > jsonHighlightLimit) {
     pre.textContent = text;
-    return pre;
+    return wrap;
   }
   const token =
     /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],:])/g;
@@ -317,11 +336,11 @@ function jsonView(text: string): HTMLElement {
     // 纯展示用的换行：复制时仍是完整 JSON，但不会占一个可见行。
     if (index < lines.length - 1) pre.append(node('span', '\n', 'json-eol'));
   }
-  return pre;
+  return wrap;
 }
-function jsonOrPre(text: string, pretty = false): HTMLElement {
+function jsonOrPre(text: string, pretty = false, state?: JsonWrapState): HTMLElement {
   const json = jsonText(text, pretty);
-  return json === undefined ? node('pre', text) : jsonView(json);
+  return json === undefined ? node('pre', text) : jsonView(json, state);
 }
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -562,9 +581,9 @@ const blockLabels: Record<string, string> = {
   tools: '工具定义',
 };
 // A small safe Markdown subset: never interpret model output as HTML.
-function renderedContent(text: string): HTMLElement {
+function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
   const json = jsonText(text, true);
-  if (json !== undefined) return jsonView(json);
+  if (json !== undefined) return jsonView(json, jsonState);
   const body = node('div', undefined, 'rendered-content');
   let code: string[] | null = null;
   function inline(parent: HTMLElement, value: string) {
@@ -702,6 +721,7 @@ function block(
   );
   const body = node('div', undefined, 'block-body');
   body.tabIndex = 0;
+  const jsonState: JsonWrapState = { wrapped: false };
   let raw = false;
   let remoteImageLoaded = false;
   let populated = false;
@@ -740,10 +760,10 @@ function block(
     } else {
       body.replaceChildren(
         raw || typeof value !== 'string'
-          ? jsonOrPre(textOfRaw())
+          ? jsonOrPre(textOfRaw(), false, jsonState)
           : kind === 'skills'
-            ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue()))
-            : renderedContent(textOfValue()),
+            ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
+            : renderedContent(textOfValue(), jsonState),
       );
     }
   };
@@ -824,6 +844,7 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   );
   const body = node('div', undefined, 'tool-body');
   body.tabIndex = 0;
+  const jsonState: JsonWrapState = { wrapped: false };
   let raw = false;
   let populated = false;
   const renderBody = () => {
@@ -833,11 +854,11 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
     if (raw) {
-      body.replaceChildren(jsonOrPre(textOf(tool)));
+      body.replaceChildren(jsonOrPre(textOf(tool), false, jsonState));
       return;
     }
     const parts: HTMLElement[] = [node('p', description || '无描述', 'tool-description')];
-    parts.push(jsonOrPre(textOf(fn?.parameters ?? {})));
+    parts.push(jsonOrPre(textOf(fn?.parameters ?? {}), false, jsonState));
     body.replaceChildren(...parts);
   };
   const toggle = () => {

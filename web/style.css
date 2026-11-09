@@ -627,9 +627,49 @@ details pre {
   white-space: pre;
   overflow-wrap: normal;
 }
+.json-view-wrap {
+  position: relative;
+  background: #fbfcfb;
+}
+.json-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 1;
+  opacity: 0.4;
+  transition: opacity 0.15s;
+}
+.json-view-wrap:hover .json-toolbar,
+.json-view-wrap:focus-within .json-toolbar {
+  opacity: 1;
+}
+.json-wrap {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-color: transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.json-wrap::before {
+  content: "↵";
+}
+.json-wrap:hover {
+  background: #e8efea;
+  border-color: var(--line);
+  color: var(--ink);
+}
+.json-wrap[aria-pressed="true"] {
+  border-color: #9bc7aa;
+  background: #dcefe2;
+  color: var(--accent);
+}
 .json-view {
   padding: 8px 16px 16px 0;
-  background: #fbfcfb;
+  background: transparent;
   counter-reset: json-line;
 }
 .json-line {
@@ -654,6 +694,10 @@ details pre {
 }
 .json-line:hover {
   background: #f2f7f2;
+}
+.json-view[data-wrap="true"] .json-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .json-eol {
   display: none;

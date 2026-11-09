@@ -11,6 +11,7 @@ class Element {
   open = false;
   tagName = '';
   value = '';
+  title = '';
   disabled = false;
   hidden = false;
   dataset: Record<string, string> = {};
@@ -357,6 +358,52 @@ test('JSON content blocks are highlighted and pretty-printed while raw keeps ori
   for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
   assert.equal(body.dataset.view, 'raw');
   assert.equal(body.text(), raw);
+});
+
+test('JSON blocks toggle automatic wrapping without leaving the rendered view', async () => {
+  const { element, pending } = await page();
+  const raw = '{"alpha":1,"nested":{"ok":true}}';
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: raw },
+          { role: 'assistant', content: '普通文本不显示换行按钮' },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
+  const body = bodies[0];
+  assert(body);
+  const wrap = descendants(body).find((item) => item.className === 'json-view-wrap');
+  const view = descendants(body).find((item) => item.className === 'json-view');
+  const button = descendants(body).find((item) => item.className === 'json-wrap');
+  assert(wrap && view && button);
+  assert.equal(button.attributes['aria-pressed'], 'false');
+  assert.equal(view.dataset.wrap, 'false');
+  await button.click();
+  assert.equal(button.attributes['aria-pressed'], 'true');
+  assert.equal(button.title, '取消自动换行');
+  assert.equal(view.dataset.wrap, 'true');
+  assert.equal(body.dataset.view, 'rendered');
+  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.dataset.view, 'raw');
+  const rawButton = descendants(body).find((item) => item.className === 'json-wrap');
+  assert(rawButton);
+  assert.equal(rawButton.attributes['aria-pressed'], 'true');
+  await rawButton.click();
+  assert.equal(body.dataset.view, 'raw');
+  assert.equal(
+    descendants(body).find((item) => item.className === 'json-view')?.dataset.wrap,
+    'false',
+  );
+  assert.equal(
+    descendants(bodies[1] as Element).some((item) => item.className === 'json-wrap'),
+    false,
+  );
 });
 
 test('image blocks preview image data and URLs and toggle their original content', async () => {
