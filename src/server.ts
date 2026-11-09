@@ -17,7 +17,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { PiSync } from './pi-sync.ts';
-import { decodeResponse, object } from './protocol.ts';
+import { decodeResponse, object, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
@@ -143,6 +143,8 @@ export function createLoomServer({
   const load = async (id: string) => {
     const row = await storage.get(id);
     if (!row) return undefined;
+    const response = object(row.response);
+    const restored = restoreReasoning(response.messages, response.raw);
     return {
       id: row.id,
       sessionId: row.sessionId,
@@ -152,7 +154,12 @@ export function createLoomServer({
       request: row.request,
       forwardedRequest: row.forwardedRequest,
       ...displayState(row.id, row.status, row.error),
-      response: row.response ?? { raw: '', ...decodeResponse('', true) },
+      response: row.response
+        ? {
+            ...response,
+            ...(restored ? { messages: restored } : {}),
+          }
+        : { raw: '', ...decodeResponse('', true) },
     };
   };
   const server = createServer(async (req, res) => {

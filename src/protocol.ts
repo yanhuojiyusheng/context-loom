@@ -45,7 +45,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
       const delta = object(choice.delta);
       const message = choices.get(index) ?? { role: 'assistant' };
       choices.set(index, message);
-      for (const key of ['content', 'reasoning_content', 'refusal']) {
+      for (const key of ['reasoning', 'reasoning_content', 'content', 'refusal']) {
         if (typeof delta[key] !== 'string') continue;
         // Some upstreams open with an empty `content` placeholder; it carries no output.
         if (!delta[key] && !Object.hasOwn(message, key)) continue;
@@ -116,4 +116,45 @@ export function decodeResponse(raw: string, streaming: boolean) {
     model,
     responseId,
   };
+}
+
+/**
+ * Older captures decoded before `reasoning` was recognized still hold the full SSE body.
+ * Recover the missing reasoning from that raw body without rewriting the stored record.
+ */
+export function restoreReasoning(messages: unknown, raw: unknown) {
+  if (!Array.isArray(messages) || typeof raw !== 'string') return undefined;
+  if (!raw.includes('"reasoning')) return undefined;
+  const missing = messages.some((value) => {
+    const message = object(value);
+    if (message.role !== 'assistant') return false;
+    return !['reasoning', 'reasoning_content'].some(
+      (name) => typeof message[name] === 'string' && message[name] !== '',
+    );
+  });
+  if (!missing) return undefined;
+  const decoded = decodeResponse(raw, raw.includes('data:'));
+  if (decoded.messages.length !== messages.length) return undefined;
+  let changed = false;
+  const restored = messages.map((value, index) => {
+    const message = object(value);
+    const recovered = object(decoded.messages[index]);
+    if (message.role !== 'assistant' || recovered.role !== 'assistant') return message;
+    const key = ['reasoning', 'reasoning_content'].find(
+      (name) =>
+        typeof recovered[name] === 'string' &&
+        recovered[name] !== '' &&
+        !Object.hasOwn(message, name),
+    );
+    if (!key) return message;
+    changed = true;
+    const result: Record<string, unknown> = { role: message.role };
+    // Generation order puts reasoning before the answer and tool calls.
+    result[key] = recovered[key];
+    for (const [name, item] of Object.entries(message)) {
+      if (name !== 'role') result[name] = item;
+    }
+    return result;
+  });
+  return changed ? restored : undefined;
 }

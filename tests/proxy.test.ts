@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { decodeResponse } from '../src/protocol.ts';
+import { decodeResponse, restoreReasoning } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function listen(server: Server) {
@@ -418,6 +418,38 @@ test('streamed reasoning keeps generation order and skips empty placeholders', (
     true,
   ).messages[0];
   assert.deepEqual(Object.keys(reasoningOnly ?? {}), ['role', 'reasoning_content']);
+});
+
+test('keeps reasoning from upstreams that send the reasoning field', () => {
+  const chunks = [
+    { choices: [{ index: 0, delta: { reasoning: 'think-' } }] },
+    { choices: [{ index: 0, delta: { reasoning: 'first' } }] },
+    { choices: [{ index: 0, delta: { content: 'answer' } }] },
+  ];
+  const raw = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('');
+  const message = decodeResponse(raw, true).messages[0] ?? {};
+  assert.deepEqual(Object.keys(message), ['role', 'reasoning', 'content']);
+  assert.equal(message.reasoning, 'think-first');
+  assert.equal(message.content, 'answer');
+});
+
+test('restores reasoning missing from older captures without changing stored text', () => {
+  const raw = [
+    { choices: [{ index: 0, delta: { reasoning: 'think-' } }] },
+    { choices: [{ index: 0, delta: { reasoning: 'first' } }] },
+    { choices: [{ index: 0, delta: { content: 'answer' } }] },
+  ]
+    .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+    .join('');
+  const messages = [{ role: 'assistant', content: 'answer' }];
+  assert.deepEqual(restoreReasoning(messages, raw), [
+    { role: 'assistant', reasoning: 'think-first', content: 'answer' },
+  ]);
+  assert.equal(
+    restoreReasoning([{ role: 'assistant', reasoning: 'kept', content: 'answer' }], raw),
+    undefined,
+  );
+  assert.equal(restoreReasoning(messages, 'not a stream'), undefined);
 });
 
 test('reconstructs split tool calls and marks a stream without DONE as incomplete', () => {
