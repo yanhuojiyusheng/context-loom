@@ -667,16 +667,65 @@ export class Storage {
   }
 
   delete(id: string): boolean {
+    return this.transaction(() => this.deleteRecordIds([id]) > 0);
+  }
+
+  /**
+   * Delete finished records only. In-progress records stay so a running response can still be
+   * written, and pi tables are never touched. Cost caches keyed on records are invalidated.
+   */
+  pruneRecords(policy: { before?: string; keepLatest?: number }): {
+    deleted: number;
+    retainedInProgress: number;
+  } {
+    const hasBefore = policy.before !== undefined;
+    const hasKeep = policy.keepLatest !== undefined;
+    if (hasBefore === hasKeep) throw new Error('Prune needs exactly one of before or keepLatest');
+    if (hasKeep) {
+      const keep = policy.keepLatest;
+      if (typeof keep !== 'number' || !Number.isSafeInteger(keep) || keep < 0)
+        throw new Error('Invalid keepLatest');
+    }
     return this.transaction(() => {
-      const units = this.db.prepare('SELECT unit_id FROM refs WHERE record_id = ?').all(id);
-      const result = this.db.prepare('DELETE FROM records WHERE id = ?').run(id);
-      if (Number(result.changes) > 0) this.clearOverviewSnapshot();
-      const cleanup = this.db.prepare(
-        'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
-      );
-      for (const unit of units) cleanup.run(unit.unit_id as number);
-      return Number(result.changes) > 0;
+      const rows = hasBefore
+        ? this.db
+            .prepare("SELECT id FROM records WHERE status <> 'in_progress' AND created_at < ?")
+            .all(String(policy.before))
+        : this.db
+            .prepare(`SELECT id FROM records WHERE status <> 'in_progress' AND id NOT IN (
+              SELECT id FROM records WHERE status <> 'in_progress'
+              ORDER BY created_at DESC, id DESC LIMIT ?
+            )`)
+            .all(Number(policy.keepLatest));
+      const deleted = this.deleteRecordIds(rows.map((row) => String(row.id)));
+      const retained = this.db
+        .prepare("SELECT count(*) AS n FROM records WHERE status = 'in_progress'")
+        .get();
+      return { deleted, retainedInProgress: Number(retained?.n ?? 0) };
     });
+  }
+
+  private deleteRecordIds(ids: readonly string[]): number {
+    if (!ids.length) return 0;
+    const units = new Set<number>();
+    const unitRows = this.db.prepare('SELECT unit_id FROM refs WHERE record_id = ?');
+    const remove = this.db.prepare('DELETE FROM records WHERE id = ?');
+    let deleted = 0;
+    for (const id of ids) {
+      for (const row of unitRows.all(id)) units.add(Number(row.unit_id));
+      deleted += Number(remove.run(id).changes);
+    }
+    if (deleted > 0) this.clearOverviewSnapshot();
+    const cleanup = this.db.prepare(
+      'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
+    );
+    for (const unit of units) cleanup.run(unit);
+    return deleted;
+  }
+
+  /** Consistent snapshot of the whole database; the target file must not exist yet. */
+  backupTo(target: string): void {
+    this.db.prepare('VACUUM INTO ?').run(target);
   }
 
   recover(): number {
@@ -2302,5 +2351,17 @@ export class Storage {
 
   close(): void {
     this.db.close();
+  }
+}
+
+/** Open a backup read-only and check its integrity and schema version. */
+export function verifyBackup(path: string): { integrity: string; version: number } {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const integrity = String(db.prepare('PRAGMA integrity_check').get()?.integrity_check);
+    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+    return { integrity, version };
+  } finally {
+    db.close();
   }
 }

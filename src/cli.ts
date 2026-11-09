@@ -1,5 +1,7 @@
+import { existsSync, rmSync, statSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { lockDataDirectory } from './data-directory-lock.ts';
 import { installPi, uninstallPi } from './install.ts';
 import {
   ensureService,
@@ -10,6 +12,7 @@ import {
   serviceOptions,
   stopService,
 } from './service.ts';
+import { Storage, verifyBackup } from './storage.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
@@ -20,7 +23,10 @@ Usage:
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
   loom status          Show the running service identity (never starts it)
-  loom serve           Run the service in the foreground`;
+  loom serve           Run the service in the foreground
+  loom backup <file>   Copy the record database to a new file (service must be stopped)
+  loom prune --before <date> --confirm   Delete finished records older than an ISO date
+  loom prune --keep <n> --confirm        Keep only the newest n finished records`;
 
 function portOf(options: ServiceOptions): string {
   return new URL(options.baseUrl).port || '80';
@@ -63,6 +69,89 @@ function noArgs(command: string, args: string[]): void {
   if (args.length !== 1) throw new Error(`Usage: loom ${command}`);
 }
 
+/**
+ * The record database is owned by the running service; offline commands refuse to touch it
+ * while that process is alive, then hold the same directory lock the service uses.
+ */
+async function withOfflineStorage<T>(
+  options: ServiceOptions,
+  run: (storage: Storage) => T,
+): Promise<T> {
+  const running = await findService(options.baseUrl);
+  if (running) throw new Error(`Service is running (pid ${running.pid}); run "loom stop" first.`);
+  const database = join(options.dataDir, 'loom.sqlite');
+  if (!existsSync(database)) throw new Error(`No record database at ${database}`);
+  const release = lockDataDirectory(options.dataDir);
+  const storage = new Storage(database);
+  try {
+    return run(storage);
+  } finally {
+    storage.close();
+    release();
+  }
+}
+
+async function backupCommand(options: ServiceOptions, args: string[]): Promise<void> {
+  const target = args[0];
+  if (args.length !== 1 || !target) throw new Error('Usage: loom backup <file>');
+  const destination = resolve(target);
+  if (destination === resolve(options.dataDir, 'loom.sqlite'))
+    throw new Error('Backup target is the live database');
+  if (existsSync(destination)) throw new Error(`Backup target already exists: ${destination}`);
+  try {
+    await withOfflineStorage(options, (storage) => {
+      storage.backupTo(destination);
+      const check = verifyBackup(destination);
+      if (check.integrity !== 'ok')
+        throw new Error(`Backup integrity check failed: ${check.integrity}`);
+      console.log(
+        `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
+      );
+    });
+  } catch (error) {
+    rmSync(destination, { force: true });
+    throw error;
+  }
+}
+
+async function pruneCommand(options: ServiceOptions, args: string[]): Promise<void> {
+  let before: string | undefined;
+  let keepLatest: number | undefined;
+  let confirm = false;
+  for (let index = 0; index < args.length; index++) {
+    const argument = args[index];
+    if (argument === '--confirm') {
+      confirm = true;
+      continue;
+    }
+    if (argument !== '--before' && argument !== '--keep')
+      throw new Error(`Unknown option: ${argument ?? '<missing>'}`);
+    const value = args[++index];
+    if (!value) throw new Error(`Missing value for ${argument}`);
+    if (argument === '--before') {
+      const time = Date.parse(value);
+      if (!Number.isFinite(time)) throw new Error(`Invalid date: ${value}`);
+      before = new Date(time).toISOString();
+    } else {
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+        throw new Error(`Invalid count: ${value}`);
+      keepLatest = Number(value);
+    }
+  }
+  if ((before === undefined) === (keepLatest === undefined))
+    throw new Error('Use exactly one of --before <date> or --keep <n>');
+  if (!confirm) throw new Error('Prune deletes records permanently; pass --confirm to proceed');
+  await withOfflineStorage(options, (storage) => {
+    const result = storage.pruneRecords({
+      ...(before === undefined ? {} : { before }),
+      ...(keepLatest === undefined ? {} : { keepLatest }),
+    });
+    console.log(
+      `prune: deleted ${result.deleted} record(s) · ${result.retainedInProgress} in-progress retained · pi history untouched`,
+    );
+  });
+}
+
 async function main(args: string[]): Promise<void> {
   const [command, target] = args;
   if (command === 'help' || command === '--help' || command === '-h') {
@@ -78,6 +167,14 @@ async function main(args: string[]): Promise<void> {
   }
 
   const options = serviceOptions();
+  if (command === 'backup') {
+    await backupCommand(options, args.slice(1));
+    return;
+  }
+  if (command === 'prune') {
+    await pruneCommand(options, args.slice(1));
+    return;
+  }
   if (command === 'install') {
     if (target !== 'pi') {
       throw new Error(`Only "loom install pi" is supported (got: ${target ?? '<missing target>'})`);

@@ -27,6 +27,8 @@ loom restart  # 先停再起，打印被停掉的 pid 和新进程的 pid
 loom serve    # 前台跑服务，便于看日志
 ```
 
+`loom backup <file>` 在服务停止时用 `VACUUM INTO` 复制整个数据库，目标文件必须尚不存在；完成后以只读方式跑 `PRAGMA integrity_check` 并打印 schema 版本，失败时删除半成品。`loom prune --before <ISO 日期> --confirm` 或 `loom prune --keep <n> --confirm` 删除已结束的记录：未完成（`in_progress`）记录、pi 历史来源和成本数据表都不会被动，删除后旧的全局成本快照会失效并在下次请求时重算。两条命令都要求服务已停止（先 `loom stop`），并持有数据目录锁；`prune` 没有 `--confirm` 时只报错、不删除。
+
 `loom status` 递归统计记录目录内普通文件的大小，包含 SQLite 数据库、WAL 和日志，不跟随目录内的符号链接；这是文件大小合计，可能与文件系统实际分配的空间不同。服务未运行时使用当前配置的记录目录；目录无法读取时显示 unknown。
 
 `loom stop` 只停该端口上的 Loom 服务，记录与 pi 扩展都保留；服务停止接受新请求后等待现有响应结束并清空存储队列，最多 60 秒。超时会中断连接并报告记录可能丢失；CLI 最多等待约 65 秒以确认进程退出和端口释放，未收到正常停止确认也会报错。

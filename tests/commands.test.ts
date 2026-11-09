@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Storage, verifyBackup } from '../src/storage.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 
@@ -295,4 +296,159 @@ test('shutdown reports timeout when storage cannot drain', async () => {
   const server = Object.assign(createServer(), { shutdown: () => new Promise<void>(() => {}) });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   await assert.rejects(shutdownServer(server, 25), /timed out.*records may be lost/i);
+});
+
+// 离线命令直接操作 record 数据库：每条记录必须有稳定的 id 与创建时间。
+async function seedOffline(dataDir: string): Promise<void> {
+  const storage = new Storage(join(dataDir, 'loom.sqlite'));
+  const request = { model: 'test', messages: [{ role: 'user', content: 'hi' }] };
+  const response = {
+    complete: true,
+    messages: [],
+    usage: { prompt_tokens: 5, completion_tokens: 1 },
+  };
+  const summary = { complete: true, usage: { prompt_tokens: 5, completion_tokens: 1 } };
+  const dates = ['2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z'];
+  const ids = ['old', 'new', 'pending'];
+  for (const [index, id] of ids.entries()) {
+    storage.create({
+      id,
+      sessionId: 'session',
+      createdAt: dates[index] ?? '',
+      request,
+      summary: {},
+    });
+    if (id !== 'pending')
+      storage.complete(id, { status: 'complete', response, rawResponse: '', summary });
+  }
+  storage.putPiSource({
+    id: 'source',
+    sessionId: 'session',
+    path: join(dataDir, 'source.jsonl'),
+    root: dataDir,
+    identity: 'synthetic',
+    status: 'available',
+  });
+  // 触发一次会话成本汇总，让清空快照这件事可验证。
+  storage.listSessionCostTotals();
+  storage.close();
+}
+
+test('prune requires confirmation and a single selection rule', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-prune-'));
+  const port = await freePort();
+  try {
+    await seedOffline(dir);
+    const noConfirm = await run(port, dir, 'prune', '--keep', '1');
+    assert.equal(noConfirm.code, 1);
+    assert.match(noConfirm.output, /--confirm/);
+    const both = await run(
+      port,
+      dir,
+      'prune',
+      '--keep',
+      '1',
+      '--before',
+      '2026-01-02',
+      '--confirm',
+    );
+    assert.equal(both.code, 1);
+    assert.match(both.output, /exactly one/);
+    const storage = new Storage(join(dir, 'loom.sqlite'));
+    assert.equal(storage.list().length, 3);
+    assert.equal(storage.listPiSources().length, 1);
+    storage.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('prune keeps the newest and unfinished records, pi sources and fresh cost caches', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-prune-ok-'));
+  const port = await freePort();
+  try {
+    await seedOffline(dir);
+    const storage = new Storage(join(dir, 'loom.sqlite'));
+    assert.ok(storage.lastSessionCostTotals(), 'the seeded run leaves a cost snapshot');
+    storage.close();
+    const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
+    assert.equal(pruned.code, 0);
+    assert.match(pruned.output, /deleted 1 record\(s\).*1 in-progress retained/);
+    const reopened = new Storage(join(dir, 'loom.sqlite'));
+    assert.deepEqual(
+      reopened
+        .list()
+        .map((record) => record.id)
+        .sort(),
+      ['new', 'pending'],
+    );
+    assert.equal(reopened.listPiSources().length, 1);
+    // 删除记录后旧的全局成本快照必须失效，由下一次请求重算。
+    assert.equal(reopened.lastSessionCostTotals(), null);
+    reopened.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('prune --before removes only finished records older than the date', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-prune-before-'));
+  const port = await freePort();
+  try {
+    await seedOffline(dir);
+    const pruned = await run(port, dir, 'prune', '--before', '2026-01-02T00:00:00Z', '--confirm');
+    assert.equal(pruned.code, 0);
+    const storage = new Storage(join(dir, 'loom.sqlite'));
+    assert.deepEqual(
+      storage
+        .list()
+        .map((record) => record.id)
+        .sort(),
+      ['new', 'pending'],
+    );
+    storage.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('backup writes a verifiable copy and refuses to overwrite it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-backup-'));
+  const port = await freePort();
+  const target = join(dir, 'backup.sqlite');
+  try {
+    await seedOffline(dir);
+    const backup = await run(port, dir, 'backup', target);
+    assert.equal(backup.code, 0);
+    assert.match(backup.output, /integrity ok/);
+    assert.equal(verifyBackup(target).integrity, 'ok');
+    const copy = new Storage(target);
+    assert.equal(copy.list().length, 3);
+    assert.equal(copy.listPiSources().length, 1);
+    copy.close();
+    const again = await run(port, dir, 'backup', target);
+    assert.equal(again.code, 1);
+    assert.match(again.output, /already exists/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('offline commands refuse to touch a database owned by a running service', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-backup-live-'));
+  const port = await freePort();
+  try {
+    await seedOffline(dir);
+    const started = await run(port, dir, 'start');
+    assert.equal(started.code, 0, started.output);
+    const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
+    assert.equal(pruned.code, 1);
+    assert.match(pruned.output, /loom stop/);
+    const backup = await run(port, dir, 'backup', join(dir, 'live.sqlite'));
+    assert.equal(backup.code, 1);
+    assert.match(backup.output, /loom stop/);
+  } finally {
+    await run(port, dir, 'stop');
+    await rm(dir, { recursive: true, force: true });
+  }
 });
