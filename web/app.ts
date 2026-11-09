@@ -240,11 +240,14 @@ function object(value: unknown): Record<string, unknown> | undefined {
 // 旧批次立刻作废，避免旧内容补进已经换过的页面。
 const appendChunk = 8;
 let appendGeneration = 0;
+let appendingGeneration: number | undefined;
 function appendBatched(target: HTMLElement, items: HTMLElement[], generation: number): void {
+  appendingGeneration = undefined;
   if (items.length <= appendChunk || typeof requestAnimationFrame !== 'function') {
     target.append(...items);
     return;
   }
+  appendingGeneration = generation;
   let index = 0;
   const step = () => {
     if (generation !== appendGeneration) return;
@@ -256,6 +259,7 @@ function appendBatched(target: HTMLElement, items: HTMLElement[], generation: nu
       if (now - started >= 8) break;
     }
     if (index < items.length) requestAnimationFrame(step);
+    else appendingGeneration = undefined;
   };
   step();
 }
@@ -2198,11 +2202,12 @@ async function jumpToChartPoint(item: Summary) {
   mode = 'conversation';
   renderTabs();
   let requestMessageIndex: number | undefined;
+  let version: number;
   if (item.history) {
     waitingForLatest = false;
     historyViewLeaf = item.id;
     historyJumpLeaf = undefined;
-    sequence++;
+    version = ++sequence;
     selected = null;
     cancelDetailRequest();
     detail = null;
@@ -2213,13 +2218,18 @@ async function jumpToChartPoint(item: Summary) {
     if (historyViewLeaf !== item.id) return;
   } else {
     const loading = select(item.id);
-    const version = sequence;
+    version = sequence;
     await loading;
     if (version !== sequence || selected !== item.id || detail?.id !== item.id) return;
     const request = object(detail.forwardedRequest ?? detail.request);
     if (Array.isArray(request?.messages) && request.messages.length)
       requestMessageIndex = request.messages.length - 1;
   }
+  const currentJump = () =>
+    version === sequence &&
+    mode === 'conversation' &&
+    (item.history ? historyViewLeaf === item.id : selected === item.id && detail?.id === item.id);
+  if (!currentJump()) return;
   const findTarget = () => {
     const content = el('content');
     // 折叠的轮次只有标题；先展开目标所在的那一组，再找它的消息节点。
@@ -2243,20 +2253,33 @@ async function jumpToChartPoint(item: Summary) {
       : [];
     return { containers, target };
   };
-  let { containers, target } = findTarget();
-  if (item.history && !target) {
+  // 目标可能还在等待分帧插入；每帧查一次，找到就滚动，不必等后面的轮次全部加载。
+  const findWhenReady = async () => {
+    let found = findTarget();
+    while (!found.target && appendingGeneration === appendGeneration) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      if (!currentJump()) return undefined;
+      found = findTarget();
+    }
+    return found;
+  };
+  let found = await findWhenReady();
+  if (!found || !currentJump()) return;
+  if (item.history && !found.target) {
     historyJumpLeaf = item.id;
     piDetailKey = '';
     await renderPiHistory();
-    if (historyViewLeaf !== item.id || historyJumpLeaf !== item.id) return;
-    ({ containers, target } = findTarget());
+    if (!currentJump() || historyJumpLeaf !== item.id) return;
+    found = await findWhenReady();
+    if (!found || !currentJump() || historyJumpLeaf !== item.id) return;
   }
+  const { containers, target } = found;
   if (!target) {
     if (item.history && historyJumpLeaf) {
       historyJumpLeaf = undefined;
       piDetailKey = '';
       await renderPiHistory();
-      if (historyViewLeaf !== item.id) return;
+      if (!currentJump()) return;
     }
     el('meta').textContent = '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。';
     return;

@@ -159,6 +159,7 @@ async function page(
   clock?: { now: number },
   initialSessions: (typeof piSource)[] = [piSource],
   initialResponses: Record<string, unknown> = {},
+  animationFrames?: (() => void)[],
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -237,6 +238,16 @@ async function page(
     },
     document,
     window: { innerWidth: 1200, innerHeight: 800, addEventListener: () => {} },
+    ...(animationFrames && {
+      requestAnimationFrame: (callback: () => void) => animationFrames.push(callback),
+      // Each chunk consumes its frame budget, as it can in a slow browser or a long session.
+      performance: {
+        now: (() => {
+          let now = 0;
+          return () => (now += 10);
+        })(),
+      },
+    }),
     AbortController,
     clearTimeout: () => {},
     setTimeout: (callback: () => void) => {
@@ -1430,6 +1441,124 @@ test('jump retains all eight uncompressed historical turns in order', async () =
   });
 });
 
+test('double clicking a historical point waits for its turn to be appended', async () => {
+  const frames: (() => void)[] = [];
+  const view = await page('?session=session', [], undefined, [piSource], {}, frames);
+  const entries = Array.from({ length: 32 }, (_, index) => {
+    const number = index + 1;
+    const question = { role: 'user', content: `question ${number}` };
+    const answer = {
+      role: 'assistant',
+      content: `answer ${number}`,
+      usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+    };
+    return [
+      { sourceEntry: { id: `question-${number}` }, messages: [question] },
+      { sourceEntry: { id: `answer-${number}` }, messages: [answer] },
+    ];
+  }).flat();
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: entries.flatMap((entry) => entry.messages),
+      diagnostics: [],
+      projectedEntries: entries,
+      path: entries.map(({ sourceEntry, messages }) => ({
+        id: sourceEntry.id,
+        type: 'message',
+        data: { message: messages[0] },
+      })),
+    },
+  });
+  await view.poll();
+  while (frames.length) {
+    for (const frame of frames.splice(0)) frame();
+  }
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'answer-18');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  const target = () =>
+    view
+      .el('content')
+      .querySelectorAll('.message')
+      .find((message) => message.dataset.historyEntry === 'answer-18');
+  while (frames.length && !target()?.scrolled) {
+    for (const frame of frames.splice(0)) frame();
+    await tick();
+  }
+  assert(target()?.scrolled, 'the target should be visible after its turn is appended');
+  assert.match(target()?.className ?? '', /chart-jump-highlight/);
+  assert.ok(frames.length, 'jump should not wait for later turns');
+  assert.ok(!view.calls.some((call) => call.path.includes('leaf=answer-18')));
+  assert.doesNotMatch(view.el('meta').text(), /无法在当前上下文中定位/);
+});
+
+test('double clicking a captured point waits for its latest turn to be appended', async () => {
+  const frames: (() => void)[] = [];
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: `question ${index + 1}`,
+  }));
+  const longRequest = { ...request, request: { messages } };
+  const view = await page(
+    '?session=session',
+    [longRequest],
+    undefined,
+    [piSource],
+    { '/api/requests/request-1': longRequest },
+    frames,
+  );
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  while (frames.length) {
+    for (const frame of frames.splice(0)) frame();
+    await tick();
+  }
+  const target = view
+    .el('content')
+    .querySelectorAll('.message')
+    .find((message) => message.dataset.messageIndex === '19');
+  assert(target?.scrolled, 'the latest message should be visible after its turn is appended');
+  assert.match(target.className, /chart-jump-highlight/);
+  assert.doesNotMatch(view.el('meta').text(), /无法在当前上下文中定位/);
+});
+
+test('switching to the raw tab cancels a chart jump waiting for more frames', async () => {
+  const frames: (() => void)[] = [];
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: `question ${index + 1}`,
+  }));
+  const longRequest = { ...request, request: { messages } };
+  const view = await page(
+    '?session=session',
+    [longRequest],
+    undefined,
+    [piSource],
+    { '/api/requests/request-1': longRequest },
+    frames,
+  );
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  assert.ok(frames.length, 'the target should still be waiting for a frame');
+  view.el('raw').listeners.click?.();
+  while (frames.length) {
+    for (const frame of frames.splice(0)) frame();
+    await tick();
+  }
+  assert.equal(view.el('raw').attributes['aria-pressed'], 'true');
+  assert.match(view.el('content').text(), /收到的原始请求/);
+  assert.doesNotMatch(view.el('meta').text(), /无法在当前上下文中定位/);
+});
+
 test('a matched captured point opens its own request even when history and later requests differ', async () => {
   const first = { ...request, responseId: 'same-response' };
   const view = await page('?session=session', [
@@ -1522,6 +1651,58 @@ test('a compacted historical point opens its original context without changing t
   back.listeners.click();
   await tick();
   assert.match(view.el('content').text(), /current question/);
+});
+
+test('a compacted point waits for its older context to be appended', async () => {
+  const frames: (() => void)[] = [];
+  const view = await page('?session=session', [], undefined, [piSource], {}, frames);
+  const old = {
+    role: 'assistant',
+    content: 'old answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  const current = { role: 'user', content: 'current question' };
+  const entries = Array.from({ length: 20 }, (_, index) => [
+    { sourceEntry: { id: `question-${index}` }, messages: [{ role: 'user', content: 'question' }] },
+    {
+      sourceEntry: { id: index === 17 ? 'old' : `reply-${index}` },
+      messages: [index === 17 ? old : { role: 'assistant', content: 'reply' }],
+    },
+  ]).flat();
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [current],
+      diagnostics: [],
+      projectedEntries: [{ sourceEntry: { id: 'current' }, messages: [current] }],
+      path: [{ id: 'old', type: 'message', data: { message: old } }],
+    },
+  });
+  view.setHistoricalProjection({
+    ...detail,
+    projection: {
+      messages: entries.flatMap((entry) => entry.messages),
+      diagnostics: [],
+      projectedEntries: entries,
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'old');
+  assert(dot?.listeners.dblclick);
+  dot.listeners.dblclick();
+  await tick();
+  while (frames.length) {
+    for (const frame of frames.splice(0)) frame();
+    await tick();
+  }
+  const target = view
+    .el('content')
+    .querySelectorAll('.message')
+    .find((message) => message.dataset.historyEntry === 'old');
+  assert(target?.scrolled, 'the compacted target should be visible after its turn is appended');
+  assert.match(target.className, /chart-jump-highlight/);
+  assert.doesNotMatch(view.el('meta').text(), /无法在当前上下文中定位/);
 });
 
 test('a missing historical target keeps the current context and reports the failure', async () => {
