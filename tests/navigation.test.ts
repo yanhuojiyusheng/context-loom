@@ -331,7 +331,7 @@ test('home lists linked sessions without loading request details', async () => {
   assert.deepEqual(
     requested.filter((path) => !path.startsWith('/api/pi/')),
     [
-      '/api/home/sessions?page=0&limit=20',
+      '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc',
       '/api/status',
       '/api/cost-totals/snapshot',
       '/api/cost-totals',

@@ -295,7 +295,11 @@ async function page(
         const params = new URL(path, 'http://localhost').searchParams;
         const page = Number(params.get('page'));
         const limit = Number(params.get('limit'));
-        const pageRecords = records as Array<{ sessionId: string; createdAt: string }>;
+        const pageRecords = records as Array<{
+          sessionId: string;
+          createdAt: string;
+          summary?: Record<string, unknown>;
+        }>;
         const hidden = sessions.filter((s) => s.hidden);
         const visible = sessions.filter((s) => !s.hidden);
         const ids = new Set(
@@ -304,21 +308,87 @@ async function page(
             ...pageRecords.map((r) => r.sessionId),
           ].filter((id) => !hidden.some((s) => s.sessionId === id)),
         );
-        const ordered = [...ids].sort((a, b) => {
-          const updated = (id: string) =>
-            [
-              ...visible.filter((s) => s.sessionId === id).map((s) => String(s.updatedAt ?? '')),
-              ...pageRecords.filter((r) => r.sessionId === id).map((r) => r.createdAt),
-            ]
-              .sort()
-              .at(-1) ?? '';
-          return updated(b).localeCompare(updated(a)) || a.localeCompare(b);
+        const rows = [...ids].map((id) => {
+          const source = visible.find((s) => s.sessionId === id);
+          const captured = pageRecords.filter((r) => r.sessionId === id);
+          const data = captured.map((r) => (r.summary ?? r) as Record<string, unknown>);
+          const tokenTotals = data.flatMap((item) => {
+            const usage = item.usage as Record<string, unknown> | undefined;
+            return typeof usage?.prompt_tokens === 'number' &&
+              typeof usage.completion_tokens === 'number'
+              ? [usage.prompt_tokens + usage.completion_tokens]
+              : [];
+          });
+          const amounts = data.flatMap((item) => {
+            const amount = (item.cost as { amount?: unknown } | undefined)?.amount;
+            return typeof amount === 'number' && amount >= 0 ? [amount] : [];
+          });
+          const sessionCosts = source?.sessionCosts as
+            | { amount: number; covered: number }
+            | undefined;
+          const times = [
+            ...captured.map((r) => r.createdAt),
+            ...(typeof source?.updatedAt === 'string' ? [source.updatedAt] : []),
+          ]
+            .map((value) => ({ value, time: Date.parse(value) }))
+            .filter(({ time }) => Number.isFinite(time))
+            .sort((a, b) => b.time - a.time);
+          return {
+            sessionId: id,
+            sourceId: source?.id ?? null,
+            requests: Math.max(
+              captured.length,
+              typeof source?.replies === 'number' ? source.replies : 0,
+            ),
+            tokens: tokenTotals.length
+              ? tokenTotals.reduce((sum, value) => sum + value, 0)
+              : typeof source?.totalTokens === 'number' && source.totalTokens > 0
+                ? source.totalTokens
+                : null,
+            cost: sessionCosts
+              ? sessionCosts.covered
+                ? sessionCosts.amount
+                : null
+              : amounts.length
+                ? amounts.reduce((sum, value) => sum + value, 0)
+                : null,
+            model:
+              (data.find((item) => typeof item.model === 'string')?.model as string | undefined) ??
+              (typeof source?.lastModel === 'string' ? source.lastModel : null),
+            updated: times[0]?.value ?? '',
+            updatedTime: times[0]?.time ?? null,
+          };
         });
-        const chosen = ordered.slice(page * limit, (page + 1) * limit);
+        const sort = params.get('sort') ?? 'updated';
+        const direction = params.get('dir') === 'asc' ? 1 : -1;
+        const value = (row: (typeof rows)[number]) =>
+          sort === 'requests'
+            ? row.requests
+            : sort === 'tokens'
+              ? row.tokens
+              : sort === 'cost'
+                ? row.cost
+                : sort === 'model'
+                  ? row.model
+                  : row.updatedTime;
+        rows.sort((a, b) => {
+          const left = value(a);
+          const right = value(b);
+          if (left === null && right === null) return a.sessionId.localeCompare(b.sessionId);
+          if (left === null) return 1;
+          if (right === null) return -1;
+          const order =
+            typeof left === 'number' && typeof right === 'number'
+              ? left - right
+              : String(left).localeCompare(String(right));
+          return order ? order * direction : a.sessionId.localeCompare(b.sessionId);
+        });
+        const chosen = rows.slice(page * limit, (page + 1) * limit);
         return Response.json({
-          total: ordered.length,
-          sources: visible.filter((s) => chosen.includes(String(s.sessionId))),
-          records: pageRecords.filter((r) => chosen.includes(r.sessionId)),
+          total: rows.length,
+          order: chosen.map((row) => ({ sessionId: row.sessionId, sourceId: row.sourceId })),
+          sources: visible.filter((s) => chosen.some((row) => row.sourceId === s.id)),
+          records: pageRecords.filter((r) => chosen.some((row) => row.sessionId === r.sessionId)),
           hidden,
         });
       }
@@ -2750,6 +2820,69 @@ test('home list orders all session sources by their newest update', async () => 
   );
   assert.equal(rows[1]?.children[5]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
   assert.equal(rows[5]?.children[5]?.text(), '—');
+});
+
+test('home list headers sort on the server and toggle direction', async () => {
+  const usage = (prompt: number) => ({ prompt_tokens: prompt, completion_tokens: 0 });
+  const view = await page(
+    '',
+    [
+      {
+        ...request,
+        id: 'a1',
+        sessionId: 'session-a',
+        createdAt: '2026-01-01T00:00:00Z',
+        usage: usage(10),
+        cost: { amount: 1, covered: 1, count: 1 },
+      },
+      {
+        ...request,
+        id: 'a2',
+        sessionId: 'session-a',
+        createdAt: '2026-01-02T00:00:00Z',
+        usage: usage(20),
+        cost: { amount: 1, covered: 1, count: 1 },
+      },
+      {
+        ...request,
+        id: 'b1',
+        sessionId: 'session-b',
+        createdAt: '2026-01-03T00:00:00Z',
+        usage: usage(100),
+        cost: { amount: 5, covered: 1, count: 1 },
+        model: 'alpha',
+      },
+    ],
+    undefined,
+    [{ ...piSource, id: 'history', sessionId: 'session-c', updatedAt: '2025-12-31T00:00:00Z' }],
+  );
+  await view.poll();
+  const rows = () => view.el('sessions').children.map((row) => row.children[0]?.children[0]?.title);
+  assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'none');
+  view.el('sort-tokens').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'descending');
+  assert.match(
+    view.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path ?? '',
+    /sort=tokens&dir=desc/,
+  );
+  assert.deepEqual(rows(), ['session-b', 'session-a', 'session-c']);
+  view.el('sort-tokens').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'ascending');
+  assert.match(
+    view.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path ?? '',
+    /sort=tokens&dir=asc/,
+  );
+  assert.deepEqual(rows(), ['session-a', 'session-b', 'session-c']);
+  view.el('sort-cost').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(view.el('sort-cost').attributes['aria-sort'], 'descending');
+  assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'none');
+  assert.deepEqual(rows(), ['session-b', 'session-a', 'session-c']);
 });
 
 for (const search of ['', '?session=session']) {

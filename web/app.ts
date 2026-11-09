@@ -192,6 +192,39 @@ let sessionPage = 0;
 let homeSessionTotal = 0;
 let homeHiddenSources: PiSource[] = [];
 let homePageSequence = 0;
+type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
+const sessionSortColumns: { key: SessionSort; id: string }[] = [
+  { key: 'requests', id: 'sort-requests' },
+  { key: 'tokens', id: 'sort-tokens' },
+  { key: 'cost', id: 'sort-cost' },
+  { key: 'model', id: 'sort-model' },
+  { key: 'updated', id: 'sort-updated' },
+];
+let sessionSort: SessionSort = 'updated';
+let sessionDir: 'asc' | 'desc' = 'desc';
+let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
+function renderSessionSort() {
+  for (const { key, id } of sessionSortColumns) {
+    const active = sessionSort === key;
+    el(id).setAttribute(
+      'aria-sort',
+      active ? (sessionDir === 'asc' ? 'ascending' : 'descending') : 'none',
+    );
+  }
+}
+function changeSessionSort(key: SessionSort) {
+  if (sessionSort === key) sessionDir = sessionDir === 'desc' ? 'asc' : 'desc';
+  else {
+    sessionSort = key;
+    sessionDir = 'desc';
+  }
+  sessionPage = 0;
+  renderSessionSort();
+  void refresh();
+}
+for (const { key, id } of sessionSortColumns)
+  el(id).addEventListener('click', () => changeSessionSort(key));
+renderSessionSort();
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, options);
@@ -3498,7 +3531,17 @@ function renderList() {
         undefined,
       );
     };
+    const order = new Map(
+      homeSessionOrder.map((item, index) => [
+        `${item.sessionId}\u0000${item.sourceId ?? ''}`,
+        index,
+      ]),
+    );
     rows.sort((a, b) => {
+      const aOrder = order.get(`${a.id}\u0000${a.source?.id ?? ''}`);
+      const bOrder = order.get(`${b.id}\u0000${b.source?.id ?? ''}`);
+      if (aOrder !== undefined || bOrder !== undefined)
+        return (aOrder ?? Number.MAX_SAFE_INTEGER) - (bOrder ?? Number.MAX_SAFE_INTEGER);
       const aTime = updatedAt(a)?.time ?? -Infinity;
       const bTime = updatedAt(b)?.time ?? -Infinity;
       return aTime === bTime ? 0 : aTime > bTime ? -1 : 1;
@@ -3730,7 +3773,10 @@ async function refresh() {
         sources: PiSource[];
         records: Summary[];
         hidden: PiSource[];
-      }>(`/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}`);
+        order?: { sessionId: string; sourceId: string | null }[];
+      }>(
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}`,
+      );
       if (seq !== homePageSequence) return;
       if (
         !Array.isArray(page.sources) ||
@@ -3739,6 +3785,18 @@ async function refresh() {
         page.total < 0
       )
         throw new Error('Invalid session page');
+      const nextOrder = Array.isArray(page.order)
+        ? page.order.flatMap((item) =>
+            item && typeof item.sessionId === 'string'
+              ? [
+                  {
+                    sessionId: item.sessionId,
+                    sourceId: typeof item.sourceId === 'string' ? item.sourceId : null,
+                  },
+                ]
+              : [],
+          )
+        : [];
       const totalChanged = homeSessionTotal !== page.total || !piSourcesAvailable;
       homeSessionTotal = page.total;
       const lastPage = Math.max(0, Math.ceil(homeSessionTotal / sessionsPerPage) - 1);
@@ -3747,17 +3805,19 @@ async function refresh() {
         void refresh();
         return;
       }
-      const changed =
+      const contentChanged =
         totalChanged ||
         JSON.stringify([piSources, records, homeHiddenSources]) !==
           JSON.stringify([page.sources, page.records, page.hidden ?? []]);
+      const orderChanged = JSON.stringify(homeSessionOrder) !== JSON.stringify(nextOrder);
+      homeSessionOrder = nextOrder;
       piSources = page.sources;
       homeHiddenSources = page.hidden ?? [];
-      if (changed) renderPiSync(latestPiSyncStatus);
+      if (contentChanged) renderPiSync(latestPiSyncStatus);
       piSourcesAvailable = true;
       piListKey = JSON.stringify(piSources);
       records = page.records;
-      if (changed) renderList();
+      if (contentChanged || orderChanged) renderList();
       refreshSessionTimes();
       return;
     }
