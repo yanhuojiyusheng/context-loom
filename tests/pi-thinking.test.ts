@@ -26,6 +26,7 @@ type Detail = {
   piThinkingSource?: string;
   piMessages?: { captured: number; sent: number };
   piRequest?: string | null;
+  tokens?: { backfilled?: Record<number, number> };
 };
 
 /** 只留 loom 需要的那几个字段，避免测试依赖完整会话结构。 */
@@ -188,6 +189,8 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
     assert(captured);
     assert.equal(captured.piThinkingSource, 'pi-request');
     assert.deepEqual(captured.piThinking, { 1: 'pi 原始思考' });
+    // 补显示的思考不在请求里，估算要单独给出它占多少 token，页面才能显示成本和占比。
+    assert.ok(captured.tokens?.backfilled?.[1], JSON.stringify(captured.tokens));
     assert.deepEqual(captured.piMessages, { captured: 1, sent: 2 });
     const original = await fetch(`${base}/api/pi/payload/${key}`);
     assert.equal(original.status, 200);

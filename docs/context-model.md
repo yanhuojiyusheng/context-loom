@@ -45,7 +45,7 @@ JSON 对象成员顺序不表示模型输入顺序；pi 在部分上游会把思
 - **原文**：记录中保存实际转发请求的完整内容，包括结构化分段和附加字段；文本块双击只显示对应文本，其他结构化块显示对应对象。完整请求可在请求／响应视图查看。记录保存解析后的 JSON，无法保证原始网络字节格式；
 - **展示文本**：页面用于阅读的内容，上游实际渲染形态未知；
 - **顺序键**：它在请求和页面中的位置；缓存影响不能直接假定页面顺序就是上游模板顺序；
-- **token 估算**：`src/tokens.ts` 里的 `requestTokens()` 已经按这套 id 产出 `units` 表，键就是上表的 JSON 路径——`tools`（整块合计）、`tools[3]`（单个工具）、`messages[2].content`、`messages[2].content[1]`（分段）、`messages[0].content.sections[2]`（指令分段）、`messages[6].tool_calls[0]`、`messages[1].reasoning_content`。页面按同一批键取值，显示各块估算值；代理请求有实测输入 token 时还显示估算占比。pi 历史投影不对应单次请求，不显示该占比。
+- **token 估算**：`src/tokens.ts` 里的 `requestTokens()` 已经按这套 id 产出 `units` 表，键就是上表的 JSON 路径——`tools`（整块合计）、`tools[3]`（单个工具）、`messages[2].content`、`messages[2].content[1]`（分段）、`messages[0].content.sections[2]`（指令分段）、`messages[6].tool_calls[0]`、`messages[1].reasoning_content`。页面按同一批键取值，显示各块估算值；代理请求有实测输入 token 时还显示估算占比。请求进行中还没有 usage 时，占比按分块估算合计计算，响应结束后换成实测输入。补显示的思考（pi 侧有、请求没带）不在 `units` 里，由 `backfilled`（消息下标 → 本地计数）单独给出，页面按同一口径乘系数后显示它的 token；它不计入 `estimated`，因为那不是请求的一部分。pi 历史投影不对应单次请求，不显示占比。
 
 编辑功能尚未实现。届时需要保留来源路径和原始值，并明确区分页面顺序与上游模板顺序。pi 历史来自会话记录，不保证与任一次实际发送的请求一致。
 

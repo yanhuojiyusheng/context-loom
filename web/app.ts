@@ -33,6 +33,8 @@ interface TokenEstimate {
   imageUnits?: Record<string, number>;
   unknownImages?: string[];
   estimated: number;
+  // 补显示的思考的本地估算 token（按消息下标）：它们没随请求发出，不在 units 里。
+  backfilled?: Record<number, number>;
 }
 interface Detail extends Summary {
   status: number;
@@ -198,6 +200,8 @@ let selected: string | null = null;
 let detail: Detail | null = null;
 // 当前渲染的请求里，pi 侧有但本次请求没带的思考；renderMessage 按消息下标取。
 let droppedThinking: Record<string, string> = {};
+// 补显示的思考自己的估算 token（本地计数，按消息下标），用于块的 token 与占比。
+let backfilledTokens: Record<number, number> = {};
 let mode = 'conversation';
 let sequence = 0;
 let detailAbort: AbortController | undefined;
@@ -499,7 +503,7 @@ function tokenLabel(tokens: number): string {
 function blockTokenLabel(tokens: number | undefined): string {
   return tokens === undefined ? '' : `${formatTokens(tokens)} token`;
 }
-function blockShare(tokens: number | undefined): HTMLElement {
+function blockShare(tokens: number | undefined, override?: string): HTMLElement {
   const ratio =
     tokens !== undefined && tokenBase !== undefined && tokenBase > 0
       ? (tokens / tokenBase) * 100
@@ -509,9 +513,10 @@ function blockShare(tokens: number | undefined): HTMLElement {
     ratio === undefined ? '' : ratio > 0 && ratio < 0.1 ? '<0.1%' : `${ratio.toFixed(1)}%`;
   const label = node('span', share, 'block-share');
   label.title = share
-    ? tokenBaseMeasured
-      ? '估算占输入 token 的比例'
-      : '估算占分块估算合计的比例（本次请求尚未返回 usage）'
+    ? (override ??
+      (tokenBaseMeasured
+        ? '估算占输入 token 的比例'
+        : '估算占分块估算合计的比例（本次请求尚未返回 usage）'))
     : '';
   return label;
 }
@@ -605,7 +610,8 @@ function messageTokens(indexes: number[]): number | undefined {
   for (const index of indexes) {
     const value = tokensByMessage.get(index);
     if (value?.unknown) return undefined;
-    total += value?.text ?? 0;
+    // 补显示的思考没进请求，units 里没有它，单独加上才和消息块的显示对得上。
+    total += (value?.text ?? 0) + (backfilledTokens[index] ?? 0);
     images += value?.images ?? 0;
   }
   return Math.round(total * tokenProfile.messages) + images;
@@ -744,6 +750,7 @@ function block(
   expanded = false,
   tokens?: number,
   path?: string,
+  shareTitle?: string,
 ) {
   const box = node('details', undefined, `content-block block-${kind}`);
   // Collapsed by default; only the newest answered turn is opened by render().
@@ -765,7 +772,7 @@ function block(
   // 命令可能很长，标题只显示截断后的预览，悬停仍能拿到完整命令。
   if (kind === 'call' && previewSource) previewNode.title = previewSource;
   summary.append(
-    blockShare(tokens),
+    blockShare(tokens, shareTitle),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
     node('span', description, 'block-description'),
     previewNode,
@@ -1203,9 +1210,24 @@ function renderMessage(
       `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
     ),
   );
-  // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样。
+  // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样，
+  // token 与占比用服务端为这段思考单独估的值（它不在请求的 units 里）。
   const dropped = droppedThinking[String(index)];
-  if (dropped) item.append(block('thinking', dropped, '', dropped, expanded));
+  const droppedTokens = backfilledTokens[index];
+  // 这一段没进请求，占比是「按实测输入估算」的对照值：悬停时说清，免得块加起来超过 100% 让人困惑。
+  if (dropped)
+    item.append(
+      block(
+        'thinking',
+        dropped,
+        '',
+        dropped,
+        expanded,
+        droppedTokens === undefined ? undefined : Math.round(droppedTokens * tokenProfile.messages),
+        undefined,
+        '这段思考没随本次请求发送；占比按估算对照，模型并没收到',
+      ),
+    );
   if (role === 'user' && detail?.inferredUserTokens?.index === index && !historyViewLeaf) {
     item.append(
       node(
@@ -1354,12 +1376,16 @@ function render() {
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
   droppedThinking = detail.piThinking ?? {};
+  backfilledTokens = estimate?.backfilled ?? {};
   tokenUnits = estimate?.units ?? {};
   tokenImageUnits = estimate?.imageUnits ?? {};
   tokenUnknownImages = estimate?.unknownImages ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
-  tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
+  tokenReady =
+    Object.keys(tokenUnits).length > 0 ||
+    Object.keys(tokenImageUnits).length > 0 ||
+    Object.keys(backfilledTokens).length > 0;
   renderTabs();
   el('meta').textContent =
     `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
@@ -3370,6 +3396,7 @@ async function renderPiHistory() {
   // 历史投影不对应某一次完整请求，不能用某次请求的输入量计算各块占比。
   tokenBase = undefined;
   tokenBaseMeasured = false;
+  backfilledTokens = {};
   if (estimate) {
     const tools = tokenUnits.tools ?? 0;
     const estimated = estimate.estimated ?? 0;

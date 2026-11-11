@@ -88,6 +88,9 @@ export interface TokenEstimate {
   unknownImages: string[];
   // 分块合计（本地口径，未乘系数、不含基线估算值）。
   estimated: number;
+  // 补显示思考的本地估算 token，按消息下标给出（messages[i].reasoning，未乘系数）。
+  // 这些思考没随请求发出、不在 units 里，页面要单独显示它们的成本和占比。
+  backfilled?: Record<number, number>;
 }
 
 function estimate(path: string, value: unknown, units: Record<string, number>): number {
@@ -201,7 +204,11 @@ function messageUnits(
   return total;
 }
 
-export function requestTokens(request: unknown, backend: string | null): TokenEstimate {
+export function requestTokens(
+  request: unknown,
+  backend: string | null,
+  backfilled?: ReadonlyMap<number, string>,
+): TokenEstimate {
   const payload = object(request);
   const units: Record<string, number> = {};
   const imageUnits: Record<string, number> = {};
@@ -225,6 +232,12 @@ export function requestTokens(request: unknown, backend: string | null): TokenEs
       unknownImages,
     );
   });
+  // 请求里没带的思考也按「请求消息上会占多少」计：补显示后块的 token 和占比才对得上。
+  const backfilledUnits: Record<number, number> = {};
+  for (const [index, text] of backfilled ?? []) {
+    const count = countTokens(text);
+    if (count) backfilledUnits[index] = count;
+  }
   const scale = backend === null ? UNMEASURED : (PROFILES[backend] ?? UNMEASURED);
   return {
     backend,
@@ -232,6 +245,7 @@ export function requestTokens(request: unknown, backend: string | null): TokenEs
     units,
     imageUnits,
     unknownImages,
+    ...(Object.keys(backfilledUnits).length ? { backfilled: backfilledUnits } : {}),
     estimated: estimated + Object.values(imageUnits).reduce((sum, n) => sum + n, 0),
   };
 }

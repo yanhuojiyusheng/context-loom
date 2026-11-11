@@ -834,12 +834,34 @@ export function createLoomServer({
             json(res, 404, { error: 'Record not found' });
             return;
           }
+          // 请求里缺的思考在 pi 侧还有；先拿到它，估算时才能把这些思考的 token 一并算上。
+          const thinking = await piThinkingFor(record);
+          const backfilled = thinking.piThinking
+            ? new Map(
+                Object.entries(thinking.piThinking).map(([index, text]) => [Number(index), text]),
+              )
+            : undefined;
           const previousId = await storage.previousRecordId(id);
           // A completion changes stored state in the same transaction as the response. Key
           // estimates on those stored states, including the predecessor used for token deltas;
           // only the status is read here, so a cache hit never loads the previous record.
           const previousStatus = previousId ? await storage.recordStatus(previousId) : undefined;
-          const key = [id, record.state, previousId ?? '', previousStatus ?? ''].join('|');
+          // 补显示的思考会随 pi 会话增长而变，估算结果必须跟着变，所以把它的指纹也放进缓存键。
+          const thinkingKey = thinking.piThinking
+            ? [
+                thinking.piThinkingSource ?? '',
+                Object.entries(thinking.piThinking)
+                  .map(([index, text]) => `${index}:${text.length}`)
+                  .join(','),
+              ].join('|')
+            : '';
+          const key = [
+            id,
+            record.state,
+            previousId ?? '',
+            previousStatus ?? '',
+            thinkingKey,
+          ].join('|');
           const estimate = details.recordDetail(key, async () => {
             const previous = previousId ? await load(previousId) : undefined;
             return {
@@ -857,6 +879,7 @@ export function createLoomServer({
                     response: previous.response,
                   }
                 : undefined,
+              backfilled,
             };
           });
           res.once('close', estimate.cancel);
@@ -870,8 +893,6 @@ export function createLoomServer({
           } finally {
             res.off('close', estimate.cancel);
           }
-          // 请求里缺的思考在 pi 侧还有；回到 pi 历史（或扩展先送来的原始请求）拿一份对照。
-          const thinking = await piThinkingFor(record);
           json(res, 200, {
             ...record,
             ...thinking,

@@ -43,6 +43,25 @@ test('image bytes are counted separately from text and URLs stay unknown', () =>
   assert.equal(result.estimated, 3);
 });
 
+test('backfilled thinking is estimated separately, per message index', () => {
+  const request = { messages: [{ role: 'user', content: 'hello world' }] };
+  const plain = requestTokens(request, null);
+  // 请求里没有这段思考：不传就不产生任何额外字段，老服务的行为不变。
+  assert.equal(plain.backfilled, undefined);
+  assert.equal(plain.estimated, 2);
+  const withThinking = requestTokens(
+    request,
+    null,
+    new Map([
+      [1, '先对比分支再看差异'],
+      [2, ''],
+    ]),
+  );
+  assert.deepEqual(withThinking.backfilled, { 1: countTokens('先对比分支再看差异') });
+  // 补显示的思考不计入 estimated：它不是请求的一部分，合计行不能把它算进去。
+  assert.equal(withThinking.estimated, 2);
+});
+
 test('the local tokenizer counts latin and CJK text', () => {
   assert.equal(countTokens(''), 0);
   assert.equal(countTokens('hello world'), 2);

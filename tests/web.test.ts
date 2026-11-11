@@ -1837,7 +1837,7 @@ test('closed turns and their long messages are only built when opened', async ()
   assert.match(text.children[1]?.text() ?? '', /很长的历史正文 很长的历史正文/);
 });
 
-test('pi 侧有、请求没带的思考按普通思考块补在原位，不加额外说明', async () => {
+test('pi 侧有、请求没带的思考按普通思考块补在原位，并显示自己的 token 与占比', async () => {
   const { element, pending } = await page();
   pending.resolve(
     Response.json({
@@ -1852,17 +1852,39 @@ test('pi 侧有、请求没带的思考按普通思考块补在原位，不加�
           },
         ],
       },
+      tokens: {
+        backend: null,
+        scale: 1,
+        units: { 'messages[0].content': 50, 'messages[1].tool_calls[0]': 10 },
+        estimated: 60,
+        backfilled: { 1: 40 },
+      },
       piThinking: { 1: '  pi 当时想过这件事' },
       piThinkingSource: 'pi-history',
       piRequest: 'a1b2c3d4e5f60718',
+      response: {
+        complete: true,
+        messages: [],
+        raw: '',
+        usage: { prompt_tokens: 100, completion_tokens: 10 },
+      },
     }),
   );
   await settle();
-  const text = element('content').text();
+  revealGroups(element('content'));
+  const content = element('content');
+  const text = content.text();
   assert.match(text, /pi 当时想过这件事/);
   // 不再有「未随请求发送」之类的额外说明，块和普通思考一致。
   assert.doesNotMatch(text, /未随请求发送/);
   assert.doesNotMatch(text, /条消息的思考/);
+  // 补显示的思考不是请求的一部分，但也要有自己的 token 与占比（40 / 实测输入 100）。
+  const thinking = findClass(content, 'block-thinking');
+  assert(thinking);
+  assert.equal(findClass(thinking, 'block-tokens')?.textContent, '40 token');
+  assert.equal(findClass(thinking, 'block-share')?.textContent, '40.0%');
+  // 悬停说明这段思考没进请求，避免读者把占比当成实际发送的成本。
+  assert.match(findClass(thinking, 'block-share')?.title ?? '', /没随本次请求发送/);
   // 有原始请求 key 时给出折叠入口，但内容只在展开时才请求。
   assert.match(text, /pi 原始请求（bili 改写前）/);
 });

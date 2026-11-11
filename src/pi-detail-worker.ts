@@ -20,7 +20,12 @@ export type RecordFacts = {
   forwardedRequest?: unknown;
   response?: unknown;
 };
-export type RecordDetailJob = { record: RecordFacts; previous: RecordFacts | undefined };
+export type RecordDetailJob = {
+  record: RecordFacts;
+  previous: RecordFacts | undefined;
+  // 补显示的思考（消息下标 → 文本）：请求里没有，这里单独估算它的 token。
+  backfilled?: ReadonlyMap<number, string> | undefined;
+};
 
 export type RecordDetailResult = {
   tokens: ReturnType<typeof requestTokens>;
@@ -103,7 +108,11 @@ export function buildPiDetail(job: PiDetailJob) {
 export function buildRecordDetail(job: RecordDetailJob): RecordDetailResult {
   const record = job.record as Record<string, unknown>;
   return {
-    tokens: requestTokens(record.forwardedRequest ?? record.request, backendOf(record)),
+    tokens: requestTokens(
+      record.forwardedRequest ?? record.request,
+      backendOf(record),
+      job.backfilled,
+    ),
     inferredUserTokens: job.previous ? inferUserTokenDelta(job.previous, job.record) : undefined,
   };
 }
