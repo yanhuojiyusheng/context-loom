@@ -760,8 +760,8 @@ export class PiSync {
           const partial =
             retry !== undefined && !retry.some((item) => item.root === configured && !item.path);
           const rootIdentity = identity(await stat(root));
-          if (!(await this.storage.bindPiRoot(root, rootIdentity)))
-            throw new Error('Sync root identity changed');
+          const rootBinding = await this.storage.bindPiRoot(root, rootIdentity, false);
+          if (!rootBinding) throw new Error('Sync root identity changed');
           let rootComplete = true;
           const paths = await discoverFiles(root, this.maxFiles, this.controller.signal);
           if (mode === 'active') {
@@ -980,7 +980,10 @@ export class PiSync {
           }
           if (identity(await stat(root)) !== rootIdentity || (await realpath(configured)) !== root)
             throw new Error('Sync root changed during scan');
-          if (rootComplete && !partial && !this.stopped) completeRoots.add(root);
+          if (!this.stopped && (rootBinding === true || (rootComplete && !partial)))
+            await this.storage.bindPiRoot(root, rootIdentity);
+          if (rootComplete && !partial && !this.stopped && rootBinding === true)
+            completeRoots.add(root);
         } catch {
           fail(configured);
         }
@@ -1030,7 +1033,14 @@ export class PiSync {
         const candidate = candidates.splice(Math.max(0, priorityIndex), 1)[0];
         if (!candidate) break;
         const metadata = candidate.snapshot;
-        const id = createHash('sha256').update(metadata.identity).digest('hex');
+        const oldId = createHash('sha256').update(metadata.identity).digest('hex');
+        const oldSource = sources.find((source) => source.id === oldId);
+        // A deleted file's inode can be reused for a different session. Keep existing IDs for
+        // known sources, but give the new session its own stable identity in that case.
+        const id =
+          oldSource && oldSource.sessionId !== metadata.sessionId
+            ? createHash('sha256').update(metadata.identity).update('\0').update(metadata.sessionId).digest('hex')
+            : oldId;
         // Cleanup tombstones also reject late writes. Rediscovery cannot lift that fence.
         if (
           sources.some(

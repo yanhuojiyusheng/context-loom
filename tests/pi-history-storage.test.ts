@@ -335,11 +335,12 @@ test('existing sources without a recorded root identity are not silently trusted
   const storage = new Storage(':memory:');
   try {
     storage.putPiSource(source);
-    assert.equal(storage.bindPiRoot(source.root, 'new-root'), false);
+    assert.equal(storage.bindPiRoot(source.root, 'new-root'), 'changed');
     assert.equal(storage.listPiSources()[0]?.status, source.status);
     assert.equal(storage.bindPiRoot('/another-root', 'first'), true);
     assert.equal(storage.bindPiRoot('/another-root', 'first'), true);
-    assert.equal(storage.bindPiRoot('/another-root', 'replacement'), false);
+    assert.equal(storage.bindPiRoot('/another-root', 'replacement'), 'changed');
+    assert.equal(storage.bindPiRoot('/another-root', 'replacement'), true);
   } finally {
     storage.close();
   }

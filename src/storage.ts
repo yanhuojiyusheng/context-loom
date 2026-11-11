@@ -853,15 +853,21 @@ export class Storage {
     );
   }
 
-  bindPiRoot(path: string, identity: string): boolean {
+  bindPiRoot(path: string, identity: string, commit = true): boolean | 'changed' {
     return this.transaction(() => {
       const existing = this.db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(path);
-      if (existing) return existing.identity === identity;
-      // Existing sources with no root identity cannot safely establish a new baseline.
-      if (this.db.prepare('SELECT 1 FROM pi_sources WHERE root = ? LIMIT 1').get(path))
-        return false;
-      this.db.prepare('INSERT INTO pi_roots (path, identity) VALUES (?, ?)').run(path, identity);
-      return true;
+      if (existing?.identity === identity) return true;
+      const changed = Boolean(
+        existing || this.db.prepare('SELECT 1 FROM pi_sources WHERE root = ? LIMIT 1').get(path),
+      );
+      if (commit)
+        this.db
+          .prepare(`INSERT INTO pi_roots (path, identity) VALUES (?, ?)
+            ON CONFLICT(path) DO UPDATE SET identity = excluded.identity`)
+          .run(path, identity);
+      // A replaced or previously unbound root may be scanned, but its first scan cannot prove
+      // that sources from the previous root disappeared.
+      return changed ? 'changed' : true;
     });
   }
 
