@@ -155,7 +155,7 @@ export class Storage {
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
         if (version > 10) throw new Error(`Unsupported database version ${version}`);
-        if (version >= 2 && version <= 7 && !memory) this.backup(path);
+        if (version >= 2 && version < 10 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
           this.validateConstraints();

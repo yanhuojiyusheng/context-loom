@@ -178,6 +178,38 @@ test('旧版本数据库升级前备份数据并设置私有权限', () => {
   }
 });
 
+for (const version of [8, 9] as const) {
+  test(`版本 ${version} 升级前备份原始数据库`, () => {
+    const dir = mkdtempSync(join(tmpdir(), `loom-v${version}-`));
+    const path = join(dir, 'test.db');
+    try {
+      const initial = new Storage(path);
+      initial.create({ id: 'old', createdAt: '1', request: { messages: ['saved'] } });
+      initial.close();
+      const legacy = new DatabaseSync(path);
+      legacy.exec(`ALTER TABLE session_cost_totals DROP COLUMN revision;
+        ${version === 8 ? 'ALTER TABLE records DROP COLUMN question;' : ''}
+        PRAGMA user_version = ${version}`);
+      legacy.close();
+      const upgraded = new Storage(path);
+      assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
+      upgraded.close();
+      const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
+      assert.equal(backups.length, 1);
+      const backup = new DatabaseSync(join(dir, backups[0]!), { readOnly: true });
+      try {
+        assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, version);
+        assert.equal(backup.prepare('SELECT id FROM records').get()?.id, 'old');
+        assert.equal(backup.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+      } finally {
+        backup.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('版本 1 升级前备份并保留记录', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-v1-'));
   const path = join(dir, 'test.db');
