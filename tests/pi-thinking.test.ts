@@ -203,6 +203,23 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
     // key 只认哈希，路径上不接受任意文件名。
     assert.equal((await fetch(`${base}/api/pi/payload/..%2Floom.sqlite`)).status, 404);
     assert.equal((await fetch(`${base}/api/pi/payload/deadbeefdeadbeef`)).status, 404);
+
+    const queued = { model: 'test', messages: [{ role: 'user', content: '超限后重试' }] };
+    const saved = await fetch(`${base}/api/pi/payload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, payload: queued }),
+    });
+    const queuedKey = ((await saved.json()) as { key: string }).key;
+    const oversized = await fetch(proxy, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+      body: 'x'.repeat(32 * 1024 * 1024 + 1),
+    });
+    assert.equal(oversized.status, 413);
+    await send(queued.messages);
+    const retried = await waitForRecords(base, 3);
+    assert.ok(retried.some((record) => record.piRequest === queuedKey));
   } finally {
     await close(loom);
     await close(upstream);

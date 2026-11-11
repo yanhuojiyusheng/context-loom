@@ -950,8 +950,6 @@ export function createLoomServer({
           else sessionRequests.set(sessionHeader, count);
         };
       }
-      // 原始请求由扩展在 bili 改写前送来：认领队首一份，写进记录的 summary 供对照。
-      const piRequestKey = typeof sessionHeader === 'string' ? payloads.take(sessionHeader) : undefined;
       const chunks: Buffer[] = [];
       let bytes = 0;
       for await (const chunk of req) {
@@ -972,6 +970,9 @@ export function createLoomServer({
         return;
       }
       const id = randomUUID();
+      // 原始请求由扩展在 bili 改写前送来：请求体到手、确认能记了再认领，413/400 不消耗队首。
+      const piRequestKey =
+        typeof sessionHeader === 'string' ? payloads.take(sessionHeader, payload) : undefined;
       const branchHeader = req.headers['x-loom-branch'];
       // pi-goal 的审核跑在隔离会话里，不带 x-loom-session；提示词里的 goal id 是它的身份。
       const question = typeof sessionHeader === 'string' ? null : auditInfo(payload.messages);
