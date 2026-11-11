@@ -231,6 +231,49 @@ test('home pages sort every column in both directions', async () => {
   });
 });
 
+test('首页费用排序只信输入未变的缓存总额', async () => {
+  await fixture(async ({ base, storage }) => {
+    const request = { model: 'test', messages: [] };
+    const priced = (amount: number) => ({
+      usage: { prompt_tokens: 10, completion_tokens: 0 },
+      cost: { amount, covered: 1, count: 1 },
+    });
+    await storage.create({
+      id: 'a1',
+      sessionId: 'session-a',
+      createdAt: '2026-01-01T00:00:00Z',
+      request,
+      summary: priced(100),
+    });
+    await storage.create({
+      id: 'b1',
+      sessionId: 'session-b',
+      createdAt: '2026-01-02T00:00:00Z',
+      request,
+      summary: priced(5),
+    });
+    const order = async () => {
+      const result = await json(base, '/api/home/sessions?page=0&limit=10&sort=cost&dir=desc');
+      assert.equal(result.status, 200);
+      return result.body.order.map((item: { sessionId: string }) => item.sessionId);
+    };
+    assert.equal((await json(base, '/api/cost-totals')).status, 200);
+    assert.deepEqual(await order(), ['session-a', 'session-b']);
+    // 新请求进来后缓存总额的输入变了（条数与最后时间）：旧金额不能再当真，排到未知的最后。
+    await storage.create({
+      id: 'a2',
+      sessionId: 'session-a',
+      createdAt: '2026-01-03T00:00:00Z',
+      request,
+      summary: priced(100),
+    });
+    assert.deepEqual(await order(), ['session-b', 'session-a']);
+    // 重算后又可信。
+    assert.equal((await json(base, '/api/cost-totals')).status, 200);
+    assert.deepEqual(await order(), ['session-a', 'session-b']);
+  });
+});
+
 test('home session sorting falls back to history replies and usage', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await seed(storage, dir, 'history', 'session-history');

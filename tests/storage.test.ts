@@ -203,7 +203,7 @@ test('版本 1 升级前备份并保留记录', () => {
     );
     backup.close();
     const current = new DatabaseSync(path);
-    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 9);
+    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 10);
     assert.equal(
       current.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
       1,

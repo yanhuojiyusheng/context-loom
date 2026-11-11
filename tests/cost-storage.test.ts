@@ -104,10 +104,12 @@ test('unknown captured costs are cached per price version and never treated as z
       response: { model: 'not-in-catalog', usage: { prompt_tokens: 1, completion_tokens: 1 } },
       rawResponse: '',
     });
-    assert.equal(storage.list()[0]?.summary.cost, undefined);
+    assert.equal(storage.list(undefined, true)[0]?.summary.cost, undefined);
     const check = new DatabaseSync(path);
     assert.equal(check.prepare('SELECT count(*) AS n FROM request_cost_unavailable').get()?.n, 1);
+    // 读路径（persist 默认关闭）不写库，也不把未知费用当 0。
     assert.equal(storage.list()[0]?.summary.cost, undefined);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM request_cost_unavailable').get()?.n, 1);
     check.close();
   } finally {
     storage.close();

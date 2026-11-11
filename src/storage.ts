@@ -154,7 +154,7 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 9) throw new Error(`Unsupported database version ${version}`);
+        if (version > 10) throw new Error(`Unsupported database version ${version}`);
         if (version >= 2 && version <= 7 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
@@ -261,6 +261,13 @@ export class Storage {
           // 没有会话头的请求（pi-goal 的审核等）现在直接按提示词里的 goal id 归属；
           // question 只是把目标摘要一并存下来，供列表和页面标题使用。
           this.db.exec('ALTER TABLE records ADD COLUMN question TEXT; PRAGMA user_version = 9;');
+        }
+        if (version < 10) {
+          // 首页按费用排序读的是缓存总额，缓存可能比最新请求旧。revision 记下算这笔总额时的输入
+          // （generation、offset、条数、最后时间），排序时对不上就当作未知，不用过期金额。
+          this.db.exec(
+            "ALTER TABLE session_cost_totals ADD COLUMN revision TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 10;",
+          );
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
         this.db.exec('CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path)');
@@ -592,7 +599,7 @@ export class Storage {
     });
   }
 
-  list(sessionIds?: string[]) {
+  list(sessionIds?: string[], persist = false) {
     const rows = this.db
       .prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
         r.question,
@@ -614,27 +621,31 @@ export class Storage {
     const unavailable =
       this.db.prepare(`INSERT INTO request_cost_unavailable (record_id,version) VALUES (?,?)
       ON CONFLICT(record_id) DO UPDATE SET version=excluded.version`);
-    return this.transaction(() =>
-      rows.map((row) => {
-        const item = this.summary(row);
-        let cost =
-          row.cost_snapshot == null
-            ? null
-            : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
-        if (!cost && row.actual_model != null && row.actual_usage != null) {
-          cost = snapshotCapturedReply(
-            row.actual_model,
-            JSON.parse(String(row.actual_usage)),
-            item.createdAt,
-          );
-          if (cost) insert.run(item.id, JSON.stringify(cost));
-        }
-        if (!cost && item.status !== 'in_progress' && row.unavailable_version !== costCacheVersion)
-          unavailable.run(item.id, costCacheVersion);
-        if (cost) item.summary.cost = cost;
-        return item;
-      }),
-    );
+    const mapRow = (row: (typeof rows)[number]) => {
+      const item = this.summary(row);
+      let cost =
+        row.cost_snapshot == null ? null : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
+      if (!cost && row.actual_model != null && row.actual_usage != null) {
+        cost = snapshotCapturedReply(
+          row.actual_model,
+          JSON.parse(String(row.actual_usage)),
+          item.createdAt,
+        );
+        if (cost && persist) insert.run(item.id, JSON.stringify(cost));
+      }
+      if (
+        persist &&
+        !cost &&
+        item.status !== 'in_progress' &&
+        row.unavailable_version !== costCacheVersion
+      )
+        unavailable.run(item.id, costCacheVersion);
+      if (cost) item.summary.cost = cost;
+      return item;
+    };
+    // 读路径不能抢写锁：列表刷新、页面加载只算不存，回填缓存留给费用汇总那条路径。
+    if (!persist) return rows.map(mapRow);
+    return this.transaction(() => rows.map(mapRow));
   }
 
   /**
@@ -901,7 +912,9 @@ export class Storage {
     const cte = `WITH source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
-      SELECT s.id, s.session_id, c.n
+      SELECT s.id, s.session_id, c.n, s.active_generation AS generation,
+        (SELECT g.offset FROM pi_generations g
+          WHERE g.source_id = s.id AND g.generation = s.active_generation) AS offset
       FROM pi_sources s JOIN source_counts c ON c.session_id=s.session_id WHERE s.status <> 'cleaned'
     ), captured AS (
       SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
@@ -910,12 +923,14 @@ export class Storage {
       SELECT session_id FROM captured UNION SELECT session_id FROM source_rows WHERE n=1
     ), rows AS (
       SELECT n.session_id AS sessionId, s.id AS sourceId, 0 AS conflict,
-        COALESCE(c.updated, '') AS updated
+        COALESCE(c.updated, '') AS updated,
+        COALESCE(s.generation, '') AS generation, COALESCE(s.offset, '') AS offset,
+        COALESCE(c.requests, 0) AS requests
       FROM normal_ids n LEFT JOIN source_rows s ON s.session_id=n.session_id AND s.n=1
       LEFT JOIN captured c ON c.session_id=n.session_id
       WHERE NOT (s.id IS NOT NULL AND EXISTS (SELECT 1 FROM pi_hidden h WHERE h.session_id=n.session_id))
       UNION ALL
-      SELECT s.session_id, s.id, 1, '' FROM source_rows s WHERE s.n>1
+      SELECT s.session_id, s.id, 1, '', s.generation, s.offset, 0 FROM source_rows s WHERE s.n>1
     )`;
     const sourceUpdated = `(SELECT MAX(e.timestamp) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
@@ -953,8 +968,11 @@ export class Storage {
           FROM rows
           LEFT JOIN captured c ON rows.conflict = 0 AND c.session_id = rows.sessionId
           LEFT JOIN session_cost_totals t ON t.scope = CASE
-            WHEN rows.conflict = 1 OR COALESCE(c.requests, 0) = 0 THEN 'source:' || rows.sourceId
+            WHEN rows.conflict = 1 OR rows.requests = 0 THEN 'source:' || rows.sourceId
             ELSE 'session:' || rows.sessionId END
+            -- 缓存总额只在算它的输入没变时可信：source 看 generation/offset，session 再看条数与最后时间。
+            AND t.revision = rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
+              CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END
         ) ORDER BY (sortKey IS NULL) ASC, sortKey ${order}, capturedUpdated DESC, sessionId, sourceId
         LIMIT ? OFFSET ?`,
       )
@@ -1789,7 +1807,7 @@ export class Storage {
     if (!sources.some((source) => typeof source.parentPath === 'string'))
       return sources.map((source) => ({ id: String(source.id), identity: false }));
     const fingerprint = createHash('sha256')
-      .update(JSON.stringify([sessionTotalsVersion, sources, this.list()]))
+      .update(JSON.stringify([sessionTotalsVersion, sources, this.list(undefined, true)]))
       .digest('hex');
     const cached = this.db
       .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
@@ -1968,7 +1986,7 @@ export class Storage {
     );
     if (parents.size) {
       const fingerprint = createHash('sha256')
-        .update(JSON.stringify([sessionTotalsVersion, sources, this.list()]))
+        .update(JSON.stringify([sessionTotalsVersion, sources, this.list(undefined, true)]))
         .digest('hex');
       const cached = this.db
         .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
@@ -2057,7 +2075,7 @@ export class Storage {
 
   private *sessionCostTotalsSteps(preparedOnly = false): Generator<void, SessionCostTotal[], void> {
     const sources = this.sessionCostSources();
-    const captures = this.list();
+    const captures = this.list(undefined, true);
     const grouped = new Map<string, typeof captures>();
     for (const record of captures) {
       const id = record.sessionId ?? `request:${record.id}`;
@@ -2096,8 +2114,10 @@ export class Storage {
       'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
     );
     const writeCache =
-      this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
-      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
+      this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary,revision)
+      VALUES (?,?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,
+      revision=excluded.revision`);
     if (sources.some((source) => typeof source.parentPath === 'string')) {
       const globalFingerprint = createHash('sha256')
         .update(JSON.stringify([sessionTotalsVersion, sources, captures]))
@@ -2239,7 +2259,7 @@ export class Storage {
         });
         yield;
       }
-      writeCache.run('clones:global', globalFingerprint, JSON.stringify(totals));
+      writeCache.run('clones:global', globalFingerprint, JSON.stringify(totals), '');
       return totals;
     }
     const totals: SessionCostTotal[] = [];
@@ -2275,7 +2295,20 @@ export class Storage {
         ...sumUsage(matched),
         modelUsage: modelUsageByDay(matched),
       };
-      writeCache.run(scope, fingerprint, JSON.stringify(total));
+      // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
+      // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
+      const requests = records.length;
+      const updated = records.reduce(
+        (latest, record) => (record.createdAt > latest ? record.createdAt : latest),
+        '',
+      );
+      const revision = [
+        source?.generation ?? '',
+        source?.offset ?? '',
+        requests,
+        requests === 0 ? '' : updated,
+      ].join(':');
+      writeCache.run(scope, fingerprint, JSON.stringify(total), revision);
       totals.push(total);
       yield;
     }
