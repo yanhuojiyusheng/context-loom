@@ -222,3 +222,68 @@ test('thinking digest follows content, so equal-length thinking never shares an 
   assert.notEqual(thinkingDigest({ 1: 'A', 2: 'B' }), thinkingDigest({ 1: 'B', 2: 'A' }));
   assert.match(thinkingDigest({}), /^[a-f0-9]{32}$/);
 });
+
+test('pi history thinking is re-read when the same offset holds different content', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-thinking-revision-'));
+  const sessions = join(dir, 'agent', 'sessions', 'proj');
+  await mkdir(sessions, { recursive: true });
+  const sessionId = 'sess-revision';
+  const file = join(sessions, 'thinking.jsonl');
+  await writeFile(file, sessionFile(sessionId));
+
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });
+  await loom.ready();
+  const base = await listen(loom);
+  const sync = async () => {
+    await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    for (let i = 0; i < 200; i++) {
+      const status = (await (await fetch(`${base}/api/pi/sync`)).json()) as {
+        phase?: string;
+        completed?: number;
+      };
+      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const send = async () => {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+        body: JSON.stringify({
+          model: 'test',
+          messages: [{ role: 'user', content: '看看改动' }, dropped],
+          stream: true,
+        }),
+      },
+    );
+    await response.text();
+  };
+  try {
+    await sync();
+    await send();
+    const [first] = await waitForRecords(base, 1);
+    assert.deepEqual(first?.piThinking, { 1: '先对比分支' });
+
+    // 同一长度、不同内容的思考：字节 offset 不变，缓存必须按内容重算。
+    await writeFile(file, sessionFile(sessionId).replace('先对比分支', '先看测试分支'));
+    await sync();
+    await send();
+    const records = await waitForRecords(base, 2);
+    assert.deepEqual(records[0]?.piThinking, { 1: '先看测试分支' });
+  } finally {
+    await close(loom);
+    await close(upstream);
+  }
+});

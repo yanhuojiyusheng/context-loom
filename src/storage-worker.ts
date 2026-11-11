@@ -68,6 +68,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'listPiSourceRefs':
         result = storage.listPiSourceRefs();
         break;
+      case 'piHistoryRevision':
+        result = storage.piHistoryRevision(...(args as Parameters<Storage['piHistoryRevision']>));
+        break;
       case 'listPiSources':
         result = storage.listPiSources(...(args as Parameters<Storage['listPiSources']>));
         break;

@@ -157,6 +157,11 @@ export class AsyncStorage {
   listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
     return this.call('listPiSourceRefs', [], 'interactive');
   }
+  piHistoryRevision(
+    ...args: Parameters<Storage['piHistoryRevision']>
+  ): Promise<ReturnType<Storage['piHistoryRevision']>> {
+    return this.call('piHistoryRevision', args, 'interactive');
+  }
   listPiSources(
     sourceIds?: Parameters<Storage['listPiSources']>[0],
   ): Promise<ReturnType<Storage['listPiSources']>> {

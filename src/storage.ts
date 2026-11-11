@@ -1620,6 +1620,19 @@ export class Storage {
     });
   }
 
+  /**
+   * 当前 generation、条目数与最后一个 offset。思考缓存的键用它：只追加时 offset 不变而条目数变，
+   * 等长改写时三者可能全部不变，但 generation 会换。
+   */
+  piHistoryRevision(sourceId: string): string {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS count, MAX(e.offset) AS offset, MAX(s.active_generation) AS generation
+      FROM pi_entries e JOIN pi_sources s ON s.id = e.source_id AND s.active_generation = e.generation
+      WHERE e.source_id = ?`)
+      .get(sourceId);
+    return `${String(row?.generation ?? '')}:${Number(row?.count ?? 0)}:${row?.offset == null ? '' : String(row.offset)}`;
+  }
+
   listPiEntryPreview(sourceId: string) {
     return this.db
       .prepare(`SELECT e.id, e.type, e.timestamp,

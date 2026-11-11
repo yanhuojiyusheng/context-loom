@@ -34,8 +34,6 @@ import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
-// pi 历史投影比 pi 同步慢得多；同一会话的连续请求共用一份，每次追加条目都重算不值得。
-const THINKING_CACHE_MS = 30_000;
 const hopHeaders = [
   'connection',
   'keep-alive',
@@ -192,7 +190,7 @@ export function createLoomServer({
       .catch(() => {});
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'));
-  const thinkingIndex = new Map<string, { at: number; offset: number; map: Map<string, string> }>();
+  const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
   const pendingFinishes = new Set<Promise<void>>();
@@ -252,10 +250,11 @@ export function createLoomServer({
     );
     if (!source) return undefined;
     const key = [String(source.id), branchId ?? ''].join('|');
-    const offset = Number(source.activeOffset ?? 0);
+    // 键用条目数与最后一个 offset：只追加时 offset 不变，而条目数会变；两者都没变才算历史没动过。
+    // 不能只看 offset，也不能只看时间窗口，否则会拿旧投影当新内容用。
+    const revision = await storage.piHistoryRevision(String(source.id));
     const cached = thinkingIndex.get(key);
-    if (cached && (cached.offset === offset || Date.now() - cached.at < THINKING_CACHE_MS))
-      return cached.map;
+    if (cached && cached.revision === revision) return cached.map;
     const rows = await storage.listPiEntries(String(source.id));
     const entries: PiHistoryEntry[] = rows.map((row, index) => ({
       ...row,
@@ -267,7 +266,7 @@ export function createLoomServer({
     // 分支 id 可能是已不在当前 generation 里的旧叶子，退回最新条目而不是空投影。
     if (!projection.path.length && branchId) projection = projectPiBranch(entries);
     const map = piHistoryThinking(projection.messages);
-    thinkingIndex.set(key, { at: Date.now(), offset, map });
+    thinkingIndex.set(key, { revision, map });
     if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
     return map;
   };
