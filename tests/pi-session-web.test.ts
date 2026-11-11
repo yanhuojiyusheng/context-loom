@@ -629,6 +629,8 @@ test('home model chart stacks deduplicated summaries and switches metrics', asyn
     },
   ]);
   await view.poll();
+  // 默认只看最近 30 天，这里的日期是固定值：先切「所有」，专门验证堆叠与指标切换。
+  clickIn(view.el('home-overview'), '所有');
   let nodes = descendants([view.el('home-overview')]);
   assert.match(view.el('home-overview').text(), /模型用量/);
   assert.match(view.el('home-overview').text(), /model-a/);
@@ -761,6 +763,17 @@ test('model chart filters UTC calendar days and keeps model selection', async ()
     descendants([view.el('home-overview')])
       .filter((item) => item.attributes.class === 'model-chart-hit')
       .map((item) => item.attributes['aria-label']?.slice(0, 10));
+  const pressedRange = () =>
+    descendants([view.el('home-overview')]).find(
+      (item) =>
+        item.tagName === 'button' &&
+        item.attributes['aria-pressed'] === 'true' &&
+        ['1天', '7天', '30天', '所有'].includes(item.text()),
+    )?.text();
+  // 默认范围是最近 30 天：落下 30 天前那个点，29/7/6/0 天前的照旧可见。
+  assert.equal(pressedRange(), '30天');
+  assert.deepEqual(dates(), [day(29), day(7), day(6), day(0)]);
+  click('所有');
   assert.equal(dates().length, 5);
   click('1天');
   assert.deepEqual(dates(), [day(0)]);
@@ -838,6 +851,7 @@ test('model chart hides known zero-token groups and preserves unknown usage', as
     },
   ]);
   await view.poll();
+  clickIn(view.el('home-overview'), '所有');
   let nodes = descendants([view.el('home-overview')]);
   assert.doesNotMatch(view.el('home-overview').text(), /zero/);
   assert.match(view.el('home-overview').text(), /unknown/);
@@ -964,6 +978,7 @@ test('model chart uses M and B units for token values', async () => {
     },
   ]);
   await view.poll();
+  clickIn(view.el('home-overview'), '所有');
   const nodes = descendants([view.el('home-overview')]);
   const legend = nodes.find((item) => item.className === 'model-chart-legend-item');
   assert.match(legend?.text() ?? '', /big3\.000M/);
@@ -3062,6 +3077,12 @@ test('polling updates a history-only session list when requests do not change', 
   assert.match(view.el('sessions').text(), /new-history-session/);
 });
 
+/** 首页图上按文字点按钮：范围/指标切换都是普通 button。 */
+function clickIn(root: Element, text: string) {
+  const button = descendants([root]).find((item) => item.tagName === 'button' && item.text() === text);
+  assert(button?.listeners.click, `missing button: ${text}`);
+  button.listeners.click();
+}
 function descendants(elements: Iterable<Element>): Element[] {
   const result: Element[] = [];
   const visit = (element: Element) => {

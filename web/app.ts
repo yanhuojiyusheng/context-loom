@@ -1620,7 +1620,8 @@ async function fillUsage(items: Summary[]) {
   renderChart();
 }
 let modelChartMetric: 'tokens' | 'amount' = 'tokens';
-let modelChartDays: 1 | 7 | 30 | undefined;
+// 首页默认只看最近 30 天：全量数据点太密，读不出近期趋势；需要时再手动切「所有」。
+let modelChartDays: 1 | 7 | 30 | undefined = 30;
 let selectedChartModel: string | undefined;
 function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   panel.replaceChildren();
