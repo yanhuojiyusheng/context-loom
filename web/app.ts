@@ -14,6 +14,8 @@ interface Summary {
   responseId?: string | null;
   sessionName?: string | null;
   firstUser?: string | null;
+  // pi-goal 的完成审核：按提示词里的 goal id 归属的会话。
+  question?: { goalId: string; objective: string | null } | null;
 }
 interface BackendProfile {
   // 基线估算值：只含一句「hi」的请求也要付这么多，和请求内容无关；null = 未实测。
@@ -41,6 +43,12 @@ interface Detail extends Summary {
   response: { complete: boolean; messages: Record<string, unknown>[]; raw: string; usage: unknown };
   inferredUserTokens?: { index: number; tokens: number };
   tokens?: TokenEstimate;
+  // pi 侧有、这次请求没带的思考：按请求里的消息下标给出，来源见 piThinkingSource。
+  piThinking?: Record<string, string>;
+  piThinkingSource?: 'pi-request' | 'pi-history';
+  piMessages?: { captured: number; sent: number };
+  // 扩展在 bili 改写前送来、并被这条记录认领的 pi 原始请求。
+  piRequest?: string | null;
 }
 function el(id: string): HTMLElement {
   const element = document.getElementById(id);
@@ -159,8 +167,17 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
     text.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
   const named = items.find((item) => item.sessionName)?.sessionName ?? source?.sessionName;
   const first = items.find((item) => item.firstUser)?.firstUser ?? source?.firstUser;
+  // 审核请求的提示词对人不友好，标题改用它的目标；否则一屏都是同一句英文。
+  const audit = items.find((item) => item.question)?.question;
+  const auditTitle = audit
+    ? `审核：${audit.objective || audit.goalId}`
+    : '';
   const title =
-    (named ? stripMarkers(named) : '') || (first ? stripMarkers(first) : '') || id || '未指定会话';
+    (named ? stripMarkers(named) : '') ||
+    auditTitle ||
+    (first ? stripMarkers(first) : '') ||
+    id ||
+    '未指定会话';
   // 首条消息可能很长，标题只留一行；完整内容在会话页里。
   return Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
 }
@@ -179,6 +196,8 @@ const deleteButton = el('delete') as HTMLButtonElement;
 let records: Summary[] = [];
 let selected: string | null = null;
 let detail: Detail | null = null;
+// 当前渲染的请求里，pi 侧有但本次请求没带的思考；renderMessage 按消息下标取。
+let droppedThinking: Record<string, string> = {};
 let mode = 'conversation';
 let sequence = 0;
 let detailAbort: AbortController | undefined;
@@ -1074,6 +1093,25 @@ function roundBlock(
     (key) => indexes.some((index) => String(index) === key),
   );
 }
+// pi 原始请求（bili 改写前）只在展开时去取：它能直接说明模型到底收到了什么。
+function piOriginalRequestBlock(key: string) {
+  const box = node('details', undefined, 'content-block');
+  box.append(node('summary', 'pi 原始请求（bili 改写前）'));
+  const body = node('div', undefined, 'block-body');
+  let loaded = false;
+  box.addEventListener('toggle', async () => {
+    if (!box.open || loaded) return;
+    loaded = true;
+    body.replaceChildren(node('p', '读取中…', 'muted'));
+    try {
+      body.replaceChildren(dump('请求体', await api<unknown>(`/api/pi/payload/${key}`), false));
+    } catch (error) {
+      body.replaceChildren(node('p', `原始请求读取失败：${String(error)}`, 'note'));
+    }
+  });
+  box.append(body);
+  return box;
+}
 function callDescription(value: unknown): string {
   const call = object(value);
   const fn = object(call?.function);
@@ -1123,6 +1161,9 @@ function renderMessage(
       `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
     ),
   );
+  // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样。
+  const dropped = droppedThinking[String(index)];
+  if (dropped) item.append(block('thinking', dropped, '', dropped, expanded));
   if (role === 'user' && detail?.inferredUserTokens?.index === index && !historyViewLeaf) {
     item.append(
       node(
@@ -1270,6 +1311,7 @@ function render() {
   const estimate = detail.tokens;
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
+  droppedThinking = detail.piThinking ?? {};
   tokenUnits = estimate?.units ?? {};
   tokenImageUnits = estimate?.imageUnits ?? {};
   tokenUnknownImages = estimate?.unknownImages ?? [];
@@ -1385,6 +1427,7 @@ function render() {
       'note',
     ),
   );
+  if (detail.piRequest) content.append(piOriginalRequestBlock(detail.piRequest));
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)

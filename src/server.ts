@@ -17,7 +17,10 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
+import { projectPiBranch, type PiHistoryEntry, type PiRecord } from './pi-history.ts';
+import { PiPayloadStore } from './pi-payload.ts';
 import { PiSync } from './pi-sync.ts';
+import { missingThinking, needsThinkingBackfill, piHistoryThinking, requestThinking } from './pi-thinking.ts';
 import { decodeResponse, object, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
@@ -25,6 +28,8 @@ import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
+// pi 历史投影比 pi 同步慢得多；同一会话的连续请求共用一份，每次追加条目都重算不值得。
+const THINKING_CACHE_MS = 30_000;
 const hopHeaders = [
   'connection',
   'keep-alive',
@@ -69,6 +74,11 @@ function messageText(content: unknown): string {
     .join(' ');
 }
 
+// 请求体的 messages 只在这里取一次：缺字段或格式不对时退回空数组，显示层不抛错。
+function requestMessages(value: unknown): unknown[] {
+  const messages = object(value).messages;
+  return Array.isArray(messages) ? messages : [];
+}
 export function firstUserText(messages: unknown): string | null {
   if (!Array.isArray(messages)) return null;
   for (const message of messages) {
@@ -162,6 +172,7 @@ export function createLoomServer({
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
   const details = new DetailService();
+  // bili（ACP）在 pi 进程内重建请求体，代理只能看到改写后的版本；扩展会先把原始请求送到这里。
   // 早期版本把无会话头的请求逐条记成 unassigned-*；启动时补做一次归属（幂等）。
   const auditBackfill = (async () => {
     await storage.waitUntilReady();
@@ -174,6 +185,9 @@ export function createLoomServer({
       .then(() => warn(`审核请求归属失败：${errorReason(error)}`))
       .catch(() => {});
   });
+  const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'));
+  const thinkingIndex = new Map<string, { at: number; offset: number; map: Map<string, string> }>();
+  const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
   const pendingFinishes = new Set<Promise<void>>();
   const failed = (id: string, error: unknown) => {
@@ -207,6 +221,78 @@ export function createLoomServer({
           }
         : { raw: '', ...decodeResponse('', true) },
     };
+  };
+  const payloadMessagesOf = async (key: string) => {
+    const cached = payloadMessages.get(key);
+    if (cached) return cached;
+    const text = await payloads.read(key);
+    if (text === undefined) return undefined;
+    try {
+      const captured = object(object(JSON.parse(text)).payload).messages;
+      if (!Array.isArray(captured)) return undefined;
+      const messages = captured.map((item) => object(item) ?? {});
+      payloadMessages.set(key, messages);
+      if (payloadMessages.size > 4)
+        payloadMessages.delete(payloadMessages.keys().next().value ?? '');
+      return messages;
+    } catch {
+      return undefined;
+    }
+  };
+  // pi 历史里的思考按 tool_call id 建索引：会话很长时投影一次要几百毫秒，缓存一段时间。
+  const piThinkingOf = async (sessionId: string, branchId: string | null) => {
+    const source = (await storage.listPiSourceRefs()).find(
+      (item) => String(item.sessionId) === sessionId && item.status !== 'cleaned',
+    );
+    if (!source) return undefined;
+    const key = [String(source.id), branchId ?? ''].join('|');
+    const offset = Number(source.activeOffset ?? 0);
+    const cached = thinkingIndex.get(key);
+    if (cached && (cached.offset === offset || Date.now() - cached.at < THINKING_CACHE_MS))
+      return cached.map;
+    const rows = await storage.listPiEntries(String(source.id));
+    const entries: PiHistoryEntry[] = rows.map((row, index) => ({
+      ...row,
+      raw: (row.raw ?? {}) as PiRecord,
+      line: index + 2,
+      data: (row.raw ?? {}) as PiRecord,
+    }));
+    let projection = projectPiBranch(entries, branchId ?? undefined);
+    // 分支 id 可能是已不在当前 generation 里的旧叶子，退回最新条目而不是空投影。
+    if (!projection.path.length && branchId) projection = projectPiBranch(entries);
+    const map = piHistoryThinking(projection.messages);
+    thinkingIndex.set(key, { at: Date.now(), offset, map });
+    if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
+    return map;
+  };
+  /**
+   * 「pi 侧有思考、这次请求没带」的 assistant 消息，按请求里的下标返回。
+   * 优先用扩展先一步送来的 pi 原始请求（bili 改写前），没存到才退回 pi 历史。
+   */
+  const piThinkingFor = async (record: {
+    sessionId: string | null;
+    branchId: string | null;
+    request: unknown;
+    piRequest?: unknown;
+  }) => {
+    const messages = requestMessages(record.request);
+    if (!needsThinkingBackfill(messages)) return {};
+    const key = typeof record.piRequest === 'string' ? record.piRequest : undefined;
+    if (key) {
+      const captured = await payloadMessagesOf(key);
+      if (captured) {
+        return {
+          piThinking: missingThinking(requestThinking(captured), messages),
+          piThinkingSource: 'pi-request',
+          piMessages: { captured: captured.length, sent: messages.length },
+        };
+      }
+    }
+    const index = record.sessionId
+      ? await piThinkingOf(record.sessionId, record.branchId)
+      : undefined;
+    if (!index) return {};
+    return { piThinking: missingThinking(index, messages), piThinkingSource: 'pi-history' };
   };
   const server = createServer(async (req, res) => {
     let releaseRequest = () => {};
@@ -272,6 +358,49 @@ export function createLoomServer({
             missing,
           },
         });
+        return;
+      }
+      // pi 原始请求体（`before_provider_request` 的内容）：按会话排队，等代理记录认领。
+      if (path === '/api/pi/payload' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > LIMIT) {
+            json(res, 413, { error: 'Request exceeds 32 MiB' });
+            return;
+          }
+          chunks.push(Buffer.from(chunk));
+        }
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = object(JSON.parse(text));
+          object(parsed.payload);
+          if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) throw new Error();
+        } catch {
+          json(res, 400, { error: 'Expected { sessionId, payload }' });
+          return;
+        }
+        const key = await payloads.put(parsed.sessionId, text);
+        json(res, 200, { key });
+        return;
+      }
+      if (path.startsWith('/api/pi/payload/') && req.method === 'GET') {
+        const key = path.slice('/api/pi/payload/'.length);
+        const text = await payloads.read(key);
+        if (text === undefined) {
+          json(res, 404, { error: 'Payload not found' });
+          return;
+        }
+        let payload: unknown;
+        try {
+          payload = object(JSON.parse(text)).payload;
+        } catch {
+          json(res, 500, { error: 'Payload is not valid JSON' });
+          return;
+        }
+        json(res, 200, payload);
         return;
       }
       if (path === '/api/pi/sync') {
@@ -741,8 +870,11 @@ export function createLoomServer({
           } finally {
             res.off('close', estimate.cancel);
           }
+          // 请求里缺的思考在 pi 侧还有；回到 pi 历史（或扩展先送来的原始请求）拿一份对照。
+          const thinking = await piThinkingFor(record);
           json(res, 200, {
             ...record,
+            ...thinking,
             tokens: estimated.tokens,
             inferredUserTokens: estimated.inferredUserTokens,
           });
@@ -797,6 +929,8 @@ export function createLoomServer({
           else sessionRequests.set(sessionHeader, count);
         };
       }
+      // 原始请求由扩展在 bili 改写前送来：认领队首一份，写进记录的 summary 供对照。
+      const piRequestKey = typeof sessionHeader === 'string' ? payloads.take(sessionHeader) : undefined;
       const chunks: Buffer[] = [];
       let bytes = 0;
       for await (const chunk of req) {
@@ -846,6 +980,7 @@ export function createLoomServer({
         status: 0,
         complete: false,
         usage: null,
+        piRequest: piRequestKey ?? null,
       };
       const requestTicket = queue.create({
         id,

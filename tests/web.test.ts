@@ -1745,3 +1745,33 @@ test('closed turns and their long messages are only built when opened', async ()
   openBlock(text);
   assert.match(text.children[1]?.text() ?? '', /很长的历史正文 很长的历史正文/);
 });
+
+test('pi 侧有、请求没带的思考按普通思考块补在原位，不加额外说明', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: 'go' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'read' } }],
+          },
+        ],
+      },
+      piThinking: { 1: '  pi 当时想过这件事' },
+      piThinkingSource: 'pi-history',
+      piRequest: 'a1b2c3d4e5f60718',
+    }),
+  );
+  await settle();
+  const text = element('content').text();
+  assert.match(text, /pi 当时想过这件事/);
+  // 不再有「未随请求发送」之类的额外说明，块和普通思考一致。
+  assert.doesNotMatch(text, /未随请求发送/);
+  assert.doesNotMatch(text, /条消息的思考/);
+  // 有原始请求 key 时给出折叠入口，但内容只在展开时才请求。
+  assert.match(text, /pi 原始请求（bili 改写前）/);
+});

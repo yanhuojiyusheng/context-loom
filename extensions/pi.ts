@@ -24,7 +24,12 @@ export interface PiExtensionContext {
 export interface PiExtensionApi {
   registerProvider(provider: string, config: { models: PiExtensionModel[] }): void;
   on(
-    event: 'session_start' | 'model_select' | 'before_provider_headers' | 'input',
+    event:
+      | 'session_start'
+      | 'model_select'
+      | 'before_provider_request'
+      | 'before_provider_headers'
+      | 'input',
     handler: (event: unknown, ctx: PiExtensionContext) => unknown,
   ): void;
 }
@@ -89,6 +94,24 @@ export function createPiProxyExtension(
   });
   pi.on('model_select', (event, ctx) => {
     routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model, ctx);
+  });
+  // bili（ACP）会在 pi 进程内拦截 fetch 并重建请求体，代理收到的是改写后的版本；
+  // 这里在改写之前把原始请求送给 loom 一份，用来对照「pi 原本要发什么」。
+  pi.on('before_provider_request', async (event, ctx) => {
+    if (ctx.model?.api !== 'openai-completions') return;
+    const payload = (event as { payload?: unknown }).payload;
+    if (!payload || typeof payload !== 'object') return;
+    try {
+      await ensure();
+      ready = true;
+      await fetch(`${loomUrl()}/api/pi/payload`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: ctx.sessionManager.getSessionId(), payload }),
+      });
+    } catch {
+      // 记录失败不能拖住转发：代理拿不到原始请求时只是少了对照，不影响请求本身。
+    }
   });
   pi.on('before_provider_headers', async (event, ctx) => {
     if (ctx.model?.api !== 'openai-completions') return;
