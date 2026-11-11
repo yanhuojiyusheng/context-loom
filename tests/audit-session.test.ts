@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { auditInfo, auditTurnIndex, groupAuditTurns } from '../src/audit-turns.ts';
+import { auditFingerprint, auditInfo } from '../src/audit-turns.ts';
 import { createLoomServer } from '../src/server.ts';
 import type { Server } from 'node:http';
 
@@ -42,19 +42,30 @@ test('审核提示词能抽出 goal id 与目标，普通对话不会被误认',
   assert.equal(auditInfo(undefined), null);
 });
 
-test('同一 goal 的审核按空档切成轮次', () => {
-  const turns = groupAuditTurns([
-    '2026-11-10T08:00:00.000Z',
-    '2026-11-10T08:02:00.000Z',
-    // 执行侧工作了半小时，这是新的一轮审核。
-    '2026-11-10T08:40:00.000Z',
-  ]);
-  assert.deepEqual(turns, [
-    { start: '2026-11-10T08:00:00.000Z', end: '2026-11-10T08:02:00.000Z' },
-    { start: '2026-11-10T08:40:00.000Z', end: '2026-11-10T08:40:00.000Z' },
-  ]);
-  assert.equal(auditTurnIndex(turns, '2026-11-10T08:01:00.000Z'), 0);
-  assert.equal(auditTurnIndex(turns, '2026-11-10T08:41:00.000Z'), 1);
+test('同一次审核的提示词指纹相同，另一次审核不同', () => {
+  const first = prompt('goal-one', '修复断言');
+  const same = prompt('goal-one', '修复断言');
+  const second = prompt('goal-one', '修复断言');
+  second[1]!.content += '\n<warm_context>新的证据</warm_context>';
+  assert.equal(auditFingerprint(first), auditFingerprint(same));
+  assert.notEqual(auditFingerprint(first), auditFingerprint(second));
+  // 指纹只看 user/developer 文本：system 提示词在两次审核之间是不变的。
+  assert.notEqual(auditFingerprint(prompt('goal-one', '另一个目标')), auditFingerprint(first));
+  assert.equal(auditFingerprint([{ role: 'system', content: 'x' }]), null);
+  assert.equal(auditFingerprint(undefined), null);
+  // bili 塞进来的上下文管理消息每次都不一样，不能影响指纹；ACP 引用标记同理。
+  const injected = (warm: string) => [
+    prompt('goal-one', '修复断言')[0]!,
+    { role: 'user', content: '<acp tokens="1.3K">m00001</acp>\n<objective>修复断言</objective>' },
+    { role: 'user', content: `[Compressed conversation section] 第 ${warm} 次压缩` },
+    { role: 'user', content: `⚠️ Context limit reached — ${warm}` },
+    { role: 'user', content: `[ACP status: highest allocated ref m00${warm}]` },
+  ];
+  assert.equal(auditFingerprint(injected('1')), auditFingerprint(injected('9')));
+  // 注入消息不影响识别，但目标本身变了仍然要区分开。
+  const changed = injected('1');
+  changed[1] = { role: 'user', content: '<acp tokens="1.3K">m00009</acp>\n<objective>另一个目标</objective>' };
+  assert.notEqual(auditFingerprint(changed), auditFingerprint(injected('1')));
 });
 
 // 假上游：只要收到请求就回一段最小的 SSE 回复。
@@ -71,16 +82,14 @@ async function loomWith(upstreamBase: string) {
   const loom = createLoomServer({ dataDir, piRoots: [join(dataDir, 'sessions')] });
   await loom.ready();
   const base = await listen(loom);
-  const post = (goalId: string, objective: string) =>
-    fetch(
-      `${base}/proxy/${encodeURIComponent(upstreamBase)}/chat/completions`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'group/sol', stream: true, messages: prompt(goalId, objective) }),
-      },
-    );
-  return { loom, base, post };
+  const postMessages = (messages: unknown[]) =>
+    fetch(`${base}/proxy/${encodeURIComponent(upstreamBase)}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'group/sol', stream: true, messages }),
+    });
+  const post = (goalId: string, objective: string) => postMessages(prompt(goalId, objective));
+  return { loom, base, post, postMessages };
 }
 
 async function records(base: string) {
@@ -104,7 +113,8 @@ test('没有会话头的审核请求归到同一个 audit 会话，并带上目�
   const address = upstream.address();
   assert(address && typeof address !== 'string');
   const upstreamBase = `http://127.0.0.1:${address.port}`;
-  const { loom, base, post } = await loomWith(upstreamBase);
+  const loomWithPost = await loomWith(upstreamBase);
+  const { loom, base, post } = loomWithPost;
   try {
     await (await post('goal-one', '修复断言')).text();
     await (await post('goal-one', '修复断言')).text();
@@ -114,10 +124,23 @@ test('没有会话头的审核请求归到同一个 audit 会话，并带上目�
     const one = list.filter((item) => item.question?.goalId === 'goal-one');
     assert.equal(one.length, 2);
     assert.deepEqual(new Set(one.map((item) => item.sessionId)), new Set(['audit:goal-one']));
-    // 同一个 goal 的请求归到同一轮审核。
+    // 同一个 goal 的一次审核（提示词相同）是同一轮，写进 branch_id。
     assert.equal(new Set(one.map((item) => item.branchId)).size, 1);
+    assert.match(String(one[0]?.branchId), /^audit:goal-one:/);
     assert.equal(list.find((item) => item.question?.goalId === 'goal-two')?.sessionId, 'audit:goal-two');
-    // 首页把它当成一个会话，标题用目标而不是审核提示词。
+    // 同一个 goal 换了提示词（例如修完之后重新审核）就是另一次审核：新的 branch。
+    const rerun = prompt('goal-one', '修复断言');
+    rerun[1]!.content += '\n<warm_context>第二次审核的新证据</warm_context>';
+    await (await loomWithPost.postMessages(rerun)).text();
+    // 记录是异步落盘的，等它出现再断言。
+    let after = await records(base);
+    for (let attempt = 0; attempt < 200 && after.length < 4; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      after = await records(base);
+    }
+    const runs = after.filter((item) => item.question?.goalId === 'goal-one');
+    assert.equal(runs.length, 3);
+    assert.equal(new Set(runs.map((item) => item.branchId)).size, 2);
     const page = (await (await fetch(`${base}/api/home/sessions?page=0&limit=20`)).json()) as {
       rows?: unknown;
       sources: unknown[];

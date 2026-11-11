@@ -1,20 +1,20 @@
+import { createHash } from 'node:crypto';
+
 // pi-goal 的完成审核跑在隔离会话里（无会话文件、不加载扩展），请求因此不带
 // x-loom-session 头。提示词里固定写了 `Goal id: …` 与 `<objective>`，用它们给这类
-// 请求编一个稳定的会话标识，并把同一个 goal 的多次审核按空档切成「轮次」。
+// 请求编一个稳定的会话标识，并把同一个 goal 的多次审核切成独立的「轮次」——
+// 轮次按提示词指纹认，不按时间空档：一次审核会连发上百个请求，间隔常常不到
+// 一分钟，靠空档既会把它们并成一轮，也会把间隔短的两轮混在一起。
 
 export interface AuditInfo {
   goalId: string;
   objective: string | null;
-}
-
-export interface AuditTurn {
-  start: string;
-  end: string;
+  // 提示词指纹：同一次审核的所有请求相同，Different 次审核不同。由调用方补上
+  // （auditInfo 只解提示词，指纹要读全部消息，代价更高）。
+  fingerprint?: string | undefined;
 }
 
 export const AUDIT_SESSION_PREFIX = 'audit:';
-// 一次审核结束后执行侧要工作一段时间才会再提交审核；轮次之间按请求空档切开。
-export const AUDIT_TURN_GAP_MS = 10 * 60_000;
 
 const AUDITOR_MARK = 'independent completion auditor';
 const OBJECTIVE_MARK = '<objective>';
@@ -71,32 +71,35 @@ export function auditSessionId(info: AuditInfo): string {
   return `${AUDIT_SESSION_PREFIX}${info.goalId}`;
 }
 
-/** 按时间顺序把请求切成轮次：相邻请求间隔超过 gapMs 就是新的一轮。 */
-export function groupAuditTurns(
-  createdAt: readonly string[],
-  gapMs = AUDIT_TURN_GAP_MS,
-): AuditTurn[] {
-  const times = createdAt
-    .map((value) => ({ value, time: Date.parse(value) }))
-    .filter((item) => Number.isFinite(item.time))
-    .sort((a, b) => a.time - b.time);
-  const turns: AuditTurn[] = [];
-  for (const item of times) {
-    const last = turns[turns.length - 1];
-    if (last && item.time - Date.parse(last.end) <= gapMs) last.end = item.value;
-    else turns.push({ start: item.value, end: item.value });
-  }
-  return turns;
-}
+// ── 一次审核的身份 ────────────────────────────────────────────────────────────
+// 时间空档不可靠：一次审核会连发几十上百个请求，间隔常常不到 1 分钟，而执行侧
+// 两次 audit 之间的等待可能只有几十秒。真正区分「哪一次审核」的是提示词本身——
+// 同一 goal 重新审核时 objective/证据/HEAD 都会变，提示词的指纹因此不同。
 
-/** 请求落在第几轮；时间对不上时按「已经开始的轮次」计数。 */
-export function auditTurnIndex(turns: readonly AuditTurn[], createdAt: string): number {
-  const time = Date.parse(createdAt);
-  if (!Number.isFinite(time)) return 0;
-  const exact = turns.findIndex(
-    (turn) => time >= Date.parse(turn.start) && time <= Date.parse(turn.end),
-  );
-  if (exact >= 0) return exact;
-  const started = turns.filter((turn) => Date.parse(turn.start) <= time).length;
-  return Math.max(0, started - 1);
+const AUDIT_TEXT_LIMIT = 4_000_000;
+// 审核会话跑在 pi 里，bili 会往里塞自己的上下文管理消息（压缩提示、压缩结果、ref 状态），
+// 内容每次都不一样；它们不是审核提示词的一部分，指纹必须跳过，否则同一次审核会被拆开。
+const INJECTED =
+  /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[Compressed conversation section\]|\[ACP )/;
+// 用户消息开头的 ACP 引用标记（`<acp ...>m00001</acp>`）同理：同一句提示词的回填标记会变。
+const ACP_TAG = /\s*<acp [^>]*>m\d+<\/acp>/g;
+
+/** 审核提示词的指纹：跳过注入消息与 ACP 标记后，user/developer 文本的 SHA-256。 */
+export function auditFingerprint(messages: unknown): string | null {
+  if (!Array.isArray(messages)) return null;
+  const parts: string[] = [];
+  let size = 0;
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    const { role, content } = message as { role?: unknown; content?: unknown };
+    if (role !== 'user' && role !== 'developer') continue;
+    const text = textOf(content);
+    if (!text || INJECTED.test(text)) continue;
+    const clean = text.replace(ACP_TAG, '');
+    parts.push(clean);
+    size += clean.length;
+    if (size > AUDIT_TEXT_LIMIT) break;
+  }
+  if (!parts.length) return null;
+  return createHash('sha256').update(parts.join('\u0000')).digest('hex');
 }

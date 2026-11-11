@@ -38,6 +38,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'backfillAudit':
         result = storage.backfillAudit();
         break;
+      case 'auditBranchId':
+        result = storage.auditBranchId(...(args as Parameters<Storage['auditBranchId']>));
+        break;
       case 'homeSessionPage':
         result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
         break;

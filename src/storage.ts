@@ -12,13 +12,7 @@ import {
   sumUsage,
 } from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
-import {
-  auditInfo,
-  auditSessionId,
-  auditTurnIndex,
-  groupAuditTurns,
-  type AuditInfo,
-} from './audit-turns.ts';
+import { auditFingerprint, auditInfo, auditSessionId, type AuditInfo } from './audit-turns.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -644,29 +638,48 @@ export class Storage {
   }
 
   /**
-   * 审核请求靠提示词里的 goal id 归属，同一 goal 的多次审核按请求空档切轮次；
-   * 轮次写进 branch_id，页面因此能按「第几次审核」分开看。
+   * 审核请求靠提示词里的 goal id 归属，同一次审核靠提示词指纹认：同 goal 的两次审核
+   * 提示词几乎不会相同，而一次审核的几十上百个请求指纹一致。轮次写进 branch_id，
+   * 页面因此能按「第几次审核」分开看。
    */
-  private auditBranch(sessionId: string, createdAt: string): string {
-    const rows = this.db
+  auditBranchId(sessionId: string, info: AuditInfo, createdAt: string): string {
+    const fingerprint = info.fingerprint ?? createdAt;
+    const row = this.db
       .prepare(
-        `SELECT created_at AS createdAt FROM records
-        WHERE session_id = ? AND question IS NOT NULL ORDER BY created_at, id`,
+        `SELECT branch_id AS branchId FROM records
+        WHERE session_id = ? AND branch_id IS NOT NULL AND question IS NOT NULL
+          AND json_extract(question, '$.fingerprint') = ?
+        ORDER BY created_at LIMIT 1`,
       )
-      .all(sessionId)
-      .map((row) => String(row.createdAt));
-    const turns = groupAuditTurns([...rows, createdAt]);
-    return `${sessionId}:${turns[auditTurnIndex(turns, createdAt)]?.start ?? createdAt}`;
+      .get(sessionId, fingerprint);
+    return row ? String(row.branchId) : `${sessionId}:${createdAt}`;
   }
 
   private assignAudit(id: string, info: AuditInfo, createdAt: string): number {
     const sessionId = auditSessionId(info);
     // 先按已有记录算出轮次，再把自己写进去，否则自身会参与分组。
-    const branchId = this.auditBranch(sessionId, createdAt);
+    const branchId = this.auditBranchId(sessionId, info, createdAt);
     const result = this.db
       .prepare('UPDATE records SET session_id = ?, branch_id = ?, question = ? WHERE id = ?')
       .run(sessionId, branchId, JSON.stringify(info), id);
     return Number(result.changes);
+  }
+
+  /** 已归到审核会话、但还没记提示词指纹的记录（早期按空档切轮次时写的）。 */
+  private listAuditsMissingFingerprint() {
+    return this.db
+      .prepare(
+        `SELECT id, created_at AS createdAt, request, question FROM records
+        WHERE question IS NOT NULL AND json_extract(question, '$.fingerprint') IS NULL
+        ORDER BY created_at, id`,
+      )
+      .all()
+      .map((row) => ({
+        id: String(row.id),
+        createdAt: String(row.createdAt),
+        request: this.restore(String(row.request)),
+        question: true,
+      }));
   }
 
   /** 没有会话头的请求；请求体在这里一并解出，只为抽出审核标记。 */
@@ -681,19 +694,28 @@ export class Storage {
         id: String(row.id),
         createdAt: String(row.createdAt),
         request: this.restore(String(row.request)),
+        question: false,
       }));
   }
 
   /**
-   * 早期版本把没有会话头的请求逐条记成 unassigned-*；这里补做归属。只处理仍未归属的
-   * 记录，重复调用是幂等的；改的是会话归属，费用汇总随之失效。
+   * 早期版本把没有会话头的请求逐条记成 unassigned-*；这里补做归属。审核记录按提示词
+   * 指纹重新认轮次，顺带修掉早期只按请求空档切轮次时并进来的多次审核。重复调用是幂等
+   * 的（指纹已记下的直接跳过）；改的是会话归属，费用汇总随之失效。
    */
   backfillAudit(): number {
     return this.transaction(() => {
       let changed = 0;
-      for (const row of this.listUnassigned()) {
-        const info = auditInfo(object(row.request).messages);
-        if (info) changed += this.assignAudit(row.id, info, row.createdAt);
+      const stale = this.listAuditsMissingFingerprint();
+      for (const row of [...this.listUnassigned(), ...stale]) {
+        const messages = object(row.request).messages;
+        const info = auditInfo(messages);
+        if (!info) continue;
+        const fingerprint = auditFingerprint(messages);
+        if (!fingerprint) continue;
+        info.fingerprint = fingerprint;
+        const answer = this.assignAudit(row.id, info, row.createdAt);
+        changed += row.question ? Math.max(answer, 1) : answer;
       }
       if (changed > 0) {
         this.clearOverviewSnapshot();

@@ -10,7 +10,7 @@ import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { AsyncStorage } from './async-storage.ts';
-import { auditInfo, auditSessionId } from './audit-turns.ts';
+import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import {
   DetailService,
   isDetailBusyError,
@@ -975,17 +975,26 @@ export function createLoomServer({
       const branchHeader = req.headers['x-loom-branch'];
       // pi-goal 的审核跑在隔离会话里，不带 x-loom-session；提示词里的 goal id 是它的身份。
       const question = typeof sessionHeader === 'string' ? null : auditInfo(payload.messages);
+      if (question) question.fingerprint = auditFingerprint(payload.messages) ?? undefined;
+      const createdAt = new Date().toISOString();
+      const sessionId =
+        typeof sessionHeader === 'string'
+          ? sessionHeader
+          : question
+            ? auditSessionId(question)
+            : `unassigned-${id}`;
+      // 审核没有分支头：同一次审核（同提示词指纹）复用同一个 branch，另一次审核另起。
+      const auditBranch =
+        typeof branchHeader !== 'string' && question
+          ? await storage.auditBranchId(sessionId, question, createdAt)
+          : null;
       const record = {
         id,
-        createdAt: new Date().toISOString(),
-        sessionId:
-          typeof sessionHeader === 'string'
-            ? sessionHeader
-            : question
-              ? auditSessionId(question)
-              : `unassigned-${id}`,
+        createdAt,
+        sessionId,
         sessionName: headerText(req.headers['x-loom-session-name']),
-        branchId: typeof branchHeader === 'string' ? branchHeader : null,
+        // 审核没有分支头：同一次审核（同提示词指纹）复用同一个 branch，别的一次审核另起。
+        branchId: typeof branchHeader === 'string' ? branchHeader : auditBranch,
         upstream: `${upstream.origin}${upstream.pathname}`,
         request: payload,
         forwardedRequest: payload,

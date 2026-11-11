@@ -117,7 +117,7 @@ pnpm start
 - 请求开始和结束分别排队写入，转发上游不等待请求写入完成；响应解析与详情分词在后台 worker 执行。队列默认最多 128 MiB（134217728 字节）及 100 条，包括正在写入的任务。通过 `LOOM_QUEUE_MAX_BYTES` 和 `LOOM_QUEUE_MAX_ITEMS` 在服务启动前分别设置字节和条数上限，须为非负十进制安全整数；设为 0 会拒绝所有写入。非法值会使服务启动失败；已运行服务须重启才应用新值。
 - 写入失败会重试，最终失败或队列满时继续转发模型响应，并在页面及 `GET /api/status` 报告错误、积压和可能缺失的记录；警告只保留在当前进程内。队列存于内存，强杀、断电或停止超时可能丢失尚未落盘的内容；未完成的记录不会视为完整响应。
 - `GET /api/requests` 列出请求，`GET /api/requests/:id` 查看，`DELETE /api/requests/:id` 手动删除。删除一条请求不会清除其他请求快照中重复出现的历史文本。`POST /api/pi/payload` 接收扩展送来的 pi 原始请求体（`{"sessionId","payload"}`，上限 32 MiB，返回内容哈希 `key`），`GET /api/pi/payload/:key` 取回其中保存的 `payload`；`key` 只接受 16 位十六进制哈希，不按任意路径读文件。
-- 没有 `x-loom-session` 头的请求（pi-goal 的完成审核跑在不加载扩展的隔离会话里）按提示词中的 `Goal id:` 归到 `audit:<goalId>` 会话，标题用提示词里的目标摘要；同一目标先后多次审核按请求空档（超过 10 分钟）分成不同轮次，写进 `branch_id`。归类依据是请求体的提示词内容，缺少目标 ID 或审核标记的请求仍按 `unassigned-<记录 ID>` 单独记录。
+- 没有 `x-loom-session` 头的请求（pi-goal 的完成审核跑在不加载扩展的隔离会话里）按提示词中的 `Goal id:` 归到 `audit:<goalId>` 会话，标题用提示词里的目标摘要；同一目标先后多次审核按提示词指纹（`user`／`developer` 文本的 SHA-256，跳过 pi 内 bili 注入的压缩提示、压缩结果与 ACP 引用标记，否则同一次审核会被拆成多轮）区分轮次，写进 `branch_id`：一次审核的几十上百个请求指纹一致，重新审核时目标、证据或 HEAD 变了就是新的一次。早期记录里的轮次回填时同样按指纹重算。归类依据是请求体的提示词内容，缺少目标 ID 或审核标记的请求仍按 `unassigned-<记录 ID>` 单独记录。
 - 单次请求最大 32 MiB，超限返回 413；响应继续完整转发，但只捕获前 32 MiB，超限明确标记残缺。上游闲置超时为 5 分钟。
 - 目前仅支持 Chat Completions JSON/SSE，不支持 Responses、Anthropic、WebSocket 或压缩编码响应。覆盖模型请求中的内容，不捕获 pi 的本地 UI 操作或未发送给模型的日志。
 - 编辑、压缩和其他 agent 接入尚未实现。记录中保留 `request` 和 `forwardedRequest`，本阶段两者相同。

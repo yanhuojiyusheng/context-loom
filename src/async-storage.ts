@@ -121,6 +121,11 @@ export class AsyncStorage {
   backfillAudit(): Promise<ReturnType<Storage['backfillAudit']>> {
     return this.call('backfillAudit', [], 'live');
   }
+  auditBranchId(
+    ...args: Parameters<Storage['auditBranchId']>
+  ): Promise<ReturnType<Storage['auditBranchId']>> {
+    return this.call('auditBranchId', args, 'live');
+  }
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
   ): Promise<ReturnType<Storage['homeSessionPage']>> {
