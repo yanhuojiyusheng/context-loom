@@ -210,7 +210,7 @@ test('version 5 upgrade backs up sync state and persists failure locations', () 
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 5',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 5',
     );
     old.close();
     storage = new Storage(path);
@@ -254,7 +254,7 @@ test('version 4 upgrade retains hidden sessions without inventing a hash', () =>
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 4',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 4',
     );
     old.close();
     storage = new Storage(path);
@@ -287,7 +287,7 @@ test('version 2 upgrade preserves pi history and creates a version 2 backup', ()
     storage.close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; PRAGMA user_version = 2',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 2',
     );
     old.close();
     storage = new Storage(path);
@@ -314,7 +314,7 @@ test('version 1 upgrade backs up and retains captured requests', () => {
     storage.close();
     const db = new DatabaseSync(path);
     db.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE records DROP COLUMN question; DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
     );
     db.close();
     storage = new Storage(path);

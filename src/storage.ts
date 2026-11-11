@@ -12,6 +12,13 @@ import {
   sumUsage,
 } from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+import {
+  auditInfo,
+  auditSessionId,
+  auditTurnIndex,
+  groupAuditTurns,
+  type AuditInfo,
+} from './audit-turns.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -32,6 +39,7 @@ export type CreateRecord = {
   request: RequestBody;
   forwardedRequest?: RequestBody;
   summary?: Record<string, unknown>;
+  question?: AuditInfo | null;
 };
 export type CostSnapshot = {
   model: string;
@@ -104,6 +112,11 @@ export type PiSyncState = {
   error: string | null;
   failures?: { root: string; path?: string }[];
 };
+// 只看得懂审核提示词需要的文本形状：字符串或 {text} 数组。
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
 type Row = Record<string, unknown>;
 type SnapshotEntry = [string, 'value', unknown] | [string, 'refs', number[]];
 
@@ -147,7 +160,7 @@ export class Storage {
       this.db.exec('PRAGMA busy_timeout = 5000');
       this.transaction(() => {
         const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 8) throw new Error(`Unsupported database version ${version}`);
+        if (version > 9) throw new Error(`Unsupported database version ${version}`);
         if (version >= 2 && version <= 7 && !memory) this.backup(path);
         if (version === 1) {
           this.validateLegacy();
@@ -249,6 +262,11 @@ export class Storage {
           CREATE TABLE session_cost_totals (
             scope TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, summary TEXT NOT NULL
           ); PRAGMA user_version = 8;`);
+        }
+        if (version < 9) {
+          // 没有会话头的请求（pi-goal 的审核等）现在直接按提示词里的 goal id 归属；
+          // question 只是把目标摘要一并存下来，供列表和页面标题使用。
+          this.db.exec('ALTER TABLE records ADD COLUMN question TEXT; PRAGMA user_version = 9;');
         }
         this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
         this.db.exec('CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path)');
@@ -479,7 +497,7 @@ export class Storage {
       const forwarded = this.snapshot(input.forwardedRequest ?? input.request, scope, refs);
       this.db
         .prepare(
-          'INSERT INTO records (id, session_id, branch_id, created_at, status, summary, request, forwarded_request) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO records (id, session_id, branch_id, created_at, status, summary, request, forwarded_request, question) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run(
           input.id,
@@ -490,6 +508,7 @@ export class Storage {
           JSON.stringify(input.summary ?? {}),
           request,
           forwarded,
+          input.question ? JSON.stringify(input.question) : null,
         );
       const insert = this.db.prepare('INSERT INTO refs (record_id, unit_id) VALUES (?, ?)');
       for (const id of refs) insert.run(input.id, id);
@@ -536,6 +555,8 @@ export class Storage {
       createdAt: String(row.created_at),
       status: String(row.status),
       error: row.error as string | null,
+      // 审核请求的会话归属与目标摘要；普通请求为 null。
+      question: row.question == null ? null : (JSON.parse(String(row.question)) as AuditInfo),
       summary: JSON.parse(String(row.summary)) as Record<string, unknown>,
     };
   }
@@ -580,6 +601,7 @@ export class Storage {
   list(sessionIds?: string[]) {
     const rows = this.db
       .prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
+        r.question,
         c.snapshot AS cost_snapshot, u.version AS unavailable_version,
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.model') END AS actual_model,
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.usage') END AS actual_usage
@@ -621,6 +643,66 @@ export class Storage {
     );
   }
 
+  /**
+   * 审核请求靠提示词里的 goal id 归属，同一 goal 的多次审核按请求空档切轮次；
+   * 轮次写进 branch_id，页面因此能按「第几次审核」分开看。
+   */
+  private auditBranch(sessionId: string, createdAt: string): string {
+    const rows = this.db
+      .prepare(
+        `SELECT created_at AS createdAt FROM records
+        WHERE session_id = ? AND question IS NOT NULL ORDER BY created_at, id`,
+      )
+      .all(sessionId)
+      .map((row) => String(row.createdAt));
+    const turns = groupAuditTurns([...rows, createdAt]);
+    return `${sessionId}:${turns[auditTurnIndex(turns, createdAt)]?.start ?? createdAt}`;
+  }
+
+  private assignAudit(id: string, info: AuditInfo, createdAt: string): number {
+    const sessionId = auditSessionId(info);
+    // 先按已有记录算出轮次，再把自己写进去，否则自身会参与分组。
+    const branchId = this.auditBranch(sessionId, createdAt);
+    const result = this.db
+      .prepare('UPDATE records SET session_id = ?, branch_id = ?, question = ? WHERE id = ?')
+      .run(sessionId, branchId, JSON.stringify(info), id);
+    return Number(result.changes);
+  }
+
+  /** 没有会话头的请求；请求体在这里一并解出，只为抽出审核标记。 */
+  private listUnassigned() {
+    return this.db
+      .prepare(
+        `SELECT id, created_at AS createdAt, request FROM records
+        WHERE session_id LIKE 'unassigned-%' ORDER BY created_at, id`,
+      )
+      .all()
+      .map((row) => ({
+        id: String(row.id),
+        createdAt: String(row.createdAt),
+        request: this.restore(String(row.request)),
+      }));
+  }
+
+  /**
+   * 早期版本把没有会话头的请求逐条记成 unassigned-*；这里补做归属。只处理仍未归属的
+   * 记录，重复调用是幂等的；改的是会话归属，费用汇总随之失效。
+   */
+  backfillAudit(): number {
+    return this.transaction(() => {
+      let changed = 0;
+      for (const row of this.listUnassigned()) {
+        const info = auditInfo(object(row.request).messages);
+        if (info) changed += this.assignAudit(row.id, info, row.createdAt);
+      }
+      if (changed > 0) {
+        this.clearOverviewSnapshot();
+        this.db.exec('DELETE FROM session_cost_totals');
+      }
+      return changed;
+    });
+  }
+
   previousRecordId(id: string): string | undefined {
     const row = this.db
       .prepare(`SELECT p.id FROM records current
@@ -649,7 +731,7 @@ export class Storage {
   getDetail(id: string) {
     const row = this.db
       .prepare(`SELECT id, session_id, branch_id, created_at, status, error, summary, request,
-        forwarded_request, response FROM records WHERE id = ?`)
+        forwarded_request, response, question FROM records WHERE id = ?`)
       .get(id);
     if (!row) return undefined;
     return {

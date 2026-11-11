@@ -743,7 +743,7 @@ test('version 6 upgrade and worker preserve snapshots across restart', async () 
     new Storage(path).close();
     const old = new DatabaseSync(path);
     old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; PRAGMA user_version = 6',
+      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 6',
     );
     old.close();
     storage = new AsyncStorage(path);

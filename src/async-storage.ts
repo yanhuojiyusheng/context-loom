@@ -118,6 +118,9 @@ export class AsyncStorage {
   list(sessionIds?: string[]): Promise<ReturnType<Storage['list']>> {
     return this.call('list', [sessionIds], 'interactive');
   }
+  backfillAudit(): Promise<ReturnType<Storage['backfillAudit']>> {
+    return this.call('backfillAudit', [], 'live');
+  }
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
   ): Promise<ReturnType<Storage['homeSessionPage']>> {

@@ -10,6 +10,7 @@ import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { AsyncStorage } from './async-storage.ts';
+import { auditInfo, auditSessionId } from './audit-turns.ts';
 import {
   DetailService,
   isDetailBusyError,
@@ -161,6 +162,18 @@ export function createLoomServer({
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
   const details = new DetailService();
+  // 早期版本把无会话头的请求逐条记成 unassigned-*；启动时补做一次归属（幂等）。
+  const auditBackfill = (async () => {
+    await storage.waitUntilReady();
+    const changed = await storage.backfillAudit();
+    if (changed > 0) console.error(`[loom] 已把 ${changed} 条无会话头的审核请求归入对应目标。`);
+  })().catch((error) => {
+    // 存储本身打不开时另有「记录失败」告警，这里只在存储正常时报告归属出错。
+    void storage
+      .waitUntilReady()
+      .then(() => warn(`审核请求归属失败：${errorReason(error)}`))
+      .catch(() => {});
+  });
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
   const pendingFinishes = new Set<Promise<void>>();
   const failed = (id: string, error: unknown) => {
@@ -182,6 +195,7 @@ export function createLoomServer({
       sessionId: row.sessionId,
       branchId: row.branchId,
       createdAt: row.createdAt,
+      question: row.question ?? null,
       ...row.summary,
       request: row.request,
       forwardedRequest: row.forwardedRequest,
@@ -364,6 +378,7 @@ export function createLoomServer({
           sessionId: row.sessionId,
           branchId: row.branchId,
           createdAt: row.createdAt,
+          question: row.question ?? null,
           ...row.summary,
           ...displayState(row.id, row.status, row.error),
         }));
@@ -670,6 +685,7 @@ export function createLoomServer({
             sessionId: row.sessionId,
             branchId: row.branchId,
             createdAt: row.createdAt,
+            question: row.question ?? null,
             ...row.summary,
             ...displayState(row.id, row.status, row.error),
           }),
@@ -802,10 +818,17 @@ export function createLoomServer({
       }
       const id = randomUUID();
       const branchHeader = req.headers['x-loom-branch'];
+      // pi-goal 的审核跑在隔离会话里，不带 x-loom-session；提示词里的 goal id 是它的身份。
+      const question = typeof sessionHeader === 'string' ? null : auditInfo(payload.messages);
       const record = {
         id,
         createdAt: new Date().toISOString(),
-        sessionId: typeof sessionHeader === 'string' ? sessionHeader : `unassigned-${id}`,
+        sessionId:
+          typeof sessionHeader === 'string'
+            ? sessionHeader
+            : question
+              ? auditSessionId(question)
+              : `unassigned-${id}`,
         sessionName: headerText(req.headers['x-loom-session-name']),
         branchId: typeof branchHeader === 'string' ? branchHeader : null,
         upstream: `${upstream.origin}${upstream.pathname}`,
@@ -832,6 +855,7 @@ export function createLoomServer({
         request: payload,
         forwardedRequest: payload,
         summary,
+        question,
       });
       active.add(id);
       let reported = false;
@@ -984,6 +1008,8 @@ export function createLoomServer({
     async shutdown(): Promise<void> {
       syncStarted = false;
       const errors: unknown[] = [];
+      // 归属扫描和请求写入排队走同一个存储通道，关队列前先让它落地。
+      await auditBackfill;
       try {
         await sync.stop();
         while (pendingFinishes.size) await Promise.allSettled([...pendingFinishes]);
