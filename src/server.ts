@@ -20,7 +20,13 @@ import {
 import { projectPiBranch, type PiHistoryEntry, type PiRecord } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { PiSync } from './pi-sync.ts';
-import { missingThinking, needsThinkingBackfill, piHistoryThinking, requestThinking } from './pi-thinking.ts';
+import {
+  missingThinking,
+  needsThinkingBackfill,
+  piHistoryThinking,
+  requestThinking,
+  thinkingDigest,
+} from './pi-thinking.ts';
 import { decodeResponse, object, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
@@ -848,12 +854,7 @@ export function createLoomServer({
           const previousStatus = previousId ? await storage.recordStatus(previousId) : undefined;
           // 补显示的思考会随 pi 会话增长而变，估算结果必须跟着变，所以把它的指纹也放进缓存键。
           const thinkingKey = thinking.piThinking
-            ? [
-                thinking.piThinkingSource ?? '',
-                Object.entries(thinking.piThinking)
-                  .map(([index, text]) => `${index}:${text.length}`)
-                  .join(','),
-              ].join('|')
+            ? [thinking.piThinkingSource ?? '', thinkingDigest(thinking.piThinking)].join('|')
             : '';
           const key = [
             id,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { PiRecord } from './pi-history.ts';
 
 function record(value: unknown): PiRecord | undefined {
@@ -99,4 +100,16 @@ export function missingThinking(
     }
   });
   return result;
+}
+
+/**
+ * 补显示的思考会随 pi 会话变（续聊、重解析历史），估算缓存要跟内容走。
+ * 用内容哈希而不是长度：两段等长但不同的思考必须算出不同的键，否则会拿上一次的估算值。
+ */
+export function thinkingDigest(byIndex: Readonly<Record<number, string>>): string {
+  const hash = createHash('sha256');
+  for (const index of Object.keys(byIndex).sort((left, right) => Number(left) - Number(right))) {
+    hash.update(`${index}\u0000`).update(byIndex[Number(index)] ?? '').update('\u0001');
+  }
+  return hash.digest('hex').slice(0, 32);
 }

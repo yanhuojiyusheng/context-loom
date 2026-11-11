@@ -4,7 +4,12 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { missingThinking, piHistoryThinking, requestThinking } from '../src/pi-thinking.ts';
+import {
+  missingThinking,
+  piHistoryThinking,
+  requestThinking,
+  thinkingDigest,
+} from '../src/pi-thinking.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function listen(server: Server) {
@@ -202,4 +207,18 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
     await close(loom);
     await close(upstream);
   }
+});
+
+test('thinking digest follows content, so equal-length thinking never shares an estimate', () => {
+  // 估算缓存按内容哈希建键：两段等长但内容不同的思考必须得到不同的键。
+  const first = { 1: '先对比分支再看差异' };
+  const second = { 1: '先看看测试再改代码' };
+  assert.equal(first[1].length, second[1].length);
+  assert.notEqual(thinkingDigest(first), thinkingDigest(second));
+  // 内容不变就稳定（同样的键才能命中缓存），下标变化也算不同内容。
+  assert.equal(thinkingDigest({ 1: first[1] }), thinkingDigest({ 1: first[1] }));
+  assert.notEqual(thinkingDigest(first), thinkingDigest({ 2: first[1] }));
+  // 消息下标参与哈希：同样的文字挂在不同消息上是不同的补显示。
+  assert.notEqual(thinkingDigest({ 1: 'A', 2: 'B' }), thinkingDigest({ 1: 'B', 2: 'A' }));
+  assert.match(thinkingDigest({}), /^[a-f0-9]{32}$/);
 });
