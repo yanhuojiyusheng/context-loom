@@ -478,7 +478,10 @@ let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
 // 旧服务只返回一个数，没有按后端标定的基线估算值与工具口径，页面据实说明而不是装作已标定。
 let tokenLegacy = false;
 let tokenReady = false;
-let tokenInput: number | undefined;
+// 各块百分比的基准：有实测输入就用实测值，请求还没结束（没有 usage）时退回分块估算合计，
+// 这样流式过程中占比不会整片消失，请求完成后刷新又换成实测口径。
+let tokenBase: number | undefined;
+let tokenBaseMeasured = false;
 function formatTokens(value: number): string {
   if (value >= 3_000_000_000) return `${(value / 1_000_000_000).toFixed(3)}B`;
   if (value >= 3_000_000) return `${(value / 1_000_000).toFixed(3)}M`;
@@ -498,14 +501,18 @@ function blockTokenLabel(tokens: number | undefined): string {
 }
 function blockShare(tokens: number | undefined): HTMLElement {
   const ratio =
-    tokens !== undefined && tokenInput !== undefined && tokenInput > 0
-      ? (tokens / tokenInput) * 100
+    tokens !== undefined && tokenBase !== undefined && tokenBase > 0
+      ? (tokens / tokenBase) * 100
       : undefined;
   // 非零但不足 0.1% 的块不显示成 0.0%：那看起来像算错了。
   const share =
     ratio === undefined ? '' : ratio > 0 && ratio < 0.1 ? '<0.1%' : `${ratio.toFixed(1)}%`;
   const label = node('span', share, 'block-share');
-  label.title = share ? '估算占输入 token 的比例' : '';
+  label.title = share
+    ? tokenBaseMeasured
+      ? '估算占输入 token 的比例'
+      : '估算占分块估算合计的比例（本次请求尚未返回 usage）'
+    : '';
   return label;
 }
 // 分块估算只覆盖能显示和编辑的上下文；服务端模板、隐藏内容与估算误差没有对应的块，
@@ -1371,7 +1378,14 @@ function render() {
   // 下一次回到「没有选中请求」的状态时要重新构建历史（它自己的缓存键已经不成立了）。
   piDetailKey = '';
   const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
-  if (state === 'in_progress') content.append(node('p', '请求进行中，响应尚未完成。', 'note'));
+  if (state === 'in_progress')
+    content.append(
+      node(
+        'p',
+        '请求进行中，响应尚未完成；占比暂按分块估算合计计算。',
+        'note',
+      ),
+    );
   else if (state === 'interrupted' || !detail.response.complete || detail.error)
     content.append(
       node(
@@ -1382,7 +1396,9 @@ function render() {
     );
   const cache = cacheStats(detail.response.usage);
   const input = cache.input;
-  tokenInput = input;
+  // 先用实测输入占位；没有 usage 时下面会用分块估算合计兜底。
+  tokenBase = input;
+  tokenBaseMeasured = input !== undefined;
   const output = cache.output;
   const cached = cache.cached;
   const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
@@ -1403,6 +1419,9 @@ function render() {
       Math.round((estimate.estimated - toolsRaw - images) * tokenProfile.messages) +
       images;
     contextTotal = tokenUnknownImages.length ? undefined : total;
+    // 请求还在进行（没有 usage）时占比按分块估算合计算，避免整片空白；
+    // 已经结束但缺 usage 的记录仍不显示占比，避免把估算值当成实测口径。
+    if (input === undefined && state === 'in_progress') tokenBase = contextTotal;
     const hidden = tokenProfile.hidden ?? 0;
     const parts = [
       `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
@@ -3349,7 +3368,8 @@ async function renderPiHistory() {
   tokenProfile = profileOf(estimate?.scale);
   tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
   // 历史投影不对应某一次完整请求，不能用某次请求的输入量计算各块占比。
-  tokenInput = undefined;
+  tokenBase = undefined;
+  tokenBaseMeasured = false;
   if (estimate) {
     const tools = tokenUnits.tools ?? 0;
     const estimated = estimate.estimated ?? 0;

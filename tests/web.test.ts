@@ -1687,6 +1687,45 @@ test('blocks report estimated tokens and their share of measured input', async (
   assert(answer);
 });
 
+test('an unfinished request keeps showing shares against the estimated total', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      // 请求还在进行：没有 usage，只有分块估算。
+      state: 'in_progress',
+      request: {
+        model: 'group/sol',
+        messages: [
+          { role: 'system', content: 'head' },
+          { role: 'user', content: 'message-B' },
+        ],
+        tools: [{ type: 'function', function: { name: 'read' } }],
+      },
+      tokens: {
+        backend: 'gpt-6.1-terra',
+        scale: { hidden: 0, messages: 1, tools: 1 },
+        units: { tools: 75, 'tools[0]': 75, 'messages[0].content': 20, 'messages[1].content': 5 },
+        estimated: 100,
+      },
+      response: { ...value.response, usage: null, messages: [] },
+    }),
+  );
+  await settle();
+  revealGroups(element('content'));
+  const content = element('content');
+  // 占比按分块估算合计（100）算，不至于整片空白。
+  const share = (className: string) => {
+    const box = findClass(content, className);
+    assert(box, className);
+    return findClass(box, 'block-share')?.textContent;
+  };
+  assert.equal(share('block-tools'), '75.0%');
+  assert.equal(share('block-round'), '5.0%');
+  assert.ok(content.text().includes('占比暂按分块估算合计计算'), content.text());
+});
+
 test('a legacy numeric scale still renders numbers instead of NaN', async () => {
   const { element, pending } = await page();
   const value = record('B');
