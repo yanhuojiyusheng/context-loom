@@ -1221,6 +1221,43 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   assert.match(header?.textContent ?? '', /1 个工具 · 6 条消息 · 2 轮对话/u);
 });
 
+test('图片按 token 计数，轮次标题不再被 base64 撑大', async () => {
+  const { element, pending } = await page();
+  const base64 = 'A'.repeat(80_000);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: {
+        messages: [
+          { role: 'user', content: 'look at this' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'read' } }],
+          },
+          {
+            role: 'tool',
+            tool_call_id: 'call-1',
+            content: [
+              { type: 'text', text: 'Attached image(s) from tool result:' },
+              { type: 'image_url', image_url: { url: `data:image/png;base64,${base64}` } },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const round = descendants(element('content')).find((item) =>
+    item.className.includes('block-round'),
+  );
+  const summary = round?.children.find((child) => child.tagName === 'summary')?.text() ?? '';
+  // 一条文本（38 字符）+ 图片块自身的少量字段，base64 不计；图片张数排在字符数之前。
+  assert.match(summary, /3 条消息 · \d+ 字符/);
+  const chars = Number(/· (\d+) 字符/.exec(summary)?.[1] ?? 'NaN');
+  assert.ok(chars > 0 && chars < 500, `字符数应只计文本，实际 ${chars}`);
+});
+
 test('a system message outside the leading run keeps its original position', async () => {
   const { element, pending } = await page();
   pending.resolve(

@@ -413,12 +413,18 @@ function previewOf(text: string): string {
   return text.length ? `空白字符 · ${text.length} 字符` : '';
 }
 // 分组标题里的字符数只要数量级：递归累加字符串长度，不必对每条消息做一遍 JSON 序列化。
+// 图片按 token 计数（图片块自己显示 token），base64 本体不计入字符，否则一轮的字符数会被图片撑到几万。
+const imagePartTypes = ['image', 'image_url', 'input_image'];
+function isImagePart(data: Record<string, unknown> | undefined): boolean {
+  return data !== undefined && imagePartTypes.includes(String(data.type));
+}
 function messageChars(value: unknown): number {
   if (typeof value === 'string') return value.length;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
   if (Array.isArray(value))
     return value.reduce<number>((total, item) => total + messageChars(item), 0);
   const data = object(value);
+  if (isImagePart(data)) return 0;
   return data
     ? Object.values(data).reduce<number>((total, item) => total + messageChars(item), 0)
     : 0;
@@ -729,8 +735,9 @@ function block(
   const textOfValue = () => (text ??= textOf(value));
   let rawText: string | undefined;
   const textOfRaw = () => (rawText ??= rawValue === value ? textOfValue() : textOf(rawValue));
-  const previewSource = kind === 'call' ? callPreview(value) : textOfValue();
-  const preview = kind === 'image' ? '' : previewOf(previewSource);
+  const previewSource =
+    kind === 'image' ? undefined : kind === 'call' ? callPreview(value) : textOfValue();
+  const preview = previewSource === undefined ? '' : previewOf(previewSource);
   const previewNode = node(
     'span',
     preview,
