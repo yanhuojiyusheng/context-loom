@@ -1057,6 +1057,11 @@ details pre {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* 图片张数在标题里单独上色，用一版更饱和的绿，和旁边的灰字拉开。 */
+.round-images {
+  color: #15803d;
+  font-weight: 600;
+}
 .block-share {
   float: right;
   margin-left: 8px;

@@ -21,8 +21,17 @@ class Element {
   classList = { toggle: (_name: string, _enabled: boolean) => {} };
   listeners = new Map<string, (() => unknown)[]>();
 
-  append(...children: Element[]) {
-    this.children.push(...children);
+  // 真实 DOM 的 append 也接受字符串，这里同样包成文本节点。
+  append(...children: (Element | string)[]) {
+    for (const child of children) {
+      if (typeof child !== 'string') {
+        this.children.push(child);
+        continue;
+      }
+      const text = new Element();
+      text.textContent = child;
+      this.children.push(text);
+    }
   }
   replaceChildren(...children: Element[]) {
     this.children = children;
@@ -1221,7 +1230,7 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   assert.match(header?.textContent ?? '', /1 个工具 · 6 条消息 · 2 轮对话/u);
 });
 
-test('图片按 token 计数，轮次标题不再被 base64 撑大', async () => {
+test('图片按 token 计数，轮次标题不再被 base64 撑大，并说明张数', async () => {
   const { element, pending } = await page();
   const base64 = 'A'.repeat(80_000);
   pending.resolve(
@@ -1253,7 +1262,13 @@ test('图片按 token 计数，轮次标题不再被 base64 撑大', async () =>
   );
   const summary = round?.children.find((child) => child.tagName === 'summary')?.text() ?? '';
   // 一条文本（38 字符）+ 图片块自身的少量字段，base64 不计；图片张数排在字符数之前。
-  assert.match(summary, /3 条消息 · \d+ 字符/);
+  assert.match(summary, /3 条消息 · 1 张图片 · \d+ 字符/);
+  // 张数那一段单独成节点，颜色来自样式表里的主题绿色。
+  const images = descendants(element('content')).find((item) => item.className === 'round-images');
+  assert.equal(images?.text(), ' · 1 张图片');
+  const css = await readFile('web/style.css', 'utf8');
+  assert.match(css, /\.round-images \{[^}]*color: #[0-9a-f]{6}/);
+  assert.match(css, /\.round-images \{[^}]*font-weight: 600/);
   const chars = Number(/· (\d+) 字符/.exec(summary)?.[1] ?? 'NaN');
   assert.ok(chars > 0 && chars < 500, `字符数应只计文本，实际 ${chars}`);
 });

@@ -429,6 +429,18 @@ function messageChars(value: unknown): number {
     ? Object.values(data).reduce<number>((total, item) => total + messageChars(item), 0)
     : 0;
 }
+// 图片按张数单独说明：字符数里不含图片，只有 token 计数看不出到底带了几张。
+function messageImages(value: unknown): number {
+  if (Array.isArray(value))
+    return value.reduce<number>((total, item) => total + messageImages(item), 0);
+  const data = object(value);
+  if (!data) return 0;
+  const self = isImagePart(data) ? 1 : 0;
+  return Object.values(data).reduce<number>(
+    (total, item) => total + messageImages(item),
+    self,
+  );
+}
 interface CacheStats {
   input: number | undefined;
   output: number | undefined;
@@ -952,11 +964,22 @@ function toolsBlock(value: unknown) {
 // A foldable group of messages: one shared shape for the leading instructions and for one turn of
 // the conversation. The heading says what the group holds; the messages inside keep their own
 // headings and content blocks, so nothing is flattened or reordered.
+// 描述由若干段拼成，个别段（如图片张数）带自己的样式，所以用文本节点而不是大段字符串。
+function descriptionSpan(description: string | (string | HTMLElement)[]) {
+  const span = node('span', undefined, 'block-description');
+  if (typeof description === 'string') {
+    span.textContent = description;
+    return span;
+  }
+  for (const part of description) span.append(typeof part === 'string' ? node('span', part) : part);
+  return span;
+}
 function groupBlock(
   boxClass: string,
   badgeClass: string,
   label: string,
-  description: string,
+  // 描述可以是纯文本，也可以是分段的文本与节点（标题里某些信息要单独上色）。
+  description: string | (string | HTMLElement)[],
   opened: boolean,
   fill: (body: HTMLElement) => void,
   tokens?: number,
@@ -969,7 +992,7 @@ function groupBlock(
   summary.append(
     blockShare(tokens),
     node('span', label, `badge ${badgeClass}`),
-    node('span', description, 'block-description'),
+    descriptionSpan(description),
     node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'fold-list');
@@ -1077,7 +1100,12 @@ function roundBlock(
 ) {
   const first = messages[indexes[0] ?? 0] ?? {};
   const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
-  const description = `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`;
+  const images = indexes.reduce((total, index) => total + messageImages(messages[index] ?? {}), 0);
+  // 图片张数单独上色，一眼能看出这一轮带了图片；没有图片时仍是纯文本。
+  const counts = `${userPreview(first)} · ${indexes.length} 条消息`;
+  const description = images
+    ? [counts, node('span', ` · ${images} 张图片`, 'round-images'), ` · ${chars} 字符`]
+    : `${counts} · ${chars} 字符`;
   return groupBlock(
     'block-round',
     'badge-round',
