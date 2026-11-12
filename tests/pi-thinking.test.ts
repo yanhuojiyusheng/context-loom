@@ -269,7 +269,10 @@ test('pi history thinking is re-read when the same offset holds different conten
   await mkdir(sessions, { recursive: true });
   const sessionId = 'sess-revision';
   const file = join(sessions, 'thinking.jsonl');
-  await writeFile(file, sessionFile(sessionId));
+  const firstThinking = 'aaaaaaaa';
+  const secondThinking = 'xqjzvwpb';
+  assert.equal(firstThinking.length, secondThinking.length);
+  await writeFile(file, sessionFile(sessionId).replace('先对比分支', firstThinking));
 
   const upstream = createServer((req, res) => {
     req.resume();
@@ -316,14 +319,20 @@ test('pi history thinking is re-read when the same offset holds different conten
     await sync();
     await send();
     const [first] = await waitForRecords(base, 1);
-    assert.deepEqual(first?.piThinking, { 1: '先对比分支' });
+    assert.ok(first);
+    assert.deepEqual(first.piThinking, { 1: firstThinking });
+    const initialTokens = first.tokens?.backfilled?.[1];
+    assert.equal(initialTokens, 1);
 
-    // 同一长度、不同内容的思考：字节 offset 不变，缓存必须按内容重算。
-    await writeFile(file, sessionFile(sessionId).replace('先对比分支', '先看测试分支'));
+    // 同一个请求、同一字节长度：历史版本变化后，详情接口必须重新估算补显思考。
+    await writeFile(file, sessionFile(sessionId).replace('先对比分支', secondThinking));
     await sync();
-    await send();
-    const records = await waitForRecords(base, 2);
-    assert.deepEqual(records[0]?.piThinking, { 1: '先看测试分支' });
+    const response = await fetch(`${base}/api/requests/${first.id}`);
+    assert.equal(response.status, 200);
+    const refreshed = (await response.json()) as Detail;
+    assert.deepEqual(refreshed.piThinking, { 1: secondThinking });
+    assert.equal(refreshed.tokens?.backfilled?.[1], 7);
+    assert.notEqual(refreshed.tokens?.backfilled?.[1], initialTokens);
   } finally {
     await close(loom);
     await close(upstream);
