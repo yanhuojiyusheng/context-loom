@@ -610,8 +610,8 @@ export class Storage {
   }
 
   list(sessionIds?: string[], persist = false) {
-    const rows = this.db
-      .prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
+    const selectRows =
+      this.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
         r.question,
         c.snapshot AS cost_snapshot, u.version AS unavailable_version,
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.model') END AS actual_model,
@@ -619,8 +619,9 @@ export class Storage {
         FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
         LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
         ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
-        ORDER BY r.created_at DESC, r.id DESC`)
-      .all(
+        ORDER BY r.created_at DESC, r.id DESC`);
+    const readRows = () =>
+      selectRows.all(
         ...(sessionIds
           ? [costCacheVersion, costCacheVersion, JSON.stringify(sessionIds)]
           : [costCacheVersion, costCacheVersion]),
@@ -631,7 +632,7 @@ export class Storage {
     const unavailable =
       this.db.prepare(`INSERT INTO request_cost_unavailable (record_id,version) VALUES (?,?)
       ON CONFLICT(record_id) DO UPDATE SET version=excluded.version`);
-    const mapRow = (row: (typeof rows)[number]) => {
+    const mapRow = (row: ReturnType<typeof readRows>[number]) => {
       const item = this.summary(row);
       let cost =
         row.cost_snapshot == null ? null : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
@@ -654,8 +655,8 @@ export class Storage {
       return item;
     };
     // 读路径不能抢写锁：列表刷新、页面加载只算不存，回填缓存留给费用汇总那条路径。
-    if (!persist) return rows.map(mapRow);
-    return this.transaction(() => rows.map(mapRow));
+    if (!persist) return readRows().map(mapRow);
+    return this.transaction(() => readRows().map(mapRow));
   }
 
   /**

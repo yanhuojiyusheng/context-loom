@@ -93,6 +93,44 @@ test('batched cost preparation discards a source changed between batches', () =>
   }
 });
 
+test('cost backfill reads under the same write transaction as its cache updates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cost-transaction-'));
+  const path = join(dir, 'db.sqlite');
+  const storage = new Storage(path);
+  const other = new DatabaseSync(path);
+  try {
+    storage.create({ id: 'r', sessionId: 's', createdAt: '2026-01-01', request: {} });
+    const internal = storage as unknown as { db: DatabaseSync };
+    const original = internal.db.prepare.bind(internal.db);
+    let checked = false;
+    internal.db.prepare = ((sql: string) => {
+      const statement = original(sql);
+      if (!sql.includes('FROM records r LEFT JOIN request_costs')) return statement;
+      return new Proxy(statement, {
+        get(target, key) {
+          if (key === 'all')
+            return (...args: Parameters<typeof statement.all>) => {
+              assert.throws(
+                () => other.exec("UPDATE records SET status = 'error' WHERE id = 'r'"),
+                /database is locked/,
+              );
+              checked = true;
+              return statement.all(...args);
+            };
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }) as typeof internal.db.prepare;
+    storage.list(undefined, true);
+    assert.equal(checked, true);
+  } finally {
+    other.close();
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('batched overview discards captured requests changed between its steps', () => {
   const storage = new Storage(':memory:');
   try {
