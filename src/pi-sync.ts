@@ -670,7 +670,6 @@ export class PiSync {
     }[] = [];
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
-    let discovered = 0;
     try {
       const previousSources = await this.storage.listPiSourceRefs();
       const hiddenSessions = new Set(
@@ -793,7 +792,6 @@ export class PiSync {
             if (this.stopped) break;
             if (partial && !retry?.some((item) => item.root === configured && item.path === path))
               continue;
-            if (++discovered > this.maxFiles) throw new Error('File limit');
             try {
               const previous = previousByPath.get(JSON.stringify([root, path]));
               const active = previous

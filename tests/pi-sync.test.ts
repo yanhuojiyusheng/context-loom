@@ -55,6 +55,34 @@ test('ignores subagent artifacts while reporting malformed ordinary sessions', a
   }
 });
 
+test('applies the file limit independently to each sync root', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-roots-limit-'));
+  const roots = [join(dir, 'one'), join(dir, 'two')];
+  for (const root of roots) await mkdir(root);
+  for (const [index, root] of roots.entries()) {
+    for (const suffix of ['a', 'b']) {
+      const id = `${index}-${suffix}`;
+      await writeFile(join(root, `${id}.jsonl`), header(id) + entry(id));
+    }
+  }
+  const store = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(store, { roots, maxFiles: 3 });
+  try {
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.failed, 0);
+    assert.deepEqual((await store.listPiSourceRefs()).map((source) => source.sessionId).sort(), [
+      '0-a',
+      '0-b',
+      '1-a',
+      '1-b',
+    ]);
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('imports the currently requested session before other discovered sessions', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-pi-priority-'));
   const root = join(dir, 'sessions');
