@@ -2513,11 +2513,11 @@ test('context size chart shares brush zoom, reset and point selection with the c
       .querySelectorAll('.message')
       .some((item) => item.scrolled),
   );
-  assert.equal(
-    descendants([view.el('context-chart')]).filter((item) => item.tagName === 'button').length,
-    0,
+  const reset = descendants([view.el('context-chart')]).find(
+    (item) => item.tagName === 'button' && item.textContent === '回到原始',
   );
-  resetChart(view);
+  assert(reset?.listeners.click, 'context chart provides its own reset button');
+  reset.listeners.click();
   assert.equal(dots(chart(view)), 0);
   assert.equal(dots(chart(view, 'context-chart')), 0);
 });

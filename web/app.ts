@@ -2622,16 +2622,14 @@ function renderMetricChart(
   if (chartWindowCount !== undefined) {
     const status = node('div', undefined, 'chart-status');
     status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`));
-    if (metric === 'cache') {
-      const reset = node('button', '回到原始');
-      reset.type = 'button';
-      reset.addEventListener('click', () => {
-        chartWindowCount = undefined;
-        chartWindowStart = 0;
-        renderChart();
-      });
-      status.append(reset);
-    }
+    const reset = node('button', '回到原始');
+    reset.type = 'button';
+    reset.addEventListener('click', () => {
+      chartWindowCount = undefined;
+      chartWindowStart = 0;
+      renderChart();
+    });
+    status.append(reset);
     section.append(status);
   }
   section.append(
