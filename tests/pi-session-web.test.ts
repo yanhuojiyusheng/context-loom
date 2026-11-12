@@ -3143,6 +3143,39 @@ test('home list orders all session sources by their newest update', async () => 
   assert.equal(rows[5]?.children[5]?.text(), '—');
 });
 
+test('home list distinguishes interrupted records from usage coverage', async () => {
+  const view = await page('', [
+    {
+      ...request,
+      id: 'complete',
+      sessionId: 'coverage',
+      complete: true,
+      state: 'complete',
+      usage: { prompt_tokens: 10, completion_tokens: 1 },
+    },
+    {
+      ...request,
+      id: 'interrupted',
+      sessionId: 'coverage',
+      complete: false,
+      state: 'interrupted',
+      usage: { prompt_tokens: 4, completion_tokens: 1 },
+    },
+    {
+      ...request,
+      id: 'pending',
+      sessionId: 'coverage',
+      complete: false,
+      state: 'in_progress',
+      usage: undefined,
+    },
+  ]);
+  const row = view.el('sessions').children[0];
+  assert(row);
+  assert.match(row.text(), /2\/3/);
+  assert.match(row.text(), /1 条残缺/);
+});
+
 test('home list headers sort on the server and toggle direction', async () => {
   const usage = (prompt: number) => ({ prompt_tokens: prompt, completion_tokens: 0 });
   const view = await page(

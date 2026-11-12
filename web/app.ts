@@ -3920,6 +3920,11 @@ function renderList() {
       else if (totals.length && totals.length < items.length)
         tokenCell.append(node('small', `（${totals.length}/${items.length}）`, 'session-coverage'));
       const requestCell = node('td', String(items.length));
+      const interrupted = items.filter(
+        (item) => item.state === 'interrupted' || (item.state === undefined && !item.complete),
+      ).length;
+      if (interrupted)
+        requestCell.append(node('small', ` · ${interrupted} 条残缺`, 'session-coverage'));
       if (typeof source?.replies === 'number' && source.replies > 0)
         requestCell.append(node('small', ` · pi ${source.replies} 条回复`, 'session-coverage'));
       const amounts = items.flatMap((item) => {
