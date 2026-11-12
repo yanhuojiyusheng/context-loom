@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -80,6 +81,94 @@ async function latestRecord(base: string): Promise<RecordDetail> {
   }
   throw new Error('no record was saved');
 }
+
+test('a stalled proxy request body receives 408 and releases the connection', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
+  const loom = createLoomServer({ dataDir: dir, requestBodyTimeoutMs: 30 });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const request = httpRequest(
+        `${base}/proxy/${encodeURIComponent('http://127.0.0.1:1/v1')}/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'content-length': '100' },
+        },
+        (response) => {
+          response.resume();
+          response.on('end', () => resolve(response.statusCode));
+        },
+      );
+      request.on('error', reject);
+      request.write('{');
+    });
+    assert.equal(status, 408);
+    assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+  } finally {
+    await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('proxy forwards the exact original request bytes, including whitespace and UTF-8', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
+  let received = Buffer.alloc(0);
+  const upstream = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = Buffer.concat(chunks);
+    res.end('{"choices":[]}');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const original = Buffer.from(' { "messages" : [{ "role":"user", "content":"你好" }] }\n');
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      { method: 'POST', body: original },
+    );
+    await response.text();
+    assert.deepEqual(received, original);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('malformed upstream response headers produce a 502 and an incomplete record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
+  const upstream = createTcpServer((socket) => {
+    socket.once('data', () =>
+      socket.end('HTTP/1.1 200 OK\r\nBad Header: x\r\nContent-Length: 0\r\n\r\n'),
+    );
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  assert(address && typeof address !== 'string');
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}/v1`)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [] }) },
+    );
+    assert.equal(response.status, 502);
+    const record = await latestRecord(base);
+    assert.equal(record.response.complete, false);
+    assert.match(record.error ?? '', /Upstream/);
+  } finally {
+    await close(loom);
+    await new Promise<void>((resolve, reject) =>
+      upstream.close((error) => (error ? reject(error) : resolve())),
+    );
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('streams upstream bytes and persists request plus latest response without credentials', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));

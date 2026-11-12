@@ -141,12 +141,14 @@ export function createLoomServer({
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
   queueOptions,
   piRoots,
+  requestBodyTimeoutMs = 120_000,
   webRoot = projectRoot,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
+  requestBodyTimeoutMs?: number;
   webRoot?: string;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
@@ -948,15 +950,30 @@ export function createLoomServer({
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
-      for await (const chunk of req) {
-        bytes += chunk.length;
-        if (bytes > LIMIT) {
-          json(res, 413, { error: 'Request exceeds 32 MiB' });
-          return;
+      let bodyTimedOut = false;
+      const bodyTimer = setTimeout(() => {
+        bodyTimedOut = true;
+        res.once('finish', () => req.destroy());
+        json(res, 408, { error: 'Request body timed out' });
+      }, requestBodyTimeoutMs);
+      try {
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > LIMIT) {
+            json(res, 413, { error: 'Request exceeds 32 MiB' });
+            return;
+          }
+          chunks.push(chunk);
         }
-        chunks.push(Buffer.from(chunk));
+      } catch (error) {
+        if (bodyTimedOut) return;
+        throw error;
+      } finally {
+        clearTimeout(bodyTimer);
       }
-      const body = Buffer.concat(chunks);
+      if (bodyTimedOut) return;
+      const body = Buffer.concat(chunks, bytes);
+      chunks.length = 0;
       let payload: Record<string, unknown>;
       try {
         payload = object(JSON.parse(body.toString('utf8')));
@@ -1119,7 +1136,15 @@ export function createLoomServer({
         (upstreamRes) => {
           incoming = upstreamRes;
           record.status = upstreamRes.statusCode ?? 502;
-          res.writeHead(record.status, headersWithoutHop(upstreamRes.headers));
+          try {
+            res.writeHead(record.status, headersWithoutHop(upstreamRes.headers));
+          } catch {
+            finish('Invalid upstream response headers');
+            upstreamRes.destroy();
+            if (!res.headersSent) json(res, 502, { error: 'Invalid upstream response headers' });
+            else res.destroy();
+            return;
+          }
           upstreamRes.on('data', (chunk: Buffer) => {
             const remaining = LIMIT - capturedBytes;
             if (remaining > 0) {
