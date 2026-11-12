@@ -1126,9 +1126,9 @@ export class Storage {
       FROM pi_sources s LEFT JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
       LEFT JOIN pi_entries e
         ON e.source_id = s.id AND e.generation = s.active_generation
-      WHERE (? IS NULL OR s.id IN (SELECT value FROM json_each(?)))
+      ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
       GROUP BY s.id ORDER BY s.id`)
-      .all(filterArg, filterArg);
+      .all(...(ids === null ? [] : [filterArg]));
     const refs =
       ids === null
         ? sources
@@ -1814,7 +1814,7 @@ export class Storage {
       g.offset, s.path, json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
       EXISTS(SELECT 1 FROM pi_hidden h WHERE h.session_id = s.session_id) AS hidden
       FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
-      WHERE s.status <> 'cleaned'`)
+      WHERE s.status <> 'cleaned' ORDER BY s.id`)
       .all();
   }
 
