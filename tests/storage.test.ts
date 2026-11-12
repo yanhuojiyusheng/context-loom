@@ -42,6 +42,22 @@ function makeLegacy(db: DatabaseSync, version: 0 | 1 = 0) {
   `);
 }
 
+test('an automatic SQLite rollback preserves the original transaction error', () =>
+  fixture((storage) => {
+    const internal = storage as unknown as { db: DatabaseSync; transaction(fn: () => void): void };
+    internal.db.exec(
+      'CREATE TABLE rollback_test (id INTEGER PRIMARY KEY); INSERT INTO rollback_test VALUES (1)',
+    );
+    assert.throws(
+      () =>
+        internal.transaction(() =>
+          internal.db.exec('INSERT OR ROLLBACK INTO rollback_test VALUES (1)'),
+        ),
+      /UNIQUE constraint failed/,
+    );
+    internal.db.exec('INSERT INTO rollback_test VALUES (2)');
+  }));
+
 test('保存并还原进行中请求及完成的响应', () =>
   fixture((storage) => {
     const request = {

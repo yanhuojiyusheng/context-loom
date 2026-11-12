@@ -417,7 +417,11 @@ export class Storage {
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // SQLite may already have rolled back (for example, INSERT OR ROLLBACK).
+      }
       throw error;
     }
   }
