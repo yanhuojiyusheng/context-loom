@@ -11,7 +11,7 @@ function record(value: unknown): PiRecord | undefined {
 export function hasReasoning(message: PiRecord): boolean {
   for (const key of ['reasoning', 'reasoning_content', 'reasoning_text']) {
     const value = message[key];
-    if (typeof value === 'string' ? value.trim().length > 0 : value !== undefined) return true;
+    if (typeof value === 'string' ? value.trim().length > 0 : value != null) return true;
   }
   return false;
 }

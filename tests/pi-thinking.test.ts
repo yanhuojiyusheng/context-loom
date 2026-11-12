@@ -87,6 +87,19 @@ async function waitForRecords(
   throw new Error(`expected ${count} finished records`);
 }
 
+test('null reasoning fields allow thinking to be backfilled', () => {
+  const messages = [
+    {
+      role: 'assistant',
+      reasoning: null,
+      reasoning_content: null,
+      reasoning_text: null,
+      tool_calls: [{ id: 'call_1' }],
+    },
+  ];
+  assert.deepEqual(missingThinking(new Map([['call_1', '历史思考']]), messages), { 0: '历史思考' });
+});
+
 // bili 改写后请求里的历史 assistant 只剩 tool_calls；思考在 pi 那边还留着。
 const dropped = {
   role: 'assistant',
