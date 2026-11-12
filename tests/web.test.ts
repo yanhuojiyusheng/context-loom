@@ -99,7 +99,7 @@ const source = stripTypeScriptTypes(
 );
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-async function page(target = 'B') {
+async function page(target = 'B', status?: Promise<Response>) {
   const elements = new Map<string, Element>();
   const element = (id: string) => {
     let result = elements.get(id);
@@ -133,7 +133,7 @@ async function page(target = 'B') {
       }
       if (path.startsWith('/api/requests?session='))
         return Response.json([record('A'), record('B')]);
-      if (path === '/api/status') return Response.json({ warnings: [] });
+      if (path === '/api/status') return status ?? Response.json({ warnings: [] });
       if (path === '/api/requests/A' && !loadedA) {
         loadedA = true;
         return Response.json(record('A'));
@@ -150,6 +150,18 @@ async function page(target = 'B') {
   await dot.click();
   return { element, pending, deleted, confirmations: () => confirmations };
 }
+
+test('a successful status poll does not erase a detail loading error', async () => {
+  const status = Promise.withResolvers<Response>();
+  const { element, pending } = await page('B', status.promise);
+  pending.resolve(new Response(null, { status: 500 }));
+  await settle();
+  assert.equal(element('warning').hidden, false);
+  status.resolve(Response.json({ warnings: [] }));
+  await settle();
+  assert.equal(element('warning').hidden, false);
+  assert.match(element('warning').text(), /读取失败/);
+});
 
 for (const outcome of ['pending', 'failed'] as const) {
   test(`mode switches cannot delete an unseen record while its detail is ${outcome}`, async () => {

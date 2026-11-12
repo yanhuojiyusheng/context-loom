@@ -2643,6 +2643,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       preserveOpen && detail
         ? Array.from(el('content').querySelectorAll('details'), (item) => item.open)
         : [];
+    clearOperationError('detail');
     detail = next;
     render();
     el('content')
@@ -2654,7 +2655,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   } catch (error) {
     // 用户已经切走（abort）时不报错，也不用旧失败覆写新选择。
     if (version === sequence && !isAbort(error)) {
-      showError(error);
+      showError(error, 'detail');
       if (detail?.id !== id) {
         el('meta').textContent = '';
         el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
@@ -4010,10 +4011,21 @@ function renderList() {
     }
   }
 }
-function showError(error: unknown) {
+const operationErrors = new Map<string, string>();
+let statusWarnings: string[] = [];
+function renderWarnings() {
+  const messages = [...operationErrors.values(), ...statusWarnings];
+  el('warning').hidden = messages.length === 0;
+  el('warning').textContent = messages.join('\n');
+  if (operationErrors.size) el('connection').textContent = '连接或读取失败';
+}
+function clearOperationError(scope: string) {
+  if (operationErrors.delete(scope)) renderWarnings();
+}
+function showError(error: unknown, scope = 'operation') {
   el('connection').textContent = '连接或读取失败';
-  el('warning').hidden = false;
-  el('warning').textContent = error instanceof Error ? error.message : String(error);
+  operationErrors.set(scope, error instanceof Error ? error.message : String(error));
+  renderWarnings();
 }
 async function refresh() {
   try {
@@ -4036,6 +4048,7 @@ async function refresh() {
         page.total < 0
       )
         throw new Error('Invalid session page');
+      clearOperationError('list');
       const nextOrder = Array.isArray(page.order)
         ? page.order.flatMap((item) =>
             item && typeof item.sessionId === 'string'
@@ -4073,6 +4086,7 @@ async function refresh() {
       return;
     }
     const next = await api<Summary[]>(`/api/requests?session=${encodeURIComponent(sessionId)}`);
+    clearOperationError('list');
     const key = JSON.stringify(next);
     if (key === listKey) return;
     const previousSelected = records.find((record) => record.id === selected);
@@ -4091,7 +4105,7 @@ async function refresh() {
     )
       void select(selected, true, true);
   } catch (error) {
-    showError(error);
+    showError(error, 'list');
   }
 }
 el('conversation').addEventListener('click', () => {
@@ -4183,10 +4197,11 @@ function poll() {
           );
         if (status.storage?.error) messages.push(`存储失败：${status.storage.error}`);
         if (status.storage?.missing) messages.push(`记录可能缺失：${status.storage.missing} 条`);
-        el('warning').hidden = messages.length === 0;
-        el('warning').textContent = messages.join('\n');
+        statusWarnings = messages;
+        clearOperationError('status');
+        renderWarnings();
       })
-      .catch(showError)
+      .catch((error) => showError(error, 'status'))
       .finally(() => {
         statusPending = false;
       });
