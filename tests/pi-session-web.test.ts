@@ -584,6 +584,45 @@ test('home cost merges history and captured replies without double counting', as
   assert.match(view.el('home-overview').text(), /2\/2 条记录有费用/);
 });
 
+test('model chart coverage includes records with measured zero usage', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 1,
+      covered: 2,
+      count: 2,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'active',
+          tokens: 10,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          model: 'zero',
+          tokens: 0,
+          tokenCount: 1,
+          amount: 0,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  clickIn(view.el('home-overview'), '所有');
+  const nodes = descendants([view.el('home-overview')]);
+  const hit = nodes.find((item) => item.attributes.class === 'model-chart-hit');
+  assert(hit?.listeners.focus);
+  hit.listeners.focus();
+  const tooltip = nodes.find((item) => item.className === 'model-chart-tooltip');
+  assert.match(tooltip?.text() ?? '', /2 条记录 · 2\/2 条有数据/);
+});
+
 test('home model chart stacks deduplicated summaries and switches metrics', async () => {
   const view = await page('', []);
   view.setCostTotals([

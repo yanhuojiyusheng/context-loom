@@ -1681,12 +1681,14 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
           .slice(0, 10);
   // Hide model/day groups known to have consumed no tokens, while keeping unknown
   // usage and any positive cost visible in the cost view.
-  const allRows = [...groups.values()].filter(
+  const periodRows = [...groups.values()].filter(
+    (row) => start === undefined || (row.day >= start && row.day <= today),
+  );
+  const allRows = periodRows.filter(
     (row) =>
-      (start === undefined || (row.day >= start && row.day <= today)) &&
-      (row.tokens > 0 ||
-        row.tokenCount < row.count ||
-        (modelChartMetric === 'amount' && row.amount > 0)),
+      row.tokens > 0 ||
+      row.tokenCount < row.count ||
+      (modelChartMetric === 'amount' && row.amount > 0),
   );
   if (!allRows.length) {
     panel.append(
@@ -1819,8 +1821,12 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
         .sort(
           (a, b) => b[modelChartMetric] - a[modelChartMetric] || a.model.localeCompare(b.model),
         );
-      const count = daily.reduce((sum, row) => sum + row.count, 0);
-      const covered = daily.reduce(
+      // Zero-usage groups are hidden from the plot, but still count toward coverage.
+      const coverageRows = periodRows.filter(
+        (row) => row.day === day && (!selectedChartModel || row.model === selectedChartModel),
+      );
+      const count = coverageRows.reduce((sum, row) => sum + row.count, 0);
+      const covered = coverageRows.reduce(
         (sum, row) => sum + (modelChartMetric === 'tokens' ? row.tokenCount : row.costCount),
         0,
       );
@@ -1892,7 +1898,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   legend.append(legendHeading);
   const modelTotals = models
     .map((model) => {
-      const records = allRows.filter((row) => row.model === model);
+      const records = periodRows.filter((row) => row.model === model);
       return {
         model,
         value: records.reduce((sum, row) => sum + row[modelChartMetric], 0),
