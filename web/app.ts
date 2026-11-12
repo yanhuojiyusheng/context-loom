@@ -2286,6 +2286,24 @@ function renderMetricChart(
     section.append(node('p', '此会话暂无请求记录。', 'muted'));
     return 0;
   }
+  if (metric === 'cache') {
+    const requests = items.filter((item) => !item.history);
+    if (requests.length) {
+      const index = requests.findIndex((item) => item.id === selected);
+      const controls = node('div', undefined, 'chart-navigation');
+      for (const [label, target] of [
+        ['上一条请求', index > 0 ? requests[index - 1] : undefined],
+        ['下一条请求', index >= 0 ? requests[index + 1] : undefined],
+      ] as const) {
+        const button = node('button', label);
+        button.type = 'button';
+        button.disabled = !target;
+        if (target) button.addEventListener('click', () => void select(target.id));
+        controls.append(button);
+      }
+      section.append(controls);
+    }
+  }
   // The plot fills the column; measuring the real width keeps axis text at its own size.
   const measured = Math.round(section.clientWidth);
   const width = measured > 0 ? measured : chartBox.width;

@@ -2092,7 +2092,9 @@ function chart(view: ChartPage, id: ChartId = 'cache-chart'): Element {
   return result;
 }
 function chartButtons(view: ChartPage): Element[] {
-  return descendants([view.el('cache-chart')]).filter((element) => element.tagName === 'button');
+  return descendants([view.el('cache-chart')]).filter(
+    (element) => element.tagName === 'button' && element.textContent === '回到原始',
+  );
 }
 function chartX(graph: Element, index: number, count: number): number {
   const width = Number(graph.attributes.viewBox?.split(' ')[2]);
@@ -2136,6 +2138,32 @@ function resetChart(view: ChartPage): void {
   assert(buttons[0]?.listeners.click);
   buttons[0].listeners.click();
 }
+
+test('requests without measured usage remain selectable from the chart controls', async () => {
+  const records = denseChartRecords(3).map((item) => ({ ...item, usage: null }));
+  const view = await denseChartPage(records);
+  assert.equal(dots(chart(view)), 0);
+  const previous = descendants([view.el('cache-chart')]).find(
+    (item) => item.tagName === 'button' && item.textContent === '上一条请求',
+  );
+  assert(previous?.listeners.click);
+  previous.listeners.click();
+  await tick();
+  assert.match(view.el('content').text(), /缩放请求 1/);
+  const buttons = () =>
+    descendants([view.el('cache-chart')]).filter((item) => item.tagName === 'button');
+  buttons()
+    .find((item) => item.textContent === '上一条请求')
+    ?.listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /缩放请求 0/);
+  assert.equal(buttons().find((item) => item.textContent === '上一条请求')?.disabled, true);
+  buttons()
+    .find((item) => item.textContent === '下一条请求')
+    ?.listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /缩放请求 1/);
+});
 
 test('context size chart plots measured input, including zero, and leaves missing values unknown', async () => {
   assert(html.indexOf('id="cache-chart"') < html.indexOf('id="context-chart"'));
