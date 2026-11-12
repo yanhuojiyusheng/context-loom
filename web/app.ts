@@ -1616,6 +1616,9 @@ let modelChartMetric: 'tokens' | 'amount' = 'tokens';
 // 首页默认只看最近 30 天：全量数据点太密，读不出近期趋势；需要时再手动切「所有」。
 let modelChartDays: 1 | 7 | 30 | undefined = 30;
 let selectedChartModel: string | undefined;
+function focusChartButton(panel: HTMLElement, match: (button: HTMLButtonElement) => boolean) {
+  Array.from(panel.querySelectorAll<HTMLButtonElement>('button')).find(match)?.focus();
+}
 function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   panel.replaceChildren();
   const header = node('div', undefined, 'model-chart-header');
@@ -1631,6 +1634,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     button.addEventListener('click', () => {
       modelChartMetric = metric;
       modelUsageChart(panel);
+      focusChartButton(panel, (candidate) => candidate.textContent === label);
     });
     switcher.append(button);
   }
@@ -1649,6 +1653,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     button.addEventListener('click', () => {
       modelChartDays = days;
       modelUsageChart(panel);
+      focusChartButton(panel, (candidate) => candidate.textContent === label);
     });
     ranges.append(button);
   }
@@ -1895,6 +1900,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     reset.addEventListener('click', () => {
       selectedChartModel = undefined;
       modelUsageChart(panel);
+      focusChartButton(panel, (candidate) => candidate.dataset.chartModel !== undefined);
     });
     legendHeading.append(reset);
   }
@@ -1918,10 +1924,12 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     if (selectedChartModel && model !== selectedChartModel) continue;
     const item = node('button', undefined, 'model-chart-legend-item');
     item.type = 'button';
+    item.dataset.chartModel = model;
     item.setAttribute('aria-pressed', String(selectedChartModel === model));
     item.addEventListener('click', () => {
       selectedChartModel = model;
       modelUsageChart(panel);
+      focusChartButton(panel, (candidate) => candidate.dataset.chartModel === model);
     });
     const label = node('div', undefined, 'model-chart-legend-label');
     const swatch = node('span', undefined, 'model-chart-swatch');

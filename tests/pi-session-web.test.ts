@@ -30,6 +30,7 @@ class Element {
   clientWidth = 800;
   style: Record<string, string> = {};
   scrolled = false;
+  focused = false;
   classList = {
     toggle: () => {},
     add: (name: string) => {
@@ -48,7 +49,9 @@ class Element {
   scrollIntoView() {
     this.scrolled = true;
   }
-  focus() {}
+  focus() {
+    this.focused = true;
+  }
   append(...children: Element[]) {
     this.children.push(...children);
   }
@@ -62,9 +65,9 @@ class Element {
     this.listeners[name] = listener;
   }
   querySelectorAll(selector: string): Element[] {
-    if (selector === 'details') {
+    if (selector === 'details' || selector === 'button') {
       const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
-      return all(this).filter((element) => element.tagName === 'details');
+      return all(this).filter((element) => element.tagName === selector);
     }
     if (selector !== '.block-round' && selector !== '.message') return this.children;
     const all = (element: Element): Element[] => [element, ...element.children.flatMap(all)];
@@ -589,6 +592,40 @@ test('home cost merges history and captured replies without double counting', as
   await tick();
   assert.match(view.el('home-overview').text(), /估算费用（美元）\$0\.7500/);
   assert.match(view.el('home-overview').text(), /2\/2 条记录有费用/);
+});
+
+test('model chart retains focus after changing its controls', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 1,
+      covered: 1,
+      count: 1,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'model-a',
+          tokens: 10,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  clickIn(view.el('home-overview'), '所有');
+  let buttons = view.el('home-overview').querySelectorAll('button');
+  assert(buttons.find((button) => button.textContent === '所有')?.focused);
+  buttons.find((button) => button.textContent === '费用')?.listeners.click?.();
+  buttons = view.el('home-overview').querySelectorAll('button');
+  assert(buttons.find((button) => button.textContent === '费用')?.focused);
+  const model = buttons.find((button) => button.className === 'model-chart-legend-item');
+  assert(model?.listeners.click);
+  model.listeners.click();
+  buttons = view.el('home-overview').querySelectorAll('button');
+  assert(buttons.find((button) => button.className === 'model-chart-legend-item')?.focused);
 });
 
 test('model chart coverage includes records with measured zero usage', async () => {
