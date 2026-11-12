@@ -46,6 +46,20 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+async function reserveUnavailablePort() {
+  const server = createServer((_req, res) => res.destroy());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return {
+    port: address.port,
+    close: () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      ),
+  };
+}
+
 function run(
   port: number,
   dataDir: string,
@@ -161,20 +175,23 @@ test('restart stops the old process before starting a new one', async () => {
 
 test('status reports a stopped service without starting one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-cmd-'));
-  const port = await freePort();
+  const reserved = await reserveUnavailablePort();
+  const { port } = reserved;
   try {
     const status = await run(port, dir, 'status');
     assert.equal(status.code, 0, status.output);
     assert.match(status.output, new RegExp(`not running · port ${port}`));
     assert.equal(await responds(port), false, 'status must not start a service');
   } finally {
+    await reserved.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test('status reports data directory file sizes even when stopped', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-size-'));
-  const port = await freePort();
+  const reserved = await reserveUnavailablePort();
+  const { port } = reserved;
   try {
     await mkdir(join(dir, 'nested'));
     await writeFile(join(dir, 'loom.sqlite'), Buffer.alloc(1024));
@@ -185,18 +202,21 @@ test('status reports data directory file sizes even when stopped', async () => {
     assert.ok(status.output.includes(dir));
     assert.equal(await responds(port), false);
   } finally {
+    await reserved.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test('status reports unknown size when the data directory is missing', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-size-missing-'));
-  const port = await freePort();
+  const reserved = await reserveUnavailablePort();
+  const { port } = reserved;
   try {
     const status = await run(port, join(dir, 'missing'), 'status');
     assert.equal(status.code, 0, status.output);
     assert.match(status.output, /data size: unknown/);
   } finally {
+    await reserved.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
