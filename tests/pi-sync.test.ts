@@ -83,6 +83,32 @@ test('applies the file limit independently to each sync root', async () => {
   }
 });
 
+test('an over-limit root fails without marking earlier sources missing and recovers after removal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-over-limit-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const first = join(root, 'a.jsonl');
+  const second = join(root, 'b.jsonl');
+  await writeFile(first, header('a') + entry('a'));
+  const store = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(store, { roots: [root], maxFiles: 1 });
+  try {
+    await sync.scan();
+    await writeFile(second, header('b') + entry('b'));
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.equal((await store.listPiSources())[0]?.status, 'available');
+    await rm(second);
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    assert.equal((await store.listPiSources())[0]?.status, 'available');
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('imports the currently requested session before other discovered sessions', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-pi-priority-'));
   const root = join(dir, 'sessions');
@@ -1362,6 +1388,12 @@ test('does not mark sources missing when the configured root is replaced across 
       (await store.listPiEntries(String(source.id))).map((item) => item.id),
       ['a'],
     );
+    await new PiSync(store, { roots: [root] }).scan();
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'missing',
+    );
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });
