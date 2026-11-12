@@ -181,6 +181,7 @@ async function page(
   let sessions = initialSessions;
   let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
   let syncPostFails = false;
+  let syncPostPending: Promise<Response> | undefined;
   let projection = detail;
   let historicalProjection: typeof detail | undefined;
   // 历史投影变化只可能来自来源文件变化：改投影时同时推进 updatedAt，和真实服务一样。
@@ -424,6 +425,7 @@ async function page(
       if (path === '/api/pi/sessions' && method === 'GET') return Response.json(sessions);
       if (path === '/api/pi/sync' && method === 'GET') return Response.json(sync);
       if (path === '/api/pi/sync' && method === 'POST') {
+        if (syncPostPending) return syncPostPending;
         if (syncPostFails) throw new Error('无法发起同步');
         return Response.json({});
       }
@@ -478,6 +480,11 @@ async function page(
     },
     setSyncPostFails: (next: boolean) => {
       syncPostFails = next;
+    },
+    delaySyncPost: () => {
+      const pending = Promise.withResolvers<Response>();
+      syncPostPending = pending.promise;
+      return pending;
     },
     setCostTotals: (next: typeof costTotals) => {
       costTotals = next;
@@ -3129,6 +3136,24 @@ test('home list headers sort on the server and toggle direction', async () => {
   assert.equal(view.el('sort-cost').attributes['aria-sort'], 'descending');
   assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'none');
   assert.deepEqual(rows(), ['session-b', 'session-a', 'session-c']);
+});
+
+test('sync cannot be started twice while its POST is pending', async () => {
+  const view = await page('');
+  const pending = view.delaySyncPost();
+  const button = view.el('pi-sync').children[0];
+  assert(button?.listeners.click);
+  button.listeners.click();
+  assert.equal(button.disabled, true);
+  button.listeners.click();
+  assert.equal(
+    view.calls.filter((call) => call.path === '/api/pi/sync' && call.method === 'POST').length,
+    1,
+  );
+  pending.resolve(Response.json({}));
+  await tick();
+  await tick();
+  assert.equal(view.el('pi-sync').children[0]?.disabled, false);
 });
 
 for (const search of ['', '?session=session']) {

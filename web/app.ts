@@ -2943,6 +2943,7 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
   return button;
 }
 let latestPiSyncStatus: PiSyncStatus | null = null;
+let syncStarting = false;
 function renderPiSync(status: PiSyncStatus | null) {
   latestPiSyncStatus = status;
   const panel = el('pi-hidden-sessions');
@@ -2955,8 +2956,11 @@ function renderPiSync(status: PiSyncStatus | null) {
     status?.phase === 'scanning' || status?.phase === 'importing' ? '同步中…' : '立即同步',
   );
   button.type = 'button';
-  button.disabled = status?.phase === 'scanning' || status?.phase === 'importing';
+  button.disabled = syncStarting || status?.phase === 'scanning' || status?.phase === 'importing';
   button.addEventListener('click', async () => {
+    if (syncStarting || button.disabled) return;
+    syncStarting = true;
+    button.disabled = true;
     try {
       await api('/api/pi/sync', {
         method: 'POST',
@@ -2968,6 +2972,12 @@ function renderPiSync(status: PiSyncStatus | null) {
     } catch (error) {
       syncActionError = `历史同步失败：${error instanceof Error ? error.message : String(error)}`;
       updatePiSyncError(null);
+    } finally {
+      syncStarting = false;
+      const current = el('pi-sync').querySelectorAll<HTMLButtonElement>('button')[0];
+      if (current)
+        current.disabled =
+          latestPiSyncStatus?.phase === 'scanning' || latestPiSyncStatus?.phase === 'importing';
     }
   });
   el('pi-sync').replaceChildren(button);
