@@ -8,6 +8,21 @@ import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { Storage } from '../src/storage.ts';
 
+test('home sorting can use an assistant-only index for history timestamps', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN SELECT MAX(timestamp) FROM pi_entries
+      WHERE source_id = ? AND generation = ? AND type = 'message'
+      AND json_extract(raw, '$.message.role') = 'assistant'`)
+      .all('source', 0);
+    assert(plan.some((row) => String(row.detail).includes('pi_entries_assistant_timestamp')));
+  } finally {
+    storage.close();
+  }
+});
+
 test('failed session hide preserves the completed overview snapshot', () => {
   const storage = new Storage(':memory:');
   try {

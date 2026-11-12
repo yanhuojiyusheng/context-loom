@@ -274,6 +274,9 @@ export class Storage {
         this.db.exec(
           'CREATE INDEX IF NOT EXISTS pi_entries_source_timestamp ON pi_entries(source_id, generation, timestamp DESC)',
         );
+        this.db.exec(`CREATE INDEX IF NOT EXISTS pi_entries_assistant_timestamp
+          ON pi_entries(source_id, generation, timestamp DESC)
+          WHERE type = 'message' AND json_extract(raw, '$.message.role') = 'assistant'`);
       });
       this.db.exec('PRAGMA busy_timeout = 0');
       if (!memory) chmodSync(path, 0o600);
@@ -951,20 +954,20 @@ export class Storage {
     )`;
     const sourceUpdated = `(SELECT MAX(e.timestamp) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
-        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.generation = rows.generation
         AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
     const sourceReplies = `(SELECT COUNT(*) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
-        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.generation = rows.generation
         AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
     const sourceTokens = `(SELECT SUM(json_extract(e.raw, '$.message.usage.totalTokens')) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
-        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.generation = rows.generation
         AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
     const sourceModel = `(SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
         NULLIF(json_extract(e.raw, '$.message.model'), '')) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
-        AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = rows.sourceId)
+        AND e.generation = rows.generation
         AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
       ORDER BY e.offset DESC LIMIT 1)`;
     const sortKeys: Record<HomeSessionSort, string> = {
