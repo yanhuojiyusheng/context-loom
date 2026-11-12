@@ -9,9 +9,7 @@ node scripts/storage-benchmark.ts --target raw --size 8MiB
 ```
 
 - 两种配置各跑 2 次，使用同一份确定性合成数据：536 条请求（高复用会话 + 独立会话各半），每条请求约 1 KiB 消息、1 KiB 响应与 1 KiB 原始响应。
-- 指定 pi 来源时，来源过滤条件直接下推至 SQLite 查询；费用汇总指纹按来源 ID 稳定排序。费用回填的读取与写入处于同一事务，普通列表读取不获取写锁。
-- 初始化和迁移时 SQLite `busy_timeout` 为 5000 ms；初始化成功后设为 0，运行时遇到其他进程写锁会立即报错，避免长时间阻塞存储 worker。
-- 测的是 `Storage.create()` + `Storage.complete()` 两个事务的**同步**耗时（服务里它们经写队列在 worker 中串行执行）。关闭存储从调用时立即拒绝后续操作，并先排空此前已接受的操作；即使 worker 尚未初始化完成也遵循同一顺序。事务出错时尝试回滚，即使 SQLite 已自动回滚也保留原始错误。分批计算费用汇总时，请求新增、完成或费用快照变化会推进版本并丢弃计算中的旧结果。
+- 测的是 `Storage.create()` + `Storage.complete()` 两个事务的**同步**耗时（服务里它们经写队列在 worker 中串行执行）。
 - 机器：WSL2 / Linux x64，Intel Core Ultra 7 255H，Node v24.20.0。
 - 对比配置为在构造函数里追加 `PRAGMA journal_mode = WAL` 与 `PRAGMA synchronous = NORMAL`，其余代码不变；测完已还原。
 
@@ -32,6 +30,14 @@ node scripts/storage-benchmark.ts --target raw --size 8MiB
 2. **代价明确**。`synchronous = NORMAL` 在掉电/内核崩溃时可能丢失最近已提交的事务——而「记录可能缺失」正是这个工具要尽量避免的；`FULL` 保留更强的持久性承诺。
 3. **WAL 需要额外维护**。WAL 的 `-wal` 文件需要 checkpoint 与大小限制，否则足迹明显变大（上面的 4.98 → 8.90 MB 就包含未 checkpoint 的 WAL）；不引入这些维护就没有体积上的优势。
 4. **并发优势用不上**。数据库访问集中在单个 storage worker 里串行执行，WAL 的读写并发没有对应场景。
+
+## 当前存储行为
+
+初始化和迁移时 SQLite `busy_timeout` 为 5000 ms；初始化成功后设为 0，运行时遇到其他进程写锁会立即报错，避免长时间阻塞存储 worker。
+
+指定 pi 来源时，来源过滤条件直接下推至 SQLite 查询；费用汇总指纹按来源 ID 稳定排序。费用回填的读取与写入处于同一事务，普通列表读取不获取写锁。分批计算费用汇总时，请求新增、完成或费用快照变化会推进版本并丢弃计算中的旧结果。
+
+关闭存储从调用时立即拒绝后续操作，并先排空此前已接受的操作；即使 worker 尚未初始化完成也遵循同一顺序。事务出错时尝试回滚，即使 SQLite 已自动回滚也保留原始错误。
 
 ## 数据库升级备份
 

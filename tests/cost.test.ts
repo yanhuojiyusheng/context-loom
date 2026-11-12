@@ -37,6 +37,10 @@ test('DeepSeek price period respects Beijing time and unknown holidays', () => {
   assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z'), 'peak');
   assert.equal(deepSeekPeriod('2026-10-01T02:00:00Z'), 'off-peak');
   assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z'), 'unknown');
+  assert.equal(deepSeekPeriod('2027-11-01T00:59:59Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-10-31T02:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z', false), 'peak');
+  assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z', true), 'off-peak');
   assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z', false), 'peak');
   assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z', true), 'off-peak');
   assert.equal(deepSeekPeriod('2026-11-01T02:00:00Z'), 'off-peak');

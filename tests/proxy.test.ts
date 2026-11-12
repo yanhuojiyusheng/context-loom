@@ -82,6 +82,27 @@ async function latestRecord(base: string): Promise<RecordDetail> {
   throw new Error('no record was saved');
 }
 
+test('proxy accepts the 32 MiB boundary for parsing and rejects larger requests with 413', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-request-limit-'));
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  const endpoint = `${base}/proxy/${encodeURIComponent('http://127.0.0.1:1/v1')}/chat/completions`;
+  try {
+    const bytes = Buffer.alloc(32 * 1024 * 1024 + 1, 0x20);
+    const atLimit = await fetch(endpoint, { method: 'POST', body: bytes.subarray(0, -1) });
+    assert.equal(atLimit.status, 400);
+    await atLimit.arrayBuffer();
+    const overLimit = await fetch(endpoint, { method: 'POST', body: bytes });
+    assert.equal(overLimit.status, 413);
+    await overLimit.arrayBuffer();
+    assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+  } finally {
+    await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a stalled proxy request body receives 408 and releases the connection', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
   const loom = createLoomServer({ dataDir: dir, requestBodyTimeoutMs: 30 });
