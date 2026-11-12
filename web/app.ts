@@ -807,6 +807,7 @@ function block(
       body.replaceChildren(load);
     } else if (!raw && /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
       const preview = node('img', undefined, 'image-preview');
+      preview.setAttribute('referrerpolicy', 'no-referrer');
       preview.setAttribute('src', src);
       preview.setAttribute('alt', '图片');
       preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));

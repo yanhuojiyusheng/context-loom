@@ -447,6 +447,7 @@ test('image blocks preview image data and URLs and toggle their original content
     const image = descendants(body).find((item) => item.tagName === 'img');
     assert(image);
     assert.equal(image.attributes.src, url);
+    assert.equal(image.attributes.referrerpolicy, 'no-referrer');
     for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
     assert.equal(body.text(), JSON.stringify(parts[index], null, 2));
     for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
