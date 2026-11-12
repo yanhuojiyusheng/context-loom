@@ -2139,6 +2139,19 @@ function resetChart(view: ChartPage): void {
   buttons[0].listeners.click();
 }
 
+test('interactive chart controls have accessible roles and labels', async () => {
+  const view = await denseChartPage(denseChartRecords(3));
+  const graph = chart(view);
+  assert.equal(graph.attributes.role, 'group');
+  const point = graph.children.find((item) => item.dataset.id === 'zoom-1');
+  assert.equal(point?.attributes.role, 'button');
+  assert.match(point?.attributes['aria-label'] ?? '', /输入/);
+  assert.equal(point?.attributes['aria-pressed'], 'false');
+  point?.listeners.click?.();
+  await tick();
+  assert.equal(point?.attributes['aria-pressed'], 'true');
+});
+
 test('requests without measured usage remain selectable from the chart controls', async () => {
   const records = denseChartRecords(3).map((item) => ({ ...item, usage: null }));
   const view = await denseChartPage(records);

@@ -1749,7 +1749,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   const barWidth = Math.min(32, slot * 0.7);
   const chart = svg('svg');
   chart.setAttribute('viewBox', `0 0 ${width} 240`);
-  chart.setAttribute('role', 'img');
+  chart.setAttribute('role', 'group');
   chart.setAttribute(
     'aria-label',
     `按 UTC 日期与模型统计${modelChartMetric === 'tokens' ? ' token' : '估算费用'}`,
@@ -2232,6 +2232,7 @@ function refreshChartDots() {
       `chart-dot${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
     );
     element.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
+    if (!item.history) element.setAttribute('aria-pressed', String(item.id === selected));
   }
 }
 function renderChart(retry = true) {
@@ -2338,7 +2339,7 @@ function renderMetricChart(
   const chart = svg('svg');
   chart.setAttribute('class', 'chart');
   chart.setAttribute('viewBox', `0 0 ${width} ${chartBox.height}`);
-  chart.setAttribute('role', 'img');
+  chart.setAttribute('role', 'group');
   chart.setAttribute('aria-label', `${title}，共 ${items.length} 次请求`);
   // An invisible background makes empty plot areas draggable as well as the lines and dots.
   const hit = svg('rect');
@@ -2521,6 +2522,11 @@ function renderMetricChart(
         : '';
     title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
     dot.append(title);
+    if (!point.item.history) {
+      dot.setAttribute('role', 'button');
+      dot.setAttribute('aria-label', title.textContent);
+      dot.setAttribute('aria-pressed', String(point.item.id === selected));
+    }
     chartDots.push({ element: dot, item: point.item, dip });
     if (!point.item.history) {
       dot.addEventListener('click', () => {
