@@ -28,6 +28,7 @@ type RecordDetail = {
   sessionName?: string | null;
   firstUser?: string | null;
   sessionId?: string;
+  piRequest?: string | null;
   status?: number;
   request?: unknown;
   tokens: {
@@ -99,6 +100,48 @@ test('proxy accepts the 32 MiB boundary for parsing and rejects larger requests 
     assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
   } finally {
     await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a 413 response does not consume the pending original request for a valid retry', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-413-'));
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.end('{"choices":[]}');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  const proxy = `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`;
+  const sessionId = 'payload-retry';
+  const payload = { model: 'test', messages: [{ role: 'user', content: '超限后重试' }] };
+  try {
+    const saved = await fetch(`${base}/api/pi/payload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, payload }),
+    });
+    assert.equal(saved.status, 200);
+    const { key } = (await saved.json()) as { key: string };
+    const headers = { 'content-type': 'application/json', 'x-loom-session': sessionId };
+    const oversized = await fetch(proxy, {
+      method: 'POST',
+      headers,
+      body: Buffer.alloc(32 * 1024 * 1024 + 1, 0x20),
+    });
+    assert.equal(oversized.status, 413);
+    await oversized.arrayBuffer();
+    assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+    const retry = await fetch(proxy, { method: 'POST', headers, body: JSON.stringify(payload) });
+    assert.equal(retry.status, 200);
+    await retry.arrayBuffer();
+    const [record] = await waitForRecords(base, 1);
+    assert.equal(record?.piRequest, key);
+  } finally {
+    await close(loom);
+    await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
 });
