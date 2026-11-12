@@ -23,7 +23,9 @@ test('pi estimation uses the concrete response model and rejects incomplete usag
 
 test('DeepSeek snapshots preserve discounted prices and do not guess holidays', () => {
   const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
-  assert.equal(makeCostSnapshot('deepseek-flash', '2027-11-01T01:00:00Z', usage), null);
+  assert.equal(makeCostSnapshot('deepseek-flash', '2027-11-01T01:00:00Z', usage)?.amount, 0.3);
+  assert.equal(makeCostSnapshot('deepseek-flash', '2027-02-08T01:00:00Z', usage)?.amount, 0.15);
+  assert.equal(makeCostSnapshot('deepseek-flash', '2028-11-01T01:00:00Z', usage), null);
   const peak = makeCostSnapshot('deepseek-flash', '2026-11-02T01:00:00Z', usage, false);
   const off = makeCostSnapshot('deepseek-flash', '2026-11-01T01:00:00Z', usage);
   assert.equal(peak?.amount, 0.3);
@@ -36,7 +38,14 @@ test('DeepSeek price period respects Beijing time and unknown holidays', () => {
   assert.equal(deepSeekPeriod('2026-11-02T00:59:59Z'), 'off-peak');
   assert.equal(deepSeekPeriod('2026-11-02T01:00:00Z'), 'peak');
   assert.equal(deepSeekPeriod('2026-10-01T02:00:00Z'), 'off-peak');
-  assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z'), 'unknown');
+  assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z'), 'peak');
+  assert.equal(deepSeekPeriod('2027-02-05T01:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-02-15T01:00:00Z'), 'peak');
+  assert.equal(deepSeekPeriod('2027-06-09T01:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-09-15T01:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-10-07T01:00:00Z'), 'off-peak');
+  assert.equal(deepSeekPeriod('2027-10-08T01:00:00Z'), 'peak');
+  assert.equal(deepSeekPeriod('2028-11-01T01:00:00Z'), 'unknown');
   assert.equal(deepSeekPeriod('2027-11-01T00:59:59Z'), 'off-peak');
   assert.equal(deepSeekPeriod('2027-10-31T02:00:00Z'), 'off-peak');
   assert.equal(deepSeekPeriod('2027-11-01T01:00:00Z', false), 'peak');

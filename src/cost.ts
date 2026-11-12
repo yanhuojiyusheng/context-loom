@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-v1:lookup-v5:reconcile-v1:clone-v2`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -101,6 +101,16 @@ const holidays2026 = [
   ['09-25', '09-27'],
   ['10-01', '10-07'],
 ];
+// 2027 年放假安排：https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm
+const holidays2027 = [
+  ['01-01', '01-03'],
+  ['02-05', '02-13'],
+  ['04-03', '04-05'],
+  ['05-01', '05-05'],
+  ['06-09', '06-09'],
+  ['09-15', '09-15'],
+  ['10-01', '10-07'],
+];
 export function deepSeekPeriod(timestamp: string, holiday?: boolean): PeakStatus {
   const ms = Date.parse(timestamp);
   if (!Number.isFinite(ms)) return 'unknown';
@@ -109,9 +119,15 @@ export function deepSeekPeriod(timestamp: string, holiday?: boolean): PeakStatus
   const hour = local.getUTCHours();
   if (day === 0 || day === 6 || !((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18)))
     return 'off-peak';
-  if (holiday === undefined && local.getUTCFullYear() === 2026) {
+  const holidays =
+    local.getUTCFullYear() === 2026
+      ? holidays2026
+      : local.getUTCFullYear() === 2027
+        ? holidays2027
+        : undefined;
+  if (holiday === undefined && holidays) {
     const date = local.toISOString().slice(5, 10);
-    holiday = holidays2026.some(
+    holiday = holidays.some(
       ([start, end]) => start !== undefined && end !== undefined && date >= start && date <= end,
     );
   }
@@ -163,7 +179,7 @@ export function makeCostSnapshot(
         timestamp,
         priceVersion:
           price.provider === 'deepseek'
-            ? `${price.version}:deepseek-calendar-2026-v1`
+            ? `${price.version}:deepseek-calendar-2026-2027-v2`
             : price.version,
         rates,
         amount,

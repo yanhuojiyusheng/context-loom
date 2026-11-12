@@ -6,7 +6,48 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { costCacheVersion } from '../src/cost.ts';
 import { Storage } from '../src/storage.ts';
+
+test('a previously unavailable 2027 DeepSeek cost is recomputed after the calendar update', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({ id: 'r2027', sessionId: 's', createdAt: '2027-11-01T01:00:00Z', request: {} });
+    storage.complete('r2027', {
+      status: 'complete',
+      response: {
+        model: 'deepseek-flash',
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      },
+      rawResponse: '',
+    });
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const oldVersion = costCacheVersion.replace(
+      'deepseek-calendar-2026-2027-v2',
+      'deepseek-calendar-2026-v1',
+    );
+    assert.notEqual(oldVersion, costCacheVersion);
+    db.prepare('INSERT INTO request_cost_unavailable (record_id, version) VALUES (?, ?)').run(
+      'r2027',
+      oldVersion,
+    );
+    const totals = storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.covered, 0),
+      1,
+    );
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.amount, 0),
+      0.3,
+    );
+  } finally {
+    storage.close();
+  }
+});
 
 test('home sorting can use an assistant-only index for history timestamps', () => {
   const storage = new Storage(':memory:');
