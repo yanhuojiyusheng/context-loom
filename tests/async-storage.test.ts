@@ -69,6 +69,16 @@ test('an interactive detail read overtakes queued history batches while live wri
   const order: string[] = [];
   try {
     await store.waitUntilReady();
+    // Hold the first dispatched job until both higher-priority jobs are queued. A dispatched
+    // worker job cannot be preempted, and relying on its duration makes this test race.
+    const worker = (store as unknown as { worker: { postMessage: (message: unknown) => void } })
+      .worker;
+    const post = worker.postMessage.bind(worker);
+    let firstJob: unknown;
+    worker.postMessage = (message) => {
+      worker.postMessage = post;
+      firstJob = message;
+    };
     const history = Array.from({ length: 12 }, (_, index) =>
       store
         .setPiSyncState({ phase: 'importing', completed: index, failed: 0, error: null })
@@ -76,7 +86,7 @@ test('an interactive detail read overtakes queued history batches while live wri
           order.push(`history-${index}`);
         }),
     );
-    await new Promise((resolve) => setImmediate(resolve));
+    await Promise.resolve();
     const detail = store.listPiSourceRefs().then((refs) => {
       order.push('detail');
       return refs;
@@ -91,6 +101,9 @@ test('an interactive detail read overtakes queued history batches while live wri
       .then(() => {
         order.push('create');
       });
+    await Promise.resolve();
+    assert.ok(firstJob);
+    post(firstJob);
     await Promise.all([...history, detail, live]);
     assert.deepEqual(await detail, []);
     assert.ok(order.indexOf('detail') < order.indexOf('history-1'), order.join(', '));
