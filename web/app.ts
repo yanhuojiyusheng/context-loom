@@ -2310,9 +2310,8 @@ function renderMetricChart(
   const innerWidth = Math.max(1, width - chartBox.left - chartBox.right);
   const innerHeight = chartBox.height - chartBox.top - chartBox.bottom;
   const count = Math.min(items.length, Math.max(2, chartWindowCount ?? items.length));
-  if (count === items.length) chartWindowCount = undefined;
-  chartWindowStart = Math.max(0, Math.min(chartWindowStart, items.length - count));
-  const start = chartWindowStart;
+  // A transiently shorter list must not erase the user's chosen window.
+  const start = Math.max(0, Math.min(chartWindowStart, items.length - count));
   const end = start + count - 1;
   const x = (index: number) =>
     chartBox.left + (count === 1 ? innerWidth / 2 : ((index - start) / (count - 1)) * innerWidth);
@@ -2589,7 +2588,7 @@ function renderMetricChart(
     document.addEventListener('mousemove', move);
     document.addEventListener('mouseup', finish);
   });
-  if (count < items.length) {
+  if (chartWindowCount !== undefined) {
     const status = node('div', undefined, 'chart-status');
     status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`));
     if (metric === 'cache') {

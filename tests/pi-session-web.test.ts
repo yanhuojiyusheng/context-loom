@@ -2454,6 +2454,21 @@ test('dragging a dense chart zooms the selection and keeps double click working'
   assert.equal(chartButtons(view).length, 0);
 });
 
+test('a temporarily shorter list does not discard the zoomed range', async () => {
+  const records = denseChartRecords(256);
+  const view = await denseChartPage(records);
+  dragChart(view, 96, 159, 256);
+  dragChart(view, 30, 10, 64);
+  assert.match(view.el('cache-chart').text(), /107.*127/);
+  view.setRecords(records.slice(0, 21));
+  await view.poll();
+  assert.equal(chartButtons(view).length, 1, 'reset remains available while the list is short');
+  view.setRecords(records);
+  await view.poll();
+  assert.match(view.el('cache-chart').text(), /107.*127/);
+  assert.equal(dots(chart(view)), 21);
+});
+
 test('short and full-width drags do not interfere with chart clicks', async () => {
   const view = await denseChartPage(denseChartRecords(256));
   const original = chart(view);
