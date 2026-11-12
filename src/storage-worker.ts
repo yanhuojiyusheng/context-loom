@@ -125,9 +125,6 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'sessionCostPreparation':
         result = storage.sessionCostPreparation();
         break;
-      case 'prepareSessionCostSource':
-        result = storage.prepareSessionCostSource(args[0] as string, args[1] as boolean);
-        break;
       case 'prepareSessionCostBatch':
         result = storage.prepareSessionCostBatch(
           args[0] as string,
@@ -138,17 +135,11 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'cancelCostBatch':
         storage.cancelCostBatch(args[0] as string);
         break;
-      case 'listPreparedSessionCostTotals':
-        result = storage.listPreparedSessionCostTotals();
-        break;
       case 'nextTotalsBatch':
         result = storage.nextTotalsBatch(args[0] as string);
         break;
       case 'cancelTotalsBatch':
         storage.cancelTotalsBatch(args[0] as string);
-        break;
-      case 'listSessionCostTotals':
-        result = storage.listSessionCostTotals();
         break;
       case 'listPiEntryPreview':
         result = storage.listPiEntryPreview(...(args as Parameters<Storage['listPiEntryPreview']>));
