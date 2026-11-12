@@ -518,6 +518,7 @@ export class Storage {
       const insert = this.db.prepare('INSERT INTO refs (record_id, unit_id) VALUES (?, ?)');
       for (const id of refs) insert.run(input.id, id);
     });
+    this.overviewRevision++;
   }
 
   complete(id: string, completion: Completion): void {
@@ -550,6 +551,7 @@ export class Storage {
           .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
           .run(id, JSON.stringify(cost));
     });
+    this.overviewRevision++;
   }
 
   private summary(row: Row) {
@@ -568,7 +570,7 @@ export class Storage {
 
   /** Atomically keep the first successful estimate, even after price catalog updates. */
   saveRequestCost(id: string, snapshot: CostSnapshot): CostSnapshot {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       this.db
         .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
         .run(id, JSON.stringify(snapshot));
@@ -576,6 +578,8 @@ export class Storage {
       if (!row) throw new Error('Failed to save request cost');
       return JSON.parse(String(row.snapshot)) as CostSnapshot;
     });
+    this.overviewRevision++;
+    return result;
   }
 
   /** The content hash distinguishes entries rewritten with the same pi entry ID. */
@@ -585,7 +589,7 @@ export class Storage {
     contentHash: string,
     snapshot: CostSnapshot,
   ): CostSnapshot {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       this.db
         .prepare(
           'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
@@ -601,6 +605,8 @@ export class Storage {
       if (!row) throw new Error('Failed to save pi cost');
       return JSON.parse(String(row.snapshot)) as CostSnapshot;
     });
+    this.overviewRevision++;
+    return result;
   }
 
   list(sessionIds?: string[], persist = false) {
@@ -1957,8 +1963,8 @@ export class Storage {
     });
   }
 
-  private clearOverviewSnapshot(): void {
-    this.overviewRevision++;
+  private clearOverviewSnapshot(invalidate = true): void {
+    if (invalidate) this.overviewRevision++;
     this.db
       .prepare(
         "DELETE FROM session_cost_totals WHERE scope IN ('overview:snapshot', 'clones:global')",
@@ -2060,7 +2066,7 @@ export class Storage {
         batch.sources === JSON.stringify(this.sessionCostSources())
           ? step.value
           : null;
-      if (batch.revision !== this.overviewRevision) this.clearOverviewSnapshot();
+      if (batch.revision !== this.overviewRevision) this.clearOverviewSnapshot(false);
       if (result) this.saveOverviewSnapshot(result);
       return { done: true, result };
     } catch (error) {

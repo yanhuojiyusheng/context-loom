@@ -9,7 +9,7 @@ node scripts/storage-benchmark.ts --target raw --size 8MiB
 ```
 
 - 两种配置各跑 2 次，使用同一份确定性合成数据：536 条请求（高复用会话 + 独立会话各半），每条请求约 1 KiB 消息、1 KiB 响应与 1 KiB 原始响应。
-- 测的是 `Storage.create()` + `Storage.complete()` 两个事务的**同步**耗时（服务里它们经写队列在 worker 中串行执行）。关闭存储从调用时立即拒绝后续操作，并先排空此前已接受的操作；即使 worker 尚未初始化完成也遵循同一顺序。事务出错时尝试回滚，即使 SQLite 已自动回滚也保留原始错误。
+- 测的是 `Storage.create()` + `Storage.complete()` 两个事务的**同步**耗时（服务里它们经写队列在 worker 中串行执行）。关闭存储从调用时立即拒绝后续操作，并先排空此前已接受的操作；即使 worker 尚未初始化完成也遵循同一顺序。事务出错时尝试回滚，即使 SQLite 已自动回滚也保留原始错误。分批计算费用汇总时，请求新增、完成或费用快照变化会推进版本并丢弃计算中的旧结果。
 - 机器：WSL2 / Linux x64，Intel Core Ultra 7 255H，Node v24.20.0。
 - 对比配置为在构造函数里追加 `PRAGMA journal_mode = WAL` 与 `PRAGMA synchronous = NORMAL`，其余代码不变；测完已还原。
 

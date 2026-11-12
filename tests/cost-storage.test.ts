@@ -93,6 +93,38 @@ test('batched cost preparation discards a source changed between batches', () =>
   }
 });
 
+test('batched overview discards captured requests changed between its steps', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({ id: 'first', sessionId: 's', createdAt: '2026-01-01', request: {} });
+    let step = storage.nextTotalsBatch('create');
+    assert.equal(step.done, false);
+    storage.create({ id: 'second', sessionId: 's', createdAt: '2026-01-02', request: {} });
+    while (!step.done) step = storage.nextTotalsBatch('create');
+    assert.equal(step.result, null);
+    step = storage.nextTotalsBatch('complete');
+    assert.equal(step.done, false);
+    storage.complete('first', { status: 'complete', response: {}, rawResponse: '', summary: {} });
+    while (!step.done) step = storage.nextTotalsBatch('complete');
+    assert.equal(step.result, null);
+    step = storage.nextTotalsBatch('cost');
+    assert.equal(step.done, false);
+    storage.saveRequestCost('first', {
+      model: 'model',
+      provider: 'provider',
+      timestamp: '2026-01-01',
+      priceVersion: 'v1',
+      rates: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+      amount: 1,
+      period: 'peak',
+    });
+    while (!step.done) step = storage.nextTotalsBatch('cost');
+    assert.equal(step.result, null);
+  } finally {
+    storage.close();
+  }
+});
+
 test('unknown captured costs are cached per price version and never treated as zero', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-unknown-cost-'));
   const path = join(dir, 'db.sqlite');
