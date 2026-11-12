@@ -115,11 +115,17 @@ test('an over-limit root fails without marking earlier sources missing and recov
     await writeFile(second, header('b') + entry('b'));
     await sync.scan();
     assert.equal((await store.getPiSyncState())?.phase, 'failed');
-    assert.equal((await store.listPiSources())[0]?.status, 'available');
+    assert.equal(
+      (await store.listPiSources()).find((source) => source.sessionId === 'a')?.status,
+      'available',
+    );
     await rm(second);
     await sync.scan();
     assert.equal((await store.getPiSyncState())?.phase, 'idle');
-    assert.equal((await store.listPiSources())[0]?.status, 'available');
+    assert.equal(
+      (await store.listPiSources()).find((source) => source.sessionId === 'a')?.status,
+      'available',
+    );
   } finally {
     await sync.stop();
     await store.close();
