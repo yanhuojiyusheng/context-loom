@@ -350,6 +350,12 @@ test('clone history is counted once in overall cost', () => {
     );
     assert.deepEqual(storage.listSessionCostTotals(), totals);
     assert.deepEqual(storage.sessionCostPreparation(), []);
+    // 模拟 SQLite 改变未排序查询的行顺序：来源集合不变时仍应命中汇总缓存。
+    const { db } = storage as unknown as { db: DatabaseSync };
+    db.exec('PRAGMA reverse_unordered_selects = ON');
+    assert.deepEqual(storage.sessionCostPreparation(), []);
+    assert.deepEqual(storage.listPreparedSessionCostTotals(), totals);
+    db.exec('PRAGMA reverse_unordered_selects = OFF');
     assert.equal(
       totals.reduce((sum, item) => sum + ('inputTokens' in item ? Number(item.inputTokens) : 0), 0),
       1_000_000,
