@@ -1295,6 +1295,37 @@ test('following a new request retains the open state of existing content', async
   assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, false);
 });
 
+test('history refresh keeps expansion with the same rounds when a round is inserted', async () => {
+  const view = await page('?session=session', []);
+  const first = { role: 'user', content: '第一轮' };
+  const second = { role: 'user', content: '第二轮' };
+  view.setProjection({ ...detail, projection: { messages: [first, second], diagnostics: [] } });
+  await view.poll();
+  await tick();
+  let rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 2);
+  const oldFirst = rounds[0];
+  const oldSecond = rounds[1];
+  assert(oldFirst && oldSecond);
+  oldFirst.open = true;
+  oldFirst.listeners.toggle?.();
+  oldSecond.open = false;
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [{ role: 'user', content: '新增轮次' }, first, second],
+      diagnostics: [],
+    },
+  });
+  await view.poll();
+  await tick();
+  rounds = view.el('content').querySelectorAll('.block-round');
+  assert.equal(rounds.length, 3);
+  assert.equal(rounds[0]?.open, false);
+  assert.equal(rounds[1]?.open, true);
+  assert.equal(rounds[2]?.open, false);
+});
+
 test('double clicking blank space in a round collapses it', async () => {
   const view = await page('?session=session');
   const round = view.el('content').querySelectorAll('.block-round')[0];

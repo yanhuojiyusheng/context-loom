@@ -1042,7 +1042,10 @@ function groupBlock(
 // 跳转前要知道目标在哪一组：折叠组按标题里的轮次信息回答，命中后再展开并建内容。
 const groupCovers = new WeakMap<HTMLElement, (key: string) => boolean>();
 const groupPopulate = new WeakMap<HTMLElement, () => void>();
+const groupStateKeys = new WeakMap<HTMLElement, string>();
 function groupKeyOf(box: HTMLElement): string | undefined {
+  const stable = groupStateKeys.get(box);
+  if (stable !== undefined) return stable;
   const badge = box.children[0]?.children[1]?.textContent;
   return badge === undefined ? undefined : `${box.className}|${badge}`;
 }
@@ -3124,7 +3127,7 @@ function piGroup(
   sourceIds?: (string | undefined)[],
 ) {
   // 轮次标题也带估算值，与请求视图的轮次块一致；没有估算时传 undefined，不会印出 0。
-  return groupBlock(
+  const group = groupBlock(
     boxClass,
     badgeClass,
     label,
@@ -3142,6 +3145,13 @@ function piGroup(
     messageTokens(indexes),
     (key) => indexes.some((index) => String(index) === key || sourceIds?.[index] === key),
   );
+  const first = indexes[0];
+  if (first !== undefined)
+    groupStateKeys.set(
+      group,
+      `${boxClass}|${sourceIds?.[first] ?? JSON.stringify(messages[first])}`,
+    );
+  return group;
 }
 // 已渲染输入的指纹。轮询每 2 秒调用一次 renderPiHistory，输入没变就直接返回：既不再下载
 // 整份历史，也不推进版本号（推进版本号会打断正在进行的图表跳转）。
@@ -3537,30 +3547,31 @@ async function renderPiHistory() {
   if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
   if (projection?.path?.length)
     build.append(dump('原始历史条目（含未知类型）', projection.path, true));
-  // 重建时沿用当前展开的块：数据只是追加了新消息，用户正读的那一轮不应该自己合上。
-  // 组按标题（「第 N 轮」「系统指令」）对位：投影整个换掉时，序号对不上也不会把展开状态和
-  // 内容错配到别的轮上，更不会因此把折叠的旧轮次全部构造出来。
+  // Match each round by its first source entry (or first message for older projections),
+  // then restore nested blocks within that round instead of indexing the whole page.
   const previous = Array.from(content.querySelectorAll<HTMLDetailsElement>('details'));
-  const previousGroups = new Map<string, boolean>();
+  const previousGroups = new Map<string, HTMLDetailsElement>();
   for (const item of previous) {
     if (!groupPopulate.has(item)) continue;
     const key = groupKeyOf(item);
-    if (key !== undefined) previousGroups.set(key, item.open);
+    if (key !== undefined) previousGroups.set(key, item);
   }
   const fresh = Array.from(build.querySelectorAll<HTMLDetailsElement>('details'));
-  fresh.forEach((item, index) => {
-    if (groupPopulate.has(item)) {
-      const key = groupKeyOf(item);
-      const wasOpen = key === undefined ? undefined : previousGroups.get(key);
-      if (wasOpen === undefined) return;
-      item.open = wasOpen;
-      if (wasOpen) groupPopulate.get(item)?.();
-      return;
-    }
-    const before = previous[index];
-    if (before === undefined || before.className !== item.className) return;
+  for (const item of fresh) {
+    if (!groupPopulate.has(item)) continue;
+    const key = groupKeyOf(item);
+    const before = key === undefined ? undefined : previousGroups.get(key);
+    if (!before) continue;
     item.open = before.open;
-  });
+    if (!before.open) continue;
+    groupPopulate.get(item)?.();
+    const oldBlocks = Array.from(before.querySelectorAll<HTMLDetailsElement>('details'));
+    const newBlocks = Array.from(item.querySelectorAll<HTMLDetailsElement>('details'));
+    newBlocks.forEach((block, index) => {
+      const old = oldBlocks[index];
+      if (old?.className === block.className) block.open = old.open;
+    });
+  }
   const generation = ++appendGeneration;
   const roundsToAppend = Array.from(context.children, (item) => item as HTMLElement);
   context.replaceChildren();
