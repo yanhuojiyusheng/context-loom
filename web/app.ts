@@ -1965,16 +1965,20 @@ function renderOverview(
     );
   const grid = node('div', undefined, 'overview-grid');
   const cloneTotals = home ? (homeCostTotals ?? []) : null;
+  const totalsUnavailable = home && homeCostTotals === null;
+  const unavailableLabel = homeCostError ? '汇总读取失败' : '正在加载汇总…';
   const metric = (label: string, value: string, count: number) => {
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', label, 'overview-label'),
-      node('strong', value, 'overview-value'),
+      node('strong', totalsUnavailable ? '未知' : value, 'overview-value'),
       node(
         'small',
-        cloneTotals
-          ? `${count}/${cloneTotals.reduce((total, item) => total + item.count, 0)} 条记录有数据`
-          : `${count}/${items.length} 条记录有数据`,
+        totalsUnavailable
+          ? unavailableLabel
+          : cloneTotals
+            ? `${count}/${cloneTotals.reduce((total, item) => total + item.count, 0)} 条记录有数据`
+            : `${count}/${items.length} 条记录有数据`,
         'overview-coverage',
       ),
     );
@@ -2090,7 +2094,11 @@ function renderOverview(
         covered ? (total > 0 && total < 0.0001 ? '<$0.0001' : `$${total.toFixed(4)}`) : '未知',
         'overview-value',
       ),
-      node('small', `${covered}/${count} 条记录有费用`, 'overview-coverage'),
+      node(
+        'small',
+        totalsUnavailable ? unavailableLabel : `${covered}/${count} 条记录有费用`,
+        'overview-coverage',
+      ),
     );
     grid.append(card);
   }

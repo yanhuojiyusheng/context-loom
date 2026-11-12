@@ -167,6 +167,7 @@ async function page(
   initialSessions: (typeof piSource)[] = [piSource],
   initialResponses: Record<string, unknown> = {},
   animationFrames?: (() => void)[],
+  costResponse?: Promise<Response>,
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -282,7 +283,7 @@ async function page(
       const method = options?.method ?? 'GET';
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
       if (options?.signal) signals.set(path, options.signal);
-      if (path === '/api/cost-totals') return Response.json(costTotals);
+      if (path === '/api/cost-totals') return costResponse ?? Response.json(costTotals);
       if (path === '/api/requests' || path.startsWith('/api/requests?session='))
         return Response.json(
           records.filter(
@@ -2138,6 +2139,28 @@ function resetChart(view: ChartPage): void {
   assert(buttons[0]?.listeners.click);
   buttons[0].listeners.click();
 }
+
+test('the home overview does not report zero coverage before totals load', async () => {
+  const pending = Promise.withResolvers<Response>();
+  const view = await page('', [], undefined, [], {}, undefined, pending.promise);
+  const overview = view.el('home-overview');
+  assert.match(overview.text(), /正在加载/);
+  assert.doesNotMatch(overview.text(), /0\/0 条记录有(?:数据|费用)/);
+  pending.resolve(
+    Response.json([{ amount: 1, covered: 1, count: 1, inputTokens: 20, inputCount: 1 }]),
+  );
+  await tick();
+  assert.match(overview.text(), /1\/1 条记录有费用/);
+});
+
+test('the home overview shows a failed totals load without reporting zero coverage', async () => {
+  const pending = Promise.withResolvers<Response>();
+  const view = await page('', [], undefined, [], {}, undefined, pending.promise);
+  pending.resolve(new Response(null, { status: 500 }));
+  await tick();
+  assert.match(view.el('home-overview').text(), /汇总读取失败/);
+  assert.doesNotMatch(view.el('home-overview').text(), /0\/0 条记录有(?:数据|费用)/);
+});
 
 test('interactive chart controls have accessible roles and labels', async () => {
   const view = await denseChartPage(denseChartRecords(3));
