@@ -5,6 +5,21 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 
+test('close before initialization rejects later operations but drains earlier ones', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-closing-'));
+  const store = new AsyncStorage(join(dir, 'loom.sqlite'));
+  try {
+    const before = store.setPiSyncState({ phase: 'idle', completed: 1, failed: 0, error: null });
+    const closing = store.close();
+    await assert.rejects(store.getPiSyncState(), /Storage is closing/);
+    await before;
+    await closing;
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('live request writes overtake queued history operations and close drains them', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-storage-priority-'));
   const store = new AsyncStorage(join(dir, 'loom.sqlite'));

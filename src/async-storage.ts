@@ -87,10 +87,9 @@ export class AsyncStorage {
     args: unknown[],
     priority: StoragePriority = 'background',
   ): Promise<T> {
+    if (this.closing && method !== 'close') throw new Error('Storage is closing');
     await this.ready;
     if (this.failure) throw this.failure;
-    if (this.closing) throw new Error('Storage is closing');
-    if (method === 'close') this.closing = true;
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
@@ -349,6 +348,7 @@ export class AsyncStorage {
     return this.call('getPiSyncState', args);
   }
   close(): Promise<void> {
+    this.closing = true;
     this.closed ??= (async () => {
       try {
         await this.ready.catch(() => {});
