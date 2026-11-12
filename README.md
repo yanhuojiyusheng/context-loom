@@ -29,7 +29,7 @@ loom restart  # 先停再起，打印被停掉的 pid 和新进程的 pid
 loom serve    # 前台跑服务，便于看日志
 ```
 
-`loom backup <file>` 在服务停止时用 `VACUUM INTO` 复制整个数据库，目标文件必须尚不存在；完成后以只读方式跑 `PRAGMA integrity_check` 并打印 schema 版本，失败时删除半成品。`loom prune --before <ISO 日期> --confirm` 或 `loom prune --keep <n> --confirm` 删除已结束的记录：未完成（`in_progress`）记录、pi 历史来源和成本数据表都不会被动，删除后旧的全局成本快照会失效并在下次请求时重算。两条命令都要求服务已停止（先 `loom stop`），并持有数据目录锁；`prune` 没有 `--confirm` 时只报错、不删除。
+`loom backup <file>` 在服务停止时用 `VACUUM INTO` 复制整个数据库，目标文件必须尚不存在；先在同目录创建临时文件并以只读方式跑 `PRAGMA integrity_check`，通过后原子创建目标硬链接并打印 schema 版本，失败时只删除自己的临时文件，不覆盖或删除其他进程创建的目标。目标所在文件系统须支持硬链接。`loom prune --before <ISO 日期> --confirm` 或 `loom prune --keep <n> --confirm` 删除已结束的记录：未完成（`in_progress`）记录、pi 历史来源和成本数据表都不会被动，删除后旧的全局成本快照会失效并在下次请求时重算。两条命令都要求服务已停止（先 `loom stop`），并持有数据目录锁；`prune` 没有 `--confirm` 时只报错、不删除。
 
 `loom` 启动器保留 CLI 子进程的退出状态；子进程被信号终止时，启动器也以相同信号退出。
 

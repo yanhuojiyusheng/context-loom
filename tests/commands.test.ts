@@ -1,7 +1,7 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -433,6 +433,34 @@ test('prune --before removes only finished records older than the date', async (
     );
     storage.close();
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('backup failure does not remove a target created while checking the service', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-backup-race-'));
+  const target = join(dir, 'backup.sqlite');
+  const database = new Storage(join(dir, 'loom.sqlite'));
+  database.close();
+  const server = createServer((_req, res) => {
+    void writeFile(target, 'another process').then(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 123, dataDir: dir }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  try {
+    const result = await run(address.port, dir, 'backup', target);
+    assert.equal(result.code, 1);
+    assert.equal(await readFile(target, 'utf8'), 'another process');
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
     await rm(dir, { recursive: true, force: true });
   }
 });

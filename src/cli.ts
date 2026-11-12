@@ -1,4 +1,5 @@
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, linkSync, openSync, rmSync, statSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
@@ -98,20 +99,22 @@ async function backupCommand(options: ServiceOptions, args: string[]): Promise<v
   if (destination === resolve(options.dataDir, 'loom.sqlite'))
     throw new Error('Backup target is the live database');
   if (existsSync(destination)) throw new Error(`Backup target already exists: ${destination}`);
-  try {
-    await withOfflineStorage(options, (storage) => {
-      storage.backupTo(destination);
-      const check = verifyBackup(destination);
+  await withOfflineStorage(options, (storage) => {
+    const temporary = `${destination}.${randomUUID()}.tmp`;
+    closeSync(openSync(temporary, 'wx', 0o600));
+    try {
+      storage.backupTo(temporary);
+      const check = verifyBackup(temporary);
       if (check.integrity !== 'ok')
         throw new Error(`Backup integrity check failed: ${check.integrity}`);
+      linkSync(temporary, destination);
       console.log(
         `backup: ${destination} · ${statSync(destination).size} bytes · integrity ok · schema v${check.version}`,
       );
-    });
-  } catch (error) {
-    rmSync(destination, { force: true });
-    throw error;
-  }
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  });
 }
 
 async function pruneCommand(options: ServiceOptions, args: string[]): Promise<void> {
