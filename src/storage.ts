@@ -278,7 +278,7 @@ export class Storage {
           ON pi_entries(source_id, generation, timestamp DESC)
           WHERE type = 'message' AND json_extract(raw, '$.message.role') = 'assistant'`);
       });
-      this.db.exec('PRAGMA busy_timeout = 0');
+      this.db.exec('PRAGMA busy_timeout = 1000');
       if (!memory) chmodSync(path, 0o600);
     } catch (error) {
       this.db.close();

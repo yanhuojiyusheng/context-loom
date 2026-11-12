@@ -2,8 +2,46 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+
+test('a brief external write lock does not lose a queued record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-busy-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const other = new DatabaseSync(path);
+  try {
+    other.exec('BEGIN IMMEDIATE');
+    const pending = store.create({
+      id: 'locked',
+      createdAt: new Date().toISOString(),
+      request: {},
+      summary: {},
+    });
+    const state = await Promise.race([
+      pending.then(
+        () => 'completed',
+        () => 'failed',
+      ),
+      new Promise<string>((resolve) => setTimeout(() => resolve('waiting'), 100)),
+    ]);
+    assert.equal(state, 'waiting');
+    other.exec('COMMIT');
+    await pending;
+    assert.equal((await store.get('locked'))?.id, 'locked');
+  } finally {
+    try {
+      other.exec('ROLLBACK');
+    } catch {
+      /* already committed */
+    }
+    other.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('close before initialization rejects later operations but drains earlier ones', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-storage-closing-'));
