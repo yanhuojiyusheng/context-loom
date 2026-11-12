@@ -8,6 +8,44 @@ import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { Storage } from '../src/storage.ts';
 
+test('failed session hide preserves the completed overview snapshot', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const totals = storage.listSessionCostTotals();
+    assert.deepEqual(storage.lastSessionCostTotals(), totals);
+    const { db } = storage as unknown as { db: DatabaseSync };
+    db.exec(`CREATE TRIGGER fail_hide BEFORE INSERT ON pi_hidden
+      BEGIN SELECT RAISE(ABORT, 'hide failed'); END`);
+    assert.throws(() => storage.hidePiSession('session'), /hide failed/);
+    assert.deepEqual(storage.lastSessionCostTotals(), totals);
+    assert.deepEqual(storage.listHiddenPiSessions(), []);
+  } finally {
+    storage.close();
+  }
+});
+
+test('refused cleanup of an ambiguous source preserves the overview snapshot', () => {
+  const storage = new Storage(':memory:');
+  try {
+    for (const id of ['a', 'b']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'shared',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'missing',
+      });
+    }
+    const totals = storage.listSessionCostTotals();
+    assert.deepEqual(storage.lastSessionCostTotals(), totals);
+    assert.equal(storage.cleanupMissingPiSource('a', 'a', 0), false);
+    assert.deepEqual(storage.lastSessionCostTotals(), totals);
+  } finally {
+    storage.close();
+  }
+});
+
 test('persists the last completed overview across storage restarts', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-overview-snapshot-'));
   const path = join(dir, 'db.sqlite');

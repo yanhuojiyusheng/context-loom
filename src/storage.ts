@@ -2359,19 +2359,21 @@ export class Storage {
       )
         throw new Error('Invalid pi hide baseline');
     }
-    this.clearOverviewSnapshot();
-    this.db
-      .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity, baseline_hash) VALUES (?, ?, ?, ?, ?, ?)
+    this.transaction(() => {
+      this.clearOverviewSnapshot();
+      this.db
+        .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity, baseline_hash) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET source_id=excluded.source_id, generation=excluded.generation,
       baseline_offset=excluded.baseline_offset, baseline_identity=excluded.baseline_identity, baseline_hash=excluded.baseline_hash`)
-      .run(
-        sessionId,
-        baseline?.sourceId ?? null,
-        baseline?.generation ?? null,
-        baseline?.offset ?? null,
-        baseline?.identity ?? null,
-        baseline?.hash ?? null,
-      );
+        .run(
+          sessionId,
+          baseline?.sourceId ?? null,
+          baseline?.generation ?? null,
+          baseline?.offset ?? null,
+          baseline?.identity ?? null,
+          baseline?.hash ?? null,
+        );
+    });
   }
 
   listHiddenPiSessions() {
@@ -2439,7 +2441,6 @@ export class Storage {
       )
         return false;
       const sessionId = String(source.session_id);
-      this.clearOverviewSnapshot();
       if (
         Number(
           this.db
@@ -2454,6 +2455,7 @@ export class Storage {
           .get(sessionId)
       )
         throw new Error('Pi session has requests in progress');
+      this.clearOverviewSnapshot();
       const units = this.db
         .prepare(
           'SELECT DISTINCT refs.unit_id FROM refs JOIN records ON records.id = refs.record_id WHERE records.session_id = ?',
