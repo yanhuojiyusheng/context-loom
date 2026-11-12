@@ -9,6 +9,7 @@ import {
 import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { AsyncStorage } from './async-storage.ts';
 import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import {
@@ -1056,16 +1057,19 @@ export function createLoomServer({
       headers['accept-encoding'] = 'identity';
       let finished = false;
       let incoming: import('node:http').IncomingMessage | undefined;
-      const captured: Buffer[] = [];
+      const captured: string[] = [];
+      const decoder = new StringDecoder('utf8');
       let capturedBytes = 0;
       let truncated = false;
-      const capturedText = () => Buffer.concat(captured).toString('utf8');
+      let unsupportedEncoding = false;
       // `clientClosed` defers the "was the stream actually complete?" decision to the decoded
       // result so a hang-up after the terminal chunk is not recorded as an interruption.
       const finish = (error: string | null, clientClosed = false) => {
         if (finished) return;
         finished = true;
-        const raw = capturedText();
+        const raw = unsupportedEncoding ? '' : captured.join('') + decoder.end();
+        captured.length = 0;
+        if (unsupportedEncoding) error = 'Unsupported upstream content encoding';
         // Parsing up to 32 MiB of SSE belongs in the worker; only a worker failure falls back.
         const pending = details
           .decode(raw, payload.stream === true)
@@ -1136,6 +1140,8 @@ export function createLoomServer({
         (upstreamRes) => {
           incoming = upstreamRes;
           record.status = upstreamRes.statusCode ?? 502;
+          const encoding = upstreamRes.headers['content-encoding']?.trim().toLowerCase();
+          unsupportedEncoding = !!encoding && encoding !== 'identity';
           try {
             res.writeHead(record.status, headersWithoutHop(upstreamRes.headers));
           } catch {
@@ -1147,8 +1153,8 @@ export function createLoomServer({
           }
           upstreamRes.on('data', (chunk: Buffer) => {
             const remaining = LIMIT - capturedBytes;
-            if (remaining > 0) {
-              captured.push(chunk.subarray(0, remaining));
+            if (remaining > 0 && !unsupportedEncoding) {
+              captured.push(decoder.write(chunk.subarray(0, remaining)));
               capturedBytes += Math.min(remaining, chunk.length);
             }
             if (chunk.length > remaining) truncated = true;

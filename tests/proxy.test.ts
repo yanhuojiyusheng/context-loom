@@ -5,6 +5,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse, restoreReasoning } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
@@ -230,6 +231,69 @@ test('malformed upstream response headers produce a 502 and an incomplete record
     await new Promise<void>((resolve, reject) =>
       upstream.close((error) => (error ? reject(error) : resolve())),
     );
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a short upstream content-length response is marked incomplete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-short-response-'));
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-length': '100', 'content-type': 'application/json' });
+    res.end('{"choices":[]}', () => res.socket?.destroy());
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ messages: [] }),
+      },
+    );
+    await assert.rejects(response.text());
+    const record = await latestRecord(base);
+    assert.equal(record.response.complete, false);
+    assert.match(record.error ?? '', /interrupted/i);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('forwards a compressed upstream response but marks its undecoded capture incomplete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-encoded-'));
+  const compressed = gzipSync(
+    JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+    }),
+  );
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-encoding': 'gzip', 'content-length': compressed.length });
+    res.end(compressed);
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ messages: [] }),
+      },
+    );
+    assert.match(await response.text(), /hello/);
+    const record = await latestRecord(base);
+    assert.equal(record.response.complete, false);
+    assert.match(record.error ?? '', /encoding/i);
+  } finally {
+    await close(loom);
+    await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
 });
