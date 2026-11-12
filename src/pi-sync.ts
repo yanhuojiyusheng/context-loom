@@ -303,25 +303,32 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
   void (async () => {
     const dirs = [root];
     const paths: string[] = [];
-    for (let index = 0; index < dirs.length; index++) {
+    let limited = false;
+    scan: for (let index = 0; index < dirs.length; index++) {
       const dir = dirs[index];
       if (!dir) break;
       for await (const entry of await opendir(dir)) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) {
           if (entry.name === 'subagent-artifacts') continue;
-          if (dirs.length >= maxFiles) throw new Error('Directory limit');
+          if (dirs.length >= maxFiles) {
+            limited = true;
+            break scan;
+          }
           dirs.push(path);
         } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          if (paths.length >= maxFiles) throw new Error('File limit');
+          if (paths.length >= maxFiles) {
+            limited = true;
+            break scan;
+          }
           paths.push(path);
         }
       }
     }
-    return paths;
+    return { paths, limited };
   })().then(
-    (paths) => {
-      port.postMessage({ paths });
+    (result) => {
+      port.postMessage(result);
       port.close();
     },
     () => {
@@ -331,7 +338,11 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
   );
 }
 
-function discoverFiles(root: string, maxFiles: number, signal: AbortSignal): Promise<string[]> {
+function discoverFiles(
+  root: string,
+  maxFiles: number,
+  signal: AbortSignal,
+): Promise<{ paths: string[]; limited: boolean }> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new Error('Sync stopped'));
@@ -341,19 +352,20 @@ function discoverFiles(root: string, maxFiles: number, signal: AbortSignal): Pro
       workerData: { piSyncDiscovery: { root, maxFiles } },
     });
     let settled = false;
-    const finish = (error?: Error, paths?: string[]) => {
+    const finish = (error?: Error, result?: { paths: string[]; limited: boolean }) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
       void worker.terminate();
       if (error) reject(error);
-      else if (paths) resolve(paths);
+      else if (result) resolve(result);
       else reject(new Error('Directory discovery returned no paths'));
     };
     const abort = () => finish(new Error('Sync stopped'));
     signal.addEventListener('abort', abort, { once: true });
-    worker.once('message', (message: { paths?: string[]; error?: string }) => {
-      if (message.paths) finish(undefined, message.paths);
+    worker.once('message', (message: { paths?: string[]; limited?: boolean; error?: string }) => {
+      if (message.paths)
+        finish(undefined, { paths: message.paths, limited: message.limited === true });
       else finish(new Error(message.error ?? 'Directory discovery failed'));
     });
     worker.once('error', (error) => finish(error));
@@ -762,7 +774,15 @@ export class PiSync {
           const rootBinding = await this.storage.bindPiRoot(root, rootIdentity, false);
           if (!rootBinding) throw new Error('Sync root identity changed');
           let rootComplete = true;
-          const paths = await discoverFiles(root, this.maxFiles, this.controller.signal);
+          const { paths, limited } = await discoverFiles(
+            root,
+            this.maxFiles,
+            this.controller.signal,
+          );
+          if (limited) {
+            rootComplete = false;
+            fail(configured);
+          }
           if (mode === 'active') {
             await runPriority(paths);
             const result = latestPriorityResult;

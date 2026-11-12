@@ -83,6 +83,24 @@ test('applies the file limit independently to each sync root', async () => {
   }
 });
 
+test('an over-limit root imports discovered files while reporting an incomplete scan', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-partial-limit-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  for (const id of ['a', 'b']) await writeFile(join(root, `${id}.jsonl`), header(id) + entry(id));
+  const store = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(store, { roots: [root], maxFiles: 1 });
+  try {
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'failed');
+    assert.equal((await store.listPiSourceRefs()).length, 1);
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('an over-limit root fails without marking earlier sources missing and recovers after removal', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-pi-over-limit-'));
   const root = join(dir, 'sessions');
