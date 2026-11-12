@@ -7,6 +7,7 @@ import { serviceOptions, shutdownTokenPath, storageQueueOptions } from './servic
 const options = serviceOptions();
 const queueOptions = storageQueueOptions();
 let stopping = false;
+let tokenWritten: Promise<void> = Promise.resolve();
 async function stop() {
   if (stopping) return;
   stopping = true;
@@ -23,6 +24,7 @@ async function stop() {
     console.error('Could not report shutdown result:', error);
     result = 'Could not report shutdown result';
   }
+  await tokenWritten.catch(() => {});
   await rm(shutdownTokenPath(options.dataDir), { force: true });
   process.exit(result === 'ok' ? 0 : 1);
 }
@@ -35,7 +37,8 @@ const server = await listen({
   onShutdown: () => void stop(),
   port: Number(new URL(options.baseUrl).port),
 });
-// Written only after binding: a losing contender must not overwrite the winner's token.
-await writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
+// Register handlers before publishing the token; shutdown also waits for an in-flight write.
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
+tokenWritten = writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
+await tokenWritten;
