@@ -9,7 +9,10 @@ test('较新的匹配请求不会被未到达代理的旧请求顶替', async ()
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
   try {
     const store = new PiPayloadStore(dir);
-    const payload = (text: string) => ({ model: 'model', messages: [{ role: 'user', content: text }] });
+    const payload = (text: string) => ({
+      model: 'model',
+      messages: [{ role: 'user', content: text }],
+    });
     await store.put('s', JSON.stringify(payload('旧请求')));
     const key = await store.put('s', JSON.stringify(payload('新请求')));
     assert.equal(store.take('s', payload('新请求')), key);

@@ -56,7 +56,10 @@ export function auditInfo(messages: unknown): AuditInfo | null {
 function objectiveLine(text: string): string | null {
   const rest = text.slice(text.indexOf(OBJECTIVE_MARK) + OBJECTIVE_MARK.length);
   const closed = rest.split('</objective>')[0] ?? rest;
-  const line = closed.split('\n').map((item) => item.trim()).find((item) => item.length > 0);
+  const line = closed
+    .split('\n')
+    .map((item) => item.trim())
+    .find((item) => item.length > 0);
   if (!line) return null;
   const chars = Array.from(line);
   return chars.length > MAX_OBJECTIVE ? `${chars.slice(0, MAX_OBJECTIVE).join('')}…` : line;

@@ -764,12 +764,14 @@ test('model chart filters UTC calendar days and keeps model selection', async ()
       .filter((item) => item.attributes.class === 'model-chart-hit')
       .map((item) => item.attributes['aria-label']?.slice(0, 10));
   const pressedRange = () =>
-    descendants([view.el('home-overview')]).find(
-      (item) =>
-        item.tagName === 'button' &&
-        item.attributes['aria-pressed'] === 'true' &&
-        ['1天', '7天', '30天', '所有'].includes(item.text()),
-    )?.text();
+    descendants([view.el('home-overview')])
+      .find(
+        (item) =>
+          item.tagName === 'button' &&
+          item.attributes['aria-pressed'] === 'true' &&
+          ['1天', '7天', '30天', '所有'].includes(item.text()),
+      )
+      ?.text();
   // 默认范围是最近 30 天：落下 30 天前那个点，29/7/6/0 天前的照旧可见。
   assert.equal(pressedRange(), '30天');
   assert.deepEqual(dates(), [day(29), day(7), day(6), day(0)]);
@@ -3079,7 +3081,9 @@ test('polling updates a history-only session list when requests do not change', 
 
 /** 首页图上按文字点按钮：范围/指标切换都是普通 button。 */
 function clickIn(root: Element, text: string) {
-  const button = descendants([root]).find((item) => item.tagName === 'button' && item.text() === text);
+  const button = descendants([root]).find(
+    (item) => item.tagName === 'button' && item.text() === text,
+  );
   assert(button?.listeners.click, `missing button: ${text}`);
   button.listeners.click();
 }

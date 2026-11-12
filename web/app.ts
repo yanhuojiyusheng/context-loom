@@ -171,9 +171,7 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
   const first = items.find((item) => item.firstUser)?.firstUser ?? source?.firstUser;
   // 审核请求的提示词对人不友好，标题改用它的目标；否则一屏都是同一句英文。
   const audit = items.find((item) => item.question)?.question;
-  const auditTitle = audit
-    ? `审核：${audit.objective || audit.goalId}`
-    : '';
+  const auditTitle = audit ? `审核：${audit.objective || audit.goalId}` : '';
   const title =
     (named ? stripMarkers(named) : '') ||
     auditTitle ||
@@ -440,10 +438,7 @@ function messageImages(value: unknown): number {
   const data = object(value);
   if (!data) return 0;
   const self = isImagePart(data) ? 1 : 0;
-  return Object.values(data).reduce<number>(
-    (total, item) => total + messageImages(item),
-    self,
-  );
+  return Object.values(data).reduce<number>((total, item) => total + messageImages(item), self);
 }
 interface CacheStats {
   input: number | undefined;
@@ -1405,13 +1400,7 @@ function render() {
   piDetailKey = '';
   const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
   if (state === 'in_progress')
-    content.append(
-      node(
-        'p',
-        '请求进行中，响应尚未完成；占比暂按分块估算合计计算。',
-        'note',
-      ),
-    );
+    content.append(node('p', '请求进行中，响应尚未完成；占比暂按分块估算合计计算。', 'note'));
   else if (state === 'interrupted' || !detail.response.complete || detail.error)
     content.append(
       node(

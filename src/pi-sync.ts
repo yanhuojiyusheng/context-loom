@@ -1039,7 +1039,11 @@ export class PiSync {
         // known sources, but give the new session its own stable identity in that case.
         const id =
           oldSource && oldSource.sessionId !== metadata.sessionId
-            ? createHash('sha256').update(metadata.identity).update('\0').update(metadata.sessionId).digest('hex')
+            ? createHash('sha256')
+                .update(metadata.identity)
+                .update('\0')
+                .update(metadata.sessionId)
+                .digest('hex')
             : oldId;
         // Cleanup tombstones also reject late writes. Rediscovery cannot lift that fence.
         if (

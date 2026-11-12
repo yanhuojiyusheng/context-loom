@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
 import {
@@ -12,7 +13,6 @@ import {
   sumUsage,
 } from './cost-summary.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
-import { auditFingerprint, auditInfo, auditSessionId, type AuditInfo } from './audit-turns.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -2304,10 +2304,11 @@ export class Storage {
       // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
       // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
       const requests = records.length;
-      const updated = records.reduce(
-        (latest, record) => (record.createdAt > latest ? record.createdAt : latest),
-        '',
-      );
+      // 时间戳是字符串，不能用 Math.max 比较。
+      let updated = '';
+      for (const record of records) {
+        if (record.createdAt > updated) updated = record.createdAt;
+      }
       const revision = [
         source?.generation ?? '',
         source?.offset ?? '',

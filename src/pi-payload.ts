@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const KEY = /^[a-f0-9]{16}$/;
@@ -146,7 +146,6 @@ export class PiPayloadStore {
     const ordered = stamped
       .filter((item): item is { name: string; at: number } => item !== undefined)
       .sort((a, b) => b.at - a.at);
-    for (const item of ordered.slice(KEEP))
-      await unlink(join(this.dir, item.name)).catch(() => {});
+    for (const item of ordered.slice(KEEP)) await unlink(join(this.dir, item.name)).catch(() => {});
   }
 }

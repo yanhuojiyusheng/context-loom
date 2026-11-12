@@ -66,7 +66,10 @@ function sessionFile(sessionId: string) {
   return `${lines.join('\n')}\n`;
 }
 
-async function waitForRecords(base: string, count: number): Promise<Array<Detail & { id: string }>> {
+async function waitForRecords(
+  base: string,
+  count: number,
+): Promise<Array<Detail & { id: string }>> {
   for (let i = 0; i < 200; i++) {
     const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{
       id: string;
@@ -119,9 +122,10 @@ test('indexes pi thinking by tool call id and only fills messages that lost it',
   // 请求自己带了思考就不再补；只带 reasoning_content 也算带了。
   assert.deepEqual(missingThinking(index, [{ ...dropped, reasoning_content: '已有' }]), {});
   assert.deepEqual(missingThinking(index, [{ ...dropped, reasoning: '已有' }]), {});
-  assert.deepEqual([...requestThinking([{ ...dropped, reasoning: 'pi 原始思考' }])], [
-    ['call_1', 'pi 原始思考'],
-  ]);
+  assert.deepEqual(
+    [...requestThinking([{ ...dropped, reasoning: 'pi 原始思考' }])],
+    [['call_1', 'pi 原始思考']],
+  );
 });
 
 test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始请求做对照', async () => {
@@ -134,7 +138,9 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
   const upstream = createServer((req, res) => {
     req.resume();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end('data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    res.end(
+      'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });
@@ -160,8 +166,7 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
         phase?: string;
         completed?: number;
       };
-      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed)
-        break;
+      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
 
@@ -177,7 +182,12 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
     const payload = {
       model: 'test',
       messages: [
-        { role: 'assistant', content: '', reasoning: 'pi 原始思考', tool_calls: dropped.tool_calls },
+        {
+          role: 'assistant',
+          content: '',
+          reasoning: 'pi 原始思考',
+          tool_calls: dropped.tool_calls,
+        },
       ],
     };
     const posted = await fetch(`${base}/api/pi/payload`, {
@@ -251,7 +261,9 @@ test('pi history thinking is re-read when the same offset holds different conten
   const upstream = createServer((req, res) => {
     req.resume();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end('data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    res.end(
+      'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
   });
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });

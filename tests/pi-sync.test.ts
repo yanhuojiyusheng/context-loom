@@ -1315,7 +1315,10 @@ test('does not mark sources missing when the configured root is replaced across 
     await writeFile(join(root, 'b.jsonl'), '{invalid}\n');
     await new PiSync(store, { roots: [root] }).scan();
     assert.equal(await store.bindPiRoot(root, replacementIdentity, false), 'changed');
-    assert.equal((await store.listPiSources()).find((item) => item.id === source.id)?.status, 'available');
+    assert.equal(
+      (await store.listPiSources()).find((item) => item.id === source.id)?.status,
+      'available',
+    );
     await writeFile(join(root, 'b.jsonl'), header('new-root-session') + entry('b'));
     await new PiSync(store, { roots: [root] }).scan();
     const sources = await store.listPiSources();
@@ -1323,7 +1326,10 @@ test('does not mark sources missing when the configured root is replaced across 
     assert.equal((await store.getPiSyncState())?.phase, 'idle');
     const imported = sources.find((item) => item.sessionId === 'new-root-session');
     assert.ok(imported);
-    assert.deepEqual((await store.listPiEntries(String(imported.id))).map((item) => item.id), ['b']);
+    assert.deepEqual(
+      (await store.listPiEntries(String(imported.id))).map((item) => item.id),
+      ['b'],
+    );
     assert.deepEqual(
       (await store.listPiEntries(String(source.id))).map((item) => item.id),
       ['a'],
@@ -1345,16 +1351,29 @@ test('reused inode with a different session id imports under a separate source',
   const id = createHash('sha256').update(identity).digest('hex');
   const store = new AsyncStorage(join(dir, 'store.db'));
   try {
-    await store.putPiSource({ id, identity, sessionId: 'old-session', path: file, root, status: 'missing' });
+    await store.putPiSource({
+      id,
+      identity,
+      sessionId: 'old-session',
+      path: file,
+      root,
+      status: 'missing',
+    });
     await new PiSync(store, { roots: [root] }).scan();
     const sources = await store.listPiSources();
     const imported = sources.find((source) => source.sessionId === 'new-session');
     assert.ok(imported);
     assert.notEqual(imported.id, id);
-    assert.deepEqual((await store.listPiEntries(String(imported.id))).map((item) => item.id), ['new-entry']);
+    assert.deepEqual(
+      (await store.listPiEntries(String(imported.id))).map((item) => item.id),
+      ['new-entry'],
+    );
     assert.equal((await store.getPiSyncState())?.phase, 'idle');
     await new PiSync(store, { roots: [root] }).scan();
-    assert.equal((await store.listPiSources()).filter((source) => source.sessionId === 'new-session').length, 1);
+    assert.equal(
+      (await store.listPiSources()).filter((source) => source.sessionId === 'new-session').length,
+      1,
+    );
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });

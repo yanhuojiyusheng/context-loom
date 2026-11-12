@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { mkdtemp } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { auditFingerprint, auditInfo } from '../src/audit-turns.ts';
 import { createLoomServer } from '../src/server.ts';
-import type { Server } from 'node:http';
 
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -64,7 +64,10 @@ test('同一次审核的提示词指纹相同，另一次审核不同', () => {
   assert.equal(auditFingerprint(injected('1')), auditFingerprint(injected('9')));
   // 注入消息不影响识别，但目标本身变了仍然要区分开。
   const changed = injected('1');
-  changed[1] = { role: 'user', content: '<acp tokens="1.3K">m00009</acp>\n<objective>另一个目标</objective>' };
+  changed[1] = {
+    role: 'user',
+    content: '<acp tokens="1.3K">m00009</acp>\n<objective>另一个目标</objective>',
+  };
   assert.notEqual(auditFingerprint(changed), auditFingerprint(injected('1')));
 });
 
@@ -127,7 +130,10 @@ test('没有会话头的审核请求归到同一个 audit 会话，并带上目�
     // 同一个 goal 的一次审核（提示词相同）是同一轮，写进 branch_id。
     assert.equal(new Set(one.map((item) => item.branchId)).size, 1);
     assert.match(String(one[0]?.branchId), /^audit:goal-one:/);
-    assert.equal(list.find((item) => item.question?.goalId === 'goal-two')?.sessionId, 'audit:goal-two');
+    assert.equal(
+      list.find((item) => item.question?.goalId === 'goal-two')?.sessionId,
+      'audit:goal-two',
+    );
     // 同一个 goal 换了提示词（例如修完之后重新审核）就是另一次审核：新的 branch。
     const rerun = prompt('goal-one', '修复断言');
     rerun[1]!.content += '\n<warm_context>第二次审核的新证据</warm_context>';

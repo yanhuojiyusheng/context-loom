@@ -28,9 +28,7 @@ function toolCallIds(message: PiRecord): string[] {
  * pi 历史里每条 assistant 消息的思考都挂在它随后的工具调用上：按 tool_call id 建索引，
  * 才能在请求视图里把「这次请求没带、但 pi 当时有」的思考放回对应位置。
  */
-export function piHistoryThinking(
-  messages: readonly PiRecord[],
-): Map<string, string> {
+export function piHistoryThinking(messages: readonly PiRecord[]): Map<string, string> {
   const result = new Map<string, string>();
   for (const message of messages) {
     if (message.role !== 'assistant' || !Array.isArray(message.content)) continue;
@@ -91,7 +89,7 @@ export function missingThinking(
   if (!byToolCall.size) return result;
   messages.forEach((raw, index) => {
     const message = record(raw);
-    if (!message || message.role !== 'assistant' || hasReasoning(message)) return;
+    if (message?.role !== 'assistant' || hasReasoning(message)) return;
     for (const id of toolCallIds(message)) {
       const thinking = byToolCall.get(id);
       if (thinking === undefined) continue;
@@ -109,7 +107,10 @@ export function missingThinking(
 export function thinkingDigest(byIndex: Readonly<Record<number, string>>): string {
   const hash = createHash('sha256');
   for (const index of Object.keys(byIndex).sort((left, right) => Number(left) - Number(right))) {
-    hash.update(`${index}\u0000`).update(byIndex[Number(index)] ?? '').update('\u0001');
+    hash
+      .update(`${index}\u0000`)
+      .update(byIndex[Number(index)] ?? '')
+      .update('\u0001');
   }
   return hash.digest('hex').slice(0, 32);
 }

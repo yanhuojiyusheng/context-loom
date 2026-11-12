@@ -17,7 +17,7 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
-import { projectPiBranch, type PiHistoryEntry, type PiRecord } from './pi-history.ts';
+import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { PiSync } from './pi-sync.ts';
 import {
@@ -855,13 +855,9 @@ export function createLoomServer({
           const thinkingKey = thinking.piThinking
             ? [thinking.piThinkingSource ?? '', thinkingDigest(thinking.piThinking)].join('|')
             : '';
-          const key = [
-            id,
-            record.state,
-            previousId ?? '',
-            previousStatus ?? '',
-            thinkingKey,
-          ].join('|');
+          const key = [id, record.state, previousId ?? '', previousStatus ?? '', thinkingKey].join(
+            '|',
+          );
           const estimate = details.recordDetail(key, async () => {
             const previous = previousId ? await load(previousId) : undefined;
             return {
