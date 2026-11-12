@@ -10,6 +10,31 @@ import { fileURLToPath } from 'node:url';
 import { Storage, verifyBackup } from '../src/storage.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+const LAUNCHER = fileURLToPath(new URL('../bin/loom.js', import.meta.url));
+
+test('launcher propagates a child terminated by a signal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-launcher-'));
+  try {
+    const preload = join(dir, 'signal.mjs');
+    await writeFile(
+      preload,
+      `if (process.argv[1]?.endsWith('/src/cli.ts')) process.kill(process.pid, 'SIGTERM');\n`,
+    );
+    const child = spawn(process.execPath, [LAUNCHER, 'status'], {
+      env: { ...process.env, NODE_OPTIONS: `--import=${preload}` },
+      stdio: 'ignore',
+    });
+    const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+    assert.deepEqual(result, { code: null, signal: 'SIGTERM' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 async function freePort(): Promise<number> {
   const server = createServer();
