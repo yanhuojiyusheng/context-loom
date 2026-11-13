@@ -4,6 +4,9 @@ import { WriteQueue } from '../src/write-queue.ts';
 
 const record = (id: string) => ({ id, createdAt: '2026-01-01', request: { messages: [] } });
 const completion = { status: 'complete' as const, response: {}, rawResponse: '' };
+/** Shaped like the error node:sqlite throws when another connection holds the write lock. */
+const locked = () =>
+  Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
 
 test('writes a request before its completion, including after a retry', async () => {
   const calls: string[] = [];
@@ -12,7 +15,7 @@ test('writes a request before its completion, including after a retry', async ()
     {
       create(input) {
         calls.push(`create:${input.id}`);
-        if (++attempts === 1) throw new Error('busy');
+        if (++attempts === 1) throw locked();
       },
       complete(id) {
         calls.push(`complete:${id}`);
@@ -26,6 +29,23 @@ test('writes a request before its completion, including after a retry', async ()
   assert.equal((await end.done).ok, true);
   assert.deepEqual(calls, ['create:a', 'create:a', 'complete:a']);
   assert.equal(await queue.close(), true);
+});
+
+test('transient locks use the deadline budget rather than stopping at three attempts', async () => {
+  let attempts = 0;
+  const queue = new WriteQueue(
+    {
+      create() {
+        if (++attempts <= 4) throw locked();
+      },
+      complete() {},
+    },
+    { deadlineMs: 2000, retryDelayMs: 1 },
+  );
+  assert.deepEqual(await queue.create(record('eventually-unlocked')).done, { ok: true });
+  assert.equal(attempts, 5);
+  assert.equal(queue.stats.failed, 0);
+  await queue.close();
 });
 
 test('capacity includes active writes and uses UTF-8 bytes', async () => {
@@ -93,7 +113,7 @@ test('a failed creation prevents its response write', async () => {
     {
       create() {
         attempts++;
-        throw new Error('disk');
+        throw locked();
       },
       complete() {
         completions++;
@@ -107,7 +127,92 @@ test('a failed creation prevents its response write', async () => {
   assert.deepEqual(await end.done, { ok: false, reason: 'dependency' });
   assert.equal(attempts, 2);
   assert.equal(completions, 0);
+  assert.equal(
+    queue.stats.dependencyFailed,
+    1,
+    'the skipped response is counted apart from failures',
+  );
   assert.equal(await queue.close(), true);
+});
+
+test('a permanent failure is reported at once and never retried', async () => {
+  let attempts = 0;
+  const queue = new WriteQueue(
+    {
+      create() {
+        attempts++;
+        throw new Error('database or disk is full');
+      },
+      complete() {},
+    },
+    { maxAttempts: 5, retryDelayMs: 0 },
+  );
+  const result = await queue.create(record('a')).done;
+  assert.equal(result.ok, false);
+  assert.equal((result as { reason: string }).reason, 'failed');
+  assert.equal(attempts, 1, 'retrying a permanent error only delays the report');
+  assert.equal(queue.stats.failed, 1);
+  assert.equal(queue.stats.timedOut, 0);
+  assert.equal(queue.stats.retrying, 0);
+  await queue.close();
+});
+
+test('time spent queued counts against the write budget', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(input.id);
+        return input.id === 'blocking' ? gate : undefined;
+      },
+      complete() {},
+    },
+    { deadlineMs: 80 },
+  );
+  const first = queue.create(record('blocking'));
+  const second = queue.create(record('queued'));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  release();
+  // The first write began before its deadline; its real result still decides.
+  assert.equal((await first.done).ok, true);
+  assert.deepEqual(await second.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(calls, ['blocking'], 'an expired job never reaches storage');
+  assert.equal(queue.stats.timedOut, 1);
+  assert.equal(await queue.close(), true);
+});
+
+test('the budget covers retries and bounds the lock wait handed to storage', async () => {
+  const budgets: number[] = [];
+  const queue = new WriteQueue(
+    {
+      create(_input, budgetMs) {
+        budgets.push(budgetMs ?? -1);
+        throw locked();
+      },
+      complete() {},
+    },
+    { deadlineMs: 120, maxAttempts: 100, retryDelayMs: 40, maxRetryDelayMs: 40 },
+  );
+  const started = performance.now();
+  const result = await queue.create(record('a')).done;
+  const elapsed = performance.now() - started;
+  assert.equal(result.ok, false);
+  assert.equal((result as { reason: string }).reason, 'timeout');
+  assert.ok(elapsed >= 120 && elapsed < 2000, `budget ended after ${Math.round(elapsed)} ms`);
+  assert.ok(budgets.length >= 2, 'the lock was actually retried');
+  const first = budgets[0] ?? 0;
+  assert.ok(first > 0 && first <= 120, `first lock wait ${first} ms`);
+  assert.ok(
+    budgets.every((value, index) => index === 0 || value <= (budgets[index - 1] ?? 0)),
+    `the remaining budget must shrink: ${budgets.join(', ')}`,
+  );
+  assert.equal(queue.stats.timedOut, 1);
+  assert.equal(queue.stats.failed, 0);
+  await queue.close();
 });
 
 test('closing drains accepted writes and rejects new writes', async () => {
