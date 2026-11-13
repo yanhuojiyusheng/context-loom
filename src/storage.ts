@@ -1,6 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
@@ -12,7 +11,19 @@ import {
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
+import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+import {
+  decodeJson,
+  decodePiEntry,
+  decodeRecordResponse,
+  encodePiEntry,
+  encodeRecordResponse,
+  projectRecordResponse,
+} from './storage-codec.ts';
+import { PiEntryBodyMissingError, PiRevisionMismatchError } from './storage-errors.ts';
+import { assertNoPendingMigration } from './storage-migration-state.ts';
+import { createStorageSchema, legacySchemaError, storageSchemaVersion } from './storage-schema.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -67,6 +78,22 @@ export type PiEntry = {
   offset: number;
   raw: unknown;
 };
+/**
+ * One active-generation entry as the cost and clone-identity queries need it. Every field comes
+ * from `pi_entries` plus its `pi_costs` snapshot, so reading it never opens `pi_entry_bodies`.
+ */
+export type PiCostEntry = {
+  id: string;
+  parentId: string | null;
+  type: string;
+  timestamp: string | null;
+  offset: number;
+  /** SHA-256 of the original entry JSON text: the clone identity stored in `pi_entries.hash`. */
+  contentHash: string;
+  /** `{ message }` rebuilt from the projection, carrying only what cost parsing reads. */
+  raw: { message: Record<string, unknown> };
+  cost?: CostSnapshot;
+};
 export type PiCheckpoint = {
   hash: string;
   header?: Record<string, unknown>;
@@ -76,6 +103,21 @@ export type PiCheckpoint = {
   verifiedFile?: unknown;
   /** Present only on a staging generation; records the active prefix it appends to. */
   staged?: { generation: number; offset: number; hash: string };
+};
+/** One entry shape shared by the full read and the paged read: `raw` plus its cost snapshot. */
+export type PiEntryRow = PiEntry & { cost?: CostSnapshot };
+/**
+ * One page of active-generation entries. `maxBytes` bounds the inflated UTF-8 payload, so a batch
+ * stops before a body that would overflow it; a body that overflows on its own is still returned
+ * as the only row, otherwise the cursor could never advance. `revision` names the snapshot the
+ * page was read at and can be passed back as `expectedRevision`.
+ */
+export type PiEntryBatch = {
+  rows: PiEntryRow[];
+  /** Resume cursor for the next call; unchanged when the page returned no rows. */
+  nextAfter: number;
+  done: boolean;
+  revision: string;
 };
 export type PiGeneration = {
   generation: number;
@@ -106,6 +148,21 @@ export type PiSyncState = {
   error: string | null;
   failures?: { root: string; path?: string }[];
 };
+export type CheckpointState = { busy: boolean; log: number; checkpointed: number };
+/** Typed maintenance view; the raw SQLite handle never leaves the storage worker. */
+export type StorageMaintenance = {
+  sampledAt: string;
+  journalMode: string;
+  synchronous: number;
+  /** Bytes in the `-wal` companion file, 0 when it is absent or truncated. */
+  walBytes: number;
+  pageCount: number;
+  pageSize: number;
+  /** Result of the most recent checkpoint attempt, not a fresh probe. */
+  checkpoint: CheckpointState;
+};
+const defaultBusyTimeoutMs = 1000;
+const initBusyTimeoutMs = 5000;
 // 只看得懂审核提示词需要的文本形状：字符串或 {text} 数组。
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
@@ -113,9 +170,10 @@ function object(value: unknown): Record<string, unknown> {
 
 type Row = Record<string, unknown>;
 type SnapshotEntry = [string, 'value', unknown] | [string, 'refs', number[]];
-
 export class Storage {
   private db: DatabaseSync;
+  private readonly path: string;
+  private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
   private overviewRevision = 0;
   private readonly totalsBatches = new Map<
     string,
@@ -129,7 +187,7 @@ export class Storage {
       generation: unknown;
       offset: unknown;
       after: number;
-      rows: ReturnType<Storage['listPiEntries']>;
+      rows: PiCostEntry[];
     }
   >();
   private readonly cloneIdentities = new Map<
@@ -139,6 +197,7 @@ export class Storage {
 
   constructor(path: string) {
     const memory = path === ':memory:';
+    if (!memory) assertNoPendingMigration(path);
     const existed = !memory && existsSync(path);
     if (!memory && !existed) {
       try {
@@ -149,141 +208,56 @@ export class Storage {
       }
     }
     this.db = new DatabaseSync(path);
+    this.path = path;
     try {
       this.db.exec('PRAGMA foreign_keys = ON');
-      this.db.exec('PRAGMA busy_timeout = 5000');
-      this.transaction(() => {
-        const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > 10) throw new Error(`Unsupported database version ${version}`);
-        if (version >= 2 && version < 10 && !memory) this.backup(path);
-        if (version === 1) {
-          this.validateLegacy();
-          this.validateConstraints();
-          if (!memory) this.backup(path);
-        }
-        if (version === 0) {
-          const empty =
-            Number(
-              this.db
-                .prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
-                .get()?.n,
-            ) === 0;
-          if (!empty) {
-            this.validateLegacy();
-            if (!memory) this.backup(path);
-            this.validateConstraints();
-          }
-          this.db.exec(`      CREATE TABLE IF NOT EXISTS records (
-        id TEXT PRIMARY KEY, session_id TEXT, branch_id TEXT, created_at TEXT NOT NULL,
-        status TEXT NOT NULL, error TEXT, summary TEXT NOT NULL,
-        request TEXT NOT NULL, forwarded_request TEXT NOT NULL, response TEXT, raw_response BLOB
-      );
-      CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
-      CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
-      CREATE TABLE IF NOT EXISTS units (
-        id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL,
-        hash TEXT NOT NULL, content BLOB NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS units_lookup ON units(scope, kind, hash);
-      CREATE TABLE IF NOT EXISTS refs (
-        record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-        unit_id INTEGER NOT NULL REFERENCES units(id), PRIMARY KEY(record_id, unit_id)
-      );`);
-          this.db.exec('PRAGMA user_version = 1');
-        }
-        if (version < 2) {
-          this.db.exec(`
-            CREATE TABLE pi_sources (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL,
-              root TEXT NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL, active_generation INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
-              generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_id, generation));
-            CREATE TABLE pi_entries (source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
-              parent_id TEXT, type TEXT NOT NULL, timestamp TEXT, offset INTEGER NOT NULL, raw TEXT NOT NULL,
-              PRIMARY KEY(source_id, generation, id), UNIQUE(source_id, generation, offset),
-              FOREIGN KEY(source_id, generation) REFERENCES pi_generations(source_id, generation) ON DELETE CASCADE);
-            CREATE TABLE pi_hidden (session_id TEXT PRIMARY KEY, source_id TEXT, generation INTEGER,
-              baseline_offset INTEGER, baseline_identity TEXT);
-            CREATE TABLE pi_sync_state (id INTEGER PRIMARY KEY CHECK(id = 1), phase TEXT NOT NULL,
-              completed INTEGER NOT NULL, failed INTEGER NOT NULL, error TEXT);
-            PRAGMA user_version = 2;
-          `);
-        }
-        if (version < 3) {
-          this.db.exec(
-            'ALTER TABLE pi_generations ADD COLUMN checkpoint TEXT; PRAGMA user_version = 3',
-          );
-        }
-        if (version < 4) {
-          this.db.exec(
-            'CREATE TABLE pi_roots (path TEXT PRIMARY KEY, identity TEXT NOT NULL); PRAGMA user_version = 4',
-          );
-        }
-        if (version < 5) {
-          this.db.exec(
-            'ALTER TABLE pi_hidden ADD COLUMN baseline_hash TEXT; PRAGMA user_version = 5',
-          );
-        }
-        if (version < 6) {
-          this.db.exec(
-            "ALTER TABLE pi_sync_state ADD COLUMN failures TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version = 6",
-          );
-        }
-        if (version < 7) {
-          this.db.exec(`
-            CREATE TABLE IF NOT EXISTS request_costs (
-              record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
-              snapshot TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS pi_costs (
-              source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
-              entry_id TEXT NOT NULL,
-              content_hash TEXT NOT NULL,
-              snapshot TEXT NOT NULL,
-              PRIMARY KEY(source_id, entry_id, content_hash)
-            );
-            PRAGMA user_version = 7;
-          `);
-        }
-        if (version < 8) {
-          this.db.exec(`CREATE TABLE pi_cost_views (
-            source_id TEXT PRIMARY KEY REFERENCES pi_sources(id) ON DELETE CASCADE,
-            generation INTEGER NOT NULL, offset INTEGER NOT NULL, version TEXT NOT NULL, records TEXT NOT NULL
-          );
-          CREATE TABLE request_cost_unavailable (
-            record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
-            version TEXT NOT NULL
-          );
-          CREATE TABLE session_cost_totals (
-            scope TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, summary TEXT NOT NULL
-          ); PRAGMA user_version = 8;`);
-        }
-        if (version < 9) {
-          // 没有会话头的请求（pi-goal 的审核等）现在直接按提示词里的 goal id 归属；
-          // question 只是把目标摘要一并存下来，供列表和页面标题使用。
-          this.db.exec('ALTER TABLE records ADD COLUMN question TEXT; PRAGMA user_version = 9;');
-        }
-        if (version < 10) {
-          // 首页按费用排序读的是缓存总额，缓存可能比最新请求旧。revision 记下算这笔总额时的输入
-          // （generation、offset、条数、最后时间），排序时对不上就当作未知，不用过期金额。
-          this.db.exec(
-            "ALTER TABLE session_cost_totals ADD COLUMN revision TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 10;",
-          );
-        }
-        this.db.exec('CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id)');
-        this.db.exec('CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path)');
-        this.db.exec(
-          'CREATE INDEX IF NOT EXISTS pi_entries_source_timestamp ON pi_entries(source_id, generation, timestamp DESC)',
-        );
-        this.db.exec(`CREATE INDEX IF NOT EXISTS pi_entries_assistant_timestamp
-          ON pi_entries(source_id, generation, timestamp DESC)
-          WHERE type = 'message' AND json_extract(raw, '$.message.role') = 'assistant'`);
-      });
-      this.db.exec('PRAGMA busy_timeout = 1000');
-      if (!memory) chmodSync(path, 0o600);
+      this.db.exec(`PRAGMA busy_timeout = ${initBusyTimeoutMs}`);
+      // 旧库必须在任何持久改动（journal_mode、建表、备份）之前就拒绝：打开失败不能顺手把
+      // 用户的库改成 WAL，否则迁移前的原库已经不是打开前的样子。
+      this.schemaVersion();
+      // 新建库建全表；当前版本的库靠同一段幂等语句补上缺失的索引。
+      this.transaction(() => createStorageSchema(this.db));
+      // WAL lets a commit proceed while another connection reads; FULL keeps the durability
+      // promise of the old rollback journal. In-memory databases report `memory` and are left
+      // alone. The returned mode is verified instead of assumed.
+      if (!memory) {
+        const mode = String(this.db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode);
+        if (mode !== 'wal') throw new Error(`SQLite refused WAL journaling: ${mode}`);
+      }
+      this.db.exec('PRAGMA synchronous = FULL');
+      this.db.exec('PRAGMA wal_autocheckpoint = 1000');
+      this.db.exec(`PRAGMA busy_timeout = ${defaultBusyTimeoutMs}`);
+      this.verifyJournaling();
+      if (!memory) {
+        chmodSync(path, 0o600);
+        this.restrictJournalFiles();
+      }
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  /**
+   * 旧库在这里就拒绝：升级改成显式离线迁移，不再自动改库。只读判断，不写任何东西。
+   * 返回时只可能是 0（全新建库）或当前版本。
+   */
+  private schemaVersion(): number {
+    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
+    if (version === storageSchemaVersion) return version;
+    if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
+    if (version !== 0) throw legacySchemaError(version);
+    const empty =
+      Number(
+        this.db
+          .prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
+          .get()?.n,
+      ) === 0;
+    if (empty) return version;
+    // user_version = 0 但有表：是没记版本的旧库，不能当成新库在上面建新结构。
+    this.validateLegacy();
+    this.validateConstraints();
+    throw legacySchemaError(0);
   }
 
   private validateLegacy(): void {
@@ -383,38 +357,29 @@ export class Storage {
       throw new Error('Unrecognized database constraints');
   }
 
-  private backup(path: string): void {
-    const backupPath = `${path}.backup-${randomUUID()}`;
-    const fd = openSync(backupPath, 'wx', 0o600);
-    closeSync(fd);
-    const reader = new DatabaseSync(path, { readOnly: true });
+  /**
+   * Bound SQLite's own lock wait by the remaining budget so a busy database cannot outlive
+   * the caller's deadline. The connection default is restored afterwards.
+   */
+  private withBusyBudget<T>(budgetMs: number | undefined, run: () => T): T {
+    if (budgetMs === undefined) return run();
+    const previous = Number(this.db.prepare('PRAGMA busy_timeout').get()?.timeout);
+    this.db.exec(
+      `PRAGMA busy_timeout = ${Math.max(0, Math.min(Math.floor(budgetMs), initBusyTimeoutMs))}`,
+    );
     try {
-      reader.prepare('VACUUM INTO ?').run(backupPath);
+      return run();
     } finally {
-      reader.close();
-    }
-    // Windows refuses FlushFileBuffers on a read-only handle (EPERM), so the backup is opened
-    // writable there. The file is still exclusively ours (mode 0o600, created above).
-    const backupFd = openSync(backupPath, process.platform === 'win32' ? 'r+' : 'r');
-    try {
-      fsyncSync(backupFd);
-    } finally {
-      closeSync(backupFd);
-    }
-    // fsync on a directory is POSIX-only: Windows rejects FlushFileBuffers on a directory
-    // handle, and failing the upgrade there would leave the user unable to start at all.
-    if (process.platform !== 'win32') {
-      const dirFd = openSync(dirname(path), 'r');
-      try {
-        fsyncSync(dirFd);
-      } finally {
-        closeSync(dirFd);
-      }
+      this.db.exec(`PRAGMA busy_timeout = ${previous}`);
     }
   }
 
-  private transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+  /**
+   * Read several statements against one snapshot. WAL keeps `BEGIN` from blocking writers, and the
+   * snapshot is what makes a paged read self-consistent while another connection appends.
+   */
+  private readTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN');
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -423,10 +388,28 @@ export class Storage {
       try {
         this.db.exec('ROLLBACK');
       } catch {
-        // SQLite may already have rolled back (for example, INSERT OR ROLLBACK).
+        // SQLite may already have rolled back.
       }
       throw error;
     }
+  }
+
+  private transaction<T>(fn: () => T, budgetMs?: number): T {
+    return this.withBusyBudget(budgetMs, () => {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // SQLite may already have rolled back (for example, INSERT OR ROLLBACK).
+        }
+        throw error;
+      }
+    });
   }
 
   private snapshot(body: RequestBody, scope: string, refs: Set<number>): string {
@@ -489,7 +472,7 @@ export class Storage {
     return result;
   }
 
-  create(input: CreateRecord): void {
+  create(input: CreateRecord, budgetMs?: number): void {
     this.transaction(() => {
       if (
         input.sessionId &&
@@ -520,28 +503,33 @@ export class Storage {
         );
       const insert = this.db.prepare('INSERT INTO refs (record_id, unit_id) VALUES (?, ?)');
       for (const id of refs) insert.run(input.id, id);
-    });
+    }, budgetMs);
     this.overviewRevision++;
   }
 
-  complete(id: string, completion: Completion): void {
+  complete(id: string, completion: Completion, budgetMs?: number): void {
+    // 先编码：不可序列化的响应在这里就失败，不会留下半条记录。
+    const encoded = encodeRecordResponse(completion.response, completion.rawResponse);
+    const projection = projectRecordResponse(completion.response);
     this.transaction(() => {
       const row = this.db
         .prepare('SELECT status, summary, created_at FROM records WHERE id = ?')
         .get(id);
       if (row?.status !== 'in_progress') throw new Error(`Request ${id} is not in progress`);
-      const response = JSON.stringify(completion.response);
-      if (response === undefined) throw new TypeError('Response must be JSON serializable');
       this.db
         .prepare(
-          'UPDATE records SET status = ?, error = ?, summary = ?, response = ?, raw_response = ? WHERE id = ?',
+          `UPDATE records SET status = ?, error = ?, summary = ?, response = ?, raw_response = ?,
+          raw_shared = ?, response_model = ?, response_usage = ? WHERE id = ?`,
         )
         .run(
           completion.status,
           completion.error ?? null,
           JSON.stringify({ ...JSON.parse(String(row.summary)), ...completion.summary }),
-          response,
-          deflateSync(completion.rawResponse),
+          encoded.response,
+          encoded.rawResponse,
+          encoded.rawShared ? 1 : 0,
+          projection.model,
+          projection.usage,
           id,
         );
       const cost = snapshotCapturedReply(
@@ -553,7 +541,7 @@ export class Storage {
         this.db
           .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
           .run(id, JSON.stringify(cost));
-    });
+    }, budgetMs);
     this.overviewRevision++;
   }
 
@@ -617,8 +605,8 @@ export class Storage {
       this.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
         r.question,
         c.snapshot AS cost_snapshot, u.version AS unavailable_version,
-        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.model') END AS actual_model,
-        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN json_extract(r.response, '$.usage') END AS actual_usage
+        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_model END AS actual_model,
+        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_usage END AS actual_usage
         FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
         LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
         ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
@@ -641,7 +629,7 @@ export class Storage {
         row.cost_snapshot == null ? null : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
       if (!cost && row.actual_model != null && row.actual_usage != null) {
         cost = snapshotCapturedReply(
-          row.actual_model,
+          JSON.parse(String(row.actual_model)),
           JSON.parse(String(row.actual_usage)),
           item.createdAt,
         );
@@ -768,9 +756,7 @@ export class Storage {
       ...this.summary(row),
       request: this.restore(String(row.request)),
       forwardedRequest: this.restore(String(row.forwarded_request)),
-      response: row.response === null ? null : (JSON.parse(String(row.response)) as unknown),
-      rawResponse:
-        row.raw_response === null ? null : inflateSync(row.raw_response as Uint8Array).toString(),
+      ...this.decodeResponse(row, true),
     };
   }
 
@@ -778,15 +764,38 @@ export class Storage {
   getDetail(id: string) {
     const row = this.db
       .prepare(`SELECT id, session_id, branch_id, created_at, status, error, summary, request,
-        forwarded_request, response, question FROM records WHERE id = ?`)
+        forwarded_request, response, raw_shared, question FROM records WHERE id = ?`)
       .get(id);
     if (!row) return undefined;
     return {
       ...this.summary(row),
       request: this.restore(String(row.request)),
       forwardedRequest: this.restore(String(row.forwarded_request)),
-      response: row.response === null ? null : (JSON.parse(String(row.response)) as unknown),
+      ...this.decodeResponse(row, false),
     };
+  }
+
+  /**
+   * 正文只在需要完整记录时解压；`raw` 只在单独保存了原始流时读到（共享时正文里已经有）。
+   */
+  private decodeResponse(
+    row: Row,
+    includeRaw: boolean,
+  ): { response: unknown; rawResponse?: string | null } {
+    if (row.response === null)
+      return includeRaw
+        ? {
+            response: null,
+            rawResponse:
+              row.raw_response == null ? null : decodeJson(row.raw_response as Uint8Array),
+          }
+        : { response: null };
+    const decoded = decodeRecordResponse({
+      response: row.response as Uint8Array,
+      rawResponse: (row.raw_response as Uint8Array | null | undefined) ?? null,
+      rawShared: Number(row.raw_shared) === 1,
+    });
+    return includeRaw ? decoded : { response: decoded.response };
   }
 
   /** Status only: detail caching needs the stored state without loading the record. */
@@ -955,20 +964,20 @@ export class Storage {
     const sourceUpdated = `(SELECT MAX(e.timestamp) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
         AND e.generation = rows.generation
-        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
+        AND e.type = 'message' AND e.role = 'assistant')`;
     const sourceReplies = `(SELECT COUNT(*) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
         AND e.generation = rows.generation
-        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
-    const sourceTokens = `(SELECT SUM(json_extract(e.raw, '$.message.usage.totalTokens')) FROM pi_entries e
+        AND e.type = 'message' AND e.role = 'assistant')`;
+    const sourceTokens = `(SELECT SUM(e.total_tokens) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
         AND e.generation = rows.generation
-        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant')`;
-    const sourceModel = `(SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
-        NULLIF(json_extract(e.raw, '$.message.model'), '')) FROM pi_entries e
+        AND e.type = 'message' AND e.role = 'assistant')`;
+    const sourceModel = `(SELECT COALESCE(NULLIF(e.response_model, ''),
+        NULLIF(e.model, '')) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
         AND e.generation = rows.generation
-        AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
+        AND e.type = 'message' AND e.role = 'assistant'
       ORDER BY e.offset DESC LIMIT 1)`;
     const sortKeys: Record<HomeSessionSort, string> = {
       updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
@@ -1013,7 +1022,7 @@ export class Storage {
           `SELECT e.source_id AS sourceId, MAX(e.timestamp) AS updated FROM pi_entries e
           WHERE e.source_id IN (${placeholders})
             AND e.generation = (SELECT active_generation FROM pi_sources s WHERE s.id = e.source_id)
-            AND e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
+            AND e.type = 'message' AND e.role = 'assistant'
           GROUP BY e.source_id`,
         )
         .all(...sourceIds);
@@ -1064,72 +1073,59 @@ export class Storage {
   listPiSources(filter?: string | string[]): Array<Record<string, unknown>> {
     const ids = filter === undefined ? null : Array.isArray(filter) ? filter : [filter];
     const filterArg = ids === null ? null : JSON.stringify(ids);
-    const cacheEligible = `json_extract(e.raw, '$.message.role') = 'assistant' AND
-      json_type(e.raw, '$.message.usage.input') IN ('integer', 'real') AND
-      json_type(e.raw, '$.message.usage.cacheRead') IN ('integer', 'real') AND
-      json_type(e.raw, '$.message.usage.cacheWrite') IN ('integer', 'real') AND
-      json_extract(e.raw, '$.message.usage.input') >= 0 AND
-      json_extract(e.raw, '$.message.usage.cacheRead') >= 0 AND
-      json_extract(e.raw, '$.message.usage.cacheWrite') >= 0`;
-    const inherited = `CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NULL
-      OR json_extract(e.raw, '$.message.role') IS NOT 'assistant' THEN 0 ELSE EXISTS (
-      SELECT 1 FROM pi_sources p CROSS JOIN pi_entries pe ON pe.source_id = p.id AND pe.generation = p.active_generation
-      WHERE p.path = json_extract(g.checkpoint, '$.header.parentSession') AND p.status <> 'cleaned'
-        AND p.id <> s.id AND (SELECT COUNT(*) FROM pi_sources q WHERE q.path = p.path AND q.status <> 'cleaned') = 1
-        AND pe.id = e.id AND pe.raw = e.raw
-    ) END`;
+    const cacheEligible = `e.role = 'assistant' AND
+      typeof(e.input_tokens) IN ('integer', 'real') AND
+      typeof(e.cache_read_tokens) IN ('integer', 'real') AND
+      typeof(e.cache_write_tokens) IN ('integer', 'real') AND
+      e.input_tokens >= 0 AND
+      e.cache_read_tokens >= 0 AND
+      e.cache_write_tokens >= 0`;
+    // Resolve the unique parent once per source and join each matching entry once. Repeating
+    // correlated parent/entry lookups inside every aggregate made clone-heavy lists expensive.
+    const inherited = "e.role = 'assistant' AND pe.id IS NOT NULL";
     const sources = this.db
       .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
       json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
-      CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NOT NULL THEN
-        (SELECT COUNT(*) FROM pi_sources p WHERE p.path = json_extract(g.checkpoint, '$.header.parentSession') AND p.status <> 'cleaned') = 1
-        AND json_extract(g.checkpoint, '$.header.parentSession') <> s.path
+      CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NOT NULL THEN p.id IS NOT NULL
       END AS parentAvailable,
-      SUM(CASE WHEN ${inherited} THEN json_extract(e.raw, '$.message.usage.totalTokens') END) AS inheritedTokens,
+      SUM(CASE WHEN ${inherited} THEN e.total_tokens END) AS inheritedTokens,
       SUM(CASE WHEN ${inherited} THEN 1 ELSE 0 END) AS inheritedReplies,
-      SUM(CASE WHEN ${inherited} AND json_type(e.raw, '$.message.usage.totalTokens') IN ('integer', 'real') THEN 1 ELSE 0 END) AS inheritedTokenReplies,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' AND json_type(e.raw, '$.message.usage.totalTokens') IN ('integer', 'real') THEN 1 ELSE 0 END) AS tokenReplies,
+      SUM(CASE WHEN ${inherited} AND typeof(e.total_tokens) IN ('integer', 'real') THEN 1 ELSE 0 END) AS inheritedTokenReplies,
+      SUM(CASE WHEN e.role = 'assistant' AND typeof(e.total_tokens) IN ('integer', 'real') THEN 1 ELSE 0 END) AS tokenReplies,
       s.active_generation AS activeGeneration, g.offset AS activeOffset,
-      (SELECT json_extract(e.raw, '$.name') FROM pi_entries e
+      (SELECT e.name FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'session_info'
         ORDER BY e.offset DESC LIMIT 1) AS sessionName,
-      (SELECT COALESCE(json_extract(e.raw, '$.message.content[0].text'),
-          CASE WHEN json_type(e.raw, '$.message.content') = 'text'
-            THEN json_extract(e.raw, '$.message.content') END)
-        FROM pi_entries e
+      (SELECT e.first_text FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'message'
-          AND json_extract(e.raw, '$.message.role') = 'user'
-          AND (json_type(e.raw, '$.message.content') = 'text'
-            OR json_extract(e.raw, '$.message.content[0].text') IS NOT NULL)
+          AND e.role = 'user' AND e.first_text IS NOT NULL
         ORDER BY e.offset LIMIT 1) AS firstUser,
-      (SELECT COALESCE(NULLIF(json_extract(e.raw, '$.message.responseModel'), ''),
-          NULLIF(json_extract(e.raw, '$.message.model'), ''))
+      (SELECT COALESCE(NULLIF(e.response_model, ''), NULLIF(e.model, ''))
         FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation
-          AND json_extract(e.raw, '$.message.role') = 'assistant'
-          AND ((json_type(e.raw, '$.message.responseModel') = 'text' AND json_extract(e.raw, '$.message.responseModel') <> '')
-            OR (json_type(e.raw, '$.message.model') = 'text' AND json_extract(e.raw, '$.message.model') <> ''))
+          AND e.role = 'assistant'
+          AND ((typeof(e.response_model) = 'text' AND e.response_model <> '')
+            OR (typeof(e.model) = 'text' AND e.model <> ''))
         ORDER BY e.offset DESC LIMIT 1) AS lastModel,
-      MAX(CASE WHEN e.type = 'message' AND json_extract(e.raw, '$.message.role') = 'assistant'
+      MAX(CASE WHEN e.type = 'message' AND e.role = 'assistant'
         THEN e.timestamp END) AS updatedAt,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
-        THEN json_extract(e.raw, '$.message.usage.input') END) AS inputTokens,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
-        THEN json_extract(e.raw, '$.message.usage.output') END) AS outputTokens,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
-        THEN json_extract(e.raw, '$.message.usage.cacheRead') END) AS cacheReadTokens,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
-        THEN json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cacheWriteTokens,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant'
-        THEN json_extract(e.raw, '$.message.usage.totalTokens') END) AS totalTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN e.input_tokens END) AS inputTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN e.output_tokens END) AS outputTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN e.cache_read_tokens END) AS cacheReadTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN e.cache_write_tokens END) AS cacheWriteTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN e.total_tokens END) AS totalTokens,
       SUM(CASE WHEN ${cacheEligible} THEN
-        json_extract(e.raw, '$.message.usage.input') + json_extract(e.raw, '$.message.usage.cacheRead') +
-        json_extract(e.raw, '$.message.usage.cacheWrite') END) AS cachePairedInputTokens,
-      SUM(CASE WHEN ${cacheEligible} THEN json_extract(e.raw, '$.message.usage.cacheRead') END) AS cachePairedReadTokens,
-      SUM(CASE WHEN json_extract(e.raw, '$.message.role') = 'assistant' THEN 1 ELSE 0 END) AS replies
+        e.input_tokens + e.cache_read_tokens + e.cache_write_tokens END) AS cachePairedInputTokens,
+      SUM(CASE WHEN ${cacheEligible} THEN e.cache_read_tokens END) AS cachePairedReadTokens,
+      SUM(CASE WHEN e.role = 'assistant' THEN 1 ELSE 0 END) AS replies
       FROM pi_sources s LEFT JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
+      LEFT JOIN pi_sources p ON p.path = json_extract(g.checkpoint, '$.header.parentSession')
+        AND p.status <> 'cleaned' AND p.id <> s.id
+        AND (SELECT COUNT(*) FROM pi_sources q WHERE q.path = p.path AND q.status <> 'cleaned') = 1
       LEFT JOIN pi_entries e
         ON e.source_id = s.id AND e.generation = s.active_generation
+      LEFT JOIN pi_entries pe ON pe.source_id = p.id AND pe.generation = p.active_generation
+        AND pe.id = e.id AND pe.hash = e.hash
       ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
       GROUP BY s.id ORDER BY s.id`)
       .all(...(ids === null ? [] : [filterArg]));
@@ -1211,11 +1207,8 @@ export class Storage {
       let original = parentEntries.get(String(parent.id));
       if (!original) {
         original = new Set(
-          this.listPiEntries(String(parent.id)).map((entry) =>
-            JSON.stringify([
-              entry.id,
-              createHash('sha256').update(JSON.stringify(entry.raw)).digest('hex'),
-            ]),
+          this.listPiCostEntries(String(parent.id)).map((entry) =>
+            JSON.stringify([entry.id, entry.contentHash]),
           ),
         );
         parentEntries.set(String(parent.id), original);
@@ -1324,7 +1317,14 @@ export class Storage {
       if (this.getPiProgress(batch.sourceId, batch.generation) !== batch.expectedOffset)
         throw new Error('Pi progress mismatch');
       const insert = this.db.prepare(
-        'INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        `INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
+          role, model, response_model, response_id, name, first_text, preview, input_tokens,
+          output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+          has_cache_write_1h, total_tokens, text_fields)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertBody = this.db.prepare(
+        'INSERT INTO pi_entry_bodies (source_id, generation, id, body) VALUES (?, ?, ?, ?)',
       );
       const insertCost = this.db.prepare(
         'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
@@ -1338,8 +1338,8 @@ export class Storage {
           entry.offset >= batch.offset
         )
           throw new Error('Invalid pi entry offset');
-        const raw = JSON.stringify(entry.raw);
-        if (raw === undefined) throw new TypeError('Pi entry must be JSON serializable');
+        const encoded = encodePiEntry(entry.raw);
+        const fields = projectPiEntry(entry.raw);
         insert.run(
           batch.sourceId,
           batch.generation,
@@ -1348,8 +1348,24 @@ export class Storage {
           entry.type,
           entry.timestamp,
           entry.offset,
-          raw,
+          encoded.hash,
+          fields.role,
+          fields.model,
+          fields.responseModel,
+          fields.responseId,
+          fields.name,
+          fields.firstText,
+          fields.preview,
+          fields.input,
+          fields.output,
+          fields.cacheRead,
+          fields.cacheWrite,
+          fields.cacheWrite1h,
+          fields.hasCacheWrite1h,
+          fields.totalTokens,
+          fields.textFields,
         );
+        insertBody.run(batch.sourceId, batch.generation, entry.id, encoded.body);
         if (
           entry.type === 'message' &&
           entry.timestamp &&
@@ -1358,13 +1374,7 @@ export class Storage {
         ) {
           const message = (entry.raw as Record<string, unknown>).message;
           const cost = snapshotPiReply(message, entry.timestamp);
-          if (cost)
-            insertCost.run(
-              batch.sourceId,
-              entry.id,
-              createHash('sha256').update(raw).digest('hex'),
-              JSON.stringify(cost),
-            );
+          if (cost) insertCost.run(batch.sourceId, entry.id, encoded.hash, JSON.stringify(cost));
         }
         previous = entry.offset;
       }
@@ -1406,7 +1416,7 @@ export class Storage {
     });
   }
 
-  /** Copy a bounded prefix batch inside SQLite without materializing raw entries in JS. */
+  /** Copy a bounded prefix batch inside SQLite without materializing entry bodies in JS. */
   copyPiGenerationBatch(
     sourceId: string,
     fromGeneration: number,
@@ -1446,9 +1456,22 @@ export class Storage {
         count--;
       const offset = Number(rows[count]?.offset ?? end);
       this.db
-        .prepare(`INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, raw)
-        SELECT source_id, ?, id, parent_id, type, timestamp, offset, raw FROM pi_entries
+        .prepare(`INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
+          role, model, response_model, response_id, name, first_text, preview, input_tokens,
+          output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+          has_cache_write_1h, total_tokens, text_fields)
+        SELECT source_id, ?, id, parent_id, type, timestamp, offset, hash,
+          role, model, response_model, response_id, name, first_text, preview, input_tokens,
+          output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+          has_cache_write_1h, total_tokens, text_fields FROM pi_entries
         WHERE source_id = ? AND generation = ? AND offset >= ? AND offset < ?`)
+        .run(generation, sourceId, fromGeneration, expectedOffset, offset);
+      // 正文表没有 offset，按条目表的 offset 范围挑同一批正文。
+      this.db
+        .prepare(`INSERT INTO pi_entry_bodies (source_id, generation, id, body)
+        SELECT b.source_id, ?, b.id, b.body FROM pi_entry_bodies b
+        JOIN pi_entries e ON e.source_id = b.source_id AND e.generation = b.generation AND e.id = b.id
+        WHERE b.source_id = ? AND b.generation = ? AND e.offset >= ? AND e.offset < ?`)
         .run(generation, sourceId, fromGeneration, expectedOffset, offset);
       this.db
         .prepare(
@@ -1673,22 +1696,75 @@ export class Storage {
 
   listPiEntryPreview(sourceId: string) {
     return this.db
-      .prepare(`SELECT e.id, e.type, e.timestamp,
-      CASE WHEN json_type(e.raw, '$.message.content') = 'text'
-        THEN substr(json_extract(e.raw, '$.message.content'), 1, 1000)
-        WHEN json_type(e.raw, '$.message.content[0].text') = 'text'
-        THEN substr(json_extract(e.raw, '$.message.content[0].text'), 1, 1000)
-        ELSE NULL END AS text
+      .prepare(`SELECT e.id, e.type, e.timestamp, e.preview AS text
       FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
       WHERE e.source_id = ? ORDER BY e.offset DESC LIMIT 5`)
       .all(sourceId)
       .reverse();
   }
 
-  listPiEntries(sourceId: string, after = -1, limit = -1) {
+  /**
+   * Entries of the active generation as the cost and clone-identity queries need them: light
+   * columns plus the `pi_costs` snapshot for the same content hash. Compressed bodies are never
+   * opened, so a damaged body cannot break cost reporting or clone identity.
+   */
+  private listPiCostEntries(sourceId: string, after = -1, limit = -1): PiCostEntry[] {
     const rows = this.db
-      .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.raw
+      .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash,
+      e.role, e.model, e.response_model AS responseModel, e.response_id AS responseId,
+      e.input_tokens AS input, e.output_tokens AS output, e.cache_read_tokens AS cacheRead,
+      e.cache_write_tokens AS cacheWrite, e.cache_write_1h_tokens AS cacheWrite1h,
+      e.has_cache_write_1h AS hasCacheWrite1h, e.text_fields AS textFields, c.snapshot AS cost
       FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
+      LEFT JOIN pi_costs c ON c.source_id=e.source_id AND c.entry_id=e.id AND c.content_hash=e.hash
+      WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
+      .all(sourceId, after, limit);
+    const insertCost = this.db.prepare(
+      'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+    );
+    return this.transaction(() =>
+      rows.map((row) => {
+        const contentHash = String(row.hash);
+        const timestamp = row.timestamp as string | null;
+        const message = projectedPiMessage({
+          role: row.role,
+          model: row.model,
+          responseModel: row.responseModel,
+          responseId: row.responseId,
+          textFields: row.textFields,
+          input: row.input,
+          output: row.output,
+          cacheRead: row.cacheRead,
+          cacheWrite: row.cacheWrite,
+          cacheWrite1h: row.cacheWrite1h,
+          hasCacheWrite1h: row.hasCacheWrite1h,
+        });
+        let cost: CostSnapshot | null =
+          row.cost == null ? null : (JSON.parse(String(row.cost)) as CostSnapshot);
+        if (!cost && row.type === 'message' && timestamp) {
+          cost = snapshotPiReply(message, timestamp);
+          if (cost) insertCost.run(sourceId, row.id as string, contentHash, JSON.stringify(cost));
+        }
+        return {
+          id: String(row.id),
+          parentId: row.parentId as string | null,
+          type: String(row.type),
+          timestamp,
+          offset: Number(row.offset),
+          contentHash,
+          raw: { message },
+          ...(cost ? { cost } : {}),
+        };
+      }),
+    );
+  }
+
+  /** Full entries of the active generation, decoding each compressed body once. */
+  listPiEntries(sourceId: string, after = -1, limit = -1): PiEntryRow[] {
+    const rows = this.db
+      .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash, b.body
+      FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
+      LEFT JOIN pi_entry_bodies b ON b.source_id=e.source_id AND b.generation=e.generation AND b.id=e.id
       WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
       .all(sourceId, after, limit);
     const getCost = this.db.prepare(
@@ -1699,11 +1775,12 @@ export class Storage {
     );
     return this.transaction(() =>
       rows.map((row) => {
-        const rawText = String(row.raw);
-        const raw = JSON.parse(rawText) as unknown;
+        // 缺正文的条目不能静默跳过，否则残缺的历史会被当成完整历史展示。
+        if (row.body == null) throw new PiEntryBodyMissingError(String(row.id));
+        const raw = decodePiEntry(row.body as Uint8Array);
+        const hash = String(row.hash);
         let cost: CostSnapshot | null = null;
         if (row.type === 'message' && row.timestamp && raw && typeof raw === 'object') {
-          const hash = createHash('sha256').update(rawText).digest('hex');
           const saved = getCost.get(sourceId, row.id as string, hash);
           if (saved) {
             cost = JSON.parse(String(saved.snapshot)) as CostSnapshot;
@@ -1725,12 +1802,108 @@ export class Storage {
     );
   }
 
-  /** Compact, durable index of the latest history branch for cost reconciliation. */
-  listPiCostRecords(
+  /**
+   * One page of full entries bounded by row count and inflated UTF-8 size. Bodies are fetched one
+   * key at a time, so neither the candidate scan nor an early stop materializes every BLOB; the
+   * revision is read inside the same snapshot, so an append or generation switch during a paged
+   * read is reported instead of splicing two versions together.
+   */
+  listPiEntriesBatch(
     sourceId: string,
-    preparedRows?: ReturnType<Storage['listPiEntries']>,
-    preparedOnly = false,
-  ) {
+    after = -1,
+    maxRows = 32,
+    maxBytes = 1024 * 1024,
+    expectedRevision?: string,
+  ): PiEntryBatch {
+    if (!Number.isSafeInteger(maxRows) || maxRows < 1)
+      throw new Error('Invalid pi batch row limit');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+      throw new Error('Invalid pi batch byte budget');
+    const bodyOf = this.db.prepare(
+      'SELECT body FROM pi_entry_bodies WHERE source_id = ? AND generation = ? AND id = ?',
+    );
+    const getCost = this.db.prepare(
+      'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
+    );
+    const page = this.readTransaction(() => {
+      const revision = this.piHistoryRevision(sourceId);
+      if (expectedRevision !== undefined && expectedRevision !== revision)
+        throw new PiRevisionMismatchError(expectedRevision, revision);
+      // 多取一行只用于判断后面还有没有条目，不读正文。
+      const candidates = this.db
+        .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash,
+          e.generation FROM pi_entries e
+          JOIN pi_sources s ON s.id = e.source_id AND s.active_generation = e.generation
+          WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
+        .all(sourceId, after, maxRows + 1);
+      const rows: PiEntryRow[] = [];
+      const backfill: { id: string; hash: string; snapshot: CostSnapshot }[] = [];
+      let bytes = 0;
+      let lastExamined = after;
+      let stopped = false;
+      for (const candidate of candidates.slice(0, maxRows)) {
+        lastExamined = Number(candidate.offset);
+        // 正文逐条按键读取：提前停止时后面的 BLOB 没有被取进内存。这里仍在同一读快照里，
+        // 所以条目与正文不会因为并发追加、代切换或裁剪而对不上。
+        const body = bodyOf.get(sourceId, Number(candidate.generation), String(candidate.id));
+        // 缺正文不能跳过：跳过会让这一页变成一段被悄悄缩短的历史。
+        if (!body) throw new PiEntryBodyMissingError(String(candidate.id));
+        const text = decodeJson(body.body as Uint8Array);
+        const size = Buffer.byteLength(text, 'utf8');
+        // 单条正文超过预算也必须返回，否则游标永远无法前进。
+        if (rows.length > 0 && bytes + size > maxBytes) {
+          stopped = true;
+          break;
+        }
+        const raw = JSON.parse(text) as unknown;
+        const hash = String(candidate.hash);
+        let cost: CostSnapshot | null = null;
+        if (candidate.type === 'message' && candidate.timestamp && raw && typeof raw === 'object') {
+          const saved = getCost.get(sourceId, String(candidate.id), hash);
+          if (saved) {
+            cost = JSON.parse(String(saved.snapshot)) as CostSnapshot;
+          } else {
+            cost = snapshotPiReply(
+              (raw as Record<string, unknown>).message,
+              String(candidate.timestamp),
+            );
+            if (cost) backfill.push({ id: String(candidate.id), hash, snapshot: cost });
+          }
+        }
+        bytes += size;
+        rows.push({
+          id: String(candidate.id),
+          parentId: candidate.parentId as string | null,
+          type: String(candidate.type),
+          timestamp: candidate.timestamp as string | null,
+          offset: Number(candidate.offset),
+          raw,
+          ...(cost ? { cost } : {}),
+        });
+      }
+      const last = rows.at(-1);
+      return {
+        rows,
+        backfill,
+        revision,
+        nextAfter: last ? last.offset : candidates.length ? lastExamined : after,
+        done: !stopped && candidates.length <= maxRows,
+      };
+    });
+    // 费用快照回填写库，不能留在只读快照里升级成写事务。
+    if (page.backfill.length)
+      this.transaction(() => {
+        const insertCost = this.db.prepare(
+          'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+        );
+        for (const item of page.backfill)
+          insertCost.run(sourceId, item.id, item.hash, JSON.stringify(item.snapshot));
+      });
+    return { rows: page.rows, nextAfter: page.nextAfter, done: page.done, revision: page.revision };
+  }
+
+  /** Compact, durable index of the latest history branch for cost reconciliation. */
+  listPiCostRecords(sourceId: string, preparedRows?: PiCostEntry[], preparedOnly = false) {
     const source = this.db
       .prepare(`SELECT s.active_generation AS generation, g.offset
       FROM pi_sources s JOIN pi_generations g
@@ -1748,7 +1921,7 @@ export class Storage {
     )
       return JSON.parse(String(cached.records)) as Array<Record<string, unknown>>;
     if (preparedOnly) throw new Error('Pi cost preparation expired');
-    const rows = preparedRows ?? this.listPiEntries(sourceId);
+    const rows = preparedRows ?? this.listPiCostEntries(sourceId);
     const byId = new Map(rows.map((row) => [row.id, row]));
     const path = [] as typeof rows;
     const seen = new Set<string>();
@@ -1763,9 +1936,8 @@ export class Storage {
       entry = parent;
     }
     const records = path.reverse().flatMap((row) => {
-      const raw = row.raw as Record<string, unknown>;
-      const message = raw?.message as Record<string, unknown> | undefined;
-      if (row.type !== 'message' || message?.role !== 'assistant') return [];
+      const message = row.raw.message;
+      if (row.type !== 'message' || message.role !== 'assistant') return [];
       const usage = message.usage as Record<string, unknown> | undefined;
       const number = (value: unknown) =>
         typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -1775,9 +1947,7 @@ export class Storage {
       return [
         {
           id: row.id,
-          contentHash:
-            (row as typeof row & { preparedHash?: string }).preparedHash ??
-            createHash('sha256').update(JSON.stringify(raw)).digest('hex'),
+          contentHash: row.contentHash,
           history: true,
           historyParentId: row.parentId,
           createdAt: row.timestamp ?? '',
@@ -1893,30 +2063,8 @@ export class Storage {
       this.costBatches.delete(token);
       return true;
     }
-    const rows = this.listPiEntries(sourceId, batch.after, 32);
-    for (const row of rows) {
-      const raw = row.raw as Record<string, unknown>;
-      const message = raw?.message as Record<string, unknown> | undefined;
-      if (row.type === 'message' && message?.role === 'assistant') {
-        const preparedHash = createHash('sha256').update(JSON.stringify(raw)).digest('hex');
-        const compactRow = {
-          ...row,
-          preparedHash,
-          raw: {
-            message: {
-              role: message.role,
-              usage: message.usage,
-              responseId: message.responseId,
-              responseModel: message.responseModel,
-              model: message.model,
-            },
-          },
-        };
-        batch.rows.push(compactRow);
-      } else {
-        batch.rows.push({ ...row, raw: {} });
-      }
-    }
+    const rows = this.listPiCostEntries(sourceId, batch.after, 32);
+    batch.rows.push(...rows);
     if (rows.length === 32) {
       const last = rows.at(-1);
       if (last) batch.after = last.offset;
@@ -1933,7 +2081,7 @@ export class Storage {
   prepareSessionCostSource(
     sourceId: string,
     identity: boolean,
-    preparedRows?: ReturnType<Storage['listPiEntries']>,
+    preparedRows?: PiCostEntry[],
   ): void {
     const source = this.db
       .prepare(
@@ -1946,20 +2094,11 @@ export class Storage {
     const cached = this.cloneIdentities.get(sourceId);
     if (cached && cached.generation === source.generation && cached.offset === source.offset)
       return;
-    const records = (preparedRows ?? this.listPiEntries(sourceId)).flatMap((entry) => {
-      const raw = entry.raw as Record<string, unknown>;
-      const message = raw?.message as Record<string, unknown> | undefined;
-      return entry.type === 'message' && message?.role === 'assistant'
-        ? [
-            {
-              id: entry.id,
-              contentHash:
-                (entry as typeof entry & { preparedHash?: string }).preparedHash ??
-                createHash('sha256').update(JSON.stringify(raw)).digest('hex'),
-            },
-          ]
-        : [];
-    });
+    const records = (preparedRows ?? this.listPiCostEntries(sourceId)).flatMap((entry) =>
+      entry.type === 'message' && entry.raw.message.role === 'assistant'
+        ? [{ id: entry.id, contentHash: entry.contentHash }]
+        : [],
+    );
     this.cloneIdentities.set(sourceId, {
       generation: source.generation,
       offset: source.offset,
@@ -2522,7 +2661,79 @@ export class Storage {
     };
   }
 
+  /** Report the journaling state without touching the database. */
+  maintenance(): StorageMaintenance {
+    const journalMode = String(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode);
+    const synchronous = Number(this.db.prepare('PRAGMA synchronous').get()?.synchronous);
+    const pageCount = Number(this.db.prepare('PRAGMA page_count').get()?.page_count);
+    const pageSize = Number(this.db.prepare('PRAGMA page_size').get()?.page_size);
+    return {
+      sampledAt: new Date().toISOString(),
+      journalMode,
+      synchronous,
+      walBytes: this.walBytes(),
+      pageCount,
+      pageSize,
+      checkpoint: this.lastCheckpoint,
+    };
+  }
+
+  /**
+   * Fold the WAL back into the database file. `truncate` is the only mode that reports
+   * `busy` while another connection still holds a read transaction open.
+   */
+  checkpoint(mode: 'passive' | 'truncate' = 'passive', budgetMs?: number): CheckpointState {
+    if (this.path === ':memory:') return { busy: false, log: -1, checkpointed: -1 };
+    return this.withBusyBudget(budgetMs, () => {
+      const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode.toUpperCase()})`).get();
+      this.lastCheckpoint = {
+        busy: Number(row?.busy) !== 0,
+        log: Number(row?.log),
+        checkpointed: Number(row?.checkpointed),
+      };
+      return this.lastCheckpoint;
+    });
+  }
+
+  private walBytes(): number {
+    if (this.path === ':memory:') return 0;
+    try {
+      return statSync(`${this.path}-wal`).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+  }
+
+  /** WAL 里是最近的正文；数据目录可能沿用宽松权限，因此伴随文件也要收紧。 */
+  private restrictJournalFiles(): void {
+    if (this.path === ':memory:') return;
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        chmodSync(`${this.path}${suffix}`, 0o600);
+      } catch {
+        // 文件可能在 checkpoint 后消失，权限收紧失败不影响可用性。
+      }
+    }
+  }
+
+  private verifyJournaling(): void {
+    if (this.path === ':memory:') return;
+    const mode = String(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode);
+    if (mode !== 'wal') throw new Error(`Expected WAL journaling, got ${mode}`);
+    const synchronous = Number(this.db.prepare('PRAGMA synchronous').get()?.synchronous);
+    if (synchronous !== 2) throw new Error(`Expected synchronous=FULL, got ${synchronous}`);
+  }
+
   close(): void {
+    // Leaving a large WAL behind would cost time on the next start, so fold it in first.
+    // The wait is bounded: a still-busy checkpoint keeps the files and is not an error.
+    try {
+      if (this.db.isOpen) this.checkpoint('truncate', 100);
+      this.restrictJournalFiles();
+    } catch {
+      // Closing must not fail because a reader held the WAL open.
+    }
     this.db.close();
   }
 }

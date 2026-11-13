@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Storage } from '../src/storage.ts';
+import { storageSchemaVersion } from '../src/storage-schema.ts';
+import {
+  createLegacyDatabase,
+  makeLegacyRecords,
+  makeVersion8,
+  makeVersion9,
+  makeVersion10,
+} from './legacy-schema.ts';
 
 function fixture(fn: (storage: Storage, db: DatabaseSync) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-storage-'));
@@ -25,14 +33,15 @@ const count = (db: DatabaseSync) => Number(db.prepare('SELECT count(*) AS n FROM
 
 // Remove the tables introduced in version 2 so the fixture has the actual legacy schema.
 function makeLegacy(db: DatabaseSync, version: 0 | 1 = 0) {
+  makeLegacyRecords(db, false);
   db.exec(`
-    ALTER TABLE records DROP COLUMN question;
     DROP TABLE request_cost_unavailable;
     DROP TABLE session_cost_totals;
     DROP TABLE pi_cost_views;
     DROP TABLE request_costs;
     DROP TABLE pi_costs;
     DROP TABLE pi_roots;
+    DROP TABLE pi_entry_bodies;
     DROP TABLE pi_entries;
     DROP TABLE pi_generations;
     DROP TABLE pi_sources;
@@ -163,39 +172,35 @@ test('写入失败时事务回滚且重启恢复只影响进行中记录', () =>
     assert.equal(storage.recover(), 0);
   }));
 
-test('旧版本数据库升级前备份数据并设置私有权限', () => {
+test('旧版本数据库在改动前被拒绝并提示显式迁移', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-migration-'));
   const path = join(dir, 'test.db');
   try {
-    const initial = new Storage(path);
-    initial.create({ id: 'old', createdAt: '1', request: { messages: ['saved'] } });
-    initial.close();
-    const legacy = new DatabaseSync(path);
-    makeLegacy(legacy);
-    legacy.close();
-    const upgraded = new Storage(path);
-    assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
-    upgraded.close();
-    const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
-    assert.equal(backups.length, 1);
-    const backupName = backups[0];
-    assert.ok(backupName);
-    // Windows has no POSIX mode bits: chmod is a no-op there and read-only is a file attribute.
-    if (process.platform !== 'win32') {
-      assert.equal(statSync(path).mode & 0o777, 0o600);
-      assert.equal(statSync(join(dir, backupName)).mode & 0o777, 0o600);
-    }
-    const backup = new DatabaseSync(join(dir, backupName));
-    assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 0);
-    assert.equal(backup.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
-    backup.close();
+    // 从零构造旧库：没有经过新版本打开，日志模式仍是 rollback journal。
+    const created = new DatabaseSync(path);
+    createLegacyDatabase(created);
+    created.close();
+    const before = readFileSync(path);
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 0 requires an explicit offline migration to version 11/,
+    );
+    // 拒绝发生在建表、备份和 journal_mode 之前：原库一个字节都没变，也没有备份文件。
+    assert.deepEqual(readFileSync(path), before);
+    assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
+    const check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 0);
+    assert.equal(check.prepare('PRAGMA journal_mode').get()?.journal_mode, 'delete');
+    assert.equal(check.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-for (const version of [8, 9] as const) {
-  test(`版本 ${version} 升级前备份原始数据库`, () => {
+const downgrade = { 8: makeVersion8, 9: makeVersion9, 10: makeVersion10 } as const;
+for (const version of [8, 9, 10] as const) {
+  test(`版本 ${version} 数据库被拒绝且不改动表结构`, () => {
     const dir = mkdtempSync(join(tmpdir(), `loom-v${version}-`));
     const path = join(dir, 'test.db');
     try {
@@ -203,30 +208,32 @@ for (const version of [8, 9] as const) {
       initial.create({ id: 'old', createdAt: '1', request: { messages: ['saved'] } });
       initial.close();
       const legacy = new DatabaseSync(path);
-      legacy.exec(`ALTER TABLE session_cost_totals DROP COLUMN revision;
-        ${version === 8 ? 'ALTER TABLE records DROP COLUMN question;' : ''}
-        PRAGMA user_version = ${version}`);
+      downgrade[version](legacy);
       legacy.close();
-      const upgraded = new Storage(path);
-      assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
-      upgraded.close();
-      const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
-      assert.equal(backups.length, 1);
-      const backup = new DatabaseSync(join(dir, backups[0]!), { readOnly: true });
-      try {
-        assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, version);
-        assert.equal(backup.prepare('SELECT id FROM records').get()?.id, 'old');
-        assert.equal(backup.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
-      } finally {
-        backup.close();
-      }
+      const before = readFileSync(path);
+      assert.throws(
+        () => new Storage(path),
+        new RegExp(`Database schema version ${version} requires an explicit offline migration`),
+      );
+      assert.deepEqual(readFileSync(path), before);
+      assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
+      const check = new DatabaseSync(path, { readOnly: true });
+      assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, version);
+      assert.equal(
+        check
+          .prepare(
+            "SELECT count(*) AS n FROM pragma_table_info('records') WHERE name = 'raw_shared'",
+          )
+          .get()?.n,
+        0,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 }
 
-test('版本 1 升级前备份并保留记录', () => {
+test('版本 1 数据库被拒绝且不补建后续表', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-v1-'));
   const path = join(dir, 'test.db');
   try {
@@ -237,24 +244,16 @@ test('版本 1 升级前备份并保留记录', () => {
     makeLegacy(legacy, 1);
     legacy.close();
 
-    const upgraded = new Storage(path);
-    assert.deepEqual(upgraded.get('old')?.request, { messages: ['saved'] });
-    upgraded.close();
-    const backupName = readdirSync(dir).find((name) => name.startsWith('test.db.backup-'));
-    assert.ok(backupName);
-    const backup = new DatabaseSync(join(dir, backupName));
-    assert.equal(backup.prepare('PRAGMA user_version').get()?.user_version, 1);
-    assert.equal(backup.prepare('SELECT id FROM records').get()?.id, 'old');
-    assert.equal(
-      backup.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
-      0,
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 1 requires an explicit offline migration/,
     );
-    backup.close();
-    const current = new DatabaseSync(path);
-    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 10);
+    assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
+    const current = new DatabaseSync(path, { readOnly: true });
+    assert.equal(current.prepare('PRAGMA user_version').get()?.user_version, 1);
     assert.equal(
       current.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
-      1,
+      0,
     );
     current.close();
   } finally {
@@ -262,7 +261,7 @@ test('版本 1 升级前备份并保留记录', () => {
   }
 });
 
-test('缺少关键约束的旧库拒绝升级并保留备份', () => {
+test('缺少关键约束的旧库报告无法识别且不被改动', () => {
   const schemas = [
     [
       '缺少外键',
@@ -306,16 +305,15 @@ test('缺少关键约束的旧库拒绝升级并保留备份', () => {
       `);
       db.close();
       assert.throws(() => new Storage(path), /Unrecognized/, description);
-      const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
-      assert.equal(backups.length, 1, description);
-      const backupName = backups[0];
-      assert.ok(backupName);
-      for (const file of [path, join(dir, backupName)]) {
-        const check = new DatabaseSync(file);
-        assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 0);
-        assert.equal(check.prepare('SELECT id FROM records').get()?.id, 'old');
-        check.close();
-      }
+      assert.equal(
+        readdirSync(dir).filter((name) => name.includes('.backup-')).length,
+        0,
+        description,
+      );
+      const check = new DatabaseSync(path, { readOnly: true });
+      assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 0, description);
+      assert.equal(check.prepare('SELECT id FROM records').get()?.id, 'old', description);
+      check.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -341,8 +339,10 @@ test('未知数据库及未来版本不会被当成旧库修改', () => {
   }
 });
 
-test('迁移失败时回滚原库并保留升级前备份', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loom-failed-'));
+test('被拒绝的旧库不会被部分建表，等待离线迁移', () => {
+  // 迁移仍是 Task 3 的独立工作：这里只保证旧的启动升级路径彻底消失，
+  // 不会留下「建了一半」的库。将来的迁移测试应基于保留的 legacy-schema.ts 构造旧库。
+  const dir = mkdtempSync(join(tmpdir(), 'loom-no-partial-'));
   const path = join(dir, 'test.db');
   try {
     const storage = new Storage(path);
@@ -352,17 +352,20 @@ test('迁移失败时回滚原库并保留升级前备份', () => {
     makeLegacy(db);
     db.exec('DROP INDEX records_created; CREATE VIEW records_created AS SELECT 1');
     db.close();
-    assert.throws(() => new Storage(path), /records_created/);
-    const backups = readdirSync(dir).filter((name) => name.startsWith('test.db.backup-'));
-    assert.equal(backups.length, 1);
-    const backupName = backups[0];
-    assert.ok(backupName);
-    for (const file of [path, join(dir, backupName)]) {
-      const check = new DatabaseSync(file);
-      assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 0);
-      assert.equal(check.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
-      check.close();
-    }
+    assert.throws(() => new Storage(path), /explicit offline migration/);
+    const check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 0);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    assert.equal(
+      check.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'pi_sources'").get()?.n,
+      0,
+    );
+    assert.equal(
+      check.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'records_created'").get()
+        ?.n,
+      1,
+    );
+    check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -377,15 +380,18 @@ test('中断遗留空数据库可恢复并建立引用索引', () => {
     const db = new DatabaseSync(path);
     const indexes = db.prepare('PRAGMA index_list(refs)').all();
     assert.ok(indexes.some((index) => index.name === 'refs_unit'));
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, storageSchemaVersion);
     db.close();
     storage.close();
+    // Windows has no POSIX mode bits: chmod is a no-op there and read-only is a file attribute.
+    if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
     assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('多个进程同时创建或升级数据库', async () => {
+test('多个进程同时创建数据库', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-concurrent-'));
   const path = join(dir, 'test.db');
   const module = pathToFileURL(join(process.cwd(), 'src/storage.ts')).href;
@@ -418,8 +424,9 @@ test('多个进程同时创建或升级数据库', async () => {
     const db = new DatabaseSync(path);
     makeLegacy(db);
     db.close();
-    await run();
-    assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 1);
+    // 旧库对每个进程都是明确的拒绝，不会有一个进程悄悄升级它。
+    await assert.rejects(run(), /explicit offline migration/);
+    assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -444,7 +451,7 @@ test('现有版本数据库补建索引并保持其他孤立内容', () =>
     assert.ok(plan.some((row) => String(row.detail).includes('refs_unit')));
   }));
 
-test('WAL 模式升级备份包含已提交数据', () => {
+test('WAL 模式的旧库被拒绝且已提交数据仍在', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-wal-'));
   const path = join(dir, 'test.db');
   try {
@@ -453,17 +460,17 @@ test('WAL 模式升级备份包含已提交数据', () => {
     const db = new DatabaseSync(path);
     makeLegacy(db);
     db.exec(
-      "PRAGMA journal_mode = WAL; INSERT INTO records(id, created_at, status, summary, request, forwarded_request) VALUES ('wal', '1', 'in_progress', '{}', '[]', '[]')",
+      "INSERT INTO records(id, created_at, status, summary, request, forwarded_request) VALUES ('wal', '1', 'in_progress', '{}', '[]', '[]')",
     );
-    const upgraded = new Storage(path);
-    assert.equal(upgraded.get('wal')?.id, 'wal');
-    upgraded.close();
-    const backupName = readdirSync(dir).find((name) => name.includes('.backup-'));
-    assert.ok(backupName);
-    const backup = new DatabaseSync(join(dir, backupName));
-    assert.equal(backup.prepare('SELECT id FROM records').get()?.id, 'wal');
-    backup.close();
+    assert.equal(String(db.prepare('PRAGMA journal_mode').get()?.journal_mode), 'wal');
+    assert.throws(() => new Storage(path), /explicit offline migration/);
+    assert.equal(db.prepare('SELECT id FROM records').get()?.id, 'wal');
+    assert.equal(String(db.prepare('PRAGMA journal_mode').get()?.journal_mode), 'wal');
     db.close();
+    assert.equal(
+      readdirSync(dir).find((name) => name.includes('.backup-')),
+      undefined,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

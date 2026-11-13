@@ -1,10 +1,29 @@
 import { Worker } from 'node:worker_threads';
-import type { Completion, CreateRecord, Storage } from './storage.ts';
+import type {
+  CheckpointState,
+  Completion,
+  CreateRecord,
+  Storage,
+  StorageMaintenance,
+} from './storage.ts';
+import { StorageDeadlineError, type StorageErrorInfo, storageError } from './storage-errors.ts';
 
 export type StoragePriority = 'live' | 'interactive' | 'background';
+type Job = {
+  id: number;
+  method: string;
+  args: unknown[];
+  /** 入队时刻与预算：单个 worker 一次只跑一个任务，排队时间必须从预算里扣除。 */
+  budget?: { ms: number; at: number };
+};
 
 export class AsyncStorage {
   private readonly worker: Worker;
+  private lastMaintenance: StorageMaintenance | null = null;
+  private lastMaintenanceError: string | null = null;
+  private readonly maintenanceTimer = setInterval(() => {
+    void this.maintainWhenIdle().catch(() => {});
+  }, 30_000).unref();
   private readonly ready: Promise<void>;
   private nextId = 0;
   private costBatchId = 0;
@@ -12,9 +31,9 @@ export class AsyncStorage {
   private inFlight: number | undefined;
   private closing = false;
   private closed: Promise<void> | undefined;
-  private readonly live: { id: number; method: string; args: unknown[] }[] = [];
-  private readonly interactive: { id: number; method: string; args: unknown[] }[] = [];
-  private readonly background: { id: number; method: string; args: unknown[] }[] = [];
+  private readonly live: Job[] = [];
+  private readonly interactive: Job[] = [];
+  private readonly background: Job[] = [];
   private readonly pending = new Map<
     number,
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -42,16 +61,24 @@ export class AsyncStorage {
     };
     this.worker.on(
       'message',
-      (message: { ready?: boolean; id?: number; result?: unknown; error?: string }) => {
+      (message: {
+        ready?: boolean;
+        id?: number;
+        result?: unknown;
+        error?: StorageErrorInfo | string;
+        maintenance?: StorageMaintenance;
+      }) => {
         if (message.ready !== undefined) {
-          if (message.ready) readyResolve();
-          else fail(new Error(message.error));
+          if (message.ready) {
+            this.lastMaintenance = message.maintenance ?? null;
+            readyResolve();
+          } else fail(storageError(message.error ?? 'Storage worker failed'));
         } else if (message.id !== undefined) {
           const entry = this.pending.get(message.id);
           if (!entry) return;
           this.pending.delete(message.id);
           this.inFlight = undefined;
-          if (message.error) entry.reject(new Error(message.error));
+          if (message.error) entry.reject(storageError(message.error));
           else entry.resolve(message.result);
           // Let completion writes queued by the caller run before another history batch.
           setImmediate(() => this.pump());
@@ -74,7 +101,19 @@ export class AsyncStorage {
     if (!job) return;
     this.inFlight = job.id;
     try {
-      this.worker.postMessage(job);
+      // 预算按派发时的剩余量追加为最后一个参数：排队越久，SQLite 锁等待越短，不会把
+      // 已过截止时刻的任务再拖一个完整 busy_timeout。
+      const remaining = job.budget
+        ? job.budget.ms - (performance.now() - job.budget.at)
+        : undefined;
+      if (
+        remaining !== undefined &&
+        remaining <= 0 &&
+        (job.method === 'create' || job.method === 'complete')
+      )
+        throw new StorageDeadlineError();
+      const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
+      this.worker.postMessage({ id: job.id, method: job.method, args });
     } catch (error) {
       this.pending.get(job.id)?.reject(error as Error);
       this.pending.delete(job.id);
@@ -86,23 +125,59 @@ export class AsyncStorage {
     method: string,
     args: unknown[],
     priority: StoragePriority = 'background',
+    budgetMs?: number,
   ): Promise<T> {
     if (this.closing && method !== 'close') throw new Error('Storage is closing');
+    const enqueuedAt = performance.now();
     await this.ready;
     if (this.failure) throw this.failure;
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
       const queue = method === 'close' ? this.background : this[priority];
-      queue.push({ id, method, args });
+      queue.push({
+        id,
+        method,
+        args,
+        ...(budgetMs === undefined ? {} : { budget: { ms: budgetMs, at: enqueuedAt } }),
+      });
       this.pump();
     });
   }
-  create(input: CreateRecord): Promise<void> {
-    return this.call('create', [input], 'live');
+  create(input: CreateRecord, budgetMs?: number): Promise<void> {
+    return this.call('create', [input], 'live', budgetMs);
   }
-  complete(id: string, completion: Completion): Promise<void> {
-    return this.call('complete', [id, completion], 'live');
+  complete(id: string, completion: Completion, budgetMs?: number): Promise<void> {
+    return this.call('complete', [id, completion], 'live', budgetMs);
+  }
+  get maintenanceState(): StorageMaintenance | null {
+    return this.lastMaintenance;
+  }
+  get maintenanceError(): string | null {
+    return this.lastMaintenanceError;
+  }
+  /** No queued maintenance can accumulate or jump ahead of accepted live work. */
+  async maintainWhenIdle(): Promise<boolean> {
+    if (this.closing || this.failure || this.inFlight !== undefined || this.pending.size)
+      return false;
+    try {
+      this.lastMaintenance = await this.call<StorageMaintenance>('idleMaintenance', []);
+      this.lastMaintenanceError = null;
+      return true;
+    } catch (error) {
+      this.lastMaintenanceError = (error as Error).message;
+      throw error;
+    }
+  }
+  /** 状态读取和 checkpoint 让位给请求写入，但优先于批量历史扫描。 */
+  maintenance(): Promise<StorageMaintenance> {
+    return this.call('maintenance', [], 'interactive');
+  }
+  checkpoint(
+    mode: 'passive' | 'truncate' = 'passive',
+    budgetMs?: number,
+  ): Promise<CheckpointState> {
+    return this.call('checkpoint', [mode], 'interactive', budgetMs);
   }
   saveRequestCost(
     ...args: Parameters<Storage['saveRequestCost']>
@@ -277,6 +352,16 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['listPiEntryPreview']>> {
     return this.call('listPiEntryPreview', args, 'interactive');
   }
+  /**
+   * One page of full history entries. The caller drives the cursor and passes `revision` back as
+   * `expectedRevision`; nothing is retried implicitly, so a changed history is reported instead of
+   * silently mixed with the pages already read.
+   */
+  listPiEntriesBatch(
+    ...args: Parameters<Storage['listPiEntriesBatch']>
+  ): Promise<ReturnType<Storage['listPiEntriesBatch']>> {
+    return this.call('listPiEntriesBatch', args, 'interactive');
+  }
   async listPiEntries(sourceId: string): Promise<ReturnType<Storage['listPiEntries']>> {
     for (let attempt = 0; attempt < 3; attempt++) {
       const before = await this.getPiSourceRef(sourceId);
@@ -348,6 +433,7 @@ export class AsyncStorage {
     return this.call('getPiSyncState', args);
   }
   close(): Promise<void> {
+    clearInterval(this.maintenanceTimer);
     this.closing = true;
     this.closed ??= (async () => {
       try {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -56,7 +56,7 @@ test('home sorting can use an assistant-only index for history timestamps', () =
     const plan = db
       .prepare(`EXPLAIN QUERY PLAN SELECT MAX(timestamp) FROM pi_entries
       WHERE source_id = ? AND generation = ? AND type = 'message'
-      AND json_extract(raw, '$.message.role') = 'assistant'`)
+      AND role = 'assistant'`)
       .all('source', 0);
     assert(plan.some((row) => String(row.detail).includes('pi_entries_assistant_timestamp')));
   } finally {
@@ -907,17 +907,12 @@ test('cost snapshots are immutable and deleted with their request', () => {
   }
 });
 
-test('version 6 upgrade and worker preserve snapshots across restart', async () => {
+test('worker preserves snapshots across restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-cost-'));
   const path = join(dir, 'db.sqlite');
   let storage: AsyncStorage | undefined;
   try {
     new Storage(path).close();
-    const old = new DatabaseSync(path);
-    old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE request_costs; DROP TABLE pi_costs; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 6',
-    );
-    old.close();
     storage = new AsyncStorage(path);
     await storage.create({ id: 'r', createdAt: '2026-01-01', request: {} });
     await storage.putPiSource({
@@ -955,7 +950,17 @@ test('version 6 upgrade and worker preserve snapshots across restart', async () 
         .priceVersion,
       'v2',
     );
-    assert.ok(readdirSync(dir).some((name) => name.includes('.backup-')));
+    // 重启后读到的仍是第一次写入的快照，不会重新计价。
+    const check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(
+      JSON.parse(
+        String(
+          check.prepare("SELECT snapshot FROM request_costs WHERE record_id = 'r'").get()?.snapshot,
+        ),
+      ).priceVersion,
+      'v1',
+    );
+    check.close();
   } finally {
     await storage?.close();
     rmSync(dir, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { Storage } from '../src/storage.ts';
+import { makeVersion } from './legacy-schema.ts';
 
 const source = {
   id: 'source',
@@ -201,7 +202,7 @@ test('pruning is bounded, preserves hide baselines, and invalidates interrupted 
   }
 });
 
-test('version 5 upgrade backs up sync state and persists failure locations', () => {
+test('version 5 database is refused and its sync state stays readable', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v5-'));
   const path = join(dir, 'db.sqlite');
   try {
@@ -209,41 +210,53 @@ test('version 5 upgrade backs up sync state and persists failure locations', () 
     storage.setPiSyncState({ phase: 'failed', completed: 2, failed: 1, error: 'Unavailable' });
     storage.close();
     const old = new DatabaseSync(path);
-    old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 5',
-    );
+    makeVersion(old, 5);
     old.close();
-    storage = new Storage(path);
-    assert.deepEqual(storage.getPiSyncState()?.failures, []);
-    assert.equal(storage.getPiSyncState()?.failed, 1);
-    const failures = [{ root: '/sessions' }, { root: '/other', path: '/other/file.jsonl' }];
+    // 自动升级已经取消：旧库在启动时被明确拒绝，原样留给离线迁移。
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 5 requires an explicit offline migration/,
+    );
+    assert.equal(
+      readdirSync(dir).find((name) => name.includes('.backup-')),
+      undefined,
+    );
+    const check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 5);
+    assert.equal(check.prepare('SELECT failed FROM pi_sync_state').get()?.failed, 1);
+    assert.equal(
+      check
+        .prepare(
+          "SELECT count(*) AS n FROM pragma_table_info('pi_sync_state') WHERE name = 'failures'",
+        )
+        .get()?.n,
+      0,
+    );
+    check.close();
+    // 迁移完成后（Task 3）这份数据仍要能读回来，这里保留字段语义作为迁移验收依据。
+    storage = new Storage(':memory:');
     storage.setPiSyncState({
       phase: 'failed',
       completed: 2,
       failed: 2,
       error: 'Unavailable',
-      failures,
+      failures: [{ root: '/sessions' }, { root: '/other', path: '/other/file.jsonl' }],
     });
+    assert.deepEqual(storage.getPiSyncState()?.failures, [
+      { root: '/sessions' },
+      { root: '/other', path: '/other/file.jsonl' },
+    ]);
     storage.close();
-    storage = new Storage(path);
-    assert.deepEqual(storage.getPiSyncState()?.failures, failures);
-    storage.close();
-    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
-    assert.ok(backup);
-    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
-    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 5);
-    assert.equal(check.prepare('SELECT failed FROM pi_sync_state').get()?.failed, 1);
-    check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('version 4 upgrade retains hidden sessions without inventing a hash', () => {
+test('version 4 database is refused and hidden sessions keep their baseline', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v4-'));
   const path = join(dir, 'db.sqlite');
   try {
-    let storage = new Storage(path);
+    const storage = new Storage(path);
     storage.putPiSource(source);
     storage.hidePiSession(source.sessionId, {
       sourceId: source.id,
@@ -253,29 +266,33 @@ test('version 4 upgrade retains hidden sessions without inventing a hash', () =>
     });
     storage.close();
     const old = new DatabaseSync(path);
-    old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 4',
-    );
+    makeVersion(old, 4);
     old.close();
-    storage = new Storage(path);
-    assert.equal(storage.listHiddenPiSessions()[0]?.baselineHash, null);
-    assert.equal(storage.listHiddenPiSessions()[0]?.baselineIdentity, source.identity);
-    storage.close();
-    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
-    assert.ok(backup);
-    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 4 requires an explicit offline migration/,
+    );
+    assert.equal(
+      readdirSync(dir).find((name) => name.includes('.backup-')),
+      undefined,
+    );
+    const check = new DatabaseSync(path, { readOnly: true });
     assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 4);
+    assert.equal(
+      check.prepare('SELECT baseline_identity FROM pi_hidden').get()?.baseline_identity,
+      source.identity,
+    );
     check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('version 2 upgrade preserves pi history and creates a version 2 backup', () => {
+test('version 2 database is refused and its pi history stays stored', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-v2-'));
   const path = join(dir, 'db.sqlite');
   try {
-    let storage = new Storage(path);
+    const storage = new Storage(path);
     storage.putPiSource(source);
     storage.commitPiBatch({
       sourceId: source.id,
@@ -286,45 +303,47 @@ test('version 2 upgrade preserves pi history and creates a version 2 backup', ()
     });
     storage.close();
     const old = new DatabaseSync(path);
-    old.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; DROP TABLE pi_roots; ALTER TABLE pi_generations DROP COLUMN checkpoint; ALTER TABLE pi_hidden DROP COLUMN baseline_hash; ALTER TABLE pi_sync_state DROP COLUMN failures; ALTER TABLE records DROP COLUMN question; PRAGMA user_version = 2',
-    );
+    makeVersion(old, 2);
     old.close();
-    storage = new Storage(path);
-    assert.equal(storage.getPiProgress(source.id, 0), 10);
-    assert.equal(storage.getPiCheckpoint(source.id, 0), undefined);
-    assert.equal(storage.listPiEntries(source.id)[0]?.id, 'a');
-    storage.close();
-    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
-    assert.ok(backup);
-    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 2 requires an explicit offline migration/,
+    );
+    assert.equal(
+      readdirSync(dir).find((name) => name.includes('.backup-')),
+      undefined,
+    );
+    const check = new DatabaseSync(path, { readOnly: true });
     assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 2);
+    assert.equal(check.prepare('SELECT offset FROM pi_generations').get()?.offset, 10);
+    assert.equal(check.prepare('SELECT id FROM pi_entries').get()?.id, 'a');
     check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('version 1 upgrade backs up and retains captured requests', () => {
+test('version 1 database is refused and captured requests stay stored', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-migrate-'));
   const path = join(dir, 'db.sqlite');
   try {
-    let storage = new Storage(path);
+    const storage = new Storage(path);
     storage.create({ id: 'request', createdAt: '2026', request: { messages: ['original'] } });
     storage.close();
     const db = new DatabaseSync(path);
-    db.exec(
-      'DROP TABLE request_cost_unavailable; DROP TABLE session_cost_totals; DROP TABLE pi_cost_views; ALTER TABLE records DROP COLUMN question; DROP TABLE request_costs; DROP TABLE pi_costs; DROP TABLE pi_roots; DROP TABLE pi_entries; DROP TABLE pi_generations; DROP TABLE pi_sources; DROP TABLE pi_hidden; DROP TABLE pi_sync_state; PRAGMA user_version = 1',
-    );
+    makeVersion(db, 1);
     db.close();
-    storage = new Storage(path);
-    assert.deepEqual(storage.get('request')?.request, { messages: ['original'] });
-    storage.putPiSource(source);
-    storage.close();
-    const backup = readdirSync(dir).find((name) => name.startsWith('db.sqlite.backup-'));
-    assert.ok(backup);
-    const check = new DatabaseSync(join(dir, backup), { readOnly: true });
+    assert.throws(
+      () => new Storage(path),
+      /Database schema version 1 requires an explicit offline migration/,
+    );
+    assert.equal(
+      readdirSync(dir).find((name) => name.includes('.backup-')),
+      undefined,
+    );
+    const check = new DatabaseSync(path, { readOnly: true });
     assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 1);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
     check.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -347,9 +347,23 @@ test('streams upstream bytes and persists request plus latest response without c
     assert.match(new TextDecoder().decode(first.value), /你好/);
     const inProgress = await (await fetch(`${base}/api/requests`)).json();
     assert.equal(inProgress[0]?.state, 'in_progress');
-    assert.deepEqual((await (await fetch(`${base}/api/status`)).json()).storage, {
+    const { maintenance, maintenanceError, ...queueStatus } = (
+      await (await fetch(`${base}/api/status`)).json()
+    ).storage;
+    assert.equal(maintenance?.journalMode, 'wal');
+    assert.equal(maintenance?.synchronous, 2);
+    assert.ok(Number.isFinite(Date.parse(maintenance.sampledAt)));
+    assert.equal(maintenanceError, null);
+    assert.deepEqual(queueStatus, {
       pending: 0,
       pendingBytes: 0,
+      accepted: 1,
+      succeeded: 1,
+      failed: 0,
+      timedOut: 0,
+      dependencyFailed: 0,
+      rejectedFull: 0,
+      retrying: 0,
       error: null,
       missing: 0,
     });
@@ -477,6 +491,12 @@ test('write failure does not interrupt successful upstream response and is visib
     assert.match(status.warnings.join(' '), /记录失败/);
     const storageStatus = (await (await fetch(`${base}/api/status`)).json()).storage;
     assert.equal(storageStatus.missing, 1);
+    assert.equal(
+      storageStatus.failed,
+      1,
+      'the UI can tell a permanent failure apart from a backlog',
+    );
+    assert.equal(storageStatus.succeeded, 0);
     assert.ok(storageStatus.error);
     assert.equal(
       (await fetch(`${base}/api/requests`, { headers: { origin: 'https://evil.example' } })).status,

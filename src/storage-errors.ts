@@ -54,3 +54,40 @@ export class StorageDeadlineError extends Error {
     this.name = 'StorageDeadlineError';
   }
 }
+
+/** Missing bodies must be reported instead of displaying a silently shortened history. */
+export class PiEntryBodyMissingError extends Error {
+  readonly entryId: string;
+  constructor(entryId: string) {
+    super(`Pi history entry ${entryId} has no stored body; the stored history is incomplete`);
+    this.name = 'PiEntryBodyMissingError';
+    this.entryId = entryId;
+  }
+}
+
+// Name-based checks: the worker boundary rebuilds errors, so `instanceof` does not survive it.
+export function isPiEntryBodyMissingError(error: unknown): boolean {
+  return (error as Error | undefined)?.name === 'PiEntryBodyMissingError';
+}
+
+/**
+ * The caller's expected history revision no longer matches the active generation, so continuing a
+ * paged read would splice two versions of the history together. The name is kept verbatim by
+ * `storageErrorInfo`, so the worker boundary still delivers an identifiable error.
+ */
+export class PiRevisionMismatchError extends Error {
+  readonly expected: string;
+  readonly actual: string;
+  constructor(expected: string, actual: string) {
+    super(
+      `Pi history changed during the batch read (expected revision ${expected}, now ${actual})`,
+    );
+    this.name = 'PiRevisionMismatchError';
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+export function isPiRevisionMismatch(error: unknown): boolean {
+  return (error as Error | undefined)?.name === 'PiRevisionMismatchError';
+}

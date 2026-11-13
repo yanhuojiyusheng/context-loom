@@ -4255,17 +4255,35 @@ function poll() {
     statusPending = true;
     void api<{
       warnings?: string[];
-      storage?: { pending: number; pendingBytes: number; error: string | null; missing: number };
+      storage?: {
+        pending: number;
+        pendingBytes: number;
+        error: string | null;
+        missing: number;
+        // 旧服务的 /api/status 没有这些分类计数，缺失时按 0 处理而不是假装没有积压。
+        failed?: number;
+        timedOut?: number;
+        rejectedFull?: number;
+        retrying?: number;
+        maintenance?: { walBytes: number; checkpoint: { busy: boolean }; sampledAt: string } | null;
+        maintenanceError?: string | null;
+      };
     }>('/api/status')
       .then((status) => {
         el('connection').textContent = '本地已连接 · 每 2 秒更新';
         const messages = [...(status.warnings ?? [])];
-        if (status.storage?.pending)
-          messages.push(
-            `待写入：${status.storage.pending} 条，${status.storage.pendingBytes} 字节`,
-          );
-        if (status.storage?.error) messages.push(`存储失败：${status.storage.error}`);
-        if (status.storage?.missing) messages.push(`记录可能缺失：${status.storage.missing} 条`);
+        const storage = status.storage;
+        if (storage?.pending)
+          messages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
+        if (storage?.retrying) messages.push(`正在重试写入：${storage.retrying} 条`);
+        if (storage?.timedOut) messages.push(`写入超时放弃：${storage.timedOut} 条`);
+        if (storage?.failed) messages.push(`写入失败：${storage.failed} 条`);
+        if (storage?.rejectedFull) messages.push(`队列已满未写入：${storage.rejectedFull} 条`);
+        if (storage?.maintenance?.checkpoint.busy)
+          messages.push(`历史读取尚未结束，日志暂未回收：${storage.maintenance.walBytes} 字节`);
+        if (storage?.maintenanceError) messages.push(`日志维护失败：${storage.maintenanceError}`);
+        if (storage?.error) messages.push(`存储失败：${storage.error}`);
+        if (storage?.missing) messages.push(`记录可能缺失：${storage.missing} 条`);
         statusWarnings = messages;
         clearOperationError('status');
         renderWarnings();

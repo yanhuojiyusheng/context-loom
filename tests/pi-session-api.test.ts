@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { createLoomServer } from '../src/server.ts';
@@ -568,6 +569,204 @@ test('a cached detail is not reused after the source advances', async () => {
     assert.equal(second.status, 200);
     assert.deepEqual(second.body.leaves, ['left', 'tail']);
     assert.equal(second.body.projection.path.at(-1).id, 'tail');
+  });
+});
+
+test('a warm detail answers from metadata without listing sources or reading bodies', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    const first = await json(base, '/api/pi/sessions/source?compact=1&leaf=right');
+    assert.equal(first.status, 200);
+    const calls: string[] = [];
+    const watched = [
+      'listPiSources',
+      'listPiEntries',
+      'listPiEntriesBatch',
+      'listPiGenerations',
+    ] as const;
+    for (const name of watched) {
+      const original = storage[name].bind(storage) as (...args: unknown[]) => unknown;
+      (storage as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        calls.push(name);
+        return original(...args);
+      };
+    }
+    const warm = await json(base, '/api/pi/sessions/source?compact=1&leaf=right');
+    assert.equal(warm.status, 200);
+    assert.deepEqual(warm.body, first.body);
+    // 命中缓存只查元信息：不列来源、不读任何正文，也不重新读代信息。
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('paged reads keep the whole history in one untruncated response', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await storage.putPiSource({
+      id: 'long',
+      sessionId: 'long-session',
+      path: join(dir, 'long.jsonl'),
+      root: dir,
+      identity: 'synthetic-long',
+      status: 'available',
+    });
+    const entries = Array.from({ length: 70 }, (_, index) => ({
+      id: `e${index}`,
+      parentId: index === 0 ? null : `e${index - 1}`,
+      type: 'message',
+      timestamp: null,
+      offset: index * 10,
+      raw: {
+        type: 'message',
+        id: `e${index}`,
+        parentId: index === 0 ? null : `e${index - 1}`,
+        message: { role: index % 2 ? 'assistant' : 'user', content: `entry-${index}` },
+      },
+    }));
+    await storage.commitPiBatch({
+      sourceId: 'long',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 700,
+      entries,
+    });
+    const result = await json(base, '/api/pi/sessions/long?compact=1');
+    assert.equal(result.status, 200);
+    // 多批读取最终仍然拼回完整历史（70 条 > 每批 32 条），API 内容没有被截断。
+    assert.equal(result.body.projection.path.length, 70);
+    assert.equal(result.body.projection.path.at(-1).id, 'e69');
+    assert.deepEqual(result.body.tokens, (await json(base, '/api/pi/sessions/long')).body.tokens);
+  });
+});
+
+test('an append during a paged detail read answers 409 instead of mixing versions', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    // 70 条历史需要三批才读完，追加发生在第一批之后，即分页循环中途。
+    await storage.putPiSource({
+      id: 'source',
+      sessionId: 'session',
+      path: join(dir, 'source.jsonl'),
+      root: dir,
+      identity: 'synthetic-source',
+      status: 'available',
+    });
+    await storage.commitPiBatch({
+      sourceId: 'source',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 700,
+      entries: Array.from({ length: 70 }, (_, index) => ({
+        id: `e${index}`,
+        parentId: index === 0 ? null : `e${index - 1}`,
+        type: 'message',
+        timestamp: null,
+        offset: index * 10,
+        raw: {
+          type: 'message',
+          id: `e${index}`,
+          parentId: index === 0 ? null : `e${index - 1}`,
+          message: { role: index % 2 ? 'assistant' : 'user', content: `entry-${index}` },
+        },
+      })),
+    });
+    const original = storage.listPiEntriesBatch.bind(storage);
+    let attempts = 0;
+    storage.listPiEntriesBatch = async (...args) => {
+      attempts++;
+      const batch = await original(...args);
+      if (attempts === 1) {
+        await storage.commitPiBatch({
+          sourceId: 'source',
+          generation: 0,
+          expectedOffset: 700,
+          offset: 710,
+          entries: [
+            {
+              id: 'tail',
+              parentId: 'e69',
+              type: 'message',
+              timestamp: null,
+              offset: 700,
+              raw: {
+                type: 'message',
+                id: 'tail',
+                parentId: 'e69',
+                message: { role: 'user', content: 'tail' },
+              },
+            },
+          ],
+        });
+      }
+      return batch;
+    };
+    const conflicted = await json(base, '/api/pi/sessions/source');
+    // 第二批读取带着旧 revision 进来，在读到任何新数据之前就被拒绝。
+    assert.equal(attempts, 2);
+    assert.equal(conflicted.status, 409);
+    assert.equal(conflicted.body.retry, true);
+    assert.match(conflicted.body.error, /Pi history changed/);
+    // 不缓存冲突结果，也不无限重试：下一次请求按新版本正常返回。
+    const fresh = await json(base, '/api/pi/sessions/source');
+    assert.equal(fresh.status, 200);
+    assert.equal(fresh.body.projection.path.length, 71);
+    assert.equal(fresh.body.projection.path.at(-1).id, 'tail');
+  });
+});
+
+test('a change after the last page is caught before the projection is cached', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    const original = storage.piHistoryRevision.bind(storage);
+    let reads = 0;
+    // 第一次是缓存键，最后一次是读完所有批次后的复核：把复核结果改成另一个版本，模拟在
+    // 最后一批之后、复核之前发生的追加。
+    storage.piHistoryRevision = async (sourceId: string) => {
+      const revision = await original(sourceId);
+      reads++;
+      return reads === 2 ? `${revision}:moved` : revision;
+    };
+    const conflicted = await json(base, '/api/pi/sessions/source');
+    assert.equal(reads, 2);
+    assert.equal(conflicted.status, 409);
+    assert.equal(conflicted.body.retry, true);
+    assert.match(conflicted.body.error, /Pi history changed/);
+    storage.piHistoryRevision = original;
+    const fresh = await json(base, '/api/pi/sessions/source');
+    assert.equal(fresh.status, 200);
+    assert.deepEqual(fresh.body.leaves, ['left', 'right']);
+  });
+});
+
+test('a missing entry body is reported instead of answering a shorter history', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source', 'session');
+    await storage.commitPiBatch({
+      sourceId: 'source',
+      generation: 0,
+      expectedOffset: 30,
+      offset: 40,
+      entries: [
+        {
+          id: 'dropped',
+          parentId: 'right',
+          type: 'message',
+          timestamp: null,
+          offset: 30,
+          raw: { type: 'message', id: 'dropped', message: { role: 'user', content: 'x' } },
+        },
+      ],
+    });
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    try {
+      db.prepare('DELETE FROM pi_entry_bodies WHERE source_id = ? AND id = ?').run(
+        'source',
+        'dropped',
+      );
+    } finally {
+      db.close();
+    }
+    const result = await json(base, '/api/pi/sessions/source');
+    assert.equal(result.status, 500);
+    assert.match(result.body.error, /has no stored body/);
   });
 });
 

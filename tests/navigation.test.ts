@@ -578,6 +578,28 @@ test('storage warnings and in-progress records are visible without usage data', 
   assert.doesNotMatch(el('content').text(), /记录不完整/);
 });
 
+test('storage queue counters explain retries and dropped writes', async () => {
+  const { el } = await page('?session=first', [], {
+    warnings: [],
+    storage: {
+      pending: 0,
+      pendingBytes: 0,
+      error: null,
+      missing: 2,
+      retrying: 1,
+      timedOut: 3,
+      failed: 4,
+      rejectedFull: 5,
+    },
+  });
+  const text = el('warning').text();
+  assert.match(text, /正在重试写入：1 条/);
+  assert.match(text, /写入超时放弃：3 条/);
+  assert.match(text, /写入失败：4 条/);
+  assert.match(text, /队列已满未写入：5 条/);
+  assert.match(text, /记录可能缺失：2 条/u);
+});
+
 test('polling clears pending warnings and reloads completed request', async () => {
   const elements = new Map<string, Element>();
   const el = (id: string) => {

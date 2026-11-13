@@ -14,6 +14,8 @@ import {
   stopService,
 } from './service.ts';
 import { Storage, verifyBackup } from './storage.ts';
+import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
+import { deleteBackup, storageReport } from './storage-space.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
@@ -25,6 +27,12 @@ Usage:
   loom uninstall pi    Remove the managed pi extension (keep records and service)
   loom status          Show the running service identity (never starts it)
   loom serve           Run the service in the foreground
+  loom storage report                  Show main/WAL/backup/other bytes (no database scan)
+  loom storage backups                 List managed backup files
+  loom storage delete-backup <name> [--confirm]   Preview or delete exactly one backup offline
+  loom storage migrate [--confirm]      Preview or migrate offline, retaining original database
+  loom storage recover                 Finish an interrupted, verified migration offline
+  loom storage rollback [--confirm]     Roll back offline only while database contents are unchanged
   loom backup <file>   Copy the record database to a new file (service must be stopped)
   loom prune --before <date> --confirm   Delete finished records older than an ISO date
   loom prune --keep <n> --confirm        Keep only the newest n finished records`;
@@ -83,12 +91,16 @@ async function withOfflineStorage<T>(
   const database = join(options.dataDir, 'loom.sqlite');
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
   const release = lockDataDirectory(options.dataDir);
-  const storage = new Storage(database);
+  let storage: Storage | undefined;
   try {
+    storage = new Storage(database);
     return run(storage);
   } finally {
-    storage.close();
-    release();
+    try {
+      storage?.close();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -155,6 +167,54 @@ async function pruneCommand(options: ServiceOptions, args: string[]): Promise<vo
   });
 }
 
+async function storageCommand(options: ServiceOptions, args: string[]): Promise<void> {
+  const [action, ...rest] = args;
+  if ((action === 'report' || action === 'backups') && rest.length === 0) {
+    const report = storageReport(options.dataDir);
+    console.log(JSON.stringify(action === 'report' ? report : report.backups, null, 2));
+    return;
+  }
+  const confirm = rest.at(-1) === '--confirm';
+  const values = confirm ? rest.slice(0, -1) : rest;
+  if (action === 'delete-backup' && values.length === 1 && values[0]) {
+    const running = await findService(options.baseUrl);
+    if (running) throw new Error('Service is running; run "loom stop" first.');
+    console.log(JSON.stringify(deleteBackup(options.dataDir, values[0], confirm), null, 2));
+    return;
+  }
+  if (
+    (action === 'migrate' || action === 'rollback' || action === 'recover') &&
+    values.length === 0
+  ) {
+    if (action === 'recover' && confirm) throw new Error('Usage: loom storage recover');
+    if (action !== 'recover' && !confirm) {
+      console.log(
+        `Preview: ${action} ${join(options.dataDir, 'loom.sqlite')}. Service must be stopped. Pass --confirm to apply.`,
+      );
+      console.log(JSON.stringify(storageReport(options.dataDir), null, 2));
+      return;
+    }
+    const running = await findService(options.baseUrl);
+    if (running) throw new Error('Service is running; run "loom stop" first.');
+    const progress = (phase: string) => console.error(`storage: ${phase}`);
+    if (action === 'migrate')
+      console.log(
+        JSON.stringify(migrateStorage(options.dataDir, { onProgress: progress }), null, 2),
+      );
+    else if (action === 'rollback') {
+      rollbackMigration(options.dataDir, { onProgress: progress });
+      console.log('rollback complete; former active database retained as pre-rollback backup.');
+    } else {
+      recoverMigration(options.dataDir);
+      console.log('recovery complete (or no pending migration).');
+    }
+    return;
+  }
+  throw new Error(
+    'Usage: loom storage report|backups|delete-backup <name> [--confirm]|migrate [--confirm]|recover|rollback [--confirm]',
+  );
+}
+
 async function main(args: string[]): Promise<void> {
   const [command, target] = args;
   if (command === 'help' || command === '--help' || command === '-h') {
@@ -170,6 +230,10 @@ async function main(args: string[]): Promise<void> {
   }
 
   const options = serviceOptions();
+  if (command === 'storage') {
+    await storageCommand(options, args.slice(1));
+    return;
+  }
   if (command === 'backup') {
     await backupCommand(options, args.slice(1));
     return;

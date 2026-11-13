@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { type Completion, type CreateRecord, Storage } from './storage.ts';
+import { storageErrorInfo } from './storage-errors.ts';
 
 if (!parentPort) throw new Error('Storage worker requires a parent');
 const port = parentPort;
@@ -10,9 +11,9 @@ try {
   mkdirSync(dirname(workerData as string), { recursive: true, mode: 0o700 });
   storage = new Storage(workerData as string);
   storage.recover();
-  port.postMessage({ ready: true });
+  port.postMessage({ ready: true, maintenance: storage.maintenance() });
 } catch (error) {
-  port.postMessage({ ready: false, error: String(error) });
+  port.postMessage({ ready: false, error: storageErrorInfo(error) });
   port.close();
   throw error;
 }
@@ -21,10 +22,27 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
     let result: unknown;
     switch (method) {
       case 'create':
-        result = storage.create(args[0] as CreateRecord);
+        result = storage.create(args[0] as CreateRecord, args[1] as number | undefined);
         break;
       case 'complete':
-        result = storage.complete(args[0] as string, args[1] as Completion);
+        result = storage.complete(
+          args[0] as string,
+          args[1] as Completion,
+          args[2] as number | undefined,
+        );
+        break;
+      case 'idleMaintenance':
+        storage.checkpoint('truncate', 0);
+        result = storage.maintenance();
+        break;
+      case 'maintenance':
+        result = storage.maintenance();
+        break;
+      case 'checkpoint':
+        result = storage.checkpoint(
+          args[0] as 'passive' | 'truncate',
+          args[1] as number | undefined,
+        );
         break;
       case 'saveRequestCost':
         result = storage.saveRequestCost(...(args as Parameters<Storage['saveRequestCost']>));
@@ -147,6 +165,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'listPiEntries':
         result = storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));
         break;
+      case 'listPiEntriesBatch':
+        result = storage.listPiEntriesBatch(...(args as Parameters<Storage['listPiEntriesBatch']>));
+        break;
       case 'hidePiSession':
         result = storage.hidePiSession(...(args as Parameters<Storage['hidePiSession']>));
         break;
@@ -189,6 +210,7 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
     }
     port.postMessage({ id, result });
   } catch (error) {
-    port.postMessage({ id, error: String(error) });
+    // Keep code/errcode so callers can tell a transient BUSY from a permanent failure.
+    port.postMessage({ id, error: storageErrorInfo(error) });
   }
 });

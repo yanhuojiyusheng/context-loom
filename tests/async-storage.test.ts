@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { isTransientStorageError } from '../src/storage-errors.ts';
 
 test('a brief external write lock does not lose a queued record', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-storage-busy-'));
@@ -153,6 +154,131 @@ test('an interactive detail read overtakes queued history batches while live wri
       'every history batch still runs',
     );
     await store.close();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('time spent waiting for the worker is deducted from the lock budget', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-budget-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const locker = new DatabaseSync(path);
+  const input = (id: string) => ({
+    id,
+    createdAt: new Date().toISOString(),
+    request: {},
+    summary: {},
+  });
+  try {
+    await store.create(input('warm'));
+    locker.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    const budget = 250;
+    const rejectedAt = (promise: Promise<unknown>) =>
+      promise.then(
+        () => {
+          throw new Error('expected the locked write to fail');
+        },
+        (error: Error) => ({ error, at: performance.now() }),
+      );
+    const firstStarted = performance.now();
+    const first = rejectedAt(store.create(input('first'), budget));
+    const second = rejectedAt(store.create(input('second'), budget));
+    const firstFailure = await first;
+    const secondFailure = await second;
+    assert.match(firstFailure.error.message, /locked/i);
+    assert.match(secondFailure.error.message, /locked|deadline/i);
+    assert.ok(
+      firstFailure.at - firstStarted >= budget - 20,
+      `the first write actually waited its budget (${Math.round(firstFailure.at - firstStarted)} ms)`,
+    );
+    assert.ok(
+      secondFailure.at - firstFailure.at < 120,
+      `the queued write must not get a fresh budget (${Math.round(secondFailure.at - firstFailure.at)} ms)`,
+    );
+  } finally {
+    try {
+      locker.exec('ROLLBACK');
+    } catch {
+      /* already rolled back */
+    }
+    locker.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an expired worker job is never dispatched even if the database unlocks before dispatch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-expired-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const locker = new DatabaseSync(path);
+  try {
+    locker.exec('BEGIN IMMEDIATE');
+    const first = store.create({ id: 'blocking', createdAt: 'now', request: {} }, 100).catch(() => {
+      locker.exec('ROLLBACK');
+    });
+    const second = store.create({ id: 'expired', createdAt: 'now', request: {} }, 10);
+    const rejection = assert.rejects(second, /deadline/i);
+    await first;
+    await rejection;
+    assert.equal(await store.get('expired'), undefined);
+  } finally {
+    locker.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('idle maintenance reports WAL busy readers and reclaims after release', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-idle-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const reader = new DatabaseSync(path);
+  try {
+    reader.exec('BEGIN; SELECT * FROM records');
+    await store.create({ id: 'live', createdAt: 'now', request: { messages: [] } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(await store.maintainWhenIdle(), true);
+    assert.equal(store.maintenanceState?.checkpoint.busy, true);
+    assert.ok((store.maintenanceState?.walBytes ?? 0) > 0);
+    reader.exec('ROLLBACK');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(await store.maintainWhenIdle(), true);
+    assert.equal(store.maintenanceState?.checkpoint.busy, false);
+    assert.equal(store.maintenanceState?.walBytes, 0);
+  } finally {
+    reader.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('worker errors keep the sqlite code so only transient locks look retryable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-error-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  try {
+    const input = {
+      id: 'duplicate',
+      createdAt: new Date().toISOString(),
+      request: {},
+      summary: {},
+    };
+    await store.create(input);
+    const error = await store.create(input).then(
+      () => undefined,
+      (failure: Error & { code?: string; errcode?: number }) => failure,
+    );
+    assert.ok(error instanceof Error, 'the second insert must fail');
+    assert.equal(error.code, 'ERR_SQLITE_ERROR', 'the worker must not reduce the error to text');
+    assert.equal(typeof error.errcode, 'number');
+    assert.equal(isTransientStorageError(error), false, 'a constraint error is not worth a retry');
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });

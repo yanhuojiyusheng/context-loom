@@ -30,7 +30,12 @@ import {
 } from './pi-thinking.ts';
 import { decodeResponse, object, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
-import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
+import type { HomeSessionSort, HomeSortDirection, PiEntryRow } from './storage.ts';
+import {
+  isPiEntryBodyMissingError,
+  isPiRevisionMismatch,
+  PiRevisionMismatchError,
+} from './storage-errors.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
@@ -360,8 +365,10 @@ export function createLoomServer({
           dataDir: resolve(dataDir),
           warnings,
           storage: {
-            pending: queue?.pending.items ?? 0,
-            pendingBytes: queue?.pending.bytes ?? 0,
+            // 队列分类计数与积压同一来源，前端据此说明「正在重试」和「已丢弃」，不能只看 pending。
+            ...queue.stats,
+            maintenance: storage.maintenanceState,
+            maintenanceError: storage.maintenanceError,
             error: storageError,
             missing,
           },
@@ -623,7 +630,9 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid source ID' });
           return;
         }
-        const [source] = await storage.listPiSources(id);
+        // Existence and the stored version are read without the source listing or any entry
+        // body, so a warm cache answers a detail request without touching history.
+        const source = await storage.getPiSourceRef(id);
         if (!source || source.status === 'cleaned') {
           json(res, 404, { error: 'Source not found' });
           return;
@@ -636,20 +645,40 @@ export function createLoomServer({
           const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
           const leaf = params.get('leaf');
           const compact = params.has('compact');
-          // The cache key names the exact stored version, so an appended or switched
-          // generation can never be answered from an older projection.
-          const key = [
-            id,
-            String(source.activeGeneration ?? ''),
-            String(source.activeOffset ?? ''),
-            leaf ?? '',
-            compact ? 'compact' : 'full',
-          ].join('|');
+          // The key names the exact stored version (generation, entry count, last offset), so an
+          // appended or switched generation can never be answered from an older projection.
+          const expectedRevision = await storage.piHistoryRevision(id);
+          const key = [id, expectedRevision, leaf ?? '', compact ? 'compact' : 'full'].join('|');
           const detail = details.piDetail(key, async () => {
-            const rows = await storage.listPiEntries(id);
+            const [fullSource] = await storage.listPiSources(id);
+            if (!fullSource || fullSource.status === 'cleaned') return null;
             const header = (await storage.listPiGenerations(id)).find((item) => item.active)
               ?.checkpoint?.header;
-            return { rows, source, header, leaf, compact };
+            // Pages are read under one revision so an append or generation switch during the
+            // read is reported instead of splicing two versions together. Every page still ends
+            // up in one array: the response itself is not truncated, only its read is paged.
+            const rows: PiEntryRow[] = [];
+            let after = -1;
+            for (;;) {
+              const batch = await storage.listPiEntriesBatch(
+                id,
+                after,
+                32,
+                1024 * 1024,
+                expectedRevision,
+              );
+              rows.push(...batch.rows);
+              if (batch.done) break;
+              if (batch.nextAfter <= after)
+                throw new Error('Pi history paging did not advance; please retry');
+              after = batch.nextAfter;
+            }
+            // The last page completed before this check, so a change after it is not covered by
+            // the per-page revision guard; the loader refuses to hand back a mixed projection.
+            const finalRevision = await storage.piHistoryRevision(id);
+            if (finalRevision !== expectedRevision)
+              throw new PiRevisionMismatchError(expectedRevision, finalRevision);
+            return { rows, source: fullSource, header, leaf, compact };
           });
           // A browser that aborted while the projection is still queued frees its slot.
           res.once('close', detail.cancel);
@@ -662,6 +691,18 @@ export function createLoomServer({
             if (res.destroyed || isDetailCancelled(error)) return;
             if (isDetailBusyError(error)) {
               json(res, 503, { error: (error as Error).message });
+              return;
+            }
+            // History moved under the reader (an append or generation switch). Nothing was
+            // cached; the browser can simply ask again for the new version.
+            if (isPiRevisionMismatch(error)) {
+              json(res, 409, { error: (error as Error).message, retry: true });
+              return;
+            }
+            // A stored entry lost its body: say the history is incomplete rather than answering
+            // with a shorter one that would look complete.
+            if (isPiEntryBodyMissingError(error)) {
+              json(res, 500, { error: (error as Error).message });
               return;
             }
             throw error;
@@ -681,6 +722,12 @@ export function createLoomServer({
           parts.length === 2 &&
           ['hide', 'restore', 'delete-missing'].includes(parts[1] ?? '')
         ) {
+          // 会话操作仍读完整来源行：它比对 identity/path，不能拿精简引用替代。
+          const [source] = await storage.listPiSources(id);
+          if (!source || source.status === 'cleaned') {
+            json(res, 404, { error: 'Source not found' });
+            return;
+          }
           const deleting = parts[1] === 'delete-missing';
           if (deleting) {
             let body = '';
