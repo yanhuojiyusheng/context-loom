@@ -1,0 +1,61 @@
+{
+  "node": "v24.20.0",
+  "platform": "linux",
+  "storageModule": "<repo>/src/storage.ts",
+  "config": {
+    "sources": 48,
+    "entries": 64,
+    "records": 240
+  },
+  "inputHash": "e525fdabadcd838f9517ce48106d03dfcbb99fe72d7bbb884549d42e36163831",
+  "rawInputBytes": 88085922,
+  "obsoleteGenerations": 6,
+  "databaseBytes": 93151232,
+  "peakFootprintBytes": 92450816,
+  "peakRssBytes": 248307712,
+  "timingsMs": {
+    "piBatchWrite": {
+      "count": 48,
+      "p50": 38.42213600000014,
+      "p95": 110.08247800000026,
+      "max": 169.40723499999967
+    },
+    "proxyCreateComplete": {
+      "count": 240,
+      "p50": 30.140972999999576,
+      "p95": 68.06601999999839,
+      "max": 160.4264319999993
+    },
+    "piSourceList": {
+      "count": 20,
+      "p50": 107.76773800000228,
+      "p95": 126.43997000000309,
+      "max": 127.00515900000028
+    },
+    "homeTokensPage": {
+      "count": 20,
+      "p50": 31.118941999997332,
+      "p95": 39.08191299999817,
+      "max": 39.54669300000023
+    },
+    "costCold": {
+      "count": 1,
+      "p50": 1376.0164920000007,
+      "p95": 1376.0164920000007,
+      "max": 1376.0164920000007
+    },
+    "costWarm": {
+      "count": 20,
+      "p50": 2.4491180000004533,
+      "p95": 3.7364850000012666,
+      "max": 5.8749470000002475
+    },
+    "piFullSourceDetail": {
+      "count": 8,
+      "p50": 4.734337000001688,
+      "p95": 5.770966000000044,
+      "max": 5.770966000000044
+    }
+  },
+  "limitations": "Synthetic data; warm SQLite/OS caches; full-source detail still materializes a whole source. RSS includes deterministic payload generation. Excludes HTTP and tokenizer work. Input hash must match between runs. Final database size is after closing/checkpointing; peak footprint is sampled after writes."
+}

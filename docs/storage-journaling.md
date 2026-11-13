@@ -2,7 +2,7 @@
 
 文件库使用 `PRAGMA journal_mode = WAL` 和 `PRAGMA synchronous = FULL`。常规读事务可以与写提交并行，避免旧版 DELETE 模式下长读事务阻塞 COMMIT。FULL 保留提交时的同步落盘策略；磁盘、文件系统仍须正确实现 fsync。WAL 不允许多个写事务同时提交，也不能消除所有 BUSY/LOCKED。
 
-此前基于约 5 MB 合成库的 DELETE + FULL / WAL + NORMAL 比较不足以解释多 GB 正文查询的开销。本轮同时重构正文和摘要、列表查询及维护方式，保持 FULL。
+此前基于约 5 MB 合成库的 DELETE + FULL / WAL + NORMAL 比较不足以解释多 GB 正文查询的开销。本轮同时重构正文和摘要、列表查询及维护方式，保持 FULL，测量见[完整基准报告](benchmarks/storage-refactor-2026-11-13.md)。
 
 ## 连接与队列
 

@@ -1,0 +1,10 @@
+{
+  "fixture": "10000 records × 300 units, 3 million refs; no pi bodies",
+  "batchRows": 4096,
+  "sourceBytes": 361955328,
+  "targetBytes": 362004480,
+  "copyMs": 43457.982905,
+  "verifyMs": 12562.737384,
+  "refs": 3000000,
+  "integrity": "ok"
+}

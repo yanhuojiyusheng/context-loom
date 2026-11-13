@@ -75,3 +75,5 @@ loom storage rollback --confirm
 每 1,000 页自动 checkpoint；worker 完全空闲时每 30 秒尝试一次零锁等待的 TRUNCATE，关闭时再做有上限的尝试。长读事务可能使 WAL 持续增长，无法保证任意外部读者存在时仍有固定体积上限。
 
 `GET /api/status` 返回队列状态和最近一次维护采样（`sampledAt`、WAL 大小、checkpoint busy、维护错误），不为轮询额外查询数据库。页面报告重试、超时、队列满和 WAL 被读者阻塞。采样不是实时大小；没有新采样不能解读为当前 WAL 为零。此次修复不能找回之前已经丢失的记录。
+
+性能与完整详情的代价见[基准报告](benchmarks/storage-refactor-2026-11-13.md)。

@@ -1,0 +1,101 @@
+{
+  "date": "2026-11-13",
+  "deploymentSeconds": 714.810300754998,
+  "migration": {
+    "beforeBytes": 7770009600,
+    "afterBytes": 4460716032,
+    "savedBytes": 3309293568,
+    "savedPercent": 42.59059818922232,
+    "verified": {
+      "sourceVersion": 10,
+      "targetVersion": 11,
+      "compared": {
+        "records": 16178,
+        "units": 43731,
+        "refs": 3077939,
+        "pi_roots": 1,
+        "pi_sources": 1571,
+        "pi_generations": 1573,
+        "pi_entries": 280859,
+        "pi_hidden": 0,
+        "pi_sync_state": 1,
+        "request_costs": 7361,
+        "pi_costs": 95498
+      },
+      "cleared": {
+        "pi_cost_views": 1563,
+        "request_cost_unavailable": 7773,
+        "session_cost_totals": 2410
+      },
+      "integrity": "ok"
+    }
+  },
+  "maintenanceAtStartup": {
+    "sampledAt": "2026-11-13T08:34:46.999Z",
+    "journalMode": "wal",
+    "synchronous": 2,
+    "walBytes": 0,
+    "pageCount": 1089042,
+    "pageSize": 4096,
+    "checkpoint": {
+      "busy": false,
+      "log": -1,
+      "checkpointed": -1
+    }
+  },
+  "retainedBackups": [
+    {
+      "name": "loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9",
+      "bytes": 6544519168
+    },
+    {
+      "name": "loom.sqlite.rollback-bddc9050-f392-4c61-a2e8-a3b6e1e8f9cb",
+      "bytes": 7770009600
+    }
+  ],
+  "storageSnapshotAfterTemporaryCleanup": {
+    "databaseBytes": 4539228160,
+    "companionBytes": 32768,
+    "backupBytes": 14314528768,
+    "otherBytes": 1309246230,
+    "totalBytes": 20163035926
+  },
+  "ownedTemporaryCandidateRemovedBytes": 4459012096,
+  "httpSamples": {
+    "notes": "Single observations after restart and a later warm-cache pass; not p95, not a controlled old/new comparison.",
+    "first": [
+      {
+        "path": "/api/home/sessions?limit=20&sort=tokens",
+        "ms": 2350.89,
+        "bytes": 6598673
+      },
+      {
+        "path": "/api/pi/sessions",
+        "ms": 24517.74,
+        "bytes": 3592911
+      }
+    ],
+    "warm": [
+      {
+        "path": "/api/home/sessions?limit=20&sort=updated",
+        "ms": 307.41,
+        "bytes": 3353178
+      },
+      {
+        "path": "/api/home/sessions?limit=20&sort=tokens",
+        "ms": 791.9,
+        "bytes": 6598673
+      },
+      {
+        "path": "/api/pi/sessions?after=",
+        "ms": 88.92,
+        "bytes": 42756
+      },
+      {
+        "path": "/api/pi/sessions",
+        "ms": 1869.13,
+        "bytes": 3592911
+      }
+    ]
+  }
+}
