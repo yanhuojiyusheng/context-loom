@@ -66,8 +66,12 @@ export class DetailService {
   private readonly recordCache = new Map<string, RecordDetailResult>();
   private readonly piShared = new Map<string, Shared<PiDetailResult>>();
   private readonly recordShared = new Map<string, Shared<RecordDetailResult>>();
-  // Keep one estimate, never another copy of a potentially 512 MiB current request.
-  private currentCache: { key: string; tokens: TokenEstimate } | undefined;
+  // FIFO by session; estimates only, never a second copy of the current request body.
+  private readonly currentCache = new Map<
+    string,
+    { key: string; tokens: TokenEstimate; bytes: number }
+  >();
+  private currentCacheBytes = 0;
   private readonly currentShared = new Map<string, Shared<TokenEstimate>>();
   private closed = false;
 
@@ -333,19 +337,36 @@ export class DetailService {
     });
   }
 
-  /** The current Pi adapter uses the same tokenizer, with shared/cancellable work and one bounded cache. */
-  currentTokens(key: string, request: unknown, backend: string | null) {
-    if (this.currentCache?.key === key)
-      return { promise: Promise.resolve(this.currentCache.tokens), cancel() {} };
+  /** Shared/cancellable estimates, keeping at most three sessions under the existing byte bound. */
+  currentTokens(key: string, request: unknown, backend: string | null, session = key) {
+    const cached = this.currentCache.get(session);
+    if (cached?.key === key) return { promise: Promise.resolve(cached.tokens), cancel() {} };
     return this.share(key, this.currentShared, () => {
       const task = this.submit<CurrentTokenResult>(
         (id) => ({ id, kind: 'current', request, backend }),
         true,
       );
+      let abandoned = false;
       return {
-        cancel: task.cancel,
+        cancel: () => {
+          abandoned = true;
+          task.cancel();
+        },
         promise: task.promise.then((result) => {
-          if (result.bytes <= maxPiCacheBytes) this.currentCache = { key, tokens: result.tokens };
+          if (abandoned) return result.tokens;
+          const previous = this.currentCache.get(session);
+          this.currentCacheBytes -= previous?.bytes ?? 0;
+          if (result.bytes > maxPiCacheBytes) this.currentCache.delete(session);
+          else {
+            this.currentCache.set(session, { key, tokens: result.tokens, bytes: result.bytes });
+            this.currentCacheBytes += result.bytes;
+          }
+          while (this.currentCache.size > 3 || this.currentCacheBytes > maxPiCacheBytes) {
+            const oldest = this.currentCache.entries().next().value;
+            if (!oldest) break;
+            this.currentCache.delete(oldest[0]);
+            this.currentCacheBytes -= oldest[1].bytes;
+          }
           return result.tokens;
         }),
       };

@@ -237,6 +237,8 @@ let piCurrentSnapshotId: string | undefined;
 let piCurrentSnapshot: PiCurrentSnapshot | undefined;
 let piCurrentTokens: TokenEstimate | undefined;
 let piCurrentKey = '';
+let piCurrentView: PiCurrentView | undefined;
+let pageSuspended = false;
 function cancelPiCurrent() {
   piCurrentVersion++;
   piCurrentAbort?.abort();
@@ -1425,8 +1427,145 @@ function renderTabs() {
   el('pi-current').setAttribute('aria-pressed', String(mode === 'pi-current'));
   deleteButton.hidden = mode === 'pi-current';
 }
+function showPiCurrent(result: PiCurrentView): void {
+  if (mode !== 'pi-current') return;
+  const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
+  if (piCurrentKey === key) return;
+  piCurrentKey = key;
+  appendGeneration++;
+  const build = node('div', undefined, 'pi-current-view');
+  const refresh = node('button', '刷新当前上下文');
+  refresh.type = 'button';
+  refresh.addEventListener('click', () => {
+    cancelPiCurrent();
+    piCurrentKey = '';
+    void renderPiCurrent(true);
+  });
+  build.append(node('h2', 'Pi 当前上下文'), refresh);
+  if (result.instances.length > 1) {
+    const label = node('label', 'Pi 运行实例 ');
+    const select = node('select');
+    select.setAttribute('aria-label', 'Pi 运行实例');
+    const placeholder = node('option', '请选择实例');
+    placeholder.value = '';
+    select.append(placeholder);
+    for (const instance of result.instances) {
+      const option = node(
+        'option',
+        `${instance.instanceId.slice(0, 8)} · 分支 ${instance.branchId ?? '空'}`,
+      );
+      option.value = instance.instanceId;
+      select.append(option);
+    }
+    select.value = piCurrentInstance ?? '';
+    select.addEventListener('change', () => {
+      cancelPiCurrent();
+      piCurrentInstance = select.value || undefined;
+      piCurrentSnapshotId = undefined;
+      piCurrentSnapshot = undefined;
+      piCurrentKey = '';
+      void renderPiCurrent(true);
+    });
+    label.append(select);
+    build.append(label);
+  }
+  const snapshot = result.state === 'ready' ? piCurrentSnapshot : undefined;
+  if (!snapshot) {
+    const reason =
+      result.state === 'offline'
+        ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
+        : result.state === 'unsupported'
+          ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
+          : result.state === 'conflict'
+            ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
+            : result.state === 'error'
+              ? `当前上下文读取失败：${result.error ?? '未知错误'}`
+              : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
+    el('meta').textContent = '';
+    build.append(node('p', reason, 'note'));
+  } else {
+    el('meta').textContent =
+      `${new Date(snapshot.capturedAt).toLocaleString()} · ${snapshot.model?.id ?? '未知模型'} · 思考 ${snapshot.thinkingLevel ?? '默认'} · 当前分支 ${snapshot.branchId ?? '空'}`;
+    build.append(
+      node(
+        'p',
+        snapshot.source === 'session-file'
+          ? '直接读取 Pi 会话记录，已应用记录中的分支、上下文编辑与压缩。读取结果不写入 Loom 数据库；尚未写入记录的运行时变化不在此视图中。'
+          : '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
+        'note',
+      ),
+    );
+    if (snapshot.sourcePath)
+      build.append(
+        node(
+          'p',
+          `Pi 记录：${snapshot.sourcePath} · 记录更新 ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString()}`,
+          'muted',
+        ),
+      );
+    if (snapshot.partial)
+      build.append(
+        node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note'),
+      );
+    if (snapshot.busy)
+      build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
+    const estimate = piCurrentTokens;
+    droppedThinking = {};
+    backfilledTokens = {};
+    tokenUnits = estimate?.units ?? {};
+    tokenImageUnits = estimate?.imageUnits ?? {};
+    tokenUnknownImages = estimate?.unknownImages ?? [];
+    tokenProfile = profileOf(estimate?.scale);
+    tokenLegacy = typeof estimate?.scale === 'number';
+    tokenReady = estimate !== undefined;
+    tokenBaseMeasured = false;
+    piInferredUserTokens = {};
+    const total = estimate ? estimatedContextTokens(estimate) : undefined;
+    tokenBase = tokenUnknownImages.length ? undefined : total;
+    build.append(
+      node(
+        'p',
+        total === undefined
+          ? 'Token 估算暂不可用。'
+          : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片，暂不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+        'request-metadata',
+      ),
+    );
+    // Both sources use renderContext. Only an old server still needs the native adapter here.
+    const legacyCalls = new Map<string, string>();
+    const messages =
+      snapshot.contextFormat === 'request'
+        ? snapshot.messages
+        : [
+            ...(snapshot.systemPrompt ? [{ role: 'system', content: snapshot.systemPrompt }] : []),
+            ...snapshot.messages
+              .map((value) => object(value))
+              .filter(
+                (message): message is Record<string, unknown> =>
+                  message !== undefined && message.role !== 'system',
+              )
+              .map((message) => piDisplay(message, legacyCalls)),
+          ];
+    const tools =
+      snapshot.contextFormat === 'request'
+        ? snapshot.tools
+        : snapshot.tools.map((tool) => ({ type: 'function', function: tool }));
+    renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
+      title: '当前上下文',
+      contextTotal: total,
+    });
+  }
+  el('pi-context-bar').hidden = true;
+  el('content').replaceChildren(build);
+}
 async function renderPiCurrent(force = false): Promise<void> {
-  if (sessionId === null || mode !== 'pi-current' || piCurrentLoading) return;
+  if (
+    sessionId === null ||
+    pageSuspended ||
+    document.visibilityState === 'hidden' ||
+    piCurrentLoading
+  )
+    return;
   piCurrentLoading = true;
   const version = piCurrentVersion;
   const controller = newAbortController();
@@ -1439,7 +1578,7 @@ async function renderPiCurrent(force = false): Promise<void> {
     const result = await api<PiCurrentView>(`/api/pi/current?${query}`, {
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (version !== piCurrentVersion || mode !== 'pi-current') return;
+    if (version !== piCurrentVersion) return;
     clearOperationError('pi-current');
     if (result.state === 'ready' && result.snapshot) {
       piCurrentSnapshot = result.snapshot;
@@ -1450,144 +1589,20 @@ async function renderPiCurrent(force = false): Promise<void> {
       piCurrentSnapshot = undefined;
       piCurrentSnapshotId = undefined;
     }
-    const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
-    if (piCurrentKey === key) return;
-    piCurrentKey = key;
-    appendGeneration++;
-    const build = node('div', undefined, 'pi-current-view');
-    const refresh = node('button', '刷新当前上下文');
-    refresh.type = 'button';
-    refresh.addEventListener('click', () => {
-      cancelPiCurrent();
-      piCurrentKey = '';
-      void renderPiCurrent(true);
-    });
-    build.append(node('h2', 'Pi 当前上下文'), refresh);
-    if (result.instances.length > 1) {
-      const label = node('label', 'Pi 运行实例 ');
-      const select = node('select');
-      select.setAttribute('aria-label', 'Pi 运行实例');
-      const placeholder = node('option', '请选择实例');
-      placeholder.value = '';
-      select.append(placeholder);
-      for (const instance of result.instances) {
-        const option = node(
-          'option',
-          `${instance.instanceId.slice(0, 8)} · 分支 ${instance.branchId ?? '空'}`,
-        );
-        option.value = instance.instanceId;
-        select.append(option);
-      }
-      select.value = piCurrentInstance ?? '';
-      select.addEventListener('change', () => {
-        cancelPiCurrent();
-        piCurrentInstance = select.value || undefined;
-        piCurrentSnapshotId = undefined;
-        piCurrentSnapshot = undefined;
-        piCurrentKey = '';
-        void renderPiCurrent(true);
-      });
-      label.append(select);
-      build.append(label);
-    }
-    const snapshot = result.state === 'ready' ? piCurrentSnapshot : undefined;
-    if (!snapshot) {
-      const reason =
-        result.state === 'offline'
-          ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
-          : result.state === 'unsupported'
-            ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
-            : result.state === 'conflict'
-              ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
-              : result.state === 'error'
-                ? `当前上下文读取失败：${result.error ?? '未知错误'}`
-                : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
-      el('meta').textContent = '';
-      build.append(node('p', reason, 'note'));
-    } else {
-      el('meta').textContent =
-        `${new Date(snapshot.capturedAt).toLocaleString()} · ${snapshot.model?.id ?? '未知模型'} · 思考 ${snapshot.thinkingLevel ?? '默认'} · 当前分支 ${snapshot.branchId ?? '空'}`;
-      build.append(
-        node(
-          'p',
-          snapshot.source === 'session-file'
-            ? '直接读取 Pi 会话记录，已应用记录中的分支、上下文编辑与压缩。读取结果不写入 Loom 数据库；尚未写入记录的运行时变化不在此视图中。'
-            : '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
-          'note',
-        ),
-      );
-      if (snapshot.sourcePath)
-        build.append(
-          node(
-            'p',
-            `Pi 记录：${snapshot.sourcePath} · 记录更新 ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString()}`,
-            'muted',
-          ),
-        );
-      if (snapshot.partial)
-        build.append(
-          node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note'),
-        );
-      if (snapshot.busy)
-        build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
-      const estimate = piCurrentTokens;
-      droppedThinking = {};
-      backfilledTokens = {};
-      tokenUnits = estimate?.units ?? {};
-      tokenImageUnits = estimate?.imageUnits ?? {};
-      tokenUnknownImages = estimate?.unknownImages ?? [];
-      tokenProfile = profileOf(estimate?.scale);
-      tokenLegacy = typeof estimate?.scale === 'number';
-      tokenReady = estimate !== undefined;
-      tokenBaseMeasured = false;
-      piInferredUserTokens = {};
-      const total = estimate ? estimatedContextTokens(estimate) : undefined;
-      tokenBase = tokenUnknownImages.length ? undefined : total;
-      build.append(
-        node(
-          'p',
-          total === undefined
-            ? 'Token 估算暂不可用。'
-            : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片，暂不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
-          'request-metadata',
-        ),
-      );
-      // Both sources use renderContext. Only an old server still needs the native adapter here.
-      const legacyCalls = new Map<string, string>();
-      const messages =
-        snapshot.contextFormat === 'request'
-          ? snapshot.messages
-          : [
-              ...(snapshot.systemPrompt
-                ? [{ role: 'system', content: snapshot.systemPrompt }]
-                : []),
-              ...snapshot.messages
-                .map((value) => object(value))
-                .filter(
-                  (message): message is Record<string, unknown> =>
-                    message !== undefined && message.role !== 'system',
-                )
-                .map((message) => piDisplay(message, legacyCalls)),
-            ];
-      const tools =
-        snapshot.contextFormat === 'request'
-          ? snapshot.tools
-          : snapshot.tools.map((tool) => ({ type: 'function', function: tool }));
-      renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
-        title: '当前上下文',
-        contextTotal: total,
-      });
-    }
-    el('pi-context-bar').hidden = true;
-    el('content').replaceChildren(build);
+    piCurrentView = result;
+    showPiCurrent(result);
   } catch (error) {
-    if (version !== piCurrentVersion || mode !== 'pi-current' || isAbort(error)) return;
+    if (version !== piCurrentVersion || isAbort(error)) return;
+    piCurrentView = {
+      state: 'error',
+      instances: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
     piCurrentKey = '';
-    piCurrentSnapshot = undefined;
-    piCurrentSnapshotId = undefined;
-    el('meta').textContent = '';
-    el('content').replaceChildren(node('p', 'Pi 当前上下文读取失败，稍后自动重试。', 'note'));
-    showError(error, 'pi-current');
+    if (mode === 'pi-current') {
+      showPiCurrent(piCurrentView);
+      showError(error, 'pi-current');
+    }
   } finally {
     if (piCurrentAbort === controller) {
       piCurrentAbort = undefined;
@@ -4528,15 +4543,14 @@ el('pi-current').addEventListener('click', () => {
   cancelPiDetails();
   piDetailKey = '';
   piCurrentKey = '';
-  piCurrentSnapshotId = undefined;
-  piCurrentSnapshot = undefined;
   appendGeneration++;
   deleteButton.disabled = true;
   renderTabs();
   el('meta').textContent = '';
   el('pi-context-bar').hidden = true;
-  el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
-  void renderPiCurrent(true);
+  if (piCurrentView) showPiCurrent(piCurrentView);
+  else el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
+  void renderPiCurrent();
 });
 deleteButton.addEventListener('click', async () => {
   if (!detail || detail.id !== selected || deleteButton.disabled) return;
@@ -4563,7 +4577,7 @@ function schedulePoll() {
 }
 function poll() {
   // 页面不可见时停止轮询；回到页面由 visibilitychange 立即补一次刷新。
-  if (document.visibilityState === 'hidden') return;
+  if (pageSuspended || document.visibilityState === 'hidden') return;
   schedulePoll();
   if (mode === 'pi-current') void renderPiCurrent();
   if (!refreshPending) {
@@ -4623,7 +4637,26 @@ function poll() {
 }
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'hidden') poll();
+    if (document.visibilityState === 'hidden') cancelPiCurrent();
+    else {
+      void renderPiCurrent();
+      poll();
+    }
   });
 }
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', () => {
+    pageSuspended = true;
+    cancelPiCurrent();
+    if (pollTimer !== undefined) clearTimeout(pollTimer);
+    pollTimer = undefined;
+  });
+  window.addEventListener('pageshow', () => {
+    if (!pageSuspended) return;
+    pageSuspended = false;
+    void renderPiCurrent();
+    poll();
+  });
+}
+void renderPiCurrent();
 poll();

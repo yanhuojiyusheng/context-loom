@@ -100,12 +100,33 @@ export class PiCurrentFiles {
   private indexedAt = -Infinity;
   private indexing: Promise<void> | undefined;
   private readonly index = new Map<string, Source[]>();
-  // One latest view; large contexts are not retained independently for every session.
-  private cached: { key: string; viewedAt: number; view: PiCurrentView } | undefined;
-  constructor(roots: readonly string[], options: { maxBytes?: number; now?: () => number } = {}) {
+  private readonly cached = new Map<string, { key: string; bytes: number; view: PiCurrentView }>();
+  private cachedBytes = 0;
+  private readonly cacheMaxBytes: number;
+  constructor(
+    roots: readonly string[],
+    options: { maxBytes?: number; cacheMaxBytes?: number; now?: () => number } = {},
+  ) {
     this.roots = roots;
     this.maxBytes = options.maxBytes ?? piCurrentMaxBytes;
+    this.cacheMaxBytes = options.cacheMaxBytes ?? piCurrentMaxBytes;
     this.now = options.now ?? (() => performance.now());
+  }
+  private remember(sessionId: string, key: string, bytes: number, view: PiCurrentView): void {
+    const previous = this.cached.get(sessionId);
+    this.cachedBytes -= previous?.bytes ?? 0;
+    if (bytes > this.cacheMaxBytes) this.cached.delete(sessionId);
+    else {
+      // Updating an existing session preserves its original FIFO position.
+      this.cached.set(sessionId, { key, bytes, view });
+      this.cachedBytes += bytes;
+    }
+    while (this.cached.size > 3 || this.cachedBytes > this.cacheMaxBytes) {
+      const oldest = this.cached.entries().next().value;
+      if (!oldest) break;
+      this.cached.delete(oldest[0]);
+      this.cachedBytes -= oldest[1].bytes;
+    }
   }
   private async opened(source: Source) {
     const before = await lstat(source.path);
@@ -206,9 +227,12 @@ export class PiCurrentFiles {
     sessionId: string,
     since?: string,
     refresh = false,
+    signal?: AbortSignal,
   ): Promise<PiCurrentView | undefined> {
+    signal?.throwIfAborted();
     if (!sessionId || sessionId.length > 512) throw new Error('Invalid Pi current identifier');
     await this.discover(refresh);
+    signal?.throwIfAborted();
     const candidates = await Promise.all(
       (this.index.get(sessionId) ?? []).map(async (source) => {
         try {
@@ -224,6 +248,7 @@ export class PiCurrentFiles {
           value?.stat.isFile() === true && !value.stat.isSymbolicLink(),
       )
       .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)[0];
+    signal?.throwIfAborted();
     if (!chosen) return undefined;
     const { source } = chosen;
     const handle = await this.opened(source);
@@ -232,21 +257,20 @@ export class PiCurrentFiles {
       if (before.size > this.maxBytes)
         throw new Error(`Pi 会话记录超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
       const key = `${source.path}:${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`;
-      const cache = this.cached;
-      if (!refresh && cache?.key === key && this.now() - cache.viewedAt < 20000) {
-        cache.viewedAt = this.now();
+      const cache = this.cached.get(sessionId);
+      if (!refresh && cache?.key === key) {
         if (since === cache.view.snapshotId) {
           const { snapshot: _snapshot, ...unchanged } = cache.view;
           return { ...unchanged, unchanged: true };
         }
         return cache.view;
       }
-      this.cached = undefined;
       const parser = new PiHistoryParser();
       const hash = createHash('sha256');
       const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, before.size)));
       let offset = 0;
       while (offset < before.size) {
+        signal?.throwIfAborted();
         const { bytesRead } = await handle.read(
           buffer,
           0,
@@ -259,6 +283,7 @@ export class PiCurrentFiles {
         parser.push(chunk);
         offset += bytesRead;
       }
+      signal?.throwIfAborted();
       const after = await handle.stat();
       if (
         after.size !== before.size ||
@@ -324,7 +349,8 @@ export class PiCurrentFiles {
         snapshotId: hash.digest('hex'),
         snapshot,
       };
-      this.cached = { key, viewedAt: this.now(), view };
+      signal?.throwIfAborted();
+      this.remember(sessionId, key, bytes, view);
       return view;
     } finally {
       await handle.close();

@@ -395,10 +395,19 @@ export function createLoomServer({
       }
       if (path === '/api/pi/current' && req.method === 'GET') {
         const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
         try {
           const session = query.get('session') ?? '';
           const since = query.get('since') ?? undefined;
-          const fileView = await piCurrentFiles.view(session, since, query.get('refresh') === '1');
+          const fileView = await piCurrentFiles.view(
+            session,
+            since,
+            query.get('refresh') === '1',
+            controller.signal,
+          );
+          controller.signal.throwIfAborted();
           const view =
             fileView ??
             piCurrent.view(
@@ -413,6 +422,7 @@ export function createLoomServer({
               `pi-current:${session}:${view.instanceId ?? 'file'}:${view.snapshotId}`,
               request,
               view.snapshot.model?.id ?? null,
+              session,
             );
             res.once('close', estimate.cancel);
             try {
@@ -433,7 +443,7 @@ export function createLoomServer({
             }
           } else json(res, 200, view);
         } catch (error) {
-          if (res.destroyed || isDetailCancelled(error)) return;
+          if (controller.signal.aborted || res.destroyed || isDetailCancelled(error)) return;
           if (isDetailBusyError(error)) {
             json(res, 503, { error: 'Current context token estimation is busy; please retry' });
             return;
@@ -447,6 +457,8 @@ export function createLoomServer({
               instances: [],
               error: message,
             });
+        } finally {
+          res.off('close', cancel);
         }
         return;
       }

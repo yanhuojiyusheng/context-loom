@@ -171,6 +171,7 @@ async function page(
   initialResponses: Record<string, unknown> = {},
   animationFrames?: (() => void)[],
   costResponse?: Promise<Response>,
+  initialCurrent?: Record<string, unknown>,
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -186,7 +187,7 @@ async function page(
   let syncPostFails = false;
   let syncPostPending: Promise<Response> | undefined;
   let projection = detail;
-  let piCurrent: Record<string, unknown> = {
+  let piCurrent: Record<string, unknown> = initialCurrent ?? {
     state: 'offline',
     sessionId: 'session',
     instances: [],
@@ -480,6 +481,8 @@ async function page(
     elements,
     calls,
     resize: () => windowListeners.get('resize')?.(),
+    pageHide: () => windowListeners.get('pagehide')?.(),
+    pageShow: () => windowListeners.get('pageshow')?.(),
     dispatchDocument: (name: string, event: TestMouseEvent) => documentListeners.get(name)?.(event),
     documentListening: (name: string) => documentListeners.has(name),
     prompts,
@@ -695,6 +698,59 @@ test('Pi 当前 shares request rendering, token shares, effective instructions, 
     nativeRoot,
     'unchanged snapshots keep counts and fold state',
   );
+});
+
+test('session pages prefetch Pi current, reuse it before a refresh finishes, and pause on page exit', async () => {
+  const home = await page('', [], undefined, [], {}, undefined, undefined, nativeCurrent);
+  assert.equal(home.calls.filter(({ path }) => path.startsWith('/api/pi/current?')).length, 0);
+  const view = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [piSource],
+    {},
+    undefined,
+    undefined,
+    nativeCurrent,
+  );
+  assert.equal(
+    view.calls.filter(({ path }) => path.startsWith('/api/pi/current?')).length,
+    1,
+    'prefetch on entry without clicking the tab',
+  );
+  assert.equal(view.el('conversation').attributes['aria-pressed'], 'true');
+  assert.doesNotMatch(view.el('content').text(), /运行时最新问题/);
+  const delayed = view.delayPiCurrent();
+  view.el('pi-current').listeners.click?.();
+  assert.match(
+    view.el('content').text(),
+    /运行时最新问题/,
+    'cached content paints before revalidation',
+  );
+  const pending = view.calls.filter(({ path }) => path.startsWith('/api/pi/current?')).at(-1);
+  assert(pending);
+  assert.match(pending.path, /since=snapshot-a/);
+  view.pageHide();
+  assert.equal(view.signals.get(pending.path)?.aborted, true);
+  const reads = view.calls.length;
+  await view.poll();
+  assert.equal(view.calls.length, reads, 'no polling after leaving the detail page');
+  delayed.resolve(
+    Response.json({
+      ...nativeCurrent,
+      snapshotId: 'late',
+      snapshot: {
+        ...nativeCurrent.snapshot,
+        messages: [{ role: 'user', content: '退出后的过期结果' }],
+      },
+    }),
+  );
+  await tick();
+  assert.doesNotMatch(view.el('content').text(), /退出后的过期结果/);
+  view.setPiCurrent(nativeCurrent);
+  view.pageShow();
+  await tick();
+  assert.match(view.el('content').text(), /运行时最新问题/);
 });
 
 test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
