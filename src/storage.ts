@@ -1273,11 +1273,16 @@ export class Storage {
           AND json_type(summary, '$.usage.completion_tokens') IN ('integer', 'real')
           THEN 1 ELSE 0 END) AS tokenCount`
         : '';
+    const latestModel = (
+      field: 'responseModel' | 'model',
+    ) => `(SELECT json_extract(r.summary, '$.${field}') FROM records r
+      WHERE r.session_id = records.session_id
+        AND json_type(r.summary, '$.${field}') = 'text'
+        AND trim(json_extract(r.summary, '$.${field}')) <> ''
+      ORDER BY r.created_at DESC, r.id DESC LIMIT 1)`;
     const modelColumn =
       sort === 'model'
-        ? `,
-        (SELECT json_extract(r.summary, '$.model') FROM records r
-          WHERE r.session_id = records.session_id ORDER BY r.created_at DESC LIMIT 1) AS model`
+        ? `, COALESCE(${latestModel('responseModel')}, ${latestModel('model')}) AS model`
         : '';
     const cte = `WITH source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
@@ -1319,6 +1324,7 @@ export class Storage {
       WHERE e.source_id = rows.sourceId
         AND e.generation = rows.generation
         AND e.type = 'message' AND e.role = 'assistant'
+        AND (NULLIF(e.response_model, '') IS NOT NULL OR NULLIF(e.model, '') IS NOT NULL)
       ORDER BY e.offset DESC LIMIT 1)`;
     const sortKeys: Record<HomeSessionSort, string> = {
       updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,

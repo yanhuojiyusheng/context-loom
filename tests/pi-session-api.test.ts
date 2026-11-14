@@ -153,6 +153,57 @@ test('home page loads every page source with one storage query', async () => {
   });
 });
 
+test('home model sorting uses latest known response models, skips pending routes and tolerates absent Pi bodies', async () => {
+  await fixture(async ({ base, storage }) => {
+    for (const [session, model, route] of [
+      ['a', 'zeta-backend', 'aaa-route'],
+      ['b', 'alpha-backend', 'zzz-route'],
+    ] as const) {
+      const id = `reply-${session}`;
+      await storage.create({
+        id,
+        sessionId: session,
+        createdAt: '2026-01-01T00:00:00Z',
+        request: { model: route, messages: [] },
+        summary: { model: route },
+      });
+      await storage.complete(id, {
+        status: 'complete',
+        error: null,
+        response: { model, messages: [], usage: null, complete: true },
+        rawResponse: '',
+        summary: { responseModel: model },
+      });
+      await storage.create({
+        id: `pending-${session}`,
+        sessionId: session,
+        createdAt: '2026-01-02T00:00:00Z',
+        request: { model: route, messages: [] },
+        summary: { model: route },
+      });
+    }
+    for (const [direction, expected] of [
+      ['asc', ['b', 'a']],
+      ['desc', ['a', 'b']],
+    ] as const) {
+      const result = await json(
+        base,
+        `/api/home/sessions?page=0&limit=10&sort=model&dir=${direction}`,
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.sources.length, 0);
+      assert.deepEqual(
+        result.body.order.map((row: { sessionId: string }) => row.sessionId),
+        expected,
+      );
+      assert.equal(
+        result.body.records.find((row: { id: string }) => row.id === 'reply-a').responseModel,
+        'zeta-backend',
+      );
+    }
+  });
+});
+
 test('home pages sort every column in both directions', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const request = { model: 'test', messages: [] };

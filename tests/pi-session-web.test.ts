@@ -753,6 +753,38 @@ test('session pages prefetch Pi current, reuse it before a refresh finishes, and
   assert.match(view.el('content').text(), /运行时最新问题/);
 });
 
+test('home recent model uses the latest known response model when Pi bodies and request models are absent', async () => {
+  const view = await page(
+    '',
+    [
+      {
+        ...request,
+        id: 'pending',
+        model: 'request-route',
+        responseModel: null,
+        createdAt: '2026-01-03T00:00:00Z',
+      },
+      {
+        ...request,
+        id: 'latest-known',
+        model: null,
+        responseModel: 'codex/gpt-6.1-sol',
+        createdAt: '2026-01-02T00:00:00Z',
+      },
+      {
+        ...request,
+        id: 'older',
+        model: null,
+        responseModel: 'codex/gpt-6-astra',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+    undefined,
+    [],
+  );
+  assert.equal(view.el('sessions').children[0]?.children[4]?.text(), 'codex/gpt-6.1-sol');
+});
+
 test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
   const view = await page('?session=session', []);
   const button = view.el('pi-current');

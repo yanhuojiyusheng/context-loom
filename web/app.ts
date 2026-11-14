@@ -7,6 +7,7 @@ interface Summary {
   history?: boolean;
   createdAt: string;
   model?: string;
+  responseModel?: string | null;
   complete: boolean;
   source?: 'pi-history';
   state?: 'in_progress' | 'complete' | 'interrupted';
@@ -208,6 +209,15 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
     '未指定会话';
   // 首条消息可能很长，标题只留一行；完整内容在会话页里。
   return Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
+}
+function recentModel(items: Summary[], source?: PiSource): string | undefined {
+  const valid = (value: unknown): value is string =>
+    typeof value === 'string' && value.trim().length > 0;
+  const response = items.find((item) => valid(item.responseModel))?.responseModel;
+  if (valid(response)) return response;
+  const requested = items.find((item) => valid(item.model))?.model;
+  if (valid(requested)) return requested;
+  return valid(source?.lastModel) ? source.lastModel : undefined;
 }
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
@@ -4182,7 +4192,6 @@ function renderList() {
     const visible = rows;
     for (const rowData of visible) {
       const { id, items, source } = rowData;
-      const latest = items[0];
       const row = node('tr', undefined, 'session-row');
       const link = node('a', sessionTitle(items, id, source), 'session-link');
       link.href = `/?session=${encodeURIComponent(id)}${source ? `&source=${encodeURIComponent(source.id)}` : ''}`;
@@ -4271,7 +4280,7 @@ function renderList() {
         requestCell,
         tokenCell,
         costCell,
-        node('td', latest?.model ?? source?.lastModel ?? '—'),
+        node('td', recentModel(items, source) ?? '—'),
         timeCell,
       );
       list.append(row);
