@@ -1,0 +1,106 @@
+{
+  "measuredAt": "2026-11-14T08:42:47.746691+08:00",
+  "tests": 623,
+  "validation": {
+    "fullTests": true,
+    "typecheck": true,
+    "webTypecheck": true,
+    "build": true,
+    "lint": true,
+    "realPiWithLocalMockModel": true,
+    "deploymentFailureRestoreSmoke": true
+  },
+  "backupCleanup": {
+    "freedBytes": 14314528768,
+    "kept": "loom.sqlite.rollback-8fd4bf3f-44ae-45f1-8258-98656a098093"
+  },
+  "maintenance": {
+    "ok": true,
+    "beforeBytes": 3096186880,
+    "afterBytes": 2790854656,
+    "removedPiEntries": 45764,
+    "integrity": "ok",
+    "foreignKeys": "ok",
+    "seconds": 77.66647108299999,
+    "secondsTotal": 88.70910092200002
+  },
+  "preservedCounts": {
+    "records": 16624,
+    "units": 44657,
+    "snapshots": 16616,
+    "refs": 229342,
+    "payloads": 111,
+    "requestCosts": 7363,
+    "sources": 1571,
+    "roots": 1,
+    "hidden": 0,
+    "fallbackGenerations": 1438,
+    "fallbackEntries": 236859,
+    "fallbackBodies": 236859,
+    "objects": 296211,
+    "parts": 748924,
+    "chunks": 320463
+  },
+  "preservationVerification": "byte-identical fingerprints before cleanup, after cleanup, and after VACUUM; SQLite integrity and foreign keys passed",
+  "deployment": {
+    "seconds": 93.71051757800001,
+    "filesMatched": 20,
+    "pidAtCheck": 8438,
+    "temporarySafetyCopyRemoved": true
+  },
+  "piCurrent": {
+    "endpointAvailable": true,
+    "existingPiMustReload": true,
+    "snapshotSource": "runtime SDK active-branch projection, prompt, active tools, model and thinking level; not the previous request"
+  },
+  "space": {
+    "totalBytes": 8829740377,
+    "entries": [
+      {
+        "name": "loom.sqlite.rollback-8fd4bf3f-44ae-45f1-8258-98656a098093",
+        "bytes": 4636979200
+      },
+      {
+        "name": "loom.sqlite",
+        "bytes": 2795208704
+      },
+      {
+        "name": "pi-payloads",
+        "bytes": 1391436333,
+        "files": 95
+      },
+      {
+        "name": "loom.sqlite-wal",
+        "bytes": 5133552
+      },
+      {
+        "name": "service.log",
+        "bytes": 948690
+      },
+      {
+        "name": "loom.sqlite-shm",
+        "bytes": 32768
+      },
+      {
+        "name": ".loom-migration-last.json",
+        "bytes": 528
+      },
+      {
+        "name": ".loom-lock.sqlite-journal",
+        "bytes": 512
+      },
+      {
+        "name": ".shutdown-578703",
+        "bytes": 54
+      },
+      {
+        "name": ".shutdown-token",
+        "bytes": 36
+      },
+      {
+        "name": ".loom-lock.sqlite",
+        "bytes": 0
+      }
+    ]
+  }
+}

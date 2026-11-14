@@ -364,6 +364,12 @@ export class AsyncStorage {
     }
     throw new Error('Session history changed during cost calculation; please retry');
   }
+  capturedPiSessions(): Promise<ReturnType<Storage['capturedPiSessions']>> {
+    return this.call('capturedPiSessions', []);
+  }
+  purgeCapturedPiHistory(limit = 256): Promise<number> {
+    return this.call('purgeCapturedPiHistory', [limit]);
+  }
   listPiEntryPreview(
     ...args: Parameters<Storage['listPiEntryPreview']>
   ): Promise<ReturnType<Storage['listPiEntryPreview']>> {

@@ -16,6 +16,7 @@ import type { PiEntry, PiSyncState } from './storage.ts';
 
 type Snapshot = {
   sessionId: string;
+  sessionName?: string;
   header: PiRecord;
   /** Bytes submitted to the JSON parser, excluding the verified checkpoint prefix. */
   parsedBytes: number;
@@ -36,6 +37,7 @@ type Job = {
   root: string;
   maxBytes: number;
   metadataOnly?: boolean;
+  sessionName?: string;
   batchEntries?: number;
   resumeOffset?: number;
   /** Persisted line count at resumeOffset, used only with a verified checkpoint. */
@@ -146,6 +148,7 @@ async function snapshot(
   const readHash = createHash('sha256');
   const size = job.limitBytes ?? before.size;
   let parsedBytes = 0;
+  let sessionName = job.resumeOffset ? job.sessionName : undefined;
   let batchOffset = job.resumeOffset ?? 0;
   try {
     // Check the opened file: a parent directory may have been replaced between lstat and open.
@@ -206,6 +209,9 @@ async function snapshot(
       readHash.update(chunk);
       parsedBytes += bytesRead;
       const parsed = parser.push(chunk);
+      for (const entry of parsed)
+        if (entry.type === 'session_info' && typeof entry.raw.name === 'string')
+          sessionName = entry.raw.name;
       if (!job.metadataOnly && onBatch) {
         const pending = parsed.filter((entry) => entry.offset >= (job.resumeOffset ?? 0));
         for (let index = 0; index < pending.length; ) {
@@ -279,6 +285,7 @@ async function snapshot(
       throw new Error('File changed during read');
     return {
       sessionId,
+      ...(sessionName !== undefined ? { sessionName } : {}),
       header,
       parsedBytes,
       legacy: header.version === undefined || header.version === 1,
@@ -464,6 +471,8 @@ type Store = Pick<
   AsyncStorage,
   | 'bindPiRoot'
   | 'listPiSourceRefs'
+  | 'capturedPiSessions'
+  | 'purgeCapturedPiHistory'
   | 'listPiGenerations'
   | 'savePiVerifiedFile'
   | 'putPiSource'
@@ -683,6 +692,12 @@ export class PiSync {
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
     try {
+      while (
+        !this.stopped &&
+        (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096)))
+      )
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      const requestSessions = new Set(await this.storage.capturedPiSessions());
       const previousSources = await this.storage.listPiSourceRefs();
       const hiddenSessions = new Set(
         (await this.storage.listHiddenPiSessions()).map((item) => item.sessionId),
@@ -1074,8 +1089,14 @@ export class PiSync {
         }
         if ((counts.get(metadata.sessionId)?.size ?? 0) > 1)
           fail(candidate.configured, candidate.path);
+        const preferRequests = requestSessions.has(metadata.sessionId);
+        const existingActive = (await this.storage.listPiGenerations(id)).find(
+          (item) => item.active,
+        );
+        const restoreHistory = !preferRequests && existingActive?.checkpoint?.requestOnly === true;
         const cached = this.committed.get(id);
         if (
+          !restoreHistory &&
           cached?.hash === metadata.hash &&
           cached.path === candidate.path &&
           cached.root === candidate.root
@@ -1119,6 +1140,7 @@ export class PiSync {
           );
           if (
             !pendingHidden &&
+            !restoreHistory &&
             current?.offset === metadata.offset &&
             current.checkpoint?.hash === metadata.hash
           ) {
@@ -1143,11 +1165,16 @@ export class PiSync {
                 (item) =>
                   !item.active &&
                   !item.checkpoint?.staged &&
+                  !item.checkpoint?.requestOnly &&
                   item.checkpoint?.hash === metadata.hash &&
                   item.offset <= metadata.offset,
               );
           const active = generations.find((item) => item.active);
-          const reusePrefix = !metadata.legacy && active?.checkpoint?.hash === metadata.prefixHash;
+          const reusePrefix =
+            !preferRequests &&
+            !restoreHistory &&
+            !metadata.legacy &&
+            active?.checkpoint?.hash === metadata.prefixHash;
           // A verified prefix of a plain session is never re-copied: the new tail lands in a
           // staging generation and is merged into the untouched active one after verification.
           const appendBase =
@@ -1172,7 +1199,11 @@ export class PiSync {
           generation = chosenGeneration;
           const currentGeneration = chosenGeneration;
           let offset = resumed?.offset ?? appendBase?.offset ?? 0;
-          const checkpoint = { hash: metadata.hash, header: metadata.header };
+          const checkpoint = {
+            hash: metadata.hash,
+            header: metadata.header,
+            ...(preferRequests ? { requestOnly: true } : {}),
+          };
           // A staged append already sits on the verified prefix, so there is nothing to copy.
           while (!appendBase && reusePrefix && active && offset < active.offset) {
             if (this.stopped) throw new Error('Sync stopped');
@@ -1193,6 +1224,10 @@ export class PiSync {
               maxBytes: this.maxFileBytes,
               batchEntries: this.batchEntries,
               resumeOffset: offset,
+              ...(typeof active?.checkpoint?.sessionName === 'string'
+                ? { sessionName: active.checkpoint.sessionName }
+                : {}),
+              metadataOnly: preferRequests,
               ...(candidate.fast && offset === candidate.fast.offset
                 ? {
                     fastCheckpoint: {
@@ -1215,6 +1250,7 @@ export class PiSync {
                 expectedOffset: offset,
                 offset: batch.offset,
                 entries: batch.entries,
+                preferRequests: true,
                 checkpoint,
               });
               offset = batch.offset;
@@ -1235,7 +1271,8 @@ export class PiSync {
               expectedOffset: offset,
               offset: value.offset,
               entries: [],
-              checkpoint: { hash: value.hash, header: metadata.header },
+              preferRequests: true,
+              checkpoint: { ...checkpoint, hash: value.hash },
             });
           const hidden = (await this.storage.listHiddenPiSessions()).find(
             (item) => item.sourceId === id && item.sessionId === metadata.sessionId,
@@ -1304,9 +1341,12 @@ export class PiSync {
               expectedOffset: value.offset,
               offset: value.offset,
               entries: [],
+              preferRequests: true,
               checkpoint: {
+                ...checkpoint,
                 hash: value.hash,
                 header: metadata.header,
+                sessionName: value.sessionName ?? null,
                 line: value.line,
                 segments,
                 segmentFingerprint: segmentFingerprint(segments, value.offset),

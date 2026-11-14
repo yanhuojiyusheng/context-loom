@@ -18,6 +18,7 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
+import { PiCurrentBroker } from './pi-current.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { PiSync } from './pi-sync.ts';
@@ -198,6 +199,7 @@ export function createLoomServer({
       .catch(() => {});
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
+  const piCurrent = new PiCurrentBroker();
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
@@ -373,6 +375,51 @@ export function createLoomServer({
             missing,
           },
         });
+        return;
+      }
+      if (path === '/api/pi/current' && req.method === 'GET') {
+        const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
+        try {
+          json(
+            res,
+            200,
+            piCurrent.view(
+              query.get('session') ?? '',
+              query.get('instance') ?? undefined,
+              query.get('since') ?? undefined,
+              query.get('refresh') === '1',
+            ),
+          );
+        } catch (error) {
+          json(res, 400, { error: errorReason(error) });
+        }
+        return;
+      }
+      if (
+        (path === '/api/pi/current/poll' || path === '/api/pi/current/publish') &&
+        req.method === 'POST'
+      ) {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > LIMIT) {
+            json(res, 413, { error: 'Pi current context exceeds 32 MiB' });
+            return;
+          }
+          chunks.push(Buffer.from(chunk));
+        }
+        try {
+          const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (path.endsWith('/poll')) json(res, 200, piCurrent.poll(value));
+          else {
+            piCurrent.publish(value);
+            json(res, 200, { ok: true });
+          }
+        } catch (error) {
+          const message = errorReason(error);
+          json(res, message.includes('exceeds') ? 413 : 400, { error: message });
+        }
         return;
       }
       // pi 原始请求体（`before_provider_request` 的内容）：按会话排队，等代理记录认领。

@@ -67,6 +67,7 @@ interface PiSource {
   hidden?: boolean;
   hiddenBaselineEstablished?: boolean;
   conflict?: boolean;
+  requestOnly?: number | boolean;
   // 当前 generation 的文件偏移：追加条目时会变，用它判断历史有没有更新。
   activeGeneration?: string | number | null;
   activeOffset?: number | null;
@@ -142,6 +143,26 @@ function expandPiDetail(result: PiDetail & { compact?: boolean }): PiDetail {
   projection.messages = projectedEntries.flatMap((entry) => entry.messages);
   return result;
 }
+interface PiCurrentSnapshot {
+  capturedAt: string;
+  branchId: string | null;
+  systemPrompt: string;
+  messages: unknown[];
+  tools: unknown[];
+  model: { provider: string | null; id: string | null; api: string | null } | null;
+  thinkingLevel: string | null;
+  busy?: boolean;
+  sessionName?: string;
+}
+interface PiCurrentView {
+  state: 'offline' | 'waiting' | 'conflict' | 'unsupported' | 'ready' | 'error';
+  instances: { instanceId: string; branchId: string | null }[];
+  instanceId?: string;
+  snapshotId?: string;
+  snapshot?: PiCurrentSnapshot;
+  error?: string;
+  unchanged?: boolean;
+}
 interface PiSyncStatus {
   phase?: string;
   completed?: number;
@@ -201,6 +222,19 @@ let droppedThinking: Record<string, string> = {};
 // 补显示的思考自己的估算 token（本地计数，按消息下标），用于块的 token 与占比。
 let backfilledTokens: Record<number, number> = {};
 let mode = 'conversation';
+let piCurrentVersion = 0;
+let piCurrentAbort: AbortController | undefined;
+let piCurrentLoading = false;
+let piCurrentInstance: string | undefined;
+let piCurrentSnapshotId: string | undefined;
+let piCurrentSnapshot: PiCurrentSnapshot | undefined;
+let piCurrentKey = '';
+function cancelPiCurrent() {
+  piCurrentVersion++;
+  piCurrentAbort?.abort();
+  piCurrentAbort = undefined;
+  piCurrentLoading = false;
+}
 let sequence = 0;
 let detailAbort: AbortController | undefined;
 function cancelDetailRequest() {
@@ -1367,9 +1401,187 @@ function renderMessage(
 function renderTabs() {
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
+  el('pi-current').setAttribute('aria-pressed', String(mode === 'pi-current'));
+  deleteButton.hidden = mode === 'pi-current';
+}
+async function renderPiCurrent(force = false): Promise<void> {
+  if (sessionId === null || mode !== 'pi-current' || piCurrentLoading) return;
+  piCurrentLoading = true;
+  const version = piCurrentVersion;
+  const controller = newAbortController();
+  piCurrentAbort = controller;
+  const query = new URLSearchParams({ session: sessionId });
+  if (piCurrentInstance) query.set('instance', piCurrentInstance);
+  if (piCurrentSnapshotId && piCurrentSnapshot) query.set('since', piCurrentSnapshotId);
+  if (force) query.set('refresh', '1');
+  try {
+    const result = await api<PiCurrentView>(`/api/pi/current?${query}`, {
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (version !== piCurrentVersion || mode !== 'pi-current') return;
+    clearOperationError('pi-current');
+    if (result.state === 'ready' && result.snapshot) {
+      piCurrentSnapshot = result.snapshot;
+      piCurrentSnapshotId = result.snapshotId;
+    } else if (result.state !== 'ready') {
+      piCurrentSnapshot = undefined;
+      piCurrentSnapshotId = undefined;
+    }
+    const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
+    if (piCurrentKey === key) return;
+    piCurrentKey = key;
+    const build = node('div', undefined, 'pi-current-view');
+    const refresh = node('button', '刷新当前上下文');
+    refresh.type = 'button';
+    refresh.addEventListener('click', () => {
+      cancelPiCurrent();
+      piCurrentKey = '';
+      void renderPiCurrent(true);
+    });
+    build.append(node('h2', 'Pi 当前上下文'), refresh);
+    if (result.instances.length > 1) {
+      const label = node('label', 'Pi 运行实例 ');
+      const select = node('select');
+      select.setAttribute('aria-label', 'Pi 运行实例');
+      const placeholder = node('option', '请选择实例');
+      placeholder.value = '';
+      select.append(placeholder);
+      for (const instance of result.instances) {
+        const option = node(
+          'option',
+          `${instance.instanceId.slice(0, 8)} · 分支 ${instance.branchId ?? '空'}`,
+        );
+        option.value = instance.instanceId;
+        select.append(option);
+      }
+      select.value = piCurrentInstance ?? '';
+      select.addEventListener('change', () => {
+        cancelPiCurrent();
+        piCurrentInstance = select.value || undefined;
+        piCurrentSnapshotId = undefined;
+        piCurrentSnapshot = undefined;
+        piCurrentKey = '';
+        void renderPiCurrent(true);
+      });
+      label.append(select);
+      build.append(label);
+    }
+    const snapshot = result.state === 'ready' ? piCurrentSnapshot : undefined;
+    if (!snapshot) {
+      const reason =
+        result.state === 'offline'
+          ? '未连接到这个会话的 Pi。请保持 Pi 会话运行，并在 Pi 中执行 /reload 加载最新 Loom 扩展。'
+          : result.state === 'unsupported'
+            ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
+            : result.state === 'conflict'
+              ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
+              : result.state === 'error'
+                ? `当前上下文读取失败：${result.error ?? '未知错误'}`
+                : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
+      el('meta').textContent = '';
+      build.append(node('p', reason, 'note'));
+    } else {
+      el('meta').textContent =
+        `${new Date(snapshot.capturedAt).toLocaleString()} · ${snapshot.model?.id ?? '未知模型'} · 思考 ${snapshot.thinkingLevel ?? '默认'} · 当前分支 ${snapshot.branchId ?? '空'}`;
+      build.append(
+        node(
+          'p',
+          '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
+          'note',
+        ),
+      );
+      if (snapshot.busy)
+        build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
+      // This view has no request usage or tokenizer result; never reuse another request's counts.
+      droppedThinking = {};
+      backfilledTokens = {};
+      tokenUnits = {};
+      tokenImageUnits = {};
+      tokenUnknownImages = [];
+      tokenReady = false;
+      tokenBase = undefined;
+      tokenBaseMeasured = false;
+      piInferredUserTokens = {};
+      const messages = [
+        ...(snapshot.systemPrompt ? [{ role: 'system', content: snapshot.systemPrompt }] : []),
+        ...snapshot.messages
+          .map((message) => object(message))
+          .filter((message): message is Record<string, unknown> => message !== undefined),
+      ];
+      const context = node('section', undefined, 'message-section');
+      context.append(
+        node(
+          'h2',
+          `当前上下文 · ${snapshot.messages.length} 条消息 · ${snapshot.tools.length} 个工具`,
+        ),
+      );
+      if (snapshot.tools.length) context.append(toolsBlock(snapshot.tools));
+      const calls = new Map<string, string>();
+      const lastUser = messages.reduce(
+        (last, message, index) => (message.role === 'user' ? index : last),
+        -1,
+      );
+      let cursor = 0;
+      if (snapshot.systemPrompt) {
+        context.append(
+          piGroup(
+            'block-instructions',
+            'badge-system',
+            '系统指令',
+            `${snapshot.systemPrompt.length} 字符`,
+            false,
+            messages,
+            [0],
+            calls,
+            lastUser,
+          ),
+        );
+        cursor = 1;
+      }
+      const rounds: number[][] = [];
+      for (; cursor < messages.length; cursor++) {
+        if (messages[cursor]?.role === 'user' || rounds.length === 0) rounds.push([]);
+        rounds.at(-1)?.push(cursor);
+      }
+      rounds.forEach((indexes, position) => {
+        const first = messages[indexes[0] ?? 0] ?? {};
+        context.append(
+          piGroup(
+            'block-round',
+            'badge-round',
+            `第 ${position + 1} 轮`,
+            `${userPreview(first)} · ${indexes.length} 条消息`,
+            position === rounds.length - 1,
+            messages,
+            indexes,
+            calls,
+            lastUser,
+          ),
+        );
+      });
+      if (!snapshot.messages.length) context.append(node('p', '当前分支尚无对话消息。', 'muted'));
+      build.append(context, dump('Pi 原生上下文 JSON', snapshot));
+    }
+    appendGeneration++;
+    el('pi-context-bar').hidden = true;
+    el('content').replaceChildren(build);
+  } catch (error) {
+    if (version !== piCurrentVersion || mode !== 'pi-current' || isAbort(error)) return;
+    piCurrentKey = '';
+    piCurrentSnapshot = undefined;
+    piCurrentSnapshotId = undefined;
+    el('meta').textContent = '';
+    el('content').replaceChildren(node('p', 'Pi 当前上下文连接失败，稍后自动重试。', 'note'));
+    showError(error, 'pi-current');
+  } finally {
+    if (piCurrentAbort === controller) {
+      piCurrentAbort = undefined;
+      piCurrentLoading = false;
+    }
+  }
 }
 function render() {
-  if (!detail) return;
+  if (mode === 'pi-current' || !detail) return;
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const missingForwarded = detail.forwardedRequest == null;
@@ -2664,6 +2876,7 @@ if (typeof window !== 'undefined') {
   });
 }
 async function select(id: string, updateChart = true, preserveOpen = false) {
+  if (mode === 'pi-current') return;
   waitingForLatest = false;
   const fromHistory = historyViewLeaf !== undefined;
   historyViewLeaf = undefined;
@@ -2737,6 +2950,7 @@ function renderPending(id: string) {
   renderPiBar();
 }
 async function jumpToChartPoint(item: Summary) {
+  cancelPiCurrent();
   mode = 'conversation';
   renderTabs();
   let requestMessageIndex: number | undefined;
@@ -2882,7 +3096,8 @@ let piBarKey = '';
 function renderPiBar() {
   const bar = el('pi-context-bar');
   const source = currentPiSource();
-  const visible = source !== undefined && !source.hidden && detail !== null;
+  const visible =
+    mode !== 'pi-current' && source !== undefined && !source.hidden && detail !== null;
   const key = visible ? JSON.stringify(source) : '';
   const hidden = !visible;
   if (key === piBarKey && bar.hidden === hidden) return;
@@ -3179,6 +3394,7 @@ function piSourceRevision(source: PiSource): string {
     source.hidden,
     source.activeGeneration,
     source.activeOffset,
+    source.requestOnly,
     source.updatedAt,
     source.replies,
     source.totalTokens,
@@ -3225,16 +3441,55 @@ function cancelPiDetails(keepPath?: string): void {
 }
 // 历史只在没有选中请求时占据上下文区；选中请求时同一块区域显示请求上下文，两者不并排。
 async function renderPiHistory() {
+  if (mode === 'pi-current') return;
   const content = el('content');
   const source = currentPiSource();
   if (sessionId === null || !source || source.hidden) return;
   const revision = piSourceRevision(source);
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入指纹。
   const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
-  const key = [revision, peers, piLeaf ?? '', historyViewLeaf ?? '', historyJumpLeaf ?? ''].join(
-    '|',
-  );
+  const key = [
+    revision,
+    peers,
+    piLeaf ?? '',
+    historyViewLeaf ?? '',
+    historyJumpLeaf ?? '',
+    source.requestOnly ? currentRecords().length : '',
+  ].join('|');
   if (key === piDetailKey) return;
+  if (source.requestOnly) {
+    piDetailKey = key;
+    piDetailSequence++;
+    piChart = undefined;
+    renderChart();
+    if (mode === 'raw' || (!historyViewLeaf && (detail !== null || currentRecords().length)))
+      return;
+    renderTabs();
+    el('meta').textContent = '';
+    const items = currentRecords();
+    const note = node(
+      'p',
+      items.length
+        ? '本会话优先保存请求，已移除重复的 Pi 历史副本。请求快照与响应仍可查看，Pi 原会话文件保持原样。'
+        : '本会话曾优先保存请求；请求已清空，原 Pi 会话文件仍可读取时，下一次同步会重新导入历史。',
+      'note',
+    );
+    const parts = [piSourceBar(source, []), note];
+    if (items[0]) {
+      const id = items[0].id;
+      const back = node('button', '查看已保存请求');
+      back.type = 'button';
+      back.addEventListener('click', () => {
+        historyViewLeaf = undefined;
+        historyJumpLeaf = undefined;
+        void select(id);
+      });
+      parts.push(back);
+    }
+    appendGeneration++;
+    content.replaceChildren(...parts);
+    return;
+  }
   // 被后来的渲染取代时把指纹还回去，否则同一份输入再也不会重试（历史点会永远空着）。
   const abandon = () => {
     if (piDetailKey === key) piDetailKey = '';
@@ -4053,6 +4308,10 @@ function renderList() {
   }
   const items = currentRecords();
   applySessionTitle(items);
+  if (mode === 'pi-current') {
+    renderChart();
+    return;
+  }
   if (waitingForLatest && items[0]) void select(items[0].id, false, false);
   renderChart();
   if (!historyViewLeaf && !items.some((record) => record.id === selected)) {
@@ -4178,12 +4437,15 @@ async function refresh() {
   }
 }
 el('conversation').addEventListener('click', () => {
+  const fromCurrent = mode === 'pi-current';
+  cancelPiCurrent();
   mode = 'conversation';
   renderTabs();
   const latest = currentRecords()[0];
   if (latest) {
     waitingForLatest = false;
-    if (!historyViewLeaf && selected === latest.id && detail?.id === selected) render();
+    if (!fromCurrent && !historyViewLeaf && selected === latest.id && detail?.id === selected)
+      render();
     else void select(latest.id);
     return;
   }
@@ -4201,11 +4463,13 @@ el('conversation').addEventListener('click', () => {
   else el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
 });
 el('raw').addEventListener('click', () => {
+  const fromCurrent = mode === 'pi-current';
+  cancelPiCurrent();
   mode = 'raw';
   waitingForLatest = false;
   renderTabs();
   if (!historyViewLeaf && selected) {
-    if (detail?.id === selected) render();
+    if (!fromCurrent && detail?.id === selected) render();
     else void select(selected);
     return;
   }
@@ -4217,6 +4481,26 @@ el('raw').addEventListener('click', () => {
   piDetailSequence++;
   el('meta').textContent = '';
   el('content').replaceChildren(node('p', '此会话没有可查看的代理请求记录。', 'empty'));
+});
+el('pi-current').addEventListener('click', () => {
+  cancelPiCurrent();
+  mode = 'pi-current';
+  waitingForLatest = false;
+  sequence++;
+  cancelDetailRequest();
+  piDetailSequence++;
+  cancelPiDetails();
+  piDetailKey = '';
+  piCurrentKey = '';
+  piCurrentSnapshotId = undefined;
+  piCurrentSnapshot = undefined;
+  appendGeneration++;
+  deleteButton.disabled = true;
+  renderTabs();
+  el('meta').textContent = '';
+  el('pi-context-bar').hidden = true;
+  el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
+  void renderPiCurrent(true);
 });
 deleteButton.addEventListener('click', async () => {
   if (!detail || detail.id !== selected || deleteButton.disabled) return;
@@ -4245,6 +4529,7 @@ function poll() {
   // 页面不可见时停止轮询；回到页面由 visibilitychange 立即补一次刷新。
   if (document.visibilityState === 'hidden') return;
   schedulePoll();
+  if (mode === 'pi-current') void renderPiCurrent();
   if (!refreshPending) {
     refreshPending = true;
     void refresh().finally(() => {

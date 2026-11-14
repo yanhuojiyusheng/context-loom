@@ -1,6 +1,8 @@
 import { ensureService, serviceOptions } from '../src/service.ts';
+import { PiCurrentReporter } from './pi-current.ts';
 
 export interface PiExtensionModel {
+  id?: string;
   provider: string;
   api: string;
   baseUrl: string;
@@ -8,6 +10,8 @@ export interface PiExtensionModel {
 
 export interface PiExtensionContext {
   model?: PiExtensionModel;
+  getSystemPrompt?(): string;
+  isIdle?(): boolean;
   modelRegistry: {
     getModelsOfType(
       type: 'chat' | 'image' | 'classifier',
@@ -18,10 +22,24 @@ export interface PiExtensionContext {
     getSessionId(): string;
     getLeafId(): string | null;
     getSessionName?(): string | undefined;
+    buildSessionProjection?(): {
+      messages: unknown[];
+      thinkingLevel: string;
+      model: { provider: string; modelId: string } | null;
+    };
   };
 }
 
 export interface PiExtensionApi {
+  getActiveTools?(): string[];
+  getAllTools?(): readonly {
+    name: string;
+    description: string;
+    parameters: unknown;
+    exposure?: unknown;
+    namespace?: unknown;
+  }[];
+  getThinkingLevel?(): string;
   registerProvider(provider: string, config: { models: PiExtensionModel[] }): void;
   on(
     event:
@@ -29,7 +47,14 @@ export interface PiExtensionApi {
       | 'model_select'
       | 'before_provider_request'
       | 'before_provider_headers'
-      | 'input',
+      | 'input'
+      | 'session_shutdown'
+      | 'message_end'
+      | 'agent_settled'
+      | 'before_agent_start'
+      | 'session_tree'
+      | 'session_compact'
+      | 'thinking_level_select',
     handler: (event: unknown, ctx: PiExtensionContext) => unknown,
   ): void;
 }
@@ -47,6 +72,17 @@ export function createPiProxyExtension(
   ensure: () => Promise<unknown> = () => ensureService(serviceOptions()),
 ): void {
   let ready = false;
+  const current = new PiCurrentReporter(pi, loomUrl());
+  pi.on('session_shutdown', () => current.stop());
+  for (const event of [
+    'message_end',
+    'agent_settled',
+    'before_agent_start',
+    'session_tree',
+    'session_compact',
+    'thinking_level_select',
+  ] as const)
+    pi.on(event, (_event, ctx) => current.update(ctx));
   // pi catches event-handler errors; handled explicitly stops prompt dispatch.
   pi.on('input', async (_event, ctx) => {
     if (ready || ctx.model?.api !== 'openai-completions') return;
@@ -91,8 +127,10 @@ export function createPiProxyExtension(
       console.error(`[context-loom] ${error instanceof Error ? error.message : String(error)}`);
     }
     routeModel(ctx.model, ctx);
+    if (ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt) current.start(ctx);
   });
   pi.on('model_select', (event, ctx) => {
+    current.update(ctx);
     routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model, ctx);
   });
   // bili（ACP）会在 pi 进程内拦截 fetch 并重建请求体，代理收到的是改写后的版本；

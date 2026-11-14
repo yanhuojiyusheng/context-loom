@@ -95,6 +95,10 @@ export type PiCostEntry = {
 };
 export type PiCheckpoint = {
   hash: string;
+  /** The file is verified, but request records replace its duplicated history bodies. */
+  requestOnly?: boolean;
+  /** Lightweight source naming survives removal of duplicated entry bodies. */
+  sessionName?: string | null;
   header?: Record<string, unknown>;
   line?: number;
   segments?: IntegritySegment[];
@@ -126,6 +130,8 @@ export type PiGeneration = {
 };
 export type PiBatch = {
   sourceId: string;
+  /** Sync checks again inside the write transaction, including requests arriving mid-import. */
+  preferRequests?: boolean;
   generation: number;
   expectedOffset: number;
   offset: number;
@@ -1180,6 +1186,59 @@ export class Storage {
     };
   }
 
+  capturedPiSessions(): string[] {
+    return this.db
+      .prepare(`SELECT DISTINCT session_id FROM records
+      WHERE session_id IS NOT NULL`)
+      .all()
+      .map((row) => String(row.session_id));
+  }
+
+  /** One background batch; original Pi files and shared request objects remain untouched. */
+  purgeCapturedPiHistory(limit = 256): number {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096)
+      throw new Error('Invalid Pi history purge limit');
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(`SELECT e.rowid AS row_id, e.source_id, b.body
+        FROM pi_entries e
+        LEFT JOIN pi_entry_bodies b ON b.source_id=e.source_id
+          AND b.generation=e.generation AND b.id=e.id
+        WHERE e.source_id IN (
+          SELECT s.id FROM pi_sources s WHERE s.status<>'cleaned' AND EXISTS
+            (SELECT 1 FROM records r WHERE r.session_id=s.session_id))
+        LIMIT ?`)
+        .all(limit);
+      if (!rows.length) return 0;
+      const sources = [...new Set(rows.map((row) => String(row.source_id)))];
+      const ids = JSON.stringify(sources);
+      this.db
+        .prepare(`UPDATE pi_generations SET checkpoint=json_set(
+        COALESCE(checkpoint,'{"hash":"request-only"}'),'$.requestOnly',json('true'),
+        '$.sessionName',COALESCE((SELECT e.name FROM pi_entries e
+          WHERE e.source_id=pi_generations.source_id AND e.generation=pi_generations.generation
+            AND e.type='session_info' ORDER BY e.offset DESC LIMIT 1),
+          json_extract(checkpoint,'$.sessionName')))
+        WHERE source_id IN (SELECT value FROM json_each(?))
+          AND COALESCE(json_extract(checkpoint,'$.requestOnly'),0)<>1`)
+        .run(ids);
+      this.db
+        .prepare('DELETE FROM pi_entries WHERE rowid IN (SELECT value FROM json_each(?))')
+        .run(JSON.stringify(rows.map((row) => Number(row.row_id))));
+      this.db
+        .prepare('DELETE FROM pi_costs WHERE source_id IN (SELECT value FROM json_each(?))')
+        .run(ids);
+      this.db
+        .prepare('DELETE FROM pi_cost_views WHERE source_id IN (SELECT value FROM json_each(?))')
+        .run(ids);
+      for (const source of sources) this.cloneIdentities.delete(source);
+      this.costBatches.clear();
+      this.clearOverviewSnapshot();
+      this.content.release(rows.flatMap((row) => (row.body == null ? [] : [Number(row.body)])));
+      return rows.length;
+    });
+  }
+
   // 扫描只需要来源身份，避免读取和汇总全部历史消息。
   listPiSourceRefs() {
     return this.db
@@ -1214,9 +1273,10 @@ export class Storage {
       SUM(CASE WHEN ${inherited} AND typeof(e.total_tokens) IN ('integer', 'real') THEN 1 ELSE 0 END) AS inheritedTokenReplies,
       SUM(CASE WHEN e.role = 'assistant' AND typeof(e.total_tokens) IN ('integer', 'real') THEN 1 ELSE 0 END) AS tokenReplies,
       s.active_generation AS activeGeneration, g.offset AS activeOffset,
-      (SELECT e.name FROM pi_entries e
+      COALESCE(json_extract(g.checkpoint, '$.requestOnly'), 0) AS requestOnly,
+      COALESCE((SELECT e.name FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'session_info'
-        ORDER BY e.offset DESC LIMIT 1) AS sessionName,
+        ORDER BY e.offset DESC LIMIT 1), json_extract(g.checkpoint, '$.sessionName')) AS sessionName,
       (SELECT e.first_text FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'message'
           AND e.role = 'user' AND e.first_text IS NOT NULL
@@ -1451,7 +1511,17 @@ export class Storage {
         'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
       );
       let previous = batch.expectedOffset - 1;
-      for (const entry of batch.entries) {
+      const requestOnly =
+        batch.preferRequests === true &&
+        Boolean(
+          this.db
+            .prepare(
+              `SELECT 1 FROM pi_sources s JOIN records r ON r.session_id=s.session_id
+         WHERE s.id=? LIMIT 1`,
+            )
+            .get(batch.sourceId),
+        );
+      for (const entry of requestOnly ? [] : batch.entries) {
         if (
           !Number.isSafeInteger(entry.offset) ||
           entry.offset < batch.expectedOffset ||
@@ -1517,15 +1587,18 @@ export class Storage {
       const saved = this.db
         .prepare('SELECT checkpoint FROM pi_generations WHERE source_id = ? AND generation = ?')
         .get(batch.sourceId, batch.generation);
-      const marker = saved?.checkpoint
-        ? (JSON.parse(String(saved.checkpoint)) as PiCheckpoint).staged
+      const savedCheckpoint = saved?.checkpoint
+        ? (JSON.parse(String(saved.checkpoint)) as PiCheckpoint)
         : undefined;
+      const marker = savedCheckpoint?.staged;
       const checkpoint =
         batch.checkpoint === undefined
           ? undefined
-          : marker && !batch.checkpoint.staged
-            ? { ...batch.checkpoint, staged: marker }
-            : batch.checkpoint;
+          : {
+              ...batch.checkpoint,
+              ...(marker && !batch.checkpoint.staged ? { staged: marker } : {}),
+              ...(requestOnly || savedCheckpoint?.requestOnly ? { requestOnly: true } : {}),
+            };
       this.db
         .prepare(
           'UPDATE pi_generations SET offset = ?, checkpoint = ? WHERE source_id = ? AND generation = ?',
@@ -1819,11 +1892,15 @@ export class Storage {
    */
   piHistoryRevision(sourceId: string): string {
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS count, MAX(e.offset) AS offset, MAX(s.active_generation) AS generation
-      FROM pi_entries e JOIN pi_sources s ON s.id = e.source_id AND s.active_generation = e.generation
-      WHERE e.source_id = ?`)
+      .prepare(`SELECT COUNT(e.id) AS count, MAX(e.offset) AS offset,
+        s.active_generation AS generation,
+        COALESCE(json_extract(g.checkpoint, '$.requestOnly'), 0) AS request_only
+      FROM pi_sources s
+      LEFT JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+      LEFT JOIN pi_entries e ON e.source_id=s.id AND e.generation=s.active_generation
+      WHERE s.id = ? GROUP BY s.id`)
       .get(sourceId);
-    return `${String(row?.generation ?? '')}:${Number(row?.count ?? 0)}:${row?.offset == null ? '' : String(row.offset)}`;
+    return `${String(row?.generation ?? '')}:${Number(row?.count ?? 0)}:${row?.offset == null ? '' : String(row.offset)}:${Number(row?.request_only ?? 0)}`;
   }
 
   listPiEntryPreview(sourceId: string) {

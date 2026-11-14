@@ -186,6 +186,12 @@ async function page(
   let syncPostFails = false;
   let syncPostPending: Promise<Response> | undefined;
   let projection = detail;
+  let piCurrent: Record<string, unknown> = {
+    state: 'offline',
+    sessionId: 'session',
+    instances: [],
+  };
+  let currentGate: Promise<Response> | undefined;
   let historicalProjection: typeof detail | undefined;
   // 历史投影变化只可能来自来源文件变化：改投影时同时推进 updatedAt，和真实服务一样。
   let projectionRevision = 0;
@@ -399,6 +405,15 @@ async function page(
         });
       }
       if (path === '/api/status') return Response.json({ warnings: [] });
+      if (path.startsWith('/api/pi/current?')) {
+        if (currentGate) return currentGate;
+        const since = new URL(path, 'http://localhost').searchParams.get('since');
+        if (piCurrent.state === 'ready' && since === piCurrent.snapshotId) {
+          const { snapshot: _snapshot, ...rest } = piCurrent;
+          return Response.json({ ...rest, unchanged: true });
+        }
+        return Response.json(piCurrent);
+      }
       const delayed = delayedRequests.get(path);
       if (delayed) return delayed;
       if (Object.hasOwn(initialResponses, path)) return Response.json(initialResponses[path]);
@@ -496,6 +511,15 @@ async function page(
       projection = next;
       bumpSources();
     },
+    setPiCurrent: (next: Record<string, unknown>) => {
+      piCurrent = next;
+      currentGate = undefined;
+    },
+    delayPiCurrent: () => {
+      const pending = Promise.withResolvers<Response>();
+      currentGate = pending.promise;
+      return pending;
+    },
     setHistoricalProjection: (next: typeof detail) => {
       historicalProjection = next;
       bumpSources();
@@ -505,7 +529,9 @@ async function page(
     },
     delayRequest: (id: string) => {
       const pending = Promise.withResolvers<Response>();
-      delayedRequests.set(`/api/requests/${id}`, pending.promise);
+      const path = `/api/requests/${id}`;
+      delayedRequests.set(path, pending.promise);
+      void pending.promise.finally(() => delayedRequests.delete(path));
       return pending;
     },
     delaySources: () => {
@@ -529,6 +555,151 @@ async function page(
     },
   };
 }
+const nativeCurrent = {
+  state: 'ready',
+  sessionId: 'session',
+  instanceId: 'instance-a',
+  snapshotId: 'snapshot-a',
+  instances: [{ instanceId: 'instance-a', branchId: 'live-leaf' }],
+  snapshot: {
+    capturedAt: '2026-01-02T00:00:00Z',
+    branchId: 'live-leaf',
+    systemPrompt: '实时系统提示',
+    tools: [{ name: 'native-tool', description: '当前工具', parameters: { type: 'object' } }],
+    model: { provider: 'native', id: 'native-model', api: 'openai-completions' },
+    thinkingLevel: 'high',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '运行时最新问题' }] }],
+  },
+};
+
+test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
+  const view = await page('?session=session', []);
+  const button = view.el('pi-current');
+  assert(button.listeners.click, 'Pi 当前 tab is wired');
+  assert(html.indexOf('id="pi-current"') > html.indexOf('id="raw"'));
+  view.setPiCurrent(nativeCurrent);
+  const previousRequestReads = view.calls.filter(({ path }) =>
+    path.startsWith('/api/requests/'),
+  ).length;
+  button.listeners.click();
+  await tick();
+  assert.equal(button.attributes['aria-pressed'], 'true');
+  assert.equal(view.el('delete').hidden, true);
+  assert.match(view.el('content').text(), /运行时最新问题/);
+  assert.match(view.el('content').text(), /native-tool/);
+  assert.match(view.el('meta').text(), /live-leaf/);
+  assert.doesNotMatch(view.el('content').text(), /历史分支 B|代理请求/);
+  const before = view.el('content').children[0];
+  await view.poll();
+  assert.equal(view.el('content').children[0], before, 'unchanged runtime snapshots keep the DOM');
+  assert(
+    view.calls.some(
+      ({ path }) => path.includes('/api/pi/current?') && path.includes('since=snapshot-a'),
+    ),
+  );
+  assert.equal(
+    view.calls.filter(({ path }) => path.startsWith('/api/requests/')).length,
+    previousRequestReads,
+  );
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'snapshot-b',
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      branchId: 'after-compaction',
+      messages: [{ role: 'user', content: '压缩后的当前问题' }],
+    },
+  });
+  await view.poll();
+  assert.match(view.el('meta').text(), /after-compaction/);
+  assert.match(view.el('content').text(), /压缩后的当前问题/);
+  assert.doesNotMatch(view.el('content').text(), /运行时最新问题/);
+  view.el('conversation').listeners.click?.();
+  await tick();
+  const reads = view.calls.filter(({ path }) => path.startsWith('/api/pi/current?')).length;
+  await view.poll();
+  assert.equal(view.calls.filter(({ path }) => path.startsWith('/api/pi/current?')).length, reads);
+});
+
+test('late request and runtime responses cannot overwrite a different selected tab', async () => {
+  const view = await page('?session=session');
+  const old = view.delayRequest('request-2');
+  view.setRecords([{ ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' }, request]);
+  await view.poll();
+  view.setPiCurrent(nativeCurrent);
+  assert(view.el('pi-current').listeners.click);
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  old.resolve(
+    Response.json({
+      ...request,
+      id: 'request-2',
+      request: { messages: [{ role: 'user', content: '过期代理响应' }] },
+    }),
+  );
+  await tick();
+  assert.match(view.el('content').text(), /运行时最新问题/);
+  assert.doesNotMatch(view.el('content').text(), /过期代理响应/);
+  const delayed = view.delayPiCurrent();
+  await view.poll();
+  const fresh = view.delayRequest('request-2');
+  view.el('raw').listeners.click?.();
+  await tick();
+  assert.equal(view.el('delete').disabled, true, 'leaving runtime waits for fresh request detail');
+  fresh.resolve(Response.json({ ...request, id: 'request-2' }));
+  await tick();
+  delayed.resolve(Response.json({ ...nativeCurrent, snapshotId: 'late' }));
+  await tick();
+  assert.match(view.el('content').text(), /收到的原始请求/);
+  assert.doesNotMatch(view.el('content').text(), /运行时最新问题/);
+  assert.equal(view.el('delete').hidden, false);
+  assert.equal(view.el('delete').disabled, false);
+});
+
+test('Pi 当前 explains offline state and requires an explicit runtime choice for conflicts', async () => {
+  const view = await page('?session=session');
+  assert(view.el('pi-current').listeners.click);
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /reload/);
+  assert.doesNotMatch(view.el('content').text(), /代理请求/);
+  view.setPiCurrent({
+    state: 'conflict',
+    sessionId: 'session',
+    instances: [
+      { instanceId: 'instance-a', branchId: 'a' },
+      { instanceId: 'instance-b', branchId: 'b' },
+    ],
+  });
+  await view.poll();
+  const selector = descendants([view.el('content')]).find(
+    (item) => item.attributes['aria-label'] === 'Pi 运行实例',
+  );
+  assert(selector?.listeners.change);
+  view.setPiCurrent({ ...nativeCurrent, instanceId: 'instance-b' });
+  selector.value = 'instance-b';
+  selector.listeners.change();
+  await tick();
+  assert(view.calls.some(({ path }) => path.includes('instance=instance-b')));
+  assert.match(view.el('content').text(), /运行时最新问题/);
+});
+
+test('request-first Pi sources explain their policy instead of showing an empty complete history', async () => {
+  const view = await page('?session=session', [request], undefined, [
+    { ...piSource, requestOnly: 1 },
+  ]);
+  await openHistory(view);
+  assert.match(view.el('content').text(), /优先保存请求/);
+  assert.doesNotMatch(view.el('content').text(), /这个分支没有可显示的消息|历史分支 B/);
+  const back = descendants([view.el('content')]).find(
+    (item) => item.textContent === '查看已保存请求',
+  );
+  assert(back?.listeners.click);
+  back.listeners.click();
+  await tick();
+  assert.match(view.el('content').text(), /代理请求/);
+});
+
 // 折叠组只建标题：历史里的消息要按真实路径先展开所在的组。
 function openGroup(content: Element, className: string) {
   const group = content

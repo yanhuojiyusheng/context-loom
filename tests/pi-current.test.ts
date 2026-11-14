@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { PiCurrentBroker } from '../src/pi-current.ts';
+
+const snapshot = {
+  capturedAt: '2026-11-13T00:00:00.000Z',
+  branchId: 'leaf',
+  systemPrompt: '系统\0🙂',
+  messages: [{ role: 'user', content: [{ type: 'text', text: '当前分支' }] }],
+  tools: [{ name: 'read', description: 'Read', parameters: { type: 'object' } }],
+  model: { provider: 'example', id: 'model', api: 'openai-completions' },
+  thinkingLevel: 'high',
+};
+const hello = {
+  instanceId: 'instance-a',
+  sessionId: 'session',
+  revision: 1,
+  branchId: 'leaf',
+  supported: true,
+};
+
+test('current context is requested only while viewed and a changed revision replaces the snapshot', () => {
+  let now = 0;
+  const broker = new PiCurrentBroker({ now: () => now });
+  assert.equal(broker.poll(hello).wanted, false);
+  assert.equal(broker.view('session').state, 'waiting');
+  const demand = broker.poll(hello);
+  assert.equal(demand.wanted, true);
+  assert.ok(demand.requestId);
+  broker.publish({ ...hello, requestId: demand.requestId, snapshot });
+  const ready = broker.view('session');
+  assert.equal(ready.state, 'ready');
+  assert.deepEqual(ready.snapshot, snapshot);
+  assert.equal(broker.poll(hello).wanted, false);
+  assert.equal(broker.view('session', undefined, ready.snapshotId).snapshot, undefined);
+  assert.equal(broker.poll({ ...hello, revision: 2 }).wanted, true);
+  assert.equal(broker.view('session').state, 'waiting');
+  broker.publish({
+    ...hello,
+    revision: 2,
+    requestId: demand.requestId,
+    snapshot: { ...snapshot, messages: [] },
+  });
+  assert.deepEqual(broker.view('session').snapshot?.messages, []);
+  now = 6000;
+  assert.equal(
+    broker.poll({ ...hello, revision: 2 }).wanted,
+    false,
+    'leaving the tab stops body transfers',
+  );
+  now = 30000;
+  assert.equal(broker.view('session').state, 'offline');
+});
+
+test('multiple live Pi instances require a choice, and late or foreign replies are rejected', () => {
+  const broker = new PiCurrentBroker();
+  broker.poll(hello);
+  broker.poll({ ...hello, instanceId: 'instance-b', branchId: 'other' });
+  const conflict = broker.view('session');
+  assert.equal(conflict.state, 'conflict');
+  assert.equal(conflict.instances.length, 2);
+  assert.equal(broker.poll(hello).wanted, false);
+  broker.view('session', 'instance-b');
+  const demand = broker.poll({ ...hello, instanceId: 'instance-b', branchId: 'other' });
+  assert.ok(demand.requestId);
+  assert.throws(
+    () => broker.publish({ ...hello, requestId: demand.requestId, snapshot }),
+    /requested instance/,
+  );
+  assert.throws(
+    () => broker.publish({ ...hello, instanceId: 'instance-b', requestId: 'old', snapshot }),
+    /expired request/,
+  );
+  broker.publish({
+    ...hello,
+    instanceId: 'instance-b',
+    requestId: demand.requestId,
+    snapshot: { ...snapshot, branchId: 'other' },
+  });
+  assert.equal(broker.view('session', 'instance-b').state, 'ready');
+  assert.equal(broker.view('another').state, 'offline');
+});
+
+test('unsupported clients, size limits and explicit refresh have truthful states', () => {
+  const broker = new PiCurrentBroker({ maxBytes: 1024 });
+  broker.poll({ ...hello, supported: false });
+  assert.equal(broker.view('session').state, 'unsupported');
+  broker.poll(hello);
+  const demand = broker.poll(hello);
+  assert.ok(demand.requestId);
+  assert.throws(
+    () =>
+      broker.publish({
+        ...hello,
+        requestId: demand.requestId,
+        snapshot: { ...snapshot, systemPrompt: 'x'.repeat(2048) },
+      }),
+    /exceeds/,
+  );
+  broker.publish({ ...hello, requestId: demand.requestId, error: '当前上下文超过上限' });
+  assert.equal(broker.view('session').state, 'error');
+  assert.equal(broker.poll(hello).wanted, false);
+  broker.view('session', undefined, undefined, true);
+  assert.equal(broker.poll(hello).wanted, true);
+});

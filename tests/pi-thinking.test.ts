@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
 import {
   missingThinking,
   piHistoryThinking,
@@ -141,7 +142,7 @@ test('indexes pi thinking by tool call id and only fills messages that lost it',
   );
 });
 
-test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始请求做对照', async () => {
+test('请求优先清理后仍从 pi 原始请求补显思考并提供原文对照', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-thinking-'));
   const sessions = join(dir, 'agent', 'sessions', 'proj');
   await mkdir(sessions, { recursive: true });
@@ -183,13 +184,34 @@ test('请求视图补上 pi 侧有、bili 丢掉的思考，并保存 pi 原始�
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
 
-    // A：代理收到的请求没有思考，但 pi 历史里有 → 按消息下标补回来。
+    // A：请求落盘后同步会移除重复 Pi 历史，详情不能继续使用已过期的历史思考。
     const history = [{ role: 'user', content: '看看改动' }, dropped];
     await send(history);
     const [backfilled] = await waitForRecords(base, 1);
-    assert.equal(backfilled?.piThinkingSource, 'pi-history');
-    assert.deepEqual(backfilled?.piThinking, { 1: '先对比分支' });
-    assert.equal(backfilled?.piRequest, null);
+    assert.ok(backfilled);
+    assert.equal(backfilled.piRequest, null);
+    const syncResponse = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.equal(syncResponse.status, 202);
+    let requestOnly = false;
+    for (let i = 0; i < 200; i++) {
+      const sources = (await (await fetch(`${base}/api/pi/sessions`)).json()) as {
+        sessionId: string;
+        requestOnly: number;
+      }[];
+      if (sources.some((source) => source.sessionId === sessionId && source.requestOnly === 1)) {
+        requestOnly = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(requestOnly, true);
+    const cleared = (await (await fetch(`${base}/api/requests/${backfilled.id}`)).json()) as Detail;
+    assert.deepEqual(cleared.piThinking ?? {}, {});
+    assert.deepEqual(cleared.tokens?.backfilled ?? {}, {});
 
     // B：扩展先送来 bili 改写前的原始请求，代理记录认领它并与实际请求对照。
     const payload = {
@@ -246,95 +268,86 @@ test('thinking digest follows content, so equal-length thinking never shares an 
   assert.match(thinkingDigest({}), /^[a-f0-9]{32}$/);
 });
 
-test('pi history thinking is re-read when the same offset holds different content', async () => {
+test('thinking estimates follow changed and removed history at the same offset', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-thinking-revision-'));
-  const sessions = join(dir, 'agent', 'sessions', 'proj');
-  await mkdir(sessions, { recursive: true });
   const sessionId = 'sess-revision';
-  const file = join(sessions, 'thinking.jsonl');
+  const sourceId = 'thinking-source';
   const firstThinking = 'aaaaaaaa';
   const secondThinking = 'xqjzvwpb';
   assert.equal(firstThinking.length, secondThinking.length);
-  await writeFile(file, sessionFile(sessionId).replace('先对比分支', firstThinking));
-
-  const upstream = createServer((req, res) => {
-    req.resume();
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(
-      'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-    );
-  });
-  const upstreamUrl = await listen(upstream);
-  const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const loom = createLoomServer({ dataDir: dir, storage, piRoots: [] });
   await loom.ready();
   const base = await listen(loom);
-  let importedGeneration = -1;
-  const sync = async () => {
-    const accepted = await fetch(`${base}/api/pi/sync`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode: 'all' }),
+  // Exercise the detail cache directly. The sync policy itself is covered by pi-request-first:
+  // it would deliberately discard this history once a captured request exists.
+  const replaceHistory = async (thinking: string, generation: number) => {
+    const entries = sessionFile(sessionId)
+      .replace('先对比分支', thinking)
+      .trim()
+      .split('\n')
+      .slice(1)
+      .map((line, offset) => {
+        const raw = JSON.parse(line) as { id: string; parentId: string | null; type: string };
+        return { id: raw.id, parentId: raw.parentId, type: raw.type, timestamp: null, offset, raw };
+      });
+    await storage.commitPiBatch({
+      sourceId,
+      generation,
+      expectedOffset: 0,
+      offset: entries.length,
+      entries,
+      checkpoint: { hash: thinking },
     });
-    assert.equal(accepted.status, 202);
-    for (let i = 0; i < 200; i++) {
-      const status = (await (await fetch(`${base}/api/pi/sync`)).json()) as {
-        phase?: string;
-        completed?: number;
-      };
-      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed) {
-        // POST starts asynchronously; an earlier priority scan can still report completion.
-        // Wait for the rewritten file's new generation before checking thinking-cache invalidation.
-        const sources = (await (await fetch(`${base}/api/pi/sessions`)).json()) as {
-          sessionId: string;
-          activeGeneration: number;
-        }[];
-        const generation = sources.find(
-          (source) => source.sessionId === sessionId,
-        )?.activeGeneration;
-        if (generation !== undefined && generation > importedGeneration) {
-          importedGeneration = generation;
-          return;
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.fail('The requested history generation was not imported');
+    await storage.activatePiGeneration(sourceId, generation);
   };
-  const send = async () => {
-    const response = await fetch(
-      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
-        body: JSON.stringify({
-          model: 'test',
-          messages: [{ role: 'user', content: '看看改动' }, dropped],
-          stream: true,
-        }),
-      },
-    );
-    await response.text();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const readDetail = async () => {
+    const response = await fetch(base + '/api/requests/' + id);
+    assert.equal(response.status, 200);
+    return (await response.json()) as Detail;
   };
   try {
-    await sync();
-    await send();
-    const [first] = await waitForRecords(base, 1);
-    assert.ok(first);
+    await storage.putPiSource({
+      id: sourceId,
+      sessionId,
+      path: join(dir, 'thinking.jsonl'),
+      root: dir,
+      identity: 'synthetic-inode',
+      status: 'available',
+    });
+    await replaceHistory(firstThinking, 0);
+    await storage.create({
+      id,
+      sessionId,
+      createdAt: '2026-11-13T00:00:00Z',
+      request: { model: 'test', messages: [{ role: 'user', content: '看看改动' }, dropped] },
+    });
+    await storage.complete(id, {
+      status: 'complete',
+      rawResponse: '',
+      response: { messages: [], complete: true },
+    });
+    const first = await readDetail();
     assert.deepEqual(first.piThinking, { 1: firstThinking });
     const initialTokens = first.tokens?.backfilled?.[1];
     assert.equal(initialTokens, 1);
 
-    // 同一个请求、同一字节长度：历史版本变化后，详情接口必须重新估算补显思考。
-    await writeFile(file, sessionFile(sessionId).replace('先对比分支', secondThinking));
-    await sync();
-    const response = await fetch(`${base}/api/requests/${first.id}`);
-    assert.equal(response.status, 200);
-    const refreshed = (await response.json()) as Detail;
+    // Equal byte length and offsets must not reuse the old thinking or token estimate.
+    const generation = await storage.beginPiGeneration(sourceId);
+    await replaceHistory(secondThinking, generation);
+    const refreshed = await readDetail();
     assert.deepEqual(refreshed.piThinking, { 1: secondThinking });
     assert.equal(refreshed.tokens?.backfilled?.[1], 7);
     assert.notEqual(refreshed.tokens?.backfilled?.[1], initialTokens);
+
+    // Request-first cleanup changes an otherwise identical generation to an empty projection.
+    assert.equal(await storage.purgeCapturedPiHistory(), 6);
+    const cleared = await readDetail();
+    assert.deepEqual(cleared.piThinking ?? {}, {});
+    assert.deepEqual(cleared.tokens?.backfilled ?? {}, {});
   } finally {
     await close(loom);
-    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
   }
 });
