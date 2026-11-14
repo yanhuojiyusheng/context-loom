@@ -120,6 +120,7 @@ export function buildRecordDetail(job: RecordDetailJob): RecordDetailResult {
 export type DetailWorkerMessage =
   | { id: number; kind: 'pi'; job: PiDetailJob }
   | ({ id: number; kind: 'record' } & RecordDetailJob)
+  | { id: number; kind: 'current'; request: unknown; backend: string | null }
   | { id: number; kind: 'decode'; raw: string; streaming: boolean };
 
 if (!isMainThread && parentPort) {
@@ -130,6 +131,14 @@ if (!isMainThread && parentPort) {
         port.postMessage({
           id: message.id,
           response: decodeResponse(message.raw, message.streaming),
+        });
+        return;
+      }
+      if (message.kind === 'current') {
+        const tokens = requestTokens(message.request, message.backend);
+        port.postMessage({
+          id: message.id,
+          current: { tokens, bytes: Buffer.byteLength(JSON.stringify(tokens)) },
         });
         return;
       }

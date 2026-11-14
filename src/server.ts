@@ -19,6 +19,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { PiCurrentBroker } from './pi-current.ts';
+import { piCurrentRequest } from './pi-current-context.ts';
 import { PiCurrentFiles } from './pi-current-files.ts';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
@@ -397,8 +398,37 @@ export function createLoomServer({
               since,
               query.get('refresh') === '1',
             );
-          json(res, 200, view);
+          if (view.snapshot) {
+            const request = piCurrentRequest(view.snapshot);
+            const estimate = details.currentTokens(
+              `pi-current:${session}:${view.instanceId ?? 'file'}:${view.snapshotId}`,
+              request,
+              view.snapshot.model?.id ?? null,
+            );
+            res.once('close', estimate.cancel);
+            try {
+              const tokens = await estimate.promise;
+              if (res.destroyed) return;
+              json(res, 200, {
+                ...view,
+                tokens,
+                snapshot: {
+                  ...view.snapshot,
+                  contextFormat: 'request',
+                  messages: request.messages,
+                  tools: request.tools,
+                },
+              });
+            } finally {
+              res.off('close', estimate.cancel);
+            }
+          } else json(res, 200, view);
         } catch (error) {
+          if (res.destroyed || isDetailCancelled(error)) return;
+          if (isDetailBusyError(error)) {
+            json(res, 503, { error: 'Current context token estimation is busy; please retry' });
+            return;
+          }
           const message = errorReason(error);
           if (message.includes('Invalid')) json(res, 400, { error: message });
           else

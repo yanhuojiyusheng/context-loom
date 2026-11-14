@@ -43,7 +43,7 @@ export type PiRequestImport = {
   };
 };
 
-function canonicalMessage(message: PiRecord): PiRecord {
+export function canonicalPiMessage(message: PiRecord): PiRecord {
   const { content, toolCallId, toolName, role, ...metadata } = message;
   const converted: PiRecord = {
     ...metadata,
@@ -100,6 +100,10 @@ function canonicalMessage(message: PiRecord): PiRecord {
   if (thinking.length) converted.reasoning_content = thinking.join('\n');
   if (thinkingMetadata.length) converted.reasoning_details = thinkingMetadata;
   return converted;
+}
+
+export function canonicalPiTool(tool: PiRecord): PiRecord {
+  return { type: 'function', function: tool };
 }
 
 function recordedUsage(value: unknown): Record<string, unknown> | null {
@@ -198,7 +202,7 @@ export function* reconstructPiRequests(
   const messageUnit = (message: PiRecord): Unit => {
     let unit = converted.get(message);
     if (!unit) {
-      unit = hashed(canonicalMessage(message));
+      unit = hashed(canonicalPiMessage(message));
       converted.set(message, unit);
     }
     return unit;
@@ -272,7 +276,7 @@ export function* reconstructPiRequests(
     const toolUnits = piHistoryTools(messages).map((tool) => {
       let unit = tools.get(tool);
       if (!unit) {
-        unit = hashed({ type: 'function', function: tool });
+        unit = hashed(canonicalPiTool(tool));
         tools.set(tool, unit);
       }
       return unit;

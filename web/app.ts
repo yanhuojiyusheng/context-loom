@@ -151,6 +151,7 @@ interface PiCurrentSnapshot {
   recordedAt?: string;
   partial?: boolean;
   branchId: string | null;
+  contextFormat?: 'request';
   systemPrompt: string;
   messages: unknown[];
   tools: unknown[];
@@ -165,6 +166,7 @@ interface PiCurrentView {
   instanceId?: string;
   snapshotId?: string;
   snapshot?: PiCurrentSnapshot;
+  tokens?: TokenEstimate;
   error?: string;
   unchanged?: boolean;
 }
@@ -233,6 +235,7 @@ let piCurrentLoading = false;
 let piCurrentInstance: string | undefined;
 let piCurrentSnapshotId: string | undefined;
 let piCurrentSnapshot: PiCurrentSnapshot | undefined;
+let piCurrentTokens: TokenEstimate | undefined;
 let piCurrentKey = '';
 function cancelPiCurrent() {
   piCurrentVersion++;
@@ -550,7 +553,9 @@ function blockShare(tokens: number | undefined, override?: string): HTMLElement 
     ? (override ??
       (tokenBaseMeasured
         ? '估算占输入 token 的比例'
-        : '估算占分块估算合计的比例（本次请求尚未返回 usage）'))
+        : mode === 'pi-current'
+          ? '估算占当前 Pi 上下文估算合计的比例，尚无实际请求 usage'
+          : '估算占分块估算合计的比例（本次请求尚未返回 usage）'))
     : '';
   return label;
 }
@@ -582,6 +587,17 @@ function profileOf(scale: unknown): BackendProfile {
     messages: factor(raw.messages),
     tools: factor(raw.tools),
   };
+}
+
+function estimatedContextTokens(estimate: TokenEstimate): number {
+  const profile = profileOf(estimate.scale);
+  const tools = estimate.units.tools ?? 0;
+  const images = Object.values(estimate.imageUnits ?? {}).reduce((sum, count) => sum + count, 0);
+  return (
+    Math.round(tools * profile.tools) +
+    Math.round((estimate.estimated - tools - images) * profile.messages) +
+    images
+  );
 }
 
 // 内容块与 JSON 路径一一对应；拿不到路径（例如本次响应、图片）就不显示数字。
@@ -1427,14 +1443,17 @@ async function renderPiCurrent(force = false): Promise<void> {
     clearOperationError('pi-current');
     if (result.state === 'ready' && result.snapshot) {
       piCurrentSnapshot = result.snapshot;
+      piCurrentTokens = result.tokens;
       piCurrentSnapshotId = result.snapshotId;
     } else if (result.state !== 'ready') {
+      piCurrentTokens = undefined;
       piCurrentSnapshot = undefined;
       piCurrentSnapshotId = undefined;
     }
     const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
     if (piCurrentKey === key) return;
     piCurrentKey = key;
+    appendGeneration++;
     const build = node('div', undefined, 'pi-current-view');
     const refresh = node('button', '刷新当前上下文');
     refresh.type = 'button';
@@ -1511,77 +1530,54 @@ async function renderPiCurrent(force = false): Promise<void> {
         );
       if (snapshot.busy)
         build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
-      // This view has no request usage or tokenizer result; never reuse another request's counts.
+      const estimate = piCurrentTokens;
       droppedThinking = {};
       backfilledTokens = {};
-      tokenUnits = {};
-      tokenImageUnits = {};
-      tokenUnknownImages = [];
-      tokenReady = false;
-      tokenBase = undefined;
+      tokenUnits = estimate?.units ?? {};
+      tokenImageUnits = estimate?.imageUnits ?? {};
+      tokenUnknownImages = estimate?.unknownImages ?? [];
+      tokenProfile = profileOf(estimate?.scale);
+      tokenLegacy = typeof estimate?.scale === 'number';
+      tokenReady = estimate !== undefined;
       tokenBaseMeasured = false;
       piInferredUserTokens = {};
-      const messages = [
-        ...(snapshot.systemPrompt ? [{ role: 'system', content: snapshot.systemPrompt }] : []),
-        ...snapshot.messages
-          .map((message) => object(message))
-          .filter((message): message is Record<string, unknown> => message !== undefined),
-      ];
-      const context = node('section', undefined, 'message-section');
-      context.append(
+      const total = estimate ? estimatedContextTokens(estimate) : undefined;
+      tokenBase = tokenUnknownImages.length ? undefined : total;
+      build.append(
         node(
-          'h2',
-          `当前上下文 · ${snapshot.messages.length} 条消息 · ${snapshot.tools.length} 个工具`,
+          'p',
+          total === undefined
+            ? 'Token 估算暂不可用。'
+            : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片，暂不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+          'request-metadata',
         ),
       );
-      if (snapshot.tools.length) context.append(toolsBlock(snapshot.tools));
-      const calls = new Map<string, string>();
-      const lastUser = messages.reduce(
-        (last, message, index) => (message.role === 'user' ? index : last),
-        -1,
-      );
-      let cursor = 0;
-      if (snapshot.systemPrompt) {
-        context.append(
-          piGroup(
-            'block-instructions',
-            'badge-system',
-            '系统指令',
-            `${snapshot.systemPrompt.length} 字符`,
-            false,
-            messages,
-            [0],
-            calls,
-            lastUser,
-          ),
-        );
-        cursor = 1;
-      }
-      const rounds: number[][] = [];
-      for (; cursor < messages.length; cursor++) {
-        if (messages[cursor]?.role === 'user' || rounds.length === 0) rounds.push([]);
-        rounds.at(-1)?.push(cursor);
-      }
-      rounds.forEach((indexes, position) => {
-        const first = messages[indexes[0] ?? 0] ?? {};
-        context.append(
-          piGroup(
-            'block-round',
-            'badge-round',
-            `第 ${position + 1} 轮`,
-            `${userPreview(first)} · ${indexes.length} 条消息`,
-            position === rounds.length - 1,
-            messages,
-            indexes,
-            calls,
-            lastUser,
-          ),
-        );
+      // Both sources use renderContext. Only an old server still needs the native adapter here.
+      const legacyCalls = new Map<string, string>();
+      const messages =
+        snapshot.contextFormat === 'request'
+          ? snapshot.messages
+          : [
+              ...(snapshot.systemPrompt
+                ? [{ role: 'system', content: snapshot.systemPrompt }]
+                : []),
+              ...snapshot.messages
+                .map((value) => object(value))
+                .filter(
+                  (message): message is Record<string, unknown> =>
+                    message !== undefined && message.role !== 'system',
+                )
+                .map((message) => piDisplay(message, legacyCalls)),
+            ];
+      const tools =
+        snapshot.contextFormat === 'request'
+          ? snapshot.tools
+          : snapshot.tools.map((tool) => ({ type: 'function', function: tool }));
+      renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
+        title: '当前上下文',
+        contextTotal: total,
       });
-      if (!snapshot.messages.length) context.append(node('p', '当前分支尚无对话消息。', 'muted'));
-      build.append(context, dump('Pi 原生上下文 JSON', snapshot));
     }
-    appendGeneration++;
     el('pi-context-bar').hidden = true;
     el('content').replaceChildren(build);
   } catch (error) {
@@ -1671,12 +1667,8 @@ function render() {
   );
   let contextTotal: number | undefined;
   if (estimate) {
-    const toolsRaw = estimate.units.tools ?? 0;
     const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
-    const total =
-      Math.round(toolsRaw * tokenProfile.tools) +
-      Math.round((estimate.estimated - toolsRaw - images) * tokenProfile.messages) +
-      images;
+    const total = estimatedContextTokens(estimate);
     contextTotal = tokenUnknownImages.length ? undefined : total;
     // 请求还在进行（没有 usage）时占比按分块估算合计算，避免整片空白；
     // 已经结束但缺 usage 的记录仍不显示占比，避免把估算值当成实测口径。
@@ -1749,6 +1741,15 @@ function render() {
     ),
   );
   if (detail.piRequest) content.append(piOriginalRequestBlock(detail.piRequest));
+  renderContext(content, request, detail.response.messages, { input, contextTotal });
+}
+function renderContext(
+  content: HTMLElement,
+  request: Record<string, unknown>,
+  replyMessages: Record<string, unknown>[] = [],
+  options: { title?: string; input?: number | undefined; contextTotal?: number | undefined } = {},
+) {
+  const { title = '请求上下文', input, contextTotal } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -1778,7 +1779,7 @@ function render() {
   received.append(
     node(
       'h2',
-      `请求上下文 · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息${
+      `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息${
         rounds.length ? ` · ${rounds.length} 轮对话` : ''
       }`,
     ),
@@ -1797,7 +1798,6 @@ function render() {
   for (const index of leading) {
     received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
   }
-  const replyMessages = detail.response.messages;
   rounds.forEach((indexes, position) => {
     const newest = position === rounds.length - 1;
     const tokens = messageTokens(indexes);

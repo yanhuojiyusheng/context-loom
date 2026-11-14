@@ -8,6 +8,10 @@
 
 不需要 Pi 保持在线、连接 Loom 或执行 `/reload`，也不需要先导入历史。仅查看不会调用模型，不会写入 Loom 的请求、历史或原始请求缓存。未写入文件的运行时变化、输入框草稿及发送时其他扩展的改写无法从文件恢复，因此页面标注为记录中的上下文。
 
+显示前先使用与历史请求还原相同的消息、工具转换函数，形成普通请求格式。请求与「Pi 当前」共用同一个 `renderContext`：工具定义、有效系统指令、用户轮次、消息分块、token 与占比均由它渲染。系统内容和 section 补丁只合并一次，原始 system 记录不会再次混入第一轮；第一轮由统一格式里的首条 user 消息开始。页面不再追加整份「Pi 原生上下文 JSON」。
+
+Token 估算复用请求视图的后台分词 worker、分块路径及后端换算口径，不阻塞 HTTP 线程。当前上下文尚未发送，没有实际 usage，占比以分块估算合计为分母；未知图片使总量不完整时明确提示并暂不计算占比，不借用其他请求的实测数值。只缓存最新一份估算结果（最多 64 MiB），不另存一份当前请求正文；并发任务共享结果，可取消，最多与历史投影合计等待或运行 8 个大任务。
+
 不完整的最后一行视为仍在写入，显示此前完整记录并提示；损坏的完整行、缺失父节点、循环引用或读取期间文件变化会报错，不把不完整数据当作完整上下文。文件只读打开，拒绝符号链接和越出配置目录的文件。多个同 ID 文件存在时按最新修改时间选择，并显示所用路径。
 
 单个会话文件和序列化后的当前上下文上限均为 **512 MiB（536870912 字节）**，超限报错，不截断。文件头目录索引只在内存保存，最多扫描 10000 个文件、10000 个目录、64 层目录；正文仅缓存最新一份，20 秒内可复用，文件身份、大小或修改时间变化后重新读取。512 MiB 是字节大小限制，不是进程内存上限。
@@ -41,7 +45,7 @@ POST /api/pi/current/poll
 POST /api/pi/current/publish
 ```
 
-GET 优先读取文件，`ready` 返回 `snapshotId` 和 `snapshot`。文件来源为 `snapshot.source="session-file"`，包含 `sourcePath`、`recordedAt`、`partial`；`since` 命中时省略正文，返回 `unchanged: true`。`refresh=1` 重新查找和读取文件。找不到文件时可返回运行时的 `offline`、`waiting`、`conflict`、`unsupported`、`error` 或 `ready`；文件解析失败不会被旧的运行时内容覆盖。
+GET 优先读取文件，`ready` 返回 `snapshotId`、`snapshot` 和后台计算的 `tokens`。响应中的 `snapshot.contextFormat="request"` 表示 `messages` / `tools` 已转换为请求视图的统一格式；`systemPrompt` 是有效指令元数据，页面不会再次把它追加到消息里。文件来源为 `snapshot.source="session-file"`，包含 `sourcePath`、`recordedAt`、`partial`；`since` 命中时省略正文，返回 `unchanged: true`。`refresh=1` 重新查找和读取文件。找不到文件时可返回运行时的 `offline`、`waiting`、`conflict`、`unsupported`、`error` 或 `ready`；文件解析失败不会被旧的运行时内容覆盖。
 
 `poll` / `publish` 供可选扩展使用，发布必须匹配查看需求、实例、会话、分支和版本；上传与单份快照上限为 512 MiB，运行时快照合计上限也是 512 MiB。接口保留 Host/Origin 限制，不导出凭据。
 

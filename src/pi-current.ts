@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
+import type { TokenEstimate } from './tokens.ts';
 
 export type PiNativeContext = {
   capturedAt: string;
@@ -8,6 +9,7 @@ export type PiNativeContext = {
   recordedAt?: string;
   partial?: boolean;
   branchId: string | null;
+  contextFormat?: 'request';
   systemPrompt: string;
   messages: unknown[];
   tools: unknown[];
@@ -42,6 +44,7 @@ export type PiCurrentView = {
   instanceId?: string;
   snapshotId?: string;
   snapshot?: PiNativeContext;
+  tokens?: TokenEstimate;
   error?: string;
   unchanged?: boolean;
 };

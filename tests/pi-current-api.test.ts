@@ -67,7 +67,12 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
       snapshotId: string;
     };
     assert.equal(view.state, 'ready');
-    assert.deepEqual(view.snapshot, snapshot);
+    assert.deepEqual(view.snapshot, {
+      ...snapshot,
+      contextFormat: 'request',
+      messages: [{ role: 'system', content: snapshot.systemPrompt }, ...snapshot.messages],
+      tools: snapshot.tools.map((tool) => ({ type: 'function', function: tool })),
+    });
     const unchanged = (await (
       await fetch(`${base}/api/pi/current?session=session&since=${view.snapshotId}`)
     ).json()) as Record<string, unknown>;

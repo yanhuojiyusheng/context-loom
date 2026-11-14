@@ -1,0 +1,25 @@
+import type { PiNativeContext } from './pi-current.ts';
+import { canonicalPiMessage, canonicalPiTool } from './pi-reconstructed.ts';
+import { object } from './protocol.ts';
+import type { RequestBody } from './storage.ts';
+
+/** Pi is an input adapter; the page and tokenizer consume the ordinary request format. */
+export function piCurrentRequest(
+  snapshot: PiNativeContext,
+): RequestBody & { messages: unknown[]; tools: unknown[] } {
+  const messages =
+    snapshot.contextFormat === 'request'
+      ? snapshot.messages
+      : [
+          ...(snapshot.systemPrompt ? [{ role: 'system', content: snapshot.systemPrompt }] : []),
+          ...snapshot.messages
+            .map(object)
+            .filter((message) => message.role !== 'system')
+            .map(canonicalPiMessage),
+        ];
+  const tools =
+    snapshot.contextFormat === 'request'
+      ? snapshot.tools
+      : snapshot.tools.map((tool) => canonicalPiTool(object(tool)));
+  return { ...(snapshot.model?.id ? { model: snapshot.model.id } : {}), messages, tools };
+}

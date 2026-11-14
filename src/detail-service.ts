@@ -6,6 +6,9 @@ import type {
   RecordDetailResult,
 } from './pi-detail-worker.ts';
 import type { decodeResponse } from './protocol.ts';
+import type { TokenEstimate } from './tokens.ts';
+
+type CurrentTokenResult = { tokens: TokenEstimate; bytes: number };
 
 export type PiDetailResult = { status: number; bytes: Uint8Array };
 export type DecodedResponse = ReturnType<typeof decodeResponse>;
@@ -63,6 +66,9 @@ export class DetailService {
   private readonly recordCache = new Map<string, RecordDetailResult>();
   private readonly piShared = new Map<string, Shared<PiDetailResult>>();
   private readonly recordShared = new Map<string, Shared<RecordDetailResult>>();
+  // Keep one estimate, never another copy of a potentially 512 MiB current request.
+  private currentCache: { key: string; tokens: TokenEstimate } | undefined;
+  private readonly currentShared = new Map<string, Shared<TokenEstimate>>();
   private closed = false;
 
   constructor() {
@@ -80,6 +86,7 @@ export class DetailService {
         status?: number;
         bytes?: Uint8Array;
         record?: RecordDetailResult;
+        current?: CurrentTokenResult;
         response?: DecodedResponse;
         error?: string;
       }) => {
@@ -88,7 +95,7 @@ export class DetailService {
         if (!task) return;
         this.active.delete(message.id);
         if (message.error !== undefined) task.reject(new Error(message.error));
-        else task.resolve(message.record ?? message.response ?? message);
+        else task.resolve(message.current ?? message.record ?? message.response ?? message);
         this.pump();
       },
     );
@@ -322,6 +329,25 @@ export class DetailService {
           abandoned = true;
           cancelJob();
         },
+      };
+    });
+  }
+
+  /** The current Pi adapter uses the same tokenizer, with shared/cancellable work and one bounded cache. */
+  currentTokens(key: string, request: unknown, backend: string | null) {
+    if (this.currentCache?.key === key)
+      return { promise: Promise.resolve(this.currentCache.tokens), cancel() {} };
+    return this.share(key, this.currentShared, () => {
+      const task = this.submit<CurrentTokenResult>(
+        (id) => ({ id, kind: 'current', request, backend }),
+        true,
+      );
+      return {
+        cancel: task.cancel,
+        promise: task.promise.then((result) => {
+          if (result.bytes <= maxPiCacheBytes) this.currentCache = { key, tokens: result.tokens };
+          return result.tokens;
+        }),
       };
     });
   }

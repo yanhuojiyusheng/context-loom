@@ -1,0 +1,67 @@
+{
+  "verifiedAt": "2026-11-14T08:33:26.615Z",
+  "deployed": true,
+  "codeOnlyDeployment": {
+    "seconds": 36.40821003599922,
+    "changedFiles": 12,
+    "databaseBytesBefore": 3320381440,
+    "databaseBytesAfter": 3320381440,
+    "databaseSafe": true,
+    "temporarySafetyCopyRemoved": true,
+    "keptRollbackBytes": 4636979200
+  },
+  "validation": {
+    "tests": 650,
+    "passed": 650,
+    "failed": 0,
+    "testMilliseconds": 95794.102088,
+    "serverTypes": true,
+    "browserTypes": true,
+    "build": true,
+    "lint": true,
+    "diffCheck": true
+  },
+  "sharedRendering": {
+    "function": "renderContext",
+    "definitions": 1,
+    "requestAndCurrentShare": true,
+    "wholeNativeJsonRemoved": true,
+    "canonicalPiMessageConversionShared": true
+  },
+  "fileCurrentProof": {
+    "requiresConnection": false,
+    "writesDatabase": false,
+    "rawSystemMessages": 7,
+    "effectiveSystemMessages": 1,
+    "firstUserIndex": 1,
+    "tokenEstimateOffHttpThread": true,
+    "measuredUsage": false
+  },
+  "canonicalCorpusProof": {
+    "assistantBoundaries": 101949,
+    "bodiesBefore": 236898,
+    "bodiesAfter": 0,
+    "preservedCapturedRequests": 17201,
+    "preservedDataHashesEqual": true,
+    "integrity": "ok",
+    "foreignKeys": "ok",
+    "databaseBytesBefore": 2819416064,
+    "databaseBytesAfter": 3161010176
+  },
+  "liveStorageObservation": {
+    "records": 124398,
+    "captured": 17437,
+    "reconstructed": 106961,
+    "piEntries": 0,
+    "piBodies": 0
+  },
+  "liveHealth": {
+    "pid": 315710,
+    "journalMode": "wal",
+    "synchronous": "FULL",
+    "failed": 0,
+    "timedOut": 0,
+    "missing": 0,
+    "rejectedFull": 0
+  }
+}

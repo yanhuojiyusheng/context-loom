@@ -43,13 +43,24 @@ test('HTTP current view reads offline Pi records without imported history, captu
           message: {
             role: 'system',
             content: 'system',
+            sections: { rules: 'obsolete system rule' },
             toolsAdded: [{ name: 'read', parameters: { type: 'object' } }],
           },
         },
         {
           type: 'message',
-          id: 'u',
+          id: 's2',
           parentId: 's',
+          message: {
+            role: 'system',
+            content: 'additional instructions',
+            sections: { rules: 'effective system rule' },
+          },
+        },
+        {
+          type: 'message',
+          id: 'u',
+          parentId: 's2',
           message: { role: 'user', content: 'from file\0🙂' },
         },
       ]
@@ -61,12 +72,26 @@ test('HTTP current view reads offline Pi records without imported history, captu
     const view = (await response.json()) as {
       state: string;
       snapshotId: string;
-      snapshot: { source: string; sourcePath: string; messages: Record<string, unknown>[] };
+      snapshot: {
+        source: string;
+        sourcePath: string;
+        contextFormat: string;
+        messages: Record<string, unknown>[];
+      };
+      tokens: { estimated: number; units: Record<string, number>; backend: string | null };
     };
     assert.equal(view.state, 'ready');
     assert.equal(view.snapshot.source, 'session-file');
     assert.equal(view.snapshot.sourcePath, path);
     assert.equal(view.snapshot.messages.at(-1)?.content, 'from file\0🙂');
+    assert.equal(view.snapshot.contextFormat, 'request');
+    assert.equal(view.snapshot.messages.filter((message) => message.role === 'system').length, 1);
+    assert.match(String(view.snapshot.messages[0]?.content), /effective system rule/);
+    assert.doesNotMatch(String(view.snapshot.messages[0]?.content), /obsolete system rule/);
+    assert.equal(view.snapshot.messages[1]?.role, 'user');
+    assert(view.tokens.estimated > 0);
+    assert(view.tokens.units['messages[1].content']);
+    assert.equal(view.tokens.backend, null);
     const next = (await (
       await fetch(`${base}/api/pi/current?session=offline&since=${view.snapshotId}`)
     ).json()) as Record<string, unknown>;

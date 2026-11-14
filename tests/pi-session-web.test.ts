@@ -609,6 +609,94 @@ const nativeCurrent = {
   },
 };
 
+test('Pi 当前 shares request rendering, token shares, effective instructions, and user turn boundaries', async () => {
+  const unified = {
+    model: 'native-model',
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }],
+    messages: [
+      { role: 'system', content: '有效系统指令\n<skills>唯一有效技能</skills>' },
+      { role: 'user', content: '第一轮真实用户问题' },
+      { role: 'assistant', content: '第一轮回复' },
+      { role: 'user', content: '第二轮真实用户问题' },
+    ],
+  };
+  const tokens = {
+    backend: 'native-model',
+    scale: { hidden: null, messages: 1, tools: 1 },
+    units: {
+      'messages[0].content.sections[0]': 70,
+      'messages[0].content.sections[1]': 30,
+      'messages[1].content': 20,
+      'messages[2].content': 30,
+      'messages[3].content': 50,
+      tools: 80,
+      'tools[0]': 80,
+    },
+    imageUnits: {},
+    unknownImages: [],
+    estimated: 280,
+  };
+  const captured = {
+    ...request,
+    id: 'unified',
+    state: 'in_progress',
+    request: unified,
+    forwardedRequest: unified,
+    response: { ...request.response, usage: null, messages: [], complete: false },
+    tokens,
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/unified': captured,
+  });
+  const groups = () =>
+    view
+      .el('content')
+      .querySelectorAll('details')
+      .filter(
+        (item) =>
+          item.className.includes('block-instructions') || item.className.includes('block-round'),
+      );
+  const expected = groups().map((group) => group.text());
+  assert.equal(expected.length, 3);
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'unified',
+    tokens,
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      contextFormat: 'request',
+      systemPrompt: String(unified.messages[0]?.content),
+      messages: unified.messages,
+      tools: unified.tools,
+    },
+  });
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  assert.deepEqual(
+    groups().map((group) => group.text()),
+    expected,
+    'both sources use the same instruction/turn renderer',
+  );
+  assert.match(view.el('content').text(), /280 token/);
+  assert.match(groups()[0]?.text() ?? '', /100 token.*35\.7%|35\.7%.*100 token/);
+  assert.match(groups()[1]?.text() ?? '', /第一轮真实用户问题/);
+  assert.doesNotMatch(view.el('content').text(), /Pi 原生上下文 JSON/);
+  openGroup(view.el('content'), 'block-instructions');
+  assert.equal(
+    descendants([view.el('content')]).filter(
+      (item) => item.tagName === 'article' && item.dataset.messageIndex === '0',
+    ).length,
+    1,
+  );
+  const nativeRoot = view.el('content').children[0];
+  await view.poll();
+  assert.equal(
+    view.el('content').children[0],
+    nativeRoot,
+    'unchanged snapshots keep counts and fold state',
+  );
+});
+
 test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
   const view = await page('?session=session', []);
   const button = view.el('pi-current');
