@@ -7,7 +7,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { createLoomServer } from '../src/server.ts';
+import { createLoomServer as createProductionServer } from '../src/server.ts';
+
+// These API fixtures verify entry-level legacy history. New sync defaults to canonical
+// request storage, covered separately by pi-sync-requests.test.ts.
+const createLoomServer = (options: Parameters<typeof createProductionServer>[0]) =>
+  createProductionServer({ ...options, piStorageFormat: 'entries' });
+
 import { countTokens } from '../src/tokens.ts';
 
 // Every path, database, and listening socket belongs to this test. In particular,

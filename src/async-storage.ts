@@ -367,8 +367,21 @@ export class AsyncStorage {
   capturedPiSessions(): Promise<ReturnType<Storage['capturedPiSessions']>> {
     return this.call('capturedPiSessions', []);
   }
-  purgeCapturedPiHistory(limit = 256): Promise<number> {
-    return this.call('purgeCapturedPiHistory', [limit]);
+  importPiRequest(
+    ...args: Parameters<Storage['importPiRequest']>
+  ): Promise<ReturnType<Storage['importPiRequest']>> {
+    return this.call('importPiRequest', args, 'background');
+  }
+  importPiRequests(
+    ...args: Parameters<Storage['importPiRequests']>
+  ): Promise<ReturnType<Storage['importPiRequests']>> {
+    return this.call('importPiRequests', args, 'background');
+  }
+  finishPiRequestImports(): Promise<void> {
+    return this.call('finishPiRequestImports', [], 'background');
+  }
+  purgeCapturedPiHistory(limit = 256, sourceId?: string): Promise<number> {
+    return this.call('purgeCapturedPiHistory', [limit, sourceId]);
   }
   listPiEntryPreview(
     ...args: Parameters<Storage['listPiEntryPreview']>

@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parsePiHistory } from '../src/pi-history.ts';
+import { reconstructPiRequests } from '../src/pi-reconstructed.ts';
+import { Storage } from '../src/storage.ts';
+
+const source = {
+  id: 'source',
+  sessionId: 'session',
+  path: '/records/session.jsonl',
+  root: '/records',
+  identity: 'identity',
+  status: 'available',
+};
+const history = () =>
+  parsePiHistory(
+    Buffer.from(
+      `${[
+        { type: 'session', version: 3, id: 'session' },
+        {
+          type: 'message',
+          id: 'system',
+          parentId: null,
+          message: {
+            role: 'system',
+            content: 'system',
+            toolsAdded: [{ name: 'read', description: 'Read', parameters: { type: 'object' } }],
+          },
+        },
+        {
+          type: 'message',
+          id: 'user',
+          parentId: 'system',
+          message: { role: 'user', content: 'question\0🙂' },
+        },
+        {
+          type: 'message',
+          id: 'a1',
+          parentId: 'user',
+          timestamp: '2026-11-14T00:00:00Z',
+          message: {
+            role: 'assistant',
+            model: 'model',
+            responseId: 'reply-1',
+            timestamp: 1794614400000,
+            stopReason: 'toolUse',
+            content: [
+              { type: 'thinking', thinking: 'reason', thinkingSignature: 'signature' },
+              { type: 'toolCall', id: 'call', name: 'read', arguments: { path: '/tmp/a' } },
+            ],
+            usage: { input: 10, output: 5, cacheRead: 2, cacheWrite: 0, totalTokens: 17 },
+          },
+        },
+        {
+          type: 'message',
+          id: 'tool',
+          parentId: 'a1',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'call',
+            toolName: 'read',
+            content: [{ type: 'text', text: 'result' }],
+            isError: false,
+          },
+        },
+        {
+          type: 'message',
+          id: 'a2',
+          parentId: 'tool',
+          timestamp: '2026-11-14T00:01:00Z',
+          message: {
+            role: 'assistant',
+            model: 'model',
+            responseId: 'reply-2',
+            stopReason: 'stop',
+            content: [{ type: 'text', text: 'answer' }],
+            usage: { input: 20, output: 7, cacheRead: 10, cacheWrite: 3, totalTokens: 40 },
+          },
+        },
+        {
+          type: 'message',
+          id: 'draft',
+          parentId: 'a2',
+          message: { role: 'user', content: 'not sent yet' },
+        },
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n')}\n`,
+    ),
+  );
+
+test('Pi history becomes one canonical request per response, with each original input boundary', () => {
+  const parsed = history();
+  const requests = [...reconstructPiRequests(source, parsed.entries)];
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]?.branchId, 'user');
+  assert.equal(requests[1]?.branchId, 'tool');
+  assert.equal(JSON.stringify(requests).includes('not sent yet'), false);
+  assert.equal(JSON.stringify(requests[0]?.request).includes('answer'), false);
+  const second = requests[1]?.request.messages as Array<Record<string, unknown>>;
+  assert.equal(second.at(-1)?.role, 'tool');
+  assert.equal(second.at(-1)?.tool_call_id, 'call');
+  assert.ok(requests[0]);
+  assert.equal(
+    (requests[0].response.messages[0] as Record<string, unknown>).reasoning_content,
+    'reason',
+  );
+  assert.equal(requests[1]?.summary.usage?.prompt_tokens, 33);
+  assert.equal(requests[1]?.summary.source, 'pi-history');
+});
+
+test('imported Pi requests use normal snapshots and objects, never pi_entry_bodies, and are idempotent', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const imports = [...reconstructPiRequests(source, history().entries)];
+    for (const input of imports) assert.equal(storage.importPiRequest(input), 'imported');
+    assert.equal(storage.list().length, 2);
+    assert.deepEqual(storage.listPiEntries('source'), []);
+    for (const input of imports) {
+      assert.deepEqual(storage.get(input.id)?.request, input.request);
+      assert.deepEqual(storage.get(input.id)?.response, input.response);
+      assert.equal(storage.importPiRequest(input), 'unchanged');
+    }
+    assert.equal(storage.list().length, 2);
+  } finally {
+    storage.close();
+  }
+});
+
+test('captured response IDs replace matching reconstructed requests without discarding other calls', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const imports = [...reconstructPiRequests(source, history().entries)];
+    for (const input of imports) storage.importPiRequest(input);
+    storage.create({
+      id: 'captured',
+      sessionId: 'session',
+      branchId: 'user',
+      createdAt: '2026-11-14T00:00:00Z',
+      request: { model: 'model', messages: [{ role: 'user', content: 'captured original' }] },
+    });
+    storage.complete('captured', {
+      status: 'complete',
+      response: {
+        messages: [{ role: 'assistant', content: 'real response' }],
+        responseId: 'reply-1',
+      },
+      rawResponse: 'real stream',
+      summary: { responseId: 'reply-1' },
+    });
+    assert.equal(storage.importPiRequest(imports[0]!), 'captured');
+    assert.equal(storage.list().length, 2);
+    assert.equal(storage.get(imports[0]!.id), undefined);
+    assert.equal(storage.get('captured')?.rawResponse, 'real stream');
+    assert.ok(storage.get(imports[1]!.id));
+  } finally {
+    storage.close();
+  }
+});
+
+test('missing response IDs do not merge different replies on the same branch and timestamp', () => {
+  const parsed = parsePiHistory(
+    Buffer.from(
+      `${[
+        { type: 'session', version: 3, id: source.sessionId },
+        {
+          type: 'message',
+          id: 'user',
+          parentId: null,
+          message: { role: 'user', content: 'question' },
+        },
+        ...['first reply', 'different reply'].map((text, index) => ({
+          type: 'message',
+          id: `reply-${index}`,
+          parentId: 'user',
+          timestamp: '2026-11-14T00:00:00Z',
+          message: { role: 'assistant', model: 'model', content: [{ type: 'text', text }] },
+        })),
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n')}\n`,
+    ),
+  );
+  const imports = [...reconstructPiRequests(source, parsed.entries)];
+  assert.ok(imports[0]);
+  assert.ok(imports[1]);
+  for (const captureFirst of [false, true]) {
+    const storage = new Storage(':memory:');
+    try {
+      storage.putPiSource(source);
+      if (!captureFirst) for (const input of imports) storage.importPiRequest(input);
+      storage.create({
+        id: 'captured',
+        sessionId: source.sessionId,
+        branchId: 'user',
+        createdAt: '2026-11-14T00:00:00Z',
+        request: { messages: [] },
+      });
+      storage.complete('captured', {
+        status: 'complete',
+        rawResponse: 'captured first reply',
+        response: { model: 'model', messages: [{ role: 'assistant', content: 'first reply' }] },
+      });
+      assert.equal(storage.importPiRequest(imports[0]), 'captured');
+      assert.equal(storage.importPiRequest(imports[1]), captureFirst ? 'imported' : 'unchanged');
+      assert.equal(storage.get(imports[0].id), undefined);
+      assert.ok(storage.get(imports[1].id));
+      assert.equal(storage.list().length, 2);
+    } finally {
+      storage.close();
+    }
+  }
+});
+
+test('identical replies on a fork without response IDs are not both absorbed by one capture', () => {
+  const parsed = parsePiHistory(
+    Buffer.from(
+      `${[
+        { type: 'session', version: 3, id: source.sessionId },
+        {
+          type: 'message',
+          id: 'user',
+          parentId: null,
+          message: { role: 'user', content: 'question' },
+        },
+        ...[0, 1].map((index) => ({
+          type: 'message',
+          id: `fork-${index}`,
+          parentId: 'user',
+          timestamp: '2026-11-14T00:00:00Z',
+          message: {
+            role: 'assistant',
+            model: 'model',
+            content: [{ type: 'text', text: 'same reply' }],
+          },
+        })),
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n')}\n`,
+    ),
+  );
+  const inputs = [...reconstructPiRequests(source, parsed.entries)];
+  for (const captureFirst of [true, false]) {
+    const storage = new Storage(':memory:');
+    try {
+      storage.putPiSource(source);
+      if (!captureFirst) storage.importPiRequests(inputs);
+      storage.create({
+        id: 'captured',
+        sessionId: source.sessionId,
+        branchId: 'user',
+        createdAt: '2026-11-14T00:00:00Z',
+        request: { messages: [] },
+      });
+      storage.complete('captured', {
+        status: 'complete',
+        rawResponse: 'actual original',
+        response: { model: 'model', messages: [{ role: 'assistant', content: 'same reply' }] },
+      });
+      const results = storage.importPiRequests(inputs);
+      assert.ok(results.every((value) => value !== 'captured'));
+      for (const input of inputs)
+        assert.ok(storage.get(input.id), 'uncertain identity must preserve the Pi call');
+      assert.equal(storage.get('captured')?.rawResponse, 'actual original');
+      assert.equal(storage.list().length, 3);
+    } finally {
+      storage.close();
+    }
+  }
+});
+
+test('bounded canonical batches roll back all calls on a storage failure and can retry', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const imports = [...reconstructPiRequests(source, history().entries)];
+    const [first, second] = imports;
+    assert.ok(first);
+    assert.ok(second);
+    assert.throws(
+      () => storage.importPiRequests([first, { ...second, sourceId: 'missing-source' }]),
+      /source identity mismatch/,
+    );
+    assert.deepEqual(storage.list(), []);
+    assert.deepEqual(storage.importPiRequests(imports), ['imported', 'imported']);
+    assert.deepEqual(storage.importPiRequests(imports), ['unchanged', 'unchanged']);
+    assert.throws(() => storage.importPiRequests(Array.from({ length: 17 }, () => first)), /batch/);
+    assert.deepEqual(storage.get(first.id)?.request, first.request);
+  } finally {
+    storage.close();
+  }
+});
+
+test('missing native usage remains unknown rather than a measured zero', () => {
+  const parsed = history();
+  const entry = parsed.entries.find((value) => value.id === 'a1');
+  assert.ok(entry);
+  delete (entry.data.message as Record<string, unknown>).usage;
+  const input = [...reconstructPiRequests(source, parsed.entries)][0];
+  assert.ok(input);
+  assert.equal(input.response.usage, null);
+  assert.equal(input.summary.usage, null);
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    storage.importPiRequest(input);
+    const saved = storage.get(input.id);
+    assert.ok(saved);
+    assert.equal((saved.response as Record<string, unknown>).usage, null);
+  } finally {
+    storage.close();
+  }
+});

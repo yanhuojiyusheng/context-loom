@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
@@ -12,6 +12,7 @@ import {
 } from './cost-summary.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+import { type PiRequestImport, samePiRecordedReply } from './pi-reconstructed.ts';
 import { jsonHash, projectRecordResponse } from './storage-codec.ts';
 import { ContentStore } from './storage-content.ts';
 import { type ComparisonEntry, compareManifests } from './storage-diff.ts';
@@ -97,6 +98,8 @@ export type PiCheckpoint = {
   hash: string;
   /** The file is verified, but request records replace its duplicated history bodies. */
   requestOnly?: boolean;
+  /** Native input has been fully converted into canonical request snapshots. */
+  requestFormat?: 'requests';
   /** Lightweight source naming survives removal of duplicated entry bodies. */
   sessionName?: string | null;
   header?: Record<string, unknown>;
@@ -175,6 +178,11 @@ function object(value: unknown): Record<string, unknown> {
 
 type Row = Record<string, unknown>;
 export class Storage {
+  private piImportGarbage = false;
+  private unitLookup: StatementSync | undefined;
+  private unitInsert: StatementSync | undefined;
+  private readonly piUnitIds = new Map<string, number>();
+  private piUnitScope: string | undefined;
   private db: DatabaseSync;
   private readonly content: ContentStore;
   private readonly snapshots: SnapshotStore;
@@ -431,17 +439,48 @@ export class Storage {
     });
   }
 
-  private snapshot(body: RequestBody, scope: string): number {
+  private snapshot(
+    body: RequestBody,
+    scope: string,
+    hashes?: PiRequestImport['unitHashes'],
+    known?: Map<string, number>,
+  ): number {
+    this.unitLookup ??= this.db.prepare(
+      'SELECT id, content FROM units WHERE scope = ? AND kind = ? AND hash = ?',
+    );
+    this.unitInsert ??= this.db.prepare(
+      'INSERT INTO units (scope, kind, hash, content) VALUES (?, ?, ?, ?)',
+    );
+    const lookup = this.unitLookup;
+    const insert = this.unitInsert;
     const entries: SnapshotEntry[] = Object.entries(body).map(([key, value]) => {
       if ((key !== 'messages' && key !== 'tools') || !Array.isArray(value))
         return [key, 'value', value];
-      const ids = value.map((item: unknown) => {
-        const json = JSON.stringify(item);
-        if (json === undefined) throw new TypeError('Request contains a non-JSON value');
-        const hash = createHash('sha256').update(json).digest('hex');
-        const candidates = this.db
-          .prepare('SELECT id, content FROM units WHERE scope = ? AND kind = ? AND hash = ?')
-          .all(scope, key, hash);
+      const ids = value.map((item: unknown, index) => {
+        let json: string | undefined;
+        const hint = hashes?.[key]?.[index];
+        const serialize = () => {
+          const text = JSON.stringify(item);
+          if (text === undefined && hint !== undefined) {
+            const error = new Error(
+              'Pi request unit is no longer available; resend the full value',
+            );
+            error.name = 'PiImportUnitMissingError';
+            throw error;
+          }
+          if (text === undefined) throw new TypeError('Request contains a non-JSON value');
+          return text;
+        };
+        let hash = hint;
+        if (hash === undefined) {
+          json = serialize();
+          hash = jsonHash(json);
+        }
+        if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid Pi request unit hash');
+        const cacheKey = JSON.stringify([scope, key, hash]);
+        const cached = known?.get(cacheKey);
+        if (cached !== undefined) return cached;
+        const candidates = lookup.all(scope, key, hash);
         let id: number | undefined;
         for (const candidate of candidates) {
           if (this.content.matches(Number(candidate.content), hash)) {
@@ -450,12 +489,13 @@ export class Storage {
           }
         }
         if (id === undefined) {
-          id = Number(
-            this.db
-              .prepare('INSERT INTO units (scope, kind, hash, content) VALUES (?, ?, ?, ?)')
-              .run(scope, key, hash, this.content.put(json)).lastInsertRowid,
-          );
+          json ??= serialize();
+          if (hint !== undefined && jsonHash(json) !== hint)
+            throw new Error('Pi request unit hash mismatch');
+          id = Number(insert.run(scope, key, hash, this.content.put(json)).lastInsertRowid);
         }
+        if (known && known.size >= 65536) known.clear();
+        known?.set(cacheKey, id);
         return id;
       });
       return [key, 'refs', ids];
@@ -531,6 +571,153 @@ export class Storage {
     this.overviewRevision++;
   }
 
+  private matchesPiReply(
+    row: Row,
+    responseId: string | null,
+    response: unknown,
+    allowFallback = true,
+  ): boolean {
+    if (responseId !== null && row.reply_id === responseId) return true;
+    if (!allowFallback || row.fallback_allowed === 0 || row.response == null) return false;
+    try {
+      return samePiRecordedReply(JSON.parse(this.content.read(Number(row.response))), response);
+    } catch {
+      // Unreadable old data cannot establish that two calls are the same.
+      return false;
+    }
+  }
+
+  /** Store a reconstructed Pi call in exactly the same snapshot/object format as captures. */
+  importPiRequest(input: PiRequestImport): 'imported' | 'unchanged' | 'captured' {
+    const [result] = this.importPiRequests([input]);
+    if (!result) throw new Error('Pi request import returned no result');
+    return result;
+  }
+
+  /** The importer yields between bounded batches so live writes can run first. */
+  importPiRequests(
+    inputs: readonly PiRequestImport[],
+  ): Array<'imported' | 'unchanged' | 'captured'> {
+    if (inputs.length > 16) throw new Error('Pi request import batch exceeds 16 calls');
+    if (!inputs.length) return [];
+    const previousGarbage = this.piImportGarbage;
+    const scope = inputs[0]?.sessionId;
+    if (scope !== this.piUnitScope) {
+      this.piUnitIds.clear();
+      this.piUnitScope = scope;
+    }
+    try {
+      const results = this.transaction(() =>
+        inputs.map((input) => this.importPiRequestRow(input, this.piUnitIds)),
+      );
+      if (results.includes('imported')) this.overviewRevision++;
+      return results;
+    } catch (error) {
+      this.piImportGarbage = previousGarbage;
+      this.piUnitIds.clear();
+      throw error;
+    }
+  }
+
+  private importPiRequestRow(
+    input: PiRequestImport,
+    units: Map<string, number>,
+  ): 'imported' | 'unchanged' | 'captured' {
+    const source = this.db
+      .prepare("SELECT session_id FROM pi_sources WHERE id=? AND status<>'cleaned'")
+      .get(input.sourceId);
+    if (source?.session_id !== input.sessionId)
+      throw new Error('Pi request source identity mismatch');
+    const captured = this.db
+      .prepare(`SELECT response,json_extract(summary,'$.responseId') AS reply_id FROM records WHERE session_id=?
+        AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history' AND (
+          (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
+            (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL) AND branch_id IS ?
+            AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
+      .all(
+        input.sessionId,
+        input.response.responseId,
+        input.response.responseId,
+        input.response.responseId,
+        input.branchId,
+        input.createdAt,
+      );
+    if (
+      captured.some((row) =>
+        this.matchesPiReply(
+          row,
+          input.response.responseId,
+          input.response,
+          object(input.summary.piHistory).captureFallback !== false,
+        ),
+      )
+    )
+      return 'captured' as const;
+    const existing = this.db.prepare('SELECT summary FROM records WHERE id=?').get(input.id);
+    if (existing) {
+      const summary = JSON.parse(String(existing.summary)) as Record<string, unknown>;
+      if (summary.source !== 'pi-history')
+        throw new Error('Pi reconstruction record identity collision');
+      if (object(summary.piHistory).contentHash === input.contentHash) return 'unchanged' as const;
+    }
+    const request = this.snapshot(
+      input.request,
+      `session:${input.sessionId}`,
+      input.unitHashes,
+      units,
+    );
+    const projection = projectRecordResponse(input.response);
+    this.db
+      .prepare(`INSERT INTO records (id,session_id,branch_id,created_at,status,error,summary,request,forwarded_request,response,raw_response,raw_shared,response_model,response_usage)
+        VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0,?,?) ON CONFLICT(id) DO UPDATE SET
+        branch_id=excluded.branch_id,created_at=excluded.created_at,status=excluded.status,error=excluded.error,
+        summary=excluded.summary,request=excluded.request,forwarded_request=excluded.forwarded_request,
+        response=excluded.response,raw_response=NULL,raw_shared=0,response_model=excluded.response_model,response_usage=excluded.response_usage`)
+      .run(
+        input.id,
+        input.sessionId,
+        input.branchId,
+        input.createdAt,
+        input.status,
+        input.response.upstreamError,
+        JSON.stringify(input.summary),
+        request,
+        request,
+        this.content.put(JSON.stringify(input.response)),
+        projection.model,
+        projection.usage,
+      );
+    if (existing) {
+      this.db.prepare('DELETE FROM request_costs WHERE record_id=?').run(input.id);
+      this.piImportGarbage = true;
+    }
+    const oldCost = this.db
+      .prepare('SELECT snapshot FROM pi_costs WHERE source_id=? AND entry_id=? AND content_hash=?')
+      .get(input.sourceId, input.entryId, input.entryHash);
+    const cost = oldCost
+      ? String(oldCost.snapshot)
+      : (() => {
+          const value = snapshotCapturedReply(
+            input.summary.responseModel,
+            input.summary.usage,
+            input.createdAt,
+          );
+          return value ? JSON.stringify(value) : undefined;
+        })();
+    if (cost)
+      this.db
+        .prepare('INSERT OR IGNORE INTO request_costs(record_id,snapshot) VALUES(?,?)')
+        .run(input.id, cost);
+    this.clearOverviewSnapshot();
+    return 'imported';
+  }
+
+  finishPiRequestImports(): void {
+    if (!this.piImportGarbage) return;
+    this.transaction(() => this.collectGarbage());
+    this.piImportGarbage = false;
+  }
+
   complete(id: string, completion: Completion, budgetMs?: number): void {
     const responseText = JSON.stringify(completion.response);
     if (responseText === undefined) throw new TypeError('Response must be JSON serializable');
@@ -570,6 +757,32 @@ export class Storage {
         this.db
           .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
           .run(id, JSON.stringify(cost));
+      const identity = this.db
+        .prepare('SELECT session_id,branch_id,created_at FROM records WHERE id=?')
+        .get(id);
+      if (identity?.session_id != null) {
+        const responseId =
+          typeof completion.summary?.responseId === 'string' ? completion.summary.responseId : null;
+        const replaced = this.db
+          .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id,
+            json_extract(summary,'$.piHistory.captureFallback') AS fallback_allowed FROM records WHERE session_id=?
+          AND json_extract(summary,'$.source')='pi-history' AND (
+            (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
+              (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL) AND branch_id IS ?
+              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
+          .all(
+            String(identity.session_id),
+            responseId,
+            responseId,
+            responseId,
+            identity.branch_id == null ? null : String(identity.branch_id),
+            String(identity.created_at),
+          );
+        const matching = replaced.filter((row) =>
+          this.matchesPiReply(row, responseId, completion.response),
+        );
+        if (matching.length) this.deleteRecordIds(matching.map((value) => String(value.id)));
+      }
     }, budgetMs);
     this.overviewRevision++;
   }
@@ -935,6 +1148,7 @@ export class Storage {
   }
 
   private collectGarbage(): void {
+    this.piUnitIds.clear();
     const units = this.snapshots.collect();
     this.db
       .prepare(
@@ -1195,7 +1409,7 @@ export class Storage {
   }
 
   /** One background batch; original Pi files and shared request objects remain untouched. */
-  purgeCapturedPiHistory(limit = 256): number {
+  purgeCapturedPiHistory(limit = 256, sourceId?: string): number {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096)
       throw new Error('Invalid Pi history purge limit');
     return this.transaction(() => {
@@ -1204,11 +1418,15 @@ export class Storage {
         FROM pi_entries e
         LEFT JOIN pi_entry_bodies b ON b.source_id=e.source_id
           AND b.generation=e.generation AND b.id=e.id
-        WHERE e.source_id IN (
+        WHERE ${
+          sourceId === undefined
+            ? `e.source_id IN (
           SELECT s.id FROM pi_sources s WHERE s.status<>'cleaned' AND EXISTS
-            (SELECT 1 FROM records r WHERE r.session_id=s.session_id))
+            (SELECT 1 FROM records r WHERE r.session_id=s.session_id))`
+            : 'e.source_id=?'
+        }
         LIMIT ?`)
-        .all(limit);
+        .all(...(sourceId === undefined ? [limit] : [sourceId, limit]));
       if (!rows.length) return 0;
       const sources = [...new Set(rows.map((row) => String(row.source_id)))];
       const ids = JSON.stringify(sources);
@@ -1798,6 +2016,7 @@ export class Storage {
       identity: string;
       offset: number;
       hash: string;
+      requestIds?: readonly string[];
     },
   ): void {
     this.transaction(() => {
@@ -1812,8 +2031,11 @@ export class Storage {
           AND generation = ? AND baseline_identity = ? AND baseline_offset = ? AND baseline_hash = ?
           AND EXISTS (SELECT 1 FROM pi_sources WHERE id = ? AND session_id = ? AND identity = ? AND active_generation = ? AND status = 'available')
           AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id) = 1
-          AND EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset >= ?
-            AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))`)
+          AND (EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset >= ?
+            AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))
+            OR EXISTS (SELECT 1 FROM records WHERE id IN (SELECT value FROM json_each(?))
+              AND session_id = ? AND json_extract(summary,'$.source')='pi-history'
+              AND json_extract(summary,'$.piHistory.sourceId') = ?))`)
           .run(
             proof.sessionId,
             sourceId,
@@ -1828,6 +2050,9 @@ export class Storage {
             sourceId,
             generation,
             proof.offset,
+            JSON.stringify(proof.requestIds ?? []),
+            proof.sessionId,
+            sourceId,
           );
       }
     });

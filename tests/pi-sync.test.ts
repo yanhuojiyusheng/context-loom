@@ -18,7 +18,8 @@ import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { segmentFingerprint } from '../src/pi-integrity.ts';
-import { canReuseVerifiedFile, isInsideSyncRoot, PiSync } from '../src/pi-sync.ts';
+import { canReuseVerifiedFile, isInsideSyncRoot } from '../src/pi-sync.ts';
+import { LegacyPiSync as PiSync } from './pi-sync-legacy.ts';
 
 test('ignores subagent artifacts while reporting malformed ordinary sessions', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-pi-artifacts-'));

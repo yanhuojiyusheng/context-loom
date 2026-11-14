@@ -19,6 +19,8 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { PiCurrentBroker } from './pi-current.ts';
+import { PiCurrentFiles } from './pi-current-files.ts';
+import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { PiSync } from './pi-sync.ts';
@@ -148,6 +150,7 @@ export function createLoomServer({
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
   queueOptions,
   piRoots,
+  piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
   webRoot = projectRoot,
 }: {
@@ -155,6 +158,8 @@ export function createLoomServer({
   storage?: AsyncStorage;
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
+  /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
+  piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
   webRoot?: string;
 }) {
@@ -168,7 +173,7 @@ export function createLoomServer({
       .filter(Boolean)
       .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
   ];
-  const sync = new PiSync(storage, { roots });
+  const sync = new PiSync(storage, { roots, storageFormat: piStorageFormat });
   let piMutation = false;
   let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
@@ -200,6 +205,7 @@ export function createLoomServer({
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
   const piCurrent = new PiCurrentBroker();
+  const piCurrentFiles = new PiCurrentFiles(roots);
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
@@ -380,18 +386,28 @@ export function createLoomServer({
       if (path === '/api/pi/current' && req.method === 'GET') {
         const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
         try {
-          json(
-            res,
-            200,
+          const session = query.get('session') ?? '';
+          const since = query.get('since') ?? undefined;
+          const fileView = await piCurrentFiles.view(session, since, query.get('refresh') === '1');
+          const view =
+            fileView ??
             piCurrent.view(
-              query.get('session') ?? '',
+              session,
               query.get('instance') ?? undefined,
-              query.get('since') ?? undefined,
+              since,
               query.get('refresh') === '1',
-            ),
-          );
+            );
+          json(res, 200, view);
         } catch (error) {
-          json(res, 400, { error: errorReason(error) });
+          const message = errorReason(error);
+          if (message.includes('Invalid')) json(res, 400, { error: message });
+          else
+            json(res, 200, {
+              state: 'error',
+              sessionId: query.get('session'),
+              instances: [],
+              error: message,
+            });
         }
         return;
       }
@@ -403,8 +419,8 @@ export function createLoomServer({
         let bytes = 0;
         for await (const chunk of req) {
           bytes += chunk.length;
-          if (bytes > LIMIT) {
-            json(res, 413, { error: 'Pi current context exceeds 32 MiB' });
+          if (bytes > piCurrentMaxBytes) {
+            json(res, 413, { error: 'Pi current context exceeds 512 MiB' });
             return;
           }
           chunks.push(Buffer.from(chunk));

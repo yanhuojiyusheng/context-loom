@@ -101,8 +101,19 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'capturedPiSessions':
         result = storage.capturedPiSessions();
         break;
+      case 'importPiRequest':
+        result = storage.importPiRequest(...(args as Parameters<Storage['importPiRequest']>));
+        break;
+      case 'importPiRequests':
+        result = storage.importPiRequests(...(args as Parameters<Storage['importPiRequests']>));
+        break;
+      case 'finishPiRequestImports':
+        result = storage.finishPiRequestImports();
+        break;
       case 'purgeCapturedPiHistory':
-        result = storage.purgeCapturedPiHistory(args[0] as number);
+        result = storage.purgeCapturedPiHistory(
+          ...(args as Parameters<Storage['purgeCapturedPiHistory']>),
+        );
         break;
       case 'listPiSourceRefs':
         result = storage.listPiSourceRefs();

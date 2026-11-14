@@ -69,6 +69,8 @@ export function createStorageSchema(db: DatabaseSync): void {
   -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
   CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
   CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS records_captured_session ON records(session_id, branch_id, created_at)
+    WHERE COALESCE(json_extract(summary,'$.source'),'')<>'pi-history';
   CREATE INDEX IF NOT EXISTS records_request ON records(request);
   CREATE INDEX IF NOT EXISTS records_forwarded ON records(forwarded_request);
   CREATE INDEX IF NOT EXISTS records_response ON records(response);

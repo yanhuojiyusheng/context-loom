@@ -555,6 +555,43 @@ async function page(
     },
   };
 }
+test('file-based Pi current works offline and labels the recorded source without a connection gate', async () => {
+  const view = await page('?session=session');
+  view.setPiCurrent({
+    ...nativeCurrent,
+    instances: [],
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      source: 'session-file',
+      sourcePath: '/records/current.jsonl',
+      recordedAt: '2026-11-14T00:00:00Z',
+      partial: true,
+    },
+  });
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /current\.jsonl/);
+  assert.match(view.el('content').text(), /文件|记录/);
+  assert.match(view.el('content').text(), /未写入|不写入|数据库/);
+  assert.doesNotMatch(view.el('content').text(), /需要.*连接|先.*reload|等待 Pi 扩展/);
+});
+
+test('reconstructed Pi requests are clearly distinct from captured wire requests', async () => {
+  const restored = { ...request, source: 'pi-history', forwardedRequest: request.request };
+  const view = await page('?session=session', [restored], undefined, [piSource], {
+    '/api/requests/request-1': restored,
+  });
+  await tick();
+  assert.match(view.el('meta').text(), /Pi 记录还原/);
+  assert.doesNotMatch(view.el('meta').text(), /HTTP 200/);
+  assert.match(view.el('content').text(), /统一存储格式/);
+  view.el('raw').listeners.click?.();
+  await tick();
+  const text = view.el('content').text();
+  assert.match(text, /还原的请求（统一格式）/);
+  assert.doesNotMatch(text, /实际转发的请求|收到的原始请求/);
+});
+
 const nativeCurrent = {
   state: 'ready',
   sessionId: 'session',
@@ -661,7 +698,8 @@ test('Pi 当前 explains offline state and requires an explicit runtime choice f
   assert(view.el('pi-current').listeners.click);
   view.el('pi-current').listeners.click?.();
   await tick();
-  assert.match(view.el('content').text(), /reload/);
+  assert.match(view.el('content').text(), /Pi 本地记录/);
+  assert.match(view.el('content').text(), /无需保持 Pi 在线/);
   assert.doesNotMatch(view.el('content').text(), /代理请求/);
   view.setPiCurrent({
     state: 'conflict',

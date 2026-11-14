@@ -1,0 +1,377 @@
+import { createHash } from 'node:crypto';
+import {
+  type PiHistoryEntry,
+  type PiRecord,
+  piHistorySystemPrompt,
+  piHistoryTools,
+  projectPiBranch,
+} from './pi-history.ts';
+import { object } from './protocol.ts';
+import type { PiSource, RequestBody } from './storage.ts';
+
+export type PiRequestImport = {
+  id: string;
+  sourceId: string;
+  sessionId: string;
+  entryId: string;
+  branchId: string | null;
+  createdAt: string;
+  contentHash: string;
+  entryHash: string;
+  entryOffset: number;
+  /** Upper bound reused by the import worker without serializing a long context twice. */
+  serializedBytes: number;
+  /** Content hashes produced from the validated source; not a separately persisted body format. */
+  unitHashes: { messages: string[]; tools: string[] };
+  request: RequestBody;
+  response: {
+    messages: PiRecord[];
+    model: string | null;
+    responseId: string | null;
+    usage: Record<string, unknown> | null;
+    complete: boolean;
+    parseError: boolean;
+    upstreamError: string | null;
+  };
+  status: 'complete' | 'error' | 'interrupted';
+  summary: {
+    source: 'pi-history';
+    responseId: string | null;
+    responseModel: string | null;
+    usage: Record<string, unknown> | null;
+    [key: string]: unknown;
+  };
+};
+
+function canonicalMessage(message: PiRecord): PiRecord {
+  const { content, toolCallId, toolName, role, ...metadata } = message;
+  const converted: PiRecord = {
+    ...metadata,
+    role:
+      role === 'toolResult'
+        ? 'tool'
+        : role === 'custom' || role === 'compactionSummary' || role === 'branchSummary'
+          ? 'user'
+          : role,
+  };
+  if (role === 'compactionSummary' || role === 'branchSummary') {
+    delete converted.summary;
+    converted.content = typeof message.summary === 'string' ? message.summary : '';
+    converted.name = String(role);
+    return converted;
+  }
+  if (typeof toolCallId === 'string') converted.tool_call_id = toolCallId;
+  if (typeof toolName === 'string') converted.name = toolName;
+  if (!Array.isArray(content)) {
+    converted.content = content ?? '';
+    return converted;
+  }
+  const parts: PiRecord[] = [];
+  const tools: PiRecord[] = [];
+  const thinking: string[] = [];
+  const thinkingMetadata: PiRecord[] = [];
+  for (const value of content) {
+    const part = object(value);
+    if (part.type === 'image' && typeof part.data === 'string') {
+      const { data, mimeType, type: _type, ...extra } = part;
+      parts.push({
+        ...extra,
+        type: 'image_url',
+        image_url: {
+          url: `data:${typeof mimeType === 'string' ? mimeType : 'application/octet-stream'};base64,${data}`,
+        },
+      });
+    } else if (part.type === 'thinking') {
+      const { thinking: text, ...details } = part;
+      if (typeof text === 'string') thinking.push(text);
+      thinkingMetadata.push(details);
+    } else if (part.type === 'toolCall') {
+      const { id, name, arguments: args, type: _type, ...extra } = part;
+      tools.push({
+        ...extra,
+        id,
+        type: 'function',
+        function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) },
+      });
+    } else parts.push(part);
+  }
+  converted.content = parts;
+  if (tools.length) converted.tool_calls = tools;
+  if (thinking.length) converted.reasoning_content = thinking.join('\n');
+  if (thinkingMetadata.length) converted.reasoning_details = thinkingMetadata;
+  return converted;
+}
+
+function recordedUsage(value: unknown): Record<string, unknown> | null {
+  const usage = object(value);
+  if (
+    typeof usage.input !== 'number' ||
+    !Number.isFinite(usage.input) ||
+    typeof usage.output !== 'number' ||
+    !Number.isFinite(usage.output)
+  )
+    return null;
+  const number = (field: string) =>
+    typeof usage[field] === 'number' && Number.isFinite(usage[field])
+      ? (usage[field] as number)
+      : 0;
+  const input = number('input') + number('cacheRead') + number('cacheWrite');
+  const output = number('output');
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: input + output,
+    prompt_tokens_details: {
+      cached_tokens: number('cacheRead'),
+      cache_write_tokens: number('cacheWrite'),
+    },
+    pi: usage,
+  };
+}
+
+function recordedReplySignature(value: unknown): string | undefined {
+  const response = object(value);
+  if (!Array.isArray(response.messages) || !response.messages.length) return undefined;
+  const model = response.model ?? object(response.messages[0]).model;
+  if (typeof model !== 'string' || !model) return undefined;
+  const messages: PiRecord[] = [];
+  for (const value of response.messages) {
+    const message = object(value);
+    if (message.role !== 'assistant') return undefined;
+    const {
+      model: _model,
+      provider: _provider,
+      api: _api,
+      usage: _usage,
+      timestamp: _timestamp,
+      stopReason: _stopReason,
+      responseId: _responseId,
+      ...payload
+    } = message;
+    const content = message.content;
+    payload.content = content == null ? '' : content;
+    if (
+      Array.isArray(content) &&
+      content.every((part) => {
+        const item = object(part);
+        return (
+          item.type === 'text' &&
+          typeof item.text === 'string' &&
+          Object.keys(item).every((key) => key === 'type' || key === 'text')
+        );
+      })
+    )
+      payload.content = content.map((part) => String(object(part).text)).join('');
+    messages.push(payload);
+  }
+  return JSON.stringify({ model, messages }, (_key, item: unknown) =>
+    item !== null && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+      : item,
+  );
+}
+
+/** Missing response IDs need equal recorded output as well as branch/time proximity. */
+export function samePiRecordedReply(left: unknown, right: unknown): boolean {
+  const before = recordedReplySignature(left);
+  return before !== undefined && before === recordedReplySignature(right);
+}
+
+/** Reconstruct inputs at assistant-response boundaries; this is never a captured wire request. */
+export function* reconstructPiRequests(
+  source: Pick<PiSource, 'id' | 'sessionId'>,
+  entries: readonly PiHistoryEntry[],
+): Generator<PiRequestImport> {
+  const index = new Map(entries.map((entry) => [entry.id, entry]));
+  type Unit = { value: PiRecord; hash: string; bytes: number };
+  const hashed = (value: PiRecord): Unit => {
+    const text = JSON.stringify(value);
+    return {
+      value,
+      hash: createHash('sha256').update(text).digest('hex'),
+      bytes: Buffer.byteLength(text),
+    };
+  };
+  const converted = new WeakMap<PiRecord, Unit>();
+  const tools = new WeakMap<PiRecord, Unit>();
+  const systems = new Map<string, Unit>();
+  const messageUnit = (message: PiRecord): Unit => {
+    let unit = converted.get(message);
+    if (!unit) {
+      unit = hashed(canonicalMessage(message));
+      converted.set(message, unit);
+    }
+    return unit;
+  };
+  const responses = entries.filter(
+    (entry) => entry.type === 'message' && object(entry.data.message).role === 'assistant',
+  );
+  // Validate every selected input before exposing the first import.
+  for (const response of responses) {
+    const projection =
+      response.parentId === null ? null : projectPiBranch(entries, response.parentId, index);
+    if (projection?.diagnostics.length)
+      throw new Error(
+        `Unable to reconstruct Pi request ${response.id}: ${projection.diagnostics.map((value) => value.code).join(', ')}`,
+      );
+  }
+  const ambiguous = new Set<string>();
+  const siblings = new Map<string | null, PiHistoryEntry[]>();
+  for (const response of responses) {
+    const group = siblings.get(response.parentId) ?? [];
+    group.push(response);
+    siblings.set(response.parentId, group);
+  }
+  for (const group of siblings.values()) {
+    if (group.length < 2) continue;
+    const outputs = new Map<string, Array<{ id: string; time: number }>>();
+    for (const entry of group) {
+      const assistant = object(entry.data.message);
+      const signature = recordedReplySignature({
+        model: assistant.model,
+        messages: [messageUnit(assistant).value],
+      });
+      if (signature === undefined) continue;
+      const key = createHash('sha256').update(signature).digest('hex');
+      const time = entry.data.timestamp ?? assistant.timestamp;
+      const parsed =
+        typeof time === 'number' ? time : typeof time === 'string' ? Date.parse(time) : 0;
+      const values = outputs.get(key) ?? [];
+      values.push({ id: entry.id, time: Number.isFinite(parsed) ? parsed : 0 });
+      outputs.set(key, values);
+    }
+    for (const values of outputs.values()) {
+      values.sort((a, b) => a.time - b.time);
+      for (let index = 1; index < values.length; index++) {
+        const before = values[index - 1];
+        const after = values[index];
+        if (before && after && after.time - before.time <= 30000) {
+          ambiguous.add(before.id);
+          ambiguous.add(after.id);
+        }
+      }
+    }
+  }
+  for (const entry of responses) {
+    const projection =
+      entry.parentId === null ? null : projectPiBranch(entries, entry.parentId, index);
+    const messages = projection?.messages ?? [];
+    const assistant = object(entry.data.message);
+    const model = typeof assistant.model === 'string' ? assistant.model : null;
+    const responseId = typeof assistant.responseId === 'string' ? assistant.responseId : null;
+    const system = piHistorySystemPrompt(messages);
+    const messageUnits = messages.filter((message) => message.role !== 'system').map(messageUnit);
+    if (system) {
+      let unit = systems.get(system);
+      if (!unit) {
+        unit = hashed({ role: 'system', content: system });
+        systems.set(system, unit);
+      }
+      messageUnits.unshift(unit);
+    }
+    const toolUnits = piHistoryTools(messages).map((tool) => {
+      let unit = tools.get(tool);
+      if (!unit) {
+        unit = hashed({ type: 'function', function: tool });
+        tools.set(tool, unit);
+      }
+      return unit;
+    });
+    const unitHashes = {
+      messages: messageUnits.map((unit) => unit.hash),
+      tools: toolUnits.map((unit) => unit.hash),
+    };
+    const request: RequestBody = {
+      ...(model ? { model } : {}),
+      messages: messageUnits.map((unit) => unit.value),
+      tools: toolUnits.map((unit) => unit.value),
+    };
+    const rawTimestamp = entry.data.timestamp ?? assistant.timestamp;
+    const time =
+      typeof rawTimestamp === 'number' || typeof rawTimestamp === 'string'
+        ? new Date(rawTimestamp)
+        : new Date(Number.NaN);
+    // Missing source timestamps remain explicit and deterministic, never look like a new live call.
+    const createdAt = Number.isFinite(time.getTime())
+      ? time.toISOString()
+      : new Date(0).toISOString();
+    const usage = recordedUsage(assistant.usage);
+    const failure = assistant.stopReason === 'error' || assistant.stopReason === 'aborted';
+    const response = {
+      messages: [messageUnit(assistant).value],
+      model,
+      responseId,
+      usage,
+      complete: !failure,
+      parseError: false,
+      upstreamError: failure ? String(assistant.errorMessage ?? assistant.stopReason) : null,
+    };
+    const digest = createHash('sha256')
+      .update(`pi-request\0${source.sessionId}\0${entry.id}`)
+      .digest('hex');
+    const id = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+    const responseText = JSON.stringify(response);
+    const responseHash = createHash('sha256').update(responseText).digest('hex');
+    const captureFallback = !ambiguous.has(entry.id);
+    const contentHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          request: { ...(model ? { model } : {}), ...unitHashes },
+          response: responseHash,
+          captureFallback,
+          createdAt,
+        }),
+      )
+      .digest('hex');
+    const requestBytes =
+      Buffer.byteLength(JSON.stringify({ ...request, messages: [], tools: [] })) +
+      messageUnits.reduce((sum, unit) => sum + unit.bytes, 0) +
+      Math.max(0, messageUnits.length - 1) +
+      toolUnits.reduce((sum, unit) => sum + unit.bytes, 0) +
+      Math.max(0, toolUnits.length - 1);
+    const bodyBytes = requestBytes + Buffer.byteLength(responseText);
+    const entryHash = createHash('sha256').update(JSON.stringify(entry.raw)).digest('hex');
+    const result: PiRequestImport = {
+      id,
+      sourceId: source.id,
+      sessionId: source.sessionId,
+      entryId: entry.id,
+      branchId: entry.parentId,
+      createdAt,
+      contentHash,
+      entryHash,
+      entryOffset: entry.offset,
+      serializedBytes: 0,
+      unitHashes,
+      request,
+      response,
+      status: failure ? (assistant.stopReason === 'aborted' ? 'interrupted' : 'error') : 'complete',
+      summary: {
+        source: 'pi-history',
+        responseId,
+        responseModel: model,
+        usage,
+        piHistory: {
+          sourceId: source.id,
+          entryId: entry.id,
+          contentHash,
+          entryHash,
+          captureFallback,
+          reconstructed: true,
+        },
+      },
+    };
+    // Include metadata and a conservative allowance for the JSON envelope and byte-count field.
+    result.serializedBytes =
+      bodyBytes +
+      Buffer.byteLength(
+        JSON.stringify({
+          ...result,
+          request: undefined,
+          response: undefined,
+        }),
+      ) +
+      64;
+    yield result;
+  }
+}

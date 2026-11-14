@@ -8,6 +8,7 @@ interface Summary {
   createdAt: string;
   model?: string;
   complete: boolean;
+  source?: 'pi-history';
   state?: 'in_progress' | 'complete' | 'interrupted';
   usage?: unknown;
   cost?: { amount?: number } | null;
@@ -145,6 +146,10 @@ function expandPiDetail(result: PiDetail & { compact?: boolean }): PiDetail {
 }
 interface PiCurrentSnapshot {
   capturedAt: string;
+  source?: 'session-file' | 'runtime';
+  sourcePath?: string;
+  recordedAt?: string;
+  partial?: boolean;
   branchId: string | null;
   systemPrompt: string;
   messages: unknown[];
@@ -1470,7 +1475,7 @@ async function renderPiCurrent(force = false): Promise<void> {
     if (!snapshot) {
       const reason =
         result.state === 'offline'
-          ? '未连接到这个会话的 Pi。请保持 Pi 会话运行，并在 Pi 中执行 /reload 加载最新 Loom 扩展。'
+          ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
           : result.state === 'unsupported'
             ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
             : result.state === 'conflict'
@@ -1486,10 +1491,24 @@ async function renderPiCurrent(force = false): Promise<void> {
       build.append(
         node(
           'p',
-          '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
+          snapshot.source === 'session-file'
+            ? '直接读取 Pi 会话记录，已应用记录中的分支、上下文编辑与压缩。读取结果不写入 Loom 数据库；尚未写入记录的运行时变化不在此视图中。'
+            : '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
           'note',
         ),
       );
+      if (snapshot.sourcePath)
+        build.append(
+          node(
+            'p',
+            `Pi 记录：${snapshot.sourcePath} · 记录更新 ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString()}`,
+            'muted',
+          ),
+        );
+      if (snapshot.partial)
+        build.append(
+          node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note'),
+        );
       if (snapshot.busy)
         build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
       // This view has no request usage or tokenizer result; never reuse another request's counts.
@@ -1571,7 +1590,7 @@ async function renderPiCurrent(force = false): Promise<void> {
     piCurrentSnapshot = undefined;
     piCurrentSnapshotId = undefined;
     el('meta').textContent = '';
-    el('content').replaceChildren(node('p', 'Pi 当前上下文连接失败，稍后自动重试。', 'note'));
+    el('content').replaceChildren(node('p', 'Pi 当前上下文读取失败，稍后自动重试。', 'note'));
     showError(error, 'pi-current');
   } finally {
     if (piCurrentAbort === controller) {
@@ -1584,6 +1603,7 @@ function render() {
   if (mode === 'pi-current' || !detail) return;
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
+  const reconstructed = detail.source === 'pi-history';
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
   droppedThinking = detail.piThinking ?? {};
@@ -1599,11 +1619,19 @@ function render() {
     Object.keys(backfilledTokens).length > 0;
   renderTabs();
   el('meta').textContent =
-    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · HTTP ${detail.status} · 分支 ${detail.branchId ?? '未提供'}`;
+    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · ${reconstructed ? 'Pi 记录还原' : `HTTP ${detail.status}`} · 分支 ${detail.branchId ?? '未提供'}`;
   // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
   renderPiBar();
   const content = el('content');
   content.replaceChildren();
+  if (reconstructed)
+    content.append(
+      node(
+        'p',
+        '这条请求由 Pi 记录按模型响应边界还原，已转换为 Loom 的统一存储格式；未记录真实的上游请求参数、实际转发内容或原始响应流。',
+        'note',
+      ),
+    );
   if (missingForwarded)
     content.append(
       node('p', '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。', 'note'),
@@ -1696,6 +1724,14 @@ function render() {
   if (meta) content.append(meta);
   content.append(stats);
   if (mode === 'raw') {
+    if (reconstructed) {
+      content.append(
+        dump('还原的请求（统一格式）', detail.request),
+        dump('记录中的模型输出（统一格式）', detail.response.messages),
+        dump('记录中的用量', detail.response.usage),
+      );
+      return;
+    }
     content.append(
       dump('收到的原始请求', detail.request),
       dump('实际转发的请求', detail.forwardedRequest),

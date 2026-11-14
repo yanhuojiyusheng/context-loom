@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { piCurrentMaxBytes } from './pi-current-limits.ts';
 
 export type PiNativeContext = {
   capturedAt: string;
+  source?: 'session-file' | 'runtime';
+  sourcePath?: string;
+  recordedAt?: string;
+  partial?: boolean;
   branchId: string | null;
   systemPrompt: string;
   messages: unknown[];
@@ -60,7 +65,7 @@ export class PiCurrentBroker {
   private readonly maxBytes: number;
   constructor(options: { now?: () => number; maxBytes?: number } = {}) {
     this.now = options.now ?? (() => performance.now());
-    this.maxBytes = options.maxBytes ?? 32 * 1024 * 1024;
+    this.maxBytes = options.maxBytes ?? piCurrentMaxBytes;
   }
   private prune(): void {
     const now = this.now();
@@ -196,7 +201,7 @@ export class PiCurrentBroker {
       0,
     );
     for (const item of [...this.clients.values()].sort((a, b) => a.seen - b.seen)) {
-      if (total <= 64 * 1024 * 1024) break;
+      if (total <= piCurrentMaxBytes) break;
       if (item === client) continue;
       total -= item.result?.bytes ?? 0;
       delete item.result;

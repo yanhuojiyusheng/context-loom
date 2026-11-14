@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
-import { PiSync } from '../src/pi-sync.ts';
 import { Storage } from '../src/storage.ts';
+import { LegacyPiSync as PiSync } from './pi-sync-legacy.ts';
 
 const time = '2026-11-13T00:00:00.000Z';
 const history = (sessionId: string) =>

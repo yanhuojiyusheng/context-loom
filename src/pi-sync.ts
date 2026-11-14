@@ -4,7 +4,7 @@ import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import type { AsyncStorage } from './async-storage.ts';
-import { PiHistoryParser, type PiRecord } from './pi-history.ts';
+import { type PiHistoryEntry, PiHistoryParser, type PiRecord } from './pi-history.ts';
 import {
   appendSegment,
   hashSegment,
@@ -12,6 +12,7 @@ import {
   segmentFingerprint,
   verifySegments,
 } from './pi-integrity.ts';
+import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { PiEntry, PiSyncState } from './storage.ts';
 
 type Snapshot = {
@@ -488,9 +489,17 @@ type Store = Pick<
   | 'hidePiSession'
   | 'getPiSyncState'
   | 'setPiSyncState'
->;
+> &
+  Partial<
+    Pick<
+      AsyncStorage,
+      'importPiRequest' | 'importPiRequests' | 'finishPiRequestImports' | 'listPiEntriesBatch'
+    >
+  >;
 export type PiSyncOptions = {
   roots: string[];
+  /** Entry mode is retained for reading/testing legacy imports; production uses requests. */
+  storageFormat?: 'requests' | 'entries';
   intervalMs?: number;
   maxFileBytes?: number;
   batchEntries?: number;
@@ -647,6 +656,101 @@ export class PiSync {
       return false;
     }
   }
+  private async savePiRequests(inputs: readonly PiRequestImport[]): Promise<unknown> {
+    if (this.storage.importPiRequests) return this.storage.importPiRequests(inputs);
+    if (!this.storage.importPiRequest)
+      throw new Error('Storage does not support Pi request imports');
+    for (const input of inputs) await this.storage.importPiRequest(input);
+  }
+
+  private async promoteStoredHistory(fail: (root: string, path?: string) => void): Promise<void> {
+    const save = this.storage.importPiRequest?.bind(this.storage);
+    const batch = this.storage.listPiEntriesBatch?.bind(this.storage);
+    if (!save || !batch) throw new Error('Storage does not support canonical Pi request imports');
+    const hidden = new Set(
+      (await this.storage.listHiddenPiSessions()).map((value) => value.sessionId),
+    );
+    const { importPiFileRequests } = await import('./pi-request-import.ts');
+    for (const source of await this.storage.listPiSourceRefs()) {
+      if (this.stopped) return;
+      if (source.status === 'cleaned' || hidden.has(String(source.sessionId))) continue;
+      const id = String(source.id);
+      const active = (await this.storage.listPiGenerations(id)).find((value) => value.active);
+      if (!active || active.checkpoint?.requestFormat === 'requests') continue;
+      try {
+        const entries: PiHistoryEntry[] = [];
+        let offset = -1;
+        let revision: string | undefined;
+        while (!this.stopped) {
+          const result = await batch(id, offset, 32, 1024 * 1024, revision);
+          revision = result.revision;
+          for (const row of result.rows) {
+            const raw = row.raw as PiRecord;
+            const data: PiRecord = { ...raw, id: row.id, parentId: row.parentId };
+            if (row.type === 'compaction' && typeof data.firstKeptEntryIndex === 'number')
+              data.firstKeptEntryId = entries[data.firstKeptEntryIndex]?.id;
+            entries.push({
+              id: row.id,
+              parentId: row.parentId,
+              type: row.type,
+              line: entries.length + 2,
+              offset: row.offset,
+              raw,
+              data,
+            });
+          }
+          if (result.done) break;
+          if (result.nextAfter <= offset) throw new Error('Pi import batch made no progress');
+          offset = result.nextAfter;
+        }
+        if (!entries.length || this.stopped) continue;
+        await importPiFileRequests(
+          {
+            source: {
+              id,
+              sessionId: String(source.sessionId),
+              path: String(source.path),
+              root: String(source.root),
+              identity: String(source.identity),
+              status: String(source.status),
+            },
+            entries,
+            offset: active.offset,
+            hash: active.checkpoint?.hash ?? '',
+            maxBytes: this.maxFileBytes,
+          },
+          save,
+          this.controller.signal,
+          (inputs) => this.savePiRequests(inputs),
+        );
+        await this.storage.finishPiRequestImports?.();
+        while (
+          !this.stopped &&
+          (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096), id))
+        )
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        if (active.checkpoint && !this.stopped)
+          await this.storage.commitPiBatch({
+            sourceId: id,
+            generation: active.generation,
+            expectedOffset: active.offset,
+            offset: active.offset,
+            entries: [],
+            preferRequests: true,
+            checkpoint: {
+              ...((await this.storage.listPiGenerations(id)).find(
+                (value) => value.generation === active.generation,
+              )?.checkpoint ?? active.checkpoint),
+              requestOnly: true,
+              requestFormat: 'requests',
+            },
+          });
+      } catch {
+        fail(String(source.root), String(source.path));
+      }
+    }
+  }
+
   private async run(
     mode: 'all' | 'failed' | 'active',
     priorityTargets?: { root: string; path: string }[],
@@ -662,6 +766,7 @@ export class PiSync {
       error: null,
       failures: [],
     };
+    const canonical = this.options.storageFormat !== 'entries';
     const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) =>
       readSnapshot(job, onBatch, this.controller.signal);
     const update = () =>
@@ -692,7 +797,9 @@ export class PiSync {
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
     try {
+      if (canonical) await this.promoteStoredHistory(fail);
       while (
+        !canonical &&
         !this.stopped &&
         (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096)))
       )
@@ -1089,11 +1196,13 @@ export class PiSync {
         }
         if ((counts.get(metadata.sessionId)?.size ?? 0) > 1)
           fail(candidate.configured, candidate.path);
-        const preferRequests = requestSessions.has(metadata.sessionId);
+        const preferRequests = canonical || requestSessions.has(metadata.sessionId);
         const existingActive = (await this.storage.listPiGenerations(id)).find(
           (item) => item.active,
         );
-        const restoreHistory = !preferRequests && existingActive?.checkpoint?.requestOnly === true;
+        const restoreHistory = canonical
+          ? existingActive?.checkpoint?.requestFormat !== 'requests'
+          : !preferRequests && existingActive?.checkpoint?.requestOnly === true;
         const cached = this.committed.get(id);
         if (
           !restoreHistory &&
@@ -1331,6 +1440,46 @@ export class PiSync {
                 }
               : undefined;
           if (this.stopped) break;
+          const requestIds: string[] = [];
+          if (canonical && (!hidden || proof)) {
+            const save = this.storage.importPiRequest?.bind(this.storage);
+            if (!save) throw new Error('Storage does not support canonical Pi request imports');
+            const { importPiFileRequests } = await import('./pi-request-import.ts');
+            await importPiFileRequests(
+              {
+                source: {
+                  id,
+                  sessionId: metadata.sessionId,
+                  path: candidate.path,
+                  root: candidate.root,
+                  identity: metadata.identity,
+                  status: 'available',
+                },
+                offset: value.offset,
+                hash: value.hash,
+                maxBytes: this.maxFileBytes,
+                ...(hidden ? { minOffset: baselineOffset } : {}),
+                ...(value.segments ? { segments: value.segments } : {}),
+              },
+              async (input) => {
+                const result = await save(input);
+                requestIds.push(input.id);
+                return result;
+              },
+              this.controller.signal,
+              async (inputs) => {
+                const result = await this.savePiRequests(inputs);
+                requestIds.push(...inputs.map((input) => input.id));
+                return result;
+              },
+            );
+            await this.storage.finishPiRequestImports?.();
+            while (
+              !this.stopped &&
+              (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096), id))
+            )
+              await new Promise<void>((resolve) => setImmediate(resolve));
+          }
           if (value.offset > 0) {
             const segments = value.segments ?? [
               { offset: 0, length: value.offset, hash: value.hash },
@@ -1344,6 +1493,9 @@ export class PiSync {
               preferRequests: true,
               checkpoint: {
                 ...checkpoint,
+                ...(canonical && (!hidden || proof)
+                  ? { requestFormat: 'requests' as const, requestOnly: true }
+                  : {}),
                 hash: value.hash,
                 header: metadata.header,
                 sessionName: value.sessionName ?? null,
@@ -1381,7 +1533,11 @@ export class PiSync {
             await update();
             continue;
           }
-          await this.storage.activatePiGeneration(id, currentGeneration, proof);
+          await this.storage.activatePiGeneration(
+            id,
+            currentGeneration,
+            proof ? { ...proof, requestIds } : undefined,
+          );
           const activatedGeneration = currentGeneration;
           generation = undefined;
           const verified = this.verifiedFiles.get(candidate.path);

@@ -321,6 +321,7 @@ function entryMessages(entry: PiHistoryEntry, diagnostics: PiHistoryDiagnostic[]
 export function projectPiBranch(
   entries: readonly PiHistoryEntry[],
   leafId?: string | null,
+  entryIndex?: ReadonlyMap<string, PiHistoryEntry>,
 ): PiBranchProjection {
   const result: PiBranchProjection = {
     path: [],
@@ -330,7 +331,7 @@ export function projectPiBranch(
     diagnostics: [],
   };
   if (leafId === null || (leafId === undefined && entries.length === 0)) return result;
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const byId = entryIndex ?? new Map(entries.map((entry) => [entry.id, entry]));
   let current = leafId === undefined ? entries.at(-1) : byId.get(leafId);
   if (!current) {
     result.diagnostics.push({
@@ -434,6 +435,34 @@ export function projectPiBranch(
 }
 
 // 重放选中分支中的工具增删，保留历史实际保存的定义。
+export function piHistorySystemPrompt(messages: readonly PiRecord[]): string {
+  const text: string[] = [];
+  const sections = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role !== 'system') continue;
+    const content =
+      typeof message.content === 'string'
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content
+              .flatMap((part) =>
+                isRecord(part) && part.type === 'text' && typeof part.text === 'string'
+                  ? [part.text]
+                  : [],
+              )
+              .join('\n')
+          : '';
+    if (content) text.push(content);
+    for (const [name, value] of Object.entries(
+      isRecord(message.sections) ? message.sections : {},
+    )) {
+      if (value === null) sections.delete(name);
+      else if (typeof value === 'string') sections.set(name, value);
+    }
+  }
+  return [...text, ...sections.values()].filter(Boolean).join('\n\n');
+}
+
 export function piHistoryTools(messages: unknown[]): Record<string, unknown>[] {
   const tools = new Map<string, Record<string, unknown>>();
   for (const message of messages) {

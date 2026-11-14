@@ -127,9 +127,16 @@ test('concurrent proxy requests finish while history sync imports large sources'
 
     // 代理请求必须在同步扫描/导入期间完成且全部落盘。
     let recorded = 0;
+    let reconstructed = 0;
     for (let index = 0; index < 100; index++) {
-      const list = (await (await fetch(`${base}/api/requests`)).json()) as unknown[];
-      recorded = list.length;
+      const list = (await (await fetch(`${base}/api/requests`)).json()) as {
+        sessionId: string;
+        source?: string;
+      }[];
+      recorded = list.filter(
+        (value) => value.sessionId.startsWith('live-') && value.source !== 'pi-history',
+      ).length;
+      reconstructed = list.filter((value) => value.source === 'pi-history').length;
       if (recorded >= concurrency) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -142,7 +149,7 @@ test('concurrent proxy requests finish while history sync imports large sources'
       bytes: totalBytes,
       corruptFiles: 1,
       batchEntries: 64,
-      maxFileBytes: 32 * 1024 * 1024,
+      maxFileBytes: 512 * 1024 * 1024,
       concurrency,
       proxyElapsedMs: Math.round(proxyElapsed),
       latencyP50Ms: Math.round(pick(0.5)),
@@ -151,6 +158,7 @@ test('concurrent proxy requests finish while history sync imports large sources'
       syncCompleted: status.completed,
       syncFailed: status.failed,
       recorded,
+      reconstructed,
     };
     console.log(`pi sync load: ${JSON.stringify(metrics)}`);
     // 有来源失败时 phase 直接报 failed；导入本身已完成，失败位置留待「重试失败」。
@@ -158,6 +166,15 @@ test('concurrent proxy requests finish while history sync imports large sources'
     assert.equal(status.completed, fileCount);
     assert.equal(status.failed, 1, 'the corrupt source must be reported as failed');
     assert.equal(recorded, concurrency, 'every live request must be recorded');
+    assert.equal(
+      reconstructed,
+      (fileCount * entriesPerFile) / 2,
+      'every saved Pi response must become one normal request',
+    );
+    assert(
+      proxyElapsed < syncElapsed,
+      'live streaming must finish before background reconstruction',
+    );
   } finally {
     loom.closeAllConnections();
     await new Promise<void>((resolve) => loom.close(() => resolve()));

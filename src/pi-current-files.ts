@@ -1,0 +1,333 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, opendir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { PiCurrentView, PiNativeContext } from './pi-current.ts';
+import { piCurrentMaxBytes } from './pi-current-limits.ts';
+import {
+  PiHistoryParser,
+  type PiRecord,
+  piHistorySystemPrompt,
+  piHistoryTools,
+  projectPiBranch,
+} from './pi-history.ts';
+import { type IntegritySegment, verifySegments } from './pi-integrity.ts';
+import { isInsideSyncRoot } from './pi-sync.ts';
+
+type Source = { path: string; root: string };
+const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const record = (value: unknown): PiRecord | undefined =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as PiRecord) : undefined;
+
+/** An immutable, validated input prefix for canonical imports. Nothing is written to disk. */
+export async function readPiRecordedSource(
+  source: Source,
+  options: {
+    maxBytes?: number;
+    limitBytes?: number;
+    expectedHash?: string;
+    segments?: IntegritySegment[];
+  } = {},
+) {
+  const beforePath = await lstat(source.path);
+  if (!beforePath.isFile() || beforePath.isSymbolicLink())
+    throw new Error('Pi record is not a regular file');
+  const handle = await open(source.path, flags);
+  try {
+    const before = await handle.stat();
+    let resolved: string;
+    try {
+      resolved = await realpath(`/proc/self/fd/${handle.fd}`);
+    } catch {
+      resolved = await realpath(source.path);
+    }
+    if (
+      !before.isFile() ||
+      before.dev !== beforePath.dev ||
+      before.ino !== beforePath.ino ||
+      !isInsideSyncRoot(source.root, resolved)
+    )
+      throw new Error('Pi record is outside the configured session directory');
+    const size = options.limitBytes ?? before.size;
+    const maxBytes = options.maxBytes ?? piCurrentMaxBytes;
+    if (size > maxBytes || size < 0 || size > before.size)
+      throw new Error('Pi record exceeds its byte limit or was truncated');
+    const parser = new PiHistoryParser();
+    const digest = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, size)));
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.length, size - offset),
+        offset,
+      );
+      if (!bytesRead) throw new Error('Pi record was truncated during reading');
+      const chunk = buffer.subarray(0, bytesRead);
+      parser.push(chunk);
+      digest.update(chunk);
+      offset += bytesRead;
+    }
+    const hash = digest.digest('hex');
+    if (options.segments && !(await verifySegments(handle, options.segments, size)))
+      throw new Error('Pi record no longer matches its verified segments');
+    const after = await handle.stat();
+    if (
+      options.expectedHash
+        ? hash !== options.expectedHash || after.size < size
+        : after.size !== before.size ||
+          after.mtimeMs !== before.mtimeMs ||
+          after.ctimeMs !== before.ctimeMs
+    )
+      throw new Error('Pi record changed during reading');
+    const parsed = parser.finish();
+    if (parsed.diagnostics.length)
+      throw new Error(
+        `Invalid Pi records: ${parsed.diagnostics.map((item) => item.code).join(', ')}`,
+      );
+    return { parsed, hash };
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Read-only Pi records. No Loom storage connection, provider call or history import. */
+export class PiCurrentFiles {
+  private readonly roots: readonly string[];
+  private readonly maxBytes: number;
+  private readonly now: () => number;
+  private indexedAt = -Infinity;
+  private indexing: Promise<void> | undefined;
+  private readonly index = new Map<string, Source[]>();
+  // One latest view; large contexts are not retained independently for every session.
+  private cached: { key: string; viewedAt: number; view: PiCurrentView } | undefined;
+  constructor(roots: readonly string[], options: { maxBytes?: number; now?: () => number } = {}) {
+    this.roots = roots;
+    this.maxBytes = options.maxBytes ?? piCurrentMaxBytes;
+    this.now = options.now ?? (() => performance.now());
+  }
+  private async opened(source: Source) {
+    const before = await lstat(source.path);
+    if (!before.isFile() || before.isSymbolicLink())
+      throw new Error('Pi record is not a regular file');
+    const handle = await open(source.path, flags);
+    try {
+      const actual = await handle.stat();
+      let resolved: string;
+      try {
+        resolved = await realpath(`/proc/self/fd/${handle.fd}`);
+      } catch {
+        resolved = await realpath(source.path);
+      }
+      if (
+        !actual.isFile() ||
+        before.dev !== actual.dev ||
+        before.ino !== actual.ino ||
+        !isInsideSyncRoot(source.root, resolved)
+      )
+        throw new Error('Pi record is outside the configured session directory');
+      return handle;
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+  private async header(source: Source): Promise<string | undefined> {
+    const handle = await this.opened(source);
+    try {
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      while (offset < 1024 * 1024) {
+        const buffer = Buffer.allocUnsafe(4096);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+        if (!bytesRead) return undefined;
+        const newline = buffer.subarray(0, bytesRead).indexOf(10);
+        chunks.push(buffer.subarray(0, newline < 0 ? bytesRead : newline));
+        if (newline >= 0) {
+          const value = record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          return value?.type === 'session' && typeof value.id === 'string' ? value.id : undefined;
+        }
+        offset += bytesRead;
+      }
+      return undefined;
+    } finally {
+      await handle.close();
+    }
+  }
+  private async discover(force: boolean): Promise<void> {
+    if (this.indexing) return this.indexing;
+    if (!force && this.now() - this.indexedAt < 5000) return;
+    this.indexing = (async () => {
+      const next = new Map<string, Source[]>();
+      let files = 0;
+      let directories = 0;
+      for (const configured of this.roots) {
+        let root: string;
+        try {
+          root = await realpath(configured);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw error;
+        }
+        const pending = [{ path: root, depth: 0 }];
+        while (pending.length) {
+          const current = pending.pop();
+          if (!current) break;
+          if (++directories > 10000 || current.depth > 64)
+            throw new Error('Pi session directory scan exceeds its limit');
+          const directory = await opendir(current.path);
+          for await (const item of directory) {
+            const path = join(current.path, item.name);
+            if (item.isDirectory()) pending.push({ path, depth: current.depth + 1 });
+            else if (item.isFile() && item.name.endsWith('.jsonl')) {
+              if (++files > 10000) throw new Error('Pi record scan exceeds its file limit');
+              const source = { path, root };
+              let id: string | undefined;
+              try {
+                id = await this.header(source);
+              } catch {
+                continue;
+              } // Partial/new files are retried on the next directory scan.
+              if (id) next.set(id, [...(next.get(id) ?? []), source]);
+            }
+          }
+        }
+      }
+      this.index.clear();
+      for (const [id, sources] of next) this.index.set(id, sources);
+      this.indexedAt = this.now();
+    })().finally(() => {
+      this.indexing = undefined;
+    });
+    return this.indexing;
+  }
+  async view(
+    sessionId: string,
+    since?: string,
+    refresh = false,
+  ): Promise<PiCurrentView | undefined> {
+    if (!sessionId || sessionId.length > 512) throw new Error('Invalid Pi current identifier');
+    await this.discover(refresh);
+    const candidates = await Promise.all(
+      (this.index.get(sessionId) ?? []).map(async (source) => {
+        try {
+          return { source, stat: await lstat(source.path) };
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    const chosen = candidates
+      .filter(
+        (value): value is NonNullable<typeof value> =>
+          value?.stat.isFile() === true && !value.stat.isSymbolicLink(),
+      )
+      .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)[0];
+    if (!chosen) return undefined;
+    const { source } = chosen;
+    const handle = await this.opened(source);
+    try {
+      const before = await handle.stat();
+      if (before.size > this.maxBytes)
+        throw new Error(`Pi 会话记录超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
+      const key = `${source.path}:${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`;
+      const cache = this.cached;
+      if (!refresh && cache?.key === key && this.now() - cache.viewedAt < 20000) {
+        cache.viewedAt = this.now();
+        if (since === cache.view.snapshotId) {
+          const { snapshot: _snapshot, ...unchanged } = cache.view;
+          return { ...unchanged, unchanged: true };
+        }
+        return cache.view;
+      }
+      this.cached = undefined;
+      const parser = new PiHistoryParser();
+      const hash = createHash('sha256');
+      const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, before.size)));
+      let offset = 0;
+      while (offset < before.size) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          0,
+          Math.min(buffer.length, before.size - offset),
+          offset,
+        );
+        if (!bytesRead) throw new Error('Pi 会话记录读取期间被截断，请刷新');
+        const chunk = buffer.subarray(0, bytesRead);
+        hash.update(chunk);
+        parser.push(chunk);
+        offset += bytesRead;
+      }
+      const after = await handle.stat();
+      if (
+        after.size !== before.size ||
+        after.mtimeMs !== before.mtimeMs ||
+        after.ctimeMs !== before.ctimeMs
+      )
+        throw new Error('Pi 会话记录正在更新，请刷新后重试');
+      const parsed = parser.finish();
+      if (parsed.diagnostics.length)
+        throw new Error(
+          `Pi 会话记录损坏：${parsed.diagnostics.map((item) => item.code).join(', ')}`,
+        );
+      if (parsed.header?.id !== sessionId) throw new Error('Pi 会话记录身份已变化，请刷新');
+      const projection = projectPiBranch(parsed.entries);
+      if (projection.diagnostics.length)
+        throw new Error(
+          `Pi 上下文无法完整解析：${projection.diagnostics.map((item) => item.code).join(', ')}`,
+        );
+      let model: PiNativeContext['model'] = null;
+      let thinkingLevel: string | null = null;
+      let sessionName: string | undefined;
+      for (const entry of projection.path) {
+        if (entry.type === 'model_change')
+          model = {
+            provider: typeof entry.data.provider === 'string' ? entry.data.provider : null,
+            id: typeof entry.data.modelId === 'string' ? entry.data.modelId : null,
+            api: null,
+          };
+        const message = record(entry.data.message);
+        if (message?.role === 'assistant' && typeof message.model === 'string')
+          model = {
+            provider:
+              typeof message.provider === 'string' ? message.provider : (model?.provider ?? null),
+            id: message.model,
+            api: typeof message.api === 'string' ? message.api : null,
+          };
+        if (entry.type === 'thinking_level_change' && typeof entry.data.thinkingLevel === 'string')
+          thinkingLevel = entry.data.thinkingLevel;
+        if (entry.type === 'session_info' && typeof entry.data.name === 'string')
+          sessionName = entry.data.name;
+      }
+      const snapshot: PiNativeContext = {
+        capturedAt: new Date().toISOString(),
+        source: 'session-file',
+        sourcePath: source.path,
+        recordedAt: before.mtime.toISOString(),
+        partial: parsed.committedBytes < before.size,
+        branchId: projection.path.at(-1)?.id ?? null,
+        systemPrompt: piHistorySystemPrompt(projection.messages),
+        messages: projection.messages,
+        tools: piHistoryTools(projection.messages),
+        model,
+        thinkingLevel,
+        ...(sessionName ? { sessionName } : {}),
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+      if (bytes > this.maxBytes)
+        throw new Error(`Pi 当前上下文超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
+      const view: PiCurrentView = {
+        state: 'ready',
+        sessionId,
+        instances: [],
+        snapshotId: hash.digest('hex'),
+        snapshot,
+      };
+      this.cached = { key, viewedAt: this.now(), view };
+      return view;
+    } finally {
+      await handle.close();
+    }
+  }
+}
