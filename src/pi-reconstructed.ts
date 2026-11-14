@@ -44,9 +44,8 @@ export type PiRequestImport = {
 };
 
 export function canonicalPiMessage(message: PiRecord): PiRecord {
-  const { content, toolCallId, toolName, role, ...metadata } = message;
+  const { content, toolCallId, toolName, role } = message;
   const converted: PiRecord = {
-    ...metadata,
     role:
       role === 'toolResult'
         ? 'tool'
@@ -54,10 +53,38 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
           ? 'user'
           : role,
   };
+  // A Pi message envelope is a record, not the model input. Only copy fields
+  // that actually participate in a conversation; keep usage/model/IDs on the record.
+  for (const key of [
+    'name',
+    'tool_call_id',
+    'tool_calls',
+    'function_call',
+    'reasoning',
+    'reasoning_content',
+    'reasoning_details',
+    'thinking',
+    'refusal',
+  ]) {
+    if (Object.hasOwn(message, key)) {
+      if (
+        key === 'reasoning_details' &&
+        Array.isArray(message[key]) &&
+        message[key].every((part) => object(part).type === 'thinking')
+      )
+        continue;
+      if (
+        key === 'name' &&
+        role === 'user' &&
+        (message.name === 'compactionSummary' || message.name === 'branchSummary')
+      )
+        continue;
+      converted[key] = message[key];
+    }
+  }
   if (role === 'compactionSummary' || role === 'branchSummary') {
     delete converted.summary;
     converted.content = typeof message.summary === 'string' ? message.summary : '';
-    converted.name = String(role);
     return converted;
   }
   if (typeof toolCallId === 'string') converted.tool_call_id = toolCallId;
@@ -69,22 +96,20 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
   const parts: PiRecord[] = [];
   const tools: PiRecord[] = [];
   const thinking: string[] = [];
-  const thinkingMetadata: PiRecord[] = [];
   for (const value of content) {
     const part = object(value);
-    if (part.type === 'image' && typeof part.data === 'string') {
-      const { data, mimeType, type: _type, ...extra } = part;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image' && typeof part.data === 'string') {
+      const { data, mimeType } = part;
       parts.push({
-        ...extra,
         type: 'image_url',
         image_url: {
           url: `data:${typeof mimeType === 'string' ? mimeType : 'application/octet-stream'};base64,${data}`,
         },
       });
     } else if (part.type === 'thinking') {
-      const { thinking: text, ...details } = part;
-      if (typeof text === 'string') thinking.push(text);
-      thinkingMetadata.push(details);
+      if (typeof part.thinking === 'string') thinking.push(part.thinking);
     } else if (part.type === 'toolCall') {
       const { id, name, arguments: args, type: _type, ...extra } = part;
       tools.push({
@@ -98,7 +123,6 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
   converted.content = parts;
   if (tools.length) converted.tool_calls = tools;
   if (thinking.length) converted.reasoning_content = thinking.join('\n');
-  if (thinkingMetadata.length) converted.reasoning_details = thinkingMetadata;
   return converted;
 }
 

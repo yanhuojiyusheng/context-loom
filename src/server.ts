@@ -19,11 +19,12 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { PiCurrentBroker } from './pi-current.ts';
-import { piCurrentRequest } from './pi-current-context.ts';
+import { piContextRequest, piCurrentRequest } from './pi-current-context.ts';
 import { PiCurrentFiles } from './pi-current-files.ts';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
+import { canonicalPiMessage } from './pi-reconstructed.ts';
 import { PiSync } from './pi-sync.ts';
 import {
   missingThinking,
@@ -225,6 +226,8 @@ export function createLoomServer({
     if (!row) return undefined;
     const response = object(row.response);
     const restored = restoreReasoning(response.messages, response.raw);
+    const derived = row.summary.source === 'pi-history';
+    const messages = restored ?? response.messages;
     return {
       id: row.id,
       sessionId: row.sessionId,
@@ -232,13 +235,19 @@ export function createLoomServer({
       createdAt: row.createdAt,
       question: row.question ?? null,
       ...row.summary,
-      request: row.request,
-      forwardedRequest: row.forwardedRequest,
+      request: derived ? piContextRequest(row.request) : row.request,
+      forwardedRequest: derived ? piContextRequest(row.forwardedRequest) : row.forwardedRequest,
       ...displayState(row.id, row.status, row.error),
       response: row.response
         ? {
             ...response,
-            ...(restored ? { messages: restored } : {}),
+            ...(Array.isArray(messages)
+              ? {
+                  messages: derived
+                    ? messages.map((message) => canonicalPiMessage(object(message)))
+                    : messages,
+                }
+              : {}),
           }
         : { raw: '', ...decodeResponse('', true) },
     };

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,6 +108,112 @@ test('HTTP current view reads offline Pi records without imported history, captu
     assert.equal(broken.state, 'error');
     assert.match(broken.error, /记录损坏|invalid_json/);
     assert.deepEqual(await storage.list(), []);
+  });
+});
+
+test('old reconstructed request details expose only context without rewriting saved envelopes or captured requests', async () => {
+  await fixture(async ({ base, storage }) => {
+    const message = {
+      role: 'assistant',
+      content: [{ type: 'text', text: '{"usage":"actual JSON answer"}' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'group/submit',
+      usage: { input: 123456, output: 9 },
+      stopReason: 'toolUse',
+      timestamp: 9876,
+      responseId: 'record-id',
+      responseModel: 'actual',
+      durationMs: 100,
+      thinkingLevel: 'high',
+      reasoning_content: 'readable reasoning',
+      reasoning_details: [{ type: 'thinking', thinkingSignature: 'signature is metadata' }],
+    };
+    const request = { messages: [{ role: 'user', content: 'question' }, message] };
+    const id = randomUUID();
+    await storage.putPiSource({
+      id: 'legacy-source',
+      sessionId: 'legacy',
+      path: '/records/legacy.jsonl',
+      root: '/records',
+      identity: 'legacy',
+      status: 'available',
+    });
+    await storage.importPiRequest({
+      id,
+      sourceId: 'legacy-source',
+      sessionId: 'legacy',
+      entryId: 'entry',
+      branchId: null,
+      createdAt: '2026-11-14T00:00:00Z',
+      contentHash: 'legacy',
+      entryHash: 'entry-hash',
+      entryOffset: 1,
+      serializedBytes: 4096,
+      unitHashes: {
+        messages: request.messages.map((value) =>
+          createHash('sha256').update(JSON.stringify(value)).digest('hex'),
+        ),
+        tools: [],
+      },
+      request,
+      response: {
+        messages: [message],
+        model: 'group/submit',
+        responseId: null,
+        usage: null,
+        complete: true,
+        parseError: false,
+        upstreamError: null,
+      },
+      status: 'complete',
+      summary: {
+        source: 'pi-history',
+        responseId: null,
+        responseModel: null,
+        usage: { prompt_tokens: 10 },
+        piHistory: { sourceId: 'legacy-source', entryId: 'entry' },
+      },
+    });
+    const saved = await storage.get(id);
+    const loaded = await fetch(`${base}/api/requests/${id}`);
+    const detail = await loaded.json();
+    assert.equal(loaded.status, 200, JSON.stringify(detail));
+    const expected = {
+      role: 'assistant',
+      content: message.content,
+      reasoning_content: 'readable reasoning',
+    };
+    assert.deepEqual(detail.request.messages[1], expected);
+    assert.deepEqual(detail.forwardedRequest.messages[1], expected);
+    assert.deepEqual(detail.response.messages[0], expected);
+    assert.equal(detail.usage.prompt_tokens, 10, 'usage stays on the record');
+    assert.equal(
+      Object.keys(detail.tokens.units).some((key) =>
+        /\.usage|\.timestamp|\.api|\.provider|reasoning_details/.test(key),
+      ),
+      false,
+    );
+    assert.deepEqual(
+      await storage.get(id),
+      saved,
+      'reading context does not rewrite saved evidence',
+    );
+    const captured = randomUUID();
+    await storage.create({
+      id: captured,
+      sessionId: 'captured',
+      createdAt: '2026-11-14T00:00:00Z',
+      request,
+    });
+    await storage.complete(captured, {
+      status: 'complete',
+      response: { messages: [message] },
+      rawResponse: '',
+      summary: {},
+    });
+    const actual = await (await fetch(`${base}/api/requests/${captured}`)).json();
+    assert.deepEqual(actual.request, request, 'genuinely captured payloads remain exact');
   });
 });
 

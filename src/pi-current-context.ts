@@ -3,13 +3,23 @@ import { canonicalPiMessage, canonicalPiTool } from './pi-reconstructed.ts';
 import { object } from './protocol.ts';
 import type { RequestBody } from './storage.ts';
 
+/** Also adapts previously imported Pi requests, without rewriting the saved evidence. */
+export function piContextRequest(request: RequestBody): RequestBody {
+  return Array.isArray(request.messages)
+    ? {
+        ...request,
+        messages: request.messages.map((message) => canonicalPiMessage(object(message))),
+      }
+    : request;
+}
+
 /** Pi is an input adapter; the page and tokenizer consume the ordinary request format. */
 export function piCurrentRequest(
   snapshot: PiNativeContext,
 ): RequestBody & { messages: unknown[]; tools: unknown[] } {
   const messages =
     snapshot.contextFormat === 'request'
-      ? snapshot.messages
+      ? snapshot.messages.map((message) => canonicalPiMessage(object(message)))
       : [
           ...(snapshot.systemPrompt ? [{ role: 'system', content: snapshot.systemPrompt }] : []),
           ...snapshot.messages

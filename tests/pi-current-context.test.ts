@@ -112,3 +112,80 @@ test('current tokens follow unified request paths, deduplicate system messages, 
     await service.close();
   }
 });
+
+test('Pi adapters keep actual context and exclude record envelopes, including already normalized snapshots', () => {
+  const envelope = {
+    api: 'openai-completions',
+    provider: 'magpie',
+    model: 'group/submit',
+    usage: { input: 123, output: 456 },
+    stopReason: 'toolUse',
+    timestamp: 1234,
+    responseId: 'response',
+    responseModel: 'actual',
+    rawStopReason: 'tool_calls',
+    durationMs: 567,
+    thinkingLevel: 'high',
+    diagnostics: [{ message: 'runtime only' }],
+  };
+  const native = {
+    ...snapshot,
+    messages: [
+      { role: 'user', content: '{"usage":{"this":"is actual user text"}}', timestamp: 1 },
+      {
+        ...envelope,
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'actual answer', textSignature: 'not prompt text' },
+          { type: 'thinking', thinking: 'actual reasoning', thinkingSignature: 'signature' },
+          { type: 'toolCall', id: 'call', name: 'read', arguments: { nested: { usage: 12 } } },
+        ],
+      },
+      {
+        ...envelope,
+        role: 'toolResult',
+        toolName: 'read',
+        toolCallId: 'call',
+        isError: false,
+        details: { nestedCalls: 'runtime only' },
+        content: [{ type: 'text', text: '{"api":"actual tool JSON"}' }],
+      },
+    ],
+  };
+  const request = piCurrentRequest(native);
+  const messages = request.messages as Record<string, unknown>[];
+  assert.equal(messages[1]?.content, '{"usage":{"this":"is actual user text"}}');
+  assert.deepEqual(messages[2]?.content, [{ type: 'text', text: 'actual answer' }]);
+  assert.equal(messages[2]?.reasoning_content, 'actual reasoning');
+  assert.equal(
+    messages[2]?.reasoning_details,
+    undefined,
+    'Pi thinking signatures are not extra conversation text',
+  );
+  assert.deepEqual(messages[3], {
+    role: 'tool',
+    name: 'read',
+    tool_call_id: 'call',
+    content: [{ type: 'text', text: '{"api":"actual tool JSON"}' }],
+  });
+  for (const message of messages)
+    for (const key of Object.keys(envelope)) assert.equal(Object.hasOwn(message, key), false, key);
+  const legacy = {
+    ...native,
+    contextFormat: 'request' as const,
+    messages: messages.map((message) => ({
+      ...message,
+      ...envelope,
+      ...(message.role === 'assistant'
+        ? { reasoning_details: [{ type: 'thinking', thinkingSignature: 'old signature' }] }
+        : {}),
+    })),
+    tools: request.tools,
+  };
+  assert.deepEqual(piCurrentRequest(legacy), request, 'old canonical envelopes are removed too');
+  assert.equal(
+    (native.messages[1] as Record<string, unknown>).usage,
+    envelope.usage,
+    'the source record remains intact',
+  );
+});
