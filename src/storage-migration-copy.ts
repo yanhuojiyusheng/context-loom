@@ -4,16 +4,18 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { inflateSync } from 'node:zlib';
 import { projectPiEntry } from './pi-entry-projection.ts';
-import { encodeJson, jsonHash, projectRecordResponse } from './storage-codec.ts';
+import { jsonHash, projectRecordResponse } from './storage-codec.ts';
+import { ContentStore } from './storage-content.ts';
 import { type LegacyRecordRow, migrateRecordRow } from './storage-migration-records.ts';
 import {
   createStorageSchema,
   lastMigratableSchemaVersion,
   storageSchemaVersion,
 } from './storage-schema.ts';
+import { SnapshotStore, snapshotUnits } from './storage-snapshots.ts';
 
 /**
- * 离线迁移的核心步骤：把 schema 10 的只读源库复制成当前 schema 的全新目标库，然后逐条核验。
+ * 离线迁移的核心步骤：把 schema 10 或 11 的只读源库复制成当前 schema 的全新目标库，并提供独立逐条核验。
  *
  * 这里不处理版本发布（rename/fsync/恢复标记）、备份和空间管理，也不接受已被占用的目标路径：
  * 调用方（后续的迁移发布器）负责停服、目录锁和临时文件命名。复制与核验是两个独立函数，
@@ -46,6 +48,7 @@ export type MigrationCopyReport = {
   sourceVersion: number;
   targetVersion: number;
   batchSize: number;
+  /** Target physical rows; refs now belong to incremental snapshots. */
   copied: Record<CopiedTable, number>;
   cleared: Record<ClearedTable, number>;
 };
@@ -53,6 +56,7 @@ export type MigrationCopyReport = {
 export type MigrationVerification = {
   sourceVersion: number;
   targetVersion: number;
+  /** Source logical rows; refs are validated against the complete request manifests. */
   compared: Record<CopiedTable, number>;
   cleared: Record<ClearedTable, number>;
   integrity: string;
@@ -93,6 +97,15 @@ const schema11Tables: readonly string[] = [
   ...schema10Tables.filter((table) => table !== 'pi_entries'),
   'pi_entries',
   'pi_entry_bodies',
+].sort();
+
+const schema12Tables: readonly string[] = [
+  ...schema11Tables,
+  'content_objects',
+  'content_chunks',
+  'content_parts',
+  'request_snapshots',
+  'pi_payloads',
 ].sort();
 
 type SqlValue = null | number | bigint | string | Uint8Array;
@@ -159,8 +172,6 @@ const simpleTables: readonly {
   columns: readonly string[];
   key: readonly string[];
 }[] = [
-  { table: 'units', columns: ['id', 'scope', 'kind', 'hash', 'content'], key: ['id'] },
-  { table: 'refs', columns: ['record_id', 'unit_id'], key: ['record_id', 'unit_id'] },
   { table: 'pi_roots', columns: ['path', 'identity'], key: ['path'] },
   {
     table: 'pi_sources',
@@ -215,11 +226,13 @@ export function migrateStorageCopy(
   try {
     source.exec('PRAGMA cache_size=-65536');
     const sourceVersion = userVersion(source);
-    if (sourceVersion !== lastMigratableSchemaVersion)
-      throw new Error(
-        `Unsupported migration source schema version ${sourceVersion}: only version ${lastMigratableSchemaVersion} is copied here (older databases are upgraded to it first, newer ones need no migration)`,
-      );
-    expectTableSet(source, schema10Tables, 'source', lastMigratableSchemaVersion);
+    checkSourceVersion(sourceVersion);
+    expectTableSet(
+      source,
+      sourceVersion === 10 ? schema10Tables : schema11Tables,
+      'source',
+      sourceVersion,
+    );
     target = createExclusiveTarget(targetPath);
     targetCreated = true;
     target.exec('PRAGMA cache_size=-65536');
@@ -276,17 +289,19 @@ export function verifyStorageCopy(
     source.exec('PRAGMA cache_size=-65536');
     target.exec('PRAGMA cache_size=-65536');
     const sourceVersion = userVersion(source);
-    if (sourceVersion !== lastMigratableSchemaVersion)
-      throw new Error(
-        `Migration source is schema version ${sourceVersion}, expected ${lastMigratableSchemaVersion}`,
-      );
+    checkSourceVersion(sourceVersion);
     const targetVersion = userVersion(target);
     if (targetVersion !== storageSchemaVersion)
       throw new Error(
         `Migration target is schema version ${targetVersion}, expected ${storageSchemaVersion}`,
       );
-    expectTableSet(source, schema10Tables, 'source', lastMigratableSchemaVersion);
-    expectTableSet(target, schema11Tables, 'target', storageSchemaVersion);
+    expectTableSet(
+      source,
+      sourceVersion === 10 ? schema10Tables : schema11Tables,
+      'source',
+      sourceVersion,
+    );
+    expectTableSet(target, schema12Tables, 'target', storageSchemaVersion);
     source.exec('BEGIN');
     try {
       options.onProgress?.('verify target integrity');
@@ -300,7 +315,9 @@ export function verifyStorageCopy(
         );
 
       const compared = emptyCounts();
+      compared.units = verifyUnits(source, target, batchSize, options.onProgress);
       compared.records = verifyRecords(source, target, batchSize, options.onProgress);
+      compared.refs = verifyReferences(source, target, batchSize, options.onProgress);
       for (const spec of simpleTables)
         compared[spec.table] = verifyTable(source, target, spec, batchSize, options.onProgress);
       compared.pi_entries = verifyPiEntries(source, target, batchSize, options.onProgress);
@@ -339,11 +356,151 @@ function copyAll(
   progress?: (phase: string) => void,
 ): Record<CopiedTable, number> {
   const copied = emptyCounts();
+  copied.units = copyUnits(source, target, batchSize, progress);
   copied.records = copyRecords(source, target, batchSize, progress);
+  copied.refs = countRows(target, 'refs');
   for (const spec of simpleTables)
     copied[spec.table] = copyTable(source, target, spec, batchSize, progress);
   copied.pi_entries = copyPiEntries(source, target, batchSize, progress);
   return copied;
+}
+
+function copyUnits(
+  source: DatabaseSync,
+  target: DatabaseSync,
+  batchSize: number,
+  progress?: (phase: string) => void,
+): number {
+  const select = source.prepare(
+    'SELECT rowid AS _rowid,id,scope,kind,hash,content FROM units WHERE rowid>? ORDER BY rowid LIMIT ?',
+  );
+  const insert = target.prepare('INSERT INTO units(id,scope,kind,hash,content) VALUES(?,?,?,?,?)');
+  const content = new ContentStore(target);
+  let cursor = 0,
+    copied = 0;
+  for (;;) {
+    const rows = readBatch(select, cursor, batchSize);
+    if (!rows.length) return copied;
+    inTransaction(target, () => {
+      for (const row of rows) {
+        const text = inflateText(row.content, `units id=${row.id} content`);
+        parseJson(text, `units id=${row.id} content`);
+        insert.run(
+          value(row, 'id'),
+          value(row, 'scope'),
+          value(row, 'kind'),
+          value(row, 'hash'),
+          content.put(text),
+        );
+      }
+    });
+    cursor = batchCursor(rows);
+    copied += rows.length;
+    progress?.(`copy units: ${copied} rows`);
+  }
+}
+
+function verifyUnits(
+  source: DatabaseSync,
+  target: DatabaseSync,
+  batchSize: number,
+  progress?: (phase: string) => void,
+): number {
+  expectSameCount(source, target, 'units');
+  const select = source.prepare(
+    'SELECT rowid AS _rowid,id,scope,kind,hash,content FROM units WHERE rowid>? ORDER BY rowid LIMIT ?',
+  );
+  const lookup = target.prepare('SELECT id,scope,kind,hash,content FROM units WHERE id=?');
+  const content = new ContentStore(target);
+  let cursor = 0,
+    compared = 0;
+  for (;;) {
+    const rows = readBatch(select, cursor, batchSize);
+    if (!rows.length) return compared;
+    for (const row of rows) {
+      const saved = lookup.get(value(row, 'id'));
+      const label = `units id=${row.id}`;
+      if (!saved) throw new Error(`${label} is missing from the target database`);
+      for (const column of ['id', 'scope', 'kind', 'hash'])
+        expectSameValue(label, column, saved[column], row[column]);
+      expectSameValue(
+        label,
+        'content',
+        content.read(Number(saved.content)),
+        inflateText(row.content, `${label} source content`),
+      );
+    }
+    cursor = batchCursor(rows);
+    compared += rows.length;
+    progress?.(`verify units: ${compared} rows`);
+  }
+}
+
+function verifyReferences(
+  source: DatabaseSync,
+  target: DatabaseSync,
+  batchSize: number,
+  progress?: (phase: string) => void,
+): number {
+  const records = source.prepare(
+    'SELECT rowid AS _rowid,id,request,forwarded_request FROM records WHERE rowid>? ORDER BY rowid LIMIT ?',
+  );
+  const references = source.prepare('SELECT unit_id FROM refs WHERE record_id=? ORDER BY unit_id');
+  let cursor = 0,
+    compared = 0;
+  for (;;) {
+    const rows = readBatch(records, cursor, batchSize);
+    if (!rows.length) break;
+    for (const row of rows) {
+      const expected = new Set([
+        ...snapshotUnits(String(row.request)),
+        ...snapshotUnits(String(row.forwarded_request)),
+      ]);
+      const actual = references.all(value(row, 'id')).map((ref) => Number(ref.unit_id));
+      if (
+        !isDeepStrictEqual(
+          actual,
+          [...expected].sort((a, b) => a - b),
+        )
+      )
+        throw new Error(`refs for record ${row.id} differ from its logical request references`);
+      compared += actual.length;
+    }
+    cursor = batchCursor(rows);
+    progress?.(`verify refs: ${compared} rows`);
+  }
+  expectSameValue('refs', 'source count', countRows(source, 'refs'), compared);
+  const content = new ContentStore(target),
+    snapshots = new SnapshotStore(target, content);
+  const own = target.prepare('SELECT unit_id FROM refs WHERE snapshot_id=? ORDER BY unit_id');
+  for (const row of target.prepare('SELECT id,parent_id FROM request_snapshots').iterate()) {
+    const expected = snapshotUnits(snapshots.read(Number(row.id)));
+    if (row.parent_id !== null)
+      for (const id of snapshotUnits(snapshots.read(Number(row.parent_id)))) expected.delete(id);
+    const actual = own.all(Number(row.id)).map((ref) => Number(ref.unit_id));
+    if (
+      !isDeepStrictEqual(
+        actual,
+        [...expected].sort((a, b) => a - b),
+      )
+    )
+      throw new Error(`snapshot ${row.id} refs differ from its incremental references`);
+  }
+  const reachable = Number(
+    target
+      .prepare(`WITH RECURSIVE reachable(id) AS (
+    SELECT request FROM records UNION SELECT forwarded_request FROM records
+    UNION SELECT s.parent_id FROM request_snapshots s JOIN reachable r ON s.id=r.id WHERE s.parent_id IS NOT NULL
+  ) SELECT count(*) AS n FROM reachable`)
+      .get()?.n,
+  );
+  expectSameValue(
+    'request_snapshots',
+    'reachable count',
+    reachable,
+    countRows(target, 'request_snapshots'),
+  );
+  return compared;
 }
 
 function copyRecords(
@@ -352,42 +509,66 @@ function copyRecords(
   batchSize: number,
   progress?: (phase: string) => void,
 ): number {
+  const version = userVersion(source);
+  const extra = version === 11 ? ',raw_shared,response_model,response_usage' : '';
   const select = source.prepare(
-    `SELECT rowid AS _rowid, id, ${recordColumns.join(', ')} FROM records
-    WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+    'SELECT rowid AS _rowid,id,' +
+      recordColumns.join(',') +
+      extra +
+      ' FROM records WHERE rowid>? ORDER BY rowid LIMIT ?',
   );
   const insert = target.prepare(
-    `INSERT INTO records (id, ${recordColumns.join(', ')}, raw_shared, response_model, response_usage)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    'INSERT INTO records(id,' +
+      recordColumns.join(',') +
+      ',raw_shared,response_model,response_usage) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
   );
-  let cursor = 0;
-  let copied = 0;
+  const content = new ContentStore(target),
+    snapshots = new SnapshotStore(target, content);
+  let cursor = 0,
+    copied = 0;
   for (;;) {
     const rows = readBatch(select, cursor, batchSize);
-    if (rows.length === 0) return copied;
+    if (!rows.length) return copied;
     inTransaction(target, () => {
-      for (const row of rows) {
-        const migrated = withRowContext(`records id=${String(value(row, 'id'))}`, () =>
-          migrateRecordRow(legacyRecordRow(row)),
-        );
-        insert.run(
-          migrated.id,
-          migrated.session_id,
-          migrated.branch_id,
-          migrated.created_at,
-          migrated.status,
-          migrated.error,
-          migrated.summary,
-          migrated.request,
-          migrated.forwarded_request,
-          migrated.response,
-          migrated.raw_response,
-          migrated.question,
-          migrated.raw_shared,
-          migrated.response_model,
-          migrated.response_usage,
-        );
-      }
+      for (const row of rows)
+        withRowContext(`records id=${row.id}`, () => {
+          const migrated =
+            version === 10
+              ? migrateRecordRow(legacyRecordRow(row))
+              : {
+                  ...legacyRecordRow({ ...row, response: null, raw_response: null }),
+                  response: blobOrNull(row.response),
+                  raw_response: blobOrNull(row.raw_response),
+                  raw_shared: Number(row.raw_shared),
+                  response_model: nullableText(row.response_model),
+                  response_usage: nullableText(row.response_usage),
+                };
+          const scope =
+            migrated.session_id === null
+              ? `request:${migrated.id}`
+              : `session:${migrated.session_id}`;
+          insert.run(
+            migrated.id,
+            migrated.session_id,
+            migrated.branch_id,
+            migrated.created_at,
+            migrated.status,
+            migrated.error,
+            migrated.summary,
+            snapshots.save(scope, migrated.request),
+            snapshots.save(scope, migrated.forwarded_request),
+            migrated.response === null
+              ? null
+              : content.put(inflateText(migrated.response, 'response')),
+            migrated.raw_response === null
+              ? null
+              : content.put(inflateText(migrated.raw_response, 'raw_response')),
+            migrated.question ?? null,
+            migrated.raw_shared,
+            migrated.response_model,
+            migrated.response_usage,
+          );
+        });
     });
     cursor = batchCursor(rows);
     copied += rows.length;
@@ -413,8 +594,8 @@ function legacyRecordRow(row: Row): LegacyRecordRow {
 }
 
 /**
- * pi_entries 的 `raw` 文本按原样 deflate，hash 也取自这段原文，与旧库
- * `sha256(rawText)` 的克隆身份一致；投影由共享的 projectPiEntry 生成，和在线写入路径相同。
+ * Pi 原文按字节保存为内容对象，hash 与旧库 sha256(rawText) 克隆身份一致。
+ * schema 11 的压缩正文只在只读源连接上还原；投影与在线写入路径使用同一函数。
  */
 function copyPiEntries(
   source: DatabaseSync,
@@ -424,8 +605,9 @@ function copyPiEntries(
 ): number {
   const select = source.prepare(
     `SELECT rowid AS _rowid, source_id, generation, id, parent_id, type, timestamp, offset, raw
-    FROM pi_entries WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+    FROM ${piSourceTable(source)} WHERE rowid > ? ORDER BY rowid LIMIT ?`,
   );
+  const content = new ContentStore(target);
   const insert = target.prepare(
     `INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
       role, model, response_model, response_id, name, first_text, preview, input_tokens,
@@ -446,7 +628,7 @@ function copyPiEntries(
         const rawText = String(value(row, 'raw'));
         const key = `${String(value(row, 'source_id'))}/${String(value(row, 'generation'))}/${String(value(row, 'id'))}`;
         const entry = parseJson(rawText, `pi_entries ${key} raw`);
-        const encoded = encodeJson(rawText);
+        const hash = jsonHash(rawText);
         const projection = projectPiEntry(entry);
         insert.run(
           value(row, 'source_id'),
@@ -456,7 +638,7 @@ function copyPiEntries(
           value(row, 'type'),
           value(row, 'timestamp'),
           value(row, 'offset'),
-          encoded.hash,
+          hash,
           projection.role,
           projection.model,
           projection.responseModel,
@@ -477,7 +659,7 @@ function copyPiEntries(
           value(row, 'source_id'),
           value(row, 'generation'),
           value(row, 'id'),
-          encoded.body,
+          content.put(rawText),
         );
       }
     });
@@ -539,30 +721,48 @@ function verifyRecords(
   progress?: (phase: string) => void,
 ): number {
   expectSameCount(source, target, 'records');
+  const version = userVersion(source);
   const select = source.prepare(
-    `SELECT rowid AS _rowid, id, ${recordColumns.join(', ')} FROM records
-    WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+    'SELECT rowid AS _rowid,id,' +
+      recordColumns.join(',') +
+      (version === 11 ? ',raw_shared,response_model,response_usage' : '') +
+      ' FROM records WHERE rowid>? ORDER BY rowid LIMIT ?',
   );
   const lookup = target.prepare(
-    `SELECT ${recordColumns.join(', ')}, raw_shared, response_model, response_usage
-    FROM records WHERE id = ?`,
+    'SELECT ' +
+      recordColumns.join(',') +
+      ',raw_shared,response_model,response_usage FROM records WHERE id=?',
   );
-  let cursor = 0;
-  let compared = 0;
+  const content = new ContentStore(target),
+    snapshots = new SnapshotStore(target, content);
+  let cursor = 0,
+    compared = 0;
   for (;;) {
     const rows = readBatch(select, cursor, batchSize);
-    if (rows.length === 0) return compared;
-    for (const sourceRow of rows) {
-      const id = String(sourceRow.id);
-      const label = `records id=${id}`;
-      const targetRow = lookup.get(value(sourceRow, 'id')) as Row | undefined;
-      if (!targetRow) throw new Error(`${label} is missing from the target database`);
-      // response / raw_response 改变了编码（TEXT→defalte BLOB），由 verifyRecordPayload 按
-      // 原文与解压文本比较；其余列必须逐值相同。
+    if (!rows.length) return compared;
+    for (const row of rows) {
+      const label = `records id=${row.id}`;
+      const saved = lookup.get(value(row, 'id')) as Row | undefined;
+      if (!saved) throw new Error(`${label} is missing from the target database`);
       for (const column of recordColumns)
-        if (column !== 'response' && column !== 'raw_response')
-          expectSameValue(label, column, targetRow[column], sourceRow[column]);
-      verifyRecordPayload(label, sourceRow, targetRow);
+        if (!['request', 'forwarded_request', 'response', 'raw_response'].includes(column))
+          expectSameValue(label, column, saved[column], row[column]);
+      const scope = row.session_id === null ? `request:${row.id}` : `session:${row.session_id}`;
+      for (const id of [saved.request, saved.forwarded_request])
+        expectSameValue(
+          label,
+          'snapshot scope',
+          target.prepare('SELECT scope FROM request_snapshots WHERE id=?').get(Number(id))?.scope,
+          scope,
+        );
+      expectSameValue(label, 'request', snapshots.read(Number(saved.request)), row.request);
+      expectSameValue(
+        label,
+        'forwarded_request',
+        snapshots.read(Number(saved.forwarded_request)),
+        row.forwarded_request,
+      );
+      verifyRecordPayload(label, row, saved, content, version);
     }
     cursor = batchCursor(rows);
     compared += rows.length;
@@ -574,47 +774,67 @@ function verifyRecords(
  * records 的正文核验：响应原文逐字相等，原始流解压后逐字相等，投影按响应自身的 model/usage
  * 重算，raw_shared 只在两份文本确实一致时为 1。
  */
-function verifyRecordPayload(label: string, sourceRow: Row, targetRow: Row): void {
-  const sourceResponse = nullableText(sourceRow.response);
-  const expectedRaw =
+function verifyRecordPayload(
+  label: string,
+  sourceRow: Row,
+  targetRow: Row,
+  content: ContentStore,
+  version: number,
+): void {
+  const sourceResponse =
+    sourceRow.response === null
+      ? null
+      : version === 10
+        ? String(sourceRow.response)
+        : inflateText(sourceRow.response, `${label} source response`);
+  let expectedRaw =
     sourceRow.raw_response === null
       ? null
-      : inflateText(sourceRow.raw_response, `${label} raw_response (source)`);
-  if (sourceResponse === null) {
-    expectSameValue(label, 'response', targetRow.response, null);
-    expectSameValue(label, 'raw_shared', targetRow.raw_shared, 0);
-    expectSameValue(label, 'response_model', targetRow.response_model, null);
-    expectSameValue(label, 'response_usage', targetRow.response_usage, null);
-    expectSameRaw(label, targetRow.raw_response, expectedRaw, false);
-    return;
-  }
-
-  expectSameText(label, 'response', targetRow.response, sourceResponse);
-  const parsed = parseJson(sourceResponse, `${label} response`);
-  const projection = projectRecordResponse(parsed);
-  expectSameValue(label, 'response_model', targetRow.response_model, projection.model);
-  expectSameValue(label, 'response_usage', targetRow.response_usage, projection.usage);
+      : inflateText(sourceRow.raw_response, `${label} source raw_response`);
+  let parsed: unknown = null;
+  if (sourceResponse !== null) parsed = parseJson(sourceResponse, `${label} source response`);
   const rawField =
     typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>).raw
       : undefined;
-  const shared = expectedRaw !== null && typeof rawField === 'string' && rawField === expectedRaw;
-  expectSameValue(label, 'raw_shared', targetRow.raw_shared, shared ? 1 : 0);
-  expectSameRaw(label, targetRow.raw_response, expectedRaw, shared);
-}
-
-/** 共享或从未保存的原始流在目标里必须是 NULL，其余情况解压后逐字相同。 */
-function expectSameRaw(
-  label: string,
-  actual: unknown,
-  expectedRaw: string | null,
-  shared: boolean,
-): void {
-  if (shared || expectedRaw === null) {
-    expectSameValue(label, 'raw_response', actual, null);
-    return;
+  if (version === 11 && Number(sourceRow.raw_shared) === 1) {
+    if (typeof rawField !== 'string' || sourceRow.raw_response !== null)
+      throw new Error(`${label} has invalid shared raw response`);
+    expectedRaw = rawField;
   }
-  expectSameText(label, 'raw_response', actual, expectedRaw);
+  if (sourceResponse === null) expectSameValue(label, 'response', targetRow.response, null);
+  else
+    expectSameValue(
+      label,
+      'response text',
+      content.read(Number(targetRow.response)),
+      sourceResponse,
+    );
+  const shared =
+    sourceResponse !== null &&
+    expectedRaw !== null &&
+    typeof rawField === 'string' &&
+    rawField === expectedRaw;
+  expectSameValue(label, 'raw_shared', targetRow.raw_shared, shared ? 1 : 0);
+  if (shared || expectedRaw === null)
+    expectSameValue(label, 'raw_response', targetRow.raw_response, null);
+  else {
+    if (targetRow.raw_response === null) throw new Error(`${label}: raw_response text missing`);
+    expectSameValue(
+      label,
+      'raw_response text',
+      content.read(Number(targetRow.raw_response)),
+      expectedRaw,
+    );
+  }
+  const projection =
+    sourceResponse === null ? { model: null, usage: null } : projectRecordResponse(parsed);
+  expectSameValue(label, 'response_model', targetRow.response_model, projection.model);
+  expectSameValue(label, 'response_usage', targetRow.response_usage, projection.usage);
+  if (version === 11) {
+    expectSameValue(label, 'source response_model', sourceRow.response_model, projection.model);
+    expectSameValue(label, 'source response_usage', sourceRow.response_usage, projection.usage);
+  }
 }
 
 function verifyTable(
@@ -686,13 +906,27 @@ function verifyPiEntries(
         `json_type(raw, '${path}') AS ${column}_json_type, typeof(json_extract(raw, '${path}')) AS ${column}_class, json_extract(raw, '${path}') AS ${column}_value`,
     )
     .join(',\n');
-  const select = source.prepare(
-    `SELECT rowid AS _rowid, source_id, generation, id, parent_id, type, timestamp, offset, raw,
-      ${projectionSelect},
+  const projection = source.prepare(
+    `SELECT ${projectionSelect},
       migration_text_preview(${firstTextExpr}) AS first_text_value,
       json_type(raw, '$.message.usage.cacheWrite1h') AS has_cache_write_1h_type
-    FROM pi_entries WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+    FROM (SELECT ? AS raw)`,
   );
+  // A flattened source-11 subquery would inflate its BLOB once per projection expression.
+  // Read each raw value once, then bind it to the independent SQL projection verifier.
+  const select = source.prepare(
+    `SELECT rowid AS _rowid, source_id, generation, id, parent_id, type, timestamp, offset, raw
+    FROM ${piSourceTable(source)} WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+  );
+  const content = new ContentStore(target);
+  const sourceProjection =
+    userVersion(source) === 11
+      ? source.prepare(
+          'SELECT hash,' +
+            piProjectionColumns.join(',') +
+            ' FROM pi_entries WHERE source_id=? AND generation=? AND id=?',
+        )
+      : null;
   const targetColumns = [
     ...piProjectionColumns.map((column) => `e.${column}`),
     ...piProjectionColumns.map((column) => `typeof(e.${column}) AS ${column}_class`),
@@ -728,17 +962,27 @@ function verifyPiEntries(
         expectSameValue(label, column, targetRow[column], sourceRow[column]);
 
       const rawText = String(value(sourceRow, 'raw'));
+      const projected = projection.get(rawText) as Row;
       expectSameValue(label, 'hash', targetRow.hash, jsonHash(rawText));
       const body = value(targetRow, 'body');
-      if (!(body instanceof Uint8Array))
+      if (body === null)
         throw new Error(`${label} has no pi_entry_bodies body in the target database`);
-      const decoded = inflateText(body, `${label} body`);
+      const decoded = content.read(Number(body));
+      if (sourceProjection) {
+        const saved = sourceProjection.get(
+          value(sourceRow, 'source_id'),
+          value(sourceRow, 'generation'),
+          value(sourceRow, 'id'),
+        );
+        for (const column of ['hash', ...piProjectionColumns])
+          expectSameValue(label, `source ${column}`, targetRow[column], saved?.[column]);
+      }
       if (decoded !== rawText)
         throw new Error(`${label} body does not inflate to the source raw text`);
 
       for (const [column] of Object.entries(piProjectionPaths)) {
-        const jsonType = textOrNull(sourceRow[`${column}_json_type`]);
-        const expected = expectedProjectionValue(jsonType, sourceRow[`${column}_value`]);
+        const jsonType = textOrNull(projected[`${column}_json_type`]);
+        const expected = expectedProjectionValue(jsonType, projected[`${column}_value`]);
         if (!sameProjectionValue(jsonType, expected, targetRow[column]))
           throw new Error(
             `${label}: ${column} differs from the source json_extract value (expected ${render(expected)}, found ${render(targetRow[column])})`,
@@ -747,15 +991,15 @@ function verifyPiEntries(
           label,
           `${column} storage class`,
           normalizeClass(textOrNull(targetRow[`${column}_class`])),
-          expectedColumnClass(jsonType, textOrNull(sourceRow[`${column}_class`])),
+          expectedColumnClass(jsonType, textOrNull(projected[`${column}_class`])),
         );
       }
-      expectSameValue(label, 'first_text', targetRow.first_text, sourceRow.first_text_value);
-      expectSameValue(label, 'preview', targetRow.preview, sourceRow.first_text_value);
-      const hasCacheWrite1h = sourceRow.has_cache_write_1h_type === null ? 0 : 1;
+      expectSameValue(label, 'first_text', targetRow.first_text, projected.first_text_value);
+      expectSameValue(label, 'preview', targetRow.preview, projected.first_text_value);
+      const hasCacheWrite1h = projected.has_cache_write_1h_type === null ? 0 : 1;
       expectSameValue(label, 'has_cache_write_1h', targetRow.has_cache_write_1h, hasCacheWrite1h);
       const textFields = ['role', 'model', 'response_model', 'response_id'].reduce(
-        (mask, field, bit) => mask | (sourceRow[`${field}_json_type`] === 'text' ? 1 << bit : 0),
+        (mask, field, bit) => mask | (projected[`${field}_json_type`] === 'text' ? 1 << bit : 0),
         0,
       );
       expectSameValue(label, 'text_fields', targetRow.text_fields, textFields);
@@ -806,6 +1050,23 @@ function expectedColumnClass(jsonType: string | null, sourceClass: string | null
 function normalizeClass(value: string | null): string {
   if (value === 'integer' || value === 'real') return 'number';
   return value ?? 'null';
+}
+
+function checkSourceVersion(version: number): void {
+  if (version !== 10 && version !== lastMigratableSchemaVersion)
+    throw new Error(
+      'Unsupported migration source schema version ' +
+        version +
+        ': expected 10 or ' +
+        lastMigratableSchemaVersion,
+    );
+}
+
+/** Present schema11's independently compressed bodies as the same raw input schema10 had. */
+function piSourceTable(source: DatabaseSync): string {
+  if (userVersion(source) === 10) return 'pi_entries';
+  source.function('migration_inflate', (body) => inflateText(body, 'source pi_entry_bodies'));
+  return '(SELECT e.rowid AS rowid,e.source_id,e.generation,e.id,e.parent_id,e.type,e.timestamp,e.offset,migration_inflate(b.body) AS raw FROM pi_entries e LEFT JOIN pi_entry_bodies b ON b.source_id=e.source_id AND b.generation=e.generation AND b.id=e.id)';
 }
 
 function createExclusiveTarget(path: string): DatabaseSync {
@@ -935,12 +1196,6 @@ function expectSameValue(label: string, column: string, actual: unknown, expecte
     throw new Error(
       `${label}: ${column} differs (expected ${render(expected)}, found ${render(actual)})`,
     );
-}
-
-function expectSameText(label: string, column: string, actual: unknown, expected: string): void {
-  const text = actual instanceof Uint8Array ? inflateText(actual, `${label} ${column}`) : actual;
-  if (text !== expected)
-    throw new Error(`${label}: ${column} text differs from the source text after decoding`);
 }
 
 function sameValue(actual: unknown, expected: unknown): boolean {

@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 
 const KEY = /^[a-f0-9]{16}$/;
-// 原始请求只用于对照，不需要长期保留；留下最近的若干个，磁盘占用有上限。
+// 原始请求只用于对照，不需要长期保留；只限制近期份数，不是固定字节上限。
 const KEEP = 200;
 const PRUNE_EVERY = 20;
 const QUEUED = 8;
@@ -65,13 +65,25 @@ function describe(body: string): Pick<Queued, 'model' | 'tail'> {
  * 请求由扩展先一步送到这里，用来对照「pi 原本要发什么」和「实际转发了什么」。
  * 请求体按内容哈希去重，只在本机保存，不含解码后的密钥。
  */
+type PayloadBackend = {
+  putPiPayload(key: string, body: string, at: number): Promise<void>;
+  readPiPayload(key: string): Promise<string | undefined>;
+  listPiPayloads(): Promise<{ key: string; at: number }[]>;
+  deletePiPayloads(entries: readonly { key: string; at: number }[]): Promise<void>;
+};
+
 export class PiPayloadStore {
   private readonly dir: string;
   private readonly pending = new Map<string, Queued[]>();
   private writes = 0;
+  private pendingBytes = 0;
+  private pruning: Promise<void> | undefined;
+  private pruneRequested = false;
+  private readonly backend: PayloadBackend | undefined;
 
-  constructor(dir: string) {
+  constructor(dir: string, backend?: PayloadBackend) {
     this.dir = dir;
+    this.backend = backend;
   }
 
   /** 保存一份原始请求体，返回内容哈希；同一会话里按到达顺序排队等待代理记录认领。 */
@@ -82,15 +94,26 @@ export class PiPayloadStore {
       .update(body)
       .digest('hex')
       .slice(0, 16);
-    await mkdir(this.dir, { recursive: true });
-    // 同一 key 的内容完全相同，重复覆盖只付出一次写的代价。
-    await writeFile(join(this.dir, `${key}.json`), body);
+    if (this.backend) {
+      const bytes = Buffer.byteLength(body);
+      if (this.pendingBytes + bytes > 128 * 1024 * 1024)
+        throw new Error('Raw payload queue is full');
+      this.pendingBytes += bytes;
+      try {
+        await this.backend.putPiPayload(key, body, Date.now());
+      } finally {
+        this.pendingBytes -= bytes;
+      }
+    } else {
+      await mkdir(this.dir, { recursive: true });
+      await writeFile(join(this.dir, `${key}.json`), body);
+    }
     const queued = (this.pending.get(sessionId) ?? []).filter((item) => item.key !== key);
     queued.push({ key, at: Date.now(), ...describe(body) });
     // 只留最近的几个：请求失败或没走到代理时，旧条目不该无限堆积。
     this.pending.set(sessionId, queued.slice(-QUEUED));
     this.writes += 1;
-    if (this.writes % PRUNE_EVERY === 0) void this.prune().catch(() => {});
+    if (this.writes % PRUNE_EVERY === 0) this.requestPrune();
     return key;
   }
 
@@ -119,6 +142,8 @@ export class PiPayloadStore {
 
   async read(key: string): Promise<string | undefined> {
     if (!KEY.test(key)) return undefined;
+    const stored = await this.backend?.readPiPayload(key);
+    if (stored !== undefined) return stored;
     try {
       return await readFile(join(this.dir, `${key}.json`), 'utf8');
     } catch {
@@ -126,14 +151,32 @@ export class PiPayloadStore {
     }
   }
 
+  private requestPrune(): void {
+    this.pruneRequested = true;
+    if (this.pruning) return;
+    this.pruning = (async () => {
+      while (this.pruneRequested) {
+        this.pruneRequested = false;
+        await this.prune();
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        this.pruning = undefined;
+      });
+  }
+
   private async prune(): Promise<void> {
-    let names: string[];
+    let names: string[] = [];
     try {
-      names = (await readdir(this.dir)).filter((name) => name.endsWith('.json'));
+      names = (await readdir(this.dir)).filter(
+        (name) => name.endsWith('.json') && KEY.test(name.slice(0, -5)),
+      );
     } catch {
-      return;
+      /* old file cache is optional */
     }
-    if (names.length <= KEEP) return;
+    const saved = (await this.backend?.listPiPayloads()) ?? [];
+    if (names.length + saved.length <= KEEP) return;
     const stamped = await Promise.all(
       names.map(async (name) => {
         try {
@@ -143,9 +186,26 @@ export class PiPayloadStore {
         }
       }),
     );
-    const ordered = stamped
-      .filter((item): item is { name: string; at: number } => item !== undefined)
-      .sort((a, b) => b.at - a.at);
-    for (const item of ordered.slice(KEEP)) await unlink(join(this.dir, item.name)).catch(() => {});
+    const ordered = [
+      ...stamped
+        .filter((item): item is { name: string; at: number } => item !== undefined)
+        .map((item) => ({ ...item, key: item.name.slice(0, -5), file: true })),
+      ...saved.map((item) => ({ ...item, name: `${item.key}.json`, file: false })),
+    ].sort((a, b) => b.at - a.at || b.key.localeCompare(a.key));
+    const keep = new Set<string>();
+    const remove: string[] = [];
+    for (const item of ordered) {
+      if (keep.has(item.key)) continue;
+      if (keep.size < KEEP) {
+        keep.add(item.key);
+        continue;
+      }
+      remove.push(item.key);
+    }
+    // A duplicate legacy file must not resurrect a key removed from the database.
+    for (const key of remove) await unlink(join(this.dir, `${key}.json`)).catch(() => {});
+    const removed = new Set(remove);
+    const expired = saved.filter((item) => removed.has(item.key));
+    if (this.backend && expired.length) await this.backend.deletePiPayloads(expired);
   }
 }

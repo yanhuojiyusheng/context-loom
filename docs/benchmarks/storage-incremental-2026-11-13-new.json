@@ -1,0 +1,81 @@
+{
+  "implementation": {
+    "module": "<worktrees>/context-loom/incremental-storage/src/storage.ts",
+    "schema": 12,
+    "node": "v24.20.0",
+    "incremental": true
+  },
+  "config": {
+    "requests": 1000,
+    "editedTextBytes": 65536,
+    "imageBase64Bytes": 131072,
+    "rootEditEvery": 32,
+    "recentPayloads": 200
+  },
+  "inputHash": "44be440f54ce5d1a7d28c4a5dc531fbe8b15c68f336cc1c9ccd10e67a1e26e1b",
+  "rawInputBytes": 986208720,
+  "counts": {
+    "records": 1000,
+    "units": 1033,
+    "refs": 60320,
+    "pi_entries": 2002,
+    "request_snapshots": 2000,
+    "content_objects": 5175,
+    "content_chunks": 306,
+    "content_parts": 13796,
+    "pi_payloads": 200
+  },
+  "content": {
+    "snapshotMaxDepth": 16,
+    "inlineBytes": 1336585,
+    "chunkBytes": 2193264,
+    "logicalObjectBytes": 156142338
+  },
+  "bytes": {
+    "database": 19554304,
+    "cacheFiles": 0,
+    "total": 19587072,
+    "sampledPeakFootprint": 24988424
+  },
+  "milliseconds": {
+    "createAndComplete": {
+      "count": 1000,
+      "p50": 26.812752999998338,
+      "p95": 49.15282499999739,
+      "max": 85.48433600000135
+    },
+    "rawPayloadPut": {
+      "count": 1000,
+      "p50": 15.236770999999862,
+      "p95": 41.80195299999832,
+      "max": 74.9472639999949
+    },
+    "randomGet": {
+      "count": 24,
+      "p50": 13.111677000000782,
+      "p95": 26.10220400000253,
+      "max": 34.13355700000102
+    },
+    "comparison": {
+      "count": 30,
+      "p50": 1.2060830000045826,
+      "p95": 2.410846999999194,
+      "max": 2.77283300000272
+    },
+    "piBatch": {
+      "count": 2,
+      "p50": 65.00761900000361,
+      "p95": 94.09544599999936,
+      "max": 94.09544599999936
+    }
+  },
+  "comparisonStrategy": "manifest hashes and ordered splices",
+  "maxRSSBytes": 423591936,
+  "maxRSSOrigin": "proc-self-VmHWM",
+  "limitations": [
+    "Deterministic synthetic workload; not a prediction for existing history.",
+    "Old cache uses its original file backend; new cache uses synchronous adapters to the same storage implementation, not HTTP/worker scheduling.",
+    "Comparison baseline only loads two requests and checks equality; it does not compute a line diff.",
+    "Filesystem cache is warm; peak RSS includes input generation; timings are machine-specific."
+  ]
+}

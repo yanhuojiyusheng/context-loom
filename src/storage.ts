@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { deflateSync, inflateSync } from 'node:zlib';
 import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
@@ -13,17 +12,17 @@ import {
 } from './cost-summary.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+import { jsonHash, projectRecordResponse } from './storage-codec.ts';
+import { ContentStore } from './storage-content.ts';
+import { type ComparisonEntry, compareManifests } from './storage-diff.ts';
 import {
-  decodeJson,
-  decodePiEntry,
-  decodeRecordResponse,
-  encodePiEntry,
-  encodeRecordResponse,
-  projectRecordResponse,
-} from './storage-codec.ts';
-import { PiEntryBodyMissingError, PiRevisionMismatchError } from './storage-errors.ts';
+  isTransientStorageError,
+  PiEntryBodyMissingError,
+  PiRevisionMismatchError,
+} from './storage-errors.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 import { createStorageSchema, legacySchemaError, storageSchemaVersion } from './storage-schema.ts';
+import { type SnapshotEntry, SnapshotStore } from './storage-snapshots.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -169,9 +168,10 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 type Row = Record<string, unknown>;
-type SnapshotEntry = [string, 'value', unknown] | [string, 'refs', number[]];
 export class Storage {
   private db: DatabaseSync;
+  private readonly content: ContentStore;
+  private readonly snapshots: SnapshotStore;
   private readonly path: string;
   private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
   private overviewRevision = 0;
@@ -217,12 +217,25 @@ export class Storage {
       this.schemaVersion();
       // 新建库建全表；当前版本的库靠同一段幂等语句补上缺失的索引。
       this.transaction(() => createStorageSchema(this.db));
+      this.content = new ContentStore(this.db);
+      this.snapshots = new SnapshotStore(this.db, this.content);
       // WAL lets a commit proceed while another connection reads; FULL keeps the durability
       // promise of the old rollback journal. In-memory databases report `memory` and are left
       // alone. The returned mode is verified instead of assumed.
       if (!memory) {
-        const mode = String(this.db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode);
-        if (mode !== 'wal') throw new Error(`SQLite refused WAL journaling: ${mode}`);
+        const deadline = performance.now() + initBusyTimeoutMs;
+        for (;;) {
+          try {
+            const mode = String(this.db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode);
+            if (mode !== 'wal') throw new Error(`SQLite refused WAL journaling: ${mode}`);
+            break;
+          } catch (error) {
+            // Competing first opens can return BUSY here without honoring busy_timeout.
+            const remaining = deadline - performance.now();
+            if (!isTransientStorageError(error) || remaining <= 0) throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(20, remaining));
+          }
+        }
       }
       this.db.exec('PRAGMA synchronous = FULL');
       this.db.exec('PRAGMA wal_autocheckpoint = 1000');
@@ -412,7 +425,7 @@ export class Storage {
     });
   }
 
-  private snapshot(body: RequestBody, scope: string, refs: Set<number>): string {
+  private snapshot(body: RequestBody, scope: string): number {
     const entries: SnapshotEntry[] = Object.entries(body).map(([key, value]) => {
       if ((key !== 'messages' && key !== 'tools') || !Array.isArray(value))
         return [key, 'value', value];
@@ -425,7 +438,7 @@ export class Storage {
           .all(scope, key, hash);
         let id: number | undefined;
         for (const candidate of candidates) {
-          if (inflateSync(candidate.content as Uint8Array).toString() === json) {
+          if (this.content.matches(Number(candidate.content), hash)) {
             id = Number(candidate.id);
             break;
           }
@@ -434,20 +447,22 @@ export class Storage {
           id = Number(
             this.db
               .prepare('INSERT INTO units (scope, kind, hash, content) VALUES (?, ?, ?, ?)')
-              .run(scope, key, hash, deflateSync(json)).lastInsertRowid,
+              .run(scope, key, hash, this.content.put(json)).lastInsertRowid,
           );
         }
-        refs.add(id);
         return id;
       });
       return [key, 'refs', ids];
     });
-    return JSON.stringify(entries);
+    return this.snapshots.save(scope, JSON.stringify(entries));
   }
 
-  private restore(snapshot: string): RequestBody {
+  private restore(snapshot: string | number, units = new Map<number, string>()): RequestBody {
     const result: RequestBody = {};
-    for (const [key, kind, value] of JSON.parse(snapshot) as SnapshotEntry[]) {
+    const lookup = this.db.prepare('SELECT content FROM units WHERE id = ?');
+    for (const [key, kind, value] of JSON.parse(
+      this.snapshots.read(Number(snapshot)),
+    ) as SnapshotEntry[]) {
       if (kind === 'value') {
         Object.defineProperty(result, key, {
           value,
@@ -457,9 +472,15 @@ export class Storage {
         });
       } else {
         const items = value.map((id) => {
-          const row = this.db.prepare('SELECT content FROM units WHERE id = ?').get(id);
-          if (!row) throw new Error(`Missing content unit ${id}`);
-          return JSON.parse(inflateSync(row.content as Uint8Array).toString()) as unknown;
+          let text = units.get(id);
+          if (text === undefined) {
+            const row = lookup.get(id);
+            if (!row) throw new Error(`Missing content unit ${id}`);
+            text = this.content.read(Number(row.content));
+            units.set(id, text);
+          }
+          // Parse separately so original and forwarded requests never share mutable objects.
+          return JSON.parse(text) as unknown;
         });
         Object.defineProperty(result, key, {
           value: items,
@@ -481,11 +502,10 @@ export class Storage {
           .get(input.sessionId)
       )
         throw new Error('Pi session was cleaned');
-      const refs = new Set<number>();
       // A separate prefix prevents a session identifier from colliding with an anonymous request.
       const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
-      const request = this.snapshot(input.request, scope, refs);
-      const forwarded = this.snapshot(input.forwardedRequest ?? input.request, scope, refs);
+      const request = this.snapshot(input.request, scope);
+      const forwarded = this.snapshot(input.forwardedRequest ?? input.request, scope);
       this.db
         .prepare(
           'INSERT INTO records (id, session_id, branch_id, created_at, status, summary, request, forwarded_request, question) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -501,15 +521,18 @@ export class Storage {
           forwarded,
           input.question ? JSON.stringify(input.question) : null,
         );
-      const insert = this.db.prepare('INSERT INTO refs (record_id, unit_id) VALUES (?, ?)');
-      for (const id of refs) insert.run(input.id, id);
     }, budgetMs);
     this.overviewRevision++;
   }
 
   complete(id: string, completion: Completion, budgetMs?: number): void {
-    // 先编码：不可序列化的响应在这里就失败，不会留下半条记录。
-    const encoded = encodeRecordResponse(completion.response, completion.rawResponse);
+    const responseText = JSON.stringify(completion.response);
+    if (responseText === undefined) throw new TypeError('Response must be JSON serializable');
+    const rawShared =
+      completion.response !== null &&
+      typeof completion.response === 'object' &&
+      !Array.isArray(completion.response) &&
+      object(completion.response).raw === completion.rawResponse;
     const projection = projectRecordResponse(completion.response);
     this.transaction(() => {
       const row = this.db
@@ -525,9 +548,9 @@ export class Storage {
           completion.status,
           completion.error ?? null,
           JSON.stringify({ ...JSON.parse(String(row.summary)), ...completion.summary }),
-          encoded.response,
-          encoded.rawResponse,
-          encoded.rawShared ? 1 : 0,
+          this.content.put(responseText),
+          rawShared ? null : this.content.put(completion.rawResponse),
+          rawShared ? 1 : 0,
           projection.model,
           projection.usage,
           id,
@@ -749,13 +772,61 @@ export class Storage {
     return row ? String(row.id) : undefined;
   }
 
+  compareRequests(
+    beforeId: string,
+    afterId: string,
+    version: 'original' | 'forwarded' = 'original',
+  ) {
+    return this.readTransaction(() => {
+      const select = this.db.prepare(
+        'SELECT id,session_id,request,forwarded_request FROM records WHERE id=?',
+      );
+      const before = select.get(beforeId),
+        after = select.get(afterId);
+      if (!before || !after) return undefined;
+      if (
+        before.session_id !== after.session_id ||
+        (before.session_id === null && beforeId !== afterId)
+      ) {
+        const error = new Error('Request comparison requires the same session');
+        error.name = 'RequestComparisonError';
+        throw error;
+      }
+      const unit = this.db.prepare('SELECT hash FROM units WHERE id=?');
+      const hashes = new Map<number, string>();
+      const manifest = (row: Row): ComparisonEntry[] => {
+        const id = Number(version === 'forwarded' ? row.forwarded_request : row.request);
+        return (JSON.parse(this.snapshots.read(id)) as SnapshotEntry[]).map(
+          ([key, kind, value]) => {
+            if (kind === 'value') return [key, kind, value];
+            return [
+              key,
+              kind,
+              value.map((id) => {
+                const saved = hashes.get(id);
+                if (saved) return saved;
+                const body = unit.get(id);
+                if (!body) throw new Error(`Missing content unit ${id}`);
+                const hash = String(body.hash);
+                hashes.set(id, hash);
+                return hash;
+              }),
+            ];
+          },
+        );
+      };
+      return { beforeId, afterId, version, ...compareManifests(manifest(before), manifest(after)) };
+    });
+  }
+
   get(id: string) {
     const row = this.db.prepare('SELECT * FROM records WHERE id = ?').get(id);
     if (!row) return undefined;
+    const units = new Map<number, string>();
     return {
       ...this.summary(row),
-      request: this.restore(String(row.request)),
-      forwardedRequest: this.restore(String(row.forwarded_request)),
+      request: this.restore(String(row.request), units),
+      forwardedRequest: this.restore(String(row.forwarded_request), units),
       ...this.decodeResponse(row, true),
     };
   }
@@ -767,10 +838,11 @@ export class Storage {
         forwarded_request, response, raw_shared, question FROM records WHERE id = ?`)
       .get(id);
     if (!row) return undefined;
+    const units = new Map<number, string>();
     return {
       ...this.summary(row),
-      request: this.restore(String(row.request)),
-      forwardedRequest: this.restore(String(row.forwarded_request)),
+      request: this.restore(String(row.request), units),
+      forwardedRequest: this.restore(String(row.forwarded_request), units),
       ...this.decodeResponse(row, false),
     };
   }
@@ -782,20 +854,21 @@ export class Storage {
     row: Row,
     includeRaw: boolean,
   ): { response: unknown; rawResponse?: string | null } {
-    if (row.response === null)
-      return includeRaw
-        ? {
-            response: null,
-            rawResponse:
-              row.raw_response == null ? null : decodeJson(row.raw_response as Uint8Array),
-          }
-        : { response: null };
-    const decoded = decodeRecordResponse({
-      response: row.response as Uint8Array,
-      rawResponse: (row.raw_response as Uint8Array | null | undefined) ?? null,
-      rawShared: Number(row.raw_shared) === 1,
-    });
-    return includeRaw ? decoded : { response: decoded.response };
+    const response =
+      row.response == null
+        ? null
+        : (JSON.parse(this.content.read(Number(row.response))) as unknown);
+    if (!includeRaw) return { response };
+    if (Number(row.raw_shared) === 1) {
+      const raw = object(response).raw;
+      if (typeof raw !== 'string')
+        throw new Error('Shared raw response requires a string response.raw');
+      return { response, rawResponse: raw };
+    }
+    return {
+      response,
+      rawResponse: row.raw_response == null ? null : this.content.read(Number(row.raw_response)),
+    };
   }
 
   /** Status only: detail caching needs the stored state without loading the record. */
@@ -845,20 +918,68 @@ export class Storage {
 
   private deleteRecordIds(ids: readonly string[]): number {
     if (!ids.length) return 0;
-    const units = new Set<number>();
-    const unitRows = this.db.prepare('SELECT unit_id FROM refs WHERE record_id = ?');
     const remove = this.db.prepare('DELETE FROM records WHERE id = ?');
     let deleted = 0;
-    for (const id of ids) {
-      for (const row of unitRows.all(id)) units.add(Number(row.unit_id));
-      deleted += Number(remove.run(id).changes);
+    for (const id of ids) deleted += Number(remove.run(id).changes);
+    if (deleted > 0) {
+      this.clearOverviewSnapshot();
+      this.collectGarbage();
     }
-    if (deleted > 0) this.clearOverviewSnapshot();
-    const cleanup = this.db.prepare(
-      'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
-    );
-    for (const unit of units) cleanup.run(unit);
     return deleted;
+  }
+
+  private collectGarbage(): void {
+    const units = this.snapshots.collect();
+    this.db
+      .prepare(
+        'DELETE FROM units WHERE id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM refs WHERE refs.unit_id=units.id)',
+      )
+      .run(JSON.stringify(units));
+    this.content.collect();
+  }
+
+  putPiPayload(key: string, body: string, at: number, budgetMs?: number): void {
+    if (!/^[a-f0-9]{16}$/.test(key) || !Number.isFinite(at))
+      throw new Error('Invalid raw payload key or time');
+    this.transaction(() => {
+      const existing = this.db.prepare('SELECT body FROM pi_payloads WHERE key=?').get(key);
+      if (existing && this.content.read(Number(existing.body)) !== body)
+        throw new Error('Raw payload key collision');
+      const content = this.content.put(body);
+      this.db
+        .prepare(`INSERT INTO pi_payloads(key,body,created_at) VALUES(?,?,?)
+        ON CONFLICT(key) DO UPDATE SET created_at=max(excluded.created_at,pi_payloads.created_at+1)`)
+        .run(key, content, at);
+    }, budgetMs);
+  }
+
+  readPiPayload(key: string): string | undefined {
+    if (!/^[a-f0-9]{16}$/.test(key)) return undefined;
+    const row = this.db.prepare('SELECT body FROM pi_payloads WHERE key=?').get(key);
+    return row ? this.content.read(Number(row.body)) : undefined;
+  }
+
+  listPiPayloads(): { key: string; at: number }[] {
+    return this.db
+      .prepare('SELECT key,created_at FROM pi_payloads ORDER BY created_at DESC,key DESC')
+      .all()
+      .map((row) => ({ key: String(row.key), at: Number(row.created_at) }));
+  }
+
+  deletePiPayloads(entries: readonly { key: string; at: number }[]): void {
+    this.transaction(() => {
+      const select = this.db.prepare('SELECT body FROM pi_payloads WHERE key=? AND created_at=?');
+      const remove = this.db.prepare('DELETE FROM pi_payloads WHERE key=? AND created_at=?');
+      const released: number[] = [];
+      for (const { key, at } of entries) {
+        const row = select.get(key, at);
+        if (row) {
+          remove.run(key, at);
+          released.push(Number(row.body));
+        }
+      }
+      this.content.release(released);
+    });
   }
 
   /** Consistent snapshot of the whole database; the target file must not exist yet. */
@@ -1338,7 +1459,9 @@ export class Storage {
           entry.offset >= batch.offset
         )
           throw new Error('Invalid pi entry offset');
-        const encoded = encodePiEntry(entry.raw);
+        const text = JSON.stringify(entry.raw);
+        if (text === undefined) throw new TypeError('Pi entry must be JSON serializable');
+        const hash = jsonHash(text);
         const fields = projectPiEntry(entry.raw);
         insert.run(
           batch.sourceId,
@@ -1348,7 +1471,7 @@ export class Storage {
           entry.type,
           entry.timestamp,
           entry.offset,
-          encoded.hash,
+          hash,
           fields.role,
           fields.model,
           fields.responseModel,
@@ -1365,7 +1488,7 @@ export class Storage {
           fields.totalTokens,
           fields.textFields,
         );
-        insertBody.run(batch.sourceId, batch.generation, entry.id, encoded.body);
+        insertBody.run(batch.sourceId, batch.generation, entry.id, this.content.put(text));
         if (
           entry.type === 'message' &&
           entry.timestamp &&
@@ -1374,7 +1497,7 @@ export class Storage {
         ) {
           const message = (entry.raw as Record<string, unknown>).message;
           const cost = snapshotPiReply(message, entry.timestamp);
-          if (cost) insertCost.run(batch.sourceId, entry.id, encoded.hash, JSON.stringify(cost));
+          if (cost) insertCost.run(batch.sourceId, entry.id, hash, JSON.stringify(cost));
         }
         previous = entry.offset;
       }
@@ -1656,10 +1779,15 @@ export class Storage {
           'UPDATE pi_generations SET checkpoint = NULL WHERE source_id = ? AND generation = ?',
         )
         .run(sourceId, generation);
+      const bodyIds = this.db
+        .prepare(`SELECT e.rowid AS row_id, b.body FROM pi_entries e LEFT JOIN pi_entry_bodies b
+        ON e.source_id=b.source_id AND e.generation=b.generation AND e.id=b.id
+        WHERE e.source_id=? AND e.generation=? LIMIT ?`)
+        .all(sourceId, generation, limit);
       this.db
-        .prepare(`DELETE FROM pi_entries WHERE rowid IN
-          (SELECT rowid FROM pi_entries WHERE source_id = ? AND generation = ? LIMIT ?)`)
-        .run(sourceId, generation, limit);
+        .prepare('DELETE FROM pi_entries WHERE rowid IN (SELECT value FROM json_each(?))')
+        .run(JSON.stringify(bodyIds.map((row) => Number(row.row_id))));
+      this.content.release(bodyIds.map((row) => Number(row.body)));
       this.db
         .prepare(`DELETE FROM pi_generations WHERE source_id = ? AND generation = ?
           AND NOT EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ?)`)
@@ -1675,9 +1803,13 @@ export class Storage {
         .get(sourceId);
       if (!source || Number(source.active_generation) === generation)
         throw new Error('Cannot discard active pi generation');
+      const bodyIds = this.db
+        .prepare('SELECT body FROM pi_entry_bodies WHERE source_id=? AND generation=?')
+        .all(sourceId, generation);
       this.db
         .prepare('DELETE FROM pi_generations WHERE source_id = ? AND generation = ?')
         .run(sourceId, generation);
+      this.content.release(bodyIds.map((row) => Number(row.body)));
     });
   }
 
@@ -1777,7 +1909,7 @@ export class Storage {
       rows.map((row) => {
         // 缺正文的条目不能静默跳过，否则残缺的历史会被当成完整历史展示。
         if (row.body == null) throw new PiEntryBodyMissingError(String(row.id));
-        const raw = decodePiEntry(row.body as Uint8Array);
+        const raw = JSON.parse(this.content.read(Number(row.body))) as unknown;
         const hash = String(row.hash);
         let cost: CostSnapshot | null = null;
         if (row.type === 'message' && row.timestamp && raw && typeof raw === 'object') {
@@ -1848,7 +1980,7 @@ export class Storage {
         const body = bodyOf.get(sourceId, Number(candidate.generation), String(candidate.id));
         // 缺正文不能跳过：跳过会让这一页变成一段被悄悄缩短的历史。
         if (!body) throw new PiEntryBodyMissingError(String(candidate.id));
-        const text = decodeJson(body.body as Uint8Array);
+        const text = this.content.read(Number(body.body));
         const size = Buffer.byteLength(text, 'utf8');
         // 单条正文超过预算也必须返回，否则游标永远无法前进。
         if (rows.length > 0 && bytes + size > maxBytes) {
@@ -2598,22 +2730,14 @@ export class Storage {
       )
         throw new Error('Pi session has requests in progress');
       this.clearOverviewSnapshot();
-      const units = this.db
-        .prepare(
-          'SELECT DISTINCT refs.unit_id FROM refs JOIN records ON records.id = refs.record_id WHERE records.session_id = ?',
-        )
-        .all(sessionId);
       this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
-      const cleanup = this.db.prepare(
-        'DELETE FROM units WHERE id = ? AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.unit_id = units.id)',
-      );
-      for (const unit of units) cleanup.run(unit.unit_id as number);
       this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
       this.db.exec('DELETE FROM session_cost_totals');
       this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
       this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
       this.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);
+      this.collectGarbage();
       return true;
     });
   }

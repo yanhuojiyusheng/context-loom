@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { Storage } from '../src/storage.ts';
+import { ContentStore } from '../src/storage-content.ts';
 import { storageSchemaVersion } from '../src/storage-schema.ts';
+import { SnapshotStore, snapshotUnits } from '../src/storage-snapshots.ts';
 import {
   createLegacyDatabase,
-  makeLegacyRecords,
   makeVersion8,
   makeVersion9,
   makeVersion10,
@@ -31,24 +33,79 @@ function fixture(fn: (storage: Storage, db: DatabaseSync) => void) {
 }
 const count = (db: DatabaseSync) => Number(db.prepare('SELECT count(*) AS n FROM units').get()?.n);
 
-// Remove the tables introduced in version 2 so the fixture has the actual legacy schema.
+// Freeze the old three-table layout, reconstructing the new content references first.
 function makeLegacy(db: DatabaseSync, version: 0 | 1 = 0) {
-  makeLegacyRecords(db, false);
-  db.exec(`
-    DROP TABLE request_cost_unavailable;
-    DROP TABLE session_cost_totals;
-    DROP TABLE pi_cost_views;
-    DROP TABLE request_costs;
-    DROP TABLE pi_costs;
-    DROP TABLE pi_roots;
-    DROP TABLE pi_entry_bodies;
-    DROP TABLE pi_entries;
-    DROP TABLE pi_generations;
-    DROP TABLE pi_sources;
-    DROP TABLE pi_hidden;
-    DROP TABLE pi_sync_state;
-    PRAGMA user_version = ${version};
-  `);
+  const content = new ContentStore(db),
+    snapshots = new SnapshotStore(db, content);
+  const records = db
+    .prepare('SELECT * FROM records')
+    .all()
+    .map((row) => {
+      const response = row.response === null ? null : content.read(Number(row.response));
+      const raw =
+        Number(row.raw_shared) === 1 && response !== null
+          ? JSON.parse(response).raw
+          : row.raw_response === null
+            ? null
+            : content.read(Number(row.raw_response));
+      return {
+        id: String(row.id),
+        session_id: row.session_id === null ? null : String(row.session_id),
+        branch_id: row.branch_id === null ? null : String(row.branch_id),
+        created_at: String(row.created_at),
+        status: String(row.status),
+        error: row.error === null ? null : String(row.error),
+        summary: String(row.summary),
+        request: snapshots.read(Number(row.request)),
+        forwarded_request: snapshots.read(Number(row.forwarded_request)),
+        response,
+        raw_response: raw === null ? null : deflateSync(raw),
+      };
+    });
+  const units = db
+    .prepare('SELECT * FROM units')
+    .all()
+    .map((row) => ({
+      id: Number(row.id),
+      scope: String(row.scope),
+      kind: String(row.kind),
+      hash: String(row.hash),
+      content: deflateSync(content.read(Number(row.content))),
+    }));
+  db.exec('PRAGMA foreign_keys=OFF');
+  for (const row of db
+    .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+    .all())
+    db.exec(`DROP TABLE "${String(row.name).replaceAll('"', '""')}"`);
+  createLegacyDatabase(db, version);
+  db.exec('DELETE FROM records');
+  const insert = db.prepare(
+    'INSERT INTO records(id,session_id,branch_id,created_at,status,error,summary,request,forwarded_request,response,raw_response) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  const unit = db.prepare('INSERT INTO units(id,scope,kind,hash,content) VALUES(?,?,?,?,?)');
+  const reference = db.prepare('INSERT INTO refs(record_id,unit_id) VALUES(?,?)');
+  for (const row of units) unit.run(row.id, row.scope, row.kind, row.hash, row.content);
+  for (const row of records) {
+    insert.run(
+      row.id,
+      row.session_id,
+      row.branch_id,
+      row.created_at,
+      row.status,
+      row.error,
+      row.summary,
+      row.request,
+      row.forwarded_request,
+      row.response,
+      row.raw_response,
+    );
+    for (const id of new Set([
+      ...snapshotUnits(row.request),
+      ...snapshotUnits(row.forwarded_request),
+    ]))
+      reference.run(row.id, id);
+  }
+  db.exec('PRAGMA foreign_keys=ON');
 }
 
 test('an automatic SQLite rollback preserves the original transaction error', () =>
@@ -183,7 +240,7 @@ test('旧版本数据库在改动前被拒绝并提示显式迁移', () => {
     const before = readFileSync(path);
     assert.throws(
       () => new Storage(path),
-      /Database schema version 0 requires an explicit offline migration to version 11/,
+      /Database schema version 0 requires an explicit offline migration to version 12/,
     );
     // 拒绝发生在建表、备份和 journal_mode 之前：原库一个字节都没变，也没有备份文件。
     assert.deepEqual(readFileSync(path), before);
@@ -435,7 +492,9 @@ test('多个进程同时创建数据库', async () => {
 test('现有版本数据库补建索引并保持其他孤立内容', () =>
   fixture((storage, db) => {
     storage.create({ id: 'a', createdAt: '1', request: { messages: ['a'] } });
-    db.exec("INSERT INTO units(scope, kind, hash, content) VALUES ('orphan', 'x', 'x', X'00')");
+    db.prepare("INSERT INTO units(scope,kind,hash,content) VALUES('orphan','x','x',?)").run(
+      new ContentStore(db).put('orphan'),
+    );
     assert.equal(storage.delete('a'), true);
     assert.equal(count(db), 1);
     db.exec('DROP INDEX refs_unit');

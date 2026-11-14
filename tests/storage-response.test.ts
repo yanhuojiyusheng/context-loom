@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { costCacheVersion } from '../src/cost.ts';
 import { Storage } from '../src/storage.ts';
-import { decodeJson } from '../src/storage-codec.ts';
+import { ContentStore } from '../src/storage-content.ts';
 
 const usage = {
   prompt_tokens: 1_000_000,
@@ -38,8 +38,8 @@ test('完成的响应保存为压缩正文，完全相同的原始流只保留�
     storage.complete('r', { status: 'complete', response, rawResponse: raw, summary: {} });
 
     const row = recordColumns(db, 'r');
-    assert.ok(row?.response instanceof Uint8Array, '正文必须以 BLOB 保存');
-    assert.equal(decodeJson(row.response as Uint8Array), JSON.stringify(response));
+    assert.ok(row && typeof row.response === 'number', '正文必须引用内容对象');
+    assert.equal(new ContentStore(db).read(Number(row.response)), JSON.stringify(response));
     assert.equal(row.raw_response, null, '共享时不再保存第二份原始流');
     assert.equal(row.raw_shared, 1);
     assert.equal(row.response_model, JSON.stringify('deepseek-flash'));
@@ -64,7 +64,7 @@ test('不同的原始流与 response.raw 各自独立保存且都能读回', () 
 
     const row = recordColumns(db, 'r');
     assert.equal(row?.raw_shared, 0);
-    assert.ok(row?.raw_response instanceof Uint8Array);
+    assert.equal(typeof row?.raw_response, 'number');
     assert.equal(storage.get('r')?.rawResponse, raw);
     assert.deepEqual(storage.get('r')?.response, response);
   } finally {
@@ -114,7 +114,9 @@ test('列表与费用路径不解析响应正文，缓存版本失效后仍能�
       INSERT INTO request_cost_unavailable (record_id, version) VALUES ('r', 'stale-version');`,
     );
     // 正文换成不可解压的字节：只有真正读取正文的路径才会失败。
-    db.exec(`UPDATE records SET response = X'00000000', raw_response = X'00000000'`);
+    db.exec(
+      `UPDATE content_objects SET body = X'00000000' WHERE id IN (SELECT response FROM records UNION SELECT raw_response FROM records)`,
+    );
 
     const item = storage.list()[0];
     assert.ok(item);
@@ -189,7 +191,9 @@ test('详情读取不解压原始流', () => {
     const response = { raw: '裁剪', model: 'deepseek-flash' };
     storage.create({ id: 'r', createdAt: '2026-11-01T01:00:00Z', request: {} });
     storage.complete('r', { status: 'complete', response, rawResponse: '完整\n', summary: {} });
-    db.exec(`UPDATE records SET raw_response = X'00000000'`);
+    db.exec(
+      `UPDATE content_objects SET body = X'00000000' WHERE id = (SELECT raw_response FROM records WHERE id='r')`,
+    );
     assert.deepEqual(storage.getDetail('r')?.response, response);
     assert.equal(storage.list().length, 1);
     // 只有需要原始流的路径才会读到这份坏数据。

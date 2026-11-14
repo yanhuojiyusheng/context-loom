@@ -212,6 +212,7 @@ test('a failed commit leaves neither projection rows nor orphan bodies', () =>
           ['pi_entries', 'source_id', 'source_id', 'CASCADE', 'CASCADE'],
           ['pi_entries', 'generation', 'generation', 'CASCADE', 'CASCADE'],
           ['pi_entries', 'id', 'id', 'CASCADE', 'CASCADE'],
+          ['content_objects', 'body', 'id', 'NO ACTION', 'NO ACTION'],
         ],
       );
     } finally {
@@ -280,7 +281,9 @@ test('costs, clone identity and the home list survive damaged compressed bodies'
     const damaged = new DatabaseSync(path);
     try {
       damaged
-        .prepare('UPDATE pi_entry_bodies SET body = ?')
+        .prepare(
+          'UPDATE content_objects SET body = ? WHERE id IN (SELECT body FROM pi_entry_bodies)',
+        )
         .run(Buffer.from('not a deflated body'));
       assert.equal(
         Number(damaged.prepare('SELECT COUNT(*) AS n FROM pi_entry_bodies').get()?.n),

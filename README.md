@@ -119,15 +119,15 @@ pi 历史思考投影的缓存按历史代次、条目数和末尾 offset 检查
 ## 存储与边界
 
 - 认证请求头仅用于转发，不落盘。消息正文与响应原文会保存：用户或工具放进正文的敏感内容也会保留。
-- 历史保存在记录目录的 `loom.sqlite` 中。schema 11 将 pi 历史摘要与 deflate 正文分开，列表、费用、克隆匹配及首页排序不再解析大段正文；请求消息与工具定义仍去重，响应 JSON 压缩保存，完全相同的原始流只保存一份。原始字段与分支保留，预览至多 1000 个字符。数据库使用 WAL + FULL，普通读事务可与写提交并行；主库与 `-wal`／`-shm` 仅本人可读写。每 1000 页自动 checkpoint，worker 空闲时每 30 秒尝试回收 WAL，关闭时再做一次有上限的尝试；不删除活跃伴随文件，长读者仍可能阻止 WAL 回收。删除记录释放的空间可复用，文件不一定缩小。
-- 旧 schema 0–10 必须显式离线升级，启动不再自动复制整库备份。`loom storage report` / `loom storage backups` 可在线查看占用；`loom storage migrate` 先预览，停服后加 `--confirm` 执行完整核验及可恢复切换。旧库作为回退文件保留，旧备份只按完整文件名单独确认删除；恢复、空间要求及回退限制见[迁移说明](docs/storage-migration.md)。[合成基准](docs/benchmarks/storage-refactor-2026-11-13.md)中数据库约减少 58%、列表 p95 快约 6.5 倍，完整详情解压会更慢，不能直接外推真实历史的收益。
+- 历史保存在记录目录的 `loom.sqlite` 中。schema 12 将请求保存为最多 16 层差分的快照，大正文分块压缩并按内容复用；消息、Pi 历史、响应与新原始请求缓存共用正文对象库。列表、费用、克隆匹配及首页排序仍只读取轻量投影。原始字段与分支保留，预览至多 1000 个字符；原始与转发版本分别保留，完全相同的原始流不重复保存。分块、清理与对比 API 见[增量存储说明](docs/storage-incremental.md)。数据库使用 WAL + FULL，普通读事务可与写提交并行；主库与 `-wal`／`-shm` 仅本人可读写。每 1000 页自动 checkpoint，worker 空闲时每 30 秒尝试回收 WAL，关闭时再做一次有上限的尝试；不删除活跃伴随文件，长读者仍可能阻止 WAL 回收。删除记录释放的空间可复用，文件不一定缩小。
+- 旧 schema 0–11 必须显式离线升级，启动不再自动复制整库备份。`loom storage report` / `loom storage backups` 可在线查看占用；`loom storage migrate` 先预览，停服后加 `--confirm` 执行完整核验及可恢复切换。旧库作为回退文件保留，旧备份只按完整文件名单独确认删除；恢复、空间要求及回退限制见[迁移说明](docs/storage-migration.md)。[增量版验收](docs/benchmarks/storage-incremental-2026-11-13.md)记录千次请求基准、609 项测试和当前 schema 11 副本的全量迁移核验；[上一版基准](docs/benchmarks/storage-refactor-2026-11-13.md)单独记录 schema 10→11 的收益。
 - 请求开始和结束分别排队写入，转发上游不等待请求写入完成；响应解析与详情分词在后台 worker 执行。队列默认最多 128 MiB（134217728 字节）及 100 条，包括正在写入的任务。通过 `LOOM_QUEUE_MAX_BYTES` 和 `LOOM_QUEUE_MAX_ITEMS` 在服务启动前分别设置字节和条数上限，须为非负十进制安全整数；设为 0 会拒绝所有写入。非法值会使服务启动失败；已运行服务须重启才应用新值。
 - 写入只对 SQLite 的 BUSY/LOCKED 重试，事务已回滚，从入队起的默认 30 秒预算包含排队、worker 等待和退避；过期的未派发写入不会再提交。最终失败或队列满时继续转发模型响应，并在页面及 `GET /api/status` 报告错误、积压和可能缺失的记录：`storage` 字段分别给出待写入、正在重试、超时放弃、永久失败、队列满拒绝的条数，另有最近一次 WAL/checkpoint 维护采样。页面按类别显示，不把尚未落盘的写入标成已保存；警告只保留在当前进程内。队列存于内存，强杀、断电或停止超时可能丢失尚未落盘的内容；未完成的记录不会视为完整响应。
-- `GET /api/requests` 列出请求，`GET /api/requests/:id` 查看，`DELETE /api/requests/:id` 手动删除。删除一条请求不会清除其他请求快照中重复出现的历史文本。`POST /api/pi/payload` 接收扩展送来的 pi 原始请求体（`{"sessionId","payload"}`，上限 32 MiB，返回内容哈希 `key`），`GET /api/pi/payload/:key` 取回其中保存的 `payload`；`key` 只接受 16 位十六进制哈希，不按任意路径读文件。
+- `GET /api/requests` 列出请求，`GET /api/requests/:id` 查看，`DELETE /api/requests/:id` 手动删除。删除一条请求不会清除其他请求快照中重复出现的历史文本。`GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded` 比较同会话两个请求的消息、工具引用和参数，不解压消息正文。`POST /api/pi/payload` 接收扩展送来的 pi 原始请求体（`{"sessionId","payload"}`，上限 32 MiB，返回内容哈希 `key`），`GET /api/pi/payload/:key` 取回其中保存的 `payload`；`key` 只接受 16 位十六进制哈希，不按任意路径读文件。
 - 没有 `x-loom-session` 头的请求（pi-goal 的完成审核跑在不加载扩展的隔离会话里）按提示词中的 `Goal id:` 归到 `audit:<goalId>` 会话，标题用提示词里的目标摘要；同一目标先后多次审核按提示词指纹（`user`／`developer` 文本的 SHA-256，跳过 pi 内 bili 注入的压缩提示、压缩结果与 ACP 引用标记，否则同一次审核会被拆成多轮）区分轮次，写进 `branch_id`：一次审核的几十上百个请求指纹一致，重新审核时目标、证据或 HEAD 变了就是新的一次。早期记录里的轮次回填时同样按指纹重算。归类依据是请求体的提示词内容，缺少目标 ID 或审核标记的请求仍按 `unassigned-<记录 ID>` 单独记录。
 - 单次请求最大 32 MiB，超限返回 413；超限请求不会消耗待认领的 pi 原始请求，后续符合条件的有效请求仍可认领。请求体须在 120 秒内读完，否则返回 408 且不转发。有效请求按原始字节转发。响应继续完整转发，但只捕获前 32 MiB，超限明确标记残缺。上游响应头无效时返回 502 并标记记录残缺；上游闲置超时为 5 分钟。
 - 目前仅支持 Chat Completions JSON/SSE，不支持 Responses、Anthropic、WebSocket 或压缩编码响应。覆盖模型请求中的内容，不捕获 pi 的本地 UI 操作或未发送给模型的日志。
-- 编辑、压缩和其他 agent 接入尚未实现。记录中保留 `request` 和 `forwardedRequest`，本阶段两者相同。
+- 模型上下文的编辑、压缩策略和其他 agent 接入尚未实现；本轮增量存储只改变磁盘表示。记录保留 `request` 和 `forwardedRequest`，可对照 pi 原始请求与代理实际转发的内容。
 
 ## 检查
 

@@ -197,7 +197,7 @@ export function createLoomServer({
       .then(() => warn(`审核请求归属失败：${errorReason(error)}`))
       .catch(() => {});
   });
-  const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'));
+  const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
@@ -875,6 +875,30 @@ export function createLoomServer({
           }),
         );
         json(res, 200, records);
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/requests/diff') {
+        const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        const before = query.get('before'),
+          after = query.get('after'),
+          version = query.get('version') ?? 'original';
+        if (
+          !before ||
+          !after ||
+          !ID.test(before) ||
+          !ID.test(after) ||
+          (version !== 'original' && version !== 'forwarded')
+        ) {
+          json(res, 400, { error: 'Invalid comparison parameters' });
+          return;
+        }
+        try {
+          const diff = await storage.compareRequests(before, after, version);
+          json(res, diff ? 200 : 404, diff ?? { error: 'Record not found' });
+        } catch (error) {
+          if ((error as Error).name !== 'RequestComparisonError') throw error;
+          json(res, 400, { error: (error as Error).message });
+        }
         return;
       }
       if (path.startsWith('/api/requests/')) {

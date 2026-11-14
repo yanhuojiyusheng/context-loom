@@ -1,0 +1,153 @@
+{
+  "schema": 12,
+  "postRestartStorageSampleAt": "2026-11-13T14:17:19.190Z",
+  "migration": {
+    "backup": "~/.context-loom/loom.sqlite.rollback-8fd4bf3f-44ae-45f1-8258-98656a098093",
+    "beforeBytes": 4636979200,
+    "afterBytes": 2985476096,
+    "verified": {
+      "sourceVersion": 11,
+      "targetVersion": 12,
+      "compared": {
+        "records": 16514,
+        "units": 44423,
+        "refs": 3175521,
+        "pi_roots": 1,
+        "pi_sources": 1571,
+        "pi_generations": 1573,
+        "pi_entries": 281981,
+        "pi_hidden": 0,
+        "pi_sync_state": 1,
+        "request_costs": 7363,
+        "pi_costs": 96052
+      },
+      "cleared": {
+        "pi_cost_views": 1571,
+        "request_cost_unavailable": 9134,
+        "session_cost_totals": 2444
+      },
+      "integrity": "ok"
+    }
+  },
+  "seconds": 561.6121180370001,
+  "tests": {
+    "passed": 609,
+    "failed": 0,
+    "seconds": 64.68636539,
+    "typecheck": true,
+    "webTypecheck": true,
+    "build": true,
+    "biome": true,
+    "diffCheck": true
+  },
+  "live": {
+    "verifiedFiles": 33,
+    "http": [
+      {
+        "path": "/api/status",
+        "status": 200,
+        "milliseconds": 28.018498000164982,
+        "bytes": 533
+      },
+      {
+        "path": "/",
+        "status": 200,
+        "milliseconds": 1.231454000389931,
+        "bytes": 2547
+      },
+      {
+        "path": "/api/home/sessions",
+        "status": 200,
+        "milliseconds": 60.20788799969523,
+        "bytes": 1266
+      },
+      {
+        "path": "/api/requests/diff",
+        "status": 200,
+        "milliseconds": 2.824373999828822,
+        "bytes": 411
+      },
+      {
+        "path": "/api/requests/diff",
+        "status": 200,
+        "milliseconds": 2.1557879999818397,
+        "bytes": 412
+      }
+    ],
+    "storage": {
+      "pending": 0,
+      "pendingBytes": 0,
+      "accepted": 0,
+      "succeeded": 0,
+      "failed": 0,
+      "timedOut": 0,
+      "dependencyFailed": 0,
+      "rejectedFull": 0,
+      "retrying": 0,
+      "maintenance": {
+        "sampledAt": "2026-11-13T14:17:19.190Z",
+        "journalMode": "wal",
+        "synchronous": 2,
+        "walBytes": 0,
+        "pageCount": 731382,
+        "pageSize": 4096,
+        "checkpoint": {
+          "busy": false,
+          "log": 0,
+          "checkpointed": 0
+        }
+      },
+      "maintenanceError": null,
+      "error": null,
+      "missing": 0
+    }
+  },
+  "spaceAfter": {
+    "bytes": {
+      "database": 2995740672,
+      "companions": 32768,
+      "backups": 18951507968,
+      "other": 4060761066
+    },
+    "total": 26008042474,
+    "backups": [
+      {
+        "name": "loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9",
+        "bytes": 6544519168,
+        "modified": "2026-11-12T12:28:53.074Z"
+      },
+      {
+        "name": "loom.sqlite.rollback-8fd4bf3f-44ae-45f1-8258-98656a098093",
+        "bytes": 4636979200,
+        "modified": "2026-11-13T14:08:07.852Z"
+      },
+      {
+        "name": "loom.sqlite.rollback-bddc9050-f392-4c61-a2e8-a3b6e1e8f9cb",
+        "bytes": 7770009600,
+        "modified": "2026-11-13T08:08:01.203Z"
+      }
+    ],
+    "skippedLinks": []
+  },
+  "legacyPayloadCache": {
+    "bytes": 4059823234,
+    "files": 202,
+    "retained": true
+  },
+  "scratchCleanup": {
+    "removedOwnedVerificationCopies": true,
+    "bytes": 7620689920,
+    "productionBackupsRemoved": false
+  },
+  "git": {
+    "committed": false,
+    "pushed": false
+  },
+  "limitations": [
+    "Offline copy and live cutover are separate; the newer stopped main database was migrated.",
+    "Live HTTP timings are single smoke observations; diff checks compare one existing record with itself for each version.",
+    "Original whole-database backups are retained; total directory bytes do not shrink by the active-database savings.",
+    "Legacy JSON cache files rotate under the existing retention policy; new cache writes share content objects.",
+    "Structured comparison API is included; a text-line comparison UI is not."
+  ]
+}

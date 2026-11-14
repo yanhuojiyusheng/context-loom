@@ -50,7 +50,7 @@ test('offline migration preserves old file, verifies contents and supports rollb
   const f = fixture();
   try {
     const result = migrateStorage(f.dir);
-    assert.equal(version(f.path), 11);
+    assert.equal(version(f.path), 12);
     assert.equal(version(result.backup), 10);
     assert.equal(result.verified.compared.records, 1);
     const storage = new Storage(f.path);
@@ -70,7 +70,7 @@ for (const oldVersion of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
     try {
       const bytes = readFileSync(f.path);
       const result = migrateStorage(f.dir);
-      assert.equal(version(f.path), 11);
+      assert.equal(version(f.path), 12);
       assert.deepEqual(readFileSync(result.backup), bytes);
       const s = new Storage(f.path);
       assert.equal(s.get('old')?.id, 'old');
@@ -96,7 +96,7 @@ for (const phase of ['prepared', 'old-renamed', 'new-renamed']) {
       );
       assert.throws(() => new Storage(f.path), /migration.*recover/i);
       recoverMigration(f.dir);
-      assert.equal(version(f.path), 11);
+      assert.equal(version(f.path), 12);
       recoverMigration(f.dir);
       assert.equal(existsSync(join(f.dir, '.loom-migration.json')), false);
     } finally {
@@ -129,7 +129,7 @@ for (const operation of ['migrate', 'rollback'] as const) {
         assert.equal(child.signal, 'SIGKILL', child.stderr);
         assert.throws(() => new Storage(f.path), /migration.*recover/i);
         recoverMigration(f.dir);
-        assert.equal(version(f.path), operation === 'migrate' ? 11 : 10);
+        assert.equal(version(f.path), operation === 'migrate' ? 12 : 10);
         recoverMigration(f.dir);
         assert.equal(existsSync(join(f.dir, '.loom-migration.json')), false);
       } finally {
@@ -175,7 +175,7 @@ test('rollback refuses new writes without deleting either database', () => {
     s.create({ id: 'new', createdAt: 'now', request: { messages: [] } });
     s.close();
     assert.throws(() => rollbackMigration(f.dir), /changed|writes/i);
-    assert.equal(version(f.path), 11);
+    assert.equal(version(f.path), 12);
     assert.equal(existsSync(result.backup), true);
     const reopened = new Storage(f.path);
     assert.equal(reopened.get('new')?.id, 'new');

@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "snapshotAt": "2026-11-13T13:32:01.744Z",
+  "sourceVersion": 11,
+  "targetVersion": 12,
+  "beforeBytes": 4636979200,
+  "afterBytes": 2983677952,
+  "copyMs": 263798.999298,
+  "verifyMs": 214999.57971700002,
+  "seconds": 485.507470362,
+  "sourceUnchanged": true,
+  "mainOpenedReadOnly": true,
+  "copied": {
+    "records": 16468,
+    "units": 44329,
+    "refs": 226422,
+    "pi_roots": 1,
+    "pi_sources": 1571,
+    "pi_generations": 1573,
+    "pi_entries": 281888,
+    "pi_hidden": 0,
+    "pi_sync_state": 1,
+    "request_costs": 7361,
+    "pi_costs": 96008
+  },
+  "cleared": {
+    "pi_cost_views": 1571,
+    "request_cost_unavailable": 9106,
+    "session_cost_totals": 2444
+  },
+  "compared": {
+    "records": 16468,
+    "units": 44329,
+    "refs": 3159654,
+    "pi_roots": 1,
+    "pi_sources": 1571,
+    "pi_generations": 1573,
+    "pi_entries": 281888,
+    "pi_hidden": 0,
+    "pi_sync_state": 1,
+    "request_costs": 7361,
+    "pi_costs": 96008
+  },
+  "integrity": "ok",
+  "limitations": [
+    "Consistent snapshot of live schema 11; later model requests are outside this offline copy.",
+    "Does not include legacy raw request cache files or predict their future retention.",
+    "Candidate must never replace the newer live database."
+  ]
+}

@@ -268,20 +268,37 @@ test('pi history thinking is re-read when the same offset holds different conten
   const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });
   await loom.ready();
   const base = await listen(loom);
+  let importedGeneration = -1;
   const sync = async () => {
-    await fetch(`${base}/api/pi/sync`, {
+    const accepted = await fetch(`${base}/api/pi/sync`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ mode: 'all' }),
     });
+    assert.equal(accepted.status, 202);
     for (let i = 0; i < 200; i++) {
       const status = (await (await fetch(`${base}/api/pi/sync`)).json()) as {
         phase?: string;
         completed?: number;
       };
-      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed) return;
+      if (status.phase !== 'scanning' && status.phase !== 'importing' && status.completed) {
+        // POST starts asynchronously; an earlier priority scan can still report completion.
+        // Wait for the rewritten file's new generation before checking thinking-cache invalidation.
+        const sources = (await (await fetch(`${base}/api/pi/sessions`)).json()) as {
+          sessionId: string;
+          activeGeneration: number;
+        }[];
+        const generation = sources.find(
+          (source) => source.sessionId === sessionId,
+        )?.activeGeneration;
+        if (generation !== undefined && generation > importedGeneration) {
+          importedGeneration = generation;
+          return;
+        }
+      }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
+    assert.fail('The requested history generation was not imported');
   };
   const send = async () => {
     const response = await fetch(

@@ -5,10 +5,10 @@ import type { DatabaseSync } from 'node:sqlite';
  * format; anything older is only reachable through the explicit offline migration, never through
  * an automatic upgrade at startup.
  */
-export const storageSchemaVersion = 11;
+export const storageSchemaVersion = 12;
 
 /** Newest legacy version the offline migration must be able to read as a source. */
-export const lastMigratableSchemaVersion = 10;
+export const lastMigratableSchemaVersion = 11;
 
 /**
  * Refusal for a database that needs the offline migration before this version can open it. The
@@ -22,30 +22,66 @@ export function legacySchemaError(version: number): Error {
 
 /**
  * Create the current schema in an empty (or already current) database. Every statement is
- * idempotent so concurrent first starts converge. `records.response` holds the deflated full
- * response JSON, `raw_shared` says `raw_response` was folded into it, and `response_model` /
+ * idempotent so concurrent first starts converge. Requests reference bounded-depth snapshots;
+ * `records.response` / `raw_response` reference immutable content objects. `raw_shared` says
+ * the raw stream is already present in response JSON, and `response_model` /
  * `response_usage` are JSON texts of the response's own `model` / `usage` values for cost
  * lookups that must not decompress the body.
  */
 export function createStorageSchema(db: DatabaseSync): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS records (
+  db.exec(`CREATE TABLE IF NOT EXISTS content_objects (
+    id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, raw_size INTEGER NOT NULL,
+    body BLOB
+  );
+  CREATE TABLE IF NOT EXISTS content_chunks (
+    id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, raw_size INTEGER NOT NULL,
+    body BLOB NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS content_parts (
+    object_id INTEGER NOT NULL REFERENCES content_objects(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL, chunk_id INTEGER NOT NULL REFERENCES content_chunks(id),
+    PRIMARY KEY(object_id, position)
+  );
+  CREATE INDEX IF NOT EXISTS content_parts_chunk ON content_parts(chunk_id);
+  CREATE TABLE IF NOT EXISTS request_snapshots (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL, raw_size INTEGER NOT NULL,
+    body INTEGER NOT NULL REFERENCES content_objects(id),
+    parent_id INTEGER REFERENCES request_snapshots(id), depth INTEGER NOT NULL,
+    UNIQUE(scope, hash)
+  );
+  CREATE INDEX IF NOT EXISTS request_snapshots_parent ON request_snapshots(parent_id);
+  CREATE INDEX IF NOT EXISTS request_snapshots_body ON request_snapshots(body);
+  CREATE INDEX IF NOT EXISTS request_snapshots_recent ON request_snapshots(scope, id DESC);
+  CREATE TABLE IF NOT EXISTS pi_payloads (
+    key TEXT PRIMARY KEY, body INTEGER NOT NULL REFERENCES content_objects(id),
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS pi_payloads_body ON pi_payloads(body);
+  CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY, session_id TEXT, branch_id TEXT, created_at TEXT NOT NULL,
     status TEXT NOT NULL, error TEXT, summary TEXT NOT NULL,
-    request TEXT NOT NULL, forwarded_request TEXT NOT NULL,
-    response BLOB, raw_response BLOB, raw_shared INTEGER NOT NULL DEFAULT 0,
+    request INTEGER NOT NULL REFERENCES request_snapshots(id),
+    forwarded_request INTEGER NOT NULL REFERENCES request_snapshots(id),
+    response INTEGER REFERENCES content_objects(id), raw_response INTEGER REFERENCES content_objects(id),
+    raw_shared INTEGER NOT NULL DEFAULT 0,
     response_model TEXT, response_usage TEXT, question TEXT
   );
   -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
   CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
   CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS records_request ON records(request);
+  CREATE INDEX IF NOT EXISTS records_forwarded ON records(forwarded_request);
+  CREATE INDEX IF NOT EXISTS records_response ON records(response);
+  CREATE INDEX IF NOT EXISTS records_raw_response ON records(raw_response);
   CREATE TABLE IF NOT EXISTS units (
     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL,
-    hash TEXT NOT NULL, content BLOB NOT NULL
+    hash TEXT NOT NULL, content INTEGER NOT NULL REFERENCES content_objects(id)
   );
+  CREATE INDEX IF NOT EXISTS units_content ON units(content);
   CREATE INDEX IF NOT EXISTS units_lookup ON units(scope, kind, hash);
   CREATE TABLE IF NOT EXISTS refs (
-    record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
-    unit_id INTEGER NOT NULL REFERENCES units(id), PRIMARY KEY(record_id, unit_id)
+    snapshot_id INTEGER NOT NULL REFERENCES request_snapshots(id) ON DELETE CASCADE,
+    unit_id INTEGER NOT NULL REFERENCES units(id), PRIMARY KEY(snapshot_id, unit_id)
   );
   CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id);
   CREATE TABLE IF NOT EXISTS pi_roots (path TEXT PRIMARY KEY, identity TEXT NOT NULL);
@@ -56,8 +92,8 @@ export function createStorageSchema(db: DatabaseSync): void {
   CREATE TABLE IF NOT EXISTS pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, checkpoint TEXT,
     PRIMARY KEY(source_id, generation));
-  -- pi_entries 只存元信息与查询投影（见 src/pi-entry-projection.ts），正文按条目压缩进
-  -- pi_entry_bodies，hash 是原 JSON 文本的 SHA-256（克隆身份与 pi_costs 快照都用它）。
+  -- pi_entries 只存元信息与查询投影（见 src/pi-entry-projection.ts）；pi_entry_bodies 持有
+  -- 正文对象 ID，hash 是原 JSON 文本的 SHA-256（克隆身份与 pi_costs 快照都用它）。
   -- 投影列不声明类型：保留值的 SQLite 存储类（integer/real/text/null），以便沿用 json_type 判定。
   CREATE TABLE IF NOT EXISTS pi_entries (source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
     parent_id TEXT, type TEXT NOT NULL, timestamp TEXT, offset INTEGER NOT NULL,
@@ -69,10 +105,12 @@ export function createStorageSchema(db: DatabaseSync): void {
   -- 正文以完整条目键指向 pi_entries：代复制（改 generation）靠 ON UPDATE CASCADE 跟随，
   -- 裁剪/丢弃代（删条目）靠 ON DELETE CASCADE 一起清掉，不留下没有元信息的正文。
   CREATE TABLE IF NOT EXISTS pi_entry_bodies (
-    source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL,
+    source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
+    body INTEGER NOT NULL REFERENCES content_objects(id),
     PRIMARY KEY(source_id, generation, id),
     FOREIGN KEY(source_id, generation, id) REFERENCES pi_entries(source_id, generation, id)
       ON DELETE CASCADE ON UPDATE CASCADE);
+  CREATE INDEX IF NOT EXISTS pi_entry_bodies_content ON pi_entry_bodies(body);
   CREATE INDEX IF NOT EXISTS pi_entries_source_timestamp ON pi_entries(source_id, generation, timestamp DESC);
   CREATE INDEX IF NOT EXISTS pi_entries_assistant_timestamp
     ON pi_entries(source_id, generation, timestamp DESC)

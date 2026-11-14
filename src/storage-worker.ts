@@ -31,6 +31,18 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
           args[2] as number | undefined,
         );
         break;
+      case 'putPiPayload':
+        result = storage.putPiPayload(...(args as Parameters<Storage['putPiPayload']>));
+        break;
+      case 'readPiPayload':
+        result = storage.readPiPayload(args[0] as string);
+        break;
+      case 'listPiPayloads':
+        result = storage.listPiPayloads();
+        break;
+      case 'deletePiPayloads':
+        result = storage.deletePiPayloads(...(args as Parameters<Storage['deletePiPayloads']>));
+        break;
       case 'idleMaintenance':
         storage.checkpoint('truncate', 0);
         result = storage.maintenance();
@@ -64,6 +76,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
         break;
       case 'previousRecordId':
         result = storage.previousRecordId(args[0] as string);
+        break;
+      case 'compareRequests':
+        result = storage.compareRequests(...(args as Parameters<Storage['compareRequests']>));
         break;
       case 'get':
         result = storage.get(args[0] as string);

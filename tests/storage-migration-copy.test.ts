@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { decodeJson } from '../src/storage-codec.ts';
+import { ContentStore } from '../src/storage-content.ts';
 import {
   type MigrationCopyReport,
   migrateStorageCopy,
@@ -54,8 +54,14 @@ function createSchema10(path: string): void {
       'complete',
       null,
       '{"title":"共享","unknown":true}',
-      '{"model":"m","messages":[{"role":"user","content":"hi"}]}',
-      '{"model":"m","messages":[{"role":"user","content":"forwarded"}]}',
+      JSON.stringify([
+        ['model', 'value', 'm'],
+        ['messages', 'refs', [1]],
+      ]),
+      JSON.stringify([
+        ['model', 'value', 'forwarded-m'],
+        ['messages', 'refs', [1]],
+      ]),
       sharedText,
       deflateSync('data: {"delta":1}\n\ndata: [DONE]\n\n'),
       null,
@@ -69,8 +75,8 @@ function createSchema10(path: string): void {
       'complete',
       null,
       '{}',
-      '[]',
-      '[]',
+      JSON.stringify([['messages', 'refs', [7, 1]]]),
+      JSON.stringify([['messages', 'refs', [7, 1]]]),
       splitText,
       deflateSync('data: {"delta":"full"}\n\ndata: [DONE]\n\n'),
       '{"turn":2}',
@@ -107,7 +113,7 @@ function createSchema10(path: string): void {
       'INSERT INTO units (id, scope, kind, hash, content) VALUES (?, ?, ?, ?, ?)',
     );
     insertUnit.run(1, 'session-a', 'request', 'h1', deflateSync('{"k":1}'));
-    insertUnit.run(7, 'global', 'tool', 'h2', new Uint8Array([0, 1, 2, 255]));
+    insertUnit.run(7, 'global', 'tool', 'h2', deflateSync('["valid",7]'));
     // 非对象响应：数组 JSON 没有 model/usage，投影必须是 NULL 而不是缺省值。
     insertRecord.run(
       'array',
@@ -359,14 +365,14 @@ const expectedCopied: MigrationCopyReport['copied'] = {
   pi_costs: 1,
 };
 
-test('schema 10 全库复制到 schema 11，逐表行数与来源一致', () => {
+test('schema 10 全库复制到 schema 12，逻辑内容与来源一致', () => {
   const fixture = temporary('full');
   try {
     createSchema10(fixture.source);
     const report = migrateStorageCopy(fixture.source, fixture.target);
     assert.deepEqual(report.copied, expectedCopied);
     assert.equal(report.sourceVersion, 10);
-    assert.equal(report.targetVersion, 11);
+    assert.equal(report.targetVersion, 12);
     // 派生缓存不复制，行数作为「需要重算」的证据报告出来。
     assert.deepEqual(report.cleared, {
       pi_cost_views: 1,
@@ -376,7 +382,7 @@ test('schema 10 全库复制到 schema 11，逐表行数与来源一致', () => 
 
     const target = new DatabaseSync(fixture.target, { readOnly: true });
     try {
-      assert.equal(target.prepare('PRAGMA user_version').get()?.user_version, 11);
+      assert.equal(target.prepare('PRAGMA user_version').get()?.user_version, 12);
       for (const table of [
         'pi_cost_views',
         'request_cost_unavailable',
@@ -402,7 +408,7 @@ test('schema 10 全库复制到 schema 11，逐表行数与来源一致', () => 
       assert.equal(record.response_model, '"shared-model"');
       assert.equal(record.response_usage, '{"prompt_tokens":3,"completion_tokens":4}');
       assert.equal(
-        decodeJson(record.response as Uint8Array),
+        new ContentStore(target).read(Number(record.response)),
         '{ "zzz" : 3,\n  "raw" : "data: {\\"delta\\":1}\\n\\ndata: [DONE]\\n\\n",\n  "model" : "shared-model",\n  "usage" : {"prompt_tokens":3,"completion_tokens":4} }',
         'the response text is not re-serialized, so whitespace and field order survive',
       );
@@ -413,7 +419,7 @@ test('schema 10 全库复制到 schema 11，逐表行数与来源一致', () => 
         )
         .get('src', 2, 'long') as Record<string, unknown>;
       assert.equal(
-        decodeJson(body.body as Uint8Array).includes('😀'.repeat(1200)),
+        new ContentStore(target).read(Number(body.body)).includes('😀'.repeat(1200)),
         true,
         'entry bodies keep the original JSON text',
       );
@@ -513,16 +519,16 @@ test('已有目标文件时拒绝覆盖并保留原内容', () => {
   }
 });
 
-test('源库必须是 schema 10：新版本、旧版本和陌生表都被拒绝', () => {
+test('源库仅支持 schema10/11：更高、过旧版本和陌生表都被拒绝', () => {
   const fixture = temporary('source-version');
   try {
     createSchema10(fixture.source);
     const db = new DatabaseSync(fixture.source);
-    db.exec('PRAGMA user_version = 11');
+    db.exec('PRAGMA user_version = 12');
     db.close();
     assert.throws(
       () => migrateStorageCopy(fixture.source, fixture.target),
-      /Unsupported migration source schema version 11/,
+      /Unsupported migration source schema version 12/,
     );
     assert.equal(readdirSync(fixture.dir).includes('new.sqlite'), false);
 
@@ -578,25 +584,23 @@ test('损坏的响应正文让迁移失败，且不留下目标文件', () => {
   }
 });
 
-test('未完成记录的原始流同样被校验：复制通过但验证报损坏', () => {
-  const fixture = temporary('null-response-corrupt');
+test('未完成记录的损坏原始流在复制时即被拒绝', () => {
+  const f = temporary('null-response-corrupt');
   try {
-    createSchema10(fixture.source);
-    const db = new DatabaseSync(fixture.source);
-    // migrateRecordRow 对 response IS NULL 直接透传 raw_response，不做解压校验；验证器必须覆盖。
-    db.prepare('UPDATE records SET raw_response = ? WHERE id = ?').run(
+    createSchema10(f.source);
+    const db = new DatabaseSync(f.source);
+    db.prepare('UPDATE records SET raw_response=? WHERE id=?').run(
       new Uint8Array([9, 9, 9, 9]),
       'pending',
     );
     db.close();
-    const report = migrateStorageCopy(fixture.source, fixture.target);
-    assert.equal(report.copied.records, 5);
     assert.throws(
-      () => verifyStorageCopy(fixture.source, fixture.target),
-      /records id=pending raw_response \(source\) is not valid deflate data/,
+      () => migrateStorageCopy(f.source, f.target),
+      /records id=pending: raw_response is not valid deflate/,
     );
+    assert.equal(readdirSync(f.dir).includes('new.sqlite'), false);
   } finally {
-    cleanup(fixture);
+    cleanup(f);
   }
 });
 
@@ -607,7 +611,7 @@ test('完整迁移通过验证：响应原文、原始流、pi 原文/投影、�
     assert.deepEqual(verification.compared, expectedCopied);
     assert.equal(verification.integrity, 'ok');
     assert.equal(verification.sourceVersion, 10);
-    assert.equal(verification.targetVersion, 11);
+    assert.equal(verification.targetVersion, 12);
     assert.deepEqual(verification.cleared, {
       pi_cost_views: 1,
       request_cost_unavailable: 1,
@@ -646,7 +650,7 @@ test('含 NUL 的 Windows 输出按 Unicode 字符保留摘要，并严格校验
           .get(raw.id);
         assert.equal(row?.first_text, expected);
         assert.equal(row?.preview, expected);
-        assert.equal(decodeJson(row?.body as Uint8Array), JSON.stringify(raw));
+        assert.equal(new ContentStore(target).read(Number(row?.body)), JSON.stringify(raw));
       }
       // 不得把这次修复做成跳过校验：NUL 后的摘要被截掉仍须报错。
       target.prepare("UPDATE pi_entries SET preview = 'Windows' WHERE id = 'u1'").run();
@@ -718,7 +722,7 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
       (db: DatabaseSync) =>
         db
           .prepare('UPDATE records SET response = ? WHERE id = ?')
-          .run(deflateSync('{"model":"shared-model"}'), 'shared'),
+          .run(new ContentStore(db).put('{"model":"shared-model"}'), 'shared'),
       /records id=shared: response text differs/,
     ],
     [
@@ -727,7 +731,7 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
         db
           .prepare('UPDATE records SET raw_response = NULL, raw_shared = 0 WHERE id = ?')
           .run('split'),
-      /records id=split: raw_response text differs/,
+      /records id=split: raw_response.*(differs|missing)/,
     ],
     [
       'wrong share flag',
@@ -748,7 +752,7 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
           .prepare(
             'UPDATE pi_entry_bodies SET body = ? WHERE source_id = ? AND generation = ? AND id = ?',
           )
-          .run(deflateSync('{"id":"a1"}'), 'src', 0, 'a1'),
+          .run(new ContentStore(db).put('{"id":"a1"}'), 'src', 0, 'a1'),
       /pi_entries src\/0\/a1 body does not inflate to the source raw text/,
     ],
     [
@@ -800,7 +804,9 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
     [
       'unit bytes',
       (db: DatabaseSync) =>
-        db.prepare('UPDATE units SET content = ? WHERE id = ?').run(new Uint8Array([0]), 7),
+        db
+          .prepare('UPDATE units SET content = ? WHERE id = ?')
+          .run(new ContentStore(db).put('null'), 7),
       /units id=7: content differs/,
     ],
     [
@@ -876,36 +882,35 @@ function verifyTamper(
 }
 
 test('校验支持有空洞的 rowid，并拒绝行数相同的引用替换', () => {
-  const fixture = temporary('refs-order');
+  const f = temporary('refs-order');
   try {
-    createSchema10(fixture.source);
-    const source = new DatabaseSync(fixture.source);
-    source.exec("DELETE FROM refs WHERE record_id = 'split' AND unit_id = 7");
-    source.exec("INSERT INTO refs (rowid, record_id, unit_id) VALUES (99, 'shared', 7)");
+    createSchema10(f.source);
+    const source = new DatabaseSync(f.source);
+    source.exec("UPDATE refs SET rowid=99 WHERE record_id='split' AND unit_id=7");
     source.close();
-    migrateStorageCopy(fixture.source, fixture.target);
-    verifyStorageCopy(fixture.source, fixture.target);
-    const target = new DatabaseSync(fixture.target);
-    target.exec("UPDATE refs SET record_id = 'array' WHERE rowid = (SELECT MAX(rowid) FROM refs)");
+    migrateStorageCopy(f.source, f.target);
+    verifyStorageCopy(f.source, f.target);
+    const target = new DatabaseSync(f.target);
+    const id = Number(
+      target.prepare("SELECT request FROM records WHERE id='shared'").get()?.request,
+    );
+    target.prepare('UPDATE refs SET unit_id=7 WHERE snapshot_id=? AND unit_id=1').run(id);
     target.close();
-    assert.throws(() => verifyStorageCopy(fixture.source, fixture.target), /refs.*differs/);
+    assert.throws(() => verifyStorageCopy(f.source, f.target), /refs differ/);
   } finally {
-    cleanup(fixture);
+    cleanup(f);
   }
 });
 
-test('验证器检查引用与行数，缺少或多出的行都报错', () => {
-  const fixture = copyFixture('counts');
+test('验证器检查增量引用，缺少引用即报错', () => {
+  const f = copyFixture('counts');
   try {
-    const db = new DatabaseSync(fixture.target);
-    db.prepare('DELETE FROM refs WHERE record_id = ? AND unit_id = ?').run('split', 7);
+    const db = new DatabaseSync(f.target);
+    db.exec('DELETE FROM refs WHERE unit_id=7');
     db.close();
-    assert.throws(
-      () => verifyStorageCopy(fixture.source, fixture.target),
-      /Table refs has 2 row\(s\) in the target but 3 in the source/,
-    );
+    assert.throws(() => verifyStorageCopy(f.source, f.target), /refs differ/);
   } finally {
-    cleanup(fixture);
+    cleanup(f);
   }
 });
 
@@ -913,11 +918,11 @@ test('验证器拒绝版本不对的源或目标', () => {
   const fixture = copyFixture('verify-version');
   try {
     const source = new DatabaseSync(fixture.source);
-    source.exec('PRAGMA user_version = 11');
+    source.exec('PRAGMA user_version = 12');
     source.close();
     assert.throws(
       () => verifyStorageCopy(fixture.source, fixture.target),
-      /Migration source is schema version 11, expected 10/,
+      /Unsupported migration source schema version 12/,
     );
     const back = new DatabaseSync(fixture.source);
     back.exec('PRAGMA user_version = 10');
@@ -927,7 +932,7 @@ test('验证器拒绝版本不对的源或目标', () => {
     target.close();
     assert.throws(
       () => verifyStorageCopy(fixture.source, fixture.target),
-      /Migration target is schema version 10, expected 11/,
+      /Migration target is schema version 10, expected 12/,
     );
   } finally {
     cleanup(fixture);

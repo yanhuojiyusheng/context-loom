@@ -109,7 +109,7 @@ export class AsyncStorage {
       if (
         remaining !== undefined &&
         remaining <= 0 &&
-        (job.method === 'create' || job.method === 'complete')
+        (job.method === 'create' || job.method === 'complete' || job.method === 'putPiPayload')
       )
         throw new StorageDeadlineError();
       const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
@@ -149,6 +149,18 @@ export class AsyncStorage {
   }
   complete(id: string, completion: Completion, budgetMs?: number): Promise<void> {
     return this.call('complete', [id, completion], 'live', budgetMs);
+  }
+  putPiPayload(key: string, body: string, at: number): Promise<void> {
+    return this.call('putPiPayload', [key, body, at], 'live', 30_000);
+  }
+  readPiPayload(key: string): Promise<string | undefined> {
+    return this.call('readPiPayload', [key], 'interactive');
+  }
+  listPiPayloads(): Promise<ReturnType<Storage['listPiPayloads']>> {
+    return this.call('listPiPayloads', []);
+  }
+  deletePiPayloads(...args: Parameters<Storage['deletePiPayloads']>): Promise<void> {
+    return this.call('deletePiPayloads', args);
   }
   get maintenanceState(): StorageMaintenance | null {
     return this.lastMaintenance;
@@ -207,6 +219,11 @@ export class AsyncStorage {
   }
   previousRecordId(id: string): Promise<string | undefined> {
     return this.call('previousRecordId', [id], 'interactive');
+  }
+  compareRequests(
+    ...args: Parameters<Storage['compareRequests']>
+  ): Promise<ReturnType<Storage['compareRequests']>> {
+    return this.call('compareRequests', args, 'interactive');
   }
   get(id: string): Promise<ReturnType<Storage['get']>> {
     return this.call('get', [id], 'interactive');

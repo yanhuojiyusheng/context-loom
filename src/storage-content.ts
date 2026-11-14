@@ -1,0 +1,156 @@
+import { createHash } from 'node:crypto';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { deflateSync, inflateSync } from 'node:zlib';
+
+const inlineLimit = 8 * 1024;
+const minChunk = 2 * 1024;
+const maxChunk = 32 * 1024;
+const boundaryMask = 8191;
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+// A deterministic gear hash forgets a changed prefix as it advances into unchanged bytes.
+const gear = Uint32Array.from({ length: 256 }, (_, i) => {
+  let n = (i + 1) * 0x9e3779b1;
+  n = Math.imul(n ^ (n >>> 16), 0x85ebca6b);
+  return (n ^ (n >>> 13)) >>> 0;
+});
+
+function* chunks(bytes: Buffer): Generator<Buffer> {
+  let start = 0;
+  let hash = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    hash = ((hash << 1) + (gear[bytes[i] ?? 0] ?? 0)) >>> 0;
+    const size = i + 1 - start;
+    if (size >= minChunk && ((hash & boundaryMask) === 0 || size >= maxChunk)) {
+      yield bytes.subarray(start, i + 1);
+      start = i + 1;
+      hash = 0;
+    }
+  }
+  if (start < bytes.length) yield bytes.subarray(start);
+}
+
+/** Immutable, lossless UTF-8 objects. Mutations belong to the caller's SQLite transaction. */
+export class ContentStore {
+  private readonly objectByHash: StatementSync;
+  private readonly objectById: StatementSync;
+  private readonly insertObject: StatementSync;
+  private readonly chunkByHash: StatementSync;
+  private readonly insertChunk: StatementSync;
+  private readonly insertPart: StatementSync;
+  private readonly parts: StatementSync;
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+    this.objectByHash = db.prepare('SELECT id, raw_size FROM content_objects WHERE hash=?');
+    this.objectById = db.prepare('SELECT hash, raw_size, body FROM content_objects WHERE id=?');
+    this.insertObject = db.prepare('INSERT INTO content_objects(hash,raw_size,body) VALUES(?,?,?)');
+    this.chunkByHash = db.prepare('SELECT id,raw_size FROM content_chunks WHERE hash=?');
+    this.insertChunk = db.prepare('INSERT INTO content_chunks(hash,raw_size,body) VALUES(?,?,?)');
+    this.insertPart = db.prepare(
+      'INSERT INTO content_parts(object_id,position,chunk_id) VALUES(?,?,?)',
+    );
+    this.parts = db.prepare(`SELECT p.position,c.hash,c.raw_size,c.body FROM content_parts p
+      JOIN content_chunks c ON c.id=p.chunk_id WHERE p.object_id=? ORDER BY p.position`);
+  }
+
+  put(text: string): number {
+    const bytes = Buffer.from(text, 'utf8');
+    const hash = digest(bytes);
+    const existing = this.objectByHash.get(hash);
+    if (existing) {
+      if (Number(existing.raw_size) !== bytes.length || this.read(Number(existing.id)) !== text)
+        throw new Error(`Content hash collision or corrupt object ${existing.id}`);
+      return Number(existing.id);
+    }
+    const inline = bytes.length < inlineLimit;
+    const id = Number(
+      this.insertObject.run(hash, bytes.length, inline ? deflateSync(bytes) : null).lastInsertRowid,
+    );
+    if (!inline) {
+      let position = 0;
+      for (const chunk of chunks(bytes)) {
+        const chunkHash = digest(chunk);
+        const saved = this.chunkByHash.get(chunkHash);
+        if (saved && Number(saved.raw_size) !== chunk.length)
+          throw new Error(`Content chunk hash collision ${chunkHash}`);
+        const chunkId = saved
+          ? Number(saved.id)
+          : Number(
+              this.insertChunk.run(chunkHash, chunk.length, deflateSync(chunk)).lastInsertRowid,
+            );
+        this.insertPart.run(id, position++, chunkId);
+      }
+    }
+    return id;
+  }
+
+  read(id: number): string {
+    const row = this.objectById.get(id);
+    if (!row) throw new Error(`Missing content object ${id}`);
+    let bytes: Buffer;
+    if (row.body instanceof Uint8Array) bytes = inflateSync(row.body);
+    else {
+      const parts = this.parts.all(id);
+      const buffers: Buffer[] = [];
+      for (const [position, part] of parts.entries()) {
+        if (Number(part.position) !== position || !(part.body instanceof Uint8Array))
+          throw new Error(`Missing or corrupt content part ${id}/${position}`);
+        const chunk = inflateSync(part.body);
+        if (chunk.length !== Number(part.raw_size) || digest(chunk) !== part.hash)
+          throw new Error(`Corrupt content chunk ${id}/${position}: size or hash differs`);
+        buffers.push(chunk);
+      }
+      bytes = Buffer.concat(buffers);
+    }
+    if (bytes.length !== Number(row.raw_size) || digest(bytes) !== row.hash)
+      throw new Error(`Corrupt content object ${id}: size or hash differs`);
+    return bytes.toString('utf8');
+  }
+
+  /** Match an already hashed message without inflating every unchanged message on every call. */
+  matches(id: number, hash: string): boolean {
+    return this.objectById.get(id)?.hash === hash;
+  }
+
+  /** Check only objects touched by a bounded prune, without scanning all history. */
+  release(ids: readonly number[]): void {
+    const remove = this.db.prepare(`DELETE FROM content_objects WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM units WHERE content=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE response=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=content_objects.id)`);
+    const parts = this.db.prepare('SELECT chunk_id FROM content_parts WHERE object_id=?');
+    const chunk = this.db.prepare(
+      'DELETE FROM content_chunks WHERE id=? AND NOT EXISTS(SELECT 1 FROM content_parts WHERE chunk_id=content_chunks.id)',
+    );
+    for (const id of new Set(ids)) {
+      const rows = parts.all(id);
+      if (Number(remove.run(id).changes) > 0)
+        for (const row of rows) chunk.run(Number(row.chunk_id));
+    }
+  }
+
+  /** Foreign keys and indexed roots keep chunks alive until their last owning object is gone. */
+  collect(limit = -1): void {
+    this.db
+      .prepare(`DELETE FROM content_objects WHERE id IN (
+      SELECT o.id FROM content_objects o
+      WHERE NOT EXISTS(SELECT 1 FROM units WHERE content=o.id)
+        AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=o.id)
+        AND NOT EXISTS(SELECT 1 FROM records WHERE response=o.id)
+        AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=o.id)
+        AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=o.id)
+        AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=o.id) LIMIT ?
+    )`)
+      .run(limit);
+    this.db
+      .prepare(`DELETE FROM content_chunks WHERE id IN (
+      SELECT c.id FROM content_chunks c
+      WHERE NOT EXISTS(SELECT 1 FROM content_parts WHERE chunk_id=c.id) LIMIT ?
+    )`)
+      .run(limit);
+  }
+}

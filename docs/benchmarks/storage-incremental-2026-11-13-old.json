@@ -1,0 +1,71 @@
+{
+  "implementation": {
+    "module": "<repo>/src/storage.ts",
+    "schema": 11,
+    "node": "v24.20.0",
+    "incremental": false
+  },
+  "config": {
+    "requests": 1000,
+    "editedTextBytes": 65536,
+    "imageBase64Bytes": 131072,
+    "rootEditEvery": 32,
+    "recentPayloads": 200
+  },
+  "inputHash": "44be440f54ce5d1a7d28c4a5dc531fbe8b15c68f336cc1c9ccd10e67a1e26e1b",
+  "rawInputBytes": 986208720,
+  "counts": {
+    "records": 1000,
+    "units": 1033,
+    "refs": 502500,
+    "pi_entries": 2002
+  },
+  "content": null,
+  "bytes": {
+    "database": 44056576,
+    "cacheFiles": 147950600,
+    "total": 192039944,
+    "sampledPeakFootprint": 201654566
+  },
+  "milliseconds": {
+    "createAndComplete": {
+      "count": 1000,
+      "p50": 44.0294959999992,
+      "p95": 84.04300099999818,
+      "max": 123.19830400000501
+    },
+    "rawPayloadPut": {
+      "count": 1000,
+      "p50": 4.0299249999989115,
+      "p95": 22.877682999998797,
+      "max": 32.18041600000288
+    },
+    "randomGet": {
+      "count": 24,
+      "p50": 16.083341999998083,
+      "p95": 40.81013100000564,
+      "max": 42.76485400000092
+    },
+    "comparison": {
+      "count": 30,
+      "p50": 40.37901899999997,
+      "p95": 74.37184500000149,
+      "max": 74.79676699999982
+    },
+    "piBatch": {
+      "count": 2,
+      "p50": 49.62965200000326,
+      "p95": 71.42969599999924,
+      "max": 71.42969599999924
+    }
+  },
+  "comparisonStrategy": "two full request reads and equality, no text diff",
+  "maxRSSBytes": 329097216,
+  "maxRSSOrigin": "proc-self-VmHWM",
+  "limitations": [
+    "Deterministic synthetic workload; not a prediction for existing history.",
+    "Old cache uses its original file backend; new cache uses synchronous adapters to the same storage implementation, not HTTP/worker scheduling.",
+    "Comparison baseline only loads two requests and checks equality; it does not compute a line diff.",
+    "Filesystem cache is warm; peak RSS includes input generation; timings are machine-specific."
+  ]
+}

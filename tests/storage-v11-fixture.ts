@@ -1,0 +1,109 @@
+// Exact schema11 DDL frozen from ba9c48b, independent of the current schema.
+import type { DatabaseSync } from 'node:sqlite';
+
+/**
+ * On-disk schema version of the storage database. `src/storage.ts` creates new databases in this
+ * format; anything older is only reachable through the explicit offline migration, never through
+ * an automatic upgrade at startup.
+ */
+export const storageSchemaVersion = 11;
+
+/** Newest legacy version the offline migration must be able to read as a source. */
+export const lastMigratableSchemaVersion = 10;
+
+/**
+ * Refusal for a database that needs the offline migration before this version can open it. The
+ * legacy database is left untouched: no table is upgraded and no snapshot is taken.
+ */
+export function legacySchemaError(version: number): Error {
+  return new Error(
+    `Database schema version ${version} requires an explicit offline migration to version ${storageSchemaVersion}: stop the service and migrate the database offline; automatic upgrade is no longer performed`,
+  );
+}
+
+/**
+ * Create the current schema in an empty (or already current) database. Every statement is
+ * idempotent so concurrent first starts converge. `records.response` holds the deflated full
+ * response JSON, `raw_shared` says `raw_response` was folded into it, and `response_model` /
+ * `response_usage` are JSON texts of the response's own `model` / `usage` values for cost
+ * lookups that must not decompress the body.
+ */
+export function createSchema11(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS records (
+    id TEXT PRIMARY KEY, session_id TEXT, branch_id TEXT, created_at TEXT NOT NULL,
+    status TEXT NOT NULL, error TEXT, summary TEXT NOT NULL,
+    request TEXT NOT NULL, forwarded_request TEXT NOT NULL,
+    response BLOB, raw_response BLOB, raw_shared INTEGER NOT NULL DEFAULT 0,
+    response_model TEXT, response_usage TEXT, question TEXT
+  );
+  -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
+  CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
+  CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS units (
+    id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL,
+    hash TEXT NOT NULL, content BLOB NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS units_lookup ON units(scope, kind, hash);
+  CREATE TABLE IF NOT EXISTS refs (
+    record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    unit_id INTEGER NOT NULL REFERENCES units(id), PRIMARY KEY(record_id, unit_id)
+  );
+  CREATE INDEX IF NOT EXISTS refs_unit ON refs(unit_id);
+  CREATE TABLE IF NOT EXISTS pi_roots (path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS pi_sources (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+    path TEXT NOT NULL, root TEXT NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL,
+    active_generation INTEGER NOT NULL DEFAULT 0);
+  CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path);
+  CREATE TABLE IF NOT EXISTS pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, checkpoint TEXT,
+    PRIMARY KEY(source_id, generation));
+  -- pi_entries 只存元信息与查询投影（见 src/pi-entry-projection.ts），正文按条目压缩进
+  -- pi_entry_bodies，hash 是原 JSON 文本的 SHA-256（克隆身份与 pi_costs 快照都用它）。
+  -- 投影列不声明类型：保留值的 SQLite 存储类（integer/real/text/null），以便沿用 json_type 判定。
+  CREATE TABLE IF NOT EXISTS pi_entries (source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
+    parent_id TEXT, type TEXT NOT NULL, timestamp TEXT, offset INTEGER NOT NULL,
+    hash TEXT NOT NULL, role, model, response_model, response_id, name, first_text, preview,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+    has_cache_write_1h INTEGER NOT NULL DEFAULT 0, total_tokens, text_fields INTEGER NOT NULL,
+    PRIMARY KEY(source_id, generation, id), UNIQUE(source_id, generation, offset),
+    FOREIGN KEY(source_id, generation) REFERENCES pi_generations(source_id, generation) ON DELETE CASCADE);
+  -- 正文以完整条目键指向 pi_entries：代复制（改 generation）靠 ON UPDATE CASCADE 跟随，
+  -- 裁剪/丢弃代（删条目）靠 ON DELETE CASCADE 一起清掉，不留下没有元信息的正文。
+  CREATE TABLE IF NOT EXISTS pi_entry_bodies (
+    source_id TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL,
+    PRIMARY KEY(source_id, generation, id),
+    FOREIGN KEY(source_id, generation, id) REFERENCES pi_entries(source_id, generation, id)
+      ON DELETE CASCADE ON UPDATE CASCADE);
+  CREATE INDEX IF NOT EXISTS pi_entries_source_timestamp ON pi_entries(source_id, generation, timestamp DESC);
+  CREATE INDEX IF NOT EXISTS pi_entries_assistant_timestamp
+    ON pi_entries(source_id, generation, timestamp DESC)
+    WHERE type = 'message' AND role = 'assistant';
+  CREATE TABLE IF NOT EXISTS pi_hidden (session_id TEXT PRIMARY KEY, source_id TEXT, generation INTEGER,
+    baseline_offset INTEGER, baseline_identity TEXT, baseline_hash TEXT);
+  CREATE TABLE IF NOT EXISTS pi_sync_state (id INTEGER PRIMARY KEY CHECK(id = 1), phase TEXT NOT NULL,
+    completed INTEGER NOT NULL, failed INTEGER NOT NULL, error TEXT,
+    failures TEXT NOT NULL DEFAULT '[]');
+  CREATE TABLE IF NOT EXISTS request_costs (
+    record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    snapshot TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pi_costs (
+    source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
+    entry_id TEXT NOT NULL, content_hash TEXT NOT NULL, snapshot TEXT NOT NULL,
+    PRIMARY KEY(source_id, entry_id, content_hash)
+  );
+  CREATE TABLE IF NOT EXISTS pi_cost_views (
+    source_id TEXT PRIMARY KEY REFERENCES pi_sources(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL, offset INTEGER NOT NULL, version TEXT NOT NULL, records TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS request_cost_unavailable (
+    record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    version TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS session_cost_totals (
+    scope TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, summary TEXT NOT NULL,
+    -- revision 记下算这笔总额时的输入；排序时对不上就当作未知，不用过期金额。
+    revision TEXT NOT NULL DEFAULT ''
+  );`);
+  db.exec(`PRAGMA user_version = ${storageSchemaVersion}`);
+}
