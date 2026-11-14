@@ -49,6 +49,54 @@ test('a previously unavailable 2027 DeepSeek cost is recomputed after the calend
   }
 });
 
+test('old unavailable DeepSeek costs are recalculated from actual model projections without rewriting requests', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({
+      id: 'opendesign',
+      sessionId: 's',
+      createdAt: '2026-11-14T11:48:34.553Z',
+      request: { model: 'group/submit', messages: [{ role: 'user', content: 'hello' }] },
+    });
+    storage.complete('opendesign', {
+      status: 'complete',
+      response: {
+        model: 'opendesign/deepseek-v4.1-flash',
+        usage: {
+          prompt_tokens: 203530,
+          completion_tokens: 2454,
+          prompt_tokens_details: { cached_tokens: 201856 },
+        },
+      },
+      rawResponse: 'original upstream response',
+    });
+    const before = storage.get('opendesign');
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const oldVersion = costCacheVersion.replace(':deepseek-cache-write-v1', '');
+    assert.notEqual(oldVersion, costCacheVersion);
+    db.prepare('INSERT INTO request_cost_unavailable(record_id,version) VALUES (?,?)').run(
+      'opendesign',
+      oldVersion,
+    );
+    const rows = storage.list(['s']);
+    const cost = rows[0]?.summary.cost as { amount: number } | undefined;
+    assert.ok(cost);
+    assert.ok(Math.abs(cost.amount - 0.002329068) < 1e-12);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM request_costs').get()?.n, 0);
+    const totals = storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.covered, 0),
+      1,
+    );
+    assert.ok(Math.abs(totals.reduce((sum, item) => sum + item.amount, 0) - 0.002329068) < 1e-12);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM request_costs').get()?.n, 1);
+    assert.deepEqual(storage.get('opendesign'), before);
+    assert.deepEqual(storage.lastSessionCostTotals(), totals);
+  } finally {
+    storage.close();
+  }
+});
+
 test('home sorting can use an assistant-only index for history timestamps', () => {
   const storage = new Storage(':memory:');
   try {

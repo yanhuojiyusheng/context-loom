@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -223,7 +223,7 @@ export function snapshotPiReply(message: unknown, timestamp: string): CostSnapsh
   });
 }
 
-// OpenAI prompt_tokens includes cache hits and writes; both must be explicitly reported.
+// OpenAI prompt_tokens includes cache hits and writes; required counts must be reported.
 export function snapshotCapturedReply(
   model: unknown,
   usageValue: unknown,
@@ -240,8 +240,13 @@ export function snapshotCapturedReply(
     usage.prompt_cache_hit_tokens ??
     usage.cached_read_tokens ??
     usage.cached_tokens;
+  // DeepSeek bills cache hits, cache misses and output; no separate cache-write counter is needed.
+  // https://api-docs.deepseek.com/quick_start/pricing
   const cacheWrite =
-    details.cache_write_tokens ?? usage.cache_creation_input_tokens ?? usage.cache_write_tokens;
+    details.cache_write_tokens ??
+    usage.cache_creation_input_tokens ??
+    usage.cache_write_tokens ??
+    (officialPrice(model)?.provider === 'deepseek' ? 0 : undefined);
   const values = [prompt, output, cacheRead, cacheWrite];
   if (
     !values.every((value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)

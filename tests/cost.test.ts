@@ -165,7 +165,58 @@ test('captured replies read cached_tokens when cache write was explicitly report
   assert.equal(viaAlias?.amount, 0.1824);
 });
 
-test('captured replies keep cache fields unknown when the protocol omits them', () => {
+test('DeepSeek captured replies price known usage without a separate cache-write counter', () => {
+  const timestamp = '2026-11-14T11:48:34.553Z';
+  const usage = {
+    prompt_tokens: 203530,
+    completion_tokens: 2454,
+    prompt_tokens_details: { cached_read_tokens: 201856, cached_tokens: 201856 },
+  };
+  for (const model of [
+    'opendesign/deepseek-v4.1-flash',
+    'deepseek-flash',
+    'commandcode/deepseek/deepseek-v4.1-flash',
+  ]) {
+    const cost = snapshotCapturedReply(model, usage, timestamp);
+    assert.equal(cost?.provider, 'deepseek');
+    assert.equal(cost?.model, 'deepseek-flash');
+    assert.equal(cost?.period, 'off-peak');
+    assert.equal(cost?.amount, (1674 * 0.15 + 201856 * 0.003 + 2454 * 0.6) / 1_000_000);
+    assert.deepEqual(
+      cost,
+      snapshotCapturedReply(
+        model,
+        {
+          ...usage,
+          prompt_tokens_details: { ...usage.prompt_tokens_details, cache_write_tokens: 0 },
+        },
+        timestamp,
+      ),
+    );
+  }
+  assert.equal(
+    snapshotCapturedReply('deepseek-flash', { ...usage, completion_tokens: undefined }, timestamp),
+    null,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'deepseek-flash',
+      { ...usage, prompt_tokens_details: { cached_tokens: 203531 } },
+      timestamp,
+    ),
+    null,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'deepseek-flash',
+      { ...usage, prompt_tokens_details: { cached_tokens: 201856, cache_write_tokens: -1 } },
+      timestamp,
+    ),
+    null,
+  );
+});
+
+test('captured replies keep required cache fields unknown when the protocol omits them', () => {
   assert.equal(
     snapshotCapturedReply(
       'deepseek-flash',
@@ -174,9 +225,10 @@ test('captured replies keep cache fields unknown when the protocol omits them', 
     ),
     null,
   );
+  assert.ok(officialPrice('codex/gpt-6.1-sol'));
   assert.equal(
     snapshotCapturedReply(
-      'deepseek-flash',
+      'codex/gpt-6.1-sol',
       {
         prompt_tokens: 1_000_000,
         completion_tokens: 0,
