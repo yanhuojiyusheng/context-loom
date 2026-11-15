@@ -80,10 +80,24 @@ export function createPiProxyExtension(
   options: { journal?: PiRequestJournal | false } = {},
 ): void {
   let ready = false;
-  const reportJournalError = (error: unknown) =>
+  let journalWarning: { reason: string; count: number; reportedAt: number } | undefined;
+  const reportJournalError = (error: unknown) => {
+    const reason =
+      error instanceof Error && error.name === 'TimeoutError'
+        ? '补录确认等待超时（服务繁忙时也可能发生）'
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    const now = Date.now();
+    if (journalWarning?.reason === reason) {
+      journalWarning.count++;
+      if (now - journalWarning.reportedAt < 30_000) return;
+      journalWarning.reportedAt = now;
+    } else journalWarning = { reason, count: 1, reportedAt: now };
     console.error(
-      `[context-loom] 临时存档尚未补录，文件已保留：${error instanceof Error ? error.message : String(error)}`,
+      `[context-loom] 临时存档尚未补录，文件已保留：${reason}${journalWarning.count > 1 ? `（累计 ${journalWarning.count} 次）` : ''}`,
     );
+  };
   const journal =
     options.journal === false
       ? undefined
@@ -93,7 +107,7 @@ export function createPiProxyExtension(
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(record),
-            signal: AbortSignal.timeout(5_000),
+            signal: AbortSignal.timeout(record.request === undefined ? 5_000 : 30_000),
           });
           return (
             response.ok && ((await response.json()) as { persisted?: boolean }).persisted === true

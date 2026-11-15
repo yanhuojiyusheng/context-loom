@@ -166,6 +166,8 @@ export class AsyncStorage {
     return this.call('complete', [id, completion], 'live', budgetMs);
   }
   replayPiRequest(...args: Parameters<Storage['replayPiRequest']>): Promise<boolean> {
+    // Identity-only ACKs inspect committed metadata and must not wait behind request writes.
+    if (args[0].request === undefined) return this.read('replayPiRequest', args);
     return this.call('replayPiRequest', args, 'background');
   }
   putPiPayload(key: string, body: string, at: number): Promise<void> {
