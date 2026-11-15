@@ -35,6 +35,7 @@ import {
 } from './pi-thinking.ts';
 import { decodeResponse, object, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
+import { firstUserTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection, PiEntryRow } from './storage.ts';
 import {
   isPiEntryBodyMissingError,
@@ -77,38 +78,13 @@ function headerText(value: string | string[] | undefined): string | null {
   const cleaned = decoded.replace(/[\r\n\t]+/g, ' ').trim();
   return cleaned ? cleaned.slice(0, 200) : null;
 }
-function messageText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((part) => {
-      if (!part || typeof part !== 'object') return '';
-      const { type, text } = part as { type?: unknown; text?: unknown };
-      return type === 'text' && typeof text === 'string' ? text : '';
-    })
-    .join(' ');
-}
-
 // 请求体的 messages 只在这里取一次：缺字段或格式不对时退回空数组，显示层不抛错。
 function requestMessages(value: unknown): unknown[] {
   const messages = object(value).messages;
   return Array.isArray(messages) ? messages : [];
 }
 export function firstUserText(messages: unknown): string | null {
-  if (!Array.isArray(messages)) return null;
-  for (const message of messages) {
-    if (!message || typeof message !== 'object') continue;
-    const { role, content } = message as { role?: unknown; content?: unknown };
-    if (role !== 'user') continue;
-    const raw = messageText(content).replace(/\s+/g, ' ').trim();
-    if (!raw) continue;
-    // 上游/中间代理有时把纯标记塞在正文前面（例如 bili 代理的 <acp …>m00001</acp>），
-    // 标题只保留人看得懂的部分；只有剥掉后为空才退回原文。
-    const stripped = raw.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
-    const text = stripped || raw;
-    return text.length > 120 ? `${text.slice(0, 120)}…` : text;
-  }
-  return null;
+  return firstUserTitle(messages);
 }
 // 告警要留下原因，否则只剩一句通用提示，无法定位是哪个存储或同步调用失败。
 function errorReason(error: unknown): string {

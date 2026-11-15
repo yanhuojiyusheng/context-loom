@@ -10,6 +10,8 @@ export interface HomeSessionRow {
   conflict: boolean;
   sessionName: string | null;
   firstUser: string | null;
+  titleResolved?: boolean;
+  titleNeedsContext?: boolean;
   question: { goalId: string; objective: string | null } | null;
   requests: number;
   interrupted: number;
@@ -20,7 +22,7 @@ export interface HomeSessionRow {
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
 }
-const version = `home-index-v1:${costCacheVersion}`;
+const version = `home-index-v1:${costCacheVersion}:session-title-v1`;
 const fields = {
   updated: 'updated',
   requests: 'requests',
@@ -120,12 +122,30 @@ export class HomeIndex {
     );
   }
 
-  refresh(limit = 4): { updated: number; pending: number } {
+  refresh(limit = 4, preferred: readonly string[] = []): { updated: number; pending: number } {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error('Invalid home refresh limit');
-    const dirty = this.db
+    let dirty = this.db
       .prepare('SELECT session_id,revision FROM home_cache_dirty ORDER BY rowid LIMIT ?')
-      .all(limit);
+      .all(limit + Math.min(preferred.length, 20));
+    if (preferred.length) {
+      const select = this.db.prepare(
+        'SELECT session_id,revision FROM home_cache_dirty WHERE session_id=?',
+      );
+      const selected: typeof dirty = [];
+      const seen = new Set<string>();
+      for (const session of preferred.slice(0, 20)) {
+        const row = select.get(session);
+        if (row && !seen.has(session)) {
+          selected.push(row);
+          seen.add(session);
+        }
+      }
+      dirty = [...selected, ...dirty.filter((row) => !seen.has(String(row.session_id)))].slice(
+        0,
+        limit,
+      );
+    }
     const insert = this.db.prepare(`INSERT INTO home_session_rows
       (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?)`);

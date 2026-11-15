@@ -1,0 +1,104 @@
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { isAbsolute, relative } from 'node:path';
+
+const generated =
+  /^(?:The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
+
+function unmarked(value: string): string {
+  return value
+    .slice(0, 2000)
+    .replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '')
+    .trim();
+}
+export function titlePreview(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.slice(0, 2000).trim();
+  const text = unmarked(raw) || (/^<acp\b/u.test(raw) ? '' : raw);
+  if (!text || generated.test(text)) return null;
+  return text.replace(/\s+/gu, ' ');
+}
+export function isTitleContinuation(text: string): boolean {
+  return /^(?:继续|继续执行|继续吧|continue|go on)[。.!！]*$/iu.test(text);
+}
+export function readSourceTitle(source: Record<string, unknown> | undefined): string | null {
+  if (!source || typeof source.path !== 'string' || typeof source.root !== 'string') return null;
+  let fd: number | undefined;
+  try {
+    const root = realpathSync(source.root);
+    const path = realpathSync(source.path);
+    const inside = relative(root, path);
+    if (!inside || isAbsolute(inside) || inside === '..' || inside.startsWith('../')) return null;
+    const before = statSync(path);
+    fd = openSync(source.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = fstatSync(fd);
+    if (
+      !opened.isFile() ||
+      before.dev !== opened.dev ||
+      before.ino !== opened.ino ||
+      realpathSync(source.path) !== path
+    )
+      return null;
+    const buffer = Buffer.alloc(256 * 1024);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    const end = buffer.lastIndexOf(10, length - 1);
+    if (end < 0) return null;
+    const lines = buffer.subarray(0, end).toString('utf8').split('\n');
+    const header = JSON.parse(lines.shift() ?? '');
+    if (header.type !== 'session' || header.id !== source.sessionId) return null;
+    const messages: unknown[] = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line);
+      if (entry.type === 'message' && entry.message?.role === 'user') messages.push(entry.message);
+    }
+    return firstUserTitle(messages);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function firstUserTitle(messages: unknown): string | null {
+  if (!Array.isArray(messages)) return null;
+  let continuation: string | null = null;
+  let goal: string | null = null;
+  const shorten = (text: string | null) =>
+    text && (text.length > 120 ? `${text.slice(0, 120)}…` : text);
+  for (const message of messages) {
+    if (!message || typeof message !== 'object' || message.role !== 'user') continue;
+    const content: unknown = message.content;
+    const raw =
+      typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content
+              .filter(
+                (part) =>
+                  part &&
+                  typeof part === 'object' &&
+                  ['text', 'input_text'].includes(part.type) &&
+                  typeof part.text === 'string',
+              )
+              .map((part) => part.text.slice(0, 2000))
+              .join(' ')
+          : '';
+    const text = titlePreview(raw);
+    if (text && !isTitleContinuation(text)) return shorten(text);
+    if (text) continuation ??= text;
+    const stripped = unmarked(raw);
+    if (/^\[PI GOAL ACTIVE\b/u.test(stripped)) {
+      const objective = stripped.match(/<untrusted_objective>\s*([^\r\n<]+)/u)?.[1];
+      if (objective) goal ??= titlePreview(objective.replace(/^在\s+(?:\/|~\/)\S+\s+/u, ''));
+    }
+  }
+  return shorten(goal ?? continuation);
+}

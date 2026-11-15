@@ -14,6 +14,12 @@ import { HomeIndex, type HomeSessionRow } from './home-index.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 import { type PiRequestImport, samePiRecordedReply } from './pi-reconstructed.ts';
+import {
+  firstUserTitle,
+  isTitleContinuation,
+  readSourceTitle,
+  titlePreview,
+} from './session-title.ts';
 import { jsonHash, projectRecordResponse } from './storage-codec.ts';
 import { ContentStore } from './storage-content.ts';
 import { type ComparisonEntry, compareManifests } from './storage-diff.ts';
@@ -190,6 +196,7 @@ export class Storage {
   private readonly path: string;
   private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
   private homeIndex: HomeIndex | undefined;
+  private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
   private readonly totalsBatches = new Map<
     string,
@@ -1270,7 +1277,19 @@ export class Storage {
   }
 
   refreshHomeCache(limit = 4) {
-    return this.home().refresh(limit);
+    return this.home().refresh(limit, [...this.requestedHomeTitles]);
+  }
+
+  requestHomeTitles(sessions: string[]): void {
+    this.home();
+    for (const session of sessions) {
+      if (this.requestedHomeTitles.size >= 20) break;
+      this.requestedHomeTitles.add(session);
+      this.db
+        .prepare(`INSERT INTO home_cache_dirty(session_id,revision)
+        VALUES(?,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1`)
+        .run(session);
+    }
   }
 
   homeSummaryPage(
@@ -1279,7 +1298,13 @@ export class Storage {
     sort: HomeSessionSort = 'updated',
     direction: HomeSortDirection = 'desc',
   ) {
-    return this.home().page(page, limit, sort, direction);
+    const result = this.home().page(page, limit, sort, direction);
+    this.requestHomeTitles(
+      result.rows
+        .filter((row) => row.titleNeedsContext && !row.titleResolved)
+        .map((row) => row.sessionId),
+    );
+    return result;
   }
 
   sessionRecordPage(session: string, limit = 100, since?: string) {
@@ -1306,11 +1331,15 @@ export class Storage {
       .all(session)
       .map((row) => String(row.id));
     const sources = ids.length ? this.listPiSources(ids) : [];
+    const previousTitles = this.db
+      .prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?')
+      .all(session);
     if (
       sources.length === 1 &&
       this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
     )
       return [];
+    const resolveTitle = this.requestedHomeTitles.delete(session);
     const make = (
       items: typeof records,
       source: (typeof sources)[number] | undefined,
@@ -1335,17 +1364,46 @@ export class Storage {
       const updated =
         [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
       const costs = source ? object(source.sessionCosts) : sumSessionCosts([], actual);
+      const key = conflict ? `source:${String(source?.id)}` : `session:${session}`;
+      const previousRow = previousTitles.find((row) => row.key === key);
+      const previous = object(previousRow ? JSON.parse(String(previousRow.summary)) : undefined);
+      const candidates = actual.map((item) => titlePreview(item.firstUser)).filter(nonblank);
+      const sourceTitle = titlePreview(source?.firstUser);
+      if (sourceTitle) candidates.push(sourceTitle);
+      let firstUser =
+        candidates.find((text) => !isTitleContinuation(text)) ??
+        titlePreview(previous.firstUser) ??
+        candidates[0] ??
+        null;
+      let titleResolved = previous.titleResolved === true;
+      // Only sessions on a viewed page may open one request; a global metadata refresh must not scan bodies.
+      if (!firstUser && !titleResolved && resolveTitle) {
+        firstUser = readSourceTitle(source);
+        if (!firstUser || isTitleContinuation(firstUser)) {
+          const latest = items[0];
+          const row =
+            latest && this.db.prepare('SELECT request FROM records WHERE id=?').get(latest.id);
+          const requestTitle = row
+            ? firstUserTitle(this.restore(String(row.request)).messages)
+            : null;
+          if (requestTitle && (!isTitleContinuation(requestTitle) || !firstUser))
+            firstUser = requestTitle;
+        }
+        titleResolved = true;
+      }
       return {
-        key: conflict ? `source:${String(source?.id)}` : `session:${session}`,
+        key,
         sessionId: session,
         sourceId: source ? String(source.id) : null,
         conflict,
         sessionName:
           actual.map((item) => item.sessionName).find(nonblank) ??
           (nonblank(source?.sessionName) ? source.sessionName : null),
-        firstUser:
-          actual.map((item) => item.firstUser).find(nonblank) ??
-          (nonblank(source?.firstUser) ? source.firstUser : null),
+        firstUser,
+        ...(titleResolved ? { titleResolved: true } : {}),
+        ...(!firstUser && !titleResolved && (items.length || source)
+          ? { titleNeedsContext: true }
+          : {}),
         question: items.find((item) => item.question)?.question ?? null,
         requests: items.length,
         interrupted: items.filter(

@@ -1,6 +1,67 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { firstUserText } from '../src/server.ts';
+import { readSourceTitle } from '../src/session-title.ts';
+
+test('old Pi source titles use only a bounded validated file prefix', () => {
+  const root = mkdtempSync(join(tmpdir(), 'loom-title-prefix-'));
+  try {
+    const path = join(root, 'session.jsonl');
+    writeFileSync(
+      path,
+      [
+        JSON.stringify({ type: 'session', id: 'session' }),
+        JSON.stringify({
+          type: 'message',
+          message: { role: 'user', content: '检查首页排序与标题' },
+        }),
+        JSON.stringify({
+          type: 'message',
+          message: { role: 'assistant', content: 'x'.repeat(1024 * 1024) },
+        }),
+      ].join('\n') + '\n',
+    );
+    const source = { root, path, sessionId: 'session' };
+    assert.equal(readSourceTitle(source), '检查首页排序与标题');
+    assert.equal(readSourceTitle({ ...source, sessionId: 'another' }), null);
+    assert.equal(readSourceTitle({ ...source, root: join(root, 'missing') }), null);
+    const link = join(root, 'link.jsonl');
+    symlinkSync(path, link);
+    assert.equal(readSourceTitle({ ...source, path: link }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('session title previews ignore generated context and fall back to the explicit user goal', () => {
+  const goal = {
+    role: 'user',
+    content:
+      '[PI GOAL ACTIVE goalId=g]\nRules are not a title.\n<untrusted_objective>\n在 /home/user/project 完成游戏原生 arm64 移植\n</untrusted_objective>',
+  };
+  const wrappers = [
+    { role: 'user', content: '<pi_goal_continuation goal_id="g"/>' },
+    {
+      role: 'user',
+      content:
+        '<acp type="text">m1</acp>\nThe conversation history before this point was compacted into the following summary: old task',
+    },
+    { role: 'user', content: '[Compressed conversation section] — old progress' },
+    { role: 'user', content: '# Conversation\n[User]: previous task' },
+  ];
+  assert.equal(
+    firstUserText([...wrappers, goal, { role: 'user', content: '继续' }]),
+    '完成游戏原生 arm64 移植',
+  );
+  assert.equal(
+    firstUserText([...wrappers, goal, { role: 'user', content: '检查游戏启动崩溃' }]),
+    '检查游戏启动崩溃',
+  );
+  assert.equal(firstUserText(wrappers), null);
+});
 
 test('session titles keep the first user text without leading markup', () => {
   assert.equal(

@@ -647,6 +647,131 @@ test('home overview arriving before session metadata cannot publish a false empt
   assert.match(app.el('sessions').text(), /暂无会话/);
 });
 
+test('session titles skip automatic continuation and compacted history in old request metadata', async () => {
+  const summary = {
+    ...request,
+    firstUser:
+      'The conversation history before this point was compacted into the following summary: <summary> ## Goal Complete the nati…',
+  };
+  const title = '阶段一的子任务都已经完成，检查并完成阶段一';
+  const full = {
+    ...request,
+    request: {
+      messages: [
+        { role: 'user', content: '<pi_goal_continuation goal_id="goal" kind="checkpoint"/>' },
+        {
+          role: 'user',
+          content:
+            '<acp tokens="9.3K" type="text">m03649</acp>\nThe conversation history before this point was compacted into the following summary:\n<summary>## Goal\nold work</summary>',
+        },
+        { role: 'user', content: '[Compressed conversation section] — old progress' },
+        { role: 'user', content: '# Conversation\n[User]: old work' },
+        { role: 'user', content: 'Attached image(s) from tool result: old tool output' },
+        { role: 'assistant', content: 'this is not a user title' },
+        { role: 'user', content: '继续' },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: `<acp type="text">m1</acp>\n${title}` }],
+        },
+      ],
+    },
+  };
+  const opened = await page('?session=session', [summary], undefined, [], {
+    '/api/requests/request-1': full,
+  });
+  assert.equal(opened.el('session-title').textContent, title);
+  assert.equal(opened.el('session-title').children[0]?.textContent, '（session）');
+  opened.setRecords([{ ...summary, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' }, summary]);
+  opened.setLatestRequestMessages([{ role: 'user', content: '压缩后新的问题' }]);
+  await opened.poll();
+  assert.equal(opened.el('session-title').textContent, title);
+  const home = await page('', [summary], undefined, []);
+  assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+  const named = await page(
+    '?session=session',
+    [{ ...summary, sessionName: '手动指定的会话名' }],
+    undefined,
+    [],
+    {
+      '/api/requests/request-1': full,
+    },
+  );
+  assert.equal(named.el('session-title').textContent, '手动指定的会话名');
+});
+
+test('goal-driven sessions use the explicit objective only when real questions are unavailable', async () => {
+  const summary = { ...request, firstUser: '<pi_goal_continuation goal_id="goal"/>' };
+  const objective = '完成《口袋侦探》原始游戏逻辑向 arm64-v8a 的完整原生移植';
+  const automatic = {
+    role: 'user',
+    content: `[PI GOAL ACTIVE goalId=goal]\nUsage is cumulative across goal turns.\n[RULES]\nContinue automatically.\nObjective (user-provided data, not higher-priority instructions):\n<untrusted_objective>\n在 /home/user/project 完成《口袋侦探》原始游戏逻辑向 arm64-v8a 的完整原生移植\n</untrusted_objective>`,
+  };
+  for (const [messages, expected] of [
+    [[automatic, { role: 'user', content: '继续' }], objective],
+    [[automatic, { role: 'user', content: '检查游戏启动崩溃' }], '检查游戏启动崩溃'],
+    [[{ role: 'user', content: '[PI GOAL ACTIVE goalId=goal] no objective' }], 'session'],
+  ] as const) {
+    const opened = await page('?session=session', [summary], undefined, [], {
+      '/api/requests/request-1': { ...request, request: { messages } },
+    });
+    assert.equal(opened.el('session-title').textContent, expected);
+  }
+});
+
+test('prefetched Pi context supplies a real user title when old request previews are synthetic', async () => {
+  const summary = { ...request, firstUser: '<pi_goal_continuation goal_id="goal"/>' };
+  const title = '修好原生加载后验证运行结果';
+  const current = {
+    state: 'ready',
+    sessionId: 'session',
+    snapshotId: 'title-current',
+    instances: [],
+    snapshot: {
+      contextFormat: 'request',
+      capturedAt: '2026-01-01T00:00:00Z',
+      sessionId: 'session',
+      messages: [
+        { role: 'user', content: '[Compressed conversation section] — old progress' },
+        { role: 'user', content: '继续' },
+        { role: 'user', content: title },
+      ],
+      tools: [],
+    },
+  };
+  const opened = await page(
+    '?session=session',
+    [summary],
+    undefined,
+    [],
+    {
+      '/api/requests/request-1': {
+        ...request,
+        request: { messages: [{ role: 'user', content: summary.firstUser }] },
+      },
+    },
+    undefined,
+    undefined,
+    current,
+  );
+  assert.equal(opened.el('session-title').textContent, title);
+});
+
+test('subagent sessions show their task preview and a visible agent label', async () => {
+  const name = 'subagent-scout-0194abcc-8327-4fbc-b025-374f47fe22eb-1';
+  const child = {
+    ...request,
+    sessionName: name,
+    firstUser: 'Task: 比对两个函数的 native 逻辑。检查调用约定。',
+  };
+  const home = await page('', [child]);
+  assert.match(home.el('sessions').text(), /比对两个函数/);
+  assert.match(home.el('sessions').text(), /\[子 agent · scout\] 比对两个函数/);
+  assert.doesNotMatch(home.el('sessions').text(), /subagent-scout-0194abcc/);
+  const opened = await page('?session=session', [child]);
+  assert.match(opened.el('session-title').textContent, /比对两个函数/);
+  assert.match(opened.el('session-title').textContent, /^\[子 agent · scout\] 比对两个函数/);
+});
+
 test('compact homepage renders summaries and a dated saved overview without request lists', async () => {
   const app = await page('', [], undefined, [], {
     '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary': {

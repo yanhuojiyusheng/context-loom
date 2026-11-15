@@ -215,23 +215,92 @@ if (sessionId !== null) {
   el('session-title').textContent = sessionId || '未指定会话';
   document.title = `${sessionId || '未指定会话'} · Context Loom`;
 }
-// pi 的会话标题规则：重命名后的名字，否则首条用户消息；两者都没有才退回会话 ID。
+let inferredSessionTitle: string | undefined;
+let inferredTitleIsGoal = false;
+function titleUnmarkedText(value: string): string {
+  return value
+    .slice(0, 2000)
+    .replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '')
+    .trim();
+}
+// 记录中的 user 也可能是代理生成的摘要或续跑提示，只用于标题时跳过这些包装。
+function titleUserText(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const text = titleUnmarkedText(value);
+  if (
+    /^(?:The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u.test(
+      text,
+    )
+  )
+    return '';
+  return text.replace(/\s+/gu, ' ');
+}
+function contextTitleCandidates(messages: unknown): { questions: string[]; goals: string[] } {
+  const questions: string[] = [];
+  const goals: string[] = [];
+  if (!Array.isArray(messages)) return { questions, goals };
+  for (const value of messages) {
+    const message = object(value);
+    if (message?.role !== 'user') continue;
+    const content = message.content;
+    const raw = Array.isArray(content)
+      ? content
+          .filter((part) => ['text', 'input_text'].includes(String(object(part)?.type)))
+          .map((part) => String(object(part)?.text ?? '').slice(0, 2000))
+          .join(' ')
+      : content;
+    const text = titleUserText(raw);
+    if (text) questions.push(text);
+    else if (typeof raw === 'string') {
+      const unmarked = titleUnmarkedText(raw);
+      if (!/^\[PI GOAL ACTIVE\b/u.test(unmarked)) continue;
+      const objective = unmarked.match(/<untrusted_objective>\s*([^\r\n<]+)/u)?.[1];
+      if (objective) goals.push(titleUserText(objective.replace(/^在\s+(?:\/|~\/)\S+\s+/u, '')));
+    }
+  }
+  return { questions, goals };
+}
+// pi 的会话标题规则：重命名后的名字，否则实际用户提问；两者都没有才退回会话 ID。
 function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
-  const stripMarkers = (text: string) =>
-    text.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
   const named = items.find((item) => item.sessionName)?.sessionName ?? source?.sessionName;
-  const first = items.find((item) => item.firstUser)?.firstUser ?? source?.firstUser;
+  const agent = named?.match(
+    /^subagent-([a-z][a-z0-9_-]*?)-[0-9a-f]{8}-[0-9a-f-]{27,}(?:-\d+)?$/iu,
+  )?.[1];
+  const candidates = items.map((item) => titleUserText(item.firstUser)).filter(Boolean);
+  const sourceTitle = titleUserText(source?.firstUser);
+  if (sourceTitle) candidates.push(sourceTitle);
+  const continuation = (text: string) =>
+    /^(?:继续|继续执行|继续吧|continue|go on)[。.!！]*$/iu.test(text);
+  // 旧预览已经被截断时，用页面已载入的请求／Pi 当前上下文补标题，不另读历史正文。
+  const hasPreview = items.some((item) => item.firstUser?.trim()) || source?.firstUser?.trim();
+  if (id === sessionId && hasPreview && !candidates.some((text) => !continuation(text))) {
+    const requestTitles = contextTitleCandidates(object(detail?.request)?.messages);
+    const currentTitles = contextTitleCandidates(piCurrentSnapshot?.messages);
+    candidates.push(...requestTitles.questions, ...currentTitles.questions);
+    const question = candidates.find((text) => !continuation(text));
+    if (question && (!inferredSessionTitle || inferredTitleIsGoal)) {
+      inferredSessionTitle = question;
+      inferredTitleIsGoal = false;
+    } else if (!inferredSessionTitle) {
+      inferredSessionTitle = requestTitles.goals[0] ?? currentTitles.goals[0];
+      inferredTitleIsGoal = inferredSessionTitle !== undefined;
+    }
+    if (inferredSessionTitle) candidates.unshift(inferredSessionTitle);
+  }
+  const first = candidates.find((text) => !continuation(text)) ?? candidates[0];
   // 审核请求的提示词对人不友好，标题改用它的目标；否则一屏都是同一句英文。
   const audit = items.find((item) => item.question)?.question;
   const auditTitle = audit ? `审核：${audit.objective || audit.goalId}` : '';
   const title =
-    (named ? stripMarkers(named) : '') ||
+    (named && !agent ? titleUnmarkedText(named) : '') ||
     auditTitle ||
-    (first ? stripMarkers(first) : '') ||
+    (agent ? first?.replace(/^Task:\s*/iu, '').split(/\r?\n/u)[0] : first) ||
     id ||
     '未指定会话';
   // 首条消息可能很长，标题只留一行；完整内容在会话页里。
-  return Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
+  const short =
+    Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
+  return agent ? `[子 agent · ${agent}] ${short}` : short;
 }
 function recentModel(items: Summary[], source?: PiSource): string | undefined {
   const valid = (value: unknown): value is string =>
@@ -1758,6 +1827,7 @@ async function renderPiCurrent(force = false): Promise<void> {
       piCurrentSnapshotId = undefined;
     }
     piCurrentView = result;
+    applySessionTitle(records);
     showPiCurrent(result);
   } catch (error) {
     if (version !== piCurrentVersion || isAbort(error)) return;
@@ -3195,6 +3265,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       clearOperationError('detail-metrics');
       const preserve = (preserveOpen || metrics) && detail !== null;
       detail = next;
+      applySessionTitle(records);
       if (preserve) preserveContentViews(render);
       else render();
       deleteButton.disabled = detail.id !== selected;

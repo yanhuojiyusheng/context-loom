@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { type HomeSessionSort, Storage } from '../src/storage.ts';
+import { ContentStore } from '../src/storage-content.ts';
 
 function fixture(run: (store: Storage, path: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-home-index-'));
@@ -54,6 +55,140 @@ function drain(store: Storage) {
   for (let i = 0; i < 100; i++) if (!store.refreshHomeCache(10).pending) return;
   assert.fail('home cache did not drain');
 }
+
+test('home titles recover old synthetic previews once and keep the result across writes and reopen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-home-titles-'));
+  const path = join(dir, 'loom.sqlite');
+  let store = new Storage(path);
+  try {
+    const wrappers =
+      'The conversation history before this point was compacted into the following summary: old task';
+    store.create({
+      id: 'goal',
+      sessionId: 'goal-session',
+      createdAt: '2026-01-01',
+      summary: { firstUser: wrappers },
+      request: {
+        messages: [
+          { role: 'user', content: wrappers },
+          {
+            role: 'user',
+            content:
+              '[PI GOAL ACTIVE goalId=g]\n<untrusted_objective>\n在 /home/user/project 完成游戏原生 arm64 移植\n</untrusted_objective>',
+          },
+        ],
+      },
+    });
+    store.create({
+      id: 'real',
+      sessionId: 'real-session',
+      createdAt: '2026-01-01',
+      summary: { firstUser: '优化上下文存储' },
+      request: { messages: [{ role: 'user', content: '优化上下文存储' }] },
+    });
+    store.create({
+      id: 'compacted',
+      sessionId: 'real-session',
+      createdAt: '2026-01-02',
+      summary: { firstUser: wrappers },
+      request: { messages: [{ role: 'user', content: wrappers }] },
+    });
+    store.create({
+      id: 'unvisited',
+      sessionId: 'unvisited',
+      createdAt: '2025-01-01',
+      summary: { firstUser: wrappers },
+      request: { messages: [{ role: 'user', content: 'Do not read this unvisited history' }] },
+    });
+    const saved = store.get('goal');
+    const originalRead = ContentStore.prototype.read;
+    let initialReads = 0;
+    ContentStore.prototype.read = function (id) {
+      initialReads++;
+      return originalRead.call(this, id);
+    };
+    try {
+      store.homeSummaryPage(0, 2);
+      drain(store);
+      assert.equal(initialReads, 0, 'index rebuilding must use metadata only');
+    } finally {
+      ContentStore.prototype.read = originalRead;
+    }
+    store.homeSummaryPage(0, 2); // Only viewed rows are eligible for a bounded repair.
+    drain(store);
+    const rows = store.homeSummaryPage(0, 2).rows;
+    assert.equal(
+      rows.find((row) => row.sessionId === 'goal-session')?.firstUser,
+      '完成游戏原生 arm64 移植',
+    );
+    assert.equal(rows.find((row) => row.sessionId === 'real-session')?.firstUser, '优化上下文存储');
+    assert.deepEqual(store.get('goal'), saved);
+    store.close();
+    store = new Storage(path);
+    store.create({
+      id: 'later',
+      sessionId: 'goal-session',
+      createdAt: '2026-01-03',
+      summary: { firstUser: wrappers },
+      request: { messages: [{ role: 'user', content: 'a different later question' }] },
+    });
+    const original = ContentStore.prototype.read;
+    let reads = 0;
+    ContentStore.prototype.read = function (id) {
+      reads++;
+      return original.call(this, id);
+    };
+    try {
+      drain(store);
+      assert.equal(
+        store.homeSummaryPage(0, 2).rows.find((row) => row.sessionId === 'goal-session')?.firstUser,
+        '完成游戏原生 arm64 移植',
+      );
+      assert.equal(
+        reads,
+        0,
+        'refreshing an already titled session must not reread any context body',
+      );
+    } finally {
+      ContentStore.prototype.read = original;
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('visible title repairs run ahead of an existing metadata rebuild queue', () => {
+  fixture((store) => {
+    const wrappers =
+      'The conversation history before this point was compacted into the following summary:';
+    for (let n = 0; n < 8; n++)
+      store.create({
+        id: `queued-${n}`,
+        sessionId: `queued-${n}`,
+        createdAt: `2026-01-0${n + 1}`,
+        summary: { firstUser: wrappers },
+        request: { messages: [{ role: 'user', content: `Task ${n}` }] },
+      });
+    store.homeSummaryPage(0, 1);
+    drain(store);
+    for (let n = 0; n < 7; n++)
+      store.create({
+        id: `later-${n}`,
+        sessionId: `queued-${n}`,
+        createdAt: '2026-02-01',
+        summary: { firstUser: wrappers },
+        request: { messages: [] },
+      });
+    // Requeue the viewed session last, behind the older metadata updates.
+    store.requestHomeTitles(['queued-7']);
+    store.refreshHomeCache(1);
+    const title = store
+      .homeSummaryPage(0, 20)
+      .rows.find((row) => row.sessionId === 'queued-7')?.firstUser;
+    assert.equal(title, 'Task 7');
+  });
+});
 
 test('home rankings persist compact rows and use an index for all ten orderings', () => {
   fixture((store, path) => {
