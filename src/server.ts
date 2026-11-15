@@ -25,7 +25,11 @@ import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
-import { PiRequestJournal, validPiRequestId } from './pi-request-journal.ts';
+import {
+  PiRequestJournal,
+  piRequestJournalMaxBytes,
+  validPiRequestId,
+} from './pi-request-journal.ts';
 import { PiSync } from './pi-sync.ts';
 import {
   missingThinking,
@@ -174,10 +178,20 @@ export function createLoomServer({
   let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
-  const warnings: string[] = [];
+  const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   const warn = (message: string) => {
-    warnings.push(`${new Date().toISOString()} ${message}`);
-    if (warnings.length > 20) warnings.shift();
+    const now = new Date().toISOString();
+    const previous = warnings.get(message);
+    if (previous) {
+      previous.count++;
+      previous.lastAt = now;
+      return;
+    }
+    warnings.set(message, { count: 1, firstAt: now, lastAt: now });
+    if (warnings.size > 20) {
+      const oldest = warnings.keys().next().value;
+      if (oldest !== undefined) warnings.delete(oldest);
+    }
     console.error(`[loom] ${message}`);
   };
   const active = new Set<string>();
@@ -478,7 +492,10 @@ export function createLoomServer({
           capabilities: ['pi-session-sync-v1'],
           pid: process.pid,
           dataDir: resolve(dataDir),
-          warnings,
+          warnings: [...warnings].map(
+            ([message, entry]) =>
+              `${entry.firstAt} ${message}${entry.count > 1 ? `（累计 ${entry.count} 次；最近 ${entry.lastAt}）` : ''}`,
+          ),
           storage: {
             // 队列分类计数与积压同一来源，前端据此说明「正在重试」和「已丢弃」，不能只看 pending。
             ...queue.stats,
@@ -591,8 +608,8 @@ export function createLoomServer({
         let bytes = 0;
         for await (const chunk of req) {
           bytes += chunk.length;
-          if (bytes > 64 * 1024 * 1024) {
-            json(res, 413, { error: 'Pi replay exceeds 64 MiB' });
+          if (bytes > piRequestJournalMaxBytes) {
+            json(res, 413, { error: 'Pi replay exceeds 512 MiB' });
             return;
           }
           chunks.push(Buffer.from(chunk));

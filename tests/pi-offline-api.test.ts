@@ -86,6 +86,58 @@ test('replay ACK waits for database completion, retries deduplicate, and invalid
   });
 });
 
+test('the replay endpoint accepts a legitimate context larger than 64 MiB', async () => {
+  await fixture(async (storage, base) => {
+    let accepted = false;
+    storage.replayPiRequest = async (record) => {
+      const content = ((record.request?.messages ?? []) as { content: string }[])[0]?.content;
+      assert.equal(content?.length, 64 * 1024 * 1024);
+      accepted = true;
+      return true;
+    };
+    const response = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: randomUUID(),
+        sessionId: 'large-offline',
+        request: { messages: [{ role: 'user', content: 'x'.repeat(64 * 1024 * 1024) }] },
+      }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { persisted: true });
+    assert.equal(accepted, true);
+  });
+});
+
+test('identical background warnings occupy one entry and retain the total occurrence count', async () => {
+  await fixture(async (storage, base) => {
+    const original = storage.refreshHomeCache.bind(storage);
+    let occurrences = 0;
+    storage.refreshHomeCache = async (limit) => {
+      if (occurrences < 3) {
+        occurrences++;
+        throw new Error('repeated fixture failure');
+      }
+      return original(limit);
+    };
+    await fetch(`${base}/api/home/sessions?format=summary`);
+    let warnings: string[] = [];
+    for (let n = 0; n < 100; n++) {
+      const status = await fetch(`${base}/api/status`).then((r) => r.json());
+      warnings = status.warnings.filter((value: string) =>
+        value.includes('repeated fixture failure'),
+      );
+      if (occurrences === 3 && warnings.some((value) => value.includes('累计 3 次'))) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(occurrences, 3);
+    assert.equal(warnings.length, 1, 'the same error must not fill the entire warning list');
+    assert.match(warnings[0] ?? '', /累计 3 次/);
+    assert.match(warnings[0] ?? '', /最近/);
+  });
+});
+
 test('service startup replays completed and orphaned archives, then removes only confirmed files', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-offline-startup-'));
   const pending = join(dir, 'pi-pending');

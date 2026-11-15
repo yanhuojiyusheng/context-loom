@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -162,6 +162,76 @@ test('stopping a replay finishes its accepted write and leaves the remaining arc
     );
     await new PiRequestJournal(dir, async () => true).replay();
     assert.equal((await readdir(dir)).length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a request larger than 64 MiB survives restart and is replayed only after its assistant ends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-offline-large-'));
+  try {
+    const text = 'x'.repeat(64 * 1024 * 1024);
+    const saved = { ...input(), request: { messages: [{ role: 'user', content: text }] } };
+    const seed = new PiRequestJournal(dir, async () => false);
+    await seed.begin(saved);
+    assert.ok((await stat(join(dir, `${saved.id}.request.json`))).size > 64 * 1024 * 1024);
+    let sends = 0;
+    const resumed = new PiRequestJournal(dir, async (record) => {
+      sends++;
+      if (!record.request) return false;
+      assert.deepEqual(record.request, saved.request);
+      assert.deepEqual(record.assistant, assistant);
+      return true;
+    });
+    await resumed.replay();
+    assert.equal(sends, 0, 'an active large request must not be treated as an invalid archive');
+    await seed.finish(saved.id, assistant);
+    assert.equal((await readdir(dir)).length, 2);
+    await resumed.replay();
+    assert.equal(sends, 2, 'probe persistence first, then resend the missing archive once');
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a restarted journal acknowledges a durable capture without parsing the archived context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-offline-probe-'));
+  try {
+    const saved = input();
+    const owner = { pid: process.pid };
+    const path = join(dir, `${saved.id}.request.json`);
+    // Legacy envelopes put owner after the payload. A durable capture must not depend on parsing it.
+    await writeFile(
+      path,
+      `${JSON.stringify({ id: saved.id, sessionId: saved.sessionId }).slice(0, -1)},"request":not-json,"owner":${JSON.stringify(owner)}}`,
+    );
+    let probes = 0;
+    const resumed = new PiRequestJournal(dir, async (record) => {
+      probes++;
+      assert.deepEqual(record, { id: saved.id, sessionId: saved.sessionId });
+      return true;
+    });
+    await resumed.replay();
+    assert.equal(probes, 0, 'legacy ownership also protects an unfinished request');
+    await writeFile(join(dir, `${saved.id}.response.json`), JSON.stringify(assistant));
+    await resumed.replay();
+    assert.equal(probes, 1);
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an over-limit archive is retained and reports its size limit explicitly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-offline-limit-'));
+  try {
+    const id = randomUUID();
+    const path = join(dir, `${id}.request.json`);
+    await writeFile(path, '{}');
+    await truncate(path, 512 * 1024 * 1024 + 1);
+    await assert.rejects(new PiRequestJournal(dir, async () => true).replay(), /exceeds 512 MiB/);
+    assert.equal((await stat(path)).size, 512 * 1024 * 1024 + 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

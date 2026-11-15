@@ -4,6 +4,8 @@ import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RequestBody } from './storage.ts';
 
+export const piRequestJournalMaxBytes = 512 * 1024 * 1024;
+
 export type PiReplayRecord = {
   id: string;
   sessionId: string;
@@ -52,6 +54,9 @@ export class PiRequestJournal {
     this.send = send;
   }
   private async write(name: string, value: unknown): Promise<void> {
+    const text = JSON.stringify(value);
+    if (Buffer.byteLength(text) > piRequestJournalMaxBytes)
+      throw new Error('Pi journal file exceeds 512 MiB');
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (!(await lstat(this.directory)).isDirectory())
       throw new Error('Pi journal directory is not regular');
@@ -59,7 +64,7 @@ export class PiRequestJournal {
     try {
       const file = await open(temporary, 'wx', 0o600);
       try {
-        await file.writeFile(JSON.stringify(value));
+        await file.writeFile(text);
         await file.sync();
       } finally {
         await file.close();
@@ -75,15 +80,47 @@ export class PiRequestJournal {
       await rm(temporary, { force: true });
     }
   }
-  private async read(name: string): Promise<Record<string, unknown>> {
+  private async read(name: string, metadataOnly = false): Promise<Record<string, unknown>> {
     const file = await open(
       join(this.directory, name),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     try {
       const info = await file.stat();
-      if (!info.isFile() || info.size > 64 * 1024 * 1024)
-        throw new Error('Invalid Pi journal file');
+      if (!info.isFile()) throw new Error('Invalid Pi journal file: expected a regular file');
+      if (info.size > piRequestJournalMaxBytes) throw new Error('Pi journal file exceeds 512 MiB');
+      if (metadataOnly) {
+        const slice = async (position: number, bytes: number) => {
+          const buffer = Buffer.alloc(bytes);
+          let used = 0;
+          while (used < bytes) {
+            const { bytesRead } = await file.read(buffer, used, bytes - used, position + used);
+            if (!bytesRead) break;
+            used += bytesRead;
+          }
+          return buffer.subarray(0, used).toString('utf8');
+        };
+        const head = await slice(0, Math.min(info.size, 64 * 1024));
+        // Our JSON envelope places metadata before request. Inspect ownership and ACK without
+        // parsing a large payload; older envelopes put owner after request, so also read its tail.
+        const boundary = head.indexOf(',"request":');
+        if (boundary > 0) {
+          const metadata = JSON.parse(`${head.slice(0, boundary)}}`) as Record<string, unknown>;
+          if (metadata.id && metadata.sessionId) {
+            if (metadata.owner === undefined) {
+              const tailSize = Math.min(info.size, 4096);
+              const tail = await slice(info.size - tailSize, tailSize);
+              const marker = ',"owner":';
+              const owner = tail.lastIndexOf(marker);
+              if (owner >= 0)
+                metadata.owner = JSON.parse(
+                  tail.slice(owner + marker.length, tail.lastIndexOf('}')),
+                );
+            }
+            return metadata;
+          }
+        }
+      }
       return JSON.parse(await file.readFile('utf8')) as Record<string, unknown>;
     } finally {
       await file.close();
@@ -92,9 +129,11 @@ export class PiRequestJournal {
   async begin(record: PiReplayRecord): Promise<void> {
     if (!validPiRequestId(record.id) || !record.sessionId || !record.request || !record.createdAt)
       throw new Error('Invalid Pi journal request');
+    const { request, ...metadata } = record;
     await this.write(`${record.id}.request.json`, {
-      ...record,
+      ...metadata,
       owner: { pid: process.pid, start: processStart(process.pid) },
+      request,
     });
     this.metadata.set(record.id, { id: record.id, sessionId: record.sessionId });
   }
@@ -135,11 +174,11 @@ export class PiRequestJournal {
         let record: Record<string, unknown> | undefined;
         let metadata = this.metadata.get(id);
         if (!metadata || !hasResponse) {
-          record = await this.read(name);
-          if (record.id !== id || typeof record.sessionId !== 'string')
+          const header = await this.read(name, true);
+          if (header.id !== id || typeof header.sessionId !== 'string')
             throw new Error('Invalid Pi journal identity');
-          metadata = { id, sessionId: record.sessionId };
-          if (!hasResponse && ownerAlive((record.owner ?? {}) as { pid?: number; start?: string }))
+          metadata = { id, sessionId: header.sessionId };
+          if (!hasResponse && ownerAlive((header.owner ?? {}) as { pid?: number; start?: string }))
             continue;
         }
         processed++;
