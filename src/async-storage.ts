@@ -212,6 +212,17 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['auditBranchId']>> {
     return this.call('auditBranchId', args, 'live');
   }
+  homeSummaryPage(
+    ...args: Parameters<Storage['homeSummaryPage']>
+  ): Promise<ReturnType<Storage['homeSummaryPage']>> {
+    return this.call('homeSummaryPage', args, 'interactive');
+  }
+  refreshHomeCache(limit = 4): Promise<ReturnType<Storage['refreshHomeCache']>> {
+    return this.call('refreshHomeCache', [limit]);
+  }
+  homeOverviewSnapshot(): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
+    return this.call('homeOverviewSnapshot', [], 'interactive');
+  }
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
   ): Promise<ReturnType<Storage['homeSessionPage']>> {

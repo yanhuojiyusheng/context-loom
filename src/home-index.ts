@@ -1,0 +1,196 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { costCacheVersion } from './cost.ts';
+import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
+
+/** Rebuildable metadata only. No request, response, or Pi-history body is stored here. */
+export interface HomeSessionRow {
+  key: string;
+  sessionId: string;
+  sourceId: string | null;
+  conflict: boolean;
+  sessionName: string | null;
+  firstUser: string | null;
+  question: { goalId: string; objective: string | null } | null;
+  requests: number;
+  interrupted: number;
+  tokens: number | null;
+  tokenCount: number;
+  model: string | null;
+  updated: string | null;
+  cost: { amount: number; covered: number; count: number };
+  source?: Record<string, unknown>;
+}
+const version = `home-index-v1:${costCacheVersion}`;
+const fields = {
+  updated: 'updated',
+  requests: 'requests',
+  tokens: 'tokens',
+  cost: 'amount',
+  model: 'model',
+};
+
+/** One row per ranked session; writes mark a key, and background work replaces just that key. */
+export class HomeIndex {
+  private readonly db: DatabaseSync;
+  private readonly load: (session: string) => HomeSessionRow[];
+
+  constructor(db: DatabaseSync, load: (session: string) => HomeSessionRow[]) {
+    this.db = db;
+    this.load = load;
+    db.exec(`CREATE TABLE IF NOT EXISTS home_cache_state (
+      id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS home_session_versions (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS home_cache_dirty (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS home_session_rows (
+      key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
+      updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
+      summary TEXT NOT NULL, generated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
+    CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id);`);
+    for (const [sort, column] of Object.entries(fields)) {
+      for (const direction of ['asc', 'desc'])
+        db.exec(`CREATE INDEX IF NOT EXISTS home_rank_${sort}_${direction}
+        ON home_session_rows((${column} IS NULL), ${column} ${direction}, updated DESC, key)`);
+    }
+    const mark = (select: string) => `
+      INSERT INTO home_session_versions(session_id,revision) ${select}
+        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+      INSERT INTO home_cache_dirty(session_id,revision) ${select}
+        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+      UPDATE home_cache_state SET revision=revision+1 WHERE id=1;`;
+    const direct = (expression: string) => `SELECT ${expression},1 WHERE ${expression} IS NOT NULL`;
+    const source = (expression: string) =>
+      `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL`;
+    const record = (expression: string) =>
+      `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL`;
+    for (const table of [
+      'records',
+      'pi_sources',
+      'pi_hidden',
+      'pi_generations',
+      'request_costs',
+      'pi_costs',
+    ]) {
+      for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+        const refs = event === 'INSERT' ? ['NEW'] : event === 'DELETE' ? ['OLD'] : ['OLD', 'NEW'];
+        const body = refs
+          .map((ref) =>
+            mark(
+              table === 'pi_generations' || table === 'pi_costs'
+                ? source(`${ref}.source_id`)
+                : table === 'request_costs'
+                  ? record(`${ref}.record_id`)
+                  : direct(`${ref}.session_id`),
+            ),
+          )
+          .join('\n');
+        db.exec(`CREATE TRIGGER IF NOT EXISTS home_dirty_${table}_${event.toLowerCase()}
+          AFTER ${event} ON ${table} BEGIN ${body} END;`);
+      }
+    }
+    const state = db.prepare('SELECT version FROM home_cache_state WHERE id=1').get();
+    if (state?.version !== version) {
+      db.exec('SAVEPOINT home_seed');
+      try {
+        db.prepare(`INSERT INTO home_cache_state(id,version,revision) VALUES(1,?,1)
+          ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`).run(version);
+        db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
+          SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
+          UNION SELECT session_id,1 FROM pi_sources;
+          INSERT INTO home_cache_dirty(session_id,revision)
+          SELECT session_id,1 FROM home_session_versions WHERE 1
+          ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;`);
+        db.exec('RELEASE home_seed');
+      } catch (error) {
+        db.exec('ROLLBACK TO home_seed; RELEASE home_seed');
+        throw error;
+      }
+    }
+  }
+
+  revision(session?: string): string {
+    return String(
+      session === undefined
+        ? (this.db.prepare('SELECT revision FROM home_cache_state WHERE id=1').get()?.revision ?? 0)
+        : (this.db
+            .prepare('SELECT revision FROM home_session_versions WHERE session_id=?')
+            .get(session)?.revision ?? 0),
+    );
+  }
+
+  refresh(limit = 4): { updated: number; pending: number } {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+      throw new Error('Invalid home refresh limit');
+    const dirty = this.db
+      .prepare('SELECT session_id,revision FROM home_cache_dirty ORDER BY rowid LIMIT ?')
+      .all(limit);
+    const insert = this.db.prepare(`INSERT INTO home_session_rows
+      (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+    for (const item of dirty) {
+      const rows = this.load(String(item.session_id));
+      this.db.exec('SAVEPOINT home_refresh');
+      try {
+        this.db
+          .prepare('DELETE FROM home_session_rows WHERE session_id=?')
+          .run(String(item.session_id));
+        for (const row of rows)
+          insert.run(
+            row.key,
+            row.sessionId,
+            row.sourceId,
+            row.updated,
+            row.requests,
+            row.tokens,
+            row.cost.covered ? row.cost.amount : null,
+            row.model,
+            JSON.stringify(row),
+            new Date().toISOString(),
+          );
+        // Cost backfill can dirty this session during load. Keep that newer work for the next pass.
+        this.db
+          .prepare('DELETE FROM home_cache_dirty WHERE session_id=? AND revision=?')
+          .run(String(item.session_id), Number(item.revision));
+        this.db.exec('RELEASE home_refresh');
+      } catch (error) {
+        this.db.exec('ROLLBACK TO home_refresh; RELEASE home_refresh');
+        throw error;
+      }
+    }
+    return {
+      updated: dirty.length,
+      pending: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0),
+    };
+  }
+
+  page(page: number, limit: number, sort: HomeSessionSort, direction: HomeSortDirection) {
+    if (
+      !Number.isSafeInteger(page) ||
+      page < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      !Object.hasOwn(fields, sort) ||
+      !['asc', 'desc'].includes(direction)
+    )
+      throw new Error('Invalid home page');
+    const column = fields[sort];
+    const rows = this.db
+      .prepare(`SELECT summary,generated_at FROM home_session_rows
+      ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
+      .all(limit, page * limit);
+    const pending = Number(
+      this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
+    );
+    return {
+      total: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0),
+      rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
+      generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
+      revision: this.revision(),
+      stale: pending > 0,
+      pending,
+    };
+  }
+}

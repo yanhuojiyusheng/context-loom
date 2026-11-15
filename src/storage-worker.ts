@@ -71,6 +71,15 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'auditBranchId':
         result = storage.auditBranchId(...(args as Parameters<Storage['auditBranchId']>));
         break;
+      case 'homeSummaryPage':
+        result = storage.homeSummaryPage(...(args as Parameters<Storage['homeSummaryPage']>));
+        break;
+      case 'refreshHomeCache':
+        result = storage.refreshHomeCache(args[0] as number);
+        break;
+      case 'homeOverviewSnapshot':
+        result = storage.homeOverviewSnapshot();
+        break;
       case 'homeSessionPage':
         result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
         break;

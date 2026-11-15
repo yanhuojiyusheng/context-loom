@@ -187,6 +187,77 @@ export function createLoomServer({
     console.error(`[loom] ${message}`);
   };
   const active = new Set<string>();
+  let homeStopped = false;
+  let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
+  let homeCachePending: Promise<void> | undefined;
+  let overviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let overviewAttemptedAt = 0;
+  let overviewError: string | null = null;
+  let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
+  let overviewReadPending:
+    | Promise<Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>>
+    | undefined;
+  const readHomeOverview = () => {
+    if (overviewSnapshot) return Promise.resolve(overviewSnapshot);
+    overviewReadPending ??= storage
+      .homeOverviewSnapshot()
+      .then((snapshot) => {
+        overviewSnapshot = snapshot;
+        return snapshot;
+      })
+      .finally(() => {
+        overviewReadPending = undefined;
+      });
+    return overviewReadPending;
+  };
+  const warmHomeCache = () => {
+    if (homeStopped || homeCachePending) return;
+    if (homeCacheTimer) clearTimeout(homeCacheTimer);
+    homeCachePending = (async () => {
+      // Each session is a separate low-priority worker job: writes and clicks can run between them.
+      for (let i = 0; i < 8 && !homeStopped; i++) {
+        const refreshed = await storage.refreshHomeCache(1);
+        if (refreshed.updated && overviewSnapshot)
+          overviewSnapshot = { ...overviewSnapshot, stale: true };
+        if (!refreshed.pending) break;
+      }
+    })()
+      .catch((error) => warn(`首页索引更新失败：${errorReason(error)}`))
+      .finally(() => {
+        homeCachePending = undefined;
+        if (!homeStopped) homeCacheTimer = setTimeout(warmHomeCache, 250).unref();
+      });
+  };
+  const refreshHomeOverview = () => {
+    if (homeStopped) return false;
+    if (!overviewTimer)
+      overviewTimer = setTimeout(() => {
+        overviewTimer = undefined;
+        refreshHomeOverview();
+      }, 30_000).unref();
+    if (costTotalsPending) return true;
+    if (Date.now() - overviewAttemptedAt < 30_000) return false;
+    overviewAttemptedAt = Date.now();
+    costTotalsPending = storage
+      .listSessionCostTotals()
+      .then(async (totals) => {
+        overviewSnapshot = await storage.homeOverviewSnapshot();
+        return totals;
+      })
+      .finally(() => {
+        costTotalsPending = undefined;
+      });
+    void costTotalsPending.then(
+      () => {
+        overviewError = null;
+      },
+      (error) => {
+        overviewError = errorReason(error);
+        warn(`首页汇总更新失败：${overviewError}`);
+      },
+    );
+    return true;
+  };
   let buildWarning = false;
   let storageError: string | null = null;
   let missing = 0;
@@ -598,6 +669,16 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid sort' });
           return;
         }
+        if (params.get('format') === 'summary') {
+          const result = await storage.homeSummaryPage(page, limit, sort, direction);
+          warmHomeCache();
+          json(res, 200, {
+            ...result,
+            format: 'summary',
+            hidden: await storage.listHiddenPiSessions(),
+          });
+          return;
+        }
         // 费用排序需要全库汇总；已有首页总览时直接复用，避免每个分页都等待。
         if (sort === 'cost' && !(await storage.lastSessionCostTotals())) {
           if (!costTotalsPending) {
@@ -961,6 +1042,17 @@ export function createLoomServer({
           }
           return;
         }
+      }
+      if (req.method === 'GET' && path === '/api/home/overview') {
+        const snapshot = await readHomeOverview();
+        const refreshing = refreshHomeOverview();
+        json(res, 200, {
+          ...snapshot,
+          stale: snapshot.stale || refreshing,
+          refreshing,
+          error: overviewError,
+        });
+        return;
       }
       if (req.method === 'GET' && path === '/api/cost-totals/snapshot') {
         json(res, 200, await storage.lastSessionCostTotals());
@@ -1385,6 +1477,11 @@ export function createLoomServer({
     },
     async shutdown(): Promise<void> {
       syncStarted = false;
+      homeStopped = true;
+      if (homeCacheTimer) clearTimeout(homeCacheTimer);
+      if (overviewTimer) clearTimeout(overviewTimer);
+      await homeCachePending;
+      await costTotalsPending?.catch(() => {});
       const errors: unknown[] = [];
       // 归属扫描和请求写入排队走同一个存储通道，关队列前先让它落地。
       await auditBackfill;

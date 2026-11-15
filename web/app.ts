@@ -19,6 +19,26 @@ interface Summary {
   // pi-goal 的完成审核：按提示词里的 goal id 归属的会话。
   question?: { goalId: string; objective: string | null } | null;
 }
+interface HomeSessionRow {
+  key: string;
+  sessionId: string;
+  sourceId: string | null;
+  conflict: boolean;
+  sessionName: string | null;
+  firstUser: string | null;
+  question: Summary['question'];
+  requests: number;
+  interrupted: number;
+  tokens: number | null;
+  tokenCount: number;
+  model: string | null;
+  updated: string | null;
+  cost: { amount: number; covered: number; count: number };
+  source?: PiSource;
+}
+let homeRows: HomeSessionRow[] | undefined;
+let homeRowsStale = false;
+let homeRowsPending = 0;
 interface BackendProfile {
   // 基线估算值：只含一句「hi」的请求也要付这么多，和请求内容无关；null = 未实测。
   hidden: number | null;
@@ -2245,6 +2265,14 @@ function renderOverview(
 ) {
   const section = el(home ? 'home-overview' : 'session-overview');
   section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
+  if (home && homeOverviewGeneratedAt)
+    section.append(
+      node(
+        'p',
+        `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString()}${homeCostStale ? ' · 正在后台更新' : ''}`,
+        'muted overview-hint',
+      ),
+    );
   if (home && homeCostStale && homeCostTotals !== null)
     section.append(
       node(
@@ -3925,6 +3953,9 @@ interface HomeCostTotal {
   totalCount?: number;
   cachedCount?: number;
 }
+let homeOverviewAvailable: boolean | undefined;
+let homeOverviewGeneratedAt: string | null = null;
+let homeOverviewPending = false;
 let homeCostTotals: HomeCostTotal[] | null = null;
 let homeCostError = false;
 let homeCostPending = false;
@@ -3992,7 +4023,44 @@ async function refreshPi() {
     },
   );
   const syncRequest = api<PiSyncStatus>('/api/pi/sync');
-  if (sessionId === null && !homeSnapshotRequested) {
+  if (sessionId === null && homeOverviewAvailable !== false && !homeOverviewPending) {
+    homeOverviewPending = true;
+    void api<{
+      totals: HomeCostTotal[] | null;
+      generatedAt: string | null;
+      stale: boolean;
+      error: string | null;
+    }>('/api/home/overview')
+      .then((snapshot) => {
+        homeOverviewAvailable = true;
+        const changed =
+          JSON.stringify([
+            homeCostTotals,
+            homeCostStale,
+            homeCostError,
+            homeOverviewGeneratedAt,
+          ]) !==
+          JSON.stringify([
+            snapshot.totals,
+            snapshot.stale,
+            Boolean(snapshot.error),
+            snapshot.generatedAt,
+          ]);
+        homeCostTotals = snapshot.totals;
+        homeCostStale = snapshot.stale;
+        homeCostError = Boolean(snapshot.error);
+        homeOverviewGeneratedAt = snapshot.generatedAt;
+        if (changed) renderList();
+      })
+      .catch(() => {
+        homeOverviewAvailable = false;
+      })
+      .finally(() => {
+        homeOverviewPending = false;
+        if (homeOverviewAvailable === false) void refreshPi();
+      });
+  }
+  if (sessionId === null && homeOverviewAvailable === false && !homeSnapshotRequested) {
     homeSnapshotRequested = true;
     const snapshotRevision = homeSnapshotRevision;
     void api<HomeCostTotal[] | null>('/api/cost-totals/snapshot')
@@ -4011,7 +4079,7 @@ async function refreshPi() {
   }
   // 费用汇总要扫全库并重算缓存；每 2 秒跑一次会拖慢所有接口。数据指纹变了才重取，
   // 另外每 30 秒兜底刷新一次，新记录和迟到的费用最终都会出现。
-  if (sessionId === null && !homeCostPending) {
+  if (sessionId === null && homeOverviewAvailable === false && !homeCostPending) {
     const costKey = JSON.stringify([
       records.map((item) => [item.id, item.cost?.amount ?? null]),
       piSources.map((item) => [item.id, item.hidden, item.replies ?? 0, item.totalTokens ?? 0]),
@@ -4114,7 +4182,153 @@ function refreshSessionTimes() {
               : `${seconds}s`;
   }
 }
+function renderSessionPagination() {
+  const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
+  const pagination = el('session-pagination');
+  pagination.replaceChildren();
+  if (homeSessionTotal > sessionsPerPage) {
+    const first = node('button', '首页');
+    first.type = 'button';
+    first.disabled = sessionPage === 0;
+    first.addEventListener('click', () => {
+      sessionPage = 0;
+      void refresh();
+    });
+    const previous = node('button', '上一页');
+    previous.type = 'button';
+    previous.disabled = sessionPage === 0;
+    previous.addEventListener('click', () => {
+      sessionPage--;
+      void refresh();
+    });
+    const next = node('button', '下一页');
+    next.type = 'button';
+    next.disabled = sessionPage === pages - 1;
+    next.addEventListener('click', () => {
+      sessionPage++;
+      void refresh();
+    });
+    const last = node('button', '尾页');
+    last.type = 'button';
+    last.disabled = sessionPage === pages - 1;
+    last.addEventListener('click', () => {
+      sessionPage = pages - 1;
+      void refresh();
+    });
+    const label = node('label', '跳至 ');
+    const input = node('input');
+    input.type = 'number';
+    input.min = '1';
+    input.max = String(pages);
+    input.step = '1';
+    input.setAttribute('aria-label', '跳转页码');
+    label.append(input);
+    const jump = node('button', '跳转');
+    jump.type = 'button';
+    const error = node('span', '', 'pagination-error');
+    error.setAttribute('role', 'status');
+    const go = () => {
+      const page = Number(input.value);
+      if (!input.value.trim() || !Number.isInteger(page) || page < 1 || page > pages) {
+        error.textContent = `请输入 1 到 ${pages} 的整数页码`;
+        return;
+      }
+      sessionPage = page - 1;
+      void refresh();
+    };
+    jump.addEventListener('click', go);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') go();
+    });
+    pagination.append(
+      first,
+      previous,
+      node('span', `第 ${sessionPage + 1} / ${pages} 页`),
+      next,
+      last,
+      label,
+      jump,
+      error,
+    );
+  }
+}
+function renderHomeSummary() {
+  renderOverview([], [], true);
+  el('session-count').textContent =
+    `${homeSessionTotal} 个会话${homeRowsStale ? '（更新中）' : ''}`;
+  const list = el('sessions');
+  list.replaceChildren();
+  for (const data of homeRows ?? []) {
+    const row = node('tr', undefined, 'session-row');
+    const summary: Summary = {
+      id: data.key,
+      sessionId: data.sessionId,
+      createdAt: data.updated ?? '',
+      complete: true,
+      sessionName: data.sessionName,
+      firstUser: data.firstUser,
+      question: data.question ?? null,
+    };
+    const title = node('td');
+    const link = node('a', sessionTitle([summary], data.sessionId, data.source), 'session-link');
+    link.href = `/?session=${encodeURIComponent(data.sessionId)}${data.sourceId ? `&source=${encodeURIComponent(data.sourceId)}` : ''}`;
+    link.title = data.sessionId;
+    title.append(link);
+    if (data.source)
+      title.append(
+        node(
+          'small',
+          ` · pi 来源：${data.source.path ?? data.sourceId}${data.conflict ? '（冲突，归属不确定）' : ''}`,
+          'session-coverage',
+        ),
+      );
+    const count = node('td', String(data.requests));
+    if (data.interrupted)
+      count.append(node('small', ` · ${data.interrupted} 条残缺`, 'session-coverage'));
+    if (data.source?.replies)
+      count.append(node('small', ` · pi ${data.source.replies} 条回复`, 'session-coverage'));
+    const tokens = node('td', data.tokens === null ? '未知' : formatTokens(data.tokens));
+    tokens.title = `${data.tokenCount}/${data.requests} 次请求有完整用量；历史上下文重复计入。`;
+    if (data.tokenCount > 0 && data.tokenCount < data.requests)
+      tokens.append(node('small', `（${data.tokenCount}/${data.requests}）`, 'session-coverage'));
+    const cost = node(
+      'td',
+      data.cost.covered
+        ? data.cost.amount > 0 && data.cost.amount < 0.0001
+          ? '<$0.0001'
+          : `$${data.cost.amount.toFixed(4)}`
+        : '未知',
+    );
+    cost.title = `${data.cost.covered}/${data.cost.count} 条记录有费用；按官方价格估算。`;
+    if (data.cost.covered > 0 && data.cost.covered < data.cost.count)
+      cost.append(node('small', `（${data.cost.covered}/${data.cost.count}）`, 'session-coverage'));
+    const time = node('td', '—');
+    if (data.updated) {
+      time.dataset.updatedAt = data.updated;
+      time.title = new Date(data.updated).toLocaleString();
+    }
+    row.append(title, count, tokens, cost, node('td', data.model ?? '—'), time);
+    list.append(row);
+  }
+  if (!homeRows?.length) {
+    const row = node('tr');
+    const cell = node(
+      'td',
+      homeRowsPending ? '正在准备会话列表，稍后会自动更新。' : '暂无会话。',
+      'empty',
+    );
+    cell.setAttribute('colspan', '6');
+    row.append(cell);
+    list.append(row);
+  }
+  refreshSessionTimes();
+  renderSessionPagination();
+}
 function renderList() {
+  if (sessionId === null && homeRows !== undefined) {
+    renderHomeSummary();
+    return;
+  }
   if (sessionId === null) {
     const sessions = new Map<string, Summary[]>();
     for (const record of records) {
@@ -4188,7 +4402,6 @@ function renderList() {
     el('session-count').textContent = `${homeSessionTotal} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
-    const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
     const visible = rows;
     for (const rowData of visible) {
       const { id, items, source } = rowData;
@@ -4297,73 +4510,7 @@ function renderList() {
       row.append(cell);
       list.append(row);
     }
-    const pagination = el('session-pagination');
-    pagination.replaceChildren();
-    if (homeSessionTotal > sessionsPerPage) {
-      const first = node('button', '首页');
-      first.type = 'button';
-      first.disabled = sessionPage === 0;
-      first.addEventListener('click', () => {
-        sessionPage = 0;
-        void refresh();
-      });
-      const previous = node('button', '上一页');
-      previous.type = 'button';
-      previous.disabled = sessionPage === 0;
-      previous.addEventListener('click', () => {
-        sessionPage--;
-        void refresh();
-      });
-      const next = node('button', '下一页');
-      next.type = 'button';
-      next.disabled = sessionPage === pages - 1;
-      next.addEventListener('click', () => {
-        sessionPage++;
-        void refresh();
-      });
-      const last = node('button', '尾页');
-      last.type = 'button';
-      last.disabled = sessionPage === pages - 1;
-      last.addEventListener('click', () => {
-        sessionPage = pages - 1;
-        void refresh();
-      });
-      const label = node('label', '跳至 ');
-      const input = node('input');
-      input.type = 'number';
-      input.min = '1';
-      input.max = String(pages);
-      input.step = '1';
-      input.setAttribute('aria-label', '跳转页码');
-      label.append(input);
-      const jump = node('button', '跳转');
-      jump.type = 'button';
-      const error = node('span', '', 'pagination-error');
-      error.setAttribute('role', 'status');
-      const go = () => {
-        const page = Number(input.value);
-        if (!input.value.trim() || !Number.isInteger(page) || page < 1 || page > pages) {
-          error.textContent = `请输入 1 到 ${pages} 的整数页码`;
-          return;
-        }
-        sessionPage = page - 1;
-        void refresh();
-      };
-      jump.addEventListener('click', go);
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') go();
-      });
-      pagination.append(
-        first,
-        previous,
-        node('span', `第 ${sessionPage + 1} / ${pages} 页`),
-        next,
-        last,
-        label,
-        jump,
-        error,
-      );
-    }
+    renderSessionPagination();
     return;
   }
   const items = currentRecords();
@@ -4425,10 +4572,44 @@ async function refresh() {
         records: Summary[];
         hidden: PiSource[];
         order?: { sessionId: string; sourceId: string | null }[];
+        format?: string;
+        rows?: HomeSessionRow[];
+        stale?: boolean;
+        pending?: number;
       }>(
-        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}`,
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary`,
       );
       if (seq !== homePageSequence) return;
+      if (page.format === 'summary' && Array.isArray(page.rows)) {
+        clearOperationError('list');
+        const changed =
+          JSON.stringify([
+            homeRows,
+            homeSessionTotal,
+            homeRowsStale,
+            homeRowsPending,
+            homeHiddenSources,
+          ]) !==
+          JSON.stringify([page.rows, page.total, page.stale, page.pending, page.hidden ?? []]);
+        homeRows = page.rows;
+        homeSessionTotal = page.total;
+        homeRowsStale = page.stale ?? false;
+        homeRowsPending = page.pending ?? 0;
+        homeHiddenSources = page.hidden ?? [];
+        piSources = page.rows.flatMap((row) => (row.source ? [row.source] : []));
+        piSourcesAvailable = true;
+        if (sessionPage > Math.max(0, Math.ceil(page.total / sessionsPerPage) - 1)) {
+          sessionPage = Math.max(0, Math.ceil(page.total / sessionsPerPage) - 1);
+          void refresh();
+          return;
+        }
+        if (changed) {
+          renderList();
+          renderPiSync(latestPiSyncStatus);
+        }
+        refreshSessionTimes();
+        return;
+      }
       if (
         !Array.isArray(page.sources) ||
         !Array.isArray(page.records) ||

@@ -10,6 +10,7 @@ import {
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
+import { HomeIndex, type HomeSessionRow } from './home-index.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
 import { type PiRequestImport, samePiRecordedReply } from './pi-reconstructed.ts';
@@ -188,10 +189,16 @@ export class Storage {
   private readonly snapshots: SnapshotStore;
   private readonly path: string;
   private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
+  private homeIndex: HomeIndex | undefined;
   private overviewRevision = 0;
   private readonly totalsBatches = new Map<
     string,
-    { sources: string; revision: number; iterator: Generator<void, SessionCostTotal[], void> }
+    {
+      sources: string;
+      revision: number;
+      homeRevision: string;
+      iterator: Generator<void, SessionCostTotal[], void>;
+    }
   >();
   private readonly costBatches = new Map<
     string,
@@ -1254,6 +1261,96 @@ export class Storage {
         .prepare('INSERT OR IGNORE INTO pi_generations (source_id, generation) VALUES (?, 0)')
         .run(source.id);
     });
+  }
+
+  private home(): HomeIndex {
+    this.homeIndex ??= new HomeIndex(this.db, (session) => this.buildHomeRows(session));
+    return this.homeIndex;
+  }
+
+  refreshHomeCache(limit = 4) {
+    return this.home().refresh(limit);
+  }
+
+  homeSummaryPage(
+    page: number,
+    limit: number,
+    sort: HomeSessionSort = 'updated',
+    direction: HomeSortDirection = 'desc',
+  ) {
+    return this.home().page(page, limit, sort, direction);
+  }
+
+  private buildHomeRows(session: string): HomeSessionRow[] {
+    const records = this.list([session], true);
+    const ids = this.db
+      .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status<>'cleaned'")
+      .all(session)
+      .map((row) => String(row.id));
+    const sources = ids.length ? this.listPiSources(ids) : [];
+    if (
+      sources.length === 1 &&
+      this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
+    )
+      return [];
+    const make = (
+      items: typeof records,
+      source: (typeof sources)[number] | undefined,
+      conflict: boolean,
+    ): HomeSessionRow => {
+      const actual: Record<string, unknown>[] = items.map((item) => ({
+        ...item.summary,
+        branchId: item.branchId,
+        createdAt: item.createdAt,
+      }));
+      const usage = sumUsage(actual);
+      const sourceTokens =
+        typeof source?.totalTokens === 'number' && source.totalTokens > 0
+          ? source.totalTokens
+          : null;
+      const nonblank = (value: unknown): value is string =>
+        typeof value === 'string' && value.trim().length > 0;
+      const model =
+        actual.map((item) => item.responseModel).find(nonblank) ??
+        actual.map((item) => item.model).find(nonblank) ??
+        (nonblank(source?.lastModel) ? source.lastModel : null);
+      const updated =
+        [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
+      const costs = source ? object(source.sessionCosts) : sumSessionCosts([], actual);
+      return {
+        key: conflict ? `source:${String(source?.id)}` : `session:${session}`,
+        sessionId: session,
+        sourceId: source ? String(source.id) : null,
+        conflict,
+        sessionName:
+          actual.map((item) => item.sessionName).find(nonblank) ??
+          (nonblank(source?.sessionName) ? source.sessionName : null),
+        firstUser:
+          actual.map((item) => item.firstUser).find(nonblank) ??
+          (nonblank(source?.firstUser) ? source.firstUser : null),
+        question: items.find((item) => item.question)?.question ?? null,
+        requests: items.length,
+        interrupted: items.filter(
+          (item) => item.status === 'interrupted' || item.status === 'error',
+        ).length,
+        tokens: usage.totalCount ? usage.totalTokens : sourceTokens,
+        tokenCount: usage.totalCount,
+        model,
+        updated,
+        cost: {
+          amount: Number(costs.amount ?? 0),
+          covered: Number(costs.covered ?? 0),
+          count: Number(costs.count ?? 0),
+        },
+        ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
+      };
+    };
+    if (sources.length <= 1)
+      return records.length || sources.length ? [make(records, sources[0], false)] : [];
+    return [
+      ...(records.length ? [make(records, undefined, false)] : []),
+      ...sources.map((source) => make([], source, true)),
+    ];
   }
 
   homeSessionPage(
@@ -2548,11 +2645,7 @@ export class Storage {
 
   private clearOverviewSnapshot(invalidate = true): void {
     if (invalidate) this.overviewRevision++;
-    this.db
-      .prepare(
-        "DELETE FROM session_cost_totals WHERE scope IN ('overview:snapshot', 'clones:global')",
-      )
-      .run();
+    this.db.prepare("DELETE FROM session_cost_totals WHERE scope = 'clones:global'").run();
   }
 
   lastSessionCostTotals(): SessionCostTotal[] | null {
@@ -2570,11 +2663,38 @@ export class Storage {
     }
   }
 
-  private saveOverviewSnapshot(totals: SessionCostTotal[]): void {
+  homeOverviewSnapshot() {
+    const revision = this.home().revision();
+    const row = this.db
+      .prepare(
+        "SELECT summary,revision,fingerprint FROM session_cost_totals WHERE scope='overview:snapshot'",
+      )
+      .get();
+    let metadata: { generatedAt?: string; revision?: string } = {};
+    try {
+      metadata = JSON.parse(String(row?.revision ?? '{}'));
+    } catch {
+      /* Older snapshots have no timestamp. */
+    }
+    return {
+      totals: this.lastSessionCostTotals(),
+      generatedAt: metadata.generatedAt ?? null,
+      stale: !row || row.fingerprint !== sessionTotalsVersion || metadata.revision !== revision,
+    };
+  }
+
+  private saveOverviewSnapshot(
+    totals: SessionCostTotal[],
+    revision = this.home().revision(),
+  ): void {
     this.db
-      .prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES ('overview:snapshot',?,?)
-      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`)
-      .run(sessionTotalsVersion, JSON.stringify(totals));
+      .prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary,revision) VALUES ('overview:snapshot',?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,revision=excluded.revision`)
+      .run(
+        sessionTotalsVersion,
+        JSON.stringify(totals),
+        JSON.stringify({ generatedAt: new Date().toISOString(), revision }),
+      );
   }
 
   /** Return null if any source changed while its cost data was being prepared. */
@@ -2636,6 +2756,7 @@ export class Storage {
       batch = {
         sources: JSON.stringify(this.sessionCostSources()),
         revision: this.overviewRevision,
+        homeRevision: this.home().revision(),
         iterator: this.sessionCostTotalsSteps(true),
       };
       this.totalsBatches.set(token, batch);
@@ -2645,12 +2766,10 @@ export class Storage {
       if (!step.done) return { done: false };
       this.totalsBatches.delete(token);
       const result =
-        batch.revision === this.overviewRevision &&
-        batch.sources === JSON.stringify(this.sessionCostSources())
-          ? step.value
-          : null;
-      if (batch.revision !== this.overviewRevision) this.clearOverviewSnapshot(false);
-      if (result) this.saveOverviewSnapshot(result);
+        batch.sources === JSON.stringify(this.sessionCostSources()) ? step.value : null;
+      // Captures are the immutable metadata array read at iterator start. Concurrent request
+      // writes make this a stale snapshot, but must not discard every completed calculation.
+      if (result) this.saveOverviewSnapshot(result, batch.homeRevision);
       return { done: true, result };
     } catch (error) {
       this.totalsBatches.delete(token);

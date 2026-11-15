@@ -161,7 +161,8 @@ test('persists the last completed overview across storage restarts', () => {
     storage = new Storage(path);
     assert.deepEqual(storage.lastSessionCostTotals(), expected);
     storage.hidePiSession('hidden');
-    assert.equal(storage.lastSessionCostTotals(), null);
+    assert.deepEqual(storage.lastSessionCostTotals(), expected);
+    assert.equal(storage.homeOverviewSnapshot().stale, true);
   } finally {
     storage.close();
     rmSync(dir, { recursive: true, force: true });
@@ -273,7 +274,7 @@ test('cost backfill reads under the same write transaction as its cache updates'
   }
 });
 
-test('batched overview discards captured requests changed between its steps', () => {
+test('batched overview publishes a dated snapshot during captured writes and marks it stale', () => {
   const storage = new Storage(':memory:');
   try {
     storage.create({ id: 'first', sessionId: 's', createdAt: '2026-01-01', request: {} });
@@ -281,12 +282,15 @@ test('batched overview discards captured requests changed between its steps', ()
     assert.equal(step.done, false);
     storage.create({ id: 'second', sessionId: 's', createdAt: '2026-01-02', request: {} });
     while (!step.done) step = storage.nextTotalsBatch('create');
-    assert.equal(step.result, null);
+    assert.ok(step.result);
+    assert.equal(storage.homeOverviewSnapshot().stale, true);
+    assert.deepEqual(storage.homeOverviewSnapshot().totals, step.result);
     step = storage.nextTotalsBatch('complete');
     assert.equal(step.done, false);
     storage.complete('first', { status: 'complete', response: {}, rawResponse: '', summary: {} });
     while (!step.done) step = storage.nextTotalsBatch('complete');
-    assert.equal(step.result, null);
+    assert.ok(step.result);
+    assert.equal(storage.homeOverviewSnapshot().stale, true);
     step = storage.nextTotalsBatch('cost');
     assert.equal(step.done, false);
     storage.saveRequestCost('first', {
@@ -299,7 +303,10 @@ test('batched overview discards captured requests changed between its steps', ()
       period: 'peak',
     });
     while (!step.done) step = storage.nextTotalsBatch('cost');
-    assert.equal(step.result, null);
+    assert.ok(step.result);
+    assert.equal(storage.homeOverviewSnapshot().stale, true);
+    storage.listSessionCostTotals();
+    assert.equal(storage.homeOverviewSnapshot().stale, false);
   } finally {
     storage.close();
   }

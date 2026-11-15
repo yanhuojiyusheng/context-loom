@@ -414,7 +414,8 @@ test('prune keeps the newest and unfinished records, pi sources and fresh cost c
   try {
     await seedOffline(dir);
     const storage = new Storage(join(dir, 'loom.sqlite'));
-    assert.ok(storage.lastSessionCostTotals(), 'the seeded run leaves a cost snapshot');
+    const snapshot = storage.lastSessionCostTotals();
+    assert.ok(snapshot, 'the seeded run leaves a cost snapshot');
     storage.close();
     const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
     assert.equal(pruned.code, 0);
@@ -428,8 +429,9 @@ test('prune keeps the newest and unfinished records, pi sources and fresh cost c
       ['new', 'pending'],
     );
     assert.equal(reopened.listPiSources().length, 1);
-    // 删除记录后旧的全局成本快照必须失效，由下一次请求重算。
-    assert.equal(reopened.lastSessionCostTotals(), null);
+    // 删除后仍显示有时间标记的上次汇总，由后台更新其过期状态。
+    assert.deepEqual(reopened.lastSessionCostTotals(), snapshot);
+    assert.equal(reopened.homeOverviewSnapshot().stale, true);
     reopened.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

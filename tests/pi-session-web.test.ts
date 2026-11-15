@@ -279,6 +279,7 @@ async function page(
       },
     }),
     AbortController,
+    TextDecoder,
     clearTimeout: () => {},
     setTimeout: (callback: () => void) => {
       poll = callback;
@@ -294,6 +295,10 @@ async function page(
       const method = options?.method ?? 'GET';
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
       if (options?.signal) signals.set(path, options.signal);
+      if (Object.hasOwn(initialResponses, path)) {
+        const value = initialResponses[path];
+        return value instanceof Response ? value : Response.json(value);
+      }
       if (path === '/api/cost-totals') return costResponse ?? Response.json(costTotals);
       if (path === '/api/requests' || path.startsWith('/api/requests?session='))
         return Response.json(
@@ -558,6 +563,52 @@ async function page(
     },
   };
 }
+test('compact homepage renders summaries and a dated saved overview without request lists', async () => {
+  const app = await page('', [], undefined, [], {
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary': {
+      total: 1,
+      format: 'summary',
+      stale: true,
+      pending: 1,
+      generatedAt: '2026-11-14T00:00:00Z',
+      hidden: [],
+      rows: [
+        {
+          key: 'session:fast',
+          sessionId: 'fast',
+          sourceId: null,
+          conflict: false,
+          sessionName: 'Fast cached session',
+          firstUser: null,
+          question: null,
+          requests: 25000,
+          interrupted: 2,
+          tokens: 123456,
+          tokenCount: 24998,
+          model: 'actual-backend',
+          updated: '2026-11-14T00:00:00Z',
+          cost: { amount: 4.2, covered: 24998, count: 25000 },
+        },
+      ],
+    },
+    '/api/home/overview': {
+      totals: [{ amount: 4.2, covered: 24998, count: 25000 }],
+      generatedAt: '2026-11-14T00:00:00Z',
+      stale: true,
+      refreshing: true,
+      error: null,
+    },
+  });
+  await tick();
+  assert.match(app.el('sessions').text(), /Fast cached session/);
+  assert.match(app.el('sessions').text(), /25000/);
+  assert.match(app.el('sessions').text(), /actual-backend/);
+  assert.match(app.el('home-overview').text(), /快照时间/);
+  assert.match(app.el('home-overview').text(), /4\.2000/);
+  assert.ok(!app.calls.some((call) => call.path === '/api/cost-totals'));
+  assert.ok(!app.calls.some((call) => call.path === '/api/requests'));
+});
+
 test('file-based Pi current works offline and labels the recorded source without a connection gate', async () => {
   const view = await page('?session=session');
   view.setPiCurrent({
