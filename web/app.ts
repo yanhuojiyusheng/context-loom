@@ -37,6 +37,7 @@ interface HomeSessionRow {
   source?: PiSource;
 }
 let homeRows: HomeSessionRow[] | undefined;
+let homePageReady = false;
 let homeRowsStale = false;
 let homeRowsPending = 0;
 let sessionRevision: string | undefined;
@@ -4050,6 +4051,10 @@ function updatePiSyncError(status: PiSyncStatus | null) {
   warning.textContent = messages.join('\n');
   warning.hidden = messages.length === 0;
 }
+function renderHomeOverview() {
+  if (homeRows !== undefined || !homePageReady) renderOverview([], [], true);
+  else renderList();
+}
 async function refreshPi() {
   if (!el('pi-sync').children.length) renderPiSync(null);
   let historyStarted = false;
@@ -4120,7 +4125,7 @@ async function refreshPi() {
         homeCostStale = snapshot.stale;
         homeCostError = Boolean(snapshot.error);
         homeOverviewGeneratedAt = snapshot.generatedAt;
-        if (changed) renderList();
+        if (changed) renderHomeOverview();
       })
       .catch(() => {
         homeOverviewAvailable = false;
@@ -4142,7 +4147,7 @@ async function refreshPi() {
         ) {
           homeCostTotals = snapshot;
           homeCostStale = true;
-          renderList();
+          renderHomeOverview();
         }
       })
       .catch(() => {});
@@ -4169,14 +4174,14 @@ async function refreshPi() {
             homeCostTotals = next;
             homeCostError = false;
             homeCostStale = false;
-            if (changed) renderList();
+            if (changed) renderHomeOverview();
           },
           () => {
             // 失败后清掉指纹：下一次轮询立刻重试，而不是等 30 秒兜底。
             homeCostKey = '';
             homeCostError = true;
             homeCostStale = homeCostTotals !== null;
-            renderList();
+            renderHomeOverview();
           },
         )
         .finally(() => {
@@ -4225,8 +4230,10 @@ async function refreshPi() {
   if (
     previous !== `${piSourcesAvailable}:${piListKey}` ||
     previousCosts !== JSON.stringify([homeCostTotals, homeCostError])
-  )
-    renderList();
+  ) {
+    if (sessionId === null) renderHomeOverview();
+    else renderList();
+  }
   if (sessionId === null) refreshSessionTimes();
   renderPiBar();
   if (sessionId !== null && !historyStarted) await renderPiHistory();
@@ -4415,6 +4422,11 @@ async function loadRemainingSessionMetadata(revision: string) {
   }
 }
 function renderList() {
+  if (sessionId === null && !homePageReady) {
+    renderOverview([], [], true);
+    el('session-count').textContent = '正在加载会话列表…';
+    return;
+  }
   if (sessionId === null && homeRows !== undefined) {
     renderHomeSummary();
     return;
@@ -4655,6 +4667,7 @@ function showError(error: unknown, scope = 'operation') {
 async function refresh() {
   try {
     if (sessionId === null) {
+      if (!homePageReady) renderList();
       const seq = ++homePageSequence;
       const page = await api<{
         total: number;
@@ -4672,6 +4685,7 @@ async function refresh() {
       if (seq !== homePageSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
         clearOperationError('list');
+        homePageReady = true;
         const changed =
           JSON.stringify([
             homeRows,
@@ -4708,6 +4722,7 @@ async function refresh() {
       )
         throw new Error('Invalid session page');
       clearOperationError('list');
+      homePageReady = true;
       const nextOrder = Array.isArray(page.order)
         ? page.order.flatMap((item) =>
             item && typeof item.sessionId === 'string'

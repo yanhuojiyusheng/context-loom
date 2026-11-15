@@ -296,7 +296,7 @@ async function page(
       calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
       if (options?.signal) signals.set(path, options.signal);
       if (Object.hasOwn(initialResponses, path)) {
-        const value = initialResponses[path];
+        const value = await initialResponses[path];
         return value instanceof Response ? value : Response.json(value);
       }
       if (path === '/api/cost-totals') return costResponse ?? Response.json(costTotals);
@@ -563,6 +563,90 @@ async function page(
     },
   };
 }
+test('home overview updates preserve loaded session rows while the request list is busy', async () => {
+  const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const summary = {
+    total: 1,
+    format: 'summary',
+    stale: false,
+    pending: 0,
+    hidden: [],
+    rows: [
+      {
+        key: 'session:kept',
+        sessionId: 'kept',
+        sourceId: null,
+        conflict: false,
+        sessionName: 'Kept session',
+        firstUser: null,
+        question: null,
+        requests: 3,
+        interrupted: 0,
+        tokens: 30,
+        tokenCount: 3,
+        model: 'test',
+        updated: '2026-11-15T00:00:00Z',
+        cost: { amount: 0.3, covered: 3, count: 3 },
+      },
+    ],
+  };
+  const overrides: Record<string, unknown> = {
+    [homePath]: summary,
+    '/api/home/overview': {
+      totals: [{ amount: 0.3, covered: 3, count: 3 }],
+      generatedAt: '2026-11-15T00:00:00Z',
+      stale: false,
+      error: null,
+    },
+  };
+  const app = await page('', [], undefined, [], overrides);
+  assert.match(app.el('sessions').text(), /Kept session/);
+  const row = app.el('sessions').children[0];
+  const pending = Promise.withResolvers<Response>();
+  overrides[homePath] = pending.promise;
+  overrides['/api/home/overview'] = {
+    totals: [{ amount: 0.4, covered: 4, count: 4 }],
+    generatedAt: '2026-11-15T00:00:01Z',
+    stale: true,
+    error: null,
+  };
+  await app.poll();
+  assert.match(app.el('home-overview').text(), /0\.4000/);
+  assert.match(app.el('sessions').text(), /Kept session/);
+  assert.equal(app.el('sessions').children[0], row, 'overview refresh must preserve existing rows');
+  overrides[homePath] = { ...summary, rows: [{ ...summary.rows[0], requests: 4 }] };
+  pending.resolve(Response.json(overrides[homePath]));
+  await tick();
+  assert.match(app.el('sessions').text(), /Kept session/);
+  assert.equal(app.el('sessions').children[0]?.children[1]?.text(), '4');
+  overrides[homePath] = { ...summary, total: 0, rows: [] };
+  await app.poll();
+  assert.match(app.el('session-count').text(), /^0 个会话/);
+  assert.match(app.el('sessions').text(), /暂无会话/);
+});
+
+test('home overview arriving before session metadata cannot publish a false empty list', async () => {
+  const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const pending = Promise.withResolvers<Response>();
+  const app = await page('', [], undefined, [], {
+    [homePath]: pending.promise,
+    '/api/home/overview': {
+      totals: [{ amount: 1, covered: 10, count: 10 }],
+      generatedAt: '2026-11-15T00:00:00Z',
+      stale: true,
+      error: null,
+    },
+  });
+  assert.match(app.el('home-overview').text(), /1\.0000/);
+  assert.doesNotMatch(app.el('sessions').text(), /暂无会话/);
+  assert.doesNotMatch(app.el('session-count').text(), /^0 个会话/);
+  assert.match(app.el('session-count').text(), /正在加载/);
+  pending.resolve(Response.json({ total: 0, format: 'summary', rows: [], pending: 0, hidden: [] }));
+  await tick();
+  assert.match(app.el('session-count').text(), /^0 个会话/);
+  assert.match(app.el('sessions').text(), /暂无会话/);
+});
+
 test('compact homepage renders summaries and a dated saved overview without request lists', async () => {
   const app = await page('', [], undefined, [], {
     '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary': {
