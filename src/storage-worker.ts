@@ -41,6 +41,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
           args[2] as number | undefined,
         );
         break;
+      case 'replayPiRequest':
+        result = storage.replayPiRequest(...(args as Parameters<Storage['replayPiRequest']>));
+        break;
       case 'putPiPayload':
         result = storage.putPiPayload(...(args as Parameters<Storage['putPiPayload']>));
         break;

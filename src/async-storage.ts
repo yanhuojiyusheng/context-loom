@@ -165,6 +165,9 @@ export class AsyncStorage {
   complete(id: string, completion: Completion, budgetMs?: number): Promise<void> {
     return this.call('complete', [id, completion], 'live', budgetMs);
   }
+  replayPiRequest(...args: Parameters<Storage['replayPiRequest']>): Promise<boolean> {
+    return this.call('replayPiRequest', args, 'background');
+  }
   putPiPayload(key: string, body: string, at: number): Promise<void> {
     return this.call('putPiPayload', [key, body, at], 'live', 30_000);
   }

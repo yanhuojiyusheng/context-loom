@@ -25,6 +25,7 @@ import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
+import { PiRequestJournal, validPiRequestId } from './pi-request-journal.ts';
 import { PiSync } from './pi-sync.ts';
 import {
   missingThinking,
@@ -256,6 +257,30 @@ export function createLoomServer({
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
   const details = new DetailService();
+  const offlineJournal = new PiRequestJournal(join(dataDir, 'pi-pending'), (record) =>
+    storage.replayPiRequest(record),
+  );
+  let offlinePending: Promise<void> | undefined;
+  const replayOffline = () => {
+    offlinePending ??= offlineJournal
+      .replay()
+      .catch(async (error) => {
+        // A failed database has its own capture warning; do not mask it with a spool error.
+        try {
+          await storage.waitUntilReady();
+        } catch {
+          return;
+        }
+        warn(`Pi 临时存档补录失败，文件已保留：${errorReason(error)}`);
+      })
+      .finally(() => {
+        offlinePending = undefined;
+      });
+    return offlinePending;
+  };
+  const offlineTimer = setInterval(() => {
+    void replayOffline();
+  }, 5_000).unref();
   // bili（ACP）在 pi 进程内重建请求体，代理只能看到改写后的版本；扩展会先把原始请求送到这里。
   // 早期版本把无会话头的请求逐条记成 unassigned-*；启动时补做一次归属（幂等）。
   const auditBackfill = (async () => {
@@ -300,7 +325,12 @@ export function createLoomServer({
       question: row.question ?? null,
       ...row.summary,
       request: derived ? piContextRequest(row.request) : row.request,
-      forwardedRequest: derived ? piContextRequest(row.forwardedRequest) : row.forwardedRequest,
+      forwardedRequest:
+        row.summary.source === 'pi-offline'
+          ? null
+          : derived
+            ? piContextRequest(row.forwardedRequest)
+            : row.forwardedRequest,
       ...displayState(row.id, row.status, row.error),
       response: row.response
         ? {
@@ -551,6 +581,38 @@ export function createLoomServer({
           const message = errorReason(error);
           json(res, message.includes('exceeds') ? 413 : 400, { error: message });
         }
+        return;
+      }
+      if (path === '/api/pi/replay' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > 64 * 1024 * 1024) {
+            json(res, 413, { error: 'Pi replay exceeds 64 MiB' });
+            return;
+          }
+          chunks.push(Buffer.from(chunk));
+        }
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          if (
+            !validPiRequestId(parsed.id) ||
+            typeof parsed.sessionId !== 'string' ||
+            !parsed.sessionId ||
+            (parsed.request !== undefined && !Array.isArray(object(parsed.request).messages)) ||
+            (parsed.assistant !== undefined && object(parsed.assistant).role !== 'assistant')
+          )
+            throw new Error();
+        } catch {
+          json(res, 400, { error: 'Invalid Pi replay record' });
+          return;
+        }
+        const persisted = await storage.replayPiRequest(
+          parsed as { id: string; sessionId: string },
+        );
+        json(res, 200, { persisted });
         return;
       }
       // pi 原始请求体（`before_provider_request` 的内容）：按会话排队，等代理记录认领。
@@ -1311,7 +1373,9 @@ export function createLoomServer({
         json(res, 400, { error: 'Expected a Chat Completions JSON request with messages' });
         return;
       }
-      const id = randomUUID();
+      const requestId = req.headers['x-loom-request-id'];
+      const id =
+        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : randomUUID();
       // 原始请求由扩展在 bili 改写前送来：请求体到手、确认能记了再认领，413/400 不消耗队首。
       const piRequestKey =
         typeof sessionHeader === 'string' ? payloads.take(sessionHeader, payload) : undefined;
@@ -1520,6 +1584,9 @@ export function createLoomServer({
       if (!responseOwnsRequest) releaseRequest();
     }
   });
+  server.once('listening', () => {
+    void replayOffline();
+  });
   return Object.assign(server, {
     ready: () => storage.waitUntilReady(),
     startSync: () => {
@@ -1528,6 +1595,9 @@ export function createLoomServer({
     },
     async shutdown(): Promise<void> {
       syncStarted = false;
+      clearInterval(offlineTimer);
+      await offlineJournal.stop();
+      await offlinePending;
       homeStopped = true;
       if (homeCacheTimer) clearTimeout(homeCacheTimer);
       if (overviewTimer) clearTimeout(overviewTimer);

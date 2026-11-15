@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { PiRequestJournal } from '../src/pi-request-journal.ts';
+import { createLoomServer } from '../src/server.ts';
+
+async function fixture(run: (storage: AsyncStorage, base: string) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-offline-api-'));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const server = createLoomServer({ dataDir: dir, storage, piRoots: [] });
+  try {
+    await storage.waitUntilReady();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    await run(storage, `http://127.0.0.1:${address.port}`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('replay ACK waits for database completion, retries deduplicate, and invalid IDs are rejected', async () => {
+  await fixture(async (storage, base) => {
+    const id = randomUUID();
+    const record = {
+      id,
+      sessionId: 'offline',
+      createdAt: '2026-11-15T00:00:00Z',
+      request: { messages: [{ role: 'user', content: 'Replay me' }] },
+      assistant: {
+        role: 'assistant',
+        model: 'actual',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: 'Answer' }],
+      },
+    };
+    const original = storage.replayPiRequest.bind(storage);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    storage.replayPiRequest = async (input) => {
+      await gate;
+      return original(input);
+    };
+    let done = false;
+    const pending = fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(record),
+    }).then((value) => {
+      done = true;
+      return value;
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(done, false, 'HTTP ACK cannot precede the database write');
+      assert.equal((await storage.list()).length, 0);
+    } finally {
+      release();
+    }
+    const response = await pending;
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { persisted: true });
+    const retry = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(record),
+    });
+    assert.deepEqual(await retry.json(), { persisted: true });
+    assert.equal((await storage.list()).length, 1);
+    const bad = await fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...record, id: '../../bad' }),
+    });
+    assert.equal(bad.status, 400);
+  });
+});
+
+test('service startup replays completed and orphaned archives, then removes only confirmed files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-offline-startup-'));
+  const pending = join(dir, 'pi-pending');
+  const journal = new PiRequestJournal(pending, async () => false);
+  const done = {
+    id: randomUUID(),
+    sessionId: 'completed-offline',
+    createdAt: '2026-11-15T00:00:00Z',
+    request: { messages: [{ role: 'user', content: 'done' }] },
+  };
+  const orphan = { ...done, id: randomUUID(), sessionId: 'orphan' };
+  const active = { ...done, id: randomUUID(), sessionId: 'still-running' };
+  await journal.begin(done);
+  await journal.finish(done.id, {
+    role: 'assistant',
+    stopReason: 'stop',
+    model: 'real',
+    content: [{ type: 'text', text: 'saved reply' }],
+  });
+  await journal.begin(orphan);
+  await journal.begin(active);
+  const orphanPath = join(pending, `${orphan.id}.request.json`);
+  const old = JSON.parse(await readFile(orphanPath, 'utf8'));
+  old.owner = { pid: 2_000_000_000, start: 'dead' };
+  await writeFile(orphanPath, JSON.stringify(old));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const server = createLoomServer({ dataDir: dir, storage, piRoots: [] });
+  try {
+    await storage.waitUntilReady();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    for (let n = 0; n < 200 && (await readdir(pending)).length > 1; n++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal((await storage.get(done.id))?.status, 'complete');
+    assert.equal((await storage.get(orphan.id))?.status, 'interrupted');
+    assert.equal(await storage.get(active.id), undefined);
+    assert.deepEqual(await readdir(pending), [`${active.id}.request.json`]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a live proxy capture shares the extension request ID and replay never resends to upstream or replaces raw bytes', async () => {
+  let upstreamCalls = 0;
+  const upstream = createServer((_req, res) => {
+    upstreamCalls++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'wire-model',
+        choices: [
+          { message: { role: 'assistant', content: 'wire answer' }, finish_reason: 'stop' },
+        ],
+        usage: { prompt_tokens: 2, completion_tokens: 1 },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address !== 'string');
+  try {
+    await fixture(async (storage, base) => {
+      const id = randomUUID();
+      const response = await fetch(
+        `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}`)}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-loom-session': 'live',
+            'x-loom-request-id': id,
+          },
+          body: JSON.stringify({
+            model: 'route',
+            messages: [{ role: 'user', content: 'live input' }],
+          }),
+        },
+      );
+      assert.equal(response.status, 200);
+      await response.text();
+      let before = await storage.get(id);
+      for (let n = 0; n < 100 && before?.status !== 'complete'; n++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        before = await storage.get(id);
+      }
+      assert.equal(before?.status, 'complete');
+      const replay = await fetch(`${base}/api/pi/replay`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          sessionId: 'live',
+          request: { messages: [] },
+          createdAt: '2026-11-15T00:00:00Z',
+          assistant: { role: 'assistant', content: 'native alternative' },
+        }),
+      });
+      assert.deepEqual(await replay.json(), { persisted: true });
+      assert.deepEqual(await storage.get(id), before);
+      assert.equal(upstreamCalls, 1);
+    });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});

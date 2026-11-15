@@ -130,7 +130,7 @@ export function canonicalPiTool(tool: PiRecord): PiRecord {
   return { type: 'function', function: tool };
 }
 
-function recordedUsage(value: unknown): Record<string, unknown> | null {
+export function recordedUsage(value: unknown): Record<string, unknown> | null {
   const usage = object(value);
   if (
     typeof usage.input !== 'number' ||

@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
 import { ensureService, serviceOptions } from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
 
@@ -70,12 +73,55 @@ export function getPiProxyBaseUrl(upstreamBaseUrl: string, base = loomUrl()): st
 export function createPiProxyExtension(
   pi: PiExtensionApi,
   ensure: () => Promise<unknown> = () => ensureService(serviceOptions()),
+  options: { journal?: PiRequestJournal | false } = {},
 ): void {
   let ready = false;
+  const reportJournalError = (error: unknown) =>
+    console.error(
+      `[context-loom] 临时存档尚未补录，文件已保留：${error instanceof Error ? error.message : String(error)}`,
+    );
+  const journal =
+    options.journal === false
+      ? undefined
+      : (options.journal ??
+        new PiRequestJournal(join(serviceOptions().dataDir, 'pi-pending'), async (record) => {
+          const response = await fetch(`${loomUrl()}/api/pi/replay`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(record),
+            signal: AbortSignal.timeout(5_000),
+          });
+          return (
+            response.ok && ((await response.json()) as { persisted?: boolean }).persisted === true
+          );
+        }));
+  const replay = () => {
+    void journal?.replay().catch(reportJournalError);
+  };
+  let replayTimer: ReturnType<typeof setInterval> | undefined;
+  let attempt: PiReplayRecord | undefined;
+  const journaled = new Set<string>();
   const current = new PiCurrentReporter(pi, loomUrl());
-  pi.on('session_shutdown', () => current.stop());
+  pi.on('session_shutdown', async () => {
+    current.stop();
+    if (replayTimer) clearInterval(replayTimer);
+    await journal?.stop().catch(reportJournalError);
+  });
+  pi.on('message_end', async (event, ctx) => {
+    current.update(ctx);
+    const message = (event as { message?: Record<string, unknown> }).message;
+    if (
+      message?.role !== 'assistant' ||
+      !attempt ||
+      attempt.sessionId !== ctx.sessionManager.getSessionId() ||
+      !journaled.has(attempt.id)
+    )
+      return;
+    const id = attempt.id;
+    journaled.delete(id);
+    await journal?.finish(id, message).catch(reportJournalError);
+  });
   for (const event of [
-    'message_end',
     'agent_settled',
     'before_agent_start',
     'session_tree',
@@ -127,6 +173,8 @@ export function createPiProxyExtension(
       console.error(`[context-loom] ${error instanceof Error ? error.message : String(error)}`);
     }
     routeModel(ctx.model, ctx);
+    if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
+    replay();
     if (ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt) current.start(ctx);
   });
   pi.on('model_select', (event, ctx) => {
@@ -138,7 +186,21 @@ export function createPiProxyExtension(
   pi.on('before_provider_request', async (event, ctx) => {
     if (ctx.model?.api !== 'openai-completions') return;
     const payload = (event as { payload?: unknown }).payload;
-    if (!payload || typeof payload !== 'object') return;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    attempt ??= {
+      id: randomUUID(),
+      sessionId: ctx.sessionManager.getSessionId(),
+      branchId: ctx.sessionManager.getLeafId(),
+      createdAt: new Date().toISOString(),
+    };
+    if (journal) {
+      try {
+        await journal.begin({ ...attempt, request: payload as Record<string, unknown> });
+        journaled.add(attempt.id);
+      } catch (error) {
+        reportJournalError(error);
+      }
+    }
     try {
       await ensure();
       ready = true;
@@ -153,6 +215,13 @@ export function createPiProxyExtension(
   });
   pi.on('before_provider_headers', async (event, ctx) => {
     if (ctx.model?.api !== 'openai-completions') return;
+    attempt = {
+      id: randomUUID(),
+      sessionId: ctx.sessionManager.getSessionId(),
+      branchId: ctx.sessionManager.getLeafId(),
+      sessionName: ctx.sessionManager.getSessionName?.() ?? null,
+      createdAt: new Date().toISOString(),
+    };
     try {
       await ensure();
       ready = true;
@@ -164,6 +233,7 @@ export function createPiProxyExtension(
     }
     const headers = (event as { headers: Record<string, string | null> }).headers;
     headers['x-loom-session'] = ctx.sessionManager.getSessionId();
+    headers['x-loom-request-id'] = attempt.id;
     const leafId = ctx.sessionManager.getLeafId();
     if (leafId) headers['x-loom-branch'] = leafId;
     else delete headers['x-loom-branch'];

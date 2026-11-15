@@ -9,7 +9,7 @@ interface Summary {
   model?: string;
   responseModel?: string | null;
   complete: boolean;
-  source?: 'pi-history';
+  source?: 'pi-history' | 'pi-offline';
   state?: 'in_progress' | 'complete' | 'interrupted';
   usage?: unknown;
   cost?: { amount?: number } | null;
@@ -1853,6 +1853,7 @@ function render() {
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const reconstructed = detail.source === 'pi-history';
+  const offline = detail.source === 'pi-offline';
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
   droppedThinking = detail.piThinking ?? {};
@@ -1868,7 +1869,7 @@ function render() {
     Object.keys(backfilledTokens).length > 0;
   renderTabs();
   el('meta').textContent =
-    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · ${reconstructed ? 'Pi 记录还原' : `HTTP ${detail.status}`} · 分支 ${detail.branchId ?? '未提供'}`;
+    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · ${reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`} · 分支 ${detail.branchId ?? '未提供'}`;
   // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
   renderPiBar();
   const content = el('content');
@@ -1878,6 +1879,14 @@ function render() {
       node(
         'p',
         '这条请求由 Pi 记录按模型响应边界还原，已转换为 Loom 的统一存储格式；未记录真实的上游请求参数、实际转发内容或原始响应流。',
+        'note',
+      ),
+    );
+  if (offline)
+    content.append(
+      node(
+        'p',
+        '这条请求来自 Pi 插件的临时存档，服务恢复后已补录；输入和最终回复来自插件，未捕获实际转发字节和原始响应流。',
         'note',
       ),
     );

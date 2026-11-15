@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   createPiProxyExtension,
   getPiProxyBaseUrl,
   type PiExtensionApi,
 } from '../extensions/pi.ts';
+import { PiRequestJournal } from '../src/pi-request-journal.ts';
 
 test('builds the local route from the upstream base URL including /v1', () => {
   assert.equal(
@@ -42,6 +46,7 @@ test('blocks input and never routes models after service startup fails', async (
     async () => {
       throw new Error('foreign service');
     },
+    { journal: false },
   );
   const ctx = {
     model: { provider: 'custom', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
@@ -76,6 +81,7 @@ test('checks the service again before every provider request', async () => {
     async () => {
       checks++;
     },
+    { journal: false },
   );
   const ctx = {
     model: { provider: 'custom', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
@@ -99,9 +105,13 @@ test('routes only openai-completions models and updates session and branch heade
     on: (event, handler) => handlers.set(event, handler),
   };
   let ensured = 0;
-  createPiProxyExtension(api, async () => {
-    ensured++;
-  });
+  createPiProxyExtension(
+    api,
+    async () => {
+      ensured++;
+    },
+    { journal: false },
+  );
 
   const sessionStart = handlers.get('session_start');
   const modelSelect = handlers.get('model_select');
@@ -171,4 +181,70 @@ test('routes only openai-completions models and updates session and branch heade
     context('session-d', 'leaf-3', { ...model, api: 'anthropic-messages' }),
   );
   assert.equal(registrations.length, 1);
+});
+
+test('provider hooks journal the attempt during an outage, share its proxy ID, and retain it until restart ACK', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-offline-'));
+  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+  const journal = new PiRequestJournal(dir, async () => false);
+  const ctx = {
+    model: { provider: 'test', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
+    modelRegistry: { getModelsOfType: () => [] },
+    sessionManager: {
+      getSessionId: () => 'offline-session',
+      getLeafId: () => 'branch',
+      getSessionName: () => '中文任务',
+    },
+  };
+  createPiProxyExtension(
+    {
+      registerProvider: () => {},
+      on: (event, handler) => {
+        handlers.set(event, handler);
+      },
+    },
+    async () => {
+      throw new Error('test service stopped');
+    },
+    { journal },
+  );
+  try {
+    const headers: Record<string, string | null> = { authorization: 'Bearer must-not-be-archived' };
+    await handlers.get('before_provider_headers')?.({ headers }, ctx);
+    const id = headers['x-loom-request-id'];
+    assert.match(String(id), /^[0-9a-f-]{36}$/i);
+    const payload = { messages: [{ role: 'user', content: 'Recover the user request' }] };
+    await handlers.get('before_provider_request')?.({ payload }, ctx);
+    await handlers.get('message_end')?.(
+      { message: { role: 'user', content: 'not an assistant' } },
+      ctx,
+    );
+    assert.equal((await readdir(dir)).length, 1);
+    await handlers.get('message_end')?.(
+      {
+        message: {
+          role: 'assistant',
+          model: 'actual',
+          stopReason: 'error',
+          content: [],
+          errorMessage: 'service stopped',
+        },
+      },
+      ctx,
+    );
+    assert.equal((await readdir(dir)).length, 2);
+    const archive = await readFile(join(dir, `${id}.request.json`), 'utf8');
+    assert.ok(!archive.includes('must-not-be-archived'));
+    assert.deepEqual(JSON.parse(archive).request, payload);
+    let imported = 0;
+    await new PiRequestJournal(dir, async (record) => {
+      imported++;
+      return !!record.request;
+    }).replay();
+    assert.equal(imported, 2, 'probe followed by one archived-request replay');
+    assert.equal((await readdir(dir)).length, 0);
+  } finally {
+    await handlers.get('session_shutdown')?.({}, ctx);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

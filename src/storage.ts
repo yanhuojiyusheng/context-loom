@@ -13,7 +13,13 @@ import {
 import { HomeIndex, type HomeSessionRow } from './home-index.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
 import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
-import { type PiRequestImport, samePiRecordedReply } from './pi-reconstructed.ts';
+import {
+  canonicalPiMessage,
+  type PiRequestImport,
+  recordedUsage,
+  samePiRecordedReply,
+} from './pi-reconstructed.ts';
+import { type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
 import {
   firstUserTitle,
   isTitleContinuation,
@@ -600,6 +606,83 @@ export class Storage {
         );
     }, budgetMs);
     this.overviewRevision++;
+  }
+
+  /** Idempotent offline recovery. ACK only committed rows, never overwrite a wire capture. */
+  replayPiRequest(input: PiReplayRecord): boolean {
+    if (!validPiRequestId(input.id) || typeof input.sessionId !== 'string' || !input.sessionId)
+      throw new Error('Invalid Pi replay identity');
+    const row = this.db
+      .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
+      .get(input.id);
+    if (row && row.session_id !== input.sessionId) return false;
+    const owned = row && object(JSON.parse(String(row.summary))).source === 'pi-offline';
+    if (row && row.status !== 'in_progress' && row.response !== null) return true;
+    if (
+      !input.request ||
+      !Array.isArray(input.request.messages) ||
+      typeof input.createdAt !== 'string' ||
+      !Number.isFinite(Date.parse(input.createdAt))
+    )
+      return false;
+    if (row && !owned && !(row.status === 'interrupted' && row.response === null)) return false;
+    if (!row)
+      this.create({
+        id: input.id,
+        sessionId: input.sessionId,
+        branchId: input.branchId ?? null,
+        createdAt: input.createdAt,
+        request: input.request,
+        summary: {
+          source: 'pi-offline',
+          model: input.request.model,
+          sessionName: input.sessionName,
+          firstUser: firstUserTitle(input.request.messages),
+          complete: false,
+        },
+      });
+    else if (row.status !== 'in_progress')
+      this.transaction(() => {
+        this.db
+          .prepare(
+            "UPDATE records SET status='in_progress',error=NULL WHERE id=? AND response IS NULL",
+          )
+          .run(input.id);
+      });
+    const assistant = input.assistant;
+    const model = assistant?.responseModel ?? assistant?.model ?? null;
+    const usage = recordedUsage(assistant?.usage);
+    const status =
+      !assistant || assistant.stopReason === 'aborted'
+        ? 'interrupted'
+        : assistant.stopReason === 'error'
+          ? 'error'
+          : 'complete';
+    this.complete(input.id, {
+      status,
+      rawResponse: '',
+      response: {
+        model,
+        messages: assistant ? [canonicalPiMessage(assistant)] : [],
+        usage,
+        raw: '',
+        complete: status === 'complete',
+      },
+      error: !assistant
+        ? 'Pi exited before a final assistant message was saved'
+        : status === 'complete'
+          ? null
+          : String(assistant.errorMessage ?? 'Pi request interrupted'),
+      summary: {
+        source: 'pi-offline',
+        responseModel: model,
+        responseId: assistant?.responseId ?? null,
+        usage,
+        complete: status === 'complete',
+        piOffline: true,
+      },
+    });
+    return true;
   }
 
   private matchesPiReply(
