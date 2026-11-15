@@ -1,0 +1,277 @@
+{
+  "date": "2026-11-14",
+  "baseCommit": "e58be488c8110800cc1cddcfe4c2f716d47abb2b",
+  "validation": {
+    "tests": 676,
+    "failures": 0,
+    "skipped": 0,
+    "steps": [
+      {
+        "name": "tests",
+        "exitCode": 0,
+        "seconds": 94.58481246400333
+      },
+      {
+        "name": "types",
+        "exitCode": 0,
+        "seconds": 0.36543199900188483
+      },
+      {
+        "name": "web-types",
+        "exitCode": 0,
+        "seconds": 0.21478946400020504
+      },
+      {
+        "name": "build",
+        "exitCode": 0,
+        "seconds": 0.26494802700472064
+      },
+      {
+        "name": "lint",
+        "exitCode": 0,
+        "seconds": 0.2168116680040839
+      },
+      {
+        "name": "diff",
+        "exitCode": 0,
+        "seconds": 0.03239208200102439
+      }
+    ]
+  },
+  "offline": {
+    "ok": true,
+    "source": "consistent offline copy; metadata ranking; one cold HTTP detail per mode",
+    "records": 124920,
+    "sessions": 1583,
+    "oldSamples": [
+      {
+        "sort": "updated",
+        "ms": 173.00855300000057,
+        "bytes": 7440306,
+        "records": 6102
+      },
+      {
+        "sort": "requests",
+        "ms": 1015.4919279999995,
+        "bytes": 60453150,
+        "records": 49994
+      },
+      {
+        "sort": "tokens",
+        "ms": 1173.8431200000005,
+        "bytes": 58901551,
+        "records": 48725
+      },
+      {
+        "sort": "model",
+        "ms": 75.01967400000012,
+        "bytes": 2827127,
+        "records": 2772
+      }
+    ],
+    "newSamples": [
+      {
+        "sort": "updated",
+        "medianMs": 0.3210560000006808,
+        "bytes": 38058,
+        "rows": 20
+      },
+      {
+        "sort": "requests",
+        "medianMs": 0.26159000000188826,
+        "bytes": 28179,
+        "rows": 20
+      },
+      {
+        "sort": "tokens",
+        "medianMs": 0.21392599999671802,
+        "bytes": 28514,
+        "rows": 20
+      },
+      {
+        "sort": "model",
+        "medianMs": 0.16250700000091456,
+        "bytes": 28818,
+        "rows": 20
+      },
+      {
+        "sort": "cost",
+        "medianMs": 0.1678230000034091,
+        "bytes": 28144,
+        "rows": 20
+      }
+    ],
+    "warmMs": 48975.360209,
+    "overview": {
+      "refreshMs": 4856.001155000005,
+      "readMs": 3.725056000002951,
+      "scopes": 1583,
+      "generatedAt": "2026-11-14T15:00:57.787Z"
+    },
+    "detail": {
+      "json": {
+        "firstBodyMs": 4384.250771999999,
+        "messages": 7843,
+        "hasTokens": true
+      },
+      "stream": {
+        "firstBodyMs": 1200.757138999994,
+        "messages": 7843,
+        "hasTokens": false
+      }
+    },
+    "originalRecordsShaUnchanged": true,
+    "integrity": "ok",
+    "foreignKeys": 0
+  },
+  "live": {
+    "home": {
+      "total": 1583,
+      "pending": 0,
+      "stale": false,
+      "initialPending": 0,
+      "samples": [
+        {
+          "sort": "updated",
+          "direction": "asc",
+          "ms": 648.5774939937983,
+          "bytes": 26511,
+          "rows": 20
+        },
+        {
+          "sort": "updated",
+          "direction": "desc",
+          "ms": 18.57513499999186,
+          "bytes": 38091,
+          "rows": 20
+        },
+        {
+          "sort": "requests",
+          "direction": "asc",
+          "ms": 7.233965996420011,
+          "bytes": 19340,
+          "rows": 20
+        },
+        {
+          "sort": "requests",
+          "direction": "desc",
+          "ms": 2.404154001851566,
+          "bytes": 28210,
+          "rows": 20
+        },
+        {
+          "sort": "tokens",
+          "direction": "asc",
+          "ms": 2.7656110032694414,
+          "bytes": 21849,
+          "rows": 20
+        },
+        {
+          "sort": "tokens",
+          "direction": "desc",
+          "ms": 2.669539004273247,
+          "bytes": 28547,
+          "rows": 20
+        },
+        {
+          "sort": "cost",
+          "direction": "asc",
+          "ms": 2.957194999908097,
+          "bytes": 23575,
+          "rows": 20
+        },
+        {
+          "sort": "cost",
+          "direction": "desc",
+          "ms": 2.524729003198445,
+          "bytes": 28179,
+          "rows": 20
+        },
+        {
+          "sort": "model",
+          "direction": "asc",
+          "ms": 3.0200569963199086,
+          "bytes": 33966,
+          "rows": 20
+        },
+        {
+          "sort": "model",
+          "direction": "desc",
+          "ms": 2.5869970049825497,
+          "bytes": 28851,
+          "rows": 20
+        }
+      ]
+    },
+    "overview": {
+      "initialMs": 183.75765399832744,
+      "initialHadSnapshot": true,
+      "duringRefreshSamples": [
+        {
+          "ms": 12.973192002391443,
+          "refreshing": true,
+          "hasSnapshot": true
+        },
+        {
+          "ms": 10.679849001462571,
+          "refreshing": true,
+          "hasSnapshot": true
+        },
+        {
+          "ms": 10.923901994829066,
+          "refreshing": true,
+          "hasSnapshot": true
+        },
+        {
+          "ms": 11.31484100187663,
+          "refreshing": true,
+          "hasSnapshot": true
+        },
+        {
+          "ms": 14.019612994161434,
+          "refreshing": true,
+          "hasSnapshot": true
+        }
+      ],
+      "readMs": 11.588896006287541,
+      "generatedAt": "2026-11-14T15:35:39.594Z",
+      "stale": true,
+      "refreshing": true,
+      "scopes": 1583,
+      "error": null
+    },
+    "session": {
+      "total": 1431,
+      "initialRows": 100,
+      "ms": 15.224128001136705,
+      "unchanged": true,
+      "changedDuringCheck": false
+    },
+    "detail": {
+      "bodyFirst": true,
+      "firstBodyMs": 582.6083649953944,
+      "messages": 2825
+    }
+  },
+  "deployment": {
+    "pid": 681231,
+    "taskFiles": 15,
+    "finalFollowupFiles": 3,
+    "codeApplyDatabaseBytesUnchanged": true,
+    "temporarySafetyCopyRemoved": true,
+    "rollbackBytesRetained": 4636979200
+  },
+  "incident": {
+    "initialOldServiceStopTimedOut": true,
+    "onePreviouslyActiveRequestMarkedInterrupted": true,
+    "requestRecordPreserved": true,
+    "laterStopsWaitedForIdle": true,
+    "databaseNeverReplaced": true
+  },
+  "limits": [
+    "Offline rank reads compare one old-method sample against the median of 15 warmed new-method reads.",
+    "HTTP detail timings are one sample per service instance; filesystem cache was not cleared.",
+    "Initial session index construction takes time; online background scheduling adds delay.",
+    "Cached overview and ranked rows can lag incoming writes and expose their freshness."
+  ]
+}
