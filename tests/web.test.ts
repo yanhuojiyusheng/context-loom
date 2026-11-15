@@ -1240,7 +1240,7 @@ test('each user message starts a turn that keeps the tool loop inside it', async
   const header = descendants(element('content')).find(
     (item) => item.tagName === 'h2' && (item.textContent ?? '').startsWith('请求上下文'),
   );
-  assert.match(header?.textContent ?? '', /1 个工具 · 6 条消息 · 2 轮对话/u);
+  assert.match(header?.textContent ?? '', /1 个工具 · 6 条消息 · 0 张图片 · 2 轮对话/u);
 });
 
 test('图片按 token 计数，轮次标题不再被 base64 撑大，并说明张数', async () => {

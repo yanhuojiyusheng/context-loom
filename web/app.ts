@@ -1803,6 +1803,19 @@ function renderContext(
     ? request.messages.map((message) => object(message) ?? {})
     : [];
   const toolCount = Array.isArray(request.tools) ? request.tools.length : 0;
+  const imageCount = messages.reduce(
+    (count, message) =>
+      count +
+      (Array.isArray(message.content)
+        ? message.content.filter((part: unknown) => {
+            const item = object(part);
+            return (
+              item?.type === 'image_url' || item?.type === 'image' || item?.type === 'input_image'
+            );
+          }).length
+        : 0),
+    0,
+  );
   // Show leading instructions together; later instruction messages keep their original positions.
   const instruction = (message: Record<string, unknown>) =>
     message.role === 'system' || message.role === 'developer';
@@ -1826,7 +1839,7 @@ function renderContext(
   received.append(
     node(
       'h2',
-      `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息${
+      `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息 · ${imageCount} 张图片${
         rounds.length ? ` · ${rounds.length} 轮对话` : ''
       }`,
     ),

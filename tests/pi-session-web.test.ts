@@ -642,7 +642,7 @@ test('session selects the first bounded page before filling metadata and polls b
   assert.equal(app.calls.filter((call) => call.path === rest).length, 1);
 });
 
-test('detail paints streamed context before delayed token metrics arrive', async () => {
+test('detail paints streamed context and image count before delayed token metrics arrive', async () => {
   const encoder = new TextEncoder();
   let send!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({
@@ -673,10 +673,12 @@ test('detail paints streamed context before delayed token metrics arrive', async
     }),
   });
   await tick();
+  assert.match(app.el('content').text(), /2 张图片/);
   assert.match(app.el('content').text(), /not an image/);
   send.enqueue(encoder.encode(`${JSON.stringify({ type: 'metrics', tokens: request.tokens })}\n`));
   send.close();
   await tick();
+  assert.match(app.el('content').text(), /2 张图片/);
   assert.doesNotMatch(app.el('content').text(), /请求读取失败/);
 });
 
