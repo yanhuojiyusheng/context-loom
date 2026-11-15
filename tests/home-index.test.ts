@@ -114,9 +114,9 @@ test('home cache refresh touches dirty sessions only and never loses a completio
     const saved = store.get(a);
     const original = store.list.bind(store);
     const loaded: string[][] = [];
-    store.list = (sessions, persist) => {
+    store.list = (sessions, persist, limit) => {
       if (sessions) loaded.push(sessions);
-      return original(sessions, persist);
+      return original(sessions, persist, limit);
     };
     add(store, 'a', 4);
     drain(store);
@@ -149,10 +149,10 @@ test('a warmed ranking survives reopening and a new write marks only its session
     store = new Storage(path);
     assert.deepEqual(store.homeSummaryPage(0, 20).rows, before.rows);
     assert.equal(store.refreshHomeCache(10).updated, 0);
-    const revision = store.homeSummaryPage(0, 20).revision;
-    assert.equal(store.homeSummaryPage(0, 20).revision, revision);
+    const revision = store.sessionRecordPage('a', 100).revision;
+    assert.equal(store.sessionRecordPage('a', 100, revision).unchanged, true);
     add(store, 'a', 2);
-    assert.notEqual(store.homeSummaryPage(0, 20).revision, revision);
+    assert.notEqual(store.sessionRecordPage('a', 100, revision).revision, revision);
     assert.equal(store.homeSummaryPage(0, 20).stale, true);
     drain(store);
     assert.equal(store.homeSummaryPage(0, 20).rows[0]?.requests, 2);
@@ -189,6 +189,19 @@ test('hidden sessions and conflicting Pi sources retain their original row seman
     const page = store.homeSummaryPage(0, 20);
     assert.equal(page.total, 3);
     assert.equal(page.rows.filter((row) => row.conflict).length, 2);
+  });
+});
+
+test('session summary pages are bounded and preserve old full-list reads', () => {
+  fixture((store) => {
+    for (let n = 0; n < 8; n++) add(store, 'a', n);
+    const page = store.sessionRecordPage('a', 3);
+    assert.equal(page.records.length, 3);
+    assert.equal(page.total, 8);
+    assert.equal(page.limited, true);
+    assert.equal(page.records[0]?.id, 'a-7');
+    assert.equal(store.sessionRecordPage('a', 0).records.length, 8);
+    assert.equal(store.list(['a']).length, 8);
   });
 });
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { DetailService } from '../src/detail-service.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function fixture(run: (storage: AsyncStorage, base: string) => Promise<void>) {
@@ -146,6 +147,114 @@ test('home overview serves its saved mirror without queueing behind a busy refre
     } finally {
       readGate.resolve();
       refreshGate.resolve();
+    }
+  });
+});
+
+test('session pages return a cheap unchanged response and a bounded first page', async () => {
+  await fixture(async (storage, base) => {
+    await add(storage, 'a', 1);
+    const newest = await add(storage, 'a', 2);
+    const page = await (await fetch(`${base}/api/requests?session=a&view=page&limit=1`)).json();
+    assert.equal(page.records.length, 1);
+    assert.equal(page.records[0].id, newest);
+    assert.equal(page.limited, true);
+    assert.equal(page.total, 2);
+    const unchanged = await (
+      await fetch(`${base}/api/requests?session=a&view=page&limit=0&since=${page.revision}`)
+    ).json();
+    assert.equal(unchanged.unchanged, true);
+    assert.deepEqual(unchanged.records, []);
+    await storage.delete(newest);
+    const changed = await (
+      await fetch(`${base}/api/requests?session=a&view=page&limit=0&since=${page.revision}`)
+    ).json();
+    assert.notEqual(changed.revision, page.revision);
+    assert.equal(changed.records.length, 1);
+  });
+});
+
+test('leaving a streamed detail cancels its pending token calculation', async () => {
+  await fixture(async (storage, base) => {
+    const id = await add(storage, 'a', 1);
+    const original = DetailService.prototype.recordDetail;
+    const cancelled = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<never>();
+    DetailService.prototype.recordDetail = () => ({
+      promise: gate.promise,
+      cancel() {
+        cancelled.resolve();
+        gate.reject(new Error('cancelled by page'));
+      },
+    });
+    try {
+      const response = await fetch(`${base}/api/requests/${id}?stream=1`);
+      assert.ok(response.body);
+      const reader = response.body.getReader();
+      await reader.read();
+      await reader.cancel();
+      await Promise.race([
+        cancelled.promise,
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('token job not cancelled')), 1000);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      gate.reject(new Error('fixture closed'));
+      DetailService.prototype.recordDetail = original;
+    }
+  });
+});
+
+test('streamed detail sends original context before waiting for token estimates', async () => {
+  await fixture(async (storage, base) => {
+    const id = await add(storage, 'a', 1);
+    const original = DetailService.prototype.recordDetail;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    DetailService.prototype.recordDetail = () => ({
+      promise: gate.then(() => ({
+        inferredUserTokens: undefined,
+        tokens: {
+          backend: null,
+          scale: { hidden: null, messages: 1, tools: 1 },
+          units: {},
+          imageUnits: {},
+          unknownImages: [],
+          estimated: 0,
+        },
+      })),
+      cancel() {},
+    });
+    try {
+      const response = await fetch(`${base}/api/requests/${id}?stream=1`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      assert.match(response.headers.get('content-type') ?? '', /application\/x-ndjson/);
+      assert.ok(response.body);
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      const line = new TextDecoder().decode(first.value).trim().split('\n')[0];
+      const event = JSON.parse(line ?? '');
+      assert.equal(event.type, 'record');
+      assert.equal(event.record.id, id);
+      assert.equal(event.record.request.messages[0].content, 'question 1');
+      assert.equal(event.record.tokens, undefined);
+      release();
+      let rest = '';
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        rest += new TextDecoder().decode(part.value);
+      }
+      assert.equal(JSON.parse(rest.trim()).type, 'metrics');
+      assert.equal(JSON.parse(rest.trim()).tokens.estimated, 0);
+    } finally {
+      release();
+      DetailService.prototype.recordDetail = original;
     }
   });
 });

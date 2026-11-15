@@ -849,7 +849,7 @@ export class Storage {
     return result;
   }
 
-  list(sessionIds?: string[], persist = false) {
+  list(sessionIds?: string[], persist = false, limit?: number) {
     const selectRows =
       this.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
         r.question,
@@ -859,12 +859,13 @@ export class Storage {
         FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
         LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
         ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
-        ORDER BY r.created_at DESC, r.id DESC`);
+        ORDER BY r.created_at DESC, r.id DESC ${limit === undefined ? '' : 'LIMIT ?'}`);
     const readRows = () =>
       selectRows.all(
         ...(sessionIds
           ? [costCacheVersion, costCacheVersion, JSON.stringify(sessionIds)]
           : [costCacheVersion, costCacheVersion]),
+        ...(limit === undefined ? [] : [limit]),
       );
     const insert = this.db.prepare(
       'INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)',
@@ -1279,6 +1280,23 @@ export class Storage {
     direction: HomeSortDirection = 'desc',
   ) {
     return this.home().page(page, limit, sort, direction);
+  }
+
+  sessionRecordPage(session: string, limit = 100, since?: string) {
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > 1000)
+      throw new Error('Invalid record page limit');
+    const revision = this.home().revision(session);
+    const total = Number(
+      this.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(session)?.n ?? 0,
+    );
+    const unchanged = since === revision;
+    return {
+      revision,
+      total,
+      unchanged,
+      limited: limit > 0 && total > limit,
+      records: unchanged ? [] : this.list([session], false, limit || undefined),
+    };
   }
 
   private buildHomeRows(session: string): HomeSessionRow[] {

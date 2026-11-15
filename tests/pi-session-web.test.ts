@@ -609,6 +609,77 @@ test('compact homepage renders summaries and a dated saved overview without requ
   assert.ok(!app.calls.some((call) => call.path === '/api/requests'));
 });
 
+test('session selects the first bounded page before filling metadata and polls by revision', async () => {
+  const summaries = Array.from({ length: 140 }, (_, n) => ({ ...request, id: `record-${n}` }));
+  const first = '/api/requests?session=session&view=page&limit=100';
+  const rest = '/api/requests?session=session&view=page&limit=0';
+  const app = await page('?session=session', [], undefined, [], {
+    [first]: {
+      records: summaries.slice(0, 100),
+      revision: 'r1',
+      total: 140,
+      limited: true,
+      unchanged: false,
+    },
+    [rest]: { records: summaries, revision: 'r1', total: 140, limited: false, unchanged: false },
+    [`${rest}&since=r1`]: {
+      records: [],
+      revision: 'r1',
+      total: 140,
+      limited: false,
+      unchanged: true,
+    },
+    '/api/requests/record-0': { ...request, id: 'record-0' },
+  });
+  await tick();
+  assert.ok(
+    app.calls.findIndex((call) => call.path === '/api/requests/record-0') <
+      app.calls.findIndex((call) => call.path === rest),
+  );
+  assert.match(app.el('content').text(), /代理请求/);
+  await app.poll();
+  assert.ok(app.calls.some((call) => call.path === `${rest}&since=r1`));
+  assert.equal(app.calls.filter((call) => call.path === rest).length, 1);
+});
+
+test('detail paints streamed context before delayed token metrics arrive', async () => {
+  const encoder = new TextEncoder();
+  let send!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      send = controller;
+    },
+  });
+  const withImages = {
+    ...request,
+    tokens: undefined,
+    request: {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,A' } },
+            { type: 'image', data: 'B', mimeType: 'image/png' },
+            { type: 'text', text: '{"type":"image_url","image_url":{"url":"not an image"}}' },
+          ],
+        },
+      ],
+    },
+  };
+  send.enqueue(encoder.encode(`${JSON.stringify({ type: 'record', record: withImages })}\n`));
+  const app = await page('?session=session', [request], undefined, [], {
+    '/api/requests/request-1': new Response(body, {
+      headers: { 'content-type': 'application/x-ndjson' },
+    }),
+  });
+  await tick();
+  assert.match(app.el('content').text(), /not an image/);
+  send.enqueue(encoder.encode(`${JSON.stringify({ type: 'metrics', tokens: request.tokens })}\n`));
+  send.close();
+  await tick();
+  assert.doesNotMatch(app.el('content').text(), /请求读取失败/);
+});
+
 test('file-based Pi current works offline and labels the recorded source without a connection gate', async () => {
   const view = await page('?session=session');
   view.setPiCurrent({

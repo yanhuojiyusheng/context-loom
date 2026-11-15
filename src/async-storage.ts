@@ -223,6 +223,11 @@ export class AsyncStorage {
   homeOverviewSnapshot(): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
     return this.call('homeOverviewSnapshot', [], 'interactive');
   }
+  sessionRecordPage(
+    ...args: Parameters<Storage['sessionRecordPage']>
+  ): Promise<ReturnType<Storage['sessionRecordPage']>> {
+    return this.call('sessionRecordPage', args, 'interactive');
+  }
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
   ): Promise<ReturnType<Storage['homeSessionPage']>> {

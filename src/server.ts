@@ -139,6 +139,23 @@ async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready
 }
 const missingBuildScript =
   "document.body.textContent = '网页资源尚未构建：请在项目目录运行 pnpm build 后刷新页面。';";
+async function writeDetailFrame(res: ServerResponse, value: unknown): Promise<boolean> {
+  if (res.destroyed || res.writableEnded) return false;
+  if (res.write(`${JSON.stringify(value)}\n`)) return true;
+  return new Promise<boolean>((resolve) => {
+    const finish = (ready: boolean) => {
+      res.off('drain', drained);
+      res.off('close', closed);
+      res.off('error', closed);
+      resolve(ready);
+    };
+    const drained = () => finish(true);
+    const closed = () => finish(false);
+    res.once('drain', drained);
+    res.once('close', closed);
+    res.once('error', closed);
+  });
+}
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -1068,7 +1085,33 @@ export function createLoomServer({
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
-        const session = new URL(req.url ?? '/', 'http://localhost').searchParams.get('session');
+        const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        const session = params.get('session');
+        if (params.get('view') === 'page' && session !== null) {
+          const limit = Number(params.get('limit') ?? '100');
+          if (!Number.isSafeInteger(limit) || limit < 0 || limit > 1000) {
+            json(res, 400, { error: 'Invalid record page limit' });
+            return;
+          }
+          const result = await storage.sessionRecordPage(
+            session,
+            limit,
+            params.get('since') ?? undefined,
+          );
+          json(res, 200, {
+            ...result,
+            records: result.records.map((row) => ({
+              id: row.id,
+              sessionId: row.sessionId,
+              branchId: row.branchId,
+              createdAt: row.createdAt,
+              question: row.question ?? null,
+              ...row.summary,
+              ...displayState(row.id, row.status, row.error),
+            })),
+          });
+          return;
+        }
         const records = (await storage.list(session === null ? undefined : [session])).map(
           (row) => ({
             id: row.id,
@@ -1114,10 +1157,23 @@ export function createLoomServer({
           return;
         }
         if (req.method === 'GET') {
+          const streaming =
+            new URL(req.url ?? '/', 'http://localhost').searchParams.get('stream') === '1' ||
+            req.headers.accept?.includes('application/x-ndjson') === true;
           const record = await load(id);
           if (!record) {
             json(res, 404, { error: 'Record not found' });
             return;
+          }
+          if (res.destroyed) return;
+          if (streaming) {
+            res.writeHead(200, {
+              'content-type': 'application/x-ndjson; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            });
+            res.flushHeaders();
+            if (!(await writeDetailFrame(res, { type: 'record', record }))) return;
           }
           // 请求里缺的思考在 pi 侧还有；先拿到它，估算时才能把这些思考的 token 一并算上。
           const thinking = await piThinkingFor(record);
@@ -1138,6 +1194,7 @@ export function createLoomServer({
           const key = [id, record.state, previousId ?? '', previousStatus ?? '', thinkingKey].join(
             '|',
           );
+          if (res.destroyed) return;
           const estimate = details.recordDetail(key, async () => {
             const previous = previousId ? await load(previousId) : undefined;
             return {
@@ -1165,9 +1222,27 @@ export function createLoomServer({
           } catch (error) {
             // The browser went away (or the estimate was dropped because nobody waits for it).
             if (res.destroyed || isDetailCancelled(error)) return;
+            if (streaming) {
+              await writeDetailFrame(res, {
+                type: 'metrics-error',
+                error: 'Token estimates are unavailable; request content is complete',
+              });
+              res.end();
+              return;
+            }
             throw error;
           } finally {
             res.off('close', estimate.cancel);
+          }
+          if (streaming) {
+            await writeDetailFrame(res, {
+              type: 'metrics',
+              ...thinking,
+              tokens: estimated.tokens,
+              inferredUserTokens: estimated.inferredUserTokens,
+            });
+            res.end();
+            return;
           }
           json(res, 200, {
             ...record,

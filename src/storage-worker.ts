@@ -80,6 +80,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
       case 'homeOverviewSnapshot':
         result = storage.homeOverviewSnapshot();
         break;
+      case 'sessionRecordPage':
+        result = storage.sessionRecordPage(...(args as Parameters<Storage['sessionRecordPage']>));
+        break;
       case 'homeSessionPage':
         result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
         break;

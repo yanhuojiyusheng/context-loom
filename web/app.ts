@@ -39,6 +39,8 @@ interface HomeSessionRow {
 let homeRows: HomeSessionRow[] | undefined;
 let homeRowsStale = false;
 let homeRowsPending = 0;
+let sessionRevision: string | undefined;
+let sessionMetadataComplete = false;
 interface BackendProfile {
   // 基线估算值：只含一句「hi」的请求也要付这么多，和请求内容无关；null = 未实测。
   hidden: number | null;
@@ -2964,6 +2966,61 @@ if (typeof window !== 'undefined') {
     });
   });
 }
+async function readDetail(
+  id: string,
+  signal: AbortSignal | undefined,
+  receive: (value: Detail, metrics: boolean) => void,
+) {
+  const response = await fetch(`/api/requests/${id}`, {
+    headers: { accept: 'application/x-ndjson' },
+    ...(signal ? { signal } : {}),
+  });
+  if (!response.ok) throw new Error(`读取失败（${response.status}）`);
+  if (!response.headers.get('content-type')?.includes('application/x-ndjson') || !response.body) {
+    receive((await response.json()) as Detail, false);
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let fragments: string[] = [];
+  let current: Detail | undefined;
+  const line = (text: string) => {
+    if (!text.trim()) return;
+    const event = JSON.parse(text) as { type: string; record?: Detail } & Partial<Detail>;
+    if (event.type === 'record' && event.record) {
+      current = event.record;
+      receive(current, false);
+    } else if (event.type === 'metrics' && current) {
+      const { type: _type, record: _record, ...metrics } = event;
+      current = { ...current, ...metrics };
+      receive(current, true);
+    } else if (event.type === 'metrics-error') {
+      if (!signal?.aborted)
+        showError('正文已加载；token 统计暂不可用，可稍后重试。', 'detail-metrics');
+    }
+  };
+  try {
+    for (;;) {
+      const part = await reader.read();
+      const chunk = decoder.decode(part.value, { stream: !part.done });
+      let start = 0;
+      let end = chunk.indexOf('\n');
+      while (end >= 0) {
+        fragments.push(chunk.slice(start, end));
+        line(fragments.join(''));
+        fragments = [];
+        start = end + 1;
+        end = chunk.indexOf('\n', start);
+      }
+      if (start < chunk.length) fragments.push(chunk.slice(start));
+      if (part.done) break;
+    }
+    line(fragments.join(''));
+    if (!current) throw new Error('请求正文未完整返回');
+  } finally {
+    reader.releaseLock();
+  }
+}
 async function select(id: string, updateChart = true, preserveOpen = false) {
   if (mode === 'pi-current') return;
   waitingForLatest = false;
@@ -2983,23 +3040,23 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   }
   if (updateChart) renderChart();
   try {
-    const next = await api<Detail>(`/api/requests/${id}`, {
-      ...(controller ? { signal: controller.signal } : {}),
+    await readDetail(id, controller?.signal, (next, metrics) => {
+      if (version !== sequence) return;
+      const opened =
+        (preserveOpen || metrics) && detail
+          ? Array.from(el('content').querySelectorAll('details'), (item) => item.open)
+          : [];
+      clearOperationError('detail');
+      clearOperationError('detail-metrics');
+      detail = next;
+      render();
+      el('content')
+        .querySelectorAll('details')
+        .forEach((item, index) => {
+          if (opened[index] !== undefined) item.open = opened[index];
+        });
+      deleteButton.disabled = detail.id !== selected;
     });
-    if (version !== sequence) return;
-    const opened =
-      preserveOpen && detail
-        ? Array.from(el('content').querySelectorAll('details'), (item) => item.open)
-        : [];
-    clearOperationError('detail');
-    detail = next;
-    render();
-    el('content')
-      .querySelectorAll('details')
-      .forEach((item, index) => {
-        if (opened[index] !== undefined) item.open = opened[index];
-      });
-    deleteButton.disabled = detail.id !== selected;
   } catch (error) {
     // 用户已经切走（abort）时不报错，也不用旧失败覆写新选择。
     if (version === sequence && !isAbort(error)) {
@@ -4324,6 +4381,26 @@ function renderHomeSummary() {
   refreshSessionTimes();
   renderSessionPagination();
 }
+let remainingMetadataPending = false;
+async function loadRemainingSessionMetadata(revision: string) {
+  if (remainingMetadataPending || sessionId === null) return;
+  remainingMetadataPending = true;
+  try {
+    const result = await api<{ records: Summary[]; revision: string; limited: boolean }>(
+      `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=0`,
+    );
+    if (sessionRevision !== revision) return;
+    sessionRevision = result.revision;
+    sessionMetadataComplete = !result.limited;
+    records = result.records;
+    listKey = JSON.stringify(records);
+    renderList();
+  } catch (error) {
+    showError(error, 'list');
+  } finally {
+    remainingMetadataPending = false;
+  }
+}
 function renderList() {
   if (sessionId === null && homeRows !== undefined) {
     renderHomeSummary();
@@ -4654,10 +4731,24 @@ async function refresh() {
       refreshSessionTimes();
       return;
     }
-    const next = await api<Summary[]>(`/api/requests?session=${encodeURIComponent(sessionId)}`);
+    const response = await api<
+      Summary[] | { records: Summary[]; revision: string; limited: boolean; unchanged: boolean }
+    >(
+      `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=${sessionMetadataComplete ? 0 : 100}${sessionMetadataComplete && sessionRevision ? `&since=${encodeURIComponent(sessionRevision)}` : ''}`,
+    );
     clearOperationError('list');
+    if (!Array.isArray(response) && response.unchanged) return;
+    const next = Array.isArray(response) ? response : response.records;
+    if (!Array.isArray(response)) {
+      sessionRevision = response.revision;
+      sessionMetadataComplete = !response.limited;
+    } else sessionMetadataComplete = true;
     const key = JSON.stringify(next);
-    if (key === listKey) return;
+    if (key === listKey) {
+      if (!Array.isArray(response) && response.limited)
+        void loadRemainingSessionMetadata(response.revision);
+      return;
+    }
     const previousSelected = records.find((record) => record.id === selected);
     const followingLatest =
       !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
@@ -4666,6 +4757,8 @@ async function refresh() {
     const latestId = next.find((record) => record.sessionId === sessionId)?.id;
     if (followingLatest && selected && latestId !== selected && !historyViewLeaf) selected = null;
     renderList();
+    if (!Array.isArray(response) && response.limited)
+      void loadRemainingSessionMetadata(response.revision);
     if (
       !historyViewLeaf &&
       selected &&

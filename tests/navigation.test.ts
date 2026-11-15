@@ -378,7 +378,11 @@ test('home lists linked sessions without loading request details', async () => {
   assert.equal(opened.el('session-title').textContent, '会话 &/?#+');
   assert.deepEqual(
     opened.requested.filter((path) => !path.startsWith('/api/pi/')),
-    [`/api/requests?session=${encodeURIComponent('会话 &/?#+')}`, '/api/status', '/api/requests/B'],
+    [
+      `/api/requests?session=${encodeURIComponent('会话 &/?#+')}&view=page&limit=100`,
+      '/api/status',
+      '/api/requests/B',
+    ],
   );
   assert.equal(countDots(opened.el('cache-chart')), 1);
   const reloaded = await page(new URL(link.href, 'http://localhost').search);
@@ -544,7 +548,7 @@ test('unknown or empty session stays on its page without selecting another sessi
     assert.equal(el('delete').disabled, true);
     assert.deepEqual(
       requested.filter((path) => !path.startsWith('/api/pi/')),
-      [`/api/requests${search}`, '/api/status'],
+      [`/api/requests${search}&view=page&limit=100`, '/api/status'],
     );
   }
   const { el } = await page('', []);
