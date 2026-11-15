@@ -20,6 +20,7 @@ import {
   samePiRecordedReply,
 } from './pi-reconstructed.ts';
 import { type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
+import { requestContext } from './protocol.ts';
 import {
   firstUserTitle,
   isTitleContinuation,
@@ -620,7 +621,7 @@ export class Storage {
     if (row && row.status !== 'in_progress' && row.response !== null) return true;
     if (
       !input.request ||
-      !Array.isArray(input.request.messages) ||
+      !Array.isArray(requestContext(input.request).messages) ||
       typeof input.createdAt !== 'string' ||
       !Number.isFinite(Date.parse(input.createdAt))
     )
@@ -637,7 +638,7 @@ export class Storage {
           source: 'pi-offline',
           model: input.request.model,
           sessionName: input.sessionName,
-          firstUser: firstUserTitle(input.request.messages),
+          firstUser: firstUserTitle(requestContext(input.request).messages),
           complete: false,
         },
       });
@@ -1424,8 +1425,14 @@ export class Storage {
     const total = Number(
       this.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(session)?.n ?? 0,
     );
+    const cached = this.db
+      .prepare('SELECT summary FROM home_session_rows WHERE session_id=?')
+      .all(session);
+    const home = cached.length === 1 ? object(JSON.parse(String(cached[0]?.summary))) : {};
+    const firstUser = home.conflict === true ? null : titlePreview(home.firstUser);
     const unchanged = since === revision;
     return {
+      firstUser,
       revision,
       total,
       unchanged,
@@ -1494,7 +1501,7 @@ export class Storage {
           const row =
             latest && this.db.prepare('SELECT request FROM records WHERE id=?').get(latest.id);
           const requestTitle = row
-            ? firstUserTitle(this.restore(String(row.request)).messages)
+            ? firstUserTitle(requestContext(this.restore(String(row.request))).messages)
             : null;
           if (requestTitle && (!isTitleContinuation(requestTitle) || !firstUser))
             firstUser = requestTitle;

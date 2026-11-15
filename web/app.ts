@@ -62,6 +62,7 @@ interface TokenEstimate {
   backfilled?: Record<number, number>;
 }
 interface Detail extends Summary {
+  requestProtocol?: 'responses';
   status: number;
   branchId: string | null;
   error: string | null;
@@ -215,6 +216,7 @@ if (sessionId !== null) {
   el('session-title').textContent = sessionId || '未指定会话';
   document.title = `${sessionId || '未指定会话'} · Context Loom`;
 }
+let sessionTitleHint: string | null = null;
 let inferredSessionTitle: string | undefined;
 let inferredTitleIsGoal = false;
 function titleUnmarkedText(value: string): string {
@@ -269,6 +271,7 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
   const candidates = items.map((item) => titleUserText(item.firstUser)).filter(Boolean);
   const sourceTitle = titleUserText(source?.firstUser);
   if (sourceTitle) candidates.push(sourceTitle);
+  if (id === sessionId && sessionTitleHint) candidates.unshift(sessionTitleHint);
   const continuation = (text: string) =>
     /^(?:继续|继续执行|继续吧|continue|go on)[。.!！]*$/iu.test(text);
   // 旧预览已经被截断时，用页面已载入的请求／Pi 当前上下文补标题，不另读历史正文。
@@ -1986,9 +1989,22 @@ function render() {
       );
       return;
     }
+    if (detail.requestProtocol === 'responses') {
+      const native = node('a', '查看收到和转发的 Responses 原生 JSON');
+      native.setAttribute('href', `/api/requests/${encodeURIComponent(detail.id)}?native=1`);
+      native.setAttribute('target', '_blank');
+      native.setAttribute('rel', 'noopener');
+      content.append(native);
+    }
     content.append(
-      dump('收到的原始请求', detail.request),
-      dump('实际转发的请求', detail.forwardedRequest),
+      dump(
+        detail.requestProtocol === 'responses' ? '收到的请求（显示转换）' : '收到的原始请求',
+        detail.request,
+      ),
+      dump(
+        detail.requestProtocol === 'responses' ? '实际转发的请求（显示转换）' : '实际转发的请求',
+        detail.forwardedRequest,
+      ),
       dump('模型输出（解析后）', detail.response.messages),
       dump('原始响应', detail.response.raw),
       dump('用量', detail.response.usage),
@@ -4968,11 +4984,26 @@ async function refresh() {
       return;
     }
     const response = await api<
-      Summary[] | { records: Summary[]; revision: string; limited: boolean; unchanged: boolean }
+      | Summary[]
+      | {
+          records: Summary[];
+          revision: string;
+          limited: boolean;
+          unchanged: boolean;
+          firstUser?: string | null;
+        }
     >(
       `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=${sessionMetadataComplete ? 0 : 100}${sessionMetadataComplete && sessionRevision ? `&since=${encodeURIComponent(sessionRevision)}` : ''}`,
     );
     clearOperationError('list');
+    if (
+      !Array.isArray(response) &&
+      response.firstUser !== undefined &&
+      sessionTitleHint !== response.firstUser
+    ) {
+      sessionTitleHint = titleUserText(response.firstUser) || null;
+      applySessionTitle(records);
+    }
     if (!Array.isArray(response) && response.unchanged) return;
     const next = Array.isArray(response) ? response : response.records;
     if (!Array.isArray(response)) {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { requestContext } from './protocol.ts';
 
 const KEY = /^[a-f0-9]{16}$/;
 // 原始请求只用于对照，不需要长期保留；只限制近期份数，不是固定字节上限。
@@ -49,7 +50,8 @@ function userTexts(messages: readonly unknown[]): Set<string> | null {
 function describe(body: string): Pick<Queued, 'model' | 'tail'> {
   try {
     const parsed = asObject(JSON.parse(body));
-    const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
+    const context = requestContext(parsed ?? {});
+    const messages = Array.isArray(context.messages) ? context.messages : [];
     const last = [...messages].reverse().find((message) => asObject(message)?.role === 'user');
     const tail = asObject(last) ? textOf(asObject(last)?.content).trim() : '';
     return { model: parsed?.model, tail: tail || null };
@@ -124,7 +126,7 @@ export class PiPayloadStore {
   take(sessionId: string, payload: unknown, now = Date.now()): string | undefined {
     const queued = this.pending.get(sessionId);
     if (!queued) return undefined;
-    const received = asObject(payload);
+    const received = requestContext(asObject(payload) ?? {});
     const model = received?.model;
     const users = Array.isArray(received?.messages) ? userTexts(received.messages) : null;
     const live = queued.filter((item) => now - item.at <= CLAIM_TTL_MS);

@@ -65,7 +65,7 @@ test('blocks input and never routes models after service startup fails', async (
       {},
       {
         ...ctx,
-        model: { ...ctx.model, api: 'openai-responses' },
+        model: { ...ctx.model, api: 'anthropic-messages' },
       },
     ),
     undefined,
@@ -94,7 +94,7 @@ test('checks the service again before every provider request', async () => {
   assert.equal(checks, 3);
 });
 
-test('routes only openai-completions models and updates session and branch headers per request', async () => {
+test('routes supported chat models and updates session and branch headers per request', async () => {
   const registrations: Array<[string, Parameters<PiExtensionApi['registerProvider']>[1]]> = [];
   const handlers = new Map<
     string,
@@ -150,7 +150,7 @@ test('routes only openai-completions models and updates session and branch heade
       {
         models: [
           { ...model, baseUrl: getPiProxyBaseUrl(upstream) },
-          other,
+          { ...other, baseUrl: getPiProxyBaseUrl(other.baseUrl) },
           { ...second, baseUrl: getPiProxyBaseUrl(second.baseUrl) },
         ],
       },

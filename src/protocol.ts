@@ -1,3 +1,7 @@
+import { ResponsesResponse, responsesRequest } from './responses.ts';
+
+export const requestContext = responsesRequest;
+
 export function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -13,10 +17,12 @@ export function decodeResponse(raw: string, streaming: boolean) {
   // 请求里的 model 只是路由名，真实后端只出现在响应里，落盘后才能按后端校准 token 估算。
   let model: string | null = null;
   let responseId: string | null = null;
+  const responses = new ResponsesResponse();
   const choices = new Map<number, Record<string, unknown>>();
   const tools = new Map<number, Map<number, Record<string, unknown>>>();
   const consume = (value: unknown) => {
     const chunk = object(value);
+    if (responses.consume(chunk)) return;
     if (model === null && typeof chunk.model === 'string' && chunk.model) model = chunk.model;
     if (responseId === null && typeof chunk.id === 'string' && chunk.id) responseId = chunk.id;
     if (chunk.error != null) {
@@ -107,6 +113,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
       parseError = true;
     }
   }
+  if (responses.seen) return responses.result(parseError);
   return {
     messages,
     complete: complete && !parseError && !upstreamError,

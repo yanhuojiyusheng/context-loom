@@ -62,6 +62,10 @@ export interface PiExtensionApi {
   ): void;
 }
 
+function supportedApi(api: string | undefined): boolean {
+  return api === 'openai-completions' || api === 'openai-responses';
+}
+
 export function loomUrl(): string {
   return serviceOptions().baseUrl;
 }
@@ -131,7 +135,7 @@ export function createPiProxyExtension(
     pi.on(event, (_event, ctx) => current.update(ctx));
   // pi catches event-handler errors; handled explicitly stops prompt dispatch.
   pi.on('input', async (_event, ctx) => {
-    if (ready || ctx.model?.api !== 'openai-completions') return;
+    if (ready || !supportedApi(ctx.model?.api)) return;
     try {
       await ensure();
       ready = true;
@@ -143,15 +147,11 @@ export function createPiProxyExtension(
   });
   const routedProviders = new Set<string>();
   const routeModel = (model: PiExtensionModel | undefined, ctx: PiExtensionContext): void => {
-    if (!ready || model?.api !== 'openai-completions' || routedProviders.has(model.provider))
-      return;
+    if (!ready || !model || !supportedApi(model.api) || routedProviders.has(model.provider)) return;
     // Provider-level baseUrl overrides every API and loses per-model upstreams.
     const models = (['chat', 'image', 'classifier'] as const).flatMap((type) =>
-      ctx.modelRegistry.getModelsOfType(type, model.provider),
-    );
-    pi.registerProvider(model.provider, {
-      models: models.map((candidate) => {
-        if (candidate.api !== 'openai-completions') return candidate;
+      ctx.modelRegistry.getModelsOfType(type, model.provider).map((candidate) => {
+        if (type !== 'chat' || !supportedApi(candidate.api)) return candidate;
         const prefix = `${loomUrl()}/proxy/`;
         return {
           ...candidate,
@@ -160,7 +160,8 @@ export function createPiProxyExtension(
             : getPiProxyBaseUrl(candidate.baseUrl),
         };
       }),
-    });
+    );
+    pi.registerProvider(model.provider, { models });
     routedProviders.add(model.provider);
   };
 
@@ -184,7 +185,7 @@ export function createPiProxyExtension(
   // bili（ACP）会在 pi 进程内拦截 fetch 并重建请求体，代理收到的是改写后的版本；
   // 这里在改写之前把原始请求送给 loom 一份，用来对照「pi 原本要发什么」。
   pi.on('before_provider_request', async (event, ctx) => {
-    if (ctx.model?.api !== 'openai-completions') return;
+    if (!supportedApi(ctx.model?.api)) return;
     const payload = (event as { payload?: unknown }).payload;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
     attempt ??= {
@@ -214,7 +215,7 @@ export function createPiProxyExtension(
     }
   });
   pi.on('before_provider_headers', async (event, ctx) => {
-    if (ctx.model?.api !== 'openai-completions') return;
+    if (!supportedApi(ctx.model?.api)) return;
     attempt = {
       id: randomUUID(),
       sessionId: ctx.sessionManager.getSessionId(),

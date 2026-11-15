@@ -990,6 +990,11 @@ export class PiSync {
               let fast: (typeof candidates)[number]['fast'];
               if (
                 !value &&
+                // Request-only imports restart the metadata read at zero; their verifier uses
+                // a full SHA-256, while this legacy append path produces a segment fingerprint.
+                !canonical &&
+                previous &&
+                !requestSessions.has(String(previous.sessionId)) &&
                 modern &&
                 active?.checkpoint &&
                 previous &&

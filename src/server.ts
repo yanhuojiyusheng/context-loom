@@ -34,7 +34,7 @@ import {
   requestThinking,
   thinkingDigest,
 } from './pi-thinking.ts';
-import { decodeResponse, object, restoreReasoning } from './protocol.ts';
+import { decodeResponse, object, requestContext, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import { firstUserTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection, PiEntryRow } from './storage.ts';
@@ -81,7 +81,7 @@ function headerText(value: string | string[] | undefined): string | null {
 }
 // 请求体的 messages 只在这里取一次：缺字段或格式不对时退回空数组，显示层不抛错。
 function requestMessages(value: unknown): unknown[] {
-  const messages = object(value).messages;
+  const messages = requestContext(object(value)).messages;
   return Array.isArray(messages) ? messages : [];
 }
 export function firstUserText(messages: unknown): string | null {
@@ -324,13 +324,16 @@ export function createLoomServer({
       createdAt: row.createdAt,
       question: row.question ?? null,
       ...row.summary,
-      request: derived ? piContextRequest(row.request) : row.request,
+      ...(Array.isArray(row.request.input) || typeof row.request.input === 'string'
+        ? { requestProtocol: 'responses' as const }
+        : {}),
+      request: derived ? piContextRequest(row.request) : requestContext(row.request),
       forwardedRequest:
         row.summary.source === 'pi-offline'
           ? null
           : derived
             ? piContextRequest(row.forwardedRequest)
-            : row.forwardedRequest,
+            : requestContext(row.forwardedRequest),
       ...displayState(row.id, row.status, row.error),
       response: row.response
         ? {
@@ -352,7 +355,7 @@ export function createLoomServer({
     const text = await payloads.read(key);
     if (text === undefined) return undefined;
     try {
-      const captured = object(object(JSON.parse(text)).payload).messages;
+      const captured = requestContext(object(object(JSON.parse(text)).payload)).messages;
       if (!Array.isArray(captured)) return undefined;
       const messages = captured.map((item) => object(item) ?? {});
       payloadMessages.set(key, messages);
@@ -601,7 +604,8 @@ export function createLoomServer({
             !validPiRequestId(parsed.id) ||
             typeof parsed.sessionId !== 'string' ||
             !parsed.sessionId ||
-            (parsed.request !== undefined && !Array.isArray(object(parsed.request).messages)) ||
+            (parsed.request !== undefined &&
+              !Array.isArray(requestContext(object(parsed.request)).messages)) ||
             (parsed.assistant !== undefined && object(parsed.assistant).role !== 'assistant')
           )
             throw new Error();
@@ -1131,6 +1135,7 @@ export function createLoomServer({
             json(res, 400, { error: 'Invalid record page limit' });
             return;
           }
+          if (!params.has('since')) sync.prioritizeSession(session);
           const result = await storage.sessionRecordPage(
             session,
             limit,
@@ -1195,8 +1200,24 @@ export function createLoomServer({
           return;
         }
         if (req.method === 'GET') {
+          const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+          if (params.get('native') === '1') {
+            const row = await storage.getDetail(id);
+            json(
+              res,
+              row ? 200 : 404,
+              row
+                ? {
+                    request: row.request,
+                    forwardedRequest:
+                      row.summary.source === 'pi-offline' ? null : row.forwardedRequest,
+                  }
+                : { error: 'Record not found' },
+            );
+            return;
+          }
           const streaming =
-            new URL(req.url ?? '/', 'http://localhost').searchParams.get('stream') === '1' ||
+            params.get('stream') === '1' ||
             req.headers.accept?.includes('application/x-ndjson') === true;
           const record = await load(id);
           if (!record) {
@@ -1300,18 +1321,19 @@ export function createLoomServer({
           return;
         }
       }
-      if (
-        req.method !== 'POST' ||
-        !path.startsWith('/proxy/') ||
-        !path.endsWith('/chat/completions')
-      ) {
+      const endpoint = path.endsWith('/chat/completions')
+        ? '/chat/completions'
+        : path.endsWith('/responses')
+          ? '/responses'
+          : null;
+      if (req.method !== 'POST' || !path.startsWith('/proxy/') || !endpoint) {
         json(res, 404, { error: 'Not found' });
         return;
       }
       let upstream: URL;
       try {
-        const base = decodeURIComponent(path.slice('/proxy/'.length, -'/chat/completions'.length));
-        upstream = new URL(`${base.replace(/\/$/, '')}/chat/completions`);
+        const base = decodeURIComponent(path.slice('/proxy/'.length, -endpoint.length));
+        upstream = new URL(`${base.replace(/\/$/, '')}${endpoint}`);
         if (
           !['http:', 'https:'].includes(upstream.protocol) ||
           upstream.username ||
@@ -1368,9 +1390,18 @@ export function createLoomServer({
       let payload: Record<string, unknown>;
       try {
         payload = object(JSON.parse(body.toString('utf8')));
-        if (!Array.isArray(payload.messages)) throw new Error('Missing messages');
+        if (
+          !Array.isArray(payload.messages) &&
+          !(
+            endpoint === '/responses' &&
+            (Array.isArray(payload.input) || typeof payload.input === 'string')
+          )
+        )
+          throw new Error('Missing context');
       } catch {
-        json(res, 400, { error: 'Expected a Chat Completions JSON request with messages' });
+        json(res, 400, {
+          error: 'Expected a Chat Completions messages or Responses input JSON request',
+        });
         return;
       }
       const requestId = req.headers['x-loom-request-id'];
@@ -1381,8 +1412,9 @@ export function createLoomServer({
         typeof sessionHeader === 'string' ? payloads.take(sessionHeader, payload) : undefined;
       const branchHeader = req.headers['x-loom-branch'];
       // pi-goal 的审核跑在隔离会话里，不带 x-loom-session；提示词里的 goal id 是它的身份。
-      const question = typeof sessionHeader === 'string' ? null : auditInfo(payload.messages);
-      if (question) question.fingerprint = auditFingerprint(payload.messages) ?? undefined;
+      const context = requestContext(payload);
+      const question = typeof sessionHeader === 'string' ? null : auditInfo(context.messages);
+      if (question) question.fingerprint = auditFingerprint(context.messages) ?? undefined;
       const createdAt = new Date().toISOString();
       const sessionId =
         typeof sessionHeader === 'string'
@@ -1413,7 +1445,7 @@ export function createLoomServer({
         upstream: record.upstream,
         sessionName: record.sessionName,
         model: payload.model,
-        firstUser: firstUserText(payload.messages),
+        firstUser: firstUserText(context.messages),
         status: 0,
         complete: false,
         usage: null,

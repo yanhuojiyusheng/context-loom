@@ -647,6 +647,48 @@ test('home overview arriving before session metadata cannot publish a false empt
   assert.match(app.el('sessions').text(), /暂无会话/);
 });
 
+test('detail title uses the persisted home title even when metadata previews are synthetic', async () => {
+  const summary = { ...request, firstUser: '<pi_goal_continuation goal_id="goal"/>' };
+  const title = '重构上下文存储并改善会话读取';
+  const opened = await page('?session=session', [summary], undefined, [], {
+    '/api/requests?session=session&view=page&limit=100': {
+      records: [summary],
+      revision: 'title-v1',
+      limited: false,
+      unchanged: false,
+      firstUser: title,
+    },
+    '/api/requests/request-1': {
+      ...request,
+      request: { messages: [{ role: 'user', content: '继续' }] },
+    },
+  });
+  assert.equal(opened.el('session-title').textContent, title);
+  assert.equal(opened.el('session-title').children[0]?.textContent, '（session）');
+  const late = await page('?session=session', [summary], undefined, [], {
+    '/api/requests?session=session&view=page&limit=100': {
+      records: [summary],
+      revision: 'title-v1',
+      limited: false,
+      unchanged: false,
+      firstUser: null,
+    },
+    '/api/requests?session=session&view=page&limit=0&since=title-v1': {
+      records: [],
+      revision: 'title-v1',
+      limited: false,
+      unchanged: true,
+      firstUser: title,
+    },
+    '/api/requests/request-1': {
+      ...request,
+      request: { messages: [{ role: 'user', content: '继续' }] },
+    },
+  });
+  await late.poll();
+  assert.equal(late.el('session-title').textContent, title);
+});
+
 test('session titles skip automatic continuation and compacted history in old request metadata', async () => {
   const summary = {
     ...request,
