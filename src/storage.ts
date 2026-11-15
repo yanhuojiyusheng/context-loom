@@ -196,6 +196,7 @@ export class Storage {
   private readonly path: string;
   private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
   private homeIndex: HomeIndex | undefined;
+  private readonly readOnly: boolean;
   private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
   private readonly totalsBatches = new Map<
@@ -223,7 +224,23 @@ export class Storage {
     { generation: unknown; offset: unknown; records: { id: string; contentHash: string }[] }
   >();
 
-  constructor(path: string) {
+  constructor(path: string, options: { readOnly?: boolean } = {}) {
+    this.readOnly = options.readOnly === true;
+    if (this.readOnly) {
+      assertNoPendingMigration(path);
+      this.path = path;
+      this.db = new DatabaseSync(path, { readOnly: true });
+      try {
+        this.db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
+        this.schemaVersion();
+        this.content = new ContentStore(this.db);
+        this.snapshots = new SnapshotStore(this.db, this.content);
+      } catch (error) {
+        this.db.close();
+        throw error;
+      }
+      return;
+    }
     const memory = path === ':memory:';
     if (!memory) assertNoPendingMigration(path);
     const existed = !memory && existsSync(path);
@@ -1054,31 +1071,36 @@ export class Storage {
   }
 
   get(id: string) {
-    const row = this.db.prepare('SELECT * FROM records WHERE id = ?').get(id);
-    if (!row) return undefined;
-    const units = new Map<number, string>();
-    return {
-      ...this.summary(row),
-      request: this.restore(String(row.request), units),
-      forwardedRequest: this.restore(String(row.forwarded_request), units),
-      ...this.decodeResponse(row, true),
-    };
+    return this.readTransaction(() => {
+      const row = this.db.prepare('SELECT * FROM records WHERE id = ?').get(id);
+      if (!row) return undefined;
+      const units = new Map<number, string>();
+      return {
+        ...this.summary(row),
+        request: this.restore(String(row.request), units),
+        forwardedRequest: this.restore(String(row.forwarded_request), units),
+        ...this.decodeResponse(row, true),
+      };
+    });
   }
 
   /** Like get(), but skips the inflated raw response that only the raw view needs. */
   getDetail(id: string) {
-    const row = this.db
-      .prepare(`SELECT id, session_id, branch_id, created_at, status, error, summary, request,
-        forwarded_request, response, raw_shared, question FROM records WHERE id = ?`)
-      .get(id);
-    if (!row) return undefined;
-    const units = new Map<number, string>();
-    return {
-      ...this.summary(row),
-      request: this.restore(String(row.request), units),
-      forwardedRequest: this.restore(String(row.forwarded_request), units),
-      ...this.decodeResponse(row, false),
-    };
+    return this.readTransaction(() => {
+      const row = this.db
+        .prepare(
+          'SELECT id, session_id, branch_id, created_at, status, error, summary, request, forwarded_request, response, raw_shared, question FROM records WHERE id = ?',
+        )
+        .get(id);
+      if (!row) return undefined;
+      const units = new Map<number, string>();
+      return {
+        ...this.summary(row),
+        request: this.restore(String(row.request), units),
+        forwardedRequest: this.restore(String(row.forwarded_request), units),
+        ...this.decodeResponse(row, false),
+      };
+    });
   }
 
   /**
@@ -1272,7 +1294,11 @@ export class Storage {
   }
 
   private home(): HomeIndex {
-    this.homeIndex ??= new HomeIndex(this.db, (session) => this.buildHomeRows(session));
+    this.homeIndex ??= new HomeIndex(
+      this.db,
+      (session) => this.buildHomeRows(session),
+      !this.readOnly,
+    );
     return this.homeIndex;
   }
 
@@ -1299,11 +1325,12 @@ export class Storage {
     direction: HomeSortDirection = 'desc',
   ) {
     const result = this.home().page(page, limit, sort, direction);
-    this.requestHomeTitles(
-      result.rows
-        .filter((row) => row.titleNeedsContext && !row.titleResolved)
-        .map((row) => row.sessionId),
-    );
+    if (!this.readOnly)
+      this.requestHomeTitles(
+        result.rows
+          .filter((row) => row.titleNeedsContext && !row.titleResolved)
+          .map((row) => row.sessionId),
+      );
     return result;
   }
 
@@ -3353,6 +3380,10 @@ export class Storage {
   }
 
   close(): void {
+    if (this.readOnly) {
+      this.db.close();
+      return;
+    }
     // Leaving a large WAL behind would cost time on the next start, so fold it in first.
     // The wait is bounded: a still-busy checkpoint keeps the files and is not an error.
     try {

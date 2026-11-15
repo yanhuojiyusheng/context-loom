@@ -72,10 +72,13 @@ async function waitForRecords(
   count: number,
 ): Promise<Array<Detail & { id: string }>> {
   for (let i = 0; i < 200; i++) {
-    const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{
+    const all = (await (await fetch(`${base}/api/requests`)).json()) as Array<{
       id: string;
       state: string;
+      source?: string;
     }>;
+    // The fixture also imports Pi history; wait for actual proxy captures, not derived calls.
+    const list = all.filter((record) => record.source !== 'pi-history');
     if (list.length >= count && list.every((record) => record.state !== 'in_progress'))
       return Promise.all(
         list.slice(0, count).map(async (record) => ({

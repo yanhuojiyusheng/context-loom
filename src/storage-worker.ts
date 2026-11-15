@@ -6,12 +6,22 @@ import { storageErrorInfo } from './storage-errors.ts';
 
 if (!parentPort) throw new Error('Storage worker requires a parent');
 const port = parentPort;
+const options =
+  typeof workerData === 'string'
+    ? { path: workerData, readOnly: false }
+    : (workerData as { path: string; readOnly: boolean });
 let storage: Storage;
 try {
-  mkdirSync(dirname(workerData as string), { recursive: true, mode: 0o700 });
-  storage = new Storage(workerData as string);
-  storage.recover();
-  port.postMessage({ ready: true, maintenance: storage.maintenance() });
+  if (!options.readOnly) mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
+  storage = new Storage(options.path, { readOnly: options.readOnly });
+  if (!options.readOnly) {
+    storage.recover();
+    storage.homeSummaryPage(0, 1);
+  }
+  port.postMessage({
+    ready: true,
+    ...(!options.readOnly ? { maintenance: storage.maintenance() } : {}),
+  });
 } catch (error) {
   port.postMessage({ ready: false, error: storageErrorInfo(error) });
   port.close();
@@ -73,6 +83,9 @@ port.on('message', ({ id, method, args }: { id: number; method: string; args: un
         break;
       case 'homeSummaryPage':
         result = storage.homeSummaryPage(...(args as Parameters<Storage['homeSummaryPage']>));
+        break;
+      case 'requestHomeTitles':
+        result = storage.requestHomeTitles(args[0] as string[]);
         break;
       case 'refreshHomeCache':
         result = storage.refreshHomeCache(args[0] as number);

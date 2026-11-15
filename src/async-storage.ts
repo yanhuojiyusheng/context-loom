@@ -19,6 +19,10 @@ type Job = {
 
 export class AsyncStorage {
   private readonly worker: Worker;
+  private readonly path: string;
+  private readonly readOnly: boolean;
+  private reader: AsyncStorage | undefined;
+  private pendingHomeTitles: Promise<void> | undefined;
   private lastMaintenance: StorageMaintenance | null = null;
   private lastMaintenanceError: string | null = null;
   private readonly maintenanceTimer = setInterval(() => {
@@ -39,8 +43,12 @@ export class AsyncStorage {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >();
 
-  constructor(path: string) {
-    this.worker = new Worker(new URL('./storage-worker.ts', import.meta.url), { workerData: path });
+  constructor(path: string, readOnly = false) {
+    this.path = path;
+    this.readOnly = readOnly;
+    this.worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
+      workerData: readOnly ? { path, readOnly } : path,
+    });
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
     this.ready = new Promise<void>((resolve, reject) => {
@@ -144,6 +152,13 @@ export class AsyncStorage {
       this.pump();
     });
   }
+  private async read<T>(method: string, args: unknown[]): Promise<T> {
+    await this.ready;
+    if (this.closing) throw new Error('Storage is closing');
+    if (this.readOnly || this.path === ':memory:') return this.call<T>(method, args, 'interactive');
+    this.reader ??= new AsyncStorage(this.path, true);
+    return this.reader.call<T>(method, args, 'interactive');
+  }
   create(input: CreateRecord, budgetMs?: number): Promise<void> {
     return this.call('create', [input], 'live', budgetMs);
   }
@@ -170,7 +185,13 @@ export class AsyncStorage {
   }
   /** No queued maintenance can accumulate or jump ahead of accepted live work. */
   async maintainWhenIdle(): Promise<boolean> {
-    if (this.closing || this.failure || this.inFlight !== undefined || this.pending.size)
+    if (
+      this.readOnly ||
+      this.closing ||
+      this.failure ||
+      this.inFlight !== undefined ||
+      this.pending.size
+    )
       return false;
     try {
       this.lastMaintenance = await this.call<StorageMaintenance>('idleMaintenance', []);
@@ -202,7 +223,7 @@ export class AsyncStorage {
     return this.call('savePiCost', args);
   }
   list(sessionIds?: string[]): Promise<ReturnType<Storage['list']>> {
-    return this.call('list', [sessionIds], 'interactive');
+    return this.read('list', [sessionIds]);
   }
   backfillAudit(): Promise<ReturnType<Storage['backfillAudit']>> {
     return this.call('backfillAudit', [], 'live');
@@ -212,10 +233,21 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['auditBranchId']>> {
     return this.call('auditBranchId', args, 'live');
   }
-  homeSummaryPage(
+  async homeSummaryPage(
     ...args: Parameters<Storage['homeSummaryPage']>
   ): Promise<ReturnType<Storage['homeSummaryPage']>> {
-    return this.call('homeSummaryPage', args, 'interactive');
+    const page = await this.read<ReturnType<Storage['homeSummaryPage']>>('homeSummaryPage', args);
+    const sessions = page.rows
+      .filter((row) => row.titleNeedsContext && !row.titleResolved)
+      .map((row) => row.sessionId);
+    if (sessions.length && !this.pendingHomeTitles) {
+      this.pendingHomeTitles = this.call<void>('requestHomeTitles', [sessions])
+        .catch(() => {})
+        .finally(() => {
+          this.pendingHomeTitles = undefined;
+        });
+    }
+    return page;
   }
   refreshHomeCache(limit = 4): Promise<ReturnType<Storage['refreshHomeCache']>> {
     return this.call('refreshHomeCache', [limit]);
@@ -226,7 +258,7 @@ export class AsyncStorage {
   sessionRecordPage(
     ...args: Parameters<Storage['sessionRecordPage']>
   ): Promise<ReturnType<Storage['sessionRecordPage']>> {
-    return this.call('sessionRecordPage', args, 'interactive');
+    return this.read('sessionRecordPage', args);
   }
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
@@ -234,7 +266,7 @@ export class AsyncStorage {
     return this.call('homeSessionPage', args, 'interactive');
   }
   previousRecordId(id: string): Promise<string | undefined> {
-    return this.call('previousRecordId', [id], 'interactive');
+    return this.read('previousRecordId', [id]);
   }
   compareRequests(
     ...args: Parameters<Storage['compareRequests']>
@@ -242,13 +274,13 @@ export class AsyncStorage {
     return this.call('compareRequests', args, 'interactive');
   }
   get(id: string): Promise<ReturnType<Storage['get']>> {
-    return this.call('get', [id], 'interactive');
+    return this.read('get', [id]);
   }
   getDetail(id: string): Promise<ReturnType<Storage['getDetail']>> {
-    return this.call('getDetail', [id], 'interactive');
+    return this.read('getDetail', [id]);
   }
   recordStatus(id: string): Promise<ReturnType<Storage['recordStatus']>> {
-    return this.call('recordStatus', [id], 'interactive');
+    return this.read('recordStatus', [id]);
   }
   delete(id: string): Promise<boolean> {
     return this.call('delete', [id], 'interactive');
@@ -452,7 +484,7 @@ export class AsyncStorage {
   listHiddenPiSessions(
     ...args: Parameters<Storage['listHiddenPiSessions']>
   ): Promise<ReturnType<Storage['listHiddenPiSessions']>> {
-    return this.call('listHiddenPiSessions', args);
+    return this.read('listHiddenPiSessions', args);
   }
   restorePiSession(
     ...args: Parameters<Storage['restorePiSession']>
@@ -492,6 +524,7 @@ export class AsyncStorage {
         await this.ready.catch(() => {});
         if (!this.failure) await this.call('close', []);
       } finally {
+        await this.reader?.close();
         await this.worker.terminate();
       }
     })();

@@ -1547,6 +1547,12 @@ test('a starting request is forwarded while a cleanup is already running', async
   await fixture(async ({ base, storage, dir }) => {
     const { file, path } = await importSource(base, storage, dir);
     await rm(file);
+    const create = storage.create.bind(storage);
+    let captured: Promise<void> | undefined;
+    storage.create = (...args) => {
+      captured = create(...args);
+      return captured;
+    };
     let release!: () => void;
     let entered!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -1575,9 +1581,13 @@ test('a starting request is forwarded while a cleanup is already running', async
         },
       );
       assert.equal(forwarded.status, 502);
+      // A reader returns committed state without waiting behind asynchronous capture writes.
+      assert.ok(captured);
+      await captured;
       assert.equal((await storage.list()).length, 1, 'cleanup still finishes its own work');
     } finally {
       release();
+      await deleting.catch(() => {});
     }
     assert.equal((await deleting).status, 200);
   });

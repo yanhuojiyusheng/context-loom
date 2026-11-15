@@ -36,9 +36,10 @@ export class HomeIndex {
   private readonly db: DatabaseSync;
   private readonly load: (session: string) => HomeSessionRow[];
 
-  constructor(db: DatabaseSync, load: (session: string) => HomeSessionRow[]) {
+  constructor(db: DatabaseSync, load: (session: string) => HomeSessionRow[], initialize = true) {
     this.db = db;
     this.load = load;
+    if (!initialize) return;
     db.exec(`CREATE TABLE IF NOT EXISTS home_cache_state (
       id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
     );
