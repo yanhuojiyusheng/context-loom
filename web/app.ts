@@ -346,23 +346,108 @@ function node<K extends keyof HTMLElementTagNameMap>(
   if (className) result.className = className;
   return result;
 }
+interface ContentViewState {
+  open: boolean;
+  raw?: boolean;
+  wrapped?: boolean;
+}
+interface ContentViewControl {
+  key: string;
+  read(): Partial<ContentViewState>;
+  restore(state: ContentViewState): void;
+}
+const contentViewControls = new WeakMap<HTMLElement, ContentViewControl>();
+interface ContentViews {
+  states: Map<string, ContentViewState>;
+  restored: WeakSet<HTMLElement>;
+}
+let restoringContentViews: ContentViews | undefined;
+// Message positions and block paths stay stable when a reply or backfilled thinking is added.
+// Include the parent folds, so a tool definition and a message never share view state.
+function visitContentViews(
+  root: HTMLElement,
+  visit: (box: HTMLDetailsElement, key: string) => void,
+) {
+  const walk = (item: HTMLElement, parents: string[]) => {
+    const tag = item.tagName.toLowerCase();
+    // View state lives in structural containers, never inside highlighted JSON or Markdown.
+    if (
+      tag === 'summary' ||
+      tag === 'pre' ||
+      item.className === 'json-view-wrap' ||
+      item.className === 'rendered-content'
+    )
+      return;
+    let path = parents;
+    if (item.dataset.messageIndex !== undefined)
+      path = [...path, `message:${item.dataset.role}:${item.dataset.messageIndex}`];
+    if (tag === 'details') {
+      const key = contentViewControls.get(item)?.key ?? groupKeyOf(item);
+      if (key !== undefined) {
+        path = [...path, key];
+        visit(item as HTMLDetailsElement, JSON.stringify(path));
+      }
+    }
+    for (const child of Array.from(item.children)) walk(child as HTMLElement, path);
+  };
+  walk(root, []);
+}
+function restoreContentViews(root: HTMLElement, views: ContentViews) {
+  visitContentViews(root, (box, key) => {
+    const state = views.states.get(key);
+    if (!state || views.restored.has(box)) return;
+    views.restored.add(box);
+    box.open = state.open;
+    if (state.open) groupPopulate.get(box)?.();
+    contentViewControls.get(box)?.restore(state);
+  });
+}
+function preserveContentViews(draw: () => void) {
+  const content = el('content');
+  // A metrics frame can arrive before the previous redraw has appended its final groups.
+  const pending = appendingGeneration === appendGeneration ? appendingContentViews : undefined;
+  const views: ContentViews = { states: new Map(pending?.states), restored: new WeakSet() };
+  visitContentViews(content, (box, key) => {
+    views.states.set(key, { open: box.open, ...contentViewControls.get(box)?.read() });
+  });
+  const previous = restoringContentViews;
+  restoringContentViews = views;
+  try {
+    draw();
+    restoreContentViews(content, views);
+  } finally {
+    restoringContentViews = previous;
+  }
+}
 function dump(title: string, value: unknown, lazy = true) {
   const box = node('details');
   box.append(node('summary', title));
   const state: JsonWrapState = { wrapped: false };
-  const populate = () =>
+  let populated = false;
+  const populate = () => {
+    if (populated) return;
+    populated = true;
     box.append(
       typeof value === 'string'
         ? jsonOrPre(value, true, state)
         : jsonOrPre(JSON.stringify(value, null, 2) ?? String(value), false, state),
     );
-  if (lazy) {
-    let populated = false;
-    box.addEventListener('toggle', () => {
-      if (box.open && !populated) {
-        populated = true;
+  };
+  contentViewControls.set(box, {
+    key: `dump:${title}`,
+    read: () => ({ wrapped: state.wrapped }),
+    restore: (view) => {
+      state.wrapped = view.wrapped ?? false;
+      if (view.open) {
+        box.replaceChildren(box.children[0] as HTMLElement);
+        populated = false;
         populate();
       }
+    },
+  });
+  if (lazy) {
+    box.addEventListener('toggle', () => {
+      if (box.open) populate();
     });
   } else populate();
   return box;
@@ -450,25 +535,36 @@ function object(value: unknown): Record<string, unknown> | undefined {
 const appendChunk = 8;
 let appendGeneration = 0;
 let appendingGeneration: number | undefined;
+let appendingContentViews: ContentViews | undefined;
 function appendBatched(target: HTMLElement, items: HTMLElement[], generation: number): void {
+  const views = restoringContentViews;
+  const append = (batch: HTMLElement[]) => {
+    target.append(...batch);
+    if (views) for (const item of batch) restoreContentViews(item, views);
+  };
   appendingGeneration = undefined;
+  appendingContentViews = undefined;
   if (items.length <= appendChunk || typeof requestAnimationFrame !== 'function') {
-    target.append(...items);
+    append(items);
     return;
   }
   appendingGeneration = generation;
+  appendingContentViews = views;
   let index = 0;
   const step = () => {
     if (generation !== appendGeneration) return;
     const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
     while (index < items.length) {
-      target.append(...items.slice(index, index + appendChunk));
+      append(items.slice(index, index + appendChunk));
       index += appendChunk;
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       if (now - started >= 8) break;
     }
     if (index < items.length) requestAnimationFrame(step);
-    else appendingGeneration = undefined;
+    else {
+      appendingGeneration = undefined;
+      appendingContentViews = undefined;
+    }
   };
   step();
 }
@@ -819,6 +915,14 @@ function skillsContent(text: string, path?: string): HTMLElement | null {
         toggle();
       }
     });
+    contentViewControls.set(item, {
+      key: `skill:${index}:${name}`,
+      read: () => ({ raw }),
+      restore: (view) => {
+        raw = view.open && (view.raw ?? false);
+        render();
+      },
+    });
     render();
     item.append(summary, body);
     list.append(item);
@@ -947,6 +1051,19 @@ function block(
   box.dataset.view = 'rendered';
   body.title = '渲染内容 · 双击或按 Enter 查看原文';
   body.setAttribute('aria-label', body.title);
+  contentViewControls.set(box, {
+    key: `block:${kind}:${path ?? description}`,
+    read: () => ({ raw, wrapped: jsonState.wrapped }),
+    restore: (view) => {
+      const nextRaw = view.open && (view.raw ?? false);
+      const wrapped = view.wrapped ?? false;
+      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
+      raw = nextRaw;
+      jsonState.wrapped = wrapped;
+      if (view.open && (!populated || changed)) renderBody();
+      else if (!view.open) populated = false;
+    },
+  });
   if (expanded) renderBody();
   box.append(summary, body);
   return box;
@@ -1037,6 +1154,19 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   });
   body.dataset.view = 'rendered';
   item.dataset.view = 'rendered';
+  contentViewControls.set(item, {
+    key: `tool:${index}:${name}`,
+    read: () => ({ raw, wrapped: jsonState.wrapped }),
+    restore: (view) => {
+      const nextRaw = view.open && (view.raw ?? false);
+      const wrapped = view.wrapped ?? false;
+      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
+      raw = nextRaw;
+      jsonState.wrapped = wrapped;
+      if (view.open && (!populated || changed)) renderBody();
+      else if (!view.open) populated = false;
+    },
+  });
   item.append(summary, body);
   return item;
 }
@@ -1464,7 +1594,12 @@ function showPiCurrent(result: PiCurrentView): void {
   if (mode !== 'pi-current') return;
   const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
   if (piCurrentKey === key) return;
+  const preserve = piCurrentKey !== '';
   piCurrentKey = key;
+  if (preserve) preserveContentViews(() => drawPiCurrent(result));
+  else drawPiCurrent(result);
+}
+function drawPiCurrent(result: PiCurrentView): void {
   appendGeneration++;
   const build = node('div', undefined, 'pi-current-view');
   const refresh = node('button', '刷新当前上下文');
@@ -3056,19 +3191,12 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
   try {
     await readDetail(id, controller?.signal, (next, metrics) => {
       if (version !== sequence) return;
-      const opened =
-        (preserveOpen || metrics) && detail
-          ? Array.from(el('content').querySelectorAll('details'), (item) => item.open)
-          : [];
       clearOperationError('detail');
       clearOperationError('detail-metrics');
+      const preserve = (preserveOpen || metrics) && detail !== null;
       detail = next;
-      render();
-      el('content')
-        .querySelectorAll('details')
-        .forEach((item, index) => {
-          if (opened[index] !== undefined) item.open = opened[index];
-        });
+      if (preserve) preserveContentViews(render);
+      else render();
       deleteButton.disabled = detail.id !== selected;
     });
   } catch (error) {

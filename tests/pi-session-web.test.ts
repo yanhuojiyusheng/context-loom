@@ -1905,6 +1905,319 @@ test('updates to another session do not rebuild the selected request', async () 
   assert.equal(round.open, true);
 });
 
+function messageBlock(content: Element, index: number, kind = 'text', position = 0) {
+  const message = descendants([content]).find(
+    (item) =>
+      item.className.split(' ').includes('message') && item.dataset.messageIndex === String(index),
+  );
+  assert(message, `missing message ${index}`);
+  const block = message.children.filter((item) =>
+    item.className.split(' ').includes(`block-${kind}`),
+  )[position];
+  assert(block, `missing ${kind} block ${position} in message ${index}`);
+  return block;
+}
+function rawWrappedBlock(block: Element) {
+  openBlock(block);
+  const body = block.children.find((item) => item.className === 'block-body');
+  assert(body?.listeners.dblclick);
+  body.listeners.dblclick();
+  const wrap = descendants([body]).find((item) => item.className === 'json-wrap');
+  assert(wrap?.listeners.click);
+  wrap.listeners.click();
+}
+function assertRawWrapped(block: Element) {
+  assert.equal(block.open, true, 'the same content block remains expanded');
+  assert.equal(block.dataset.view, 'raw', 'the double-click raw view remains selected');
+  const json = descendants([block]).find((item) => item.className === 'json-view');
+  assert.equal(json?.dataset.wrap, 'true', 'JSON wrapping remains selected');
+}
+
+test('response arrival preserves nested block views even when thinking is inserted before them', async () => {
+  const fixture = {
+    ...request,
+    state: 'in_progress',
+    request: {
+      messages: [
+        { role: 'user', content: 'older question' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'unchanged' },
+            { type: 'text', text: '{"kept":true}' },
+          ],
+        },
+        { role: 'user', content: 'currently running' },
+      ],
+    },
+    response: { ...request.response, complete: false },
+  };
+  const responses: Record<string, unknown> = { '/api/requests/request-1': fixture };
+  const view = await page('?session=session', [fixture], undefined, [], responses);
+  openBlock(view.el('content').querySelectorAll('.block-round')[0]);
+  rawWrappedBlock(messageBlock(view.el('content'), 1, 'text', 1));
+  responses['/api/requests/request-1'] = {
+    ...fixture,
+    state: 'complete',
+    piThinking: { 1: 'newly backfilled thinking' },
+    response: { ...request.response, messages: [{ role: 'assistant', content: 'arrived reply' }] },
+  };
+  view.setRecords([{ ...fixture, state: 'complete' }]);
+  await view.poll();
+  await tick();
+  assert.equal(view.el('content').querySelectorAll('.block-round')[0]?.open, true);
+  assertRawWrapped(messageBlock(view.el('content'), 1, 'text', 1));
+  assert.equal(
+    messageBlock(view.el('content'), 1, 'thinking').open,
+    false,
+    'a new block does not inherit another block’s expansion',
+  );
+  assert.match(view.el('content').text(), /arrived reply/);
+});
+
+test('delayed token metrics preserve the view chosen after the streamed body arrived', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const fixture = {
+    ...request,
+    request: { messages: [{ role: 'user', content: '{"view":"kept"}' }] },
+  };
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+      },
+    }),
+    {
+      headers: { 'content-type': 'application/x-ndjson' },
+    },
+  );
+  stream.enqueue(encoder.encode(`${JSON.stringify({ type: 'record', record: fixture })}\n`));
+  const view = await page('?session=session', [fixture], undefined, [], {
+    '/api/requests/request-1': response,
+  });
+  rawWrappedBlock(messageBlock(view.el('content'), 0));
+  stream.enqueue(
+    encoder.encode(
+      `${JSON.stringify({ type: 'metrics', tokens: request.tokens, piThinking: { 0: 'added during token calculation' } })}\n`,
+    ),
+  );
+  stream.close();
+  await tick();
+  await tick();
+  assertRawWrapped(messageBlock(view.el('content'), 0));
+});
+
+test('following a new request preserves old nested views and keeps new blocks in their default view', async () => {
+  const fixture = {
+    ...request,
+    request: { messages: [{ role: 'user', content: '{"old":true}' }] },
+  };
+  const view = await page('?session=session', [fixture], undefined, [], {
+    '/api/requests/request-1': fixture,
+  });
+  rawWrappedBlock(messageBlock(view.el('content'), 0));
+  view.setLatestRequestMessages([
+    ...fixture.request.messages,
+    { role: 'user', content: '{"new":true}' },
+  ]);
+  view.setRecords([{ ...request, id: 'request-2' }, fixture]);
+  await view.poll();
+  await tick();
+  assertRawWrapped(messageBlock(view.el('content'), 0));
+  assert.equal(messageBlock(view.el('content'), 1).dataset.view, 'rendered');
+});
+
+test('Pi 当前 updates preserve expanded raw blocks from the same context', async () => {
+  const current = {
+    ...nativeCurrent,
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      systemPrompt: '',
+      messages: [{ role: 'user', content: '{"live":true}' }],
+    },
+  };
+  const view = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [],
+    {},
+    undefined,
+    undefined,
+    current,
+  );
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  rawWrappedBlock(messageBlock(view.el('content'), 0));
+  view.setPiCurrent({
+    ...current,
+    snapshotId: 'updated-current',
+    snapshot: {
+      ...current.snapshot,
+      messages: [...current.snapshot.messages, { role: 'assistant', content: 'new response' }],
+    },
+  });
+  await view.poll();
+  await tick();
+  assertRawWrapped(messageBlock(view.el('content'), 0));
+});
+
+test('later animation-frame batches restore existing expanded content', async () => {
+  const frames: (() => void)[] = [];
+  const fixture = {
+    ...request,
+    request: {
+      messages: Array.from({ length: 12 }, (_, index) => ({
+        role: 'user',
+        content: JSON.stringify({ index }),
+      })),
+    },
+  };
+  const responses: Record<string, unknown> = { '/api/requests/request-1': fixture };
+  const view = await page('?session=session', [fixture], undefined, [], responses, frames);
+  while (frames.length) frames.shift()?.();
+  openBlock(view.el('content').querySelectorAll('.block-round')[10]);
+  rawWrappedBlock(messageBlock(view.el('content'), 10));
+  view.setRecords([{ ...fixture, state: 'updated' }]);
+  await view.poll();
+  while (frames.length) frames.shift()?.();
+  assertRawWrapped(messageBlock(view.el('content'), 10));
+});
+
+test('collapsed content keeps its wrap preference and tool raw views survive a refresh', async () => {
+  const fixture = {
+    ...request,
+    request: {
+      messages: [{ role: 'user', content: '{"wrapped":true}' }],
+      tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }],
+    },
+  };
+  const view = await page('?session=session', [fixture], undefined, [], {
+    '/api/requests/request-1': fixture,
+  });
+  const text = messageBlock(view.el('content'), 0);
+  rawWrappedBlock(text);
+  text.open = false;
+  text.listeners.toggle?.();
+  const tools = descendants([view.el('content')]).find((item) =>
+    item.className.split(' ').includes('block-tools'),
+  );
+  assert(tools);
+  tools.open = true;
+  const tool = descendants([tools]).find((item) => item.className === 'tool-item');
+  assert(tool);
+  openBlock(tool);
+  const body = tool.children.find((item) => item.className === 'tool-body');
+  assert(body?.listeners.dblclick);
+  body.listeners.dblclick();
+  const wrap = descendants([body]).find((item) => item.className === 'json-wrap');
+  wrap?.listeners.click?.();
+  view.setRecords([{ ...fixture, state: 'updated' }]);
+  await view.poll();
+  const restored = messageBlock(view.el('content'), 0);
+  assert.equal(restored.open, false);
+  openBlock(restored);
+  assert.equal(
+    restored.dataset.view,
+    'rendered',
+    'explicitly closing a block still exits raw view',
+  );
+  assert.equal(
+    descendants([restored]).find((item) => item.className === 'json-view')?.dataset.wrap,
+    'true',
+  );
+  const newTool = descendants([view.el('content')]).find((item) => item.className === 'tool-item');
+  assert(newTool);
+  assertRawWrapped(newTool);
+});
+
+test('a second refresh retains states waiting for later animation frames', async () => {
+  const frames: (() => void)[] = [];
+  const fixture = {
+    ...request,
+    request: {
+      messages: Array.from({ length: 12 }, (_, index) => ({
+        role: 'user',
+        content: JSON.stringify({ index }),
+      })),
+    },
+  };
+  const view = await page(
+    '?session=session',
+    [fixture],
+    undefined,
+    [],
+    { '/api/requests/request-1': fixture },
+    frames,
+  );
+  while (frames.length) frames.shift()?.();
+  openBlock(view.el('content').querySelectorAll('.block-round')[10]);
+  rawWrappedBlock(messageBlock(view.el('content'), 10));
+  view.setRecords([{ ...fixture, state: 'first-update' }]);
+  await view.poll();
+  assert(frames.length > 0, 'the previous refresh still has content waiting for a frame');
+  view.setRecords([{ ...fixture, state: 'second-update' }]);
+  await view.poll();
+  while (frames.length) frames.shift()?.();
+  assertRawWrapped(messageBlock(view.el('content'), 10));
+});
+
+test('raw request JSON keeps wrapping after a closed block is refreshed', async () => {
+  const view = await page('?session=session');
+  view.el('raw').listeners.click?.();
+  const first = view.el('content').querySelectorAll('details')[0];
+  assert(first);
+  first.open = true;
+  first.listeners.toggle?.();
+  descendants([first])
+    .find((item) => item.className === 'json-wrap')
+    ?.listeners.click?.();
+  first.open = false;
+  first.listeners.toggle?.();
+  view.setRecords([{ ...request, state: 'updated' }]);
+  await view.poll();
+  const updated = view.el('content').querySelectorAll('details')[0];
+  assert(updated);
+  assert.equal(updated.open, false);
+  updated.open = true;
+  updated.listeners.toggle?.();
+  assert.equal(
+    descendants([updated]).find((item) => item.className === 'json-view')?.dataset.wrap,
+    'true',
+  );
+});
+
+test('explicitly choosing another request does not inherit unrelated block views', async () => {
+  const first = {
+    ...request,
+    request: { messages: [{ role: 'user', content: '{"first":true}' }] },
+  };
+  const second = {
+    ...request,
+    id: 'request-2',
+    createdAt: '2026-01-02T00:00:00Z',
+    request: { messages: [{ role: 'user', content: '{"second":true}' }] },
+  };
+  const view = await page('?session=session', [second, first], undefined, [], {
+    '/api/requests/request-1': first,
+    '/api/requests/request-2': second,
+  });
+  rawWrappedBlock(messageBlock(view.el('content'), 0));
+  const chart = view.el('cache-chart').children.find((item) => item.tagName === 'svg');
+  const point = chart?.children.find((item) => item.dataset.id === 'request-1');
+  assert(point?.listeners.click);
+  point.listeners.click();
+  await tick();
+  const block = messageBlock(view.el('content'), 0);
+  assert.equal(block.dataset.view, 'rendered');
+  assert.equal(
+    descendants([block]).find((item) => item.className === 'json-view')?.dataset.wrap,
+    'false',
+  );
+  assert.match(block.text(), /first/);
+});
+
 test('updating the selected request preserves expanded content', async () => {
   const view = await page('?session=session');
   const round = view.el('content').querySelectorAll('.block-round')[0];
