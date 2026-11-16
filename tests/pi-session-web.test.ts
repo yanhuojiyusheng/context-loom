@@ -979,6 +979,41 @@ test('file-based Pi current works offline and labels the recorded source without
   assert.doesNotMatch(view.el('content').text(), /需要.*连接|先.*reload|等待 Pi 扩展/);
 });
 
+test('chart tooltips use the recorded response model when the request model is absent', async () => {
+  for (const [model, responseModel, expected] of [
+    [undefined, 'codex/gpt-6.1-sol', 'codex/gpt-6.1-sol'],
+    ['requested-model', 'response-model', 'requested-model'],
+    [undefined, null, '未知模型'],
+  ]) {
+    const view = await page(
+      '?session=session',
+      [{ ...request, source: 'pi-history', model, responseModel }],
+      undefined,
+      [],
+    );
+    const graph = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+    const point = graph?.children.find((child) => child.dataset.id === request.id);
+    const tooltip = point?.children.find((child) => child.tagName === 'title');
+    assert(tooltip);
+    assert.ok(tooltip.textContent.includes(` · ${expected}`), tooltip.textContent);
+    if (expected !== '未知模型') assert.doesNotMatch(tooltip.textContent, /未知模型/);
+  }
+});
+
+test('pending request metadata uses its recorded response model before the full context loads', async () => {
+  const view = await page('?session=session', [], undefined, []);
+  const delayed = view.delayRequest(request.id);
+  view.setRecords([
+    { ...request, source: 'pi-history', model: undefined, responseModel: 'codex/gpt-6.1-sol' },
+  ]);
+  await view.poll();
+  assert.match(view.el('content').text(), /正在加载.*请求/);
+  assert.match(view.el('meta').text(), /codex\/gpt-6\.1-sol/);
+  assert.doesNotMatch(view.el('meta').text(), /未知模型/);
+  delayed.resolve(Response.json(request));
+  await tick();
+});
+
 test('reconstructed Pi requests are clearly distinct from captured wire requests', async () => {
   const restored = { ...request, source: 'pi-history', forwardedRequest: request.request };
   const view = await page('?session=session', [restored], undefined, [piSource], {
