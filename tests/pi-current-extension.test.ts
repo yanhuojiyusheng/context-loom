@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { PiExtensionApi, PiExtensionContext } from '../extensions/pi.ts';
+import {
+  createPiProxyExtension,
+  type PiExtensionApi,
+  type PiExtensionContext,
+} from '../extensions/pi.ts';
 import { nativePiContext, PiCurrentReporter } from '../extensions/pi-current.ts';
 import { PiCurrentBroker } from '../src/pi-current.ts';
 
@@ -47,6 +51,43 @@ function runtime() {
       messages = [{ role: 'user', content: '压缩后当前上下文' }];
     },
   };
+}
+
+for (const event of ['input', 'before_provider_headers'] as const) {
+  test(`context reporting starts after service recovery through ${event} and survives later outages`, async (t) => {
+    const { pi, ctx } = runtime();
+    const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+    pi.on = (name, handler) => {
+      handlers.set(name, handler);
+    };
+    const started = t.mock.method(PiCurrentReporter.prototype, 'start', () => {});
+    const stopped = t.mock.method(PiCurrentReporter.prototype, 'stop', () => {});
+    let available = false;
+    createPiProxyExtension(
+      pi,
+      async () => {
+        if (!available) throw new Error('service unavailable');
+      },
+      { journal: false },
+    );
+    try {
+      await handlers.get('session_start')?.({}, ctx);
+      assert.equal(started.mock.callCount(), 0);
+      available = true;
+      await handlers.get(event)?.({ headers: {} }, ctx);
+      assert.equal(started.mock.callCount(), 1);
+      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      assert.equal(started.mock.callCount(), 1, 'healthy requests keep the existing reporter');
+      available = false;
+      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      assert.equal(stopped.mock.callCount(), 1, 'unavailability stops stale reporting');
+      available = true;
+      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      assert.equal(started.mock.callCount(), 2);
+    } finally {
+      await handlers.get('session_shutdown')?.({}, ctx);
+    }
+  });
 }
 
 test('native current context uses the SDK projection and current tools, without exporting provider credentials', () => {

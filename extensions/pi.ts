@@ -127,9 +127,14 @@ export function createPiProxyExtension(
   let attempt: PiReplayRecord | undefined;
   const journaled = new Set<string>();
   const current = new PiCurrentReporter(pi, loomUrl());
+  const setReady = (value: boolean, ctx: PiExtensionContext) => {
+    if (ready === value) return;
+    ready = value;
+    if (!ready) current.stop();
+    else if (ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt) current.start(ctx);
+  };
   pi.on('session_shutdown', async (_event, ctx) => {
-    ready = false;
-    current.stop();
+    setReady(false, ctx);
     if (replayTimer) clearInterval(replayTimer);
     replayAbort.abort();
     const stopped = journal?.stop().catch(reportJournalError);
@@ -178,7 +183,7 @@ export function createPiProxyExtension(
     if (ready || !supportedApi(ctx.model?.api)) return;
     try {
       await ensure();
-      ready = true;
+      setReady(true, ctx);
       routeModel(ctx.model, ctx);
     } catch {
       console.error('[context-loom] Local service is unavailable; continuing without capture.');
@@ -206,17 +211,15 @@ export function createPiProxyExtension(
 
   pi.on('session_start', async (_event, ctx) => {
     try {
-      ready = false;
+      setReady(false, ctx);
       await ensure();
-      ready = true;
+      setReady(true, ctx);
     } catch (error) {
       console.error(`[context-loom] ${error instanceof Error ? error.message : String(error)}`);
     }
     routeModel(ctx.model, ctx);
     if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
     replay();
-    if (ready && ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt)
-      current.start(ctx);
   });
   pi.on('model_select', (event, ctx) => {
     current.update(ctx);
@@ -266,9 +269,9 @@ export function createPiProxyExtension(
     };
     try {
       await ensure();
-      ready = true;
+      setReady(true, ctx);
     } catch (error) {
-      ready = false;
+      setReady(false, ctx);
       console.error(
         `[context-loom] Local service is unavailable: ${error instanceof Error ? error.message : String(error)}`,
       );
