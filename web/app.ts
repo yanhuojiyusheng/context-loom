@@ -62,7 +62,7 @@ interface TokenEstimate {
   backfilled?: Record<number, number>;
 }
 interface Detail extends Summary {
-  requestProtocol?: 'responses';
+  requestProtocol?: 'responses' | 'anthropic';
   status: number;
   branchId: string | null;
   error: string | null;
@@ -1989,20 +1989,18 @@ function render() {
       );
       return;
     }
-    if (detail.requestProtocol === 'responses') {
-      const native = node('a', '查看收到和转发的 Responses 原生 JSON');
+    if (detail.requestProtocol) {
+      const protocol = detail.requestProtocol === 'responses' ? 'Responses' : 'Anthropic Messages';
+      const native = node('a', `查看收到和转发的 ${protocol} 原生 JSON`);
       native.setAttribute('href', `/api/requests/${encodeURIComponent(detail.id)}?native=1`);
       native.setAttribute('target', '_blank');
       native.setAttribute('rel', 'noopener');
       content.append(native);
     }
     content.append(
+      dump(detail.requestProtocol ? '收到的请求（显示转换）' : '收到的原始请求', detail.request),
       dump(
-        detail.requestProtocol === 'responses' ? '收到的请求（显示转换）' : '收到的原始请求',
-        detail.request,
-      ),
-      dump(
-        detail.requestProtocol === 'responses' ? '实际转发的请求（显示转换）' : '实际转发的请求',
+        detail.requestProtocol ? '实际转发的请求（显示转换）' : '实际转发的请求',
         detail.forwardedRequest,
       ),
       dump('模型输出（解析后）', detail.response.messages),

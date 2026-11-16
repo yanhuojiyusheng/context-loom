@@ -151,6 +151,55 @@ async function page(target = 'B', status?: Promise<Response>) {
   return { element, pending, deleted, confirmations: () => confirmations };
 }
 
+test('Anthropic blocks reuse the context view and raw view links to native evidence', async () => {
+  const { element, pending } = await page();
+  const value = record('B');
+  const request = {
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'System guidance' }] },
+      { role: 'user', content: 'Read file' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'call-1', name: 'read', input: { path: 'a' } }],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'File contents' }],
+      },
+    ],
+  };
+  pending.resolve(
+    Response.json({
+      ...value,
+      requestProtocol: 'anthropic',
+      request,
+      forwardedRequest: request,
+      response: {
+        ...value.response,
+        messages: [
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'Check the file', signature: 'signed' },
+              { type: 'text', text: 'Read complete' },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  await settle();
+  revealGroups(element('content'));
+  for (const kind of ['system', 'call', 'result', 'thinking'])
+    assert(findClass(element('content'), `block-${kind}`), kind);
+  assert.match(element('content').text(), /Read complete/);
+  await element('raw').click();
+  const native = element('content').children.find((child) => child.tagName === 'a');
+  assert.equal(native?.textContent, '查看收到和转发的 Anthropic Messages 原生 JSON');
+  assert.equal(native?.attributes.href, '/api/requests/B?native=1');
+  assert.match(element('content').text(), /收到的请求（显示转换）/);
+});
+
 test('a successful status poll does not erase a detail loading error', async () => {
   const status = Promise.withResolvers<Response>();
   const { element, pending } = await page('B', status.promise);

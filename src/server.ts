@@ -1342,7 +1342,9 @@ export function createLoomServer({
         ? '/chat/completions'
         : path.endsWith('/responses')
           ? '/responses'
-          : null;
+          : path.endsWith('/messages')
+            ? '/messages'
+            : null;
       if (req.method !== 'POST' || !path.startsWith('/proxy/') || !endpoint) {
         json(res, 404, { error: 'Not found' });
         return;
@@ -1417,7 +1419,7 @@ export function createLoomServer({
           throw new Error('Missing context');
       } catch {
         json(res, 400, {
-          error: 'Expected a Chat Completions messages or Responses input JSON request',
+          error: 'Expected a Chat Completions/Anthropic messages or Responses input JSON request',
         });
         return;
       }
@@ -1467,6 +1469,7 @@ export function createLoomServer({
         complete: false,
         usage: null,
         piRequest: piRequestKey ?? null,
+        ...(endpoint === '/messages' ? { requestProtocol: 'anthropic' } : {}),
       };
       const requestTicket = queue.create({
         id,

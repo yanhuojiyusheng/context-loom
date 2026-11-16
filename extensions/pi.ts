@@ -63,7 +63,7 @@ export interface PiExtensionApi {
 }
 
 function supportedApi(api: string | undefined): boolean {
-  return api === 'openai-completions' || api === 'openai-responses';
+  return api === 'openai-completions' || api === 'openai-responses' || api === 'anthropic-messages';
 }
 
 export function loomUrl(): string {

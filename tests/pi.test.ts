@@ -59,13 +59,19 @@ test('blocks input and never routes models after service startup fails', async (
   await sessionStart({}, ctx);
   await modelSelect({}, ctx);
   assert.deepEqual(registrations, []);
-  assert.deepEqual(await handlers.get('input')?.({}, ctx), { action: 'handled' });
+  for (const api of ['openai-completions', 'openai-responses', 'anthropic-messages']) {
+    assert.deepEqual(
+      await handlers.get('input')?.({}, { ...ctx, model: { ...ctx.model, api } }),
+      { action: 'handled' },
+      `${api} must be blocked when Loom fails`,
+    );
+  }
   assert.equal(
     await handlers.get('input')?.(
       {},
       {
         ...ctx,
-        model: { ...ctx.model, api: 'anthropic-messages' },
+        model: { ...ctx.model, api: 'google-generative-ai' },
       },
     ),
     undefined,

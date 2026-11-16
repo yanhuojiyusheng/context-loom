@@ -1,6 +1,6 @@
 # Context Loom
 
-面向 AI agent 的本地上下文查看与管理工具，先支持 pi。当前实现 OpenAI Chat Completions HTTP 代理：保持流式转发，响应结束后保存请求、实际转发内容、原始响应及解析后的模型消息。
+面向 AI agent 的本地上下文查看与管理工具，先支持 pi。支持 OpenAI Chat Completions、Responses 和 Anthropic Messages HTTP 代理：保持流式转发，响应结束后保存请求、实际转发内容、原始响应及解析后的模型消息。
 
 ## 安装到 pi
 
@@ -17,7 +17,7 @@ loom install pi      # 写入 pi 扩展入口并启动服务
 
 `loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
 
-之后每次启动 pi：扩展在 `session_start` 里探测 `/api/status`，**服务已在跑就直接复用，否则 detached 拉起**，然后才把 `openai-completions` provider 的 baseUrl 换成本地代理。pi 会 await `session_start`，所以不存在“服务还没起来就发请求”的竞态。服务与 pi 生命周期解耦，关掉一个 pi 不影响别的会话；停止服务后，仍在运行的 pi 下次发起模型请求时会检查并自动重新启动 Loom。端口被别的程序占用时会明确报错而不是把请求发过去。
+之后每次启动 pi：扩展在 `session_start` 里探测 `/api/status`，**服务已在跑就直接复用，否则 detached 拉起**，然后才把 `openai-completions`、`openai-responses` 和 `anthropic-messages` 的聊天模型 baseUrl 换成本地代理。pi 会 await `session_start`，所以不存在“服务还没起来就发请求”的竞态。服务与 pi 生命周期解耦，关掉一个 pi 不影响别的会话；停止服务后，仍在运行的 pi 下次发起模型请求时会检查并自动重新启动 Loom。端口被别的程序占用时会明确报错而不是把请求发过去。
 
 扩展还监听 `before_provider_request`，在请求离开 pi 进程前把原始请求体以 `POST /api/pi/payload` 交给服务。同一进程里的其他 pi 扩展（例如在 fetch 层做上下文压缩的 ACP／bili）可能在更早一步重建请求体，代理只能收到改写后的版本；这份原始请求用来对照「pi 原本要发什么」和「实际转发了什么」，代理在请求体验证通过后按会话认领它（`/api/requests/:id` 的 `piRequest`），网页里可展开查看。认领时只考虑最近两分钟内模型与用户消息相容的捕获，优先使用最新匹配项；这只是内容匹配，相同内容的并发请求不能保证准确对应。请求体按内容哈希引用数据库中的共享内容对象，只保留最近 200 份，并兼容读取旧 `pi-payloads/` 文件；不保存 HTTP 头与认证信息。扩展没送来或认领失败时只是少了对照，不影响转发。
 
@@ -106,7 +106,7 @@ pi 历史思考投影的缓存按历史代次、条目数和末尾 offset 检查
 
 缓存命中 token 依次取 `prompt_tokens_details.cached_tokens`、`prompt_cache_hit_tokens`、`cached_read_tokens`、`cached_tokens`，兼容不同上游的字段命名；费用计算使用相同的回退规则。DeepSeek 按输入缓存命中、输入未命中和输出三项计费；有完整输入、输出和缓存命中数时，不要求上游另外报告 `cache_write_tokens`。此前仅因缺少这个字段而标记未知的记录会自动重新计算，输入或缓存命中等必要用量仍不能补成零。同一回复同时存在代理记录和 pi 历史时，按可确定的对应关系合并用量，保留已知字段；能够确认真实响应模型时，优先用它确定价格。缺失用量仍显示未知，不补成零。已经保存的有效费用快照保持不变。首页按费用排序时，如果汇总缓存与当前请求或历史版本不一致，费用暂按未知处理，重算后再用于排序。DeepSeek 时段按北京时间计算：周末和工作日非高峰时段使用低峰价；节假日历内置 2026 年和 2027 年国务院放假安排（[2027 年通知](https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm)）；调休上班的周末仍按周末低峰计价。其他年份的工作日高峰时段无法确定是否节假日，费用显示未知，不猜测价格；日历需随官方放假安排更新。此前因日历缺失而标记未知的记录会在新版本重新计算。
 
-记录是否完整由响应内容判断：流式响应收到 `data: [DONE]`、且没有解析失败或上游错误事件，才算完整。pi 收到 `[DONE]` 后往往立刻挂断，而上游可能还开着连接，这种「客户端先关」不会被记成中断；真正在半路断开、上游报错、超出 32 MiB 捕获上限或 HTTP 状态异常，才会标为残缺并写明原因。
+记录是否完整由响应内容判断：流式响应分别以 Chat Completions 的 `data: [DONE]`、Responses 的 `response.completed`、Anthropic 的 `message_stop` 为结束标志，且没有解析失败或上游错误事件，才算完整。pi 收到结束标志后往往立刻挂断，而上游可能还开着连接，这种「客户端先关」不会被记成中断；真正在半路断开、上游报错、超出 32 MiB 捕获上限或 HTTP 状态异常，才会标为残缺并写明原因。
 
 上游的前缀缓存以「渲染后的 prompt 前缀」为键，因此会失效的情形包括：模型切换、工具定义的顺序或内容变化、系统提示词变化、历史消息被改写或裁剪、`reasoning_effort` 等会被渲染进 prompt 的参数变化。请求体里顶层字段的书写顺序不会影响缓存；数组顺序（工具定义、消息）才会。本工具只转发原始请求字节、不做改写，因此查看和记录本身不影响命中。
 
@@ -114,7 +114,7 @@ pi 历史思考投影的缓存按历史代次、条目数和末尾 offset 检查
 
 前后端、扩展和测试使用 TypeScript。`pnpm start` 会先将网页 TS 编译到 `dist/web/` 再启动服务；修改网页 TS 后需重新运行 `pnpm build`，没构建或产物比源码旧时页面会给出提示而不是空白。服务端直接用 Node 执行 TS，没有 Web 框架或服务端框架；运行时依赖只有分词和图片尺寸两项（`gpt-tokenizer`、`image-size`）。
 
-代理入口为 `/proxy/<encodeURIComponent(上游 base URL)>/chat/completions`。上游 base URL 包含原本的 `/v1` 等前缀，不包含 `/chat/completions`；不支持带凭据、查询参数或 fragment 的 URL。
+代理入口为 `/proxy/<encodeURIComponent(上游 base URL)>`，按协议追加 `/chat/completions`、`/responses` 或 `/messages`。上游 base URL 包含原本的 `/v1` 等前缀，不包含接口后缀；不支持带凭据、查询参数或 fragment 的 URL。Responses 与 Anthropic 请求仅在查看和分词时转换：系统指令进入消息视图、工具定义进入统一工具视图，存储与转发保留原生请求；原文页提供原生 JSON 链接。Anthropic 输入用量为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`，缓存命中数取读取用量，响应中的思考签名和工具输入均保留。
 
 `x-loom-session` 关联会话，`x-loom-branch` 记录 pi 分支位置；这两个头不会传给上游。没有会话标识的请求各自独立，不猜测归属。
 
@@ -128,7 +128,7 @@ pi 历史思考投影的缓存按历史代次、条目数和末尾 offset 检查
 - `GET /api/requests` 列出请求，`GET /api/requests/:id` 查看，`DELETE /api/requests/:id` 手动删除。删除一条请求不会清除其他请求快照中重复出现的历史文本。`GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded` 比较同会话两个请求的消息、工具引用和参数，不解压消息正文。`POST /api/pi/payload` 接收扩展送来的 pi 原始请求体（`{"sessionId","payload"}`，上限 32 MiB，返回内容哈希 `key`），`GET /api/pi/payload/:key` 取回其中保存的 `payload`；`key` 只接受 16 位十六进制哈希，不按任意路径读文件。
 - 没有 `x-loom-session` 头的请求（pi-goal 的完成审核跑在不加载扩展的隔离会话里）按提示词中的 `Goal id:` 归到 `audit:<goalId>` 会话，标题用提示词里的目标摘要；同一目标先后多次审核按提示词指纹（`user`／`developer` 文本的 SHA-256，跳过 pi 内 bili 注入的压缩提示、压缩结果与 ACP 引用标记，否则同一次审核会被拆成多轮）区分轮次，写进 `branch_id`：一次审核的几十上百个请求指纹一致，重新审核时目标、证据或 HEAD 变了就是新的一次。早期记录里的轮次回填时同样按指纹重算。归类依据是请求体的提示词内容，缺少目标 ID 或审核标记的请求仍按 `unassigned-<记录 ID>` 单独记录。
 - 单次请求最大 32 MiB，超限返回 413；超限请求不会消耗待认领的 pi 原始请求，后续符合条件的有效请求仍可认领。请求体须在 120 秒内读完，否则返回 408 且不转发。有效请求按原始字节转发。响应继续完整转发，但只捕获前 32 MiB，超限明确标记残缺。上游响应头无效时返回 502 并标记记录残缺；上游闲置超时为 5 分钟。
-- 目前仅支持 Chat Completions JSON/SSE，不支持 Responses、Anthropic、WebSocket 或压缩编码响应。覆盖模型请求中的内容，不捕获 pi 的本地 UI 操作或未发送给模型的日志。
+- 支持 Chat Completions、Responses 与 Anthropic Messages JSON/SSE，不支持 WebSocket 或压缩编码响应。覆盖模型请求中的内容，不捕获 pi 的本地 UI 操作或未发送给模型的日志。
 - 模型上下文的编辑、压缩策略和其他 agent 接入尚未实现；本轮增量存储只改变磁盘表示。记录保留 `request` 和 `forwardedRequest`，可对照 pi 原始请求与代理实际转发的内容。
 
 ## 检查
