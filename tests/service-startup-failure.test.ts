@@ -30,11 +30,11 @@ test('a service that exits before answering includes fresh startup diagnostics',
   const cliPath = join(dir, 'fail.mjs');
   await writeFile(cliPath, 'throw new Error("Database schema needs offline migration");\n');
   await writeFile(join(dir, 'service.log'), 'old unrelated failure must not appear\n');
-  const server = createServer();
+  // The child only exits; keep its probe port owned so another parallel fixture cannot answer.
+  const server = createServer((_req, res) => res.destroy());
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert(address && typeof address !== 'string');
-  await new Promise<void>((resolve) => server.close(() => resolve()));
   try {
     await assert.rejects(
       ensureService({ baseUrl: `http://127.0.0.1:${address.port}`, cliPath, dataDir: dir }),
@@ -46,6 +46,8 @@ test('a service that exits before answering includes fresh startup diagnostics',
       },
     );
   } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -179,19 +179,25 @@ test('leaving a streamed detail cancels its pending token calculation', async ()
     const id = await add(storage, 'a', 1);
     const original = DetailService.prototype.recordDetail;
     const cancelled = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<never>();
-    DetailService.prototype.recordDetail = () => ({
-      promise: gate.promise,
-      cancel() {
-        cancelled.resolve();
-        gate.reject(new Error('cancelled by page'));
-      },
-    });
+    void gate.promise.catch(() => {}); // Cleanup is also safe if the HTTP request fails before the job starts.
+    DetailService.prototype.recordDetail = () => {
+      started.resolve();
+      return {
+        promise: gate.promise,
+        cancel() {
+          cancelled.resolve();
+          gate.reject(new Error('cancelled by page'));
+        },
+      };
+    };
     try {
       const response = await fetch(`${base}/api/requests/${id}?stream=1`);
       assert.ok(response.body);
       const reader = response.body.getReader();
       await reader.read();
+      await started.promise;
       await reader.cancel();
       await Promise.race([
         cancelled.promise,
