@@ -2127,7 +2127,7 @@ function renderContext(
     const reply = node('section', undefined, 'message-section');
     reply.append(node('h2', `本次响应 · ${replyMessages.length} 条消息`));
     for (const [index, message] of replyMessages.entries())
-      reply.append(renderMessage(message, index, calls, true));
+      reply.append(renderMessage(message, messages.length + index, calls, true));
     content.append(reply);
   }
 }
@@ -3433,9 +3433,16 @@ async function jumpToChartPoint(item: Summary) {
   containers.forEach((container) => {
     container.open = true;
   });
-  target.classList.remove('chart-jump-highlight');
-  void target.offsetWidth;
-  target.classList.add('chart-jump-highlight');
+  const targets = item.history
+    ? [target]
+    : Array.from(el('content').querySelectorAll<HTMLElement>('.message')).filter(
+        (message) => Number(message.dataset.messageIndex) >= Number(target.dataset.messageIndex),
+      );
+  for (const message of targets) {
+    message.classList.remove('chart-jump-highlight');
+    void message.offsetWidth;
+    message.classList.add('chart-jump-highlight');
+  }
   target.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 function currentPiSource(): PiSource | undefined {

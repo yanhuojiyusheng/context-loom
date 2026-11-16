@@ -2788,6 +2788,64 @@ test('double clicking a captured point preserves selection and highlights its la
   assert.match(message.text(), /代理请求/);
 });
 
+for (const [name, messages] of [
+  [
+    'a user turn with tool results',
+    [
+      { role: 'user', content: 'earlier question' },
+      { role: 'assistant', content: 'earlier reply' },
+      { role: 'user', content: 'latest question' },
+      { role: 'assistant', content: 'calling a tool' },
+      { role: 'tool', content: 'latest tool result' },
+    ],
+  ],
+  [
+    'a request without a user turn',
+    [
+      { role: 'system', content: 'instructions' },
+      { role: 'assistant', content: 'calling a tool' },
+      { role: 'tool', content: 'latest tool result' },
+    ],
+  ],
+] as const) {
+  test(`double clicking a captured point highlights its input and all replies for ${name}`, async () => {
+    const captured = {
+      ...request,
+      request: { messages },
+      response: {
+        ...request.response,
+        messages: [
+          { role: 'assistant', content: 'first response message' },
+          { role: 'assistant', content: 'second response message' },
+        ],
+      },
+    };
+    const view = await page('?session=session', [captured], undefined, [piSource], {
+      '/api/requests/request-1': captured,
+    });
+    const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+    const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+    assert(dot?.listeners.dblclick);
+    dot.listeners.dblclick();
+    await tick();
+    const rendered = view.el('content').querySelectorAll('.message');
+    const input = rendered.find((message) => message.text().includes('latest tool result'));
+    assert(input?.scrolled);
+    assert.match(input.className, /chart-jump-highlight/);
+    for (const text of ['first response message', 'second response message']) {
+      const reply = rendered.find((message) => message.text().includes(text));
+      assert(reply);
+      assert.match(reply.className, /chart-jump-highlight/);
+      assert.equal(reply.scrolled, false, 'the scroll target stays at the latest input');
+    }
+    for (const message of rendered) {
+      if (!message.text().includes('earlier reply') && !message.text().includes('calling a tool'))
+        continue;
+      assert.doesNotMatch(message.className, /chart-jump-highlight/);
+    }
+  });
+}
+
 test('double clicking an older captured point shows and highlights that request snapshot', async () => {
   const view = await page('?session=session', [
     { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
