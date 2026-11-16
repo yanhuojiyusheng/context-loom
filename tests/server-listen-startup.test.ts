@@ -296,3 +296,44 @@ test('a starting service answers with its identity instead of looking foreign', 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a failed startup keeps its identity and cause visible while storage shuts down', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-listen-failed-'));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const originalReady = AsyncStorage.prototype.waitUntilReady;
+  const originalStop = PiSync.prototype.stop;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const stopping = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  t.mock.method(AsyncStorage.prototype, 'waitUntilReady', async function (this: AsyncStorage) {
+    await originalReady.call(this);
+    throw new Error('Database schema requires offline migration');
+  });
+  t.mock.method(PiSync.prototype, 'stop', async function (this: PiSync) {
+    entered();
+    await gate;
+    await originalStop.call(this);
+  });
+  const starting = assert.rejects(
+    listen({ baseUrl, port: address.port, dataDir: dir }),
+    /offline migration/,
+  );
+  try {
+    await stopping;
+    await assert.rejects(findService(baseUrl), /Loom failed to start:.*offline migration/);
+  } finally {
+    release();
+    await starting;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

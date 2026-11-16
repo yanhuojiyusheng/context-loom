@@ -20,7 +20,7 @@ export async function listen({
 }) {
   // Bind before opening storage: a losing contender must never run recovery.
   let readyLoom: ReturnType<typeof createLoomServer> | undefined;
-  let failed = false;
+  let startupError: string | undefined;
   let settleStartup!: () => void;
   const startup = new Promise<void>((resolve) => {
     settleStartup = resolve;
@@ -50,17 +50,14 @@ export async function listen({
     // "still starting" and retry, instead of mistaking us for a foreign listener or hanging
     // until its timeout. Ordinary requests keep waiting for storage as before.
     if (!readyLoom && req.headers['x-loom-probe'] === '1') {
-      if (failed) {
-        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Context Loom failed to start');
-        return;
-      }
       res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
           service: 'context-loom',
           protocolVersion: 1,
-          starting: true,
+          starting: startupError === undefined,
+          failed: startupError !== undefined,
+          ...(startupError !== undefined && { error: startupError }),
           pid: process.pid,
           dataDir: resolve(dataDir),
         }),
@@ -93,7 +90,7 @@ export async function listen({
     readyLoom = loom;
     settleStartup();
   } catch (error) {
-    failed = true;
+    startupError = error instanceof Error ? error.message : String(error);
     settleStartup();
     try {
       await loom?.shutdown();

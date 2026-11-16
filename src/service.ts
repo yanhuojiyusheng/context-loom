@@ -72,7 +72,7 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
   } catch {
     return null;
   }
-  let info: Partial<ServiceInfo & { starting?: boolean }> = {};
+  let info: Partial<ServiceInfo & { starting: boolean; failed: boolean; error: string }> = {};
   try {
     info = await response.json();
   } catch {
@@ -80,6 +80,8 @@ async function probe(baseUrl: string): Promise<ServiceInfo | null> {
   }
   // A contender owns the port but has not finished opening storage: not ours to call yet,
   // and not a foreign listener either — report "not ready" so the caller retries.
+  if (info.service === 'context-loom' && info.protocolVersion === 1 && info.failed === true)
+    throw new Error(`Loom failed to start: ${info.error ?? 'unknown startup error'}`);
   if (info.service === 'context-loom' && info.starting === true) return null;
   if (
     !response.ok ||
@@ -111,7 +113,9 @@ export async function ensureService(
   await access(options.cliPath);
   const dataDir = options.dataDir ?? serviceOptions().dataDir;
   await mkdir(dataDir, { recursive: true });
-  const log = await open(join(dataDir, 'service.log'), 'a');
+  const logPath = join(dataDir, 'service.log');
+  const log = await open(logPath, 'a');
+  const logStart = (await log.stat()).size;
   let spawnError: Error | undefined;
   try {
     const child = spawn(process.execPath, [options.cliPath, 'serve'], {
@@ -134,7 +138,8 @@ export async function ensureService(
     await log.close();
   }
   // Concurrent pi launches may spawn contenders; only the process that binds the port wins.
-  for (let attempt = 0; attempt < 40; attempt++) {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
     const info = await probe(options.baseUrl);
     if (info) {
@@ -144,7 +149,18 @@ export async function ensureService(
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Loom did not start; inspect ${join(dataDir, 'service.log')}`);
+  let diagnostic = '';
+  const output = await open(logPath, 'r');
+  try {
+    const size = (await output.stat()).size;
+    const position = Math.max(logStart, size - 8192);
+    const buffer = Buffer.alloc(Math.max(0, size - position));
+    const { bytesRead } = await output.read(buffer, 0, buffer.length, position);
+    diagnostic = buffer.subarray(0, bytesRead).toString('utf8').trim();
+  } finally {
+    await output.close();
+  }
+  throw new Error(`Loom did not start; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`);
 }
 /**
  * Ask a service to stop over HTTP. This is the only portable option on Windows, where
