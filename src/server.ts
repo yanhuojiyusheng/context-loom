@@ -338,6 +338,10 @@ export function createLoomServer({
       createdAt: row.createdAt,
       question: row.question ?? null,
       ...row.summary,
+      requestBodyBytes: Buffer.byteLength(
+        JSON.stringify(row.forwardedRequest ?? row.request),
+        'utf8',
+      ),
       ...(Array.isArray(row.request.input) || typeof row.request.input === 'string'
         ? { requestProtocol: 'responses' as const }
         : {}),

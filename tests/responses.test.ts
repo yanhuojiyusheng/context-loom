@@ -355,9 +355,11 @@ test('Responses proxy preserves wire bytes, stores usage, renders context, and k
     assert.deepEqual(saved?.request, input);
     assert.equal(protocol.object(saved?.response).raw, wire);
     const detail = (await (await fetch(`${base}/api/requests/${row.id}`)).json()) as {
+      requestBodyBytes: number;
       request: { messages: Array<Record<string, unknown>> };
       response: { model: string };
     };
+    assert.equal(detail.requestBodyBytes, Buffer.byteLength(payload, 'utf8'));
     assert.equal(detail.request.messages[0]?.content, 'Be precise');
     assert.equal(
       protocol.object(((detail.request.messages[1]?.content ?? []) as unknown[])[0]).text,

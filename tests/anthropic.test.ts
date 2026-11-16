@@ -254,6 +254,12 @@ for (const streaming of [true, false]) {
         unknown
       >;
       assert.equal(detail.requestProtocol, 'anthropic');
+      assert.equal(detail.requestBodyBytes, Buffer.byteLength(JSON.stringify(nativeInput), 'utf8'));
+      assert.notEqual(
+        detail.requestBodyBytes,
+        Buffer.byteLength(payload, 'utf8'),
+        'stored JSON excludes wire whitespace',
+      );
       assert.deepEqual(object(detail.request).messages, [
         { role: 'system', content: input.system },
         ...input.messages,

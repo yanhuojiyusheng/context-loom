@@ -313,6 +313,46 @@ test('usage shows reported tokens and cache rate in both views, with unknown for
   }
 });
 
+test('request body size follows cache rate in both views and distinguishes reconstructed bodies', async () => {
+  const cases = [
+    { requestBodyBytes: 512, source: undefined, expected: '512 B' },
+    { requestBodyBytes: 1_536, source: undefined, expected: '1.50 KiB' },
+    { requestBodyBytes: 2_097_152, source: undefined, expected: '2.00 MiB' },
+    { requestBodyBytes: undefined, source: undefined, expected: '未知' },
+    { requestBodyBytes: 1_536, source: 'pi-history', expected: '1.50 KiB（还原体）' },
+    { requestBodyBytes: 1_536, source: 'pi-offline', expected: '1.50 KiB（插件存档）' },
+  ];
+  for (const { requestBodyBytes, source, expected } of cases) {
+    const { element, pending } = await page('A');
+    const value = record('A');
+    pending.resolve(
+      Response.json({
+        ...value,
+        requestBodyBytes,
+        source,
+        response: { ...value.response, usage: value.usage },
+      }),
+    );
+    await settle();
+    for (const mode of ['conversation', 'raw']) {
+      await element(mode).click();
+      const stats = findClass(element('content'), 'request-metadata');
+      assert.ok(stats, 'request usage section is present');
+      assert.ok(
+        stats.text().includes(`缓存命中率：50.0% · 本次请求体大小：${expected}`),
+        `${mode}, ${source ?? 'proxy'}: ${stats.text()}`,
+      );
+      if (requestBodyBytes !== undefined) {
+        const size = stats.children
+          .flatMap((child) => child.children)
+          .find((child) => child.textContent.startsWith('本次请求体大小：'));
+        assert.ok(size?.title.includes(`${requestBodyBytes.toLocaleString('en-US')} 字节`));
+        assert.match(size?.title ?? '', /UTF-8/);
+      }
+    }
+  }
+});
+
 test('blocks render Markdown and independently toggle exact raw text on double click', async () => {
   const { element, pending } = await page();
   const source =

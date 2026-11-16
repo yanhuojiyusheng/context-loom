@@ -62,6 +62,7 @@ interface TokenEstimate {
   backfilled?: Record<number, number>;
 }
 interface Detail extends Summary {
+  requestBodyBytes?: number;
   requestProtocol?: 'responses' | 'anthropic';
   status: number;
   branchId: string | null;
@@ -730,6 +731,12 @@ function formatTokens(value: number): string {
   if (value >= 3_000_000_000) return `${(value / 1_000_000_000).toFixed(3)}B`;
   if (value >= 3_000_000) return `${(value / 1_000_000).toFixed(3)}M`;
   return value.toLocaleString('en-US');
+}
+function formatBytes(value: number | undefined): string {
+  if (value === undefined) return '未知';
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(2)} KiB`;
+  return `${value} B`;
 }
 function formatTokenChange(value: number): string {
   return `${value < 0 ? '-' : '+'}${formatTokens(Math.abs(value))}`;
@@ -1923,13 +1930,17 @@ function render() {
   const cached = cache.cached;
   const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
   const stats = node('section', undefined, 'request-metadata');
-  stats.append(
-    node('h2', '本次请求用量'),
-    node(
-      'p',
-      `输入 token：${tokenOrUnknown(input)} · 输出 token：${tokenOrUnknown(output)} · 缓存命中 token：${tokenOrUnknown(cached)} · 缓存命中率：${rate}`,
-    ),
+  const bodySize = node(
+    'span',
+    `本次请求体大小：${formatBytes(detail.requestBodyBytes)}${reconstructed ? '（还原体）' : offline ? '（插件存档）' : ''}`,
   );
+  bodySize.title = `${detail.requestBodyBytes === undefined ? '字节数未知' : `${detail.requestBodyBytes.toLocaleString('en-US')} 字节`}；按保存的${reconstructed ? '还原请求' : offline ? '插件存档请求' : '转发请求'} JSON 重新序列化后的 UTF-8 字节数计算，不含 HTTP 头及原始空白；不是 token 数。`;
+  const usage = node(
+    'p',
+    `输入 token：${tokenOrUnknown(input)} · 输出 token：${tokenOrUnknown(output)} · 缓存命中 token：${tokenOrUnknown(cached)} · 缓存命中率：${rate} · `,
+  );
+  usage.append(bodySize);
+  stats.append(node('h2', '本次请求用量'), usage);
   let contextTotal: number | undefined;
   if (estimate) {
     const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);

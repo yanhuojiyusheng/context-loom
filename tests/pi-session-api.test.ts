@@ -1068,12 +1068,12 @@ test('history API exposes persisted costs on the projected reply', async () => {
   });
 });
 
-test('captured request token estimates use the saved forwarded version', async () => {
+test('captured request token estimates and body size use the saved forwarded version', async () => {
   await fixture(async ({ base, storage }) => {
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const received = { messages: [{ role: 'user', content: 'short' }] };
     const forwarded = {
-      messages: [{ role: 'user', content: 'a completely different longer sentence' }],
+      messages: [{ role: 'user', content: 'a completely different longer sentence 中文🙂' }],
     };
     await storage.create({
       id,
@@ -1086,6 +1086,13 @@ test('captured request token estimates use the saved forwarded version', async (
     assert.equal(response.status, 200);
     assert.deepEqual(response.body.request, received);
     assert.deepEqual(response.body.forwardedRequest, forwarded);
+    const bytes = Buffer.byteLength(JSON.stringify(forwarded), 'utf8');
+    assert.equal(response.body.requestBodyBytes, bytes);
+    assert.ok(bytes > JSON.stringify(forwarded).length, 'Unicode is counted as UTF-8 bytes');
+    const streamed = await (await fetch(`${base}/api/requests/${id}?stream=1`)).text();
+    const firstFrame = JSON.parse(streamed.split('\n')[0]!);
+    assert.equal(firstFrame.type, 'record');
+    assert.equal(firstFrame.record.requestBodyBytes, bytes);
     assert.equal(
       response.body.tokens.units['messages[0].content'],
       countTokens(forwarded.messages[0]?.content ?? ''),
