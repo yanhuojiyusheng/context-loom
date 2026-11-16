@@ -63,6 +63,25 @@ test('session title previews ignore generated context and fall back to the expli
   assert.equal(firstUserText(wrappers), null);
 });
 
+test('session titles skip injected compression reminders in user messages', () => {
+  const title = '目前本地分支的修改和远程重复了，你可以看看';
+  for (const hint of [
+    'This is an efficiency nudge to compress early and keep context lean — not an overflow warning.',
+    '⚠️ Context limit reached. Compress old context before continuing.',
+    '[ACP refs] Current context reference state.',
+    '<acp type="text">m1</acp>\nThis is an efficiency nudge to compress early.',
+  ]) {
+    assert.equal(firstUserText([{ role: 'user', content: hint }]), null);
+    assert.equal(
+      firstUserText([
+        { role: 'user', content: hint },
+        { role: 'user', content: title },
+      ]),
+      title,
+    );
+  }
+});
+
 test('session titles keep the first user text without leading markup', () => {
   assert.equal(
     firstUserText([

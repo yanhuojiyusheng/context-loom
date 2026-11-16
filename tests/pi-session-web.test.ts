@@ -741,6 +741,31 @@ test('session titles skip automatic continuation and compacted history in old re
   assert.equal(named.el('session-title').textContent, '手动指定的会话名');
 });
 
+test('session titles recover from cached compression reminders', async () => {
+  const title = '目前本地分支的修改和远程重复了，你可以看看';
+  for (const hint of [
+    'This is an efficiency nudge to compress early and keep conte…',
+    '⚠️ Context limit reached. Compress old context.',
+    '[ACP refs] Current context reference state.',
+  ]) {
+    const summary = { ...request, firstUser: hint };
+    const opened = await page('?session=session', [summary], undefined, [], {
+      '/api/requests/request-1': {
+        ...request,
+        request: {
+          messages: [
+            { role: 'user', content: hint },
+            { role: 'user', content: title },
+          ],
+        },
+      },
+    });
+    assert.equal(opened.el('session-title').textContent, title);
+    const home = await page('', [summary], undefined, []);
+    assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+  }
+});
+
 test('goal-driven sessions use the explicit objective only when real questions are unavailable', async () => {
   const summary = { ...request, firstUser: '<pi_goal_continuation goal_id="goal"/>' };
   const objective = '完成《口袋侦探》原始游戏逻辑向 arm64-v8a 的完整原生移植';

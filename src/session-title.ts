@@ -10,7 +10,7 @@ import {
 import { isAbsolute, relative } from 'node:path';
 
 const generated =
-  /^(?:The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
+  /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
 
 function unmarked(value: string): string {
   return value

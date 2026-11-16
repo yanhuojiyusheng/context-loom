@@ -1487,12 +1487,14 @@ export class Storage {
       const candidates = actual.map((item) => titlePreview(item.firstUser)).filter(nonblank);
       const sourceTitle = titlePreview(source?.firstUser);
       if (sourceTitle) candidates.push(sourceTitle);
+      const previousTitle = titlePreview(previous.firstUser);
       let firstUser =
         candidates.find((text) => !isTitleContinuation(text)) ??
-        titlePreview(previous.firstUser) ??
+        previousTitle ??
         candidates[0] ??
         null;
-      let titleResolved = previous.titleResolved === true;
+      let titleResolved =
+        previous.titleResolved === true && (!previous.firstUser || previousTitle !== null);
       // Only sessions on a viewed page may open one request; a global metadata refresh must not scan bodies.
       if (!firstUser && !titleResolved && resolveTitle) {
         firstUser = readSourceTitle(source);

@@ -158,6 +158,51 @@ test('home titles recover old synthetic previews once and keep the result across
   }
 });
 
+test('old cached reminder titles are invalidated and resolved from the original request', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-home-reminder-title-'));
+  const path = join(dir, 'loom.sqlite');
+  let store = new Storage(path);
+  try {
+    const hint = 'This is an efficiency nudge to compress early and keep context lean';
+    const title = '目前本地分支的修改和远程重复了，你可以看看';
+    store.create({
+      id: 'original',
+      sessionId: 'session',
+      createdAt: '2026-01-01',
+      summary: { firstUser: hint },
+      request: {
+        messages: [
+          { role: 'user', content: hint },
+          { role: 'user', content: title },
+        ],
+      },
+    });
+    const saved = store.get('original');
+    drain(store);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "UPDATE home_session_rows SET summary=json_set(summary,'$.firstUser','This is an efficiency nudge to compress early','$.titleResolved',json('true'))",
+      );
+      db.exec(
+        "UPDATE home_cache_state SET version=replace(version,'session-title-v2','session-title-v1')",
+      );
+    } finally {
+      db.close();
+    }
+    store.close();
+    store = new Storage(path);
+    drain(store);
+    store.homeSummaryPage(0, 1);
+    drain(store);
+    assert.equal(store.homeSummaryPage(0, 1).rows[0]?.firstUser, title);
+    assert.deepEqual(store.get('original'), saved, 'repair must not modify original records');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('visible title repairs run ahead of an existing metadata rebuild queue', () => {
   fixture((store) => {
     const wrappers =
