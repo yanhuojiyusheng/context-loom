@@ -128,6 +128,51 @@ test('imported Pi requests use normal snapshots and objects, never pi_entry_bodi
   }
 });
 
+test('Pi request summaries recover missing completion flags without hiding interrupted responses', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const entries = history().entries;
+    const final = entries.find((entry) => entry.id === 'a2');
+    assert(final);
+    (final.data.message as Record<string, unknown>).stopReason = 'aborted';
+    const imports = [...reconstructPiRequests(source, entries)];
+    for (const input of imports) {
+      assert.equal(input.summary.complete, undefined);
+      storage.importPiRequest(input);
+    }
+    const check = (rows: ReturnType<Storage['list']>) => {
+      assert.equal(rows.length, 2);
+      for (const row of rows) assert.equal(row.summary.complete, row.status === 'complete');
+    };
+    check(storage.list());
+    check(storage.sessionRecordPage('session').records);
+    for (const input of imports) {
+      const row = storage.get(input.id);
+      assert.equal(row?.summary.complete, input.response.complete);
+      assert.deepEqual(row?.response, input.response);
+    }
+  } finally {
+    storage.close();
+  }
+});
+
+test('an explicit incomplete capture remains incomplete even with a complete storage status', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({ id: 'explicit', createdAt: '2026-01-01', request: { messages: [] } });
+    storage.complete('explicit', {
+      status: 'complete',
+      response: { complete: false },
+      rawResponse: '',
+      summary: { complete: false },
+    });
+    assert.equal(storage.list()[0]?.summary.complete, false);
+  } finally {
+    storage.close();
+  }
+});
+
 test('captured response IDs replace matching reconstructed requests without discarding other calls', () => {
   const storage = new Storage(':memory:');
   try {

@@ -903,6 +903,8 @@ export class Storage {
   }
 
   private summary(row: Row) {
+    const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
+    if (typeof summary.complete !== 'boolean') summary.complete = row.status === 'complete';
     return {
       id: String(row.id),
       sessionId: row.session_id as string | null,
@@ -912,7 +914,7 @@ export class Storage {
       error: row.error as string | null,
       // 审核请求的会话归属与目标摘要；普通请求为 null。
       question: row.question == null ? null : (JSON.parse(String(row.question)) as AuditInfo),
-      summary: JSON.parse(String(row.summary)) as Record<string, unknown>,
+      summary,
     };
   }
 
