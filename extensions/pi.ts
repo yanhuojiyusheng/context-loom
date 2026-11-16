@@ -80,8 +80,10 @@ export function createPiProxyExtension(
   options: { journal?: PiRequestJournal | false } = {},
 ): void {
   let ready = false;
+  const replayAbort = new AbortController();
   let journalWarning: { reason: string; count: number; reportedAt: number } | undefined;
   const reportJournalError = (error: unknown) => {
+    if (replayAbort.signal.aborted && error instanceof Error && error.name === 'AbortError') return;
     const reason =
       error instanceof Error && error.name === 'TimeoutError'
         ? '补录确认等待超时（服务繁忙时也可能发生）'
@@ -108,7 +110,10 @@ export function createPiProxyExtension(
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(record),
-            signal: AbortSignal.timeout(record.request === undefined ? 5_000 : 30_000),
+            signal: AbortSignal.any([
+              replayAbort.signal,
+              AbortSignal.timeout(record.request === undefined ? 5_000 : 30_000),
+            ]),
           });
           return (
             response.ok && ((await response.json()) as { persisted?: boolean }).persisted === true
@@ -122,10 +127,28 @@ export function createPiProxyExtension(
   let attempt: PiReplayRecord | undefined;
   const journaled = new Set<string>();
   const current = new PiCurrentReporter(pi, loomUrl());
-  pi.on('session_shutdown', async () => {
+  pi.on('session_shutdown', async (_event, ctx) => {
+    ready = false;
     current.stop();
     if (replayTimer) clearInterval(replayTimer);
-    await journal?.stop().catch(reportJournalError);
+    replayAbort.abort();
+    const stopped = journal?.stop().catch(reportJournalError);
+    // pi keeps provider overrides across reloads, including when Loom was uninstalled.
+    const prefix = `${loomUrl()}/proxy/`;
+    for (const provider of routedProviders) {
+      const models = (['chat', 'image', 'classifier'] as const).flatMap((type) =>
+        ctx.modelRegistry
+          .getModelsOfType(type, provider)
+          .map((model) =>
+            type === 'chat' && supportedApi(model.api) && model.baseUrl.startsWith(prefix)
+              ? { ...model, baseUrl: decodeURIComponent(model.baseUrl.slice(prefix.length)) }
+              : model,
+          ),
+      );
+      pi.registerProvider(provider, { models });
+    }
+    routedProviders.clear();
+    await stopped;
   });
   pi.on('message_end', async (event, ctx) => {
     current.update(ctx);
