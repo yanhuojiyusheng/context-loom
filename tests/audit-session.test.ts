@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
 import { auditFingerprint, auditInfo } from '../src/audit-turns.ts';
 import { createLoomServer } from '../src/server.ts';
 
@@ -69,6 +70,51 @@ test('同一次审核的提示词指纹相同，另一次审核不同', () => {
     content: '<acp tokens="1.3K">m00009</acp>\n<objective>另一个目标</objective>',
   };
   assert.notEqual(auditFingerprint(changed), auditFingerprint(injected('1')));
+});
+
+test('audit attribution failure warns but still forwards the original request and response', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'loom-audit-failure-'));
+  const storage = new AsyncStorage(join(dataDir, 'loom.sqlite'));
+  storage.auditBranchId = async () => {
+    throw new Error('injected audit read failure');
+  };
+  const body = JSON.stringify({ model: 'test', stream: true, messages: prompt('goal', 'fix') });
+  let forwarded = '';
+  const reply = 'data: {"choices":[{"delta":{"content":"still forwarded"}}]}\n\ndata: [DONE]\n\n';
+  const target = createServer(async (req, res) => {
+    for await (const chunk of req) forwarded += chunk.toString();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(reply);
+  });
+  const upstreamBase = await listen(target);
+  const loom = createLoomServer({ dataDir, storage, piRoots: [] });
+  try {
+    await loom.ready();
+    const base = await listen(loom);
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamBase)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), reply);
+    assert.equal(forwarded, body);
+    const [record] = await records(base);
+    assert(record);
+    const saved = await storage.get(record.id);
+    assert.equal(saved?.summary.auditBranchMissing, true);
+    assert.equal(saved?.question?.goalId, 'goal');
+    const status = await fetch(`${base}/api/status`).then((response) => response.json());
+    assert(
+      status.warnings.some((warning: string) => warning.includes('injected audit read failure')),
+    );
+  } finally {
+    await close(loom);
+    await close(target);
+  }
 });
 
 // 假上游：只要收到请求就回一段最小的 SSE 回复。

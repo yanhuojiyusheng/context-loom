@@ -1446,10 +1446,16 @@ export function createLoomServer({
             ? auditSessionId(question)
             : `unassigned-${id}`;
       // 审核没有分支头：同一次审核（同提示词指纹）复用同一个 branch，另一次审核另起。
-      const auditBranch =
-        typeof branchHeader !== 'string' && question
-          ? await storage.auditBranchId(sessionId, question, createdAt)
-          : null;
+      let auditBranch: string | null = null;
+      let auditBranchMissing = false;
+      if (typeof branchHeader !== 'string' && question) {
+        try {
+          auditBranch = await storage.auditBranchId(sessionId, question, createdAt);
+        } catch (error) {
+          auditBranchMissing = true;
+          warn(`审核分支归属缺失：${id}（${errorReason(error)}）；请求继续转发。`);
+        }
+      }
       const record = {
         id,
         createdAt,
@@ -1473,6 +1479,7 @@ export function createLoomServer({
         complete: false,
         usage: null,
         piRequest: piRequestKey ?? null,
+        ...(auditBranchMissing ? { auditBranchMissing: true } : {}),
         ...(endpoint === '/messages' ? { requestProtocol: 'anthropic' } : {}),
       };
       const requestTicket = queue.create({
