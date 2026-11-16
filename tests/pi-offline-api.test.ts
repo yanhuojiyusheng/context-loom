@@ -86,6 +86,87 @@ test('replay ACK waits for database completion, retries deduplicate, and invalid
   });
 });
 
+test('a deleted request stays absent when an unconfirmed archive is replayed', async () => {
+  await fixture(async (storage, base) => {
+    const id = randomUUID();
+    const record = {
+      id,
+      sessionId: 'deleted-offline',
+      createdAt: '2026-11-15T00:00:00Z',
+      request: { messages: [{ role: 'user', content: 'delete me' }] },
+      assistant: { role: 'assistant', stopReason: 'stop', content: 'reply' },
+    };
+    const replay = (input: unknown) =>
+      fetch(`${base}/api/pi/replay`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+    assert.deepEqual(await (await replay(record)).json(), { persisted: true });
+    assert.equal((await fetch(`${base}/api/requests/${id}`, { method: 'DELETE' })).status, 204);
+    for (const input of [{ id, sessionId: record.sessionId }, record]) {
+      assert.deepEqual(await (await replay(input)).json(), { persisted: true });
+      assert.equal((await fetch(`${base}/api/requests/${id}`)).status, 404);
+    }
+    assert.deepEqual(await storage.list(), []);
+  });
+});
+
+test('deleting an active capture does not interrupt the response or restore the completed record', async () => {
+  let finish = () => {};
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"choices":[');
+    finish = () => {
+      if (!res.writableEnded)
+        res.end('{"message":{"role":"assistant","content":"finished"},"finish_reason":"stop"}]}');
+    };
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  assert(address && typeof address !== 'string');
+  try {
+    await fixture(async (storage, base) => {
+      const id = randomUUID();
+      const completed = Promise.withResolvers<void>();
+      const complete = storage.complete.bind(storage);
+      storage.complete = async (...args) => {
+        await complete(...args);
+        completed.resolve();
+      };
+      try {
+        const response = await fetch(
+          `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}`)}/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-loom-session': 'active-delete',
+              'x-loom-request-id': id,
+            },
+            body: JSON.stringify({ messages: [{ role: 'user', content: 'keep forwarding' }] }),
+          },
+        );
+        for (let n = 0; n < 200 && !(await storage.get(id)); n++)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal((await fetch(`${base}/api/requests/${id}`, { method: 'DELETE' })).status, 204);
+        finish();
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).choices[0].message.content, 'finished');
+        await completed.promise;
+        assert.equal((await fetch(`${base}/api/requests/${id}`)).status, 404);
+        const status = await (await fetch(`${base}/api/status`)).json();
+        assert.deepEqual(status.warnings, []);
+      } finally {
+        finish();
+      }
+    });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
 test('the replay endpoint accepts a legitimate context larger than 64 MiB', async () => {
   await fixture(async (storage, base) => {
     let accepted = false;

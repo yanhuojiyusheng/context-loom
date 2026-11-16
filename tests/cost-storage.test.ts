@@ -952,8 +952,11 @@ test('cost snapshots are immutable and deleted with their request', () => {
     );
     assert.equal(storage.delete('r1'), true);
     storage.create({ id: 'r1', sessionId: 's', createdAt: '2026-11-02T01:00:00Z', request: {} });
+    assert.equal(storage.get('r1'), undefined, 'deleted request IDs cannot be reused');
+    assert.throws(() => storage.saveRequestCost('r1', snapshot));
+    storage.create({ id: 'r2', sessionId: 's', createdAt: '2026-11-02T01:00:00Z', request: {} });
     assert.equal(
-      storage.saveRequestCost('r1', { ...snapshot, priceVersion: 'v2' }).priceVersion,
+      storage.saveRequestCost('r2', { ...snapshot, priceVersion: 'v2' }).priceVersion,
       'v2',
     );
     assert.throws(() => storage.saveRequestCost('missing', snapshot));

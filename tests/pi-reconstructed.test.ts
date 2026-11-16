@@ -128,6 +128,23 @@ test('imported Pi requests use normal snapshots and objects, never pi_entry_bodi
   }
 });
 
+test('a deleted reconstructed request is not reimported while later requests still sync', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const imports = [...reconstructPiRequests(source, history().entries)];
+    const first = imports[0]!;
+    storage.importPiRequest(first);
+    assert.equal(storage.delete(first.id), true);
+    assert.equal(storage.importPiRequest(first), 'unchanged');
+    assert.equal(storage.get(first.id), undefined);
+    assert.equal(storage.importPiRequest(imports[1]!), 'imported');
+    assert.equal(storage.list().length, 1);
+  } finally {
+    storage.close();
+  }
+});
+
 test('Pi request summaries recover missing completion flags without hiding interrupted responses', () => {
   const storage = new Storage(':memory:');
   try {
@@ -200,6 +217,13 @@ test('captured response IDs replace matching reconstructed requests without disc
     assert.equal(storage.get(imports[0]!.id), undefined);
     assert.equal(storage.get('captured')?.rawResponse, 'real stream');
     assert.ok(storage.get(imports[1]!.id));
+    assert.equal(storage.delete('captured'), true);
+    assert.equal(storage.importPiRequest(imports[0]!), 'unchanged');
+    assert.equal(
+      storage.get(imports[0]!.id),
+      undefined,
+      'a merged history ID stays deleted after its capture is deleted',
+    );
   } finally {
     storage.close();
   }

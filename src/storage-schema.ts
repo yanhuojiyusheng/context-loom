@@ -66,6 +66,8 @@ export function createStorageSchema(db: DatabaseSync): void {
     raw_shared INTEGER NOT NULL DEFAULT 0,
     response_model TEXT, response_usage TEXT, question TEXT
   );
+  -- 只保留 ID，防止删除后的延迟写入、补录和历史重建重新创建请求。
+  CREATE TABLE IF NOT EXISTS deleted_requests (id TEXT PRIMARY KEY);
   -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
   CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
   CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);

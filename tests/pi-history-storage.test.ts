@@ -536,12 +536,26 @@ test('cleaned sources require explicit rebind before importing again', () => {
   try {
     storage.putPiSource({ ...source, status: 'missing' });
     assert.equal(storage.listPiSourceRefs()[0]?.status, 'missing');
+    const deleted = {
+      id: '11111111-1111-4111-8111-111111111111',
+      sessionId: source.sessionId,
+      createdAt: '2026',
+      request: {},
+    };
+    storage.create(deleted);
+    storage.complete(deleted.id, { status: 'complete', response: {}, rawResponse: '' });
     assert.equal(storage.cleanupMissingPiSource(source.id, source.identity, 0), true);
     assert.equal(storage.listPiSourceRefs()[0]?.status, 'cleaned');
     assert.throws(() => storage.putPiSource(source));
     assert.throws(() => storage.beginPiGeneration(source.id));
     assert.equal(storage.rebindCleanedPiSource(source.id, source.identity), true);
     storage.putPiSource(source);
+    assert.equal(storage.replayPiRequest(deleted), true);
+    assert.equal(
+      storage.get(deleted.id),
+      undefined,
+      'rebinding must not restore deleted request IDs',
+    );
     assert.equal(storage.getPiProgress(source.id, 0), 0);
     storage.create({ id: 'new', sessionId: source.sessionId, createdAt: '2026', request: {} });
   } finally {

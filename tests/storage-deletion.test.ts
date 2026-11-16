@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { Storage } from '../src/storage.ts';
+
+const completion = { status: 'complete', response: { complete: true }, rawResponse: '' } as const;
+const record = () => ({
+  id: randomUUID(),
+  sessionId: 'session',
+  createdAt: '2026-11-16T00:00:00Z',
+  request: { messages: [{ role: 'user', content: 'private context' }] },
+});
+
+test('deletion survives restart and blocks both delayed writes and full offline replay', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-deletion-'));
+  const path = join(dir, 'loom.sqlite');
+  let storage = new Storage(path);
+  const input = record();
+  try {
+    storage.create(input);
+    assert.equal(storage.delete(input.id), true);
+    storage.close();
+    storage = new Storage(path);
+    storage.create(input);
+    storage.complete(input.id, completion);
+    assert.equal(storage.get(input.id), undefined);
+    assert.equal(
+      storage.replayPiRequest(input),
+      true,
+      'ACK permits discarding an obsolete archive',
+    );
+    assert.equal(storage.get(input.id), undefined);
+    assert.deepEqual(storage.list(), []);
+    const next = record();
+    storage.create(next);
+    storage.complete(next.id, completion);
+    assert.equal(storage.list().length, 1, 'deletion is scoped to one request ID');
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deletion markers roll back with a failed deletion and retain no request bodies', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-deletion-atomic-'));
+  const path = join(dir, 'loom.sqlite');
+  const storage = new Storage(path);
+  const db = new DatabaseSync(path);
+  const input = record();
+  try {
+    storage.create(input);
+    storage.complete(input.id, completion);
+    db.exec(
+      "CREATE TRIGGER reject_delete BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT, 'reject deletion'); END",
+    );
+    assert.throws(() => storage.delete(input.id), /reject deletion/);
+    assert(storage.get(input.id));
+    assert.equal(db.prepare('SELECT count(*) AS n FROM deleted_requests').get()?.n, 0);
+    db.exec('DROP TRIGGER reject_delete');
+    assert.equal(storage.delete(input.id), true);
+    assert.deepEqual(
+      db
+        .prepare('SELECT id FROM deleted_requests')
+        .all()
+        .map((row) => row.id),
+      [input.id],
+    );
+    assert.equal(db.prepare('SELECT count(*) AS n FROM content_objects').get()?.n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM request_snapshots').get()?.n, 0);
+  } finally {
+    db.close();
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an existing version 12 database gains deletion protection without rewriting saved requests', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-deletion-existing-'));
+  const path = join(dir, 'loom.sqlite');
+  let storage = new Storage(path);
+  const input = record();
+  try {
+    storage.create(input);
+    storage.complete(input.id, completion);
+    const before = storage.get(input.id);
+    storage.close();
+    const db = new DatabaseSync(path);
+    db.exec('DROP TABLE deleted_requests');
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 12);
+    db.close();
+    storage = new Storage(path);
+    assert.deepEqual(storage.get(input.id), before);
+    assert.equal(storage.delete(input.id), true);
+    assert.equal(storage.replayPiRequest(input), true);
+    assert.equal(storage.get(input.id), undefined);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruned records cannot return through replay and in-progress requests remain usable', () => {
+  const storage = new Storage(':memory:');
+  const old = record();
+  const active = record();
+  try {
+    storage.create(old);
+    storage.complete(old.id, completion);
+    storage.create(active);
+    assert.deepEqual(storage.pruneRecords({ keepLatest: 0 }), {
+      deleted: 1,
+      retainedInProgress: 1,
+    });
+    assert.equal(storage.replayPiRequest(old), true);
+    assert.equal(storage.get(old.id), undefined);
+    storage.complete(active.id, completion);
+    assert.equal(storage.get(active.id)?.status, 'complete');
+    assert.equal(storage.delete('not-a-record'), false);
+    storage.create({ ...record(), id: 'not-a-record' });
+    assert(
+      storage.get('not-a-record'),
+      'a failed deletion must not reserve an unrelated future ID',
+    );
+  } finally {
+    storage.close();
+  }
+});

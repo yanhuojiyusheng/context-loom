@@ -715,6 +715,20 @@ test('批次大小必须为正整数', () => {
   }
 });
 
+test('a version 12 migration target made before deletion markers still verifies', () => {
+  const fixture = temporary('existing-schema12');
+  try {
+    createSchema10(fixture.source);
+    migrateStorageCopy(fixture.source, fixture.target);
+    const db = new DatabaseSync(fixture.target);
+    db.exec('DROP TABLE deleted_requests');
+    db.close();
+    assert.equal(verifyStorageCopy(fixture.source, fixture.target).integrity, 'ok');
+  } finally {
+    cleanup(fixture);
+  }
+});
+
 test('验证器逐条比对，不放过目标里的任何正文或投影改动', () => {
   const tamper = [
     [
@@ -836,6 +850,11 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
           )
           .run('{"amount":9}', 'src', 'a1', 'hash-a1'),
       /pi_costs source_id=src, entry_id=a1, content_hash=hash-a1: snapshot differs/,
+    ],
+    [
+      'unexpected deletion marker',
+      (db: DatabaseSync) => db.prepare('INSERT INTO deleted_requests(id) VALUES (?)').run('shared'),
+      /Migration target deleted_requests should be empty/,
     ],
     [
       'coord cache recomputed into target',

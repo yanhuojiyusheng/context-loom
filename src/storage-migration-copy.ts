@@ -106,6 +106,7 @@ const schema12Tables: readonly string[] = [
   'content_parts',
   'request_snapshots',
   'pi_payloads',
+  'deleted_requests',
 ].sort();
 
 type SqlValue = null | number | bigint | string | Uint8Array;
@@ -301,7 +302,20 @@ export function verifyStorageCopy(
       'source',
       sourceVersion,
     );
-    expectTableSet(target, schema12Tables, 'target', storageSchemaVersion);
+    // Version 12 targets prepared by older releases lack this additive metadata table.
+    const deletionMarkers = Boolean(
+      target
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_requests'")
+        .get(),
+    );
+    expectTableSet(
+      target,
+      deletionMarkers
+        ? schema12Tables
+        : schema12Tables.filter((table) => table !== 'deleted_requests'),
+      'target',
+      storageSchemaVersion,
+    );
     source.exec('BEGIN');
     try {
       options.onProgress?.('verify target integrity');
@@ -314,6 +328,10 @@ export function verifyStorageCopy(
           `Migration target has ${violations.length} foreign key violation(s), first: ${JSON.stringify(violations[0])}`,
         );
 
+      if (deletionMarkers && countRows(target, 'deleted_requests') !== 0)
+        throw new Error(
+          'Migration target deleted_requests should be empty: legacy sources have no deletion markers',
+        );
       const compared = emptyCounts();
       compared.units = verifyUnits(source, target, batchSize, options.onProgress);
       compared.records = verifyRecords(source, target, batchSize, options.onProgress);

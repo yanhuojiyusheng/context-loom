@@ -577,8 +577,13 @@ export class Storage {
     return result;
   }
 
+  private requestDeleted(id: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
+  }
+
   create(input: CreateRecord, budgetMs?: number): void {
     this.transaction(() => {
+      if (this.requestDeleted(input.id)) return;
       if (
         input.sessionId &&
         this.db
@@ -613,6 +618,8 @@ export class Storage {
   replayPiRequest(input: PiReplayRecord): boolean {
     if (!validPiRequestId(input.id) || typeof input.sessionId !== 'string' || !input.sessionId)
       throw new Error('Invalid Pi replay identity');
+    // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
+    if (this.requestDeleted(input.id)) return true;
     const row = this.db
       .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
       .get(input.id);
@@ -768,6 +775,7 @@ export class Storage {
       )
     )
       return 'captured' as const;
+    if (this.requestDeleted(input.id)) return 'unchanged';
     const existing = this.db.prepare('SELECT summary FROM records WHERE id=?').get(input.id);
     if (existing) {
       const summary = JSON.parse(String(existing.summary)) as Record<string, unknown>;
@@ -846,6 +854,7 @@ export class Storage {
       const row = this.db
         .prepare('SELECT status, summary, created_at FROM records WHERE id = ?')
         .get(id);
+      if (!row && this.requestDeleted(id)) return;
       if (row?.status !== 'in_progress') throw new Error(`Request ${id} is not in progress`);
       this.db
         .prepare(
@@ -1260,9 +1269,15 @@ export class Storage {
 
   private deleteRecordIds(ids: readonly string[]): number {
     if (!ids.length) return 0;
+    const mark = this.db.prepare(
+      'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE id=?',
+    );
     const remove = this.db.prepare('DELETE FROM records WHERE id = ?');
     let deleted = 0;
-    for (const id of ids) deleted += Number(remove.run(id).changes);
+    for (const id of ids) {
+      mark.run(id);
+      deleted += Number(remove.run(id).changes);
+    }
     if (deleted > 0) {
       this.clearOverviewSnapshot();
       this.collectGarbage();
@@ -3354,6 +3369,11 @@ export class Storage {
       )
         throw new Error('Pi session has requests in progress');
       this.clearOverviewSnapshot();
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
+        )
+        .run(sessionId);
       this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
       this.db.exec('DELETE FROM session_cost_totals');
