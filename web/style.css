@@ -213,6 +213,222 @@ button:disabled {
   opacity: 0.45;
   cursor: default;
 }
+.token-map {
+  margin: 24px 0;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+.token-map h2 {
+  margin: 0 0 8px;
+  font-size: 19px;
+}
+.token-map-summary {
+  margin: 0 0 16px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.token-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+  font-size: 12px;
+}
+.token-map-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.token-map-key::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  background: var(--map-border);
+}
+.map-system {
+  --map-bg: #dce8f8;
+  --map-border: #9bb8df;
+  --map-ink: #315781;
+}
+.map-project {
+  --map-bg: #e0edd5;
+  --map-border: #acc88e;
+  --map-ink: #486837;
+}
+.map-skills {
+  --map-bg: #d8eee9;
+  --map-border: #91c6bc;
+  --map-ink: #346b60;
+}
+.map-tools {
+  --map-bg: #dceef3;
+  --map-border: #93c5d2;
+  --map-ink: #356773;
+}
+.map-results {
+  --map-bg: #f6e4cc;
+  --map-border: #dcb582;
+  --map-ink: #855f31;
+}
+.map-turns {
+  --map-bg: #e7def4;
+  --map-border: #b7a1d1;
+  --map-ink: #665182;
+}
+.map-unattributed {
+  --map-bg: #f0f1f0;
+  --map-border: #c5cac6;
+  --map-ink: #68716b;
+}
+.token-map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 18px;
+  align-items: start;
+}
+.token-map-canvas {
+  position: relative;
+  height: 440px;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #e4e7e2;
+  border-radius: 8px;
+  background: #fafbf8;
+}
+.token-map-group {
+  position: absolute;
+  overflow: hidden;
+}
+.token-map-group-label {
+  position: absolute;
+  inset: 3px 6px auto;
+  overflow: hidden;
+  color: var(--map-ink);
+  font-size: 11px;
+  line-height: 19px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.token-map-group-body {
+  position: absolute;
+  inset: 24px 3px 3px;
+}
+.token-map-tile {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px;
+  overflow: hidden;
+  border: 2px solid #fff;
+  border-radius: 7px;
+  background: var(--map-bg);
+  color: var(--map-ink);
+  text-align: left;
+  cursor: pointer;
+}
+.token-map-tile:hover {
+  background: var(--map-bg);
+  box-shadow: inset 0 0 0 1px var(--map-border);
+  filter: brightness(0.97);
+}
+.token-map-tile[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 2px var(--map-ink);
+}
+.token-map-tile:focus-visible {
+  outline-offset: -4px;
+  z-index: 1;
+}
+.token-map-tile strong {
+  width: 100%;
+  overflow: hidden;
+  font-size: 13px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.token-map-tile span {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.token-map-small {
+  gap: 2px;
+  padding: 5px;
+}
+.token-map-small strong,
+.token-map-small span {
+  font-size: 10px;
+}
+.token-map-tile.map-unattributed {
+  background: repeating-linear-gradient(135deg, #f4f5f3, #f4f5f3 5px, #e9ece8 5px, #e9ece8 6px);
+}
+.token-map-preview {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fafbf8;
+}
+.token-map-preview-kind,
+.token-map-preview-count {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.token-map-preview h3 {
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+.token-map-preview pre {
+  max-height: 308px;
+  margin: 16px 0 0;
+  overflow: auto;
+  font:
+    12px / 1.7 ui-monospace,
+    "Cascadia Code",
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.token-map-note {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+@media (max-width: 980px) {
+  .token-map-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .token-map-preview pre {
+    max-height: 220px;
+  }
+}
+@media (max-width: 600px) {
+  .token-map {
+    padding: 12px;
+  }
+  .token-map-canvas {
+    height: 380px;
+  }
+  .token-map-tile {
+    padding: 5px;
+    gap: 3px;
+  }
+  .token-map-tile strong {
+    font-size: 10px;
+  }
+  .token-map-tile span {
+    font-size: 13px;
+  }
+}
 .session-overview {
   margin: 18px 0 24px;
 }

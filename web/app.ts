@@ -1663,6 +1663,347 @@ function renderMessage(
   }
   return item;
 }
+type TokenMapKind =
+  | 'system'
+  | 'project'
+  | 'skills'
+  | 'tools'
+  | 'results'
+  | 'turns'
+  | 'unattributed';
+interface TokenMapBlock {
+  kind: TokenMapKind;
+  label: string;
+  tokens: number;
+  values: Map<string, unknown>;
+}
+const tokenMapLabels: Record<TokenMapKind, string> = {
+  system: '系统指令',
+  project: '项目与记忆',
+  skills: 'Skills / 插件',
+  tools: '工具定义',
+  results: '工具结果',
+  turns: '对话',
+  unattributed: '未归因用量',
+};
+// Virtual section paths follow the same explicit delimiters as the token estimator.
+function tokenMapValue(request: Record<string, unknown>, path: string): unknown {
+  const keys = path.split(/[.[\]]+/).filter(Boolean);
+  let value: unknown = request;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i] ?? '';
+    if (key === 'sections' && typeof value === 'string') {
+      const sections: string[] = [];
+      const markers =
+        /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
+      let offset = 0;
+      for (const match of value.matchAll(markers)) {
+        if (match.index > offset) sections.push(value.slice(offset, match.index));
+        sections.push(match[0]);
+        offset = match.index + match[0].length;
+      }
+      if (offset < value.length || !value.length) sections.push(value.slice(offset));
+      value = sections[Number(keys[++i])];
+    } else if (Array.isArray(value)) value = value[Number(key)];
+    else value = object(value)?.[key];
+  }
+  return value;
+}
+function tokenMapBlocks(request: Record<string, unknown>): TokenMapBlock[] {
+  const messages = Array.isArray(request.messages)
+    ? request.messages.map((value) => object(value) ?? {})
+    : [];
+  const blocks = new Map<string, TokenMapBlock>();
+  const calls = new Map<string, string>();
+  const rounds: number[] = [];
+  let round = 0;
+  for (const [index, message] of messages.entries()) {
+    const parts = Array.isArray(message.content) ? message.content : [];
+    if (message.role === 'user' && !parts.some((part) => object(part)?.type === 'tool_result'))
+      round++;
+    rounds[index] = round;
+    for (const call of [
+      ...(Array.isArray(message.tool_calls) ? message.tool_calls : []),
+      ...parts,
+    ]) {
+      const data = object(call);
+      const name = object(data?.function)?.name ?? data?.name;
+      if (typeof data?.id === 'string' && typeof name === 'string') calls.set(data.id, name);
+    }
+  }
+  const add = (
+    key: string,
+    kind: TokenMapKind,
+    label: string,
+    tokens: number,
+    value: unknown,
+    valueKey: string,
+  ) => {
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    let block = blocks.get(key);
+    if (!block) {
+      block = { kind, label, tokens: 0, values: new Map() };
+      blocks.set(key, block);
+    }
+    block.tokens += tokens;
+    block.values.set(valueKey, value);
+  };
+  add(
+    'tools',
+    'tools',
+    `工具定义 · ${Array.isArray(request.tools) ? request.tools.length : 1} 个`,
+    (tokenUnits.tools ?? 0) * tokenProfile.tools,
+    request.tools,
+    'tools',
+  );
+  const entries = [
+    ...Object.entries(tokenUnits).map(
+      ([path, tokens]) => [path, tokens * tokenProfile.messages] as const,
+    ),
+    ...Object.entries(tokenImageUnits),
+  ];
+  for (const [path, tokens] of entries) {
+    // tools[i] and skills[i] are drill-down counts already included in their parent.
+    if (/\.skills\[/.test(path)) continue;
+    const match = /^messages\[(\d+)\]/.exec(path);
+    if (!match) continue;
+    const index = Number(match[1]);
+    const message = messages[index];
+    if (!message) continue;
+    if (message.role === 'system' || message.role === 'developer') {
+      const value = tokenMapValue(request, path);
+      const text = typeof value === 'string' ? value.trimStart() : '';
+      const kind: TokenMapKind = /^<(?:project_context|project_instructions)/.test(text)
+        ? 'project'
+        : /^<(?:skills|available_skills|mcp|plugin)/.test(text)
+          ? 'skills'
+          : 'system';
+      const filename = /<project_instructions\b[^>]*\bpath="([^"]+)"/
+        .exec(text)?.[1]
+        ?.split('/')
+        .at(-1);
+      add(
+        path,
+        kind,
+        filename ?? (kind === 'system' ? `系统提示词 ${index + 1}` : tokenMapLabels[kind]),
+        tokens,
+        value ?? message,
+        path,
+      );
+    } else {
+      const part = tokenMapValue(request, path);
+      const result =
+        message.role === 'tool' ||
+        message.role === 'function' ||
+        message.role === 'toolResult' ||
+        object(part)?.type === 'tool_result';
+      if (result) {
+        const name =
+          message.name ??
+          message.toolName ??
+          calls.get(String(message.tool_call_id ?? object(part)?.tool_use_id)) ??
+          '工具结果';
+        add(`result:${name}`, 'results', String(name), tokens, message, String(index));
+      } else {
+        const position = rounds[index] ?? 0;
+        add(
+          `round:${position}`,
+          'turns',
+          position ? `第 ${position} 轮` : '前置对话',
+          tokens,
+          message,
+          String(index),
+        );
+      }
+    }
+  }
+  for (const block of blocks.values()) {
+    if (block.kind === 'results') block.label += ` × ${block.values.size}`;
+  }
+  return [...blocks.values()].sort((a, b) => b.tokens - a.tokens);
+}
+// A balanced binary treemap keeps every rectangle proportional, including tiny blocks.
+function tokenMapRects<T extends { tokens: number }>(
+  items: T[],
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): { item: T; x: number; y: number; width: number; height: number }[] {
+  const first = items[0];
+  if (!first) return [];
+  if (items.length === 1) return [{ item: first, x, y, width, height }];
+  const total = items.reduce((sum, item) => sum + item.tokens, 0);
+  let split = 1;
+  let subtotal = first.tokens;
+  while (split < items.length - 1) {
+    const next = items[split];
+    if (!next || Math.abs(subtotal + next.tokens - total / 2) >= Math.abs(subtotal - total / 2))
+      break;
+    subtotal += next.tokens;
+    split++;
+  }
+  const fraction = subtotal / total;
+  return width >= height
+    ? [
+        ...tokenMapRects(items.slice(0, split), x, y, width * fraction, height),
+        ...tokenMapRects(
+          items.slice(split),
+          x + width * fraction,
+          y,
+          width * (1 - fraction),
+          height,
+        ),
+      ]
+    : [
+        ...tokenMapRects(items.slice(0, split), x, y, width, height * fraction),
+        ...tokenMapRects(
+          items.slice(split),
+          x,
+          y + height * fraction,
+          width,
+          height * (1 - fraction),
+        ),
+      ];
+}
+function renderTokenMap(request: Record<string, unknown>, input?: number): HTMLElement {
+  const section = node('section', undefined, 'token-map');
+  section.append(node('h2', '上下文 Token 分布'));
+  const blocks = tokenMapBlocks(request);
+  if (!blocks.length) {
+    section.append(node('p', '暂无可用的 token 分块估算；切回上下文可继续查看内容。', 'empty'));
+    return section;
+  }
+  const known = blocks.reduce((sum, block) => sum + block.tokens, 0);
+  if (input !== undefined && input > known)
+    blocks.push({
+      kind: 'unattributed',
+      label: '未归因用量',
+      tokens: input - known,
+      values: new Map([
+        [
+          'note',
+          '实际输入与内容估算的差额，可能包含服务端模板、隐藏内容和估算误差；不代表剩余容量。',
+        ],
+      ]),
+    });
+  const total = Math.max(known, input ?? 0);
+  const measured = input === undefined ? '' : ` · 实测输入 ${formatTokens(input)} token`;
+  section.append(
+    node(
+      'p',
+      `已知内容 ≈${formatTokens(Math.round(known))} token${measured} · 点击色块查看内容`,
+      'token-map-summary',
+    ),
+  );
+  const groups = [...new Set(blocks.map((block) => block.kind))]
+    .map((kind) => ({
+      kind,
+      tokens: blocks
+        .filter((block) => block.kind === kind)
+        .reduce((sum, block) => sum + block.tokens, 0),
+    }))
+    .sort((a, b) => b.tokens - a.tokens);
+  const legend = node('div', undefined, 'token-map-legend');
+  for (const group of groups)
+    legend.append(
+      node(
+        'span',
+        `${tokenMapLabels[group.kind]} · ${((group.tokens / total) * 100).toFixed(1)}%`,
+        `token-map-key map-${group.kind}`,
+      ),
+    );
+  const layout = node('div', undefined, 'token-map-layout');
+  const canvas = node('div', undefined, 'token-map-canvas');
+  canvas.setAttribute('aria-label', '按 token 占比排列的上下文块');
+  const preview = node('aside', undefined, 'token-map-preview');
+  preview.setAttribute('aria-live', 'polite');
+  const buttons: HTMLElement[] = [];
+  const compactTokens = (tokens: number) =>
+    tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : String(Math.round(tokens));
+  const selectBlock = (block: TokenMapBlock, button: HTMLElement) => {
+    for (const item of buttons) item.setAttribute('aria-pressed', String(item === button));
+    preview.replaceChildren(
+      node('p', tokenMapLabels[block.kind], 'token-map-preview-kind'),
+      node('h3', block.label),
+      node(
+        'p',
+        `≈${formatTokens(Math.round(block.tokens))} token · ${((block.tokens / total) * 100).toFixed(1)}%`,
+        'token-map-preview-count',
+      ),
+      node(
+        'pre',
+        [...block.values.values()]
+          .map((value) => (typeof value === 'string' ? value : textOf(value)))
+          .join('\n\n'),
+      ),
+    );
+  };
+  const place = (
+    element: HTMLElement,
+    rect: { x: number; y: number; width: number; height: number },
+    width: number,
+    height: number,
+  ) => {
+    element.style.left = `${(rect.x / width) * 100}%`;
+    element.style.top = `${(rect.y / height) * 100}%`;
+    element.style.width = `${(rect.width / width) * 100}%`;
+    element.style.height = `${(rect.height / height) * 100}%`;
+  };
+  let first: { block: TokenMapBlock; button: HTMLElement } | undefined;
+  for (const rect of tokenMapRects(groups, 0, 0, 1000, 440)) {
+    const group = node('div', undefined, 'token-map-group');
+    group.dataset.kind = rect.item.kind;
+    place(group, rect, 1000, 440);
+    group.append(
+      node(
+        'div',
+        `${tokenMapLabels[rect.item.kind]} · ${compactTokens(rect.item.tokens)}`,
+        `token-map-group-label map-${rect.item.kind}`,
+      ),
+    );
+    const body = node('div', undefined, 'token-map-group-body');
+    const children = blocks
+      .filter((block) => block.kind === rect.item.kind)
+      .sort((a, b) => b.tokens - a.tokens);
+    for (const child of tokenMapRects(children, 0, 0, rect.width, rect.height)) {
+      const tile = node(
+        'button',
+        undefined,
+        `token-map-tile map-${child.item.kind}${child.width < 90 || child.height < 48 ? ' token-map-small' : ''}`,
+      );
+      tile.type = 'button';
+      tile.dataset.kind = child.item.kind;
+      tile.dataset.tokens = String(child.item.tokens);
+      tile.title = `${child.item.label} · ≈${formatTokens(Math.round(child.item.tokens))} token · ${((child.item.tokens / total) * 100).toFixed(1)}%`;
+      tile.setAttribute('aria-label', tile.title);
+      tile.setAttribute('aria-pressed', 'false');
+      place(tile, child, rect.width, rect.height);
+      tile.append(
+        node('strong', child.item.label),
+        node('span', `≈${compactTokens(child.item.tokens)}`),
+      );
+      tile.addEventListener('click', () => selectBlock(child.item, tile));
+      body.append(tile);
+      buttons.push(tile);
+      if (!first || child.item.tokens > first.block.tokens)
+        first = { block: child.item, button: tile };
+    }
+    group.append(body);
+    canvas.append(group);
+  }
+  if (first) selectBlock(first.block, first.button);
+  layout.append(canvas, preview);
+  const notes = ['块面积按估算 token 排列，同类内容集中显示；未计入本次回复和未发送的补显示思考。'];
+  if (input !== undefined && known > input)
+    notes.push(
+      `分块估算比实测输入多 ${formatTokens(Math.round(known - input))} token，面积按估算合计绘制。`,
+    );
+  if (tokenUnknownImages.length)
+    notes.push(`${tokenUnknownImages.length} 张图片 token 未知，未计入面积与占比。`);
+  section.append(legend, layout, node('p', notes.join(' '), 'token-map-note'));
+  return section;
+}
 function renderTabs() {
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
@@ -1797,6 +2138,7 @@ function drawPiCurrent(result: PiCurrentView): void {
       snapshot.contextFormat === 'request'
         ? snapshot.tools
         : snapshot.tools.map((tool) => ({ type: 'function', function: tool }));
+    el('token-map').replaceChildren(renderTokenMap({ model: snapshot.model?.id, messages, tools }));
     renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
       title: '当前上下文',
       contextTotal: total,
@@ -1988,6 +2330,7 @@ function render() {
       'muted',
     ),
   );
+  el('token-map').replaceChildren(renderTokenMap(request, input));
   const meta = requestMeta(request);
   if (meta) content.append(meta);
   content.append(stats);
@@ -4204,6 +4547,7 @@ async function renderPiHistory() {
     );
   });
   if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
+  el('token-map').replaceChildren(renderTokenMap({ messages, tools: result.tools }));
   build.append(context);
   if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
   if (projection?.path?.length)

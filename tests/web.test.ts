@@ -15,6 +15,7 @@ class Element {
   disabled = false;
   hidden = false;
   dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
   attributes: Record<string, string> = {};
   clientWidth = 0;
   children: Element[] = [];

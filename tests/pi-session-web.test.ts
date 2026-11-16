@@ -1047,6 +1047,138 @@ const nativeCurrent = {
   },
 };
 
+test('token map accounts for sent input once and sizes blocks by their token share', async () => {
+  const payload = {
+    tools: [{ type: 'function', function: { name: 'read' } }],
+    messages: [
+      {
+        role: 'system',
+        content:
+          'Base<project_context>Project rules</project_context><skills><skill><name>demo</name>Skill text</skill></skills>',
+      },
+      { role: 'user', content: 'First question' },
+      {
+        role: 'assistant',
+        content: 'Earlier reply',
+        tool_calls: [{ id: 'call-1', function: { name: 'read', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call-1', content: 'File result <script>alert(1)</script>' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Next question' },
+          { type: 'image_url', image_url: { url: 'image' } },
+        ],
+      },
+    ],
+  };
+  const captured = {
+    ...request,
+    request: payload,
+    forwardedRequest: payload,
+    piThinking: { 2: 'Not sent thinking' },
+    response: {
+      ...request.response,
+      messages: [{ role: 'assistant', content: 'New response excluded' }],
+      usage: { prompt_tokens: 1200 },
+    },
+    tokens: {
+      estimated: 1010,
+      scale: { hidden: null, messages: 1, tools: 1 },
+      units: {
+        tools: 200,
+        'tools[0]': 200,
+        'messages[0].content.sections[0]': 100,
+        'messages[0].content.sections[1]': 50,
+        'messages[0].content.sections[2]': 30,
+        'messages[0].content.sections[2].skills[0]': 20,
+        'messages[1].content': 60,
+        'messages[2].content': 20,
+        'messages[2].tool_calls[0]': 30,
+        'messages[3].content': 400,
+        'messages[4].content[0]': 40,
+      },
+      imageUnits: { 'messages[4].content[1]': 80 },
+      backfilled: { 2: 900 },
+    },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  assert.equal(staticElements.get('token-map')?.tagName, 'section');
+  assert(html.indexOf('id="context-chart"') < html.indexOf('id="token-map"'));
+  assert(html.indexOf('id="token-map"') < html.indexOf('class="toolbar"'));
+  assert.doesNotMatch(html, /<button\b[^>]*\bid="token-map"/);
+  const tiles = descendants([view.el('token-map')]).filter((item) =>
+    item.className.split(' ').includes('token-map-tile'),
+  );
+  assert.equal(
+    tiles.reduce((sum, tile) => sum + Number(tile.dataset.tokens), 0),
+    1200,
+  );
+  const result = tiles.find((item) => item.dataset.kind === 'results');
+  assert(result);
+  assert.equal(Number(result.dataset.tokens), 400);
+  assert.match(result.text(), /read/);
+  const remainder = tiles.find((item) => item.dataset.kind === 'unattributed');
+  assert.equal(Number(remainder?.dataset.tokens), 190);
+  // Child rectangles use their exact fraction of the group's area, with no inflated minimum.
+  const group = descendants([view.el('token-map')]).find(
+    (item) => item.dataset.kind === 'results' && item.className === 'token-map-group',
+  );
+  assert(group);
+  const area = (element: Element) =>
+    Number.parseFloat(element.style.width ?? '') * Number.parseFloat(element.style.height ?? '');
+  assert(Math.abs(area(group) / 10000 - 1 / 3) < 0.00001);
+  result.listeners.click?.();
+  const preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /File result <script>alert\(1\)<\/script>/);
+  assert.equal(
+    descendants(preview ? [preview] : []).some((item) => item.tagName === 'script'),
+    false,
+  );
+  assert.doesNotMatch(view.el('token-map').text(), /Not sent thinking|New response excluded/);
+  assert.match(view.el('content').text(), /New response excluded/);
+});
+
+test('token map uses current context estimates without borrowing a request usage total', async () => {
+  const view = await page('?session=session');
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'map-current',
+    tokens: { units: { 'messages[0].content': 75 }, estimated: 75, scale: 2 },
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      contextFormat: 'request',
+      messages: [{ role: 'user', content: 'Current question' }],
+      tools: [],
+    },
+  });
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  const tiles = descendants([view.el('token-map')]).filter((item) =>
+    item.className.split(' ').includes('token-map-tile'),
+  );
+  assert.equal(tiles.length, 1);
+  assert.equal(Number(tiles[0]?.dataset.tokens), 150);
+  assert.match(view.el('token-map').text(), /Current question/);
+  assert.doesNotMatch(view.el('token-map').text(), /剩余容量|未归因用量/);
+});
+
+test('token map does not invent weights when token estimates are unavailable', async () => {
+  const captured = { ...request, tokens: undefined };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  assert.match(view.el('token-map').text(), /暂无.*token.*估算/i);
+  assert.equal(
+    descendants([view.el('token-map')]).some((item) => item.className.includes('token-map-tile')),
+    false,
+  );
+});
+
 test('Pi 当前 shares request rendering, token shares, effective instructions, and user turn boundaries', async () => {
   const unified = {
     model: 'native-model',
