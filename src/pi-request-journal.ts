@@ -137,10 +137,14 @@ export class PiRequestJournal {
     });
     this.metadata.set(record.id, { id: record.id, sessionId: record.sessionId });
   }
-  async finish(id: string, assistant: Record<string, unknown>): Promise<void> {
+  async finish(
+    id: string,
+    assistant: Record<string, unknown>,
+    options: { replay?: boolean } = {},
+  ): Promise<void> {
     if (!validPiRequestId(id)) throw new Error('Invalid Pi journal request ID');
     await this.write(`${id}.response.json`, assistant);
-    await this.replay();
+    if (options.replay !== false) await this.replay();
   }
   async stop(): Promise<void> {
     this.stopped = true;

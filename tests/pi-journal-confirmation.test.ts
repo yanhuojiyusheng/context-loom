@@ -114,10 +114,14 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
   });
   const handlers = extension(journal);
   try {
-    for (let n = 0; n < 3; n++) await completeAttempt(handlers);
+    for (let n = 0; n < 3; n++) {
+      await completeAttempt(handlers);
+      await journal.replay().catch(() => undefined);
+    }
     assert.equal(warnings.length, 1, 'identical retries must not print a line every time');
     now += 30_001;
     await completeAttempt(handlers);
+    await journal.replay().catch(() => undefined);
     assert.equal(warnings.length, 2);
     assert.match(warnings[1] ?? '', /累计 4 次/);
     assert.equal((await readdir(dir)).length, 8, 'unconfirmed archives must remain on disk');
@@ -136,6 +140,10 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
   const fetch = globalThis.fetch;
   const timeout = AbortSignal.timeout;
   const deadlines: number[] = [];
+  let uploaded!: () => void;
+  const upload = new Promise<void>((resolve) => {
+    uploaded = resolve;
+  });
   process.env.LOOM_DATA_DIR = dir;
   AbortSignal.timeout = (milliseconds) => {
     deadlines.push(milliseconds);
@@ -144,12 +152,15 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
   globalThis.fetch = async (input, init) => {
     const replay = String(input).endsWith('/api/pi/replay');
     const record = JSON.parse(String(init?.body ?? '{}'));
+    if (replay && record.request) uploaded();
     return new Response(JSON.stringify(replay ? { persisted: !!record.request } : {}));
   };
   const handlers = extension();
   try {
     await completeAttempt(handlers);
-    assert.deepEqual(deadlines, [5_000, 30_000]);
+    await upload;
+    await handlers.get('session_shutdown')?.({}, context);
+    assert.deepEqual(deadlines, [1000, 5_000, 30_000]);
     assert.deepEqual(await readdir(join(dir, 'pi-pending')), []);
   } finally {
     await handlers.get('session_shutdown')?.({}, context);

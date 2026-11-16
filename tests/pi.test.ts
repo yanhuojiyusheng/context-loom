@@ -31,7 +31,7 @@ test('honours LOOM_URL when no base is passed', () => {
   }
 });
 
-test('blocks input and never routes models after service startup fails', async () => {
+test('preserves input and never routes models after service startup fails', async () => {
   const registrations: unknown[] = [];
   const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
   createPiProxyExtension(
@@ -62,8 +62,8 @@ test('blocks input and never routes models after service startup fails', async (
   for (const api of ['openai-completions', 'openai-responses', 'anthropic-messages']) {
     assert.deepEqual(
       await handlers.get('input')?.({}, { ...ctx, model: { ...ctx.model, api } }),
-      { action: 'handled' },
-      `${api} must be blocked when Loom fails`,
+      undefined,
+      `${api} input must reach the original provider when Loom fails`,
     );
   }
   assert.equal(
@@ -193,6 +193,7 @@ test('provider hooks journal the attempt during an outage, share its proxy ID, a
   const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-offline-'));
   const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
   const journal = new PiRequestJournal(dir, async () => false);
+  let checks = 0;
   const ctx = {
     model: { provider: 'test', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
     modelRegistry: { getModelsOfType: () => [] },
@@ -210,11 +211,13 @@ test('provider hooks journal the attempt during an outage, share its proxy ID, a
       },
     },
     async () => {
+      if (checks++ === 0) return;
       throw new Error('test service stopped');
     },
     { journal },
   );
   try {
+    await handlers.get('session_start')?.({}, ctx);
     const headers: Record<string, string | null> = { authorization: 'Bearer must-not-be-archived' };
     await handlers.get('before_provider_headers')?.({ headers }, ctx);
     const id = headers['x-loom-request-id'];

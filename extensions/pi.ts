@@ -103,6 +103,7 @@ export function createPiProxyExtension(
       ? undefined
       : (options.journal ??
         new PiRequestJournal(join(serviceOptions().dataDir, 'pi-pending'), async (record) => {
+          if (!ready) return false;
           const response = await fetch(`${loomUrl()}/api/pi/replay`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -114,6 +115,7 @@ export function createPiProxyExtension(
           );
         }));
   const replay = () => {
+    if (!ready) return;
     void journal?.replay().catch(reportJournalError);
   };
   let replayTimer: ReturnType<typeof setInterval> | undefined;
@@ -137,7 +139,8 @@ export function createPiProxyExtension(
       return;
     const id = attempt.id;
     journaled.delete(id);
-    await journal?.finish(id, message).catch(reportJournalError);
+    await journal?.finish(id, message, { replay: false }).catch(reportJournalError);
+    replay();
   });
   for (const event of [
     'agent_settled',
@@ -147,7 +150,7 @@ export function createPiProxyExtension(
     'thinking_level_select',
   ] as const)
     pi.on(event, (_event, ctx) => current.update(ctx));
-  // pi catches event-handler errors; handled explicitly stops prompt dispatch.
+  // Startup failure leaves the original provider usable; never consume the user's input.
   pi.on('input', async (_event, ctx) => {
     if (ready || !supportedApi(ctx.model?.api)) return;
     try {
@@ -155,8 +158,7 @@ export function createPiProxyExtension(
       ready = true;
       routeModel(ctx.model, ctx);
     } catch {
-      console.error('[context-loom] Request blocked: local service is unavailable.');
-      return { action: 'handled' };
+      console.error('[context-loom] Local service is unavailable; continuing without capture.');
     }
   });
   const routedProviders = new Set<string>();
@@ -190,7 +192,8 @@ export function createPiProxyExtension(
     routeModel(ctx.model, ctx);
     if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
     replay();
-    if (ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt) current.start(ctx);
+    if (ready && ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt)
+      current.start(ctx);
   });
   pi.on('model_select', (event, ctx) => {
     current.update(ctx);
@@ -216,14 +219,15 @@ export function createPiProxyExtension(
         reportJournalError(error);
       }
     }
+    if (!ready) return;
     try {
-      await ensure();
-      ready = true;
-      await fetch(`${loomUrl()}/api/pi/payload`, {
+      const response = await fetch(`${loomUrl()}/api/pi/payload`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ sessionId: ctx.sessionManager.getSessionId(), payload }),
+        signal: AbortSignal.timeout(1000),
       });
+      await response.body?.cancel();
     } catch {
       // 记录失败不能拖住转发：代理拿不到原始请求时只是少了对照，不影响请求本身。
     }
@@ -246,6 +250,7 @@ export function createPiProxyExtension(
         `[context-loom] Local service is unavailable: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    if (!ready && !routedProviders.has(ctx.model?.provider ?? '')) return;
     const headers = (event as { headers: Record<string, string | null> }).headers;
     headers['x-loom-session'] = ctx.sessionManager.getSessionId();
     headers['x-loom-request-id'] = attempt.id;

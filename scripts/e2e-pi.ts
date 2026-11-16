@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -141,6 +141,7 @@ try {
         done({ output, errors, code });
       });
     });
+  const fallbackIds = new Set<string>();
   const foreignRequests: Array<{ method: string; authorization: string | undefined }> = [];
   const foreign = createServer((req, res) => {
     foreignRequests.push({ method: req.method ?? '', authorization: req.headers.authorization });
@@ -149,22 +150,28 @@ try {
   });
   try {
     const foreignUrl = `http://127.0.0.1:${await listen(foreign)}`;
-    const failed = await runPi(foreignUrl);
-    assert.match(failed.errors, /\[context-loom\]/);
-    assert(!failed.output.includes('loom-e2e-ok'));
-    assert.equal(requests.length, 0, 'failed startup must not bypass the proxy');
+    const fallback = await runPi(foreignUrl);
+    assert.match(fallback.errors, /\[context-loom\]/);
+    assert.equal(fallback.code, 0, fallback.errors);
+    assert.match(fallback.output, /loom-e2e-ok/);
+    assert.equal(requests.length, 1, 'failed startup must leave the original upstream usable');
+    assert.equal(requests[0]?.url, '/v1/chat/completions');
+    const responsesFallback = await runPi(foreignUrl, 'responses-test');
+    assert.equal(responsesFallback.code, 0, responsesFallback.errors);
+    assert.equal(requests.length, 2, 'Responses must also use its original upstream');
+    assert.equal(requests[1]?.url, '/responses-api/responses');
     assert(foreignRequests.length > 0);
     assert(
       foreignRequests.every((req) => req.method === 'GET' && !req.authorization),
       'foreign service must receive neither model POSTs nor credentials',
     );
-    const unsupported = await runPi(foreignUrl, 'responses-test');
-    assert.equal(unsupported.code, 0, unsupported.errors);
-    assert.equal(requests.length, 1, 'unsupported API must remain usable');
-    assert.equal(requests[0]?.url, '/responses-api/responses');
+    for (const file of await readdir(join(dataDir, 'pi-pending'))) {
+      if (file.endsWith('.request.json')) fallbackIds.add(file.slice(0, -'.request.json'.length));
+    }
+    assert.equal(fallbackIds.size, 2, 'both direct requests must have recovery archives');
     requests.length = 0;
     console.log(
-      'PASS: incompatible service receives no model request or credentials; unsupported API remains usable',
+      'PASS: incompatible service receives no model request or credentials; original upstreams remain usable',
     );
   } finally {
     foreign.closeAllConnections();
@@ -246,11 +253,31 @@ try {
     assert.equal(await ownService(), servicePid, 'second pi must reuse the same service');
     let rows: Array<{ id: string; sessionId: string }> = [];
     for (let i = 0; i < 50; i++) {
-      rows = await (await fetch(`${baseUrl}/api/requests`)).json();
+      rows = ((await (await fetch(`${baseUrl}/api/requests`)).json()) as typeof rows).filter(
+        (row) => !fallbackIds.has(row.id),
+      );
       if (rows.length === 2) break;
       await new Promise((done) => setTimeout(done, 20));
     }
     assert.equal(rows.length, 2);
+    const recovered = (
+      (await (await fetch(`${baseUrl}/api/requests`)).json()) as typeof rows
+    ).filter((row) => fallbackIds.has(row.id));
+    assert.equal(recovered.length, 2, 'recovery must import both direct requests');
+    assert(
+      (await readdir(join(dataDir, 'pi-pending'))).every(
+        (file) => !fallbackIds.has(file.split('.')[0] ?? ''),
+      ),
+      'confirmed recovery archives must be removed',
+    );
+    for (const row of recovered) {
+      const record = await (await fetch(`${baseUrl}/api/requests/${row.id}`)).json();
+      assert.equal(record.response.complete, true, 'a recovered response must be complete');
+      assert(!JSON.stringify(record).includes(fakeKey));
+    }
+    console.log(
+      'PASS: startup failures preserve input and replay both direct requests after recovery',
+    );
     assert.equal(new Set(rows.map((row) => row.sessionId)).size, 2);
     for (const row of rows) {
       assert(!row.sessionId.startsWith('unassigned-'));
@@ -345,7 +372,11 @@ try {
       );
       assert(requests.every((req) => req.authorization === `Bearer ${fakeKey}`));
       const allRows: unknown[] = await (await fetch(`${baseUrl}/api/requests`)).json();
-      assert.equal(allRows.length, 5, 'only completion requests should be recorded');
+      assert.equal(
+        allRows.length,
+        8,
+        'two recovered, two initial, and four switched requests must be recorded',
+      );
       console.log(
         'PASS: real pi RPC switches mixed APIs and per-model upstreams without double proxying',
       );

@@ -17,9 +17,9 @@ loom install pi      # 写入 pi 扩展入口并启动服务
 
 `loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
 
-之后每次启动 pi：扩展在 `session_start` 里探测 `/api/status`，**服务已在跑就直接复用，否则 detached 拉起**，然后才把 `openai-completions`、`openai-responses` 和 `anthropic-messages` 的聊天模型 baseUrl 换成本地代理。pi 会 await `session_start`，所以不存在“服务还没起来就发请求”的竞态。服务与 pi 生命周期解耦，关掉一个 pi 不影响别的会话；停止服务后，仍在运行的 pi 下次发起模型请求时会检查并自动重新启动 Loom。端口被别的程序占用时会明确报错而不是把请求发过去。
+之后每次启动 pi：扩展在 `session_start` 里探测 `/api/status`，**服务已在跑就直接复用，否则 detached 拉起**，然后才把 `openai-completions`、`openai-responses` 和 `anthropic-messages` 的聊天模型 baseUrl 换成本地代理。pi 会 await `session_start`，所以不存在“服务还没起来就发请求”的竞态。服务与 pi 生命周期解耦，关掉一个 pi 不影响别的会话；停止服务后，仍在运行的 pi 下次发起模型请求时会检查并自动重新启动 Loom。端口被别的程序占用时会明确报错而不是把请求发过去。初次启动失败时保留原模型地址，用户输入继续发送到原上游；启动失败的诊断会显示实际原因或日志路径，不吞掉输入。
 
-扩展还监听 `before_provider_request`，在请求离开 pi 进程前把原始请求体以 `POST /api/pi/payload` 交给服务。同一进程里的其他 pi 扩展（例如在 fetch 层做上下文压缩的 ACP／bili）可能在更早一步重建请求体，代理只能收到改写后的版本；这份原始请求用来对照「pi 原本要发什么」和「实际转发了什么」，代理在请求体验证通过后按会话认领它（`/api/requests/:id` 的 `piRequest`），网页里可展开查看。认领时只考虑最近两分钟内模型与用户消息相容的捕获，优先使用最新匹配项；这只是内容匹配，相同内容的并发请求不能保证准确对应。请求体按内容哈希引用数据库中的共享内容对象，只保留最近 200 份，并兼容读取旧 `pi-payloads/` 文件；不保存 HTTP 头与认证信息。扩展没送来或认领失败时只是少了对照，不影响转发。
+扩展还监听 `before_provider_request`，在请求离开 pi 进程前把原始请求体以 `POST /api/pi/payload` 交给服务。同一进程里的其他 pi 扩展（例如在 fetch 层做上下文压缩的 ACP／bili）可能在更早一步重建请求体，代理只能收到改写后的版本；这份原始请求用来对照「pi 原本要发什么」和「实际转发了什么」，代理在请求体验证通过后按会话认领它（`/api/requests/:id` 的 `piRequest`），网页里可展开查看。认领时只考虑最近两分钟内模型与用户消息相容的捕获，优先使用最新匹配项；这只是内容匹配，相同内容的并发请求不能保证准确对应。请求体按内容哈希引用数据库中的共享内容对象，只保留最近 200 份，并兼容读取旧 `pi-payloads/` 文件；不保存 HTTP 头与认证信息。扩展没送来或认领失败时只是少了对照，不影响转发；这次副本上传最多等待 1 秒。请求和响应先写入本机 `pi-pending/` 临时存档，响应结束不等待网络补录确认；补录在后台执行，只有服务确认持久化后才删除临时存档。
 
 ```sh
 loom start    # 启动服务；已经在跑时直接报出它的端口和 pid，不重复启动
