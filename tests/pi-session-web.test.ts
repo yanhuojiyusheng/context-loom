@@ -1143,6 +1143,82 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   assert.match(view.el('content').text(), /New response excluded/);
 });
 
+test('token map follows new requests, chart selection, and updated request details', async () => {
+  const first = {
+    ...request,
+    request: { messages: [{ role: 'user', content: 'First input' }] },
+    tokens: { units: { 'messages[0].content': 12 }, estimated: 12, scale: 1 },
+    response: { ...request.response, usage: { prompt_tokens: 12 } },
+  };
+  const second = {
+    ...first,
+    id: 'request-2',
+    createdAt: '2026-01-02T00:00:00Z',
+    request: { messages: [{ role: 'user', content: 'Second input' }] },
+    tokens: { units: { 'messages[0].content': 21 }, estimated: 21, scale: 1 },
+    response: { ...request.response, usage: { prompt_tokens: 21 } },
+  };
+  const responses: Record<string, unknown> = {
+    '/api/requests/request-1': first,
+    '/api/requests/request-2': second,
+  };
+  const view = await page('?session=session', [first], undefined, [], responses);
+  assert.match(view.el('token-map').text(), /First input/);
+  view.setRecords([second, first]);
+  await view.poll();
+  assert.match(view.el('token-map').text(), /Second input/);
+  assert.match(view.el('token-map').text(), /≈21 token/);
+
+  const pending = Promise.withResolvers<Response>();
+  responses['/api/requests/request-1'] = pending.promise;
+  const chart = view.el('context-chart').children.find((item) => item.tagName === 'svg');
+  const point = chart?.children.find((item) => item.dataset.id === first.id);
+  assert(point);
+  point.listeners.click?.();
+  assert.doesNotMatch(view.el('token-map').text(), /Second input/);
+  assert.match(view.el('token-map').text(), /正在加载/);
+  pending.resolve(Response.json(first));
+  await tick();
+  assert.match(view.el('token-map').text(), /First input/);
+  assert.match(view.el('token-map').text(), /≈12 token/);
+
+  view.el('raw').listeners.click?.();
+  assert.match(view.el('token-map').text(), /First input/);
+  const updated = {
+    ...first,
+    state: 'complete',
+    tokens: { units: { 'messages[0].content': 35 }, estimated: 35, scale: 1 },
+    response: { ...request.response, usage: { prompt_tokens: 35 } },
+  };
+  responses['/api/requests/request-1'] = updated;
+  view.setRecords([second, updated]);
+  await view.poll();
+  assert.match(view.el('token-map').text(), /≈35 token/);
+  view.setRecords([]);
+  await view.poll();
+  assert.equal(view.el('token-map').children.length, 0);
+});
+
+test('token map follows the visible history projection when there are no captured requests', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: { messages: [{ role: 'user', content: 'History input' }], diagnostics: [] },
+    tokens: { units: { 'messages[0].content': 25 }, estimated: 25, scale: 1 },
+  });
+  await view.poll();
+  assert.match(view.el('token-map').text(), /History input/);
+  assert.match(view.el('token-map').text(), /≈25 token/);
+  view.setProjection({
+    ...detail,
+    projection: { messages: [{ role: 'user', content: 'Revised history' }], diagnostics: [] },
+    tokens: { units: { 'messages[0].content': 45 }, estimated: 45, scale: 1 },
+  });
+  await view.poll();
+  assert.match(view.el('token-map').text(), /Revised history/);
+  assert.match(view.el('token-map').text(), /≈45 token/);
+});
+
 test('token map uses current context estimates without borrowing a request usage total', async () => {
   const view = await page('?session=session');
   view.setPiCurrent({
@@ -1165,6 +1241,23 @@ test('token map uses current context estimates without borrowing a request usage
   assert.equal(Number(tiles[0]?.dataset.tokens), 150);
   assert.match(view.el('token-map').text(), /Current question/);
   assert.doesNotMatch(view.el('token-map').text(), /剩余容量|未归因用量/);
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'map-current-updated',
+    tokens: { units: { 'messages[0].content': 125 }, estimated: 125, scale: 2 },
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      contextFormat: 'request',
+      messages: [{ role: 'user', content: 'Updated current question' }],
+      tools: [],
+    },
+  });
+  await view.poll();
+  assert.match(view.el('token-map').text(), /Updated current question/);
+  assert.match(view.el('token-map').text(), /≈250 token/);
+  view.setPiCurrent({ state: 'offline', instances: [] });
+  await view.poll();
+  assert.equal(view.el('token-map').children.length, 0);
 });
 
 test('token map does not invent weights when token estimates are unavailable', async () => {

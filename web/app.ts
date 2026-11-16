@@ -2059,6 +2059,7 @@ function drawPiCurrent(result: PiCurrentView): void {
   }
   const snapshot = result.state === 'ready' ? piCurrentSnapshot : undefined;
   if (!snapshot) {
+    el('token-map').replaceChildren();
     const reason =
       result.state === 'offline'
         ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
@@ -3653,6 +3654,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       showError(error, 'detail');
       if (detail?.id !== id) {
         el('meta').textContent = '';
+        el('token-map').replaceChildren();
         el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
       }
     }
@@ -3663,6 +3665,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 // 摘要里已有时间、模型和用量：先显示这些，完整上下文到达后再替换。
 function renderPending(id: string) {
   appendGeneration++;
+  el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty'));
   const summary = records.find((item) => item.id === id);
   el('meta').textContent = summary
     ? `${new Date(summary.createdAt).toLocaleString()} · ${summary.model ?? summary.responseModel ?? '未知模型'}`
@@ -4187,7 +4190,10 @@ async function renderPiHistory() {
   if (mode === 'pi-current') return;
   const content = el('content');
   const source = currentPiSource();
-  if (sessionId === null || !source || source.hidden) return;
+  if (sessionId === null || !source || source.hidden) {
+    if (historyViewLeaf || !detail) el('token-map').replaceChildren();
+    return;
+  }
   const revision = piSourceRevision(source);
   // 冲突状态来自同 sessionId 的来源数量，不在 source 自身字段里，也要进入指纹。
   const peers = piSources.filter((item) => item.sessionId === source.sessionId).length;
@@ -4230,6 +4236,7 @@ async function renderPiHistory() {
       parts.push(back);
     }
     appendGeneration++;
+    el('token-map').replaceChildren();
     content.replaceChildren(...parts);
     return;
   }
@@ -4240,6 +4247,8 @@ async function renderPiHistory() {
   const firstRender = piDetailKey === '';
   const version = ++piDetailSequence;
   piDetailKey = key;
+  if (firstRender && (historyViewLeaf || detail === null))
+    el('token-map').replaceChildren(node('p', '正在加载历史上下文的 Token 分布…', 'empty'));
   if (detail === null && currentRecords().length === 0 && firstRender) {
     content.replaceChildren(node('p', '正在加载历史上下文…', 'empty'));
     void api<{
@@ -4280,6 +4289,7 @@ async function renderPiHistory() {
     piDetailKey = '';
     piChart = undefined;
     renderChart();
+    if (historyViewLeaf || detail === null) el('token-map').replaceChildren();
     if (detail !== null || currentRecords().length) return null;
     content.replaceChildren(
       node(
@@ -5221,6 +5231,7 @@ function renderList() {
       if (source && !source.hidden) {
         void renderPiHistory();
       } else {
+        el('token-map').replaceChildren();
         el('content').replaceChildren(
           node(
             'div',
@@ -5441,6 +5452,7 @@ el('raw').addEventListener('click', () => {
   }
   piDetailSequence++;
   el('meta').textContent = '';
+  el('token-map').replaceChildren();
   el('content').replaceChildren(node('p', '此会话没有可查看的代理请求记录。', 'empty'));
 });
 el('pi-current').addEventListener('click', () => {
@@ -5459,7 +5471,10 @@ el('pi-current').addEventListener('click', () => {
   el('meta').textContent = '';
   el('pi-context-bar').hidden = true;
   if (piCurrentView) showPiCurrent(piCurrentView);
-  else el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
+  else {
+    el('token-map').replaceChildren(node('p', '正在加载 Pi 当前上下文的 Token 分布…', 'empty'));
+    el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
+  }
   void renderPiCurrent();
 });
 deleteButton.addEventListener('click', async () => {
