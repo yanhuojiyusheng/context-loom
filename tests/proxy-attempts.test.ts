@@ -67,16 +67,24 @@ async function fixture(
   }
 }
 
-async function records(storage: AsyncStorage, count: number) {
+async function records(storage: AsyncStorage, count: number, expectedId?: string) {
   let rows = await storage.list();
   for (
     let n = 0;
-    n < 200 && (rows.length < count || rows.some((row) => row.status === 'in_progress'));
+    n < 200 &&
+    (rows.length < count ||
+      rows.some((row) => row.status === 'in_progress') ||
+      (expectedId !== undefined && !rows.some((row) => row.id === expectedId)));
     n++
   ) {
     await new Promise((resolve) => setTimeout(resolve, 5));
     rows = await storage.list();
   }
+  if (expectedId !== undefined)
+    assert.ok(
+      rows.some((row) => row.id === expectedId),
+      'the expected capture must be persisted',
+    );
   return rows;
 }
 
@@ -206,7 +214,9 @@ test('an interrupted attempt cannot ACK a later reply and replay racing the retr
       body: JSON.stringify(request),
     });
     await second.text();
-    const rows = await records(storage, 2);
+    const captureId = second.headers.get('x-loom-record-id');
+    assert.ok(captureId);
+    const rows = await records(storage, 2, captureId);
     assert.equal(rows.length, 2);
     assert.equal(await storage.get(id), undefined, 'only the confirmed archive copy is merged');
     assert.equal(rows.find((row) => row.id === interrupted[0]?.id)?.status, interrupted[0]?.status);
