@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 function localAddress(value: string): URL {
@@ -61,11 +63,11 @@ export interface ServiceOptions {
   dataDir: string;
   cliPath?: string;
 }
-async function probe(baseUrl: string): Promise<ServiceInfo | null> {
+async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null> {
   let response: Response;
   try {
     response = await fetch(`${baseUrl}/api/status`, {
-      signal: AbortSignal.timeout(700),
+      signal: AbortSignal.timeout(timeout),
       redirect: 'error',
       headers: { 'x-loom-probe': '1' },
     });
@@ -100,67 +102,90 @@ function probeOptions(baseUrl: string) {
 export async function findService(baseUrl: string): Promise<ServiceInfo | null> {
   return probe(probeOptions(baseUrl));
 }
+async function listening(address: URL): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: address.hostname, port: Number(address.port || 80) });
+    const finish = (value: boolean) => {
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(200);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(true)); // Unknown is not evidence that the port is free.
+  });
+}
 export async function ensureService(
   options: { baseUrl: string; cliPath: string; dataDir?: string } = serviceOptions(),
 ): Promise<ServiceInfo> {
   const address = localAddress(options.baseUrl);
-  const existing = await probe(address.origin);
-  if (existing) {
-    if (options.dataDir && resolve(existing.dataDir) !== resolve(options.dataDir))
-      throw new Error('Loom is already running with a different data directory');
-    return existing;
-  }
-  await access(options.cliPath);
   const dataDir = options.dataDir ?? serviceOptions().dataDir;
-  await mkdir(dataDir, { recursive: true });
+  const checkDirectory = (info: ServiceInfo) => {
+    if (options.dataDir && resolve(info.dataDir) !== resolve(dataDir))
+      throw new Error('Loom is already running with a different data directory');
+    return info;
+  };
+  const existing = await probe(address.origin);
+  if (existing) return checkDirectory(existing);
   const logPath = join(dataDir, 'service.log');
-  const log = await open(logPath, 'a');
-  const logStart = (await log.stat()).size;
+  let startup: { pid: number; logStart: number } | undefined;
   let spawnError: Error | undefined;
-  try {
-    const child = spawn(process.execPath, [options.cliPath, 'serve'], {
-      detached: true,
-      windowsHide: true,
-      stdio: ['ignore', log.fd, log.fd],
-      env: {
-        ...process.env,
-        LOOM_URL: address.origin,
-        LOOM_PORT: address.port || '80',
-        LOOM_DATA_DIR: dataDir,
-      },
-      cwd: projectRoot,
-    });
-    child.on('error', (error) => {
-      spawnError = error;
-    });
-    child.unref();
-  } finally {
-    await log.close();
-  }
-  // Concurrent pi launches may spawn contenders; only the process that binds the port wins.
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
-    const info = await probe(options.baseUrl);
-    if (info) {
-      if (resolve(info.dataDir) !== resolve(dataDir))
-        throw new Error('Loom is already running with a different data directory');
-      return info;
+    // A bound listener can be slow or still opening storage. Give it time without spawning.
+    const info = await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
+    if (info) return checkDirectory(info);
+    if (!startup && !(await listening(address))) {
+      await mkdir(dataDir, { recursive: true });
+      startup = await coordinateServiceStart(dataDir, address.origin, async () => {
+        await access(options.cliPath);
+        const log = await open(logPath, 'a');
+        try {
+          const logStart = (await log.stat()).size;
+          const child = spawn(process.execPath, [options.cliPath, 'serve'], {
+            detached: true,
+            windowsHide: true,
+            stdio: ['ignore', log.fd, log.fd],
+            env: {
+              ...process.env,
+              LOOM_URL: address.origin,
+              LOOM_PORT: address.port || '80',
+              LOOM_DATA_DIR: dataDir,
+            },
+            cwd: projectRoot,
+          });
+          child.on('error', (error) => {
+            spawnError = error;
+          });
+          child.unref();
+          if (!child.pid) throw new Error('Unable to launch Loom process');
+          return { pid: child.pid, logStart };
+        } finally {
+          await log.close();
+        }
+      });
     }
+    if (startup && !alive(startup.pid)) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   let diagnostic = '';
-  const output = await open(logPath, 'r');
-  try {
-    const size = (await output.stat()).size;
-    const position = Math.max(logStart, size - 8192);
-    const buffer = Buffer.alloc(Math.max(0, size - position));
-    const { bytesRead } = await output.read(buffer, 0, buffer.length, position);
-    diagnostic = buffer.subarray(0, bytesRead).toString('utf8').trim();
-  } finally {
-    await output.close();
+  if (startup) {
+    const output = await open(logPath, 'r').catch(() => undefined);
+    if (output)
+      try {
+        const size = (await output.stat()).size;
+        const position = Math.max(startup.logStart, size - 8192);
+        const buffer = Buffer.alloc(Math.max(0, size - position));
+        const { bytesRead } = await output.read(buffer, 0, buffer.length, position);
+        diagnostic = buffer.subarray(0, bytesRead).toString('utf8').trim();
+      } finally {
+        await output.close();
+      }
   }
-  throw new Error(`Loom did not start; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`);
+  throw new Error(
+    `Loom did not become ready; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`,
+  );
 }
 /**
  * Ask a service to stop over HTTP. This is the only portable option on Windows, where
@@ -247,6 +272,7 @@ export async function stopService(
         throw new Error('Loom stopped without confirming graceful shutdown; records may be lost');
       }
       if (result !== 'ok') throw new Error(`Loom shutdown failed: ${result}`);
+      releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
       return existing;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));

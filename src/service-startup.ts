@@ -1,0 +1,83 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+interface Launch {
+  pid: number;
+  logStart: number;
+}
+
+function processStart(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch {
+    return undefined;
+  }
+}
+
+function sameProcess(pid: number, start: string | null): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
+  }
+  const current = processStart(pid);
+  return !start || !current || start === current;
+}
+
+/** An intentional, confirmed stop must not retain a failed-start cooldown for that child. */
+export function releaseServiceStart(dataDir: string, baseUrl: string, pid: number): void {
+  const path = join(dataDir, '.service-start.sqlite');
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 200');
+    db.prepare('UPDATE starts SET started_at = 0 WHERE base_url = ? AND pid = ?').run(baseUrl, pid);
+  } finally {
+    db.close();
+  }
+}
+
+/** Short process-shared critical section; the recorded child also protects slow pre-bind startup. */
+export async function coordinateServiceStart(
+  dataDir: string,
+  baseUrl: string,
+  launch: () => Promise<Launch>,
+): Promise<Launch | undefined> {
+  const db = new DatabaseSync(join(dataDir, '.service-start.sqlite'));
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS starts (
+        base_url TEXT PRIMARY KEY, pid INTEGER NOT NULL, process_start TEXT,
+        started_at INTEGER NOT NULL, log_start INTEGER NOT NULL
+      );
+      BEGIN EXCLUSIVE;
+    `);
+    const previous = db.prepare('SELECT * FROM starts WHERE base_url = ?').get(baseUrl);
+    if (
+      previous &&
+      (sameProcess(Number(previous.pid), previous.process_start as string | null) ||
+        Date.now() - Number(previous.started_at) < 4000)
+    ) {
+      db.exec('COMMIT');
+      return { pid: Number(previous.pid), logStart: Number(previous.log_start) };
+    }
+    const child = await launch();
+    db.prepare('INSERT OR REPLACE INTO starts VALUES (?, ?, ?, ?, ?)').run(
+      baseUrl,
+      child.pid,
+      processStart(child.pid) ?? null,
+      Date.now(),
+      child.logStart,
+    );
+    db.exec('COMMIT');
+    return child;
+  } catch (error) {
+    // Another launcher owns the short transaction; the caller probes again instead of blocking SQLite.
+    if ([5, 6].includes(Number((error as { errcode?: number }).errcode))) return undefined;
+    throw error;
+  } finally {
+    db.close();
+  }
+}

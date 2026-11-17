@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
 import { ensureService, serviceOptions } from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
+import { installPiProxyTransport } from './pi-transport.ts';
 
 export interface PiExtensionModel {
   id?: string;
@@ -127,6 +128,19 @@ export function createPiProxyExtension(
   let attempt: PiReplayRecord | undefined;
   const journaled = new Set<string>();
   const current = new PiCurrentReporter(pi, loomUrl());
+  let bypassed: string | undefined;
+  const stopTransport = installPiProxyTransport({
+    baseUrl: loomUrl(),
+    owns: (id) => id !== '' && id === attempt?.id,
+    ready: () => ready,
+    bypass: () => {
+      ready = false;
+      current.stop();
+      if (bypassed === attempt?.id) return;
+      bypassed = attempt?.id;
+      console.error('[context-loom] 本次请求已直连原始上游，未经过 Loom，记录可能缺失。');
+    },
+  });
   const setReady = (value: boolean, ctx: PiExtensionContext) => {
     if (ready === value) return;
     ready = value;
@@ -135,6 +149,7 @@ export function createPiProxyExtension(
   };
   pi.on('session_shutdown', async (_event, ctx) => {
     setReady(false, ctx);
+    stopTransport();
     if (replayTimer) clearInterval(replayTimer);
     replayAbort.abort();
     const stopped = journal?.stop().catch(reportJournalError);
@@ -276,7 +291,12 @@ export function createPiProxyExtension(
         `[context-loom] Local service is unavailable: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (!ready && !routedProviders.has(ctx.model?.provider ?? '')) return;
+    if (ctx.model?.baseUrl.startsWith(`${loomUrl()}/proxy/`))
+      routedProviders.add(ctx.model.provider);
+    if (!ready && !routedProviders.has(ctx.model?.provider ?? '')) {
+      console.error('[context-loom] 本次请求使用原始上游地址，未经过 Loom，记录可能缺失。');
+      return;
+    }
     const headers = (event as { headers: Record<string, string | null> }).headers;
     headers['x-loom-session'] = ctx.sessionManager.getSessionId();
     headers['x-loom-request-id'] = attempt.id;
