@@ -185,7 +185,7 @@ test('old cached reminder titles are invalidated and resolved from the original 
         "UPDATE home_session_rows SET summary=json_set(summary,'$.firstUser','This is an efficiency nudge to compress early','$.titleResolved',json('true'))",
       );
       db.exec(
-        "UPDATE home_cache_state SET version=replace(version,'session-title-v2','session-title-v1')",
+        "UPDATE home_cache_state SET version=replace(version,'session-title-v3','session-title-v2')",
       );
     } finally {
       db.close();
@@ -197,6 +197,51 @@ test('old cached reminder titles are invalidated and resolved from the original 
     drain(store);
     assert.equal(store.homeSummaryPage(0, 1).rows[0]?.firstUser, title);
     assert.deepEqual(store.get('original'), saved, 'repair must not modify original records');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('old cached subagent notices are repaired without changing the original records', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-home-notice-title-'));
+  const path = join(dir, 'loom.sqlite');
+  let store = new Storage(path);
+  try {
+    const notice = '<pi_subagents_notice type="subagent_control_notice" origin="…';
+    const title = '目前有很多失败错误你分析一下原因';
+    store.create({
+      id: 'original',
+      sessionId: 'session',
+      createdAt: '2026-01-01',
+      summary: { firstUser: notice },
+      request: {
+        messages: [
+          { role: 'user', content: notice },
+          { role: 'user', content: title },
+        ],
+      },
+    });
+    const saved = store.get('original');
+    drain(store);
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare(
+        "UPDATE home_session_rows SET summary=json_set(summary,'$.firstUser',?,'$.titleResolved',json('true'))",
+      ).run(notice);
+      db.exec(
+        "UPDATE home_cache_state SET version=replace(version,'session-title-v3','session-title-v2')",
+      );
+    } finally {
+      db.close();
+    }
+    store.close();
+    store = new Storage(path);
+    drain(store);
+    store.homeSummaryPage(0, 1);
+    drain(store);
+    assert.equal(store.homeSummaryPage(0, 1).rows[0]?.firstUser, title);
+    assert.deepEqual(store.get('original'), saved);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

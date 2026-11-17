@@ -82,6 +82,28 @@ test('session titles skip injected compression reminders in user messages', () =
   }
 });
 
+test('session titles skip subagent notifications, including truncated cached previews', () => {
+  const title = '目前有很多失败错误你分析一下原因';
+  const notices = [
+    '<pi_subagents_notice type="subagent_control_notice" origin="automated message from the pi-subagents extension, not typed by the user">Control event</pi_subagents_notice>',
+    '<acp type="text">m1</acp>\n<pi_subagents_notice type="subagent-notify" origin="automated message from the pi-subagents extension, not typed by the user">Background task completed.</pi_subagents_notice>',
+    '<pi_subagents_notice type="subagent_control_notice" origin="…',
+    '<pi_subagents_notice>Short event</pi_subagents_notice>',
+  ];
+  for (const notice of notices) {
+    assert.equal(firstUserText([{ role: 'user', content: notice }]), null);
+    assert.equal(
+      firstUserText([
+        { role: 'user', content: notice },
+        { role: 'user', content: [{ type: 'input_text', text: title }] },
+      ]),
+      title,
+    );
+  }
+  const question = '为什么 <pi_subagents_notice> 会变成标题？';
+  assert.equal(firstUserText([{ role: 'user', content: question }]), question);
+});
+
 test('session titles keep the first user text without leading markup', () => {
   assert.equal(
     firstUserText([

@@ -22,7 +22,7 @@ export interface HomeSessionRow {
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
 }
-const version = `home-index-v1:${costCacheVersion}:session-title-v2`;
+const version = `home-index-v1:${costCacheVersion}:session-title-v3`;
 const fields = {
   updated: 'updated',
   requests: 'requests',

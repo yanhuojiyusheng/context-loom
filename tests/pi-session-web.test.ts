@@ -779,6 +779,33 @@ test('session titles recover from cached compression reminders', async () => {
   }
 });
 
+test('cached subagent notices do not become session titles in the page or home list', async () => {
+  const title = '目前有很多失败错误你分析一下原因';
+  const notice = '<pi_subagents_notice type="subagent_control_notice" origin="…';
+  const summary = { ...request, firstUser: notice };
+  const opened = await page('?session=session', [summary], undefined, [], {
+    '/api/requests/request-1': {
+      ...request,
+      request: {
+        messages: [
+          { role: 'user', content: notice },
+          { role: 'user', content: title },
+        ],
+      },
+    },
+  });
+  assert.equal(opened.el('session-title').textContent, title);
+  const home = await page('', [summary], undefined, []);
+  assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+  const named = await page(
+    '?session=session',
+    [{ ...summary, sessionName: '手动指定的标题' }],
+    undefined,
+    [],
+  );
+  assert.equal(named.el('session-title').textContent, '手动指定的标题');
+});
+
 test('goal-driven sessions use the explicit objective only when real questions are unavailable', async () => {
   const summary = { ...request, firstUser: '<pi_goal_continuation goal_id="goal"/>' };
   const objective = '完成《口袋侦探》原始游戏逻辑向 arm64-v8a 的完整原生移植';
