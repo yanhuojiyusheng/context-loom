@@ -264,3 +264,65 @@ test('streamed detail sends original context before waiting for token estimates'
     }
   });
 });
+
+test('history churn keeps the previous overview usable and retries with bounded backoff', async () => {
+  await fixture(async (storage, base) => {
+    await add(storage, 'a', 1);
+    const old = await storage.listSessionCostTotals();
+    await add(storage, 'a', 2);
+    const original = storage.listSessionCostTotals.bind(storage);
+    let calls = 0;
+    storage.listSessionCostTotals = async () => {
+      calls++;
+      if (calls <= 2)
+        throw Object.assign(new Error('history changed during this calculation'), {
+          name: 'SessionCostHistoryChangedError',
+        });
+      return original();
+    };
+    await fetch(`${base}/api/home/overview`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (let n = 0; n < 10; n++) {
+      const response = await fetch(`${base}/api/home/overview`);
+      assert.equal(response.status, 200);
+      const snapshot = await response.json();
+      assert.deepEqual(snapshot.totals, old);
+      assert.equal(snapshot.stale, true);
+      assert.equal(snapshot.error, null, 'history changes are pending work, not user errors');
+    }
+    assert.equal(calls, 1, 'page polling must not bypass the retry cooldown');
+    const direct = await fetch(`${base}/api/cost-totals`);
+    assert.equal(direct.status, 200);
+    assert.deepEqual(await direct.json(), old);
+    assert.equal(calls, 1, 'explicit reads also respect history-change backoff');
+    let snapshot: { totals?: { count: number }[]; stale: boolean; error: string | null };
+    const until = Date.now() + 6500;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      snapshot = await fetch(`${base}/api/home/overview`).then((res) => res.json());
+    } while ((snapshot.totals?.[0]?.count !== 2 || snapshot.stale) && Date.now() < until);
+    assert.equal(snapshot.totals?.[0]?.count, 2);
+    assert.equal(snapshot.error, null);
+    assert.equal(snapshot.stale, false);
+    assert.equal(calls, 3);
+    const status = await fetch(`${base}/api/status`).then((res) => res.json());
+    assert(!status.warnings.some((warning: string) => warning.includes('history changed')));
+  });
+});
+
+test('a real overview calculation failure preserves the snapshot and its error', async () => {
+  await fixture(async (storage, base) => {
+    await add(storage, 'a', 1);
+    const old = await storage.listSessionCostTotals();
+    storage.listSessionCostTotals = async () => {
+      throw new Error('synthetic unreadable cost data');
+    };
+    await fetch(`${base}/api/home/overview`);
+    const response = await fetch(`${base}/api/home/overview`);
+    assert.equal(response.status, 200);
+    const snapshot = await response.json();
+    assert.deepEqual(snapshot.totals, old);
+    assert.equal(snapshot.stale, true);
+    assert.match(snapshot.error, /synthetic unreadable cost data/);
+  });
+});

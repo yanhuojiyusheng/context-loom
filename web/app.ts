@@ -2951,7 +2951,7 @@ function renderOverview(
     section.append(
       node(
         'p',
-        `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString()}${homeCostStale ? ' · 正在后台更新' : ''}`,
+        `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString()}${homeCostStale ? ' · 待更新' : ''}`,
         'muted overview-hint',
       ),
     );
@@ -2959,7 +2959,9 @@ function renderOverview(
     section.append(
       node(
         'p',
-        homeCostError ? '显示上次汇总；更新失败，将继续重试。' : '显示上次汇总，正在更新。',
+        homeCostError
+          ? '显示上次汇总；更新失败，将继续重试。'
+          : '显示上次汇总，待更新，将在后台重算。',
         'muted overview-hint',
       ),
     );

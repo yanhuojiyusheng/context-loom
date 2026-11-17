@@ -216,7 +216,7 @@ test('shows the last overview while fresh totals are still loading', async () =>
     true,
     totals,
   );
-  assert.match(el('home-overview').text(), /显示上次汇总，正在更新/);
+  assert.match(el('home-overview').text(), /显示上次汇总，待更新/);
   assert.match(el('home-overview').text(), /123/);
 });
 

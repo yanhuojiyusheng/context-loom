@@ -881,6 +881,7 @@ test('compact homepage renders summaries and a dated saved overview without requ
   assert.match(app.el('sessions').text(), /actual-backend/);
   assert.match(app.el('home-overview').text(), /快照时间/);
   assert.match(app.el('home-overview').text(), /4\.2000/);
+  assert.match(app.el('home-overview').text(), /待更新/);
   assert.ok(!app.calls.some((call) => call.path === '/api/cost-totals'));
   assert.ok(!app.calls.some((call) => call.path === '/api/requests'));
 });

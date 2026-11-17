@@ -6,7 +6,12 @@ import type {
   Storage,
   StorageMaintenance,
 } from './storage.ts';
-import { StorageDeadlineError, type StorageErrorInfo, storageError } from './storage-errors.ts';
+import {
+  SessionCostHistoryChangedError,
+  StorageDeadlineError,
+  type StorageErrorInfo,
+  storageError,
+} from './storage-errors.ts';
 
 export type StoragePriority = 'live' | 'interactive' | 'background';
 type Job = {
@@ -415,7 +420,7 @@ export class AsyncStorage {
         await this.call('cancelTotalsBatch', [token]);
       }
     }
-    throw new Error('Session history changed during cost calculation; please retry');
+    throw new SessionCostHistoryChangedError();
   }
   capturedPiSessions(): Promise<ReturnType<Storage['capturedPiSessions']>> {
     return this.call('capturedPiSessions', []);

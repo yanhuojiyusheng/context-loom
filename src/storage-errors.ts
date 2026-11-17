@@ -91,3 +91,15 @@ export class PiRevisionMismatchError extends Error {
 export function isPiRevisionMismatch(error: unknown): boolean {
   return (error as Error | undefined)?.name === 'PiRevisionMismatchError';
 }
+
+/** A bounded calculation was invalidated by sync; keep the previous snapshot and retry later. */
+export class SessionCostHistoryChangedError extends Error {
+  constructor() {
+    super('Session history changed during cost calculation; background refresh is pending');
+    this.name = 'SessionCostHistoryChangedError';
+  }
+}
+
+export function isSessionCostHistoryChanged(error: unknown): boolean {
+  return (error as Error | undefined)?.name === 'SessionCostHistoryChangedError';
+}

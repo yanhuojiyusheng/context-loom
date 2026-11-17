@@ -49,6 +49,7 @@ import type { HomeSessionSort, HomeSortDirection, PiEntryRow } from './storage.t
 import {
   isPiEntryBodyMissingError,
   isPiRevisionMismatch,
+  isSessionCostHistoryChanged,
   PiRevisionMismatchError,
 } from './storage-errors.ts';
 import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
@@ -203,7 +204,9 @@ export function createLoomServer({
   let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
   let homeCachePending: Promise<void> | undefined;
   let overviewTimer: ReturnType<typeof setTimeout> | undefined;
-  let overviewAttemptedAt = 0;
+  let overviewNextAt = 0;
+  let overviewRetryMs = 1000;
+  let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
   let overviewReadPending:
@@ -240,35 +243,63 @@ export function createLoomServer({
         if (!homeStopped) homeCacheTimer = setTimeout(warmHomeCache, 250).unref();
       });
   };
+  const scheduleHomeOverview = (delay: number) => {
+    if (homeStopped) return;
+    if (overviewTimer) clearTimeout(overviewTimer);
+    overviewTimer = setTimeout(() => {
+      overviewTimer = undefined;
+      refreshHomeOverview();
+    }, delay).unref();
+  };
   const refreshHomeOverview = () => {
     if (homeStopped) return false;
-    if (!overviewTimer)
-      overviewTimer = setTimeout(() => {
-        overviewTimer = undefined;
-        refreshHomeOverview();
-      }, 30_000).unref();
     if (costTotalsPending) return true;
-    if (Date.now() - overviewAttemptedAt < 30_000) return false;
-    overviewAttemptedAt = Date.now();
+    const wait = overviewNextAt - Date.now();
+    if (wait > 0) {
+      if (!overviewTimer) scheduleHomeOverview(wait);
+      return false;
+    }
     costTotalsPending = storage
       .listSessionCostTotals()
       .then(async (totals) => {
         overviewSnapshot = await storage.homeOverviewSnapshot();
+        overviewError = null;
+        overviewRetryMs = 1000;
+        overviewHistoryChanged = false;
+        overviewNextAt = Date.now() + 30_000;
         return totals;
+      })
+      .catch((error) => {
+        if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
+        overviewHistoryChanged = isSessionCostHistoryChanged(error);
+        if (overviewHistoryChanged) {
+          overviewNextAt = Date.now() + overviewRetryMs;
+          overviewRetryMs = Math.min(30_000, overviewRetryMs * 2);
+        } else {
+          overviewError = errorReason(error);
+          overviewNextAt = Date.now() + 30_000;
+          warn(`首页汇总更新失败：${overviewError}`);
+        }
+        throw error;
       })
       .finally(() => {
         costTotalsPending = undefined;
+        scheduleHomeOverview(Math.max(0, overviewNextAt - Date.now()));
       });
-    void costTotalsPending.then(
-      () => {
-        overviewError = null;
-      },
-      (error) => {
-        overviewError = errorReason(error);
-        warn(`首页汇总更新失败：${overviewError}`);
-      },
-    );
+    void costTotalsPending.catch(() => {});
     return true;
+  };
+  const readCostTotals = async (force = false) => {
+    // Explicit legacy reads can retry a real error or refresh changed inputs, but
+    // must not let polling bypass the backoff for concurrent history changes.
+    if (force && !costTotalsPending && !overviewHistoryChanged) overviewNextAt = 0;
+    refreshHomeOverview();
+    try {
+      if (costTotalsPending) return await costTotalsPending;
+    } catch (error) {
+      if (!isSessionCostHistoryChanged(error)) throw error;
+    }
+    return storage.lastSessionCostTotals();
   };
   let buildWarning = false;
   let storageError: string | null = null;
@@ -767,12 +798,7 @@ export function createLoomServer({
         }
         // 费用排序需要全库汇总；已有首页总览时直接复用，避免每个分页都等待。
         if (sort === 'cost' && !(await storage.lastSessionCostTotals())) {
-          if (!costTotalsPending) {
-            costTotalsPending = storage.listSessionCostTotals().finally(() => {
-              costTotalsPending = undefined;
-            });
-          }
-          await costTotalsPending;
+          await readCostTotals();
         }
         const result = await storage.homeSessionPage(page, limit, sort, direction);
         // 一页里的来源一次查完，逐行查询会让 20 行的页面等 20 次数据库往返。
@@ -1145,12 +1171,8 @@ export function createLoomServer({
         return;
       }
       if (req.method === 'GET' && path === '/api/cost-totals') {
-        if (!costTotalsPending) {
-          costTotalsPending = storage.listSessionCostTotals().finally(() => {
-            costTotalsPending = undefined;
-          });
-        }
-        json(res, 200, await costTotalsPending);
+        const totals = await readCostTotals(true);
+        json(res, totals === null ? 202 : 200, totals);
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
