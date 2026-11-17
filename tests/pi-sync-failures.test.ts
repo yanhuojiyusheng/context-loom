@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { PiSync } from '../src/pi-sync.ts';
+
+const session = (id: string) =>
+  `${JSON.stringify({ type: 'session', version: 3, id })}\n${JSON.stringify({ type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'hello' } })}\n`;
+
+test('sync failures retain parser evidence across restart and unrelated targeted retries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-failures-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const first = join(root, 'first.jsonl');
+  const second = join(root, 'second.jsonl');
+  await writeFile(first, '{not json}\n');
+  await writeFile(second, '{"type":"session"}\n');
+  const database = join(dir, 'store.sqlite');
+  let storage = new AsyncStorage(database);
+  let sync = new PiSync(storage, { roots: [root] });
+  let release = () => {};
+  try {
+    await sync.scan();
+    const initial = await storage.getPiSyncState();
+    assert.equal(initial?.failed, 2);
+    const firstFailure = initial?.failures?.find((item) => item.path === first);
+    const secondFailure = initial?.failures?.find((item) => item.path === second);
+    assert.match(firstFailure?.error ?? '', /invalid-json.*line 1/i);
+    assert.match(secondFailure?.error ?? '', /invalid-header.*line 1/i);
+    assert(firstFailure?.failedAt);
+    assert(firstFailure.lastAttemptAt);
+    await sync.stop();
+    await storage.close();
+    storage = new AsyncStorage(database);
+    sync = new PiSync(storage, { roots: [root] });
+    assert.deepEqual((await storage.getPiSyncState())?.failures, initial?.failures);
+    await writeFile(first, session('first'));
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    release = gate.resolve;
+    const original = storage.putPiSource.bind(storage);
+    storage.putPiSource = async (source) => {
+      if (source.path === first) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return original(source);
+    };
+    const retry = sync.scan('failed', { root, path: first });
+    await entered.promise;
+    const running = await storage.getPiSyncState();
+    assert.equal(running?.failed, 2, 'starting a scan must not erase the previous failures');
+    assert.equal(running?.failures?.find((item) => item.path === first)?.status, 'retrying');
+    const untouched = running?.failures?.find((item) => item.path === second);
+    assert.equal(untouched?.status, 'pending');
+    assert.equal(untouched?.error, secondFailure?.error);
+    release();
+    await retry;
+    const after = await storage.getPiSyncState();
+    assert.equal(after?.failed, 1);
+    assert.equal(after?.failures?.[0]?.path, second);
+    assert.equal(after?.failures?.[0]?.status, 'pending');
+    assert.equal(after?.failures?.[0]?.failedAt, secondFailure?.failedAt);
+    assert.equal(after?.failures?.[0]?.lastAttemptAt, secondFailure?.lastAttemptAt);
+    await writeFile(second, session('second'));
+    await sync.scan('failed', { root, path: second });
+    const repaired = await storage.getPiSyncState();
+    assert.equal(repaired?.failed, 0);
+    assert.equal(repaired?.error, null);
+    assert.equal(repaired?.phase, 'idle');
+    assert.deepEqual((await storage.listPiSourceRefs()).map((source) => source.sessionId).sort(), [
+      'first',
+      'second',
+    ]);
+  } finally {
+    release();
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable sync root retains its filesystem cause until that root recovers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-unreadable-'));
+  const root = join(dir, 'sessions');
+  await writeFile(root, 'not a directory');
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  try {
+    await sync.scan();
+    const failure = (await storage.getPiSyncState())?.failures?.[0];
+    assert.equal(failure?.root, root);
+    assert.match(failure?.error ?? '', /ENOTDIR/);
+    assert.match(failure?.error ?? '', /sessions/);
+    await rm(root);
+    await mkdir(root);
+    await writeFile(join(root, 'ok.jsonl'), session('ok'));
+    await sync.scan('failed', { root });
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync import failures keep their storage cause and recover on source retry', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-import-failure-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const path = join(root, 'ok.jsonl');
+  await writeFile(path, session('ok'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  const original = storage.activatePiGeneration.bind(storage);
+  try {
+    storage.activatePiGeneration = async () => {
+      throw new Error('isolated storage activation failure');
+    };
+    await sync.scan();
+    const failure = (await storage.getPiSyncState())?.failures?.[0];
+    assert.equal(failure?.path, path);
+    assert.match(failure?.error ?? '', /isolated storage activation failure/);
+    storage.activatePiGeneration = original;
+    await sync.scan('failed', { root, path });
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+    assert.equal((await storage.listPiSourceRefs())[0]?.sessionId, 'ok');
+  } finally {
+    storage.activatePiGeneration = original;
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

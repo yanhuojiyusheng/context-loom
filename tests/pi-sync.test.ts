@@ -1165,6 +1165,9 @@ test('retries hidden activity after an unrelated source makes discovery incomple
     await rm(bad);
     await sync.scan();
     assert.equal((await store.listHiddenPiSessions()).length, 0);
+    // Retained diagnostics for an absent file must not invalidate this scan's proof.
+    assert.equal((await store.getPiSyncState())?.failures?.[0]?.path, bad);
+    assert.equal((await store.getPiSyncState())?.failures?.[0]?.status, 'pending');
   } finally {
     await sync.stop();
     await store.close();

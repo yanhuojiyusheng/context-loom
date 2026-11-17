@@ -183,7 +183,20 @@ async function page(
     return item;
   };
   let sessions = initialSessions;
-  let sync = { phase: 'idle', completed: 1, failed: 0, error: null as string | null };
+  let sync: {
+    phase: string;
+    completed: number;
+    failed: number;
+    error: string | null;
+    failures?: {
+      root: string;
+      path?: string;
+      error?: string;
+      status?: string;
+      failedAt?: string;
+      lastAttemptAt?: string;
+    }[];
+  } = { phase: 'idle', completed: 1, failed: 0, error: null };
   let syncPostFails = false;
   let syncPostPending: Promise<Response> | undefined;
   let projection = detail;
@@ -4988,6 +5001,63 @@ test('manual sync sends all mode and reports failures until resolved', async () 
   assert.equal(view.el('pi-sync-error').hidden, false);
   view.setSync({ phase: 'idle', completed: 2, failed: 0, error: null });
   await view.poll();
+  assert.equal(view.el('pi-sync-error').hidden, true);
+});
+
+test('sync failure evidence stays visible and a source button sends a targeted retry', async () => {
+  const view = await page();
+  const failure = {
+    root: '/isolated/sessions',
+    path: '/isolated/sessions/broken.jsonl',
+    error: 'invalid-json at line 7: <script>not executable</script>',
+    status: 'failed',
+    failedAt: '2026-11-17T00:00:00.000Z',
+    lastAttemptAt: '2026-11-17T00:01:00.000Z',
+  };
+  view.setSync({
+    phase: 'failed',
+    completed: 2,
+    failed: 1,
+    error: 'One or more sources could not be synced',
+    failures: [failure],
+  });
+  await view.poll();
+  const panel = view.el('pi-sync-failures');
+  assert.match(panel.text(), /broken\.jsonl/);
+  assert.match(panel.text(), /invalid-json at line 7/);
+  assert.match(panel.text(), /isolated\/sessions/);
+  assert(!descendants([panel]).some((element) => element.tagName === 'script'));
+  const retry = descendants([panel]).find(
+    (element) => element.tagName === 'button' && /重试此来源/.test(element.text()),
+  );
+  assert(retry?.listeners.click);
+  retry.listeners.click();
+  await tick();
+  const call = view.calls
+    .filter((item) => item.path === '/api/pi/sync' && item.method === 'POST')
+    .at(-1);
+  assert.deepEqual(JSON.parse(call?.body ?? '{}'), {
+    mode: 'failed',
+    root: failure.root,
+    path: failure.path,
+  });
+  view.setSync({
+    phase: 'importing',
+    completed: 0,
+    failed: 1,
+    error: 'One or more sources could not be synced',
+    failures: [{ ...failure, status: 'pending' }],
+  });
+  await view.poll();
+  assert.match(panel.text(), /待重试/);
+  assert.match(panel.text(), /invalid-json at line 7/);
+  const busy = descendants([panel]).find(
+    (element) => element.tagName === 'button' && /重试此来源/.test(element.text()),
+  );
+  assert.equal(busy?.disabled, true);
+  view.setSync({ phase: 'idle', completed: 1, failed: 0, error: null, failures: [] });
+  await view.poll();
+  assert.doesNotMatch(panel.text(), /broken\.jsonl/);
   assert.equal(view.el('pi-sync-error').hidden, true);
 });
 

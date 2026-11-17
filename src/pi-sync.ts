@@ -242,7 +242,14 @@ async function snapshot(
       }
       parser.drain();
     }
-    if (parser.finish().diagnostics.length) throw new Error('Invalid session');
+    const diagnostics = parser.finish().diagnostics;
+    if (diagnostics.length)
+      throw new Error(
+        `Invalid session: ${diagnostics
+          .slice(0, 5)
+          .map((item) => `${item.code}${item.line ? ` at line ${item.line}` : ''}: ${item.message}`)
+          .join('; ')}`,
+      );
     // One verification pass detects a same-size rewrite that stat cannot see. Everything
     // else reuses the digest of the bytes already read, so a scan is not a 4-pass read.
     const whole = digestOf(readHash);
@@ -339,8 +346,8 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
       port.postMessage(result);
       port.close();
     },
-    () => {
-      port.postMessage({ error: 'Unable to scan sync root' });
+    (error) => {
+      port.postMessage({ error: error instanceof Error ? error.message : String(error) });
       port.close();
     },
   );
@@ -578,17 +585,19 @@ export class PiSync {
     }, this.options.intervalMs ?? defaultSyncInterval);
     this.timer.unref();
   }
-  scan(mode: 'all' | 'failed' = 'all'): Promise<void> {
+  scan(mode: 'all' | 'failed' = 'all', target?: { root: string; path?: string }): Promise<void> {
     if (this.running) {
-      if (!this.activeOnly) return this.running;
-      return this.running.then(() => (this.stopped ? undefined : this.scan(mode)));
+      if (!this.activeOnly && !target) return this.running;
+      return this.running.then(() => (this.stopped ? undefined : this.scan(mode, target)));
     }
     this.stopped = false;
     this.controller = new AbortController();
-    this.running = this.run(mode).finally(() => {
-      this.running = undefined;
-      this.startPriorityScan();
-    });
+    this.running = this.run(mode, undefined, undefined, target ? [target] : undefined).finally(
+      () => {
+        this.running = undefined;
+        this.startPriorityScan();
+      },
+    );
     return this.running;
   }
   async stop(timeoutMs = 5000): Promise<void> {
@@ -663,7 +672,10 @@ export class PiSync {
     for (const input of inputs) await this.storage.importPiRequest(input);
   }
 
-  private async promoteStoredHistory(fail: (root: string, path?: string) => void): Promise<void> {
+  private async promoteStoredHistory(
+    fail: (root: string, path: string | undefined, error: unknown) => void,
+    targets?: { root: string; path?: string }[],
+  ): Promise<void> {
     const save = this.storage.importPiRequest?.bind(this.storage);
     const batch = this.storage.listPiEntriesBatch?.bind(this.storage);
     if (!save || !batch) throw new Error('Storage does not support canonical Pi request imports');
@@ -673,6 +685,13 @@ export class PiSync {
     const { importPiFileRequests } = await import('./pi-request-import.ts');
     for (const source of await this.storage.listPiSourceRefs()) {
       if (this.stopped) return;
+      if (
+        targets &&
+        !targets.some(
+          (target) => target.root === source.root && (!target.path || target.path === source.path),
+        )
+      )
+        continue;
       if (source.status === 'cleaned' || hidden.has(String(source.sessionId))) continue;
       const id = String(source.id);
       const active = (await this.storage.listPiGenerations(id)).find((value) => value.active);
@@ -745,8 +764,8 @@ export class PiSync {
               requestFormat: 'requests',
             },
           });
-      } catch {
-        fail(String(source.root), String(source.path));
+      } catch (error) {
+        if (!this.stopped) fail(String(source.root), String(source.path), error);
       }
     }
   }
@@ -755,29 +774,73 @@ export class PiSync {
     mode: 'all' | 'failed' | 'active',
     priorityTargets?: { root: string; path: string }[],
     priorityResult?: PiSyncState[],
+    requestedTargets?: { root: string; path?: string }[],
   ): Promise<void> {
     const previousState = await this.storage.getPiSyncState();
     const retry =
-      priorityTargets ?? (mode === 'failed' ? (previousState?.failures ?? []) : undefined);
+      priorityTargets ??
+      requestedTargets ??
+      (mode === 'failed' ? (previousState?.failures ?? []) : undefined);
+    const failures: NonNullable<PiSyncState['failures']> = (previousState?.failures ?? [])
+      .filter(
+        (item) =>
+          !item.path ||
+          !relative(item.root, item.path).split(/[\\/]/).includes('subagent-artifacts'),
+      )
+      .map((item) => ({ ...item, status: 'pending' }));
+    if (!previousState?.failures?.length && previousState?.failed && previousState.error)
+      failures.push(
+        ...this.options.roots.map((root) => ({
+          root,
+          error: String(previousState.error),
+          status: 'pending' as const,
+        })),
+      );
     const state: PiSyncState = {
       phase: 'scanning',
       completed: 0,
-      failed: 0,
-      error: null,
-      failures: [],
+      failed: failures.length,
+      error: failures.length ? 'One or more sources could not be synced' : null,
+      failures,
     };
     const canonical = this.options.storageFormat !== 'entries';
     const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) =>
       readSnapshot(job, onBatch, this.controller.signal);
     const update = () =>
       priorityTargets ? Promise.resolve() : this.storage.setPiSyncState({ ...state });
-    const fail = (root: string, path?: string) => {
-      state.failures ??= [];
-      const failures = state.failures;
-      if (failures.some((item) => item.root === root && item.path === path)) return;
-      failures.push({ root, ...(path ? { path } : {}) });
+    // Retained diagnostics do not invalidate a new, complete discovery proof.
+    const failedThisScan = new Set<string>();
+    const failureKey = (root: string, path?: string) => JSON.stringify([root, path]);
+    const refreshFailures = () => {
       state.failed = failures.length;
-      state.error = 'One or more sources could not be synced';
+      state.error = failures.length ? 'One or more sources could not be synced' : null;
+    };
+    const attempt = (root: string, path?: string) => {
+      const failure = failures.find((item) => item.root === root && item.path === path);
+      if (!failure) return false;
+      failure.status = 'retrying';
+      failure.lastAttemptAt = new Date().toISOString();
+      return true;
+    };
+    const succeed = (root: string, path?: string) => {
+      failedThisScan.delete(failureKey(root, path));
+      const index = failures.findIndex((item) => item.root === root && item.path === path);
+      if (index >= 0) failures.splice(index, 1);
+      refreshFailures();
+    };
+    const fail = (root: string, path: string | undefined, error: unknown) => {
+      failedThisScan.add(failureKey(root, path));
+      let failure = failures.find((item) => item.root === root && item.path === path);
+      if (!failure) {
+        failure = { root, ...(path ? { path } : {}) };
+        failures.push(failure);
+      }
+      const now = new Date().toISOString();
+      failure.error = error instanceof Error ? error.message : String(error);
+      failure.status = 'failed';
+      failure.failedAt = now;
+      failure.lastAttemptAt = now;
+      refreshFailures();
     };
     await update();
     const candidates: {
@@ -797,7 +860,7 @@ export class PiSync {
     const seen = new Set<string>();
     const completeRoots = new Set<string>();
     try {
-      if (canonical) await this.promoteStoredHistory(fail);
+      if (canonical) await this.promoteStoredHistory(fail, retry);
       while (
         !canonical &&
         !this.stopped &&
@@ -872,10 +935,17 @@ export class PiSync {
         const result: PiSyncState[] = [];
         await this.run('all', [{ root, path }], result);
         latestPriorityResult = result[0];
-        if (mode !== 'active' && latestPriorityResult) {
-          state.completed += latestPriorityResult.completed;
-          for (const failure of latestPriorityResult.failures ?? [])
-            fail(failure.root, failure.path);
+        if (latestPriorityResult) {
+          succeed(root, path);
+          const failure = latestPriorityResult.failures?.find(
+            (item) => item.root === root && item.path === path,
+          );
+          if (failure) failures.push({ ...failure });
+          const key = failureKey(root, path);
+          failedThisScan.delete(key);
+          if (failure?.status === 'failed') failedThisScan.add(key);
+          refreshFailures();
+          if (mode !== 'active') state.completed += latestPriorityResult.completed;
           await update();
         }
       };
@@ -888,6 +958,7 @@ export class PiSync {
       for (const configured of this.options.roots) {
         if (this.stopped) break;
         if (retry && !retry.some((item) => item.root === configured)) continue;
+        if (attempt(configured)) await update();
         try {
           const root = await realpath(configured);
           const partial =
@@ -903,17 +974,15 @@ export class PiSync {
           );
           if (limited) {
             rootComplete = false;
-            fail(configured);
-          }
+            fail(
+              configured,
+              undefined,
+              new Error(`Sync discovery exceeded the configured limit (${this.maxFiles})`),
+            );
+          } else succeed(configured);
           if (mode === 'active') {
             await runPriority(paths);
             const result = latestPriorityResult;
-            for (const failure of [...(previousState?.failures ?? []), ...(result?.failures ?? [])])
-              fail(failure.root, failure.path);
-            if (!state.failed && previousState?.error) {
-              state.failed = Math.max(1, previousState.failed);
-              state.error = previousState.error;
-            }
             state.completed = previousState?.completed ?? result?.completed ?? 0;
             state.phase = this.stopped ? 'stopped' : state.failed ? 'failed' : 'idle';
             await update();
@@ -934,6 +1003,7 @@ export class PiSync {
             if (this.stopped) break;
             if (partial && !retry?.some((item) => item.root === configured && item.path === path))
               continue;
+            if (attempt(configured, path)) await update();
             try {
               const previous = previousByPath.get(JSON.stringify([root, path]));
               const active = previous
@@ -1106,9 +1176,10 @@ export class PiSync {
                   },
                 });
               }
-            } catch {
+            } catch (error) {
+              if (this.stopped) break;
               rootComplete = false;
-              fail(configured, path);
+              fail(configured, path, error);
             }
           }
           // A partial retry cannot certify disappearance or establish a hidden-activity proof.
@@ -1120,7 +1191,11 @@ export class PiSync {
                 !relative(configured, target.path).split(/[\\/]/).includes('subagent-artifacts') &&
                 !paths.includes(target.path)
               )
-                fail(configured, target.path);
+                fail(
+                  configured,
+                  target.path,
+                  new Error('Source was not found during retry (ENOENT)'),
+                );
             }
           }
           if (identity(await stat(root)) !== rootIdentity || (await realpath(configured)) !== root)
@@ -1129,8 +1204,8 @@ export class PiSync {
             await this.storage.bindPiRoot(root, rootIdentity);
           if (rootComplete && !partial && !this.stopped && rootBinding === true)
             completeRoots.add(root);
-        } catch {
-          fail(configured);
+        } catch (error) {
+          if (!this.stopped) fail(configured, undefined, error);
         }
       }
       const sources = await this.storage.listPiSourceRefs();
@@ -1199,8 +1274,16 @@ export class PiSync {
           this.committed.delete(id);
           continue;
         }
-        if ((counts.get(metadata.sessionId)?.size ?? 0) > 1)
-          fail(candidate.configured, candidate.path);
+        const conflicting = (counts.get(metadata.sessionId)?.size ?? 0) > 1;
+        if (conflicting)
+          fail(
+            candidate.configured,
+            candidate.path,
+            new Error(`Session ID belongs to multiple source files: ${metadata.sessionId}`),
+          );
+        const completeSource = () => {
+          if (!conflicting) succeed(candidate.configured, candidate.path);
+        };
         const preferRequests = canonical || requestSessions.has(metadata.sessionId);
         const existingActive = (await this.storage.listPiGenerations(id)).find(
           (item) => item.active,
@@ -1230,6 +1313,8 @@ export class PiSync {
           while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
             await new Promise<void>((resolve) => setImmediate(resolve));
           state.completed++;
+          completeSource();
+          await update();
           continue;
         }
         let generation: number | undefined;
@@ -1271,6 +1356,8 @@ export class PiSync {
                 .savePiVerifiedFile(id, current.generation, metadata.hash, verified)
                 .catch(() => {});
             state.completed++;
+            completeSource();
+            await update();
             continue;
           }
           const resumed = candidate.fast
@@ -1396,7 +1483,7 @@ export class PiSync {
           const baselineOffset = Number(hidden?.baselineOffset);
           const canVerifyBaseline =
             !metadata.legacy &&
-            state.failed === 0 &&
+            failedThisScan.size === 0 &&
             completeRoots.has(candidate.root) &&
             hidden?.baselineIdentity === metadata.identity &&
             typeof hidden.baselineHash === 'string' &&
@@ -1535,6 +1622,7 @@ export class PiSync {
               root: candidate.root,
             });
             state.completed++;
+            completeSource();
             await update();
             continue;
           }
@@ -1553,31 +1641,26 @@ export class PiSync {
           while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
             await new Promise<void>((resolve) => setImmediate(resolve));
           // Retry a hidden session when a failed scan prevented proving its baseline.
-          if (!(hidden?.baselineHash && !metadata.legacy && state.failed > 0))
+          if (!(hidden?.baselineHash && !metadata.legacy && failedThisScan.size > 0))
             this.committed.set(id, {
               hash: value.hash,
               path: candidate.path,
               root: candidate.root,
             });
           state.completed++;
-        } catch {
+          completeSource();
+        } catch (error) {
           if (this.stopped) break;
-          fail(candidate.configured, candidate.path);
+          fail(candidate.configured, candidate.path, error);
           if (generation !== undefined)
             await this.storage.discardPiGeneration(id, generation).catch(() => {});
         }
         await update();
       }
-    } catch {
-      for (const root of this.options.roots) fail(root);
+    } catch (error) {
+      if (!this.stopped) for (const root of this.options.roots) fail(root, undefined, error);
     }
-    if (this.stopped || mode === 'active') {
-      for (const target of previousState?.failures ?? []) fail(target.root, target.path);
-      if (!state.failed && previousState?.error) {
-        state.failed = Math.max(1, previousState.failed);
-        state.error = previousState.error;
-      }
-    }
+    for (const failure of failures) if (failure.status === 'retrying') failure.status = 'pending';
     state.phase = this.stopped ? 'stopped' : state.failed ? 'failed' : 'idle';
     if (priorityResult) priorityResult.push({ ...state });
     await update();

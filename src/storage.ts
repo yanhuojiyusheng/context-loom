@@ -163,12 +163,20 @@ export type PiMerge = {
   baseOffset: number;
   baseHash: string;
 };
+export type PiSyncFailure = {
+  root: string;
+  path?: string;
+  error?: string;
+  status?: 'failed' | 'pending' | 'retrying';
+  failedAt?: string;
+  lastAttemptAt?: string;
+};
 export type PiSyncState = {
   phase: string;
   completed: number;
   failed: number;
   error: string | null;
-  failures?: { root: string; path?: string }[];
+  failures?: PiSyncFailure[];
 };
 export type CheckpointState = { busy: boolean; log: number; checkpointed: number };
 /** Typed maintenance view; the raw SQLite handle never leaves the storage worker. */

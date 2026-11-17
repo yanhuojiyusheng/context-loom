@@ -1406,6 +1406,46 @@ test('sync status, manual sync and failed retry reject invalid modes', async () 
   });
 });
 
+test('sync retry accepts only a recorded source and leaves unrelated failures pending', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const root = join(dir, 'agent', 'sessions');
+    const first = join(root, 'first.jsonl');
+    const second = join(root, 'second.jsonl');
+    await writeFile(first, '{bad json}\n');
+    await writeFile(second, '{bad json}\n');
+    await json(base, '/api/pi/sync', post({ mode: 'all' }));
+    const waitFor = async (
+      predicate: (value: Awaited<ReturnType<typeof storage.getPiSyncState>>) => boolean,
+    ) => {
+      for (let n = 0; n < 500; n++) {
+        const state = await storage.getPiSyncState();
+        if (predicate(state)) return state;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail('sync did not reach the expected state');
+    };
+    await waitFor((state) => state?.phase === 'failed' && state.failed === 2);
+    for (const body of [
+      { mode: 'failed', root, path: join(dir, 'outside.jsonl') },
+      { mode: 'failed', root: 42, path: first },
+      { mode: 'all', root, path: first },
+    ])
+      assert.equal((await json(base, '/api/pi/sync', post(body))).status, 400);
+    await writeFile(first, `${JSON.stringify({ type: 'session', id: 'first', version: 3 })}\n`);
+    assert.equal(
+      (await json(base, '/api/pi/sync', post({ mode: 'failed', root, path: first }))).status,
+      202,
+    );
+    const state = await waitFor(
+      (value) =>
+        value?.phase === 'failed' && value.failed === 1 && value.failures?.[0]?.path === second,
+    );
+    assert.equal(state?.failures?.[0]?.status, 'pending');
+    assert.match(state?.failures?.[0]?.error ?? '', /invalid-json/);
+    assert((await storage.listPiSourceRefs()).some((source) => source.sessionId === 'first'));
+  });
+});
+
 async function importSource(base: string, storage: AsyncStorage, dir: string) {
   const file = join(dir, 'agent', 'sessions', 'cleanup.jsonl');
   await writeFile(

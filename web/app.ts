@@ -203,6 +203,14 @@ interface PiSyncStatus {
   completed?: number;
   failed?: number;
   error?: string | null;
+  failures?: {
+    root: string;
+    path?: string;
+    error?: string;
+    status?: 'failed' | 'pending' | 'retrying';
+    failedAt?: string;
+    lastAttemptAt?: string;
+  }[];
 }
 let piSources: PiSource[] = [];
 let piSourcesAvailable = false;
@@ -3999,6 +4007,7 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
 }
 let latestPiSyncStatus: PiSyncStatus | null = null;
 let syncStarting = false;
+let syncFailuresExpanded = false;
 function renderPiSync(status: PiSyncStatus | null) {
   latestPiSyncStatus = status;
   const panel = el('pi-hidden-sessions');
@@ -4006,13 +4015,11 @@ function renderPiSync(status: PiSyncStatus | null) {
   const hiddenSources =
     sessionId === null ? homeHiddenSources : piSources.filter((item) => item.hidden);
   panel.hidden = hiddenSources.length === 0;
-  const button = node(
-    'button',
-    status?.phase === 'scanning' || status?.phase === 'importing' ? '同步中…' : '立即同步',
-  );
-  button.type = 'button';
-  button.disabled = syncStarting || status?.phase === 'scanning' || status?.phase === 'importing';
-  button.addEventListener('click', async () => {
+  const busy = status?.phase === 'scanning' || status?.phase === 'importing';
+  const synchronize = async (
+    button: HTMLButtonElement,
+    body: { mode: 'all' | 'failed'; root?: string; path?: string },
+  ) => {
     if (syncStarting || button.disabled) return;
     syncStarting = true;
     button.disabled = true;
@@ -4020,7 +4027,7 @@ function renderPiSync(status: PiSyncStatus | null) {
       await api('/api/pi/sync', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode: 'all' }),
+        body: JSON.stringify(body),
       });
       syncActionError = '';
       await refreshPi();
@@ -4029,13 +4036,69 @@ function renderPiSync(status: PiSyncStatus | null) {
       updatePiSyncError(null);
     } finally {
       syncStarting = false;
-      const current = el('pi-sync').querySelectorAll<HTMLButtonElement>('button')[0];
-      if (current)
-        current.disabled =
-          latestPiSyncStatus?.phase === 'scanning' || latestPiSyncStatus?.phase === 'importing';
+      const running =
+        latestPiSyncStatus?.phase === 'scanning' || latestPiSyncStatus?.phase === 'importing';
+      button.disabled = running;
+      for (const root of [el('pi-sync'), el('pi-sync-failures')])
+        for (const current of root.querySelectorAll<HTMLButtonElement>('button'))
+          current.disabled = running;
     }
+  };
+  const button = node('button', busy ? '同步中…' : '立即同步');
+  button.type = 'button';
+  button.disabled = syncStarting || busy;
+  button.addEventListener('click', () => {
+    void synchronize(button, { mode: 'all' });
   });
   el('pi-sync').replaceChildren(button);
+  const failurePanel = el('pi-sync-failures');
+  failurePanel.replaceChildren();
+  const failures = status?.failures ?? [];
+  failurePanel.hidden = failures.length === 0;
+  if (failures.length) {
+    const details = node('details');
+    details.open = syncFailuresExpanded;
+    details.addEventListener('toggle', () => {
+      syncFailuresExpanded = details.open;
+    });
+    details.append(node('summary', `${failures.length} 个历史来源待处理（展开查看原因）`));
+    const retryAll = node('button', '重试失败来源');
+    retryAll.type = 'button';
+    retryAll.disabled = syncStarting || busy;
+    retryAll.addEventListener('click', () => {
+      void synchronize(retryAll, { mode: 'failed' });
+    });
+    details.append(retryAll);
+    for (const failure of failures) {
+      const row = node('div', undefined, 'pi-sync-failure');
+      row.append(node('strong', failure.path ?? failure.root));
+      row.append(node('div', `同步根目录：${failure.root}`));
+      row.append(node('div', failure.error || '旧版未保存具体原因，请重试以获取诊断。'));
+      const label =
+        failure.status === 'retrying'
+          ? '重试中'
+          : failure.status === 'pending'
+            ? '待重试（本轮尚未成功）'
+            : '上次同步失败';
+      row.append(node('div', label, 'meta'));
+      if (failure.failedAt) row.append(node('div', `上次失败：${failure.failedAt}`, 'meta'));
+      if (failure.lastAttemptAt)
+        row.append(node('div', `上次尝试：${failure.lastAttemptAt}`, 'meta'));
+      const retry = node('button', '重试此来源');
+      retry.type = 'button';
+      retry.disabled = syncStarting || busy;
+      retry.addEventListener('click', () => {
+        void synchronize(retry, {
+          mode: 'failed',
+          root: failure.root,
+          ...(failure.path ? { path: failure.path } : {}),
+        });
+      });
+      row.append(retry);
+      details.append(row);
+    }
+    failurePanel.append(details);
+  }
   for (const source of hiddenSources) {
     const row = node('div', undefined, 'pi-hidden');
     row.append(

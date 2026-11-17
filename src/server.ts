@@ -744,21 +744,46 @@ export function createLoomServer({
             }
           }
           let mode: unknown;
+          let target: { root: string; path?: string } | undefined;
           try {
-            mode = JSON.parse(body).mode;
+            const parsed = object(JSON.parse(body));
+            mode = parsed.mode;
+            if (parsed.root !== undefined || parsed.path !== undefined) {
+              if (
+                mode !== 'failed' ||
+                typeof parsed.root !== 'string' ||
+                !parsed.root ||
+                (parsed.path !== undefined && (typeof parsed.path !== 'string' || !parsed.path))
+              )
+                throw new Error('Invalid target');
+              target = {
+                root: parsed.root,
+                ...(typeof parsed.path === 'string' ? { path: parsed.path } : {}),
+              };
+            }
           } catch {
-            json(res, 400, { error: 'Invalid sync mode' });
+            json(res, 400, { error: 'Invalid sync mode or target' });
             return;
           }
           if (mode !== 'all' && mode !== 'failed') {
             json(res, 400, { error: 'Invalid sync mode' });
             return;
           }
+          if (target) {
+            const requested = target;
+            const known = (await storage.getPiSyncState())?.failures?.some(
+              (failure) => failure.root === requested.root && failure.path === requested.path,
+            );
+            if (!known) {
+              json(res, 400, { error: 'Unknown failed sync source' });
+              return;
+            }
+          }
           if (piMutation) {
             json(res, 409, { error: 'Session operation in progress' });
             return;
           }
-          void sync.scan(mode).catch((error) => warn(`pi 同步失败：${errorReason(error)}`));
+          void sync.scan(mode, target).catch((error) => warn(`pi 同步失败：${errorReason(error)}`));
           json(res, 202, { accepted: true });
           return;
         }

@@ -41,6 +41,18 @@ header span {
   margin-left: auto;
   font-size: 12px;
 }
+#pi-sync-failures .pi-sync-failure {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+#pi-sync-failures summary {
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+#pi-sync-failures .pi-sync-failure p {
+  margin: 6px 0;
+}
 #home[hidden],
 #session-page[hidden] {
   display: none;
