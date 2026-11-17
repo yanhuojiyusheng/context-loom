@@ -147,14 +147,25 @@ test('deleting an active capture does not interrupt the response or restore the 
             body: JSON.stringify({ messages: [{ role: 'user', content: 'keep forwarding' }] }),
           },
         );
-        for (let n = 0; n < 200 && !(await storage.get(id)); n++)
+        const recordId = response.headers.get('x-loom-record-id');
+        assert.ok(recordId);
+        for (let n = 0; n < 200 && !(await storage.get(recordId)); n++)
           await new Promise((resolve) => setTimeout(resolve, 10));
-        assert.equal((await fetch(`${base}/api/requests/${id}`, { method: 'DELETE' })).status, 204);
+        assert.equal(
+          (await fetch(`${base}/api/requests/${recordId}`, { method: 'DELETE' })).status,
+          204,
+        );
         finish();
         assert.equal(response.status, 200);
         assert.equal((await response.json()).choices[0].message.content, 'finished');
         await completed.promise;
-        assert.equal((await fetch(`${base}/api/requests/${id}`)).status, 404);
+        assert.equal((await fetch(`${base}/api/requests/${recordId}`)).status, 404);
+        const replay = await fetch(`${base}/api/pi/replay`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id, sessionId: 'active-delete' }),
+        });
+        assert.deepEqual(await replay.json(), { persisted: true });
         const status = await (await fetch(`${base}/api/status`)).json();
         assert.deepEqual(status.warnings, []);
       } finally {
@@ -263,13 +274,14 @@ test('service startup replays completed and orphaned archives, then removes only
   }
 });
 
-test('a live proxy capture shares the extension request ID and replay never resends to upstream or replaces raw bytes', async () => {
+test('a live proxy capture retains the Pi correlation ID and confirmed replay never replaces raw bytes', async () => {
   let upstreamCalls = 0;
   const upstream = createServer((_req, res) => {
     upstreamCalls++;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
+        id: 'wire-reply',
         model: 'wire-model',
         choices: [
           { message: { role: 'assistant', content: 'wire answer' }, finish_reason: 'stop' },
@@ -301,12 +313,16 @@ test('a live proxy capture shares the extension request ID and replay never rese
       );
       assert.equal(response.status, 200);
       await response.text();
-      let before = await storage.get(id);
+      const recordId = response.headers.get('x-loom-record-id');
+      assert.ok(recordId);
+      assert.notEqual(recordId, id);
+      let before = await storage.get(recordId);
       for (let n = 0; n < 100 && before?.status !== 'complete'; n++) {
         await new Promise((resolve) => setTimeout(resolve, 10));
-        before = await storage.get(id);
+        before = await storage.get(recordId);
       }
       assert.equal(before?.status, 'complete');
+      assert.equal(before?.summary.piRequestId, id);
       const replay = await fetch(`${base}/api/pi/replay`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -315,11 +331,12 @@ test('a live proxy capture shares the extension request ID and replay never rese
           sessionId: 'live',
           request: { messages: [] },
           createdAt: '2026-11-15T00:00:00Z',
-          assistant: { role: 'assistant', content: 'native alternative' },
+          assistant: { role: 'assistant', responseId: 'wire-reply', content: 'native alternative' },
         }),
       });
       assert.deepEqual(await replay.json(), { persisted: true });
-      assert.deepEqual(await storage.get(id), before);
+      assert.deepEqual(await storage.get(recordId), before);
+      assert.equal(await storage.get(id), undefined);
       assert.equal(upstreamCalls, 1);
     });
   } finally {

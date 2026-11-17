@@ -9,6 +9,7 @@ export const piRequestJournalMaxBytes = 512 * 1024 * 1024;
 export type PiReplayRecord = {
   id: string;
   sessionId: string;
+  responseId?: string;
   branchId?: string | null;
   sessionName?: string | null;
   createdAt?: string;
@@ -46,7 +47,10 @@ function ownerAlive(owner: { pid?: number; start?: string }): boolean {
 export class PiRequestJournal {
   private readonly directory: string;
   private readonly send: (record: PiReplayRecord) => Promise<boolean>;
-  private readonly metadata = new Map<string, { id: string; sessionId: string }>();
+  private readonly metadata = new Map<
+    string,
+    Pick<PiReplayRecord, 'id' | 'sessionId' | 'responseId'>
+  >();
   private running: Promise<void> | undefined;
   private stopped = false;
   constructor(directory: string, send: (record: PiReplayRecord) => Promise<boolean>) {
@@ -144,6 +148,9 @@ export class PiRequestJournal {
   ): Promise<void> {
     if (!validPiRequestId(id)) throw new Error('Invalid Pi journal request ID');
     await this.write(`${id}.response.json`, assistant);
+    const metadata = this.metadata.get(id);
+    if (metadata && typeof assistant.responseId === 'string')
+      metadata.responseId = assistant.responseId;
     if (options.replay !== false) await this.replay();
   }
   async stop(): Promise<void> {

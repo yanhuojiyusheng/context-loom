@@ -624,6 +624,16 @@ export class Storage {
       .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
       .get(input.id);
     if (row && row.session_id !== input.sessionId) return false;
+    if (
+      typeof input.responseId === 'string' &&
+      this.db
+        .prepare(`SELECT 1 FROM records
+      WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
+      AND json_extract(summary,'$.responseId')=? AND status='complete'
+      AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL`)
+        .get(input.sessionId, input.id, input.responseId)
+    )
+      return true;
     const owned = row && object(JSON.parse(String(row.summary))).source === 'pi-offline';
     if (row && row.status !== 'in_progress' && row.response !== null) return true;
     if (
@@ -634,6 +644,39 @@ export class Storage {
     )
       return false;
     if (row && !owned && !(row.status === 'interrupted' && row.response === null)) return false;
+    const assistant = input.assistant;
+    const model = assistant?.responseModel ?? assistant?.model ?? null;
+    const usage = recordedUsage(assistant?.usage);
+    const status =
+      !assistant || assistant.stopReason === 'aborted'
+        ? 'interrupted'
+        : assistant.stopReason === 'error'
+          ? 'error'
+          : 'complete';
+    const response = {
+      model,
+      messages: assistant ? [canonicalPiMessage(assistant)] : [],
+      usage,
+      raw: '',
+      complete: status === 'complete',
+    };
+    const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
+    const captures = this.db
+      .prepare(`SELECT response,json_extract(summary,'$.responseId') AS reply_id FROM records
+        WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
+        AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND status<>'in_progress'`)
+      .all(input.sessionId, input.id);
+    if (
+      captures.some((capture) =>
+        this.matchesPiReply(
+          capture,
+          responseId,
+          response,
+          responseId === null || capture.reply_id == null,
+        ),
+      )
+    )
+      return true;
     if (!row)
       this.create({
         id: input.id,
@@ -643,6 +686,7 @@ export class Storage {
         request: input.request,
         summary: {
           source: 'pi-offline',
+          piRequestId: input.id,
           model: input.request.model,
           sessionName: input.sessionName,
           firstUser: firstUserTitle(requestContext(input.request).messages),
@@ -657,25 +701,10 @@ export class Storage {
           )
           .run(input.id);
       });
-    const assistant = input.assistant;
-    const model = assistant?.responseModel ?? assistant?.model ?? null;
-    const usage = recordedUsage(assistant?.usage);
-    const status =
-      !assistant || assistant.stopReason === 'aborted'
-        ? 'interrupted'
-        : assistant.stopReason === 'error'
-          ? 'error'
-          : 'complete';
     this.complete(input.id, {
       status,
       rawResponse: '',
-      response: {
-        model,
-        messages: assistant ? [canonicalPiMessage(assistant)] : [],
-        usage,
-        raw: '',
-        complete: status === 'complete',
-      },
+      response,
       error: !assistant
         ? 'Pi exited before a final assistant message was saved'
         : status === 'complete'
@@ -906,6 +935,23 @@ export class Storage {
           this.matchesPiReply(row, responseId, completion.response),
         );
         if (matching.length) this.deleteRecordIds(matching.map((value) => String(value.id)));
+        const previous = object(JSON.parse(String(row.summary)));
+        if (typeof previous.piRequestId === 'string' && previous.source !== 'pi-offline') {
+          const archived = this.db
+            .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id
+              FROM records WHERE id=? AND session_id=? AND json_extract(summary,'$.source')='pi-offline'`)
+            .get(previous.piRequestId, String(identity.session_id));
+          if (
+            archived &&
+            this.matchesPiReply(
+              archived,
+              responseId,
+              completion.response,
+              responseId === null || archived.reply_id == null,
+            )
+          )
+            this.deleteRecordIds([String(archived.id)]);
+        }
       }
     }, budgetMs);
     this.overviewRevision++;
@@ -1272,10 +1318,15 @@ export class Storage {
     const mark = this.db.prepare(
       'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE id=?',
     );
+    // Deleting an attempt also suppresses its shared terminal archive, not other wire attempts.
+    const markPi = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+      SELECT json_extract(summary,'$.piRequestId') FROM records WHERE id=?
+      AND json_type(summary,'$.piRequestId')='text'`);
     const remove = this.db.prepare('DELETE FROM records WHERE id = ?');
     let deleted = 0;
     for (const id of ids) {
       mark.run(id);
+      markPi.run(id);
       deleted += Number(remove.run(id).changes);
     }
     if (deleted > 0) {
@@ -3373,6 +3424,11 @@ export class Storage {
         .prepare(
           'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
         )
+        .run(sessionId);
+      this.db
+        .prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+        SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
+        AND json_type(summary,'$.piRequestId')='text'`)
         .run(sessionId);
       this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
       this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);

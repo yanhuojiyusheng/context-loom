@@ -1434,8 +1434,11 @@ export function createLoomServer({
         return;
       }
       const requestId = req.headers['x-loom-request-id'];
-      const id =
-        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : randomUUID();
+      const piRequestId =
+        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : undefined;
+      // Provider retries share a Pi ID; every HTTP arrival is a separate upstream attempt.
+      const id = randomUUID();
+      res.setHeader('x-loom-record-id', id);
       // 原始请求由扩展在 bili 改写前送来：请求体到手、确认能记了再认领，413/400 不消耗队首。
       const piRequestKey =
         typeof sessionHeader === 'string' ? payloads.take(sessionHeader, payload) : undefined;
@@ -1485,6 +1488,7 @@ export function createLoomServer({
         complete: false,
         usage: null,
         piRequest: piRequestKey ?? null,
+        ...(piRequestId ? { piRequestId } : {}),
         ...(auditBranchMissing ? { auditBranchMissing: true } : {}),
         ...(endpoint === '/messages' ? { requestProtocol: 'anthropic' } : {}),
       };
@@ -1604,7 +1608,10 @@ export function createLoomServer({
           const encoding = upstreamRes.headers['content-encoding']?.trim().toLowerCase();
           unsupportedEncoding = !!encoding && encoding !== 'identity';
           try {
-            res.writeHead(record.status, headersWithoutHop(upstreamRes.headers));
+            res.writeHead(record.status, {
+              ...headersWithoutHop(upstreamRes.headers),
+              'x-loom-record-id': id,
+            });
           } catch {
             finish('Invalid upstream response headers');
             upstreamRes.destroy();

@@ -264,3 +264,26 @@ test('a journal never publishes or removes a still-running request before its as
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('journal confirmation identifies the final reply without uploading the archived context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-final-reply-'));
+  const saved = input();
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    sent.push(record);
+    return record.responseId === 'final-reply';
+  });
+  try {
+    await journal.begin(saved);
+    await journal.finish(saved.id, { ...assistant, responseId: 'final-reply' }, { replay: false });
+    await writeFile(join(dir, `${saved.id}.request.json`), 'full request must not be read');
+    await journal.replay();
+    assert.deepEqual(sent, [
+      { id: saved.id, sessionId: saved.sessionId, responseId: 'final-reply' },
+    ]);
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
