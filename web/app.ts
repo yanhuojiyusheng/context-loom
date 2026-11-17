@@ -62,6 +62,7 @@ interface TokenEstimate {
   backfilled?: Record<number, number>;
 }
 interface Detail extends Summary {
+  messageOrigins?: Record<number, { role: string; customType?: string }>;
   requestBodyBytes?: number;
   requestProtocol?: 'responses' | 'anthropic';
   status: number;
@@ -171,6 +172,7 @@ function expandPiDetail(result: PiDetail & { compact?: boolean }): PiDetail {
   return result;
 }
 interface PiCurrentSnapshot {
+  messageOrigins?: Record<number, { role: string; customType?: string }>;
   capturedAt: string;
   source?: 'session-file' | 'runtime';
   sourcePath?: string;
@@ -1665,11 +1667,14 @@ function renderMessage(
 }
 type TokenMapKind =
   | 'system'
-  | 'project'
-  | 'skills'
   | 'tools'
+  | 'thinking'
+  | 'output'
+  | 'calls'
   | 'results'
-  | 'turns'
+  | 'user'
+  | 'plugins'
+  | 'unknown'
   | 'unattributed';
 interface TokenMapBlock {
   kind: TokenMapKind;
@@ -1679,11 +1684,14 @@ interface TokenMapBlock {
 }
 const tokenMapLabels: Record<TokenMapKind, string> = {
   system: '系统指令',
-  project: '项目与记忆',
-  skills: 'Skills / 插件',
   tools: '工具定义',
+  thinking: '模型思考',
+  output: '模型正文',
+  calls: '工具调用',
   results: '工具结果',
-  turns: '对话',
+  user: '用户输入',
+  plugins: '插件输入',
+  unknown: '其他内容',
   unattributed: '未归因用量',
 };
 // Virtual section paths follow the same explicit delimiters as the token estimator.
@@ -1709,19 +1717,53 @@ function tokenMapValue(request: Record<string, unknown>, path: string): unknown 
   }
   return value;
 }
-function tokenMapBlocks(request: Record<string, unknown>): TokenMapBlock[] {
+// A customType is native Pi evidence. Text markers remain explicitly inferred:
+// role=user alone does not prove that a human supplied the content.
+function tokenMapPlugin(message: Record<string, unknown>, origin?: unknown): string | undefined {
+  const native = object(origin) ?? message;
+  if (native.role === 'custom') {
+    const type = typeof native.customType === 'string' ? native.customType : '未知扩展';
+    return `Pi 自定义消息 · ${type}`;
+  }
+  if (message.role !== 'user') return undefined;
+  const text = (
+    typeof message.content === 'string'
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content
+            .map((part) => {
+              const value = object(part);
+              return value?.type === 'text' || value?.type === 'input_text'
+                ? (value.text ?? '')
+                : '';
+            })
+            .join('\n')
+        : ''
+  )
+    .replace(/^(?:\s*<acp\b[^>]*>[\s\S]*?<\/acp>\s*)+/, '')
+    .trimStart();
+  if (
+    /^(?:This is an efficiency nudge\b|⚠️ Context limit reached|\[Compressed conversation section\](?:\s|$)|\[ACP )/.test(
+      text,
+    )
+  )
+    return 'bili · 内容标记（推测）';
+  if (/^\[PI GOAL (?:ACTIVE|PAUSED|BLOCKED|BUDGET LIMITED) goalId=[^\]\s]+\]/.test(text))
+    return 'Goal · 内容标记（推测）';
+  return undefined;
+}
+function tokenMapBlocks(
+  request: Record<string, unknown>,
+  origins?: Readonly<Record<number, unknown>>,
+): TokenMapBlock[] {
   const messages = Array.isArray(request.messages)
     ? request.messages.map((value) => object(value) ?? {})
     : [];
+  const plugins = messages.map((message, index) => tokenMapPlugin(message, origins?.[index]));
   const blocks = new Map<string, TokenMapBlock>();
   const calls = new Map<string, string>();
-  const rounds: number[] = [];
-  let round = 0;
-  for (const [index, message] of messages.entries()) {
+  for (const message of messages) {
     const parts = Array.isArray(message.content) ? message.content : [];
-    if (message.role === 'user' && !parts.some((part) => object(part)?.type === 'tool_result'))
-      round++;
-    rounds[index] = round;
     for (const call of [
       ...(Array.isArray(message.tool_calls) ? message.tool_calls : []),
       ...parts,
@@ -1763,62 +1805,81 @@ function tokenMapBlocks(request: Record<string, unknown>): TokenMapBlock[] {
     ...Object.entries(tokenImageUnits),
   ];
   for (const [path, tokens] of entries) {
-    // tools[i] and skills[i] are drill-down counts already included in their parent.
     if (/\.skills\[/.test(path)) continue;
     const match = /^messages\[(\d+)\]/.exec(path);
     if (!match) continue;
     const index = Number(match[1]);
     const message = messages[index];
     if (!message) continue;
-    if (message.role === 'system' || message.role === 'developer') {
-      const value = tokenMapValue(request, path);
+    const value = tokenMapValue(request, path);
+    const part = object(value);
+    const origin = object(origins?.[index]) ?? message;
+    // Mixed messages are classified per counted part, never per entire turn.
+    if (
+      message.role === 'tool' ||
+      message.role === 'function' ||
+      message.role === 'toolResult' ||
+      part?.type === 'tool_result'
+    ) {
+      const name =
+        message.name ??
+        message.toolName ??
+        calls.get(String(message.tool_call_id ?? part?.tool_use_id ?? message.toolCallId)) ??
+        '工具结果';
+      add(`result:${name}`, 'results', String(name), tokens, value ?? message, path);
+    } else if (message.role === 'assistant') {
+      if (
+        /\.(?:reasoning|reasoning_content|reasoning_details|thinking)(?:$|\[)/.test(path) ||
+        part?.type === 'thinking' ||
+        part?.type === 'reasoning' ||
+        part?.type === 'redacted_thinking'
+      ) {
+        add('thinking', 'thinking', '模型思考', tokens, value, path);
+      } else if (
+        /\.(?:tool_calls|function_call)(?:$|\[)/.test(path) ||
+        ['toolCall', 'tool_call', 'tool_use', 'function_call'].includes(String(part?.type))
+      ) {
+        const name = object(part?.function)?.name ?? part?.name ?? '工具调用';
+        add(`call:${name}`, 'calls', String(name), tokens, value, path);
+      } else add('output', 'output', '模型正文', tokens, value, path);
+    } else if (origin.role === 'compactionSummary' || origin.role === 'branchSummary') {
+      add('summary', 'system', 'Pi 压缩与分支摘要', tokens, value ?? message.summary, path);
+    } else if (message.role === 'system' || message.role === 'developer') {
       const text = typeof value === 'string' ? value.trimStart() : '';
-      const kind: TokenMapKind = /^<(?:project_context|project_instructions)/.test(text)
-        ? 'project'
-        : /^<(?:skills|available_skills|mcp|plugin)/.test(text)
-          ? 'skills'
-          : 'system';
       const filename = /<project_instructions\b[^>]*\bpath="([^"]+)"/
         .exec(text)?.[1]
         ?.split('/')
         .at(-1);
-      add(
-        path,
-        kind,
-        filename ?? (kind === 'system' ? `系统提示词 ${index + 1}` : tokenMapLabels[kind]),
-        tokens,
-        value ?? message,
-        path,
-      );
+      const label = /^<(?:project_context|project_instructions)/.test(text)
+        ? (filename ?? '项目与记忆')
+        : /^<(?:skills|available_skills)/.test(text)
+          ? '技能指令'
+          : /^<mcp/.test(text)
+            ? 'MCP 指令'
+            : /^<plugin/.test(text)
+              ? '插件指令（内容标记）'
+              : '基础系统指令';
+      const kind = /^<plugin/.test(text) ? 'plugins' : 'system';
+      add(`instruction:${label}`, kind, label, tokens, value ?? message, path);
     } else {
-      const part = tokenMapValue(request, path);
-      const result =
-        message.role === 'tool' ||
-        message.role === 'function' ||
-        message.role === 'toolResult' ||
-        object(part)?.type === 'tool_result';
-      if (result) {
-        const name =
-          message.name ??
-          message.toolName ??
-          calls.get(String(message.tool_call_id ?? object(part)?.tool_use_id)) ??
-          '工具结果';
-        add(`result:${name}`, 'results', String(name), tokens, message, String(index));
-      } else {
-        const position = rounds[index] ?? 0;
+      const plugin = plugins[index];
+      if (plugin) add(`plugin:${plugin}`, 'plugins', plugin, tokens, value ?? message, path);
+      else if (message.role === 'user')
+        add('user', 'user', '用户角色消息 · 来源未记录', tokens, value, path);
+      else
         add(
-          `round:${position}`,
-          'turns',
-          position ? `第 ${position} 轮` : '前置对话',
+          `unknown:${String(message.role)}`,
+          'unknown',
+          String(message.role ?? '未知角色'),
           tokens,
-          message,
-          String(index),
+          value ?? message,
+          path,
         );
-      }
     }
   }
   for (const block of blocks.values()) {
-    if (block.kind === 'results') block.label += ` × ${block.values.size}`;
+    if (block.kind === 'results' || block.kind === 'calls')
+      block.label += ` × ${block.values.size}`;
   }
   return [...blocks.values()].sort((a, b) => b.tokens - a.tokens);
 }
@@ -1866,10 +1927,14 @@ function tokenMapRects<T extends { tokens: number }>(
         ),
       ];
 }
-function renderTokenMap(request: Record<string, unknown>, input?: number): HTMLElement {
+function renderTokenMap(
+  request: Record<string, unknown>,
+  input?: number,
+  origins?: Readonly<Record<number, unknown>>,
+): HTMLElement {
   const section = node('section', undefined, 'token-map');
   section.append(node('h2', '上下文 Token 分布'));
-  const blocks = tokenMapBlocks(request);
+  const blocks = tokenMapBlocks(request, origins);
   if (!blocks.length) {
     section.append(node('p', '暂无可用的 token 分块估算；切回上下文可继续查看内容。', 'empty'));
     return section;
@@ -1994,7 +2059,11 @@ function renderTokenMap(request: Record<string, unknown>, input?: number): HTMLE
   }
   if (first) selectBlock(first.block, first.button);
   layout.append(canvas, preview);
-  const notes = ['块面积按估算 token 排列，同类内容集中显示；未计入本次回复和未发送的补显示思考。'];
+  const notes = ['按内容类型聚合历史内容；未计入本次新回复和未发送的补显示思考。'];
+  if (blocks.some((block) => block.kind === 'user'))
+    notes.push('user 角色不等于人工输入；这些记录未保存 Pi 输入来源。');
+  if (blocks.some((block) => block.kind === 'plugins' && block.label.includes('推测')))
+    notes.push('按文本标记识别的插件输入属于推测；Pi 自定义消息类型会单独标明。');
   if (input !== undefined && known > input)
     notes.push(
       `分块估算比实测输入多 ${formatTokens(Math.round(known - input))} token，面积按估算合计绘制。`,
@@ -2139,7 +2208,21 @@ function drawPiCurrent(result: PiCurrentView): void {
       snapshot.contextFormat === 'request'
         ? snapshot.tools
         : snapshot.tools.map((tool) => ({ type: 'function', function: tool }));
-    el('token-map').replaceChildren(renderTokenMap({ model: snapshot.model?.id, messages, tools }));
+    el('token-map').replaceChildren(
+      renderTokenMap(
+        { model: snapshot.model?.id, messages, tools },
+        undefined,
+        snapshot.messageOrigins ??
+          (snapshot.contextFormat === 'request'
+            ? undefined
+            : [
+                ...(snapshot.systemPrompt ? [{ role: 'system' }] : []),
+                ...snapshot.messages
+                  .map((message) => object(message) ?? {})
+                  .filter((message) => message.role !== 'system'),
+              ]),
+      ),
+    );
     renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
       title: '当前上下文',
       contextTotal: total,
@@ -2331,7 +2414,7 @@ function render() {
       'muted',
     ),
   );
-  el('token-map').replaceChildren(renderTokenMap(request, input));
+  el('token-map').replaceChildren(renderTokenMap(request, input, detail.messageOrigins));
   const meta = requestMeta(request);
   if (meta) content.append(meta);
   content.append(stats);
@@ -4557,7 +4640,14 @@ async function renderPiHistory() {
     );
   });
   if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
-  el('token-map').replaceChildren(renderTokenMap({ messages, tools: result.tools }));
+  const mapMessages = messages.map((message) =>
+    message.role === 'system'
+      ? { ...message, content: piSystemContent(message) }
+      : message.role === 'compactionSummary' || message.role === 'branchSummary'
+        ? { ...message, content: message.summary }
+        : message,
+  );
+  el('token-map').replaceChildren(renderTokenMap({ messages: mapMessages, tools: result.tools }));
   build.append(context);
   if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
   if (projection?.path?.length)

@@ -1143,6 +1143,181 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   assert.match(view.el('content').text(), /New response excluded/);
 });
 
+test('token map groups semantic content across turns and separates plugin evidence from user-role input', async () => {
+  const payload = {
+    messages: [
+      { role: 'system', content: 'Base instructions' },
+      { role: 'user', content: 'First question' },
+      {
+        role: 'assistant',
+        reasoning_content: 'First thinking',
+        content: 'First answer',
+        tool_calls: [{ id: 'read-1', function: { name: 'read', arguments: '{}' } }],
+      },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'Second thinking' },
+          { type: 'text', text: 'Second answer' },
+          { type: 'tool_use', id: 'read-2', name: 'read', input: {} },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'read-1', content: 'First result' },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'read-2', content: 'Second result' },
+          { type: 'text', text: 'A question beside a tool result' },
+        ],
+      },
+      { role: 'user', content: 'Native goal context' },
+      {
+        role: 'user',
+        content: 'This is an efficiency nudge to compress early and keep context small.',
+      },
+      {
+        role: 'user',
+        content: 'Explain the phrase "This is an efficiency nudge" in this quotation.',
+      },
+      {
+        role: 'assistant',
+        reasoning_details: [{ type: 'reasoning.text', text: 'Third thinking' }],
+      },
+      { role: 'user', content: '[PI GOAL ACTIVE goalId=goal-1]\nTask context' },
+    ],
+  };
+  const units = {
+    'messages[0].content': 5,
+    'messages[1].content': 10,
+    'messages[2].reasoning_content': 30,
+    'messages[2].content': 20,
+    'messages[2].tool_calls[0]': 40,
+    'messages[3].content[0]': 50,
+    'messages[3].content[1]': 60,
+    'messages[3].content[2]': 70,
+    'messages[4].content': 80,
+    'messages[5].content[0]': 90,
+    'messages[5].content[1]': 100,
+    'messages[6].content': 110,
+    'messages[7].content': 120,
+    'messages[8].content': 130,
+    'messages[9].reasoning_details': 170,
+    'messages[10].content': 140,
+  };
+  const captured = {
+    ...request,
+    request: payload,
+    forwardedRequest: payload,
+    messageOrigins: { 6: { role: 'custom', customType: 'pi-goal-live-context' } },
+    tokens: { units, estimated: 1225, scale: 1 },
+    response: { ...request.response, usage: { prompt_tokens: 1225 } },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  const tiles = descendants([view.el('token-map')]).filter((item) =>
+    item.className.split(' ').includes('token-map-tile'),
+  );
+  const sum = (kind: string) =>
+    tiles
+      .filter((tile) => tile.dataset.kind === kind)
+      .reduce((total, tile) => total + Number(tile.dataset.tokens), 0);
+  assert.equal(sum('thinking'), 250);
+  assert.equal(sum('output'), 80);
+  assert.equal(sum('calls'), 110);
+  assert.equal(sum('results'), 170);
+  assert.equal(sum('user'), 240);
+  assert.equal(sum('plugins'), 370);
+  assert.equal(sum('system'), 5);
+  assert.equal(sum('turns'), 0);
+  assert.equal(
+    tiles.reduce((total, tile) => total + Number(tile.dataset.tokens), 0),
+    1225,
+  );
+  assert.doesNotMatch(view.el('token-map').text(), /第 \d+ 轮/);
+  assert.match(view.el('token-map').text(), /来源未记录/);
+  const nativeGoal = tiles.find((tile) => tile.text().includes('pi-goal-live-context'));
+  assert(nativeGoal);
+  nativeGoal.listeners.click?.();
+  let preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /Native goal context/);
+  assert.doesNotMatch(preview?.text() ?? '', /推测/);
+  const bili = tiles.find((tile) => tile.text().includes('bili'));
+  assert(bili);
+  bili.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /推测/);
+  const thinking = tiles.find((tile) => tile.dataset.kind === 'thinking');
+  assert(thinking);
+  thinking.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /First thinking.*Second thinking.*Third thinking/s);
+  assert.doesNotMatch(preview?.text() ?? '', /First answer|Second answer|arguments/);
+});
+
+test('native history token map preserves custom message types without guessing user provenance', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        {
+          role: 'system',
+          content: 'Obsolete base',
+          sections: {
+            rules: 'Effective history rules',
+            plugin: '<plugin_message>Extension instructions</plugin_message>',
+          },
+        },
+        { role: 'user', content: 'Ordinary historical input' },
+        {
+          role: 'custom',
+          customType: 'other-extension-state',
+          content: 'Explicit extension input',
+        },
+      ],
+      diagnostics: [],
+    },
+    tokens: {
+      units: {
+        'messages[0].content[0]': 5,
+        'messages[0].content[1]': 10,
+        'messages[1].content': 15,
+        'messages[2].content': 25,
+      },
+      estimated: 55,
+      scale: 1,
+    },
+  });
+  await view.poll();
+  const tiles = descendants([view.el('token-map')]).filter((item) =>
+    item.className.split(' ').includes('token-map-tile'),
+  );
+  assert.equal(
+    tiles
+      .filter((tile) => tile.dataset.kind === 'plugins')
+      .reduce((sum, tile) => sum + Number(tile.dataset.tokens), 0),
+    35,
+  );
+  assert.equal(Number(tiles.find((tile) => tile.dataset.kind === 'user')?.dataset.tokens), 15);
+  assert.match(view.el('token-map').text(), /other-extension-state/);
+  assert.match(view.el('token-map').text(), /来源未记录/);
+  const system = tiles.find((tile) => tile.dataset.kind === 'system');
+  assert.equal(Number(system?.dataset.tokens), 5);
+  system?.listeners.click?.();
+  const preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /Effective history rules/);
+  assert.doesNotMatch(preview?.text() ?? '', /Obsolete base/);
+});
+
 test('token map follows new requests, chart selection, and updated request details', async () => {
   const first = {
     ...request,

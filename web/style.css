@@ -253,12 +253,12 @@ button:disabled {
   --map-border: #9bb8df;
   --map-ink: #315781;
 }
-.map-project {
+.map-user {
   --map-bg: #e0edd5;
   --map-border: #acc88e;
   --map-ink: #486837;
 }
-.map-skills {
+.map-plugins {
   --map-bg: #d8eee9;
   --map-border: #91c6bc;
   --map-ink: #346b60;
@@ -273,11 +273,22 @@ button:disabled {
   --map-border: #dcb582;
   --map-ink: #855f31;
 }
-.map-turns {
+.map-output {
   --map-bg: #e7def4;
   --map-border: #b7a1d1;
   --map-ink: #665182;
 }
+.map-thinking {
+  --map-bg: #eee4f3;
+  --map-border: #c2a4d1;
+  --map-ink: #79518b;
+}
+.map-calls {
+  --map-bg: #f4eccf;
+  --map-border: #d5c17d;
+  --map-ink: #7e692c;
+}
+.map-unknown,
 .map-unattributed {
   --map-bg: #f0f1f0;
   --map-border: #c5cac6;
