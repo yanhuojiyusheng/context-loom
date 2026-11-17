@@ -52,7 +52,15 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
       capturedAt: new Date().toISOString(),
       branchId: 'leaf',
       systemPrompt: 'system\0🙂',
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'runtime only\0🙂' }] }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'runtime only\0🙂' }] },
+        {
+          role: 'custom',
+          customType: 'pi-goal-live-context',
+          content: 'Goal context',
+          display: false,
+        },
+      ],
       tools: [{ name: 'read', parameters: { type: 'object' } }],
       model: { provider: 'native', id: 'model', api: 'openai-completions' },
       thinkingLevel: 'high',
@@ -70,7 +78,12 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     assert.deepEqual(view.snapshot, {
       ...snapshot,
       contextFormat: 'request',
-      messages: [{ role: 'system', content: snapshot.systemPrompt }, ...snapshot.messages],
+      messages: [
+        { role: 'system', content: snapshot.systemPrompt },
+        snapshot.messages[0],
+        { role: 'user', content: 'Goal context' },
+      ],
+      messageOrigins: { 2: { role: 'custom', customType: 'pi-goal-live-context' } },
       tools: snapshot.tools.map((tool) => ({ type: 'function', function: tool })),
     });
     const unchanged = (await (

@@ -1,5 +1,5 @@
 import type { PiNativeContext } from './pi-current.ts';
-import { canonicalPiMessage, canonicalPiTool } from './pi-reconstructed.ts';
+import { canonicalPiMessage, canonicalPiTool, piMessageOrigins } from './pi-reconstructed.ts';
 import { object } from './protocol.ts';
 import type { RequestBody } from './storage.ts';
 
@@ -11,6 +11,18 @@ export function piContextRequest(request: RequestBody): RequestBody {
         messages: request.messages.map((message) => canonicalPiMessage(object(message))),
       }
     : request;
+}
+
+/** Keep native custom-message attribution after the request adapter removes envelopes. */
+export function piCurrentMessageOrigins(snapshot: PiNativeContext) {
+  return piMessageOrigins(
+    snapshot.contextFormat === 'request'
+      ? snapshot.messages
+      : [
+          ...(snapshot.systemPrompt ? [{ role: 'system' }] : []),
+          ...snapshot.messages.map(object).filter((message) => message.role !== 'system'),
+        ],
+  );
 }
 
 /** Pi is an input adapter; the page and tokenizer consume the ordinary request format. */

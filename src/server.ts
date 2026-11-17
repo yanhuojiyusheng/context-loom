@@ -19,7 +19,11 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { PiCurrentBroker } from './pi-current.ts';
-import { piContextRequest, piCurrentRequest } from './pi-current-context.ts';
+import {
+  piContextRequest,
+  piCurrentMessageOrigins,
+  piCurrentRequest,
+} from './pi-current-context.ts';
 import { PiCurrentFiles } from './pi-current-files.ts';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
 import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
@@ -536,6 +540,7 @@ export function createLoomServer({
             );
           if (view.snapshot) {
             const request = piCurrentRequest(view.snapshot);
+            const origins = piCurrentMessageOrigins(view.snapshot);
             const estimate = details.currentTokens(
               `pi-current:${session}:${view.instanceId ?? 'file'}:${view.snapshotId}`,
               request,
@@ -552,6 +557,7 @@ export function createLoomServer({
                 snapshot: {
                   ...view.snapshot,
                   contextFormat: 'request',
+                  ...(Object.keys(origins).length ? { messageOrigins: origins } : {}),
                   messages: request.messages,
                   tools: request.tools,
                 },

@@ -109,6 +109,61 @@ test('Pi history becomes one canonical request per response, with each original 
   assert.equal(requests[1]?.summary.source, 'pi-history');
 });
 
+test('reconstructed requests retain custom input provenance beside the unchanged model payload', () => {
+  const rows = [
+    { type: 'session', version: 3, id: 'session' },
+    {
+      type: 'message',
+      id: 'system',
+      parentId: null,
+      message: { role: 'system', content: 'Rules' },
+    },
+    {
+      type: 'message',
+      id: 'user',
+      parentId: 'system',
+      message: { role: 'user', content: 'Question' },
+    },
+    {
+      type: 'custom_message',
+      id: 'goal',
+      parentId: 'user',
+      customType: 'pi-goal-live-context',
+      content: 'Goal context',
+      display: false,
+    },
+    {
+      type: 'message',
+      id: 'reply',
+      parentId: 'goal',
+      message: { role: 'assistant', content: 'Reply', model: 'model' },
+    },
+  ];
+  const parsed = parsePiHistory(
+    Buffer.from(`${rows.map((row) => JSON.stringify(row)).join('\n')}\n`),
+  );
+  const input = [...reconstructPiRequests(source, parsed.entries)][0];
+  assert(input);
+  assert.deepEqual(input.summary.messageOrigins, {
+    2: { role: 'custom', customType: 'pi-goal-live-context' },
+  });
+  assert.deepEqual(input.request.messages, [
+    { role: 'system', content: 'Rules' },
+    { role: 'user', content: 'Question' },
+    { role: 'user', content: 'Goal context' },
+  ]);
+  assert.equal(Object.hasOwn(input.request, 'messageOrigins'), false);
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    storage.importPiRequest(input);
+    assert.deepEqual(storage.get(input.id)?.summary.messageOrigins, input.summary.messageOrigins);
+    assert.deepEqual(storage.get(input.id)?.request, input.request);
+  } finally {
+    storage.close();
+  }
+});
+
 test('imported Pi requests use normal snapshots and objects, never pi_entry_bodies, and are idempotent', () => {
   const storage = new Storage(':memory:');
   try {

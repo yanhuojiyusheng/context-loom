@@ -43,6 +43,26 @@ export type PiRequestImport = {
   };
 };
 
+export type PiMessageOrigins = Record<number, { role: string; customType?: string }>;
+
+/** Display provenance stays outside the model payload and its token accounting. */
+export function piMessageOrigins(messages: readonly unknown[]): PiMessageOrigins {
+  const origins: PiMessageOrigins = {};
+  for (const [index, value] of messages.entries()) {
+    const message = object(value);
+    if (
+      message.role === 'custom' ||
+      message.role === 'compactionSummary' ||
+      message.role === 'branchSummary'
+    )
+      origins[index] = {
+        role: message.role,
+        ...(typeof message.customType === 'string' ? { customType: message.customType } : {}),
+      };
+  }
+  return origins;
+}
+
 export function canonicalPiMessage(message: PiRecord): PiRecord {
   const { content, toolCallId, toolName, role } = message;
   const converted: PiRecord = {
@@ -288,7 +308,10 @@ export function* reconstructPiRequests(
     const model = typeof assistant.model === 'string' ? assistant.model : null;
     const responseId = typeof assistant.responseId === 'string' ? assistant.responseId : null;
     const system = piHistorySystemPrompt(messages);
-    const messageUnits = messages.filter((message) => message.role !== 'system').map(messageUnit);
+    const contextMessages = messages.filter((message) => message.role !== 'system');
+    const origins = piMessageOrigins([...(system ? [{ role: 'system' }] : []), ...contextMessages]);
+    const originMetadata = Object.keys(origins).length ? { messageOrigins: origins } : {};
+    const messageUnits = contextMessages.map(messageUnit);
     if (system) {
       let unit = systems.get(system);
       if (!unit) {
@@ -345,6 +368,7 @@ export function* reconstructPiRequests(
       .update(
         JSON.stringify({
           request: { ...(model ? { model } : {}), ...unitHashes },
+          ...originMetadata,
           response: responseHash,
           captureFallback,
           createdAt,
@@ -376,6 +400,7 @@ export function* reconstructPiRequests(
       status: failure ? (assistant.stopReason === 'aborted' ? 'interrupted' : 'error') : 'complete',
       summary: {
         source: 'pi-history',
+        ...originMetadata,
         responseId,
         responseModel: model,
         usage,
