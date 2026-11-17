@@ -4,6 +4,7 @@ import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -130,6 +131,7 @@ export async function ensureService(
   const logPath = join(dataDir, 'service.log');
   let startup: { pid: number; logStart: number } | undefined;
   let spawnError: Error | undefined;
+  let waitingForDirectory = false;
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
@@ -137,6 +139,12 @@ export async function ensureService(
     const info = await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
     if (info) return checkDirectory(info);
     if (!startup && !(await listening(address))) {
+      // Closing the HTTP listener precedes draining storage and releasing the directory lock.
+      waitingForDirectory = dataDirectoryLocked(dataDir);
+      if (waitingForDirectory) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        continue;
+      }
       await mkdir(dataDir, { recursive: true });
       startup = await coordinateServiceStart(dataDir, address.origin, async () => {
         await access(options.cliPath);
@@ -169,7 +177,9 @@ export async function ensureService(
     if (startup && !alive(startup.pid)) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  let diagnostic = '';
+  let diagnostic = waitingForDirectory
+    ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
+    : '';
   if (startup) {
     const output = await open(logPath, 'r').catch(() => undefined);
     if (output)

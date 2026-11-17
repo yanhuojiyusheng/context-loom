@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -17,4 +17,34 @@ export function lockDataDirectory(dataDir: string): () => void {
     throw error;
   }
   return () => db.close();
+}
+
+/**
+ * Whether another process still holds the directory lock — for example a service whose port is
+ * already closed but whose storage is still draining. A read-only probe cannot take the lock
+ * from a waiting service; a missing lock file means nobody has ever held it.
+ */
+export function dataDirectoryLocked(dataDir: string): boolean {
+  if (!existsSync(join(dataDir, '.loom-lock.sqlite'))) return false;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(join(dataDir, '.loom-lock.sqlite'), { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 0');
+    db.prepare('SELECT count(*) FROM sqlite_master').get();
+    return false;
+  } catch (error) {
+    if (isLockedError(error)) return true;
+    throw error;
+  } finally {
+    db?.close();
+  }
+}
+
+function isLockedError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | undefined)?.errcode;
+  return typeof errcode === 'number'
+    ? [5, 6].includes(errcode & 0xff)
+    : /database is locked|database table is locked/i.test(
+        error instanceof Error ? error.message : String(error),
+      );
 }
