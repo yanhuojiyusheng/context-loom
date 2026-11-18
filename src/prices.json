@@ -1,6 +1,9 @@
 {
   "source": "pi packages/ai/src/providers/data",
-  "additionalSources": ["https://mimo.mi.com/models/zh-CN/mimo-v2.5"],
+  "additionalSources": [
+    "https://mimo.mi.com/models/zh-CN/mimo-v2.5",
+    "https://ai.google.dev/gemini-api/docs/pricing"
+  ],
   "revision": "d57c2d21916eaad1158031526ac6ec860eae5f14",
   "currency": "USD",
   "perTokens": 1000000,
@@ -716,6 +719,18 @@
         "cacheRead": 0.1,
         "cacheWrite": 0
       },
+      "gemini-4-carbon": {
+        "input": 2,
+        "output": 10,
+        "cacheRead": 0.1,
+        "cacheWrite": 0
+      },
+      "gemini-4-hydrogen": {
+        "input": 1.5,
+        "output": 7.5,
+        "cacheRead": 0.075,
+        "cacheWrite": 0
+      },
       "gemini-flash-latest": {
         "input": 1.5,
         "output": 9,
@@ -747,6 +762,12 @@
         "input": 1,
         "output": 5,
         "cacheRead": 0.1,
+        "cacheWrite": 0
+      },
+      "gemini-robotics-er-2-streaming-preview": {
+        "input": 1,
+        "output": 5,
+        "cacheRead": 0,
         "cacheWrite": 0
       },
       "gemma-4-26b-a4b-it": {

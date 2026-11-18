@@ -275,3 +275,142 @@ test('indexed price lookup resolves every catalog entry and qualified name', () 
       }
     }
 });
+
+test('Google models resolve official channels and reject unverified prefixes', () => {
+  const hydrogen = officialPrice('google/gemini-4-hydrogen');
+  assert.ok(hydrogen);
+  assert.equal(hydrogen.provider, 'google');
+  assert.equal(hydrogen.model, 'gemini-4-hydrogen');
+  for (const alias of [
+    'gemini-4-hydrogen',
+    'google/models/gemini-4-hydrogen',
+    'models/gemini-4-hydrogen',
+    'google-vertex/gemini-4-hydrogen',
+    'google-vertex/models/gemini-4-hydrogen',
+    'google-vertex/publishers/google/models/gemini-4-hydrogen',
+    'google-gemini-cli/gemini-4-hydrogen',
+    'google-antigravity/gemini-4-hydrogen',
+  ]) {
+    assert.deepEqual(officialPrice(alias), hydrogen, alias);
+  }
+  assert.equal(officialPrice('gemini-4-carbon')?.model, 'gemini-4-carbon');
+  assert.deepEqual(officialPrice('gemini-3-flash'), officialPrice('google/gemini-3-flash-preview'));
+  assert.deepEqual(officialPrice('gemini-3.1-pro'), officialPrice('google/gemini-3.1-pro-preview'));
+  for (const invalid of [
+    'other/models/gemini-4-hydrogen',
+    'evil-google/gemini-4-hydrogen',
+    'openai/models/gpt-5',
+    'google/unknown-model',
+    'gemma-4-31b-it',
+  ]) {
+    assert.equal(officialPrice(invalid), null, invalid);
+  }
+});
+
+test('Google scheduled price changes and auto-routing follow Pacific Time', () => {
+  const oneMillionInput = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const over200k = { input: 200_001, output: 0, cacheRead: 0, cacheWrite: 0 };
+  // Gemini 4 Carbon / Argon: 2026-12-01 00:00 PST (08:00Z) 起从 $2/$10/$0.1 调为 $4/$20/$0.2
+  for (const model of ['gemini-4-carbon', 'gemini-4-argon']) {
+    assert.equal(
+      makeCostSnapshot(model, '2026-12-01T07:59:59Z', oneMillionInput)?.amount,
+      2,
+      model,
+    );
+    assert.equal(
+      makeCostSnapshot(model, '2026-12-01T08:00:00Z', oneMillionInput)?.amount,
+      4,
+      model,
+    );
+  }
+  // Gemini 3.8 / 3.7 / 3.6 Flash: 2027-01-01 00:00 PST (08:00Z) 起从 $0.75 调为 $1.5
+  for (const model of ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash']) {
+    assert.equal(
+      makeCostSnapshot(model, '2027-01-01T07:59:59Z', oneMillionInput)?.amount,
+      0.75,
+      model,
+    );
+    assert.equal(
+      makeCostSnapshot(model, '2027-01-01T08:00:00Z', oneMillionInput)?.amount,
+      1.5,
+      model,
+    );
+  }
+  // Gemini Robotics ER 2: 2027-01-01 00:00 PST (08:00Z) 起从 $1 调为 $2
+  assert.equal(
+    makeCostSnapshot('gemini-robotics-er-2-preview', '2027-01-01T07:59:59Z', oneMillionInput)
+      ?.amount,
+    1,
+  );
+  assert.equal(
+    makeCostSnapshot('gemini-robotics-er-2-preview', '2027-01-01T08:00:00Z', oneMillionInput)
+      ?.amount,
+    2,
+  );
+  // Gemini 2.5 Pro: 2026-12-01 00:00 PST 起自动路由至 Gemini 3.8 Flash 并按其费率计费
+  const under200k = { input: 100_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  assert.equal(
+    makeCostSnapshot('gemini-2.5-pro', '2026-12-01T07:59:59Z', under200k)?.amount,
+    0.125,
+  );
+  assert.equal(
+    makeCostSnapshot('gemini-2.5-pro', '2026-12-01T07:59:59Z', over200k)?.amount,
+    (200_001 * 2.5) / 1_000_000,
+  );
+  assert.equal(
+    makeCostSnapshot('gemini-2.5-pro', '2026-12-01T08:00:00Z', under200k)?.amount,
+    0.075,
+  );
+  assert.equal(
+    makeCostSnapshot('gemini-2.5-pro', '2026-12-01T08:00:00Z', over200k)?.amount,
+    (200_001 * 0.75) / 1_000_000,
+  );
+  assert.equal(makeCostSnapshot('gemini-2.5-pro', '2027-01-01T08:00:00Z', under200k)?.amount, 0.15);
+});
+
+test('Google captured replies price known usage without a separate cache-write counter', () => {
+  const timestamp = '2026-11-18T07:16:29.000Z';
+  const usage = {
+    prompt_tokens: 126035,
+    completion_tokens: 135,
+    prompt_tokens_details: { cached_tokens: 123986 },
+    total_tokens: 126214,
+  };
+  const cost = snapshotCapturedReply('google/models/gemini-4-hydrogen', usage, timestamp);
+  assert.equal(cost?.provider, 'google');
+  assert.equal(cost?.model, 'gemini-4-hydrogen');
+  const expected = (2049 * 1.5 + 123986 * 0.075 + 135 * 7.5) / 1_000_000;
+  assert.ok(Math.abs((cost?.amount ?? 0) - expected) < 1e-12);
+  assert.equal(
+    snapshotCapturedReply(
+      'google/models/gemini-4-hydrogen',
+      { prompt_tokens: 11089, completion_tokens: 5, total_tokens: 11124 },
+      timestamp,
+    ),
+    null,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'google/models/gemini-4-hydrogen',
+      {
+        prompt_tokens: 1000,
+        completion_tokens: 10,
+        prompt_tokens_details: { cached_tokens: 1001 },
+      },
+      timestamp,
+    ),
+    null,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'google/models/gemini-4-hydrogen',
+      {
+        prompt_tokens: 1000,
+        completion_tokens: 10,
+        prompt_tokens_details: { cached_tokens: 100, cache_write_tokens: -1 },
+      },
+      timestamp,
+    ),
+    null,
+  );
+});

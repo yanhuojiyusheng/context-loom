@@ -1058,3 +1058,82 @@ test('captured usage that reports cached_tokens is priced instead of cached as u
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('old unavailable Google costs are recalculated only when cached_tokens is present', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({
+      id: 'g-complete',
+      sessionId: 's',
+      createdAt: '2026-11-18T07:16:29.000Z',
+      request: {
+        model: 'google/models/gemini-4-hydrogen',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    storage.complete('g-complete', {
+      status: 'complete',
+      response: {
+        model: 'google/models/gemini-4-hydrogen',
+        usage: {
+          prompt_tokens: 126035,
+          completion_tokens: 135,
+          prompt_tokens_details: { cached_tokens: 123986 },
+          total_tokens: 126214,
+        },
+      },
+      rawResponse: 'original google response',
+    });
+    storage.create({
+      id: 'g-missing-cache',
+      sessionId: 's',
+      createdAt: '2026-11-18T07:12:00.000Z',
+      request: {
+        model: 'google/models/gemini-4-hydrogen',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    storage.complete('g-missing-cache', {
+      status: 'complete',
+      response: {
+        model: 'google/models/gemini-4-hydrogen',
+        usage: {
+          prompt_tokens: 11089,
+          completion_tokens: 5,
+          total_tokens: 11124,
+        },
+      },
+      rawResponse: 'original google response 2',
+    });
+    const before = storage.get('g-complete');
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const oldVersion = costCacheVersion.replace(':google-pricing-2026-11-18-v1', '');
+    assert.notEqual(oldVersion, costCacheVersion);
+    db.prepare('DELETE FROM request_costs').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO request_cost_unavailable(record_id,version) VALUES (?,?)',
+    ).run('g-complete', oldVersion);
+    db.prepare(
+      'INSERT OR REPLACE INTO request_cost_unavailable(record_id,version) VALUES (?,?)',
+    ).run('g-missing-cache', oldVersion);
+    const rows = storage.list(['s']);
+    const pricedRow = rows.find((row) => row.id === 'g-complete');
+    const unpricedRow = rows.find((row) => row.id === 'g-missing-cache');
+    const expected = (2049 * 1.5 + 123986 * 0.075 + 135 * 7.5) / 1_000_000;
+    assert.ok(
+      Math.abs(
+        ((pricedRow?.summary.cost as { amount?: number } | undefined)?.amount ?? 0) - expected,
+      ) < 1e-12,
+    );
+    assert.equal(unpricedRow?.summary.cost, undefined);
+    const totals = storage.listSessionCostTotals();
+    assert.equal(
+      totals.reduce((sum, item) => sum + item.covered, 0),
+      1,
+    );
+    assert.ok(Math.abs(totals.reduce((sum, item) => sum + item.amount, 0) - expected) < 1e-12);
+    assert.deepEqual(storage.get('g-complete'), before);
+  } finally {
+    storage.close();
+  }
+});

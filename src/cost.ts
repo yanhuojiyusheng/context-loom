@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -54,9 +54,30 @@ const catalogIndex = (() => {
   return { byModel, byQualified };
 })();
 
+const GOOGLE_MODEL_PREFIXES = [
+  'google-vertex/publishers/google/models/',
+  'google-vertex/models/',
+  'google/models/',
+  'google-vertex/',
+  'google-gemini-cli/',
+  'google-antigravity/',
+  'models/',
+];
+
+const GOOGLE_MODEL_ALIASES: Record<string, string> = {
+  'gemini-3-flash': 'google/gemini-3-flash-preview',
+  'gemini-3.1-pro': 'google/gemini-3.1-pro-preview',
+};
+
 // 已验证的别名映射到原厂目录，其余名称仍要求精确匹配。
 export function officialPrice(model: string): CatalogEntry | null {
   const name = model.trim().toLowerCase();
+  const googlePrefix = GOOGLE_MODEL_PREFIXES.find((prefix) => name.startsWith(prefix));
+  const strippedGoogle = googlePrefix ? name.slice(googlePrefix.length) : undefined;
+  const googleAlias =
+    strippedGoogle !== undefined
+      ? (GOOGLE_MODEL_ALIASES[strippedGoogle] ?? `google/${strippedGoogle}`)
+      : GOOGLE_MODEL_ALIASES[name];
   const canonical =
     /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
       name,
@@ -66,7 +87,7 @@ export function officialPrice(model: string): CatalogEntry | null {
         ? `zai/${name.slice(5)}`
         : name.startsWith('codex/')
           ? `openai/${name.slice(6)}`
-          : name;
+          : (googleAlias ?? name);
   // 同一目录名可能同时命中未限定名和 provider/id；按对象去重后仍要求唯一候选。
   const candidates = [
     ...new Set([
@@ -76,8 +97,8 @@ export function officialPrice(model: string): CatalogEntry | null {
   ];
   if (candidates.length !== 1) return null;
   const result = candidates[0];
+  if (!result || (googlePrefix && result.provider !== 'google')) return null;
   if (
-    !result ||
     [
       result.rates.input,
       result.rates.output,
@@ -134,6 +155,32 @@ export function deepSeekPeriod(timestamp: string, holiday?: boolean): PeakStatus
   return holiday === undefined ? 'unknown' : holiday ? 'off-peak' : 'peak';
 }
 
+// Google 官方调价和路由切换时间以美国太平洋时间（PST, UTC-8）零点为准。
+// https://ai.google.dev/gemini-api/docs/pricing
+const GOOGLE_DEC_2026_PT = Date.parse('2026-12-01T08:00:00Z');
+const GOOGLE_JAN_2027_PT = Date.parse('2027-01-01T08:00:00Z');
+
+function googleRatesForTime(model: string, base: CostRates, time: number): CostRates {
+  if ((model === 'gemini-4-carbon' || model === 'gemini-4-argon') && time >= GOOGLE_DEC_2026_PT)
+    return { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
+  if (
+    (model === 'gemini-3.8-flash' ||
+      model === 'gemini-3.7-flash' ||
+      model === 'gemini-3.6-flash') &&
+    time >= GOOGLE_JAN_2027_PT
+  )
+    return { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 };
+  if (model === 'gemini-2.5-pro' && time >= GOOGLE_DEC_2026_PT)
+    return time >= GOOGLE_JAN_2027_PT
+      ? { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 }
+      : { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 };
+  if (model === 'gemini-robotics-er-2-preview' && time >= GOOGLE_JAN_2027_PT)
+    return { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 };
+  if (model === 'gemini-robotics-er-2-streaming-preview' && time >= GOOGLE_JAN_2027_PT)
+    return { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 };
+  return base;
+}
+
 export function makeCostSnapshot(
   model: string,
   timestamp: string,
@@ -169,7 +216,9 @@ export function makeCostSnapshot(
         }
       : {}),
   });
-  const rates = scale(price.rates);
+  const rates = scale(
+    price.provider === 'google' ? googleRatesForTime(price.model, price.rates, time) : price.rates,
+  );
   const amount = estimateCost(usage, rates);
   return amount === null
     ? null
@@ -180,7 +229,9 @@ export function makeCostSnapshot(
         priceVersion:
           price.provider === 'deepseek'
             ? `${price.version}:deepseek-calendar-2026-2027-v2`
-            : price.version,
+            : price.provider === 'google'
+              ? `${price.version}:google-pricing-2026-11-18-v1`
+              : price.version,
         rates,
         amount,
         period,
@@ -240,13 +291,15 @@ export function snapshotCapturedReply(
     usage.prompt_cache_hit_tokens ??
     usage.cached_read_tokens ??
     usage.cached_tokens;
-  // DeepSeek bills cache hits, cache misses and output; no separate cache-write counter is needed.
+  // DeepSeek and Google Gemini bill cache hits, cache misses and output; no separate cache-write counter is needed.
   // https://api-docs.deepseek.com/quick_start/pricing
+  // https://ai.google.dev/gemini-api/docs/pricing
+  const provider = officialPrice(model)?.provider;
   const cacheWrite =
     details.cache_write_tokens ??
     usage.cache_creation_input_tokens ??
     usage.cache_write_tokens ??
-    (officialPrice(model)?.provider === 'deepseek' ? 0 : undefined);
+    (provider === 'deepseek' || provider === 'google' ? 0 : undefined);
   const values = [prompt, output, cacheRead, cacheWrite];
   if (
     !values.every((value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
