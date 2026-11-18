@@ -1088,6 +1088,26 @@ const nativeCurrent = {
   },
 };
 
+function tokenMapElements(view: { el(id: string): Element }, className: string): Element[] {
+  return descendants([view.el('token-map')]).filter((item) =>
+    item.className.split(' ').includes(className),
+  );
+}
+function openTokenMapCategory(view: { el(id: string): Element }, kind: string) {
+  const category = tokenMapElements(view, 'token-map-key').find(
+    (item) => item.dataset.category === kind,
+  );
+  assert(category?.listeners.click);
+  category.listeners.click();
+}
+
+function openTokenMapContent(view: { el(id: string): Element }, kind: string) {
+  openTokenMapCategory(view, kind);
+  const content = tokenMapElements(view, 'token-map-tile')[0];
+  assert(content?.listeners.click);
+  content.listeners.click();
+}
+
 test('token map accounts for sent input once and sizes blocks by their token share', async () => {
   const payload = {
     tools: [{ type: 'function', function: { name: 'read' } }],
@@ -1150,28 +1170,29 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   assert(html.indexOf('id="context-chart"') < html.indexOf('id="token-map"'));
   assert(html.indexOf('id="token-map"') < html.indexOf('class="toolbar"'));
   assert.doesNotMatch(html, /<button\b[^>]*\bid="token-map"/);
-  const tiles = descendants([view.el('token-map')]).filter((item) =>
-    item.className.split(' ').includes('token-map-tile'),
-  );
+  const categories = tokenMapElements(view, 'token-map-category');
   assert.equal(
-    tiles.reduce((sum, tile) => sum + Number(tile.dataset.tokens), 0),
+    categories.reduce((sum, tile) => sum + Number(tile.dataset.tokens), 0),
     1200,
   );
-  const result = tiles.find((item) => item.dataset.kind === 'results');
-  assert(result);
-  assert.equal(Number(result.dataset.tokens), 400);
-  assert.match(result.text(), /read/);
-  const remainder = tiles.find((item) => item.dataset.kind === 'unattributed');
+  assert.equal(tokenMapElements(view, 'token-map-tile').length, 0);
+  assert.equal(tokenMapElements(view, 'token-map-preview')[0]?.hidden, true);
+  const resultCategory = categories.find((item) => item.dataset.kind === 'results');
+  assert(resultCategory?.listeners.click);
+  assert.equal(Number(resultCategory.dataset.tokens), 400);
+  assert.match(resultCategory.text(), /工具结果/);
+  assert.doesNotMatch(resultCategory.text(), /read/);
+  const remainder = categories.find((item) => item.dataset.kind === 'unattributed');
   assert.equal(Number(remainder?.dataset.tokens), 190);
-  // Child rectangles use their exact fraction of the group's area, with no inflated minimum.
-  const group = descendants([view.el('token-map')]).find(
-    (item) => item.dataset.kind === 'results' && item.className === 'token-map-group',
-  );
-  assert(group);
   const area = (element: Element) =>
     Number.parseFloat(element.style.width ?? '') * Number.parseFloat(element.style.height ?? '');
-  assert(Math.abs(area(group) / 10000 - 1 / 3) < 0.00001);
-  result.listeners.click?.();
+  assert(Math.abs(area(resultCategory) / 10000 - 1 / 3) < 0.00001);
+  resultCategory.listeners.click();
+  const result = tokenMapElements(view, 'token-map-tile')[0];
+  assert(result?.listeners.click);
+  assert.match(result.text(), /read × 1/);
+  assert.equal(tokenMapElements(view, 'token-map-preview')[0]?.hidden, true);
+  result.listeners.click();
   const preview = descendants([view.el('token-map')]).find(
     (item) => item.className === 'token-map-preview',
   );
@@ -1182,6 +1203,131 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   );
   assert.doesNotMatch(view.el('token-map').text(), /Not sent thinking|New response excluded/);
   assert.match(view.el('content').text(), /New response excluded/);
+  const controls = descendants([view.el('token-map')]);
+  const resultsEntry = controls.find(
+    (item) => item.tagName === 'button' && item.dataset.category === 'results',
+  );
+  assert(resultsEntry?.listeners.click);
+  resultsEntry.listeners.click();
+  const zoomed = descendants([view.el('token-map')]);
+  assert.match(view.el('token-map').text(), /工具结果/);
+  assert(
+    zoomed
+      .filter((item) => item.className.split(' ').includes('token-map-tile'))
+      .every((item) => item.dataset.kind === 'results'),
+  );
+  const back = zoomed.find((item) => item.tagName === 'button' && item.text().includes('返回总览'));
+  assert(back?.listeners.click);
+  back.listeners.click();
+  const restored = tokenMapElements(view, 'token-map-category');
+  assert(restored.some((item) => item.dataset.kind === 'results'));
+  assert(restored.some((item) => item.dataset.kind !== 'results'));
+  assert.equal(tokenMapElements(view, 'token-map-preview')[0]?.hidden, true);
+  assert.equal(tokenMapElements(view, 'token-map-preview')[0]?.text(), '');
+});
+
+test('tool result folders preserve tool groups, call order, token weights, and parent navigation', async () => {
+  const messages = [
+    ...Array.from({ length: 12 }, (_, index) => ({
+      role: 'tool',
+      name: 'codemode',
+      content:
+        index === 2
+          ? [
+              { type: 'text', text: 'result-03' },
+              { type: 'text', text: 'extra-part' },
+            ]
+          : `result-${String(index + 1).padStart(2, '0')}`,
+    })),
+    { role: 'tool', name: 'read', content: 'single-read-result' },
+    { role: 'user', content: 'Largest category so returning must not use the first category' },
+  ];
+  const units = Object.fromEntries(
+    messages
+      .flatMap((_, index) =>
+        index === 2
+          ? [
+              ['messages[2].content[0]', 5],
+              ['messages[2].content[1]', 25],
+            ]
+          : [
+              [
+                `messages[${index}].content`,
+                index === 13 ? 2000 : index === 12 ? 20 : (index + 1) * 10,
+              ],
+            ],
+      )
+      .reverse(),
+  );
+  const captured = {
+    ...request,
+    request: { messages },
+    forwardedRequest: { messages },
+    response: { ...request.response, usage: { prompt_tokens: 2800 } },
+    tokens: { estimated: 2800, scale: { hidden: null, messages: 1, tools: 1 }, units },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  const preview = () => tokenMapElements(view, 'token-map-preview')[0];
+  assert.equal(tokenMapElements(view, 'token-map-category').length, 2);
+  assert.equal(tokenMapElements(view, 'token-map-tile').length, 0);
+  assert.equal(preview()?.hidden, true);
+  openTokenMapCategory(view, 'results');
+  let groups = tokenMapElements(view, 'token-map-tile');
+  assert.equal(groups.length, 2);
+  assert.match(groups[0]?.text() ?? '', /codemode × 12/);
+  assert.match(groups[1]?.text() ?? '', /read × 1/);
+  assert.equal(preview()?.hidden, true);
+  assert.equal(preview()?.text(), '');
+  groups[0]?.listeners.click?.();
+  let leaves = tokenMapElements(view, 'token-map-tile');
+  assert.equal(leaves.length, 12);
+  assert.match(leaves[0]?.text() ?? '', /codemode 1/);
+  assert.match(leaves[11]?.text() ?? '', /codemode 12/);
+  assert.deepEqual(
+    leaves.map((tile) => Number(tile.dataset.tokens)),
+    Array.from({ length: 12 }, (_, index) => (index + 1) * 10),
+  );
+  const area = (tile: Element) =>
+    Number.parseFloat(tile.style.width ?? '') * Number.parseFloat(tile.style.height ?? '');
+  assert(Math.abs(area(leaves[11]!) / area(leaves[0]!) - 12) < 0.00001);
+  assert.equal(leaves[0]?.attributes['aria-pressed'], 'true');
+  assert.equal(preview()?.hidden, false);
+  assert.match(preview()?.text() ?? '', /result-01/);
+  assert.match(preview()?.text() ?? '', /≈10 token/);
+  assert.doesNotMatch(preview()?.text() ?? '', /result-02|均分/);
+  leaves[4]?.listeners.click?.();
+  assert.match(preview()?.text() ?? '', /第 5 条/);
+  assert.match(preview()?.text() ?? '', /result-05/);
+  assert.match(preview()?.text() ?? '', /≈50 token/);
+  assert.doesNotMatch(preview()?.text() ?? '', /result-04|result-06/);
+  assert.equal(leaves[0]?.attributes['aria-pressed'], 'false');
+  leaves[2]?.listeners.click?.();
+  assert.match(preview()?.text() ?? '', /result-03[\s\S]*extra-part/);
+  assert.match(preview()?.text() ?? '', /≈30 token/);
+  const back = descendants([view.el('token-map')]).find(
+    (item) => item.tagName === 'button' && item.text() === '返回工具结果',
+  );
+  assert(back?.listeners.click);
+  back.listeners.click();
+  groups = tokenMapElements(view, 'token-map-tile');
+  assert.equal(groups.length, 2);
+  assert.match(groups[0]?.text() ?? '', /codemode × 12/);
+  assert.equal(preview()?.hidden, true);
+  assert.equal(preview()?.text(), '');
+  groups[1]?.listeners.click?.();
+  leaves = tokenMapElements(view, 'token-map-tile');
+  assert.equal(leaves.length, 1);
+  assert.equal(leaves[0]?.dataset.entry, '1');
+  assert.match(preview()?.text() ?? '', /single-read-result/);
+  back.listeners.click();
+  back.listeners.click();
+  assert.equal(tokenMapElements(view, 'token-map-category').length, 2);
+  assert.equal(tokenMapElements(view, 'token-map-tile').length, 0);
+  assert.equal(preview()?.hidden, true);
+  assert.equal(preview()?.text(), '');
+  assert.equal(back.hidden, true);
 });
 
 test('token map groups semantic content across turns and separates plugin evidence from user-role input', async () => {
@@ -1256,9 +1402,7 @@ test('token map groups semantic content across turns and separates plugin eviden
   const view = await page('?session=session', [captured], undefined, [], {
     '/api/requests/request-1': captured,
   });
-  const tiles = descendants([view.el('token-map')]).filter((item) =>
-    item.className.split(' ').includes('token-map-tile'),
-  );
+  let tiles = tokenMapElements(view, 'token-map-category');
   const sum = (kind: string) =>
     tiles
       .filter((tile) => tile.dataset.kind === kind)
@@ -1276,7 +1420,9 @@ test('token map groups semantic content across turns and separates plugin eviden
     1225,
   );
   assert.doesNotMatch(view.el('token-map').text(), /第 \d+ 轮/);
-  assert.match(view.el('token-map').text(), /来源未记录/);
+  assert.match(view.el('token-map').text(), /未保存 Pi 输入来源/);
+  openTokenMapCategory(view, 'plugins');
+  tiles = tokenMapElements(view, 'token-map-tile');
   const nativeGoal = tiles.find((tile) => tile.text().includes('pi-goal-live-context'));
   assert(nativeGoal);
   nativeGoal.listeners.click?.();
@@ -1292,7 +1438,10 @@ test('token map groups semantic content across turns and separates plugin eviden
     (item) => item.className === 'token-map-preview',
   );
   assert.match(preview?.text() ?? '', /推测/);
-  const thinking = tiles.find((tile) => tile.dataset.kind === 'thinking');
+  openTokenMapCategory(view, 'thinking');
+  const thinking = tokenMapElements(view, 'token-map-tile').find(
+    (tile) => tile.dataset.kind === 'thinking',
+  );
   assert(thinking);
   thinking.listeners.click?.();
   preview = descendants([view.el('token-map')]).find(
@@ -1300,6 +1449,30 @@ test('token map groups semantic content across turns and separates plugin eviden
   );
   assert.match(preview?.text() ?? '', /First thinking.*Second thinking.*Third thinking/s);
   assert.doesNotMatch(preview?.text() ?? '', /First answer|Second answer|arguments/);
+  openTokenMapCategory(view, 'results');
+  const readResults = tokenMapElements(view, 'token-map-tile').find(
+    (tile) => tile.dataset.kind === 'results',
+  );
+  assert(readResults);
+  readResults.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /第 1 条/);
+  assert.match(preview?.text() ?? '', /First result/);
+  assert.doesNotMatch(preview?.text() ?? '', /Second result/);
+  const entryTiles = descendants([view.el('token-map')]).filter(
+    (item) =>
+      item.className.split(' ').includes('token-map-tile') && item.dataset.kind === 'results',
+  );
+  assert.equal(entryTiles.length, 2);
+  entryTiles[1]?.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /第 2 条/);
+  assert.match(preview?.text() ?? '', /Second result/);
+  assert.doesNotMatch(preview?.text() ?? '', /First result/);
 });
 
 test('native history token map preserves custom message types without guessing user provenance', async () => {
@@ -1337,9 +1510,7 @@ test('native history token map preserves custom message types without guessing u
     },
   });
   await view.poll();
-  const tiles = descendants([view.el('token-map')]).filter((item) =>
-    item.className.split(' ').includes('token-map-tile'),
-  );
+  const tiles = tokenMapElements(view, 'token-map-category');
   assert.equal(
     tiles
       .filter((tile) => tile.dataset.kind === 'plugins')
@@ -1347,11 +1518,13 @@ test('native history token map preserves custom message types without guessing u
     35,
   );
   assert.equal(Number(tiles.find((tile) => tile.dataset.kind === 'user')?.dataset.tokens), 15);
+  openTokenMapCategory(view, 'plugins');
   assert.match(view.el('token-map').text(), /other-extension-state/);
-  assert.match(view.el('token-map').text(), /来源未记录/);
+  assert.match(view.el('token-map').text(), /未保存 Pi 输入来源/);
   const system = tiles.find((tile) => tile.dataset.kind === 'system');
   assert.equal(Number(system?.dataset.tokens), 5);
   system?.listeners.click?.();
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.click?.();
   const preview = descendants([view.el('token-map')]).find(
     (item) => item.className === 'token-map-preview',
   );
@@ -1379,9 +1552,11 @@ test('token map follows new requests, chart selection, and updated request detai
     '/api/requests/request-2': second,
   };
   const view = await page('?session=session', [first], undefined, [], responses);
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /First input/);
   view.setRecords([second, first]);
   await view.poll();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /Second input/);
   assert.match(view.el('token-map').text(), /≈21 token/);
 
@@ -1395,10 +1570,12 @@ test('token map follows new requests, chart selection, and updated request detai
   assert.match(view.el('token-map').text(), /正在加载/);
   pending.resolve(Response.json(first));
   await tick();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /First input/);
   assert.match(view.el('token-map').text(), /≈12 token/);
 
   view.el('raw').listeners.click?.();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /First input/);
   const updated = {
     ...first,
@@ -1423,6 +1600,7 @@ test('token map follows the visible history projection when there are no capture
     tokens: { units: { 'messages[0].content': 25 }, estimated: 25, scale: 1 },
   });
   await view.poll();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /History input/);
   assert.match(view.el('token-map').text(), /≈25 token/);
   view.setProjection({
@@ -1431,6 +1609,7 @@ test('token map follows the visible history projection when there are no capture
     tokens: { units: { 'messages[0].content': 45 }, estimated: 45, scale: 1 },
   });
   await view.poll();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /Revised history/);
   assert.match(view.el('token-map').text(), /≈45 token/);
 });
@@ -1450,11 +1629,10 @@ test('token map uses current context estimates without borrowing a request usage
   });
   view.el('pi-current').listeners.click?.();
   await tick();
-  const tiles = descendants([view.el('token-map')]).filter((item) =>
-    item.className.split(' ').includes('token-map-tile'),
-  );
+  const tiles = tokenMapElements(view, 'token-map-category');
   assert.equal(tiles.length, 1);
   assert.equal(Number(tiles[0]?.dataset.tokens), 150);
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /Current question/);
   assert.doesNotMatch(view.el('token-map').text(), /剩余容量|未归因用量/);
   view.setPiCurrent({
@@ -1469,6 +1647,7 @@ test('token map uses current context estimates without borrowing a request usage
     },
   });
   await view.poll();
+  openTokenMapContent(view, 'user');
   assert.match(view.el('token-map').text(), /Updated current question/);
   assert.match(view.el('token-map').text(), /≈250 token/);
   view.setPiCurrent({ state: 'offline', instances: [] });

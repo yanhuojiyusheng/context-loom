@@ -232,8 +232,15 @@ button:disabled {
   border-radius: 12px;
   background: #fff;
 }
+.token-map-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
 .token-map h2 {
-  margin: 0 0 8px;
+  margin: 0;
   font-size: 19px;
 }
 .token-map-summary {
@@ -252,6 +259,12 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 .token-map-key::before {
   content: "";
@@ -312,6 +325,9 @@ button:disabled {
   gap: 18px;
   align-items: start;
 }
+.token-map-layout.token-map-browsing {
+  grid-template-columns: minmax(0, 1fr);
+}
 .token-map-canvas {
   position: relative;
   height: 440px;
@@ -321,24 +337,7 @@ button:disabled {
   border-radius: 8px;
   background: #fafbf8;
 }
-.token-map-group {
-  position: absolute;
-  overflow: hidden;
-}
-.token-map-group-label {
-  position: absolute;
-  inset: 3px 6px auto;
-  overflow: hidden;
-  color: var(--map-ink);
-  font-size: 11px;
-  line-height: 19px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.token-map-group-body {
-  position: absolute;
-  inset: 24px 3px 3px;
-}
+.token-map-category,
 .token-map-tile {
   position: absolute;
   display: flex;
@@ -357,6 +356,7 @@ button:disabled {
   text-align: left;
   cursor: pointer;
 }
+.token-map-category:hover,
 .token-map-tile:hover {
   background: var(--map-bg);
   box-shadow: inset 0 0 0 1px var(--map-border);
@@ -365,10 +365,12 @@ button:disabled {
 .token-map-tile[aria-pressed="true"] {
   box-shadow: inset 0 0 0 2px var(--map-ink);
 }
+.token-map-category:focus-visible,
 .token-map-tile:focus-visible {
   outline-offset: -4px;
   z-index: 1;
 }
+.token-map-category strong,
 .token-map-tile strong {
   width: 100%;
   overflow: hidden;
@@ -376,6 +378,7 @@ button:disabled {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.token-map-category span,
 .token-map-tile span {
   font-size: 18px;
   font-variant-numeric: tabular-nums;
@@ -408,6 +411,11 @@ button:disabled {
   margin: 0 0 10px;
   overflow-wrap: anywhere;
   font-size: 16px;
+}
+.token-map-entry-label {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 .token-map-preview pre {
   max-height: 308px;

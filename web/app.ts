@@ -1685,10 +1685,12 @@ type TokenMapKind =
   | 'unknown'
   | 'unattributed';
 interface TokenMapBlock {
+  key: string;
   kind: TokenMapKind;
   label: string;
   tokens: number;
   values: Map<string, unknown>;
+  tokensByValue: Map<string, number>;
 }
 const tokenMapLabels: Record<TokenMapKind, string> = {
   system: '系统指令',
@@ -1760,6 +1762,17 @@ function tokenMapPlugin(message: Record<string, unknown>, origin?: unknown): str
     return 'Goal · 内容标记（推测）';
   return undefined;
 }
+function tokenMapResultText(value: unknown): unknown {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return value;
+  const texts = value.map((part) => {
+    const data = object(part);
+    return typeof part === 'string' ? part : typeof data?.text === 'string' ? data.text : undefined;
+  });
+  return texts.every((text): text is string => text !== undefined)
+    ? texts.join('\n')
+    : JSON.stringify(value, null, 2);
+}
 function tokenMapBlocks(
   request: Record<string, unknown>,
   origins?: Readonly<Record<number, unknown>>,
@@ -1792,11 +1805,12 @@ function tokenMapBlocks(
     if (!Number.isFinite(tokens) || tokens <= 0) return;
     let block = blocks.get(key);
     if (!block) {
-      block = { kind, label, tokens: 0, values: new Map() };
+      block = { key, kind, label, tokens: 0, values: new Map(), tokensByValue: new Map() };
       blocks.set(key, block);
     }
     block.tokens += tokens;
     block.values.set(valueKey, value);
+    block.tokensByValue.set(valueKey, (block.tokensByValue.get(valueKey) ?? 0) + tokens);
   };
   add(
     'tools',
@@ -1834,7 +1848,17 @@ function tokenMapBlocks(
         message.toolName ??
         calls.get(String(message.tool_call_id ?? part?.tool_use_id ?? message.toolCallId)) ??
         '工具结果';
-      add(`result:${name}`, 'results', String(name), tokens, value ?? message, path);
+      const wholeResult = ['tool', 'function', 'toolResult'].includes(String(message.role));
+      add(
+        `result:${name}`,
+        'results',
+        String(name),
+        tokens,
+        wholeResult
+          ? tokenMapResultText(message.content ?? message.output ?? message)
+          : (value ?? message),
+        wholeResult ? `messages[${index}]` : path,
+      );
     } else if (message.role === 'assistant') {
       if (
         /\.(?:reasoning|reasoning_content|reasoning_details|thinking)(?:$|\[)/.test(path) ||
@@ -1941,7 +1965,13 @@ function renderTokenMap(
   origins?: Readonly<Record<number, unknown>>,
 ): HTMLElement {
   const section = node('section', undefined, 'token-map');
-  section.append(node('h2', '上下文 Token 分布'));
+  const heading = node('div', undefined, 'token-map-heading');
+  const title = node('h2', '上下文 Token 分布');
+  const back = node('button', '返回上一级');
+  back.type = 'button';
+  back.hidden = true;
+  heading.append(title, back);
+  section.append(heading);
   const blocks = tokenMapBlocks(request, origins);
   if (!blocks.length) {
     section.append(node('p', '暂无可用的 token 分块估算；切回上下文可继续查看内容。', 'empty'));
@@ -1950,6 +1980,7 @@ function renderTokenMap(
   const known = blocks.reduce((sum, block) => sum + block.tokens, 0);
   if (input !== undefined && input > known)
     blocks.push({
+      key: 'unattributed',
       kind: 'unattributed',
       label: '未归因用量',
       tokens: input - known,
@@ -1959,17 +1990,17 @@ function renderTokenMap(
           '实际输入与内容估算的差额，可能包含服务端模板、隐藏内容和估算误差；不代表剩余容量。',
         ],
       ]),
+      tokensByValue: new Map([['note', input - known]]),
     });
   const total = Math.max(known, input ?? 0);
   const measured = input === undefined ? '' : ` · 实测输入 ${formatTokens(input)} token`;
-  section.append(
-    node(
-      'p',
-      `已知内容 ≈${formatTokens(Math.round(known))} token${measured} · 点击色块查看内容`,
-      'token-map-summary',
-    ),
+  const summary = node(
+    'p',
+    `已知内容 ≈${formatTokens(Math.round(known))} token${measured} · 逐层点开查看内容`,
+    'token-map-summary',
   );
-  const groups = [...new Set(blocks.map((block) => block.kind))]
+  section.append(summary);
+  const categories = [...new Set(blocks.map((block) => block.kind))]
     .map((kind) => ({
       kind,
       tokens: blocks
@@ -1978,37 +2009,62 @@ function renderTokenMap(
     }))
     .sort((a, b) => b.tokens - a.tokens);
   const legend = node('div', undefined, 'token-map-legend');
-  for (const group of groups)
-    legend.append(
-      node(
-        'span',
-        `${tokenMapLabels[group.kind]} · ${((group.tokens / total) * 100).toFixed(1)}%`,
-        `token-map-key map-${group.kind}`,
-      ),
+  for (const category of categories) {
+    const entry = node(
+      'button',
+      `${tokenMapLabels[category.kind]} · ${((category.tokens / total) * 100).toFixed(1)}%`,
+      `token-map-key map-${category.kind}`,
     );
+    entry.type = 'button';
+    entry.dataset.category = category.kind;
+    entry.addEventListener('click', () => draw(category.kind));
+    legend.append(entry);
+  }
   const layout = node('div', undefined, 'token-map-layout');
   const canvas = node('div', undefined, 'token-map-canvas');
   canvas.setAttribute('aria-label', '按 token 占比排列的上下文块');
   const preview = node('aside', undefined, 'token-map-preview');
   preview.setAttribute('aria-live', 'polite');
-  const buttons: HTMLElement[] = [];
+  const tiles: HTMLElement[] = [];
+  const grouping = (kind: TokenMapKind) => kind === 'results' || kind === 'calls';
+  const baseLabel = (label: string) => label.replace(/ × \d+$/, '');
   const compactTokens = (tokens: number) =>
     tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : String(Math.round(tokens));
-  const selectBlock = (block: TokenMapBlock, button: HTMLElement) => {
-    for (const item of buttons) item.setAttribute('aria-pressed', String(item === button));
+  const share = (tokens: number) =>
+    `≈${formatTokens(Math.round(tokens))} token · ${((tokens / total) * 100).toFixed(1)}%`;
+  // 数字路径保证调用顺序；同一次结果的内容分段共用自己的累计估算。
+  const entries = (block: TokenMapBlock) =>
+    [...block.values.keys()]
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+      .map((key, index) => ({
+        index: index + 1,
+        key,
+        value: block.values.get(key),
+        tokens: block.tokensByValue.get(key) ?? 0,
+      }));
+  const showPreview = (
+    block: TokenMapBlock,
+    entry?: { index: number; value: unknown; tokens: number },
+  ) => {
+    preview.hidden = false;
+    layout.classList.toggle('token-map-browsing', false);
     preview.replaceChildren(
       node('p', tokenMapLabels[block.kind], 'token-map-preview-kind'),
       node('h3', block.label),
-      node(
-        'p',
-        `≈${formatTokens(Math.round(block.tokens))} token · ${((block.tokens / total) * 100).toFixed(1)}%`,
-        'token-map-preview-count',
-      ),
+      node('p', share(entry?.tokens ?? block.tokens), 'token-map-preview-count'),
+    );
+    if (entry) {
+      preview.append(
+        node('p', `第 ${entry.index} 条`, 'token-map-entry-label'),
+        node('pre', typeof entry.value === 'string' ? entry.value : textOf(entry.value)),
+      );
+      return;
+    }
+    const values = entries(block).map((item) => item.value);
+    preview.append(
       node(
         'pre',
-        [...block.values.values()]
-          .map((value) => (typeof value === 'string' ? value : textOf(value)))
-          .join('\n\n'),
+        values.map((value) => (typeof value === 'string' ? value : textOf(value))).join('\n\n'),
       ),
     );
   };
@@ -2023,49 +2079,89 @@ function renderTokenMap(
     element.style.width = `${(rect.width / width) * 100}%`;
     element.style.height = `${(rect.height / height) * 100}%`;
   };
-  let first: { block: TokenMapBlock; button: HTMLElement } | undefined;
-  for (const rect of tokenMapRects(groups, 0, 0, 1000, 440)) {
-    const group = node('div', undefined, 'token-map-group');
-    group.dataset.kind = rect.item.kind;
-    place(group, rect, 1000, 440);
-    group.append(
-      node(
-        'div',
-        `${tokenMapLabels[rect.item.kind]} · ${compactTokens(rect.item.tokens)}`,
-        `token-map-group-label map-${rect.item.kind}`,
-      ),
-    );
-    const body = node('div', undefined, 'token-map-group-body');
-    const children = blocks
-      .filter((block) => block.kind === rect.item.kind)
-      .sort((a, b) => b.tokens - a.tokens);
-    for (const child of tokenMapRects(children, 0, 0, rect.width, rect.height)) {
-      const tile = node(
+  let selectedKind: TokenMapKind | undefined;
+  let selectedBlock: TokenMapBlock | undefined;
+  const draw = (kind?: TokenMapKind, expanded?: TokenMapBlock) => {
+    selectedKind = kind;
+    selectedBlock = expanded;
+    canvas.replaceChildren();
+    preview.replaceChildren();
+    preview.hidden = true;
+    layout.classList.toggle('token-map-browsing', true);
+    tiles.length = 0;
+    back.hidden = kind === undefined;
+    back.textContent = expanded && kind ? `返回${tokenMapLabels[kind]}` : '返回总览';
+    title.textContent = `上下文 Token 分布${kind ? ` · ${tokenMapLabels[kind]}` : ''}${expanded ? ` · ${baseLabel(expanded.label)}` : ''}`;
+    if (kind === undefined) {
+      for (const rect of tokenMapRects(categories, 0, 0, 1000, 440)) {
+        const button = node('button', undefined, `token-map-category map-${rect.item.kind}`);
+        button.type = 'button';
+        button.dataset.kind = rect.item.kind;
+        button.dataset.tokens = String(rect.item.tokens);
+        button.title = `${tokenMapLabels[rect.item.kind]} · ${share(rect.item.tokens)}`;
+        button.setAttribute('aria-label', button.title);
+        button.append(
+          node('strong', tokenMapLabels[rect.item.kind]),
+          node('span', `≈${compactTokens(rect.item.tokens)}`),
+          node('small', '点击展开', 'token-map-tile-hint'),
+        );
+        place(button, rect, 1000, 440);
+        button.addEventListener('click', () => draw(rect.item.kind));
+        canvas.append(button);
+      }
+      return;
+    }
+    const matches = blocks.filter((block) => block.kind === kind);
+    const items = expanded
+      ? entries(expanded).map((entry) => ({
+          block: expanded,
+          entry,
+          tokens: entry.tokens,
+          label: `${baseLabel(expanded.label)} ${entry.index}`,
+        }))
+      : matches.map((block) => ({
+          block,
+          entry: undefined,
+          tokens: block.tokens,
+          label: block.label,
+        }));
+    for (const rect of tokenMapRects<(typeof items)[number]>(items, 0, 0, 1000, 440)) {
+      const { block, entry, label } = rect.item;
+      const folder = !entry && grouping(block.kind);
+      const button = node(
         'button',
         undefined,
-        `token-map-tile map-${child.item.kind}${child.width < 90 || child.height < 48 ? ' token-map-small' : ''}`,
+        `token-map-tile map-${kind}${rect.width < 90 || rect.height < 48 ? ' token-map-small' : ''}`,
       );
-      tile.type = 'button';
-      tile.dataset.kind = child.item.kind;
-      tile.dataset.tokens = String(child.item.tokens);
-      tile.title = `${child.item.label} · ≈${formatTokens(Math.round(child.item.tokens))} token · ${((child.item.tokens / total) * 100).toFixed(1)}%`;
-      tile.setAttribute('aria-label', tile.title);
-      tile.setAttribute('aria-pressed', 'false');
-      place(tile, child, rect.width, rect.height);
-      tile.append(
-        node('strong', child.item.label),
-        node('span', `≈${compactTokens(child.item.tokens)}`),
-      );
-      tile.addEventListener('click', () => selectBlock(child.item, tile));
-      body.append(tile);
-      buttons.push(tile);
-      if (!first || child.item.tokens > first.block.tokens)
-        first = { block: child.item, button: tile };
+      button.type = 'button';
+      button.dataset.kind = kind;
+      button.dataset.tokens = String(rect.item.tokens);
+      button.dataset.key = block.key;
+      if (entry) button.dataset.entry = String(entry.index);
+      button.title = `${label} · ${share(rect.item.tokens)}`;
+      button.setAttribute('aria-label', button.title);
+      if (!folder) button.setAttribute('aria-pressed', 'false');
+      button.append(node('strong', label), node('span', `≈${compactTokens(rect.item.tokens)}`));
+      if (folder) button.append(node('small', '点击展开', 'token-map-tile-hint'));
+      place(button, rect, 1000, 440);
+      button.addEventListener('click', () => {
+        if (folder) draw(kind, block);
+        else {
+          for (const tile of tiles) tile.setAttribute('aria-pressed', String(tile === button));
+          showPreview(block, entry);
+        }
+      });
+      tiles.push(button);
+      canvas.append(button);
     }
-    group.append(body);
-    canvas.append(group);
-  }
-  if (first) selectBlock(first.block, first.button);
+    const first = items[0]?.entry;
+    if (expanded && first) {
+      tiles[0]?.setAttribute('aria-pressed', 'true');
+      showPreview(expanded, first);
+    }
+  };
+  back.addEventListener('click', () => draw(selectedBlock ? selectedKind : undefined));
+  draw(undefined);
   layout.append(canvas, preview);
   const notes = ['按内容类型聚合历史内容；未计入本次新回复和未发送的补显示思考。'];
   if (blocks.some((block) => block.kind === 'user'))
