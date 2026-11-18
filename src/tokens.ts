@@ -86,6 +86,8 @@ export interface TokenEstimate {
   units: Record<string, number>;
   imageUnits: Record<string, number>;
   unknownImages: string[];
+  // 不透明推理状态随请求携带；密文长度不能换算成模型上下文 token。
+  unknownReasoning?: string[];
   // 分块合计（本地口径，未乘系数、不含基线估算值）。
   estimated: number;
   // 补显示思考的本地估算 token，按消息下标给出（messages[i].reasoning，未乘系数）。
@@ -100,6 +102,59 @@ function estimate(path: string, value: unknown, units: Record<string, number>): 
   return tokens;
 }
 
+function reasoningUnits(
+  path: string,
+  value: unknown,
+  units: Record<string, number>,
+  unknownReasoning: string[],
+): number {
+  let total = 0;
+  let opaque = false;
+  const visit = (part: unknown) => {
+    if (typeof part === 'string') {
+      total += countTokens(part);
+      return;
+    }
+    if (Array.isArray(part)) {
+      part.forEach(visit);
+      return;
+    }
+    const item = object(part);
+    if (
+      item.type === 'reasoning.encrypted' ||
+      item.type === 'redacted_thinking' ||
+      item.redacted === true
+    ) {
+      opaque = true;
+      return;
+    }
+    const signature = item.type === 'reasoning.signature' ? item.signature : item.thinkingSignature;
+    // Pi also stores plain-text field names in this slot; these are not opaque state.
+    if (
+      typeof signature === 'string' &&
+      signature &&
+      !['reasoning', 'reasoning_content', 'reasoning_text'].includes(signature)
+    )
+      opaque = true;
+    if (typeof item.encrypted_content === 'string' && item.encrypted_content) opaque = true;
+    // IDs、签名、密文和 JSON 包装不是可读思考。摘要也只估算其可见文本。
+    for (const key of [
+      'thinking',
+      'text',
+      'reasoning',
+      'reasoning_content',
+      'summary',
+      'content',
+    ]) {
+      if (item[key] !== undefined) visit(item[key]);
+    }
+  };
+  visit(value);
+  if (opaque) unknownReasoning.push(path);
+  if (total) units[path] = total;
+  return total;
+}
+
 function contentUnits(
   path: string,
   value: unknown,
@@ -107,6 +162,7 @@ function contentUnits(
   units: Record<string, number>,
   imageUnits: Record<string, number>,
   unknownImages: string[],
+  unknownReasoning: string[],
 ): number {
   if (typeof value === 'string') {
     if (!split) return estimate(path, value, units);
@@ -129,7 +185,15 @@ function contentUnits(
     const item = object(part);
     const partPath = `${path}[${index}]`;
     if (typeof part === 'string') {
-      total += contentUnits(partPath, part, split, units, imageUnits, unknownImages);
+      total += contentUnits(
+        partPath,
+        part,
+        split,
+        units,
+        imageUnits,
+        unknownImages,
+        unknownReasoning,
+      );
       return;
     }
     if (['image', 'image_url', 'input_image'].includes(String(item.type))) {
@@ -162,12 +226,16 @@ function contentUnits(
       else imageUnits[partPath] = estimateValue;
       return;
     }
+    if (['thinking', 'reasoning', 'redacted_thinking'].includes(String(item.type))) {
+      total += reasoningUnits(partPath, part, units, unknownReasoning);
+      return;
+    }
     // Non-image structured blocks are estimated as JSON.
     const text = item.type === 'text' && typeof item.text === 'string' ? item.text : undefined;
     total +=
       text === undefined
         ? estimate(partPath, part, units)
-        : contentUnits(partPath, text, false, units, imageUnits, unknownImages);
+        : contentUnits(partPath, text, false, units, imageUnits, unknownImages, unknownReasoning);
   });
   return total;
 }
@@ -178,6 +246,7 @@ function messageUnits(
   units: Record<string, number>,
   imageUnits: Record<string, number>,
   unknownImages: string[],
+  unknownReasoning: string[],
 ) {
   const split = message.role === 'system' || message.role === 'developer';
   let total = contentUnits(
@@ -187,9 +256,17 @@ function messageUnits(
     units,
     imageUnits,
     unknownImages,
+    unknownReasoning,
   );
   for (const key of reasoningKeys) {
-    if (message[key] !== undefined) total += estimate(`${base}.${key}`, message[key], units);
+    const value = message[key];
+    if (Array.isArray(value)) {
+      value.forEach((part, index) => {
+        total += reasoningUnits(`${base}.${key}[${index}]`, part, units, unknownReasoning);
+      });
+    } else if (value !== undefined) {
+      total += reasoningUnits(`${base}.${key}`, value, units, unknownReasoning);
+    }
   }
   if (Array.isArray(message.tool_calls)) {
     message.tool_calls.forEach((call, index) => {
@@ -213,6 +290,7 @@ export function requestTokens(
   const units: Record<string, number> = {};
   const imageUnits: Record<string, number> = {};
   const unknownImages: string[] = [];
+  const unknownReasoning: string[] = [];
   let estimated = 0;
   if (Array.isArray(payload.tools)) {
     estimated += estimate('tools', payload.tools, units);
@@ -230,6 +308,7 @@ export function requestTokens(
       units,
       imageUnits,
       unknownImages,
+      unknownReasoning,
     );
   });
   // 请求里没带的思考也按「请求消息上会占多少」计：补显示后块的 token 和占比才对得上。
@@ -245,6 +324,7 @@ export function requestTokens(
     units,
     imageUnits,
     unknownImages,
+    ...(unknownReasoning.length ? { unknownReasoning } : {}),
     ...(Object.keys(backfilledUnits).length ? { backfilled: backfilledUnits } : {}),
     estimated: estimated + Object.values(imageUnits).reduce((sum, n) => sum + n, 0),
   };

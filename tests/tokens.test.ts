@@ -62,6 +62,68 @@ test('backfilled thinking is estimated separately, per message index', () => {
   assert.equal(withThinking.estimated, 2);
 });
 
+test('encrypted reasoning is retained as unknown rather than tokenized as ciphertext', () => {
+  const payload = {
+    messages: [
+      {
+        role: 'assistant',
+        content: 'hello',
+        reasoning_details: [
+          { type: 'reasoning.encrypted', data: 'opaque-ciphertext-'.repeat(2000), id: 'rs-1' },
+          { type: 'reasoning.text', text: 'visible thought', signature: 'metadata'.repeat(500) },
+          { type: 'reasoning.summary', summary: 'A summary' },
+        ],
+      },
+    ],
+  };
+  const before = JSON.stringify(payload);
+  const result = requestTokens(payload, null);
+  assert.deepEqual(result.unknownReasoning, ['messages[0].reasoning_details[0]']);
+  assert.equal(result.units['messages[0].reasoning_details[0]'], undefined);
+  assert.equal(result.units['messages[0].reasoning_details[1]'], countTokens('visible thought'));
+  assert.equal(result.units['messages[0].reasoning_details[2]'], countTokens('A summary'));
+  assert.equal(
+    result.estimated,
+    countTokens('hello') + countTokens('visible thought') + countTokens('A summary'),
+  );
+  assert.equal(JSON.stringify(payload), before);
+});
+
+test('thinking blocks count readable text without signatures and retain redacted uncertainty', () => {
+  const result = requestTokens(
+    {
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'thinking',
+              thinking: 'readable thought',
+              thinkingSignature: 'metadata'.repeat(500),
+            },
+            {
+              type: 'reasoning',
+              summary: [{ type: 'summary_text', text: 'A summary' }],
+              encrypted_content: 'opaque',
+            },
+            { type: 'redacted_thinking', data: 'opaque'.repeat(1000) },
+          ],
+        },
+      ],
+    },
+    null,
+  );
+  assert.equal(result.units['messages[0].content[0]'], countTokens('readable thought'));
+  assert.equal(result.units['messages[0].content[1]'], countTokens('A summary'));
+  assert.equal(result.units['messages[0].content[2]'], undefined);
+  assert.deepEqual(result.unknownReasoning, [
+    'messages[0].content[0]',
+    'messages[0].content[1]',
+    'messages[0].content[2]',
+  ]);
+  assert.equal(result.estimated, countTokens('readable thought') + countTokens('A summary'));
+});
+
 test('the local tokenizer counts latin and CJK text', () => {
   assert.equal(countTokens(''), 0);
   assert.equal(countTokens('hello world'), 2);

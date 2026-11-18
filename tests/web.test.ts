@@ -783,7 +783,11 @@ test('structured thinking in a captured request renders text and preserves the o
     assert.equal(body.text(), index === 0 ? 'think first' : 'think next');
   }
   assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
-  assert.equal(blocks[2]?.children[1]?.text(), JSON.stringify(redacted, null, 2));
+  const hidden = blocks[2]?.children[1];
+  assert.equal(hidden?.text(), '未提供可读思考文本。');
+  assert(hidden);
+  for (const toggle of hidden.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(hidden.text(), JSON.stringify(redacted, null, 2));
 });
 
 test('context displays typed blocks in page order: tools, instructions, then messages', async () => {
@@ -1826,7 +1830,7 @@ test('an unfinished request keeps showing shares against the estimated total', a
   };
   assert.equal(share('block-tools'), '75.0%');
   assert.equal(share('block-round'), '5.0%');
-  assert.ok(content.text().includes('占比暂按分块估算合计计算'), content.text());
+  assert.ok(content.text().includes('收到响应 usage 后自动更新本次请求'), content.text());
 });
 
 test('a legacy numeric scale still renders numbers instead of NaN', async () => {

@@ -157,10 +157,10 @@ test('Pi adapters keep actual context and exclude record envelopes, including al
   assert.equal(messages[1]?.content, '{"usage":{"this":"is actual user text"}}');
   assert.deepEqual(messages[2]?.content, [{ type: 'text', text: 'actual answer' }]);
   assert.equal(messages[2]?.reasoning_content, 'actual reasoning');
-  assert.equal(
+  assert.deepEqual(
     messages[2]?.reasoning_details,
-    undefined,
-    'Pi thinking signatures are not extra conversation text',
+    [{ type: 'reasoning.signature', signature: 'signature' }],
+    'Pi signatures retain unknown-state evidence without becoming readable text',
   );
   assert.deepEqual(messages[3], {
     role: 'tool',
@@ -177,7 +177,7 @@ test('Pi adapters keep actual context and exclude record envelopes, including al
       ...message,
       ...envelope,
       ...(message.role === 'assistant'
-        ? { reasoning_details: [{ type: 'thinking', thinkingSignature: 'old signature' }] }
+        ? { reasoning_details: [{ type: 'thinking', thinkingSignature: 'signature' }] }
         : {}),
     })),
     tools: request.tools,

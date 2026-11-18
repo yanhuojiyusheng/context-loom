@@ -57,6 +57,7 @@ interface TokenEstimate {
   units: Record<string, number>;
   imageUnits?: Record<string, number>;
   unknownImages?: string[];
+  unknownReasoning?: string[];
   estimated: number;
   // 补显示的思考的本地估算 token（按消息下标）：它们没随请求发出，不在 units 里。
   backfilled?: Record<number, number>;
@@ -140,6 +141,7 @@ interface PiDetail {
     units?: Record<string, number>;
     imageUnits?: Record<string, number>;
     unknownImages?: string[];
+    unknownReasoning?: string[];
     scale?: unknown;
     estimated?: number;
   };
@@ -729,6 +731,7 @@ function cacheStats(usage: unknown): CacheStats {
 let tokenUnits: Record<string, number> = {};
 let tokenImageUnits: Record<string, number> = {};
 let tokenUnknownImages: string[] = [];
+let tokenUnknownReasoning: string[] = [];
 let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
 // 旧服务只返回一个数，没有按后端标定的基线估算值与工具口径，页面据实说明而不是装作已标定。
 let tokenLegacy = false;
@@ -834,17 +837,20 @@ function unitTokens(path: string | undefined): number | undefined {
 let indexedTokenUnits: typeof tokenUnits | undefined;
 let indexedImageUnits: typeof tokenImageUnits | undefined;
 let indexedUnknownImages: typeof tokenUnknownImages | undefined;
+let indexedUnknownReasoning: typeof tokenUnknownReasoning | undefined;
 let tokensByMessage = new Map<number, { text: number; images: number; unknown: boolean }>();
 function indexMessageTokens() {
   if (
     indexedTokenUnits === tokenUnits &&
     indexedImageUnits === tokenImageUnits &&
-    indexedUnknownImages === tokenUnknownImages
+    indexedUnknownImages === tokenUnknownImages &&
+    indexedUnknownReasoning === tokenUnknownReasoning
   )
     return;
   indexedTokenUnits = tokenUnits;
   indexedImageUnits = tokenImageUnits;
   indexedUnknownImages = tokenUnknownImages;
+  indexedUnknownReasoning = tokenUnknownReasoning;
   tokensByMessage = new Map();
   const unit = (path: string) => {
     const match = /^messages\[(\d+)\](?:\.|$)/.exec(path);
@@ -866,7 +872,7 @@ function indexMessageTokens() {
     const value = unit(path);
     if (value) value.images += count;
   }
-  for (const path of tokenUnknownImages) {
+  for (const path of [...tokenUnknownImages, ...tokenUnknownReasoning]) {
     const value = unit(path);
     if (value) value.unknown = true;
   }
@@ -1564,6 +1570,33 @@ function renderMessage(
         path,
       ),
     );
+  const addReasoning = (value: unknown, description: string, path: string | undefined) => {
+    if (value == null || value === '') return;
+    if (Array.isArray(value)) {
+      value.forEach((part, index) => {
+        addReasoning(part, description, path === undefined ? undefined : `${path}[${index}]`);
+      });
+      return;
+    }
+    const part = object(value);
+    const signature =
+      part?.type === 'reasoning.signature' ? part.signature : part?.thinkingSignature;
+    const opaque =
+      part?.type === 'reasoning.encrypted' ||
+      part?.type === 'redacted_thinking' ||
+      part?.redacted === true ||
+      (typeof part?.encrypted_content === 'string' && part.encrypted_content.length > 0) ||
+      (typeof signature === 'string' &&
+        signature.length > 0 &&
+        !['reasoning', 'reasoning_content', 'reasoning_text'].includes(signature));
+    add(
+      'thinking',
+      readableReasoning(value) || '未提供可读思考文本。',
+      opaque ? '加密推理状态或签名 · token 未知；数字仅为可读部分估算' : description,
+      value,
+      path,
+    );
+  };
   function content(value: unknown, envelope?: unknown, path?: string) {
     if (Array.isArray(value)) {
       value.forEach((part, position) => {
@@ -1611,15 +1644,17 @@ function renderMessage(
     if (type === 'text' && typeof part?.text === 'string') {
       content(part.text, part, path);
     } else {
-      const kind = ['thinking', 'reasoning', 'redacted_thinking'].includes(type)
-        ? 'thinking'
-        : ['tool_call', 'toolCall', 'tool_use'].includes(type)
-          ? 'call'
-          : ['tool_result'].includes(type)
-            ? 'result'
-            : ['image', 'image_url', 'input_image'].includes(type)
-              ? 'image'
-              : 'unknown';
+      if (['thinking', 'reasoning', 'redacted_thinking'].includes(type)) {
+        addReasoning(value, type, path);
+        return;
+      }
+      const kind = ['tool_call', 'toolCall', 'tool_use'].includes(type)
+        ? 'call'
+        : ['tool_result'].includes(type)
+          ? 'result'
+          : ['image', 'image_url', 'input_image'].includes(type)
+            ? 'image'
+            : 'unknown';
       // 非文本分段也带上路径，分块 token 才能落到思考、工具调用、图片这些子块上。
       const description =
         kind === 'call'
@@ -1627,14 +1662,7 @@ function renderMessage(
           : kind === 'image' && path && tokenUnknownImages.includes(path)
             ? '图片 token 未知'
             : type;
-      // 思考块的正文用于渲染，双击时仍展示包含签名等字段的完整原始对象。
-      const thinkingText =
-        kind === 'thinking' && type !== 'redacted_thinking'
-          ? [part?.thinking, part?.text].find(
-              (text): text is string => typeof text === 'string' && text.length > 0,
-            )
-          : undefined;
-      add(kind, thinkingText ?? value, description, value, path);
+      add(kind, value, description, value, path);
     }
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
@@ -1657,7 +1685,7 @@ function renderMessage(
     } else if (key === 'output') {
       add('result', value, association, value, `${base}.${key}`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
-      if (value !== '') add('thinking', value, key, value, `${base}.${key}`);
+      addReasoning(value, key, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {
       for (const [position, call] of value.entries()) {
         add('call', call, callDescription(call), call, `${base}.tool_calls[${position}]`);
@@ -1762,6 +1790,7 @@ function tokenMapPlugin(message: Record<string, unknown>, origin?: unknown): str
     return 'Goal · 内容标记（推测）';
   return undefined;
 }
+// 工具结果常以内容分段提供；合并文本后用纯文本展示，避免预览里出现 JSON 括号。
 function tokenMapResultText(value: unknown): unknown {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return value;
@@ -1866,7 +1895,7 @@ function tokenMapBlocks(
         part?.type === 'reasoning' ||
         part?.type === 'redacted_thinking'
       ) {
-        add('thinking', 'thinking', '模型思考', tokens, value, path);
+        add('thinking', 'thinking', '模型思考', tokens, readableReasoning(value), path);
       } else if (
         /\.(?:tool_calls|function_call)(?:$|\[)/.test(path) ||
         ['toolCall', 'tool_call', 'tool_use', 'function_call'].includes(String(part?.type))
@@ -1973,8 +2002,19 @@ function renderTokenMap(
   heading.append(title, back);
   section.append(heading);
   const blocks = tokenMapBlocks(request, origins);
-  if (!blocks.length) {
-    section.append(node('p', '暂无可用的 token 分块估算；切回上下文可继续查看内容。', 'empty'));
+  if (
+    !blocks.length &&
+    !((tokenReady || tokenUnknownReasoning.length > 0) && input !== undefined && input > 0)
+  ) {
+    section.append(
+      node(
+        'p',
+        tokenUnknownReasoning.length
+          ? '加密推理状态 token 未知，未计入面积；可在上下文中查看原文。'
+          : '暂无可用的 token 分块估算；切回上下文可继续查看内容。',
+        'empty',
+      ),
+    );
     return section;
   }
   const known = blocks.reduce((sum, block) => sum + block.tokens, 0);
@@ -2172,11 +2212,35 @@ function renderTokenMap(
     notes.push(
       `分块估算比实测输入多 ${formatTokens(Math.round(known - input))} token，面积按估算合计绘制。`,
     );
+  if (input === undefined && (tokenUnknownReasoning.length || tokenUnknownImages.length))
+    notes.push('仅绘已知部分，总用量未知；对应请求收到响应 usage 后自动更新实测总量。');
+  if (tokenUnknownReasoning.length)
+    notes.push(
+      `${tokenUnknownReasoning.length} 处加密推理状态 token 未知，未计入面积与占比；是否复用由上游模型决定。`,
+    );
   if (tokenUnknownImages.length)
     notes.push(`${tokenUnknownImages.length} 张图片 token 未知，未计入面积与占比。`);
   section.append(legend, layout, node('p', notes.join(' '), 'token-map-note'));
   return section;
 }
+
+function readableReasoning(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(readableReasoning).filter(Boolean).join('\n\n');
+  const item = object(value);
+  if (
+    !item ||
+    item.type === 'reasoning.encrypted' ||
+    item.type === 'redacted_thinking' ||
+    item.redacted === true
+  )
+    return '';
+  return ['thinking', 'text', 'reasoning', 'reasoning_content', 'summary', 'content']
+    .map((key) => readableReasoning(item[key]))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function renderTabs() {
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
@@ -2277,19 +2341,20 @@ function drawPiCurrent(result: PiCurrentView): void {
     tokenUnits = estimate?.units ?? {};
     tokenImageUnits = estimate?.imageUnits ?? {};
     tokenUnknownImages = estimate?.unknownImages ?? [];
+    tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
     tokenProfile = profileOf(estimate?.scale);
     tokenLegacy = typeof estimate?.scale === 'number';
     tokenReady = estimate !== undefined;
     tokenBaseMeasured = false;
     piInferredUserTokens = {};
     const total = estimate ? estimatedContextTokens(estimate) : undefined;
-    tokenBase = tokenUnknownImages.length ? undefined : total;
+    tokenBase = tokenUnknownImages.length || tokenUnknownReasoning.length ? undefined : total;
     build.append(
       node(
         'p',
         total === undefined
           ? 'Token 估算暂不可用。'
-          : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片，暂不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+          : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，未知图片或推理状态不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
         'request-metadata',
       ),
     );
@@ -2401,6 +2466,7 @@ function render() {
   tokenUnits = estimate?.units ?? {};
   tokenImageUnits = estimate?.imageUnits ?? {};
   tokenUnknownImages = estimate?.unknownImages ?? [];
+  tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
   tokenReady =
@@ -2442,7 +2508,13 @@ function render() {
   piDetailKey = '';
   const state = records.find((item) => item.id === detail?.id)?.state ?? detail.state;
   if (state === 'in_progress')
-    content.append(node('p', '请求进行中，响应尚未完成；占比暂按分块估算合计计算。', 'note'));
+    content.append(
+      node(
+        'p',
+        '请求进行中，响应尚未完成；用量暂按已知内容估算，收到响应 usage 后自动更新本次请求。',
+        'note',
+      ),
+    );
   else if (state === 'interrupted' || !detail.response.complete || detail.error)
     content.append(
       node(
@@ -2475,19 +2547,22 @@ function render() {
   if (estimate) {
     const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
     const total = estimatedContextTokens(estimate);
-    contextTotal = tokenUnknownImages.length ? undefined : total;
+    contextTotal = tokenUnknownImages.length || tokenUnknownReasoning.length ? undefined : total;
     // 请求还在进行（没有 usage）时占比按分块估算合计算，避免整片空白；
     // 已经结束但缺 usage 的记录仍不显示占比，避免把估算值当成实测口径。
     if (input === undefined && state === 'in_progress') tokenBase = contextTotal;
     const hidden = tokenProfile.hidden ?? 0;
     const parts = [
-      `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
+      `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
     ];
     if (images) parts.push('图片按 GPT-5.4 规则参考估算');
     if (hidden > 0) parts.push(`基线估算值 ≈${formatTokens(hidden)} token`);
     if (input !== undefined) {
       const diff = input - total - hidden;
-      parts.push(`实测输入 ${formatTokens(input)} token`, `残差 ${formatTokenChange(diff)} token`);
+      parts.push(
+        `实测输入 ${formatTokens(input)} token`,
+        `${tokenUnknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
+      );
     }
     stats.append(node('p', parts.join(' · ')));
     stats.append(
@@ -4697,6 +4772,7 @@ async function renderPiHistory() {
   tokenUnits = estimate?.units ?? {};
   tokenImageUnits = estimate?.imageUnits ?? {};
   tokenUnknownImages = estimate?.unknownImages ?? [];
+  tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
   tokenLegacy = typeof estimate?.scale === 'number';
   tokenProfile = profileOf(estimate?.scale);
   tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
@@ -4713,7 +4789,7 @@ async function renderPiHistory() {
       Math.round((estimated - tools - images) * tokenProfile.messages) +
       images;
     const notes = [
-      `分块估算合计 ≈${formatTokens(scaled)} token${tokenUnknownImages.length ? '（不含未知图片）' : ''}`,
+      `分块估算合计 ≈${formatTokens(scaled)} token${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
     ];
     if (images) notes.push('图片按 GPT-5.4 规则参考估算');
     if (tokenProfile.hidden !== null)

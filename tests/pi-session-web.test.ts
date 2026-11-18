@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { countTokens, requestTokens } from '../src/tokens.ts';
 
 // This harness runs the real page script with an in-memory DOM and a closed fake API.
 // The fixtures assume the list contains PiSource fields and the detail includes
@@ -1328,6 +1329,162 @@ test('tool result folders preserve tool groups, call order, token weights, and p
   assert.equal(preview()?.hidden, true);
   assert.equal(preview()?.text(), '');
   assert.equal(back.hidden, true);
+});
+
+test('encrypted reasoning updates its request from measured usage without inventing per-block counts', async () => {
+  const payload = {
+    messages: [
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_details: [{ type: 'reasoning.encrypted', data: 'opaque' }],
+      },
+    ],
+  };
+  const pending = {
+    ...request,
+    state: 'in_progress',
+    request: payload,
+    forwardedRequest: payload,
+    tokens: requestTokens(payload, null),
+    response: { ...request.response, complete: false, usage: undefined },
+  };
+  const responses: Record<string, unknown> = { '/api/requests/request-1': pending };
+  const view = await page('?session=session', [pending], undefined, [], responses);
+  assert.match(view.el('token-map').text(), /加密推理.*token 未知/s);
+  assert.doesNotMatch(view.el('token-map').text(), /实测输入/);
+  const completed = {
+    ...pending,
+    state: 'complete',
+    response: { ...request.response, usage: { prompt_tokens: 1000, completion_tokens: 25 } },
+  };
+  responses['/api/requests/request-1'] = completed;
+  view.setRecords([completed]);
+  await view.poll();
+  assert.match(view.el('token-map').text(), /实测输入 1,000 token/);
+  assert.match(view.el('token-map').text(), /未归因用量/);
+  assert.match(view.el('token-map').text(), /加密推理.*token 未知/s);
+  assert.match(view.el('content').text(), /输入 token：1,000/);
+  const plain = { ...request, state: 'complete' };
+  responses['/api/requests/request-1'] = plain;
+  view.setRecords([plain]);
+  await view.poll();
+  assert.doesNotMatch(view.el('token-map').text(), /加密推理.*token 未知/s);
+});
+
+test('encrypted reasoning stays inspectable without becoming visible thinking tokens', async () => {
+  const cipher = 'opaque-ciphertext-'.repeat(2000);
+  const payload = {
+    messages: [
+      {
+        role: 'assistant',
+        content: 'Answer',
+        reasoning_details: [
+          { type: 'reasoning.encrypted', data: cipher },
+          { type: 'reasoning.text', text: 'Readable summary' },
+        ],
+      },
+    ],
+  };
+  const captured = {
+    ...request,
+    request: payload,
+    forwardedRequest: payload,
+    tokens: requestTokens(payload, null),
+    response: { ...request.response, usage: { prompt_tokens: 1000 } },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  const thinking = tokenMapElements(view, 'token-map-category').find(
+    (tile) => tile.dataset.kind === 'thinking',
+  );
+  assert.equal(Number(thinking?.dataset.tokens), countTokens('Readable summary'));
+  assert.match(view.el('token-map').text(), /加密推理.*token 未知.*未计入/s);
+  openTokenMapCategory(view, 'thinking');
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.click?.();
+  const preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /Readable summary/);
+  assert.doesNotMatch(preview?.text() ?? '', /opaque-ciphertext/);
+  const blocks = descendants([view.el('content')]).filter(
+    (item) => item.className === 'content-block block-thinking',
+  );
+  assert.equal(blocks.length, 2);
+  blocks.forEach(openBlock);
+  assert.match(blocks[0]?.text() ?? '', /加密推理状态.*token 未知/s);
+  assert.doesNotMatch(blocks[0]?.text() ?? '', /opaque-ciphertext/);
+  const body = blocks[0]?.children[1];
+  body?.listeners.dblclick?.();
+  assert.match(body?.text() ?? '', /opaque-ciphertext/);
+  assert.match(blocks[1]?.text() ?? '', /Readable summary/);
+});
+
+test('current context retains unknown reasoning and clears it for the next snapshot', async () => {
+  const messages = [
+    {
+      role: 'assistant',
+      reasoning_content: 'Current summary',
+      reasoning_details: [{ type: 'reasoning.signature', signature: 'opaque-current' }],
+    },
+  ];
+  const view = await page('?session=session');
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'signed-current',
+    tokens: requestTokens({ messages, tools: [] }, null),
+    snapshot: { ...nativeCurrent.snapshot, contextFormat: 'request', messages, tools: [] },
+  });
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  assert.match(view.el('token-map').text(), /加密推理.*token 未知/s);
+  assert.match(view.el('content').text(), /仅含已知部分/);
+  assert.doesNotMatch(view.el('token-map').text(), /实测输入/);
+  openTokenMapContent(view, 'thinking');
+  assert.match(view.el('token-map').text(), /Current summary/);
+  assert.doesNotMatch(view.el('token-map').text(), /opaque-current/);
+  const plain = [{ role: 'user', content: 'Plain current input' }];
+  view.setPiCurrent({
+    ...nativeCurrent,
+    snapshotId: 'plain-current',
+    tokens: requestTokens({ messages: plain, tools: [] }, null),
+    snapshot: { ...nativeCurrent.snapshot, contextFormat: 'request', messages: plain, tools: [] },
+  });
+  await view.poll();
+  assert.doesNotMatch(view.el('token-map').text(), /加密推理.*token 未知/s);
+});
+
+test('history retains signed reasoning uncertainty without inheriting a request usage total', async () => {
+  const messages = [
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'History summary', thinkingSignature: 'opaque-history' },
+      ],
+    },
+  ];
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: { messages, diagnostics: [] },
+    tokens: requestTokens({ messages }, null),
+  });
+  await view.poll();
+  assert.match(view.el('token-map').text(), /加密推理.*token 未知/s);
+  assert.match(view.el('content').text(), /仅含已知部分/);
+  assert.doesNotMatch(view.el('token-map').text(), /实测输入/);
+  openTokenMapContent(view, 'thinking');
+  assert.match(view.el('token-map').text(), /History summary/);
+  assert.doesNotMatch(view.el('token-map').text(), /opaque-history/);
+  const plain = [{ role: 'user', content: 'Plain history input' }];
+  view.setProjection({
+    ...detail,
+    projection: { messages: plain, diagnostics: [] },
+    tokens: requestTokens({ messages: plain }, null),
+  });
+  await view.poll();
+  assert.doesNotMatch(view.el('token-map').text(), /加密推理.*token 未知/s);
 });
 
 test('token map groups semantic content across turns and separates plugin evidence from user-role input', async () => {
@@ -4817,6 +4974,7 @@ test('pi history renders thinking text and keeps the full original object on dou
   assert(body?.listeners.dblclick);
   assert.equal(body.dataset.view, 'rendered');
   assert.equal(body.text(), 'Updating image source rules');
+  assert.doesNotMatch(blocks[0]?.text() ?? '', /token 未知/);
   assert.ok(all(body).some((item) => item.tagName === 'strong'));
   assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
   assert.doesNotMatch(blocks[0]?.children[0]?.text() ?? '', /thinkingSignature/);
@@ -4826,7 +4984,12 @@ test('pi history renders thinking text and keeps the full original object on dou
   body.listeners.dblclick();
   assert.equal(body.dataset.view, 'rendered');
   assert.equal(body.text(), 'Updating image source rules');
-  assert.equal(blocks[1]?.children[1]?.text(), JSON.stringify(redacted, null, 2));
+  const hiddenBody = blocks[1]?.children[1];
+  assert.equal(hiddenBody?.text(), '未提供可读思考文本。');
+  assert.doesNotMatch(hiddenBody?.text() ?? '', /opaque/);
+  assert(hiddenBody?.listeners.dblclick);
+  hiddenBody.listeners.dblclick();
+  assert.equal(hiddenBody.text(), JSON.stringify(redacted, null, 2));
 });
 
 test('history raw blocks retain each saved system section and the original toolCall object', async () => {

@@ -51,7 +51,7 @@ export function inferPiUserTokenDeltas(
           { messages: [{ role: 'assistant', content: before.content }] },
           model,
         );
-        if (!estimate.unknownImages.length) {
+        if (!estimate.unknownImages.length && !estimate.unknownReasoning?.length) {
           const images = Object.values(estimate.imageUnits).reduce((sum, n) => sum + n, 0);
           const delta =
             currentInput -
@@ -114,7 +114,7 @@ export function inferUserTokenDelta(
   if (!Number.isSafeInteger(oldInput) || !Number.isSafeInteger(newInput) || Number(oldInput) <= 0)
     return undefined;
   const estimate = requestTokens({ messages: beforeUser }, model);
-  if (estimate.unknownImages.length) return undefined;
+  if (estimate.unknownImages.length || estimate.unknownReasoning?.length) return undefined;
   const images = Object.values(estimate.imageUnits).reduce((sum, value) => sum + value, 0);
   const other = Math.round((estimate.estimated - images) * estimate.scale.messages) + images;
   const tokens = Number(newInput) - Number(oldInput) - other;

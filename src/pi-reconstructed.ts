@@ -63,6 +63,15 @@ export function piMessageOrigins(messages: readonly unknown[]): PiMessageOrigins
   return origins;
 }
 
+function piReasoningSignature(part: PiRecord): string | undefined {
+  const signature = part.thinkingSignature;
+  return typeof signature === 'string' &&
+    signature &&
+    !['reasoning', 'reasoning_content', 'reasoning_text'].includes(signature)
+    ? signature
+    : undefined;
+}
+
 export function canonicalPiMessage(message: PiRecord): PiRecord {
   const { content, toolCallId, toolName, role } = message;
   const converted: PiRecord = {
@@ -91,8 +100,14 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
         key === 'reasoning_details' &&
         Array.isArray(message[key]) &&
         message[key].every((part) => object(part).type === 'thinking')
-      )
+      ) {
+        const signatures = message[key].flatMap((part) => {
+          const signature = piReasoningSignature(object(part));
+          return signature ? [{ type: 'reasoning.signature', signature }] : [];
+        });
+        if (signatures.length) converted[key] = signatures;
         continue;
+      }
       if (
         key === 'name' &&
         role === 'user' &&
@@ -116,6 +131,7 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
   const parts: PiRecord[] = [];
   const tools: PiRecord[] = [];
   const thinking: string[] = [];
+  const signatures: PiRecord[] = [];
   for (const value of content) {
     const part = object(value);
     if (part.type === 'text' && typeof part.text === 'string') {
@@ -130,6 +146,8 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
       });
     } else if (part.type === 'thinking') {
       if (typeof part.thinking === 'string') thinking.push(part.thinking);
+      const signature = piReasoningSignature(part);
+      if (signature) signatures.push({ type: 'reasoning.signature', signature });
     } else if (part.type === 'toolCall') {
       const { id, name, arguments: args, type: _type, ...extra } = part;
       tools.push({
@@ -143,6 +161,11 @@ export function canonicalPiMessage(message: PiRecord): PiRecord {
   converted.content = parts;
   if (tools.length) converted.tool_calls = tools;
   if (thinking.length) converted.reasoning_content = thinking.join('\n');
+  if (signatures.length)
+    converted.reasoning_details = [
+      ...(Array.isArray(converted.reasoning_details) ? converted.reasoning_details : []),
+      ...signatures,
+    ];
   return converted;
 }
 

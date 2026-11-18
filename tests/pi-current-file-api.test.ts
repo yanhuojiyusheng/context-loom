@@ -183,11 +183,13 @@ test('old reconstructed request details expose only context without rewriting sa
       role: 'assistant',
       content: message.content,
       reasoning_content: 'readable reasoning',
+      reasoning_details: [{ type: 'reasoning.signature', signature: 'signature is metadata' }],
     };
     assert.deepEqual(detail.request.messages[1], expected);
     assert.deepEqual(detail.forwardedRequest.messages[1], expected);
     assert.deepEqual(detail.response.messages[0], expected);
     assert.equal(detail.usage.prompt_tokens, 10, 'usage stays on the record');
+    assert.deepEqual(detail.tokens.unknownReasoning, ['messages[1].reasoning_details[0]']);
     assert.equal(
       Object.keys(detail.tokens.units).some((key) =>
         /\.usage|\.timestamp|\.api|\.provider|reasoning_details/.test(key),

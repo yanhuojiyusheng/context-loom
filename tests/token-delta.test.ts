@@ -80,6 +80,46 @@ test('inferred deltas compare forwarded requests rather than received requests',
   );
 });
 
+test('encrypted reasoning prevents user-token delta inference', () => {
+  const encryptedReply = {
+    ...reply,
+    reasoning_details: [{ type: 'reasoning.encrypted', data: 'opaque' }],
+  };
+  assert.equal(
+    inferUserTokenDelta(
+      { ...previous, response: { ...previous.response, messages: [encryptedReply] } },
+      {
+        ...current,
+        request: { ...current.request, messages: [first, encryptedReply, next] },
+        response: { ...current.response, usage: { prompt_tokens: 10000 } },
+      },
+    ),
+    undefined,
+  );
+  const entry = (message: Record<string, unknown>) => ({
+    sourceEntry: { type: 'message' },
+    messages: [message],
+  });
+  assert.deepEqual(
+    inferPiUserTokenDeltas([
+      entry({
+        role: 'assistant',
+        model: 'unknown',
+        content: [{ type: 'redacted_thinking', data: 'opaque' }],
+        usage: { input: 100, cacheRead: 0, cacheWrite: 0 },
+      }),
+      entry(next),
+      entry({
+        role: 'assistant',
+        model: 'unknown',
+        content: 'answer',
+        usage: { input: 10000, cacheRead: 0, cacheWrite: 0 },
+      }),
+    ]),
+    {},
+  );
+});
+
 test('infer new user tokens only from aligned captured requests', () => {
   assert.deepEqual(inferUserTokenDelta(previous, current), { index: 2, tokens: 30 });
   assert.equal(

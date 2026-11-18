@@ -9,9 +9,22 @@ function record(value: unknown): PiRecord | undefined {
 
 /** 请求里已经带着思考时不需要补显示；空字符串按「没带」处理。 */
 export function hasReasoning(message: PiRecord): boolean {
-  for (const key of ['reasoning', 'reasoning_content', 'reasoning_text']) {
+  for (const key of [
+    'reasoning',
+    'reasoning_content',
+    'reasoning_text',
+    'thinking',
+    'reasoning_details',
+  ]) {
     const value = message[key];
-    if (typeof value === 'string' ? value.trim().length > 0 : value != null) return true;
+    if (
+      Array.isArray(value)
+        ? value.length > 0
+        : typeof value === 'string'
+          ? value.trim().length > 0
+          : value != null
+    )
+      return true;
   }
   return false;
 }
