@@ -1137,3 +1137,50 @@ test('old unavailable Google costs are recalculated only when cached_tokens is p
     storage.close();
   }
 });
+
+test('newer OpenAI costCacheVersion recalculates unavailable gpt-6.2-sol records', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cost-openai-'));
+  const storage = new Storage(join(dir, 'db.sqlite'));
+  try {
+    storage.create({
+      id: 'o-complete',
+      sessionId: 's',
+      createdAt: '2026-11-18T08:00:00.000Z',
+      request: {
+        model: 'openai-codex/gpt-6.2-sol',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    storage.complete('o-complete', {
+      status: 'complete',
+      response: {
+        model: 'openai-codex/gpt-6.2-sol',
+        usage: {
+          prompt_tokens: 10_000,
+          completion_tokens: 1_000,
+          prompt_tokens_details: { cached_tokens: 4_000, cache_write_tokens: 1_000 },
+        },
+      },
+      rawResponse: 'original openai response',
+    });
+    const before = storage.get('o-complete');
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const oldVersion = costCacheVersion.replace(':openai-pricing-2026-11-18-v1', '');
+    assert.notEqual(oldVersion, costCacheVersion);
+    db.prepare('DELETE FROM request_costs').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO request_cost_unavailable(record_id,version) VALUES (?,?)',
+    ).run('o-complete', oldVersion);
+    const rows = storage.list(['s']);
+    const row = rows.find((item) => item.id === 'o-complete');
+    const expected = (5_000 * 2 + 1_000 * 10 + 4_000 * 0.1 + 1_000 * 2.5) / 1_000_000;
+    assert.ok(
+      Math.abs(((row?.summary.cost as { amount?: number } | undefined)?.amount ?? 0) - expected) <
+        1e-12,
+    );
+    assert.deepEqual(storage.get('o-complete'), before);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

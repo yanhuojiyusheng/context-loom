@@ -2,7 +2,8 @@
   "source": "pi packages/ai/src/providers/data",
   "additionalSources": [
     "https://mimo.mi.com/models/zh-CN/mimo-v2.5",
-    "https://ai.google.dev/gemini-api/docs/pricing"
+    "https://ai.google.dev/gemini-api/docs/pricing",
+    "https://developers.openai.com/api/docs/pricing"
   ],
   "revision": "d57c2d21916eaad1158031526ac6ec860eae5f14",
   "currency": "USD",
@@ -145,6 +146,12 @@
         "cacheRead": 0.125,
         "cacheWrite": 0
       },
+      "gpt-5-codex": {
+        "input": 1.25,
+        "output": 10,
+        "cacheRead": 0.125,
+        "cacheWrite": 0
+      },
       "gpt-5-mini": {
         "input": 0.25,
         "output": 2,
@@ -163,13 +170,55 @@
         "cacheRead": 0,
         "cacheWrite": 0
       },
+      "gpt-5-search-api": {
+        "input": 1.25,
+        "output": 10,
+        "cacheRead": 0.125,
+        "cacheWrite": 0
+      },
       "gpt-5.1": {
         "input": 1.25,
         "output": 10,
         "cacheRead": 0.125,
         "cacheWrite": 0
       },
+      "gpt-5.1-chat-latest": {
+        "input": 1.25,
+        "output": 10,
+        "cacheRead": 0.125,
+        "cacheWrite": 0
+      },
+      "gpt-5.1-codex": {
+        "input": 1.25,
+        "output": 10,
+        "cacheRead": 0.125,
+        "cacheWrite": 0
+      },
+      "gpt-5.1-codex-max": {
+        "input": 1.25,
+        "output": 10,
+        "cacheRead": 0.125,
+        "cacheWrite": 0
+      },
+      "gpt-5.1-codex-mini": {
+        "input": 0.25,
+        "output": 2,
+        "cacheRead": 0.025,
+        "cacheWrite": 0
+      },
       "gpt-5.2": {
+        "input": 1.75,
+        "output": 14,
+        "cacheRead": 0.175,
+        "cacheWrite": 0
+      },
+      "gpt-5.2-chat-latest": {
+        "input": 1.75,
+        "output": 14,
+        "cacheRead": 0.175,
+        "cacheWrite": 0
+      },
+      "gpt-5.2-codex": {
         "input": 1.75,
         "output": 14,
         "cacheRead": 0.175,
@@ -179,6 +228,12 @@
         "input": 21,
         "output": 168,
         "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "gpt-5.3-chat-latest": {
+        "input": 1.75,
+        "output": 14,
+        "cacheRead": 0.175,
         "cacheWrite": 0
       },
       "gpt-5.3-codex": {
@@ -265,6 +320,12 @@
           }
         ]
       },
+      "gpt-5.5-cyber-preview": {
+        "input": 12.5,
+        "output": 75,
+        "cacheRead": 1.25,
+        "cacheWrite": 0
+      },
       "gpt-5.6-cyber": {
         "input": 12.5,
         "output": 75,
@@ -331,6 +392,36 @@
           }
         ]
       },
+      "gpt-6-astra-law": {
+        "input": 10,
+        "output": 50,
+        "cacheRead": 1,
+        "cacheWrite": 0,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 20,
+            "output": 75,
+            "cacheRead": 2,
+            "cacheWrite": 0
+          }
+        ]
+      },
+      "gpt-6-cyber": {
+        "input": 20,
+        "output": 100,
+        "cacheRead": 2,
+        "cacheWrite": 25,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 40,
+            "output": 150,
+            "cacheRead": 4,
+            "cacheWrite": 0
+          }
+        ]
+      },
       "gpt-6-luna": {
         "input": 0.1,
         "output": 0.5,
@@ -358,6 +449,21 @@
             "output": 15,
             "cacheRead": 0.4,
             "cacheWrite": 5
+          }
+        ]
+      },
+      "gpt-6-rosalind": {
+        "input": 10,
+        "output": 50,
+        "cacheRead": 1,
+        "cacheWrite": 12.5,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 20,
+            "output": 75,
+            "cacheRead": 2,
+            "cacheWrite": 25
           }
         ]
       },
@@ -391,6 +497,51 @@
           }
         ]
       },
+      "gpt-6.2-astra": {
+        "input": 8,
+        "output": 40,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 16,
+            "output": 60,
+            "cacheRead": 0.8,
+            "cacheWrite": 20
+          }
+        ]
+      },
+      "gpt-6.2-astra-law": {
+        "input": 8,
+        "output": 40,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 16,
+            "output": 60,
+            "cacheRead": 0.8,
+            "cacheWrite": 20
+          }
+        ]
+      },
+      "gpt-6.2-sol": {
+        "input": 2,
+        "output": 10,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 4,
+            "output": 15,
+            "cacheRead": 0.2,
+            "cacheWrite": 5
+          }
+        ]
+      },
       "gpt-daybreak-blue-latest": {
         "input": 4,
         "output": 20,
@@ -411,6 +562,18 @@
         "output": 75,
         "cacheRead": 1.25,
         "cacheWrite": 15.625
+      },
+      "gpt-rosalind-discovery": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 0
+      },
+      "gpt-rosalind-research": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 0
       },
       "o1": {
         "input": 15,

@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -87,7 +87,9 @@ export function officialPrice(model: string): CatalogEntry | null {
         ? `zai/${name.slice(5)}`
         : name.startsWith('codex/')
           ? `openai/${name.slice(6)}`
-          : (googleAlias ?? name);
+          : name.startsWith('openai-codex/')
+            ? `openai/${name.slice(13)}`
+            : (googleAlias ?? name);
   // 同一目录名可能同时命中未限定名和 provider/id；按对象去重后仍要求唯一候选。
   const candidates = [
     ...new Set([

@@ -414,3 +414,83 @@ test('Google captured replies price known usage without a separate cache-write c
     null,
   );
 });
+
+test('OpenAI latest GPT-6.2, specialized, and Codex models use official Standard pricing', () => {
+  const timestamp = '2026-11-18T08:00:00Z';
+  assert.equal(officialPrice('gpt-6.2-astra')?.provider, 'openai');
+  assert.equal(officialPrice('gpt-6.2-sol')?.provider, 'openai');
+  assert.equal(officialPrice('codex/gpt-6.2-astra')?.model, 'gpt-6.2-astra');
+  assert.equal(officialPrice('openai-codex/gpt-6.2-sol')?.model, 'gpt-6.2-sol');
+  assert.equal(officialPrice('gpt-6-cyber')?.provider, 'openai');
+  assert.equal(officialPrice('gpt-6-rosalind')?.provider, 'openai');
+  assert.equal(officialPrice('gpt-6.2-astra-law')?.provider, 'openai');
+  assert.equal(officialPrice('gpt-5.2-codex')?.provider, 'openai');
+  assert.equal(officialPrice('openai-codex/unknown-model'), null);
+
+  // 短上下文 (<= 272K total input) 与 30m 缓存写入
+  const solShort = makeCostSnapshot('gpt-6.2-sol', timestamp, {
+    input: 100_000,
+    output: 10_000,
+    cacheRead: 100_000,
+    cacheWrite: 50_000,
+  });
+  assert.ok(
+    Math.abs(
+      (solShort?.amount ?? 0) -
+        (100_000 * 2 + 10_000 * 10 + 100_000 * 0.1 + 50_000 * 2.5) / 1_000_000,
+    ) < 1e-12,
+  );
+
+  // 长上下文 (> 272K total input): 输入与缓存翻倍，输出 1.5 倍
+  const astraLong = makeCostSnapshot('gpt-6.2-astra', timestamp, {
+    input: 200_000,
+    output: 10_000,
+    cacheRead: 50_000,
+    cacheWrite: 22_001,
+  });
+  assert.ok(
+    Math.abs(
+      (astraLong?.amount ?? 0) -
+        (200_000 * 16 + 10_000 * 60 + 50_000 * 0.8 + 22_001 * 20) / 1_000_000,
+    ) < 1e-12,
+  );
+
+  // GPT-6 Cyber: 短上下文含 cache write 25，长上下文 (>272K) 40 / 150 / 4
+  const cyberLong = makeCostSnapshot('gpt-6-cyber', timestamp, {
+    input: 272_001,
+    output: 1_000,
+    cacheRead: 0,
+    cacheWrite: 0,
+  });
+  assert.ok(Math.abs((cyberLong?.amount ?? 0) - (272_001 * 40 + 1_000 * 150) / 1_000_000) < 1e-12);
+
+  // OpenAI 必须显式上报 cached_tokens 与 cache_write_tokens，缺失保持未知
+  const captured = snapshotCapturedReply(
+    'openai-codex/gpt-6.2-sol',
+    {
+      prompt_tokens: 10_000,
+      completion_tokens: 1_000,
+      prompt_tokens_details: { cached_tokens: 4_000, cache_write_tokens: 1_000 },
+    },
+    timestamp,
+  );
+  assert.equal(captured?.provider, 'openai');
+  assert.equal(captured?.model, 'gpt-6.2-sol');
+  assert.ok(
+    Math.abs(
+      (captured?.amount ?? 0) - (5_000 * 2 + 1_000 * 10 + 4_000 * 0.1 + 1_000 * 2.5) / 1_000_000,
+    ) < 1e-12,
+  );
+  assert.equal(
+    snapshotCapturedReply(
+      'gpt-6.2-sol',
+      {
+        prompt_tokens: 10_000,
+        completion_tokens: 1_000,
+        prompt_tokens_details: { cached_tokens: 4_000 },
+      },
+      timestamp,
+    ),
+    null,
+  );
+});
