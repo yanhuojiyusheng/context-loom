@@ -247,6 +247,7 @@ async function page(
   const prompts: string[] = [];
   const navigations: string[] = [];
   const windowListeners = new Map<string, () => void>();
+  const scroll = { x: 0, y: 0 };
   const documentListeners = new Map<string, (event: TestMouseEvent) => void>();
   const calls: { path: string; method: string; body?: string }[] = [];
   const document = {
@@ -280,6 +281,16 @@ async function page(
     window: {
       innerWidth: 1200,
       innerHeight: 800,
+      get scrollX() {
+        return scroll.x;
+      },
+      get scrollY() {
+        return scroll.y;
+      },
+      scrollTo: ({ left, top }: ScrollToOptions) => {
+        if (left !== undefined) scroll.x = left;
+        if (top !== undefined) scroll.y = top;
+      },
       addEventListener: (name: string, listener: () => void) => windowListeners.set(name, listener),
     },
     ...(animationFrames && {
@@ -500,6 +511,7 @@ async function page(
     elements,
     calls,
     resize: () => windowListeners.get('resize')?.(),
+    scroll,
     pageHide: () => windowListeners.get('pagehide')?.(),
     pageShow: () => windowListeners.get('pageshow')?.(),
     dispatchDocument: (name: string, event: TestMouseEvent) => documentListeners.get(name)?.(event),
@@ -1855,7 +1867,7 @@ test('projectedEntries origins classify custom extension messages in native hist
   );
 });
 
-test('double clicking a token map leaf reveals and highlights its matching context', async () => {
+test('double clicking a token map leaf highlights its context and Alt+Left returns once', async () => {
   const captured = {
     ...request,
     request: {
@@ -1876,6 +1888,8 @@ test('double clicking a token map leaf reveals and highlights its matching conte
   openTokenMapCategory(view, 'user');
   const leaf = tokenMapElements(view, 'token-map-tile')[0];
   assert(leaf?.listeners.dblclick);
+  assert.equal(pressJumpBack(view), false);
+  Object.assign(view.scroll, { x: 12, y: 380 });
   leaf.listeners.dblclick();
   await tick();
   const target = descendants([view.el('content')]).find(
@@ -1883,7 +1897,28 @@ test('double clicking a token map leaf reveals and highlights its matching conte
   );
   assert(target?.scrolled);
   assert.match(target.className, /chart-jump-highlight/);
+  Object.assign(view.scroll, { x: 0, y: 1400 });
+  assert.equal(pressJumpBack(view, true), false);
+  assert.equal(pressJumpBack(view), true);
+  assert.deepEqual(view.scroll, { x: 12, y: 380 });
+  assert.equal(pressJumpBack(view), false);
 });
+
+function pressJumpBack(view: Awaited<ReturnType<typeof page>>, ctrlKey = false) {
+  let prevented = false;
+  const event = {
+    key: 'ArrowLeft',
+    altKey: true,
+    ctrlKey,
+    clientX: 0,
+    button: 0,
+    preventDefault: () => {
+      prevented = true;
+    },
+  };
+  view.dispatchDocument('keydown', event);
+  return prevented;
+}
 
 test('double clicking tool definition and result leaves locates the matching item', async () => {
   const captured = {
@@ -3756,6 +3791,7 @@ test('latest context wins over an earlier chart jump whose request loads later',
   delayed.resolve(Response.json(request));
   await tick();
   assert.match(view.el('content').text(), /后续问题/);
+  assert.equal(pressJumpBack(view), false);
 });
 
 test('the pi history remains accessible after opening a captured request', async () => {
@@ -3862,16 +3898,25 @@ test('double clicking an older captured point shows and highlights that request 
     { ...request, id: 'request-2', createdAt: '2026-01-02T00:00:00Z' },
     request,
   ]);
-  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const chart = view.el('context-chart').children.find((child) => child.tagName === 'svg');
   const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
   assert(dot?.listeners.dblclick);
+  const delayed = view.delayRequest('request-1');
+  view.scroll.y = 180;
   dot.listeners.dblclick();
+  view.scroll.y = 60;
+  assert.equal(pressJumpBack(view), false);
+  delayed.resolve(Response.json(request));
   await tick();
   const rounds = view.el('content').querySelectorAll('.block-round');
   assert.equal(rounds.length, 1);
   assert.match(rounds[0]?.text() ?? '', /代理请求/);
   assert.doesNotMatch(view.el('content').text(), /后续问题/);
   assert(rounds[0]?.querySelectorAll('.message')[0]?.scrolled);
+  view.scroll.y = 1200;
+  assert.equal(pressJumpBack(view), true);
+  assert.equal(view.scroll.y, 180);
+  assert.equal(pressJumpBack(view), false);
 });
 
 test('double clicking a historical chart point opens and highlights its historical turn', async () => {
@@ -3907,6 +3952,7 @@ test('double clicking a historical chart point opens and highlights its historic
   const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
   const dot = chart?.children.find((child) => child.dataset.id === 'answer');
   assert(dot?.listeners.dblclick);
+  view.scroll.y = 420;
   dot.listeners.dblclick();
   await tick();
   assert.ok(!view.calls.some((call) => call.path.includes('leaf=answer')));
@@ -3921,6 +3967,9 @@ test('double clicking a historical chart point opens and highlights its historic
   assert.doesNotMatch(messages[1]?.className ?? '', /chart-jump-highlight/);
   assert.doesNotMatch(messages[0]?.className ?? '', /chart-jump-highlight/);
   assert.doesNotMatch(round.className, /chart-jump-highlight/);
+  view.scroll.y = 1500;
+  assert.equal(pressJumpBack(view), true);
+  assert.equal(view.scroll.y, 420);
 });
 
 test('jump retains all eight uncompressed historical turns in order', async () => {

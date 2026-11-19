@@ -2370,7 +2370,7 @@ function renderTokenMap(
         }
       });
       if (!folder) {
-        button.title += ' · 双击定位上下文';
+        button.title += ' · 双击定位上下文，Alt + ← 返回';
         button.setAttribute('aria-label', button.title);
         button.addEventListener('dblclick', () => {
           const path = entry?.key ?? entries(block)[0]?.key;
@@ -2425,7 +2425,16 @@ function renderTokenMap(
   return section;
 }
 
+let contextJumpReturn: { left: number; top: number; generation: number } | undefined;
+
+function scrollToContextTarget(target: HTMLElement, left: number, top: number): void {
+  contextJumpReturn = { left, top, generation: appendGeneration };
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
 async function jumpToTokenPath(path: string): Promise<void> {
+  const left = window.scrollX;
+  const top = window.scrollY;
   if (mode === 'raw') {
     mode = 'conversation';
     render();
@@ -2467,7 +2476,7 @@ async function jumpToTokenPath(path: string): Promise<void> {
       target.classList.remove('chart-jump-highlight');
       void target.offsetWidth;
       target.classList.add('chart-jump-highlight');
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollToContextTarget(target, left, top);
       return;
     }
     if (appendingGeneration !== generation) break;
@@ -4206,6 +4215,8 @@ function renderPending(id: string) {
   renderPiBar();
 }
 async function jumpToChartPoint(item: Summary) {
+  const left = window.scrollX;
+  const top = window.scrollY;
   cancelPiCurrent();
   mode = 'conversation';
   renderTabs();
@@ -4306,7 +4317,7 @@ async function jumpToChartPoint(item: Summary) {
     void message.offsetWidth;
     message.classList.add('chart-jump-highlight');
   }
-  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  scrollToContextTarget(target, left, top);
 }
 function currentPiSource(): PiSource | undefined {
   const matches = piSources.filter((source) => source.sessionId === sessionId);
@@ -6177,6 +6188,22 @@ function poll() {
   }
 }
 if (typeof document.addEventListener === 'function') {
+  document.addEventListener('keydown', (event) => {
+    const jump = contextJumpReturn;
+    if (
+      jump?.generation !== appendGeneration ||
+      event.defaultPrevented ||
+      event.key !== 'ArrowLeft' ||
+      !event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    event.preventDefault();
+    contextJumpReturn = undefined;
+    window.scrollTo({ left: jump.left, top: jump.top, behavior: 'instant' });
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') cancelPiCurrent();
     else {
