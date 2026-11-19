@@ -1174,7 +1174,7 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   const categories = tokenMapElements(view, 'token-map-category');
   assert.equal(
     categories.reduce((sum, tile) => sum + Number(tile.dataset.tokens), 0),
-    1200,
+    1010,
   );
   assert.equal(tokenMapElements(view, 'token-map-tile').length, 0);
   assert.equal(tokenMapElements(view, 'token-map-preview')[0]?.hidden, true);
@@ -1183,11 +1183,15 @@ test('token map accounts for sent input once and sizes blocks by their token sha
   assert.equal(Number(resultCategory.dataset.tokens), 400);
   assert.match(resultCategory.text(), /工具结果/);
   assert.doesNotMatch(resultCategory.text(), /read/);
-  const remainder = categories.find((item) => item.dataset.kind === 'unattributed');
-  assert.equal(Number(remainder?.dataset.tokens), 190);
+  assert.equal(
+    categories.find((item) => item.dataset.kind === 'unattributed'),
+    undefined,
+  );
+  assert.match(view.el('token-map').text(), /实测输入 1,200 token/);
+  assert.match(view.el('token-map').text(), /未归因用量 190 token/);
   const area = (element: Element) =>
     Number.parseFloat(element.style.width ?? '') * Number.parseFloat(element.style.height ?? '');
-  assert(Math.abs(area(resultCategory) / 10000 - 1 / 3) < 0.00001);
+  assert(Math.abs(area(resultCategory) / 10000 - 400 / 1010) < 0.00001);
   resultCategory.listeners.click();
   const result = tokenMapElements(view, 'token-map-tile')[0];
   assert(result?.listeners.click);
@@ -1596,16 +1600,26 @@ test('token map groups semantic content across turns and separates plugin eviden
   );
   assert.match(preview?.text() ?? '', /推测/);
   openTokenMapCategory(view, 'thinking');
-  const thinking = tokenMapElements(view, 'token-map-tile').find(
+  const thinkingTiles = tokenMapElements(view, 'token-map-tile').filter(
     (tile) => tile.dataset.kind === 'thinking',
   );
-  assert(thinking);
-  thinking.listeners.click?.();
+  assert.equal(thinkingTiles.length, 3);
+  assert.equal(thinkingTiles[0]?.attributes['aria-pressed'], 'true');
   preview = descendants([view.el('token-map')]).find(
     (item) => item.className === 'token-map-preview',
   );
-  assert.match(preview?.text() ?? '', /First thinking.*Second thinking.*Third thinking/s);
-  assert.doesNotMatch(preview?.text() ?? '', /First answer|Second answer|arguments/);
+  assert.match(preview?.text() ?? '', /First thinking/);
+  assert.doesNotMatch(preview?.text() ?? '', /Second thinking|Third thinking|arguments/);
+  thinkingTiles[1]?.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /Second thinking/);
+  thinkingTiles[2]?.listeners.click?.();
+  preview = descendants([view.el('token-map')]).find(
+    (item) => item.className === 'token-map-preview',
+  );
+  assert.match(preview?.text() ?? '', /Third thinking/);
   openTokenMapCategory(view, 'results');
   const readResults = tokenMapElements(view, 'token-map-tile').find(
     (tile) => tile.dataset.kind === 'results',
@@ -1681,12 +1695,164 @@ test('native history token map preserves custom message types without guessing u
   const system = tiles.find((tile) => tile.dataset.kind === 'system');
   assert.equal(Number(system?.dataset.tokens), 5);
   system?.listeners.click?.();
-  tokenMapElements(view, 'token-map-tile')[0]?.listeners.click?.();
   const preview = descendants([view.el('token-map')]).find(
     (item) => item.className === 'token-map-preview',
   );
+  assert.equal(preview?.hidden, false);
   assert.match(preview?.text() ?? '', /Effective history rules/);
   assert.doesNotMatch(preview?.text() ?? '', /Obsolete base/);
+});
+
+test('token map splits tools, extracts structured/image previews, toggles legend, and classifies tiny tiles', async () => {
+  const captured = {
+    ...request,
+    request: {
+      tools: [
+        { type: 'function', function: { name: 'alpha', description: 'Alpha tool schema' } },
+        { type: 'function', function: { name: 'beta', description: 'Beta tool schema' } },
+      ],
+      messages: [
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: '<project_instructions path="/repo/AGENTS.md">Follow rules</project_instructions>',
+            },
+            { type: 'text', text: '<skills>Skill A</skills>' },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Inspect screenshot' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJDREVGRw==' } },
+          ],
+        },
+        {
+          role: 'tool',
+          name: 'read',
+          content: [
+            { type: 'text', text: 'Read part text' },
+            { type: 'image_url', image_url: { url: 'data:image/webp;base64,UklGRg==' } },
+          ],
+        },
+      ],
+    },
+    tokens: {
+      backend: 'codex/gpt-6.1-terra',
+      scale: { hidden: 4094, messages: 1, tools: 1 },
+      units: {
+        tools: 300,
+        'tools[0]': 260,
+        'tools[1]': 40,
+        'messages[0].content[0]': 1200,
+        'messages[0].content[1]': 10,
+        'messages[1].content[0]': 80,
+        'messages[2].content[0]': 5,
+      },
+      imageUnits: {
+        'messages[1].content[1]': 320,
+        'messages[2].content[1]': 5,
+      },
+      unknownImages: [],
+      estimated: 5774,
+    },
+    response: { ...request.response, usage: { prompt_tokens: 6200 } },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  const mapEl = view.el('token-map');
+  assert.match(mapEl.text(), /标定基线 ≈4,094 token/);
+  assert.match(mapEl.text(), /未归因用量 4,280 token/);
+  assert.match(mapEl.text(), /其余差额 ≈186 token/);
+  const categories = tokenMapElements(view, 'token-map-category');
+  const tinyResultCategory = categories.find((item) => item.dataset.kind === 'results');
+  assert(tinyResultCategory?.className.includes('token-map-small'));
+  assert(tinyResultCategory?.className.includes('token-map-tiny'));
+  assert(tinyResultCategory?.className.includes('token-map-micro'));
+
+  const toolsLegend = descendants([mapEl]).find(
+    (item) => item.tagName === 'button' && item.dataset.category === 'tools',
+  );
+  assert.equal(toolsLegend?.attributes['aria-pressed'], 'false');
+  toolsLegend?.listeners.click?.();
+  assert.equal(toolsLegend?.attributes['aria-pressed'], 'true');
+  const toolTiles = tokenMapElements(view, 'token-map-tile');
+  assert.equal(toolTiles.length, 2);
+  assert.equal(toolTiles[0]?.attributes['aria-pressed'], 'true');
+  assert.match(toolTiles[0]?.text() ?? '', /alpha/);
+  assert.match(toolTiles[1]?.text() ?? '', /beta/);
+  let preview = descendants([mapEl]).find((item) => item.className === 'token-map-preview');
+  assert.equal(preview?.hidden, false);
+  assert.match(preview?.text() ?? '', /Alpha tool schema/);
+
+  toolsLegend?.listeners.click?.();
+  assert.equal(toolsLegend?.attributes['aria-pressed'], 'false');
+  assert.equal(tokenMapElements(view, 'token-map-tile').length, 0);
+
+  openTokenMapCategory(view, 'system');
+  const sysTiles = tokenMapElements(view, 'token-map-tile');
+  assert.match(sysTiles[0]?.text() ?? '', /AGENTS\.md/);
+  assert.match(sysTiles[1]?.text() ?? '', /技能指令/);
+  preview = descendants([mapEl]).find((item) => item.className === 'token-map-preview');
+  assert.match(preview?.text() ?? '', /Follow rules/);
+  assert.doesNotMatch(preview?.text() ?? '', /"type":\s*"text"/);
+
+  openTokenMapCategory(view, 'user');
+  const userTiles = tokenMapElements(view, 'token-map-tile');
+  assert.equal(Number(userTiles[0]?.dataset.tokens), 400);
+  preview = descendants([mapEl]).find((item) => item.className === 'token-map-preview');
+  assert.match(preview?.text() ?? '', /Inspect screenshot/);
+  assert.match(preview?.text() ?? '', /\[图片 · image\/png\]/);
+  assert.doesNotMatch(preview?.text() ?? '', /QUJDREVGRw==/);
+
+  openTokenMapCategory(view, 'results');
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.click?.();
+  preview = descendants([mapEl]).find((item) => item.className === 'token-map-preview');
+  assert.match(preview?.text() ?? '', /Read part text/);
+  assert.match(preview?.text() ?? '', /\[图片 · image\/webp\]/);
+  assert.doesNotMatch(preview?.text() ?? '', /UklGRg==/);
+});
+
+test('projectedEntries origins classify custom extension messages in native history token map', async () => {
+  const view = await page('?session=session', []);
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        { role: 'user', content: 'Actual user prompt' },
+        { role: 'user', content: 'Injected extension reminder' },
+      ],
+      projectedEntries: [
+        {
+          sourceEntry: { type: 'message', id: 'u1' },
+          messages: [{ role: 'user', content: 'Actual user prompt' }],
+        },
+        {
+          sourceEntry: { type: 'custom_message', customType: 'pi-goal-live-context', id: 'c1' },
+          messages: [{ role: 'user', content: 'Injected extension reminder' }],
+        },
+      ],
+      diagnostics: [],
+    },
+    tokens: {
+      units: {
+        'messages[0].content': 30,
+        'messages[1].content': 50,
+      },
+      estimated: 80,
+      scale: 1,
+    },
+  });
+  await view.poll();
+  const categories = tokenMapElements(view, 'token-map-category');
+  assert.equal(Number(categories.find((item) => item.dataset.kind === 'user')?.dataset.tokens), 30);
+  assert.equal(
+    Number(categories.find((item) => item.dataset.kind === 'plugins')?.dataset.tokens),
+    50,
+  );
 });
 
 test('token map follows new requests, chart selection, and updated request details', async () => {

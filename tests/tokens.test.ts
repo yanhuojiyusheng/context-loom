@@ -239,3 +239,23 @@ test('the backend is read from the response, not from the routed model name', ()
     'gpt-6.1-terra',
   );
 });
+
+test('backend calibration profiles match provider-prefixed backends like codex/gpt-6.1-terra', () => {
+  const request = {
+    messages: [{ role: 'user', content: 'hello' }],
+    tools: [{ type: 'function', function: { name: 'read' } }],
+  };
+  const codexTerra = requestTokens(request, 'codex/gpt-6.1-terra');
+  assert.equal(codexTerra.backend, 'codex/gpt-6.1-terra');
+  assert.deepEqual(codexTerra.scale, { hidden: 4094, messages: 1, tools: 0.85 });
+
+  const openaiTerra = requestTokens(request, 'openai-codex/gpt-6.1-terra');
+  assert.deepEqual(openaiTerra.scale, { hidden: 4094, messages: 1, tools: 0.85 });
+
+  const deepseekPrefixed = requestTokens(request, 'deepseek/deepseek-flash');
+  assert.deepEqual(deepseekPrefixed.scale, { hidden: 30, messages: 1.038, tools: 1.18 });
+
+  // Third-party relay prefixes must not blindly reuse another upstream's calibration.
+  const thirdParty = requestTokens(request, 'opendesign/gpt-6.1-terra');
+  assert.deepEqual(thirdParty.scale, { hidden: null, messages: 1, tools: 1 });
+});

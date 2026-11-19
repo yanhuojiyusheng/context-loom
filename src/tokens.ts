@@ -25,6 +25,20 @@ const PROFILES: Record<string, BackendProfile> = {
 };
 // 没标定过的后端只能按 1:1 计，页面会说明「基线估算值未实测」。
 const UNMEASURED: BackendProfile = { hidden: null, messages: 1, tools: 1 };
+// 部分通道只在外层模型名加了官方或协议前缀，底层仍是同一套标定模型；第三方独立代理前缀不盲目套用。
+const OFFICIAL_BACKEND_PREFIXES = ['codex/', 'openai/', 'openai-codex/', 'deepseek/', 'z-ai/'];
+
+function profileForBackend(backend: string | null): BackendProfile {
+  if (!backend) return UNMEASURED;
+  const exact = PROFILES[backend];
+  if (exact) return exact;
+  for (const prefix of OFFICIAL_BACKEND_PREFIXES) {
+    if (!backend.startsWith(prefix)) continue;
+    const matched = PROFILES[backend.slice(prefix.length)];
+    if (matched) return matched;
+  }
+  return UNMEASURED;
+}
 const reasoningKeys = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
 // pi 把插件内容按显式标记塞进系统提示词；标记内外分别计数，才能看出编辑哪一段最贵。
 // 边界规则必须与 web/app.ts 的分块一致，否则分块与合计对不上（tests/tokens.test.ts 钉住）。
@@ -317,7 +331,7 @@ export function requestTokens(
     const count = countTokens(text);
     if (count) backfilledUnits[index] = count;
   }
-  const scale = backend === null ? UNMEASURED : (PROFILES[backend] ?? UNMEASURED);
+  const scale = profileForBackend(backend);
   return {
     backend,
     scale,

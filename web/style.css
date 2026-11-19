@@ -251,7 +251,7 @@ button:disabled {
 .token-map-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  gap: 6px 8px;
   margin-bottom: 16px;
   font-size: 12px;
 }
@@ -259,12 +259,23 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 0;
-  border: 0;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 999px;
   background: transparent;
   color: inherit;
   font: inherit;
   cursor: pointer;
+}
+.token-map-key:hover {
+  border-color: var(--map-border);
+  background: color-mix(in srgb, var(--map-bg) 55%, #fff);
+}
+.token-map-key[aria-pressed="true"] {
+  border-color: var(--map-border);
+  background: var(--map-bg);
+  color: var(--map-ink);
+  font-weight: 600;
 }
 .token-map-key::before {
   content: "";
@@ -380,16 +391,51 @@ button:disabled {
 }
 .token-map-category span,
 .token-map-tile span {
+  max-width: 100%;
+  overflow: hidden;
   font-size: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
+}
+.token-map-tile-hint {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0.85;
 }
 .token-map-small {
   gap: 2px;
-  padding: 5px;
+  padding: 5px 6px;
 }
-.token-map-small strong,
+.token-map-small strong {
+  font-size: 11px;
+}
 .token-map-small span {
+  font-size: 13px;
+}
+.token-map-small .token-map-tile-hint {
+  display: none;
+}
+.token-map-tiny {
+  gap: 0;
+  padding: 3px 4px;
+}
+.token-map-tiny strong {
   font-size: 10px;
+}
+.token-map-tiny span,
+.token-map-tiny .token-map-tile-hint {
+  display: none;
+}
+.token-map-micro {
+  padding: 0;
+}
+.token-map-micro > * {
+  display: none;
 }
 .token-map-tile.map-unattributed {
   background: repeating-linear-gradient(135deg, #f4f5f3, #f4f5f3 5px, #e9ece8 5px, #e9ece8 6px);
@@ -447,17 +493,31 @@ button:disabled {
     padding: 12px;
   }
   .token-map-canvas {
-    height: 380px;
+    height: 360px;
   }
+  .token-map-category,
   .token-map-tile {
-    padding: 5px;
+    padding: 6px;
     gap: 3px;
   }
+  .token-map-category strong,
   .token-map-tile strong {
-    font-size: 10px;
+    font-size: 11px;
   }
+  .token-map-category span,
   .token-map-tile span {
     font-size: 13px;
+  }
+  .token-map-category .token-map-tile-hint,
+  .token-map-tile .token-map-tile-hint {
+    display: none;
+  }
+  .token-map-small {
+    gap: 0;
+    padding: 4px;
+  }
+  .token-map-small span {
+    display: none;
   }
 }
 .session-overview {
