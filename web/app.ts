@@ -2370,7 +2370,7 @@ function renderTokenMap(
         }
       });
       if (!folder) {
-        button.title += ' · 双击定位上下文，Alt + ← 返回';
+        button.title += ' · 双击定位上下文，Alt + ← 返回，Alt + → 前进';
         button.setAttribute('aria-label', button.title);
         button.addEventListener('dblclick', () => {
           const path = entry?.key ?? entries(block)[0]?.key;
@@ -2425,10 +2425,12 @@ function renderTokenMap(
   return section;
 }
 
-let contextJumpReturn: { left: number; top: number; generation: number } | undefined;
+let contextJumpHistory:
+  | { left: number; top: number; generation: number; key: 'ArrowLeft' | 'ArrowRight' }
+  | undefined;
 
 function scrollToContextTarget(target: HTMLElement, left: number, top: number): void {
-  contextJumpReturn = { left, top, generation: appendGeneration };
+  contextJumpHistory = { left, top, generation: appendGeneration, key: 'ArrowLeft' };
   target.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
@@ -6189,11 +6191,11 @@ function poll() {
 }
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('keydown', (event) => {
-    const jump = contextJumpReturn;
+    const jump = contextJumpHistory;
     if (
       jump?.generation !== appendGeneration ||
       event.defaultPrevented ||
-      event.key !== 'ArrowLeft' ||
+      event.key !== jump.key ||
       !event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
@@ -6201,7 +6203,12 @@ if (typeof document.addEventListener === 'function') {
     )
       return;
     event.preventDefault();
-    contextJumpReturn = undefined;
+    contextJumpHistory = {
+      left: window.scrollX,
+      top: window.scrollY,
+      generation: jump.generation,
+      key: jump.key === 'ArrowLeft' ? 'ArrowRight' : 'ArrowLeft',
+    };
     window.scrollTo({ left: jump.left, top: jump.top, behavior: 'instant' });
   });
   document.addEventListener('visibilitychange', () => {

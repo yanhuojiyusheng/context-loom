@@ -1867,7 +1867,7 @@ test('projectedEntries origins classify custom extension messages in native hist
   );
 });
 
-test('double clicking a token map leaf highlights its context and Alt+Left returns once', async () => {
+test('Alt+Left and Alt+Right switch between a token map leaf and its context', async () => {
   const captured = {
     ...request,
     request: {
@@ -1889,6 +1889,7 @@ test('double clicking a token map leaf highlights its context and Alt+Left retur
   const leaf = tokenMapElements(view, 'token-map-tile')[0];
   assert(leaf?.listeners.dblclick);
   assert.equal(pressJumpBack(view), false);
+  assert.equal(pressJumpBack(view, false, 'ArrowRight'), false);
   Object.assign(view.scroll, { x: 12, y: 380 });
   leaf.listeners.dblclick();
   await tick();
@@ -1899,15 +1900,21 @@ test('double clicking a token map leaf highlights its context and Alt+Left retur
   assert.match(target.className, /chart-jump-highlight/);
   Object.assign(view.scroll, { x: 0, y: 1400 });
   assert.equal(pressJumpBack(view, true), false);
+  assert.equal(pressJumpBack(view, false, 'ArrowRight'), false);
   assert.equal(pressJumpBack(view), true);
   assert.deepEqual(view.scroll, { x: 12, y: 380 });
   assert.equal(pressJumpBack(view), false);
+  assert.equal(pressJumpBack(view, false, 'ArrowRight'), true);
+  assert.deepEqual(view.scroll, { x: 0, y: 1400 });
+  assert.equal(pressJumpBack(view, false, 'ArrowRight'), false);
+  assert.equal(pressJumpBack(view), true);
+  assert.deepEqual(view.scroll, { x: 12, y: 380 });
 });
 
-function pressJumpBack(view: Awaited<ReturnType<typeof page>>, ctrlKey = false) {
+function pressJumpBack(view: Awaited<ReturnType<typeof page>>, ctrlKey = false, key = 'ArrowLeft') {
   let prevented = false;
   const event = {
-    key: 'ArrowLeft',
+    key,
     altKey: true,
     ctrlKey,
     clientX: 0,
@@ -3917,6 +3924,8 @@ test('double clicking an older captured point shows and highlights that request 
   assert.equal(pressJumpBack(view), true);
   assert.equal(view.scroll.y, 180);
   assert.equal(pressJumpBack(view), false);
+  assert.equal(pressJumpBack(view, false, 'ArrowRight'), true);
+  assert.equal(view.scroll.y, 1200);
 });
 
 test('double clicking a historical chart point opens and highlights its historical turn', async () => {
