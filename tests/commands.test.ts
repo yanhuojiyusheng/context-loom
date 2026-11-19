@@ -1,7 +1,8 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +33,62 @@ test('launcher propagates a child terminated by a signal', async () => {
     );
     assert.deepEqual(result, { code: null, signal: 'SIGTERM' });
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('logs follows configured and fallback logs through creation and rotation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-'));
+  const dataDir = join(dir, 'custom data');
+  const recording = join(dataDir, 'recording.jsonl');
+  await mkdir(dataDir);
+  await writeFile(recording, `older-than-window\n${'previous-record\n'.repeat(19)}latest-record\n`);
+  await writeFile(join(dataDir, 'service.log'), 'service-output\n');
+  await writeFile(join(dir, '.context-loom-startup.jsonl'), 'fallback-startup\n');
+  const child = spawn(process.execPath, [CLI, 'logs'], {
+    env: {
+      ...process.env,
+      HOME: dir,
+      USERPROFILE: dir,
+      LOOM_DATA_DIR: dataDir,
+      LOOM_URL: 'invalid-url',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 12000,
+  });
+  const closed = once(child, 'close');
+  const chunks = child.stdout[Symbol.asyncIterator]();
+  let output = '';
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const waitFor = async (line: string) => {
+    while (!output.includes(`${line}\n`)) {
+      const chunk = await chunks.next();
+      assert.ok(!chunk.done, `logs exited before ${line}: ${stderr}`);
+      output += chunk.value;
+    }
+  };
+  try {
+    await waitFor('fallback-startup');
+    assert.match(output, /latest-record\n/);
+    assert.match(output, /service-output\n/);
+    assert.doesNotMatch(output, /older-than-window/);
+    await appendFile(recording, 'live-record\n');
+    await waitFor('live-record');
+    await writeFile(join(dataDir, 'startup.jsonl'), 'created-startup\n');
+    await waitFor('created-startup');
+    await rename(recording, `${recording}.1`);
+    await writeFile(recording, `${'rotated-record\n'.repeat(40)}rotation-end\n`);
+    await waitFor('rotation-end');
+    assert.equal(output.match(/rotated-record\n/g)?.length, 40);
+    assert.equal(output.match(/live-record\n/g)?.length, 1);
+    await writeFile(recording, 'truncated-record\n');
+    await waitFor('truncated-record');
+  } finally {
+    child.kill();
+    await closed;
     await rm(dir, { recursive: true, force: true });
   }
 });

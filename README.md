@@ -31,6 +31,7 @@ loom status   # 查看服务状态、记录目录和文件大小合计，不会�
 loom stop     # 停止在跑的服务（先经 /api/status 确认身份，端口被别的程序占用时拒绝动手）
 loom restart  # 先停再起，打印被停掉的 pid 和新进程的 pid
 loom serve    # 前台跑服务，便于看日志
+loom logs     # 实时查看保存诊断、启动诊断和服务输出
 ```
 
 `loom backup <file>` 在服务停止时用 `VACUUM INTO` 复制整个数据库，目标文件必须尚不存在；先在同目录创建临时文件并以只读方式跑 `PRAGMA integrity_check`，通过后原子创建目标硬链接并打印 schema 版本，失败时只删除自己的临时文件，不覆盖或删除其他进程创建的目标。目标所在文件系统须支持硬链接。`loom prune --before <ISO 日期> --confirm` 或 `loom prune --keep <n> --confirm` 删除已结束的记录：未完成（`in_progress`）记录、pi 历史来源和成本数据表都不会被动，删除后旧的全局成本快照会失效并在下次请求时重算。两条命令都要求服务已停止（先 `loom stop`），并持有数据目录锁；`prune` 没有 `--confirm` 时只报错、不删除。
@@ -95,6 +96,8 @@ pnpm start
 默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入用户主目录下 `~/.context-loom/`，自动启动日志为该目录的 `service.log`。`LOOM_PORT` 设置端口，`LOOM_DATA_DIR` 设置记录目录；`LOOM_URL` 优先于 `LOOM_PORT`，仅允许不带路径、凭据或查询参数的 `http://127.0.0.1:<端口>`。
 
 ### 保存与启动诊断
+
+运行 `loom logs`，先显示各日志最近 20 行，再持续跟踪追加内容。它使用 `LOOM_DATA_DIR` 或默认记录目录，也跟踪 `~/.context-loom-startup.jsonl`。文件随后创建或轮换时会继续读取，服务停止或启动配置无效时也可使用。按 `Ctrl+C` 退出。
 
 - `recording.jsonl` 记录请求入库、响应落盘、Pi 原始请求副本和服务端补录失败。可用响应头 `x-loom-record-id` 或网页请求 ID 查找代理记录，也可用 `piRequestId` 关联 Pi 补录。队列满、关闭和超时保留各自的原因，代理记录还附带队列计数和可用的系统或 SQLite 错误码。
 - `startup.jsonl` 由尝试拉起 Loom 的进程写入。端口冲突、启动配置错误、目录被占用、子进程退出或等待就绪超时均可按阶段排查。若子进程已启动，可根据记录中的 `outputOffset` 在 `service.log` 里查看本次输出。数据目录不可写时，启动诊断备用路径为 `~/.context-loom-startup.jsonl`。

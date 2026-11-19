@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, linkSync, openSync, rmSync, statSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
+import { followLogs } from './follow-logs.ts';
 import { installPi, uninstallPi } from './install.ts';
 import {
+  configuredDataDir,
   ensureService,
   findService,
   projectRoot,
@@ -26,6 +29,7 @@ Usage:
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
   loom status          Show the running service identity (never starts it)
+  loom logs            Follow recording, startup and service logs
   loom serve           Run the service in the foreground
   loom storage report                  Show main/WAL/backup/other bytes (no database scan)
   loom storage backups                 List managed backup files
@@ -226,6 +230,21 @@ async function main(args: string[]): Promise<void> {
     if (target !== 'pi' || args.length !== 2) throw new Error('Usage: loom uninstall pi');
     console.log((await uninstallPi()) ? 'pi extension removed.' : 'pi extension is not installed.');
     console.log('Restart pi to apply. Records and running service are preserved.');
+    return;
+  }
+
+  if (command === 'logs') {
+    noArgs('logs', args);
+    const dataDir = configuredDataDir();
+    console.error(
+      `Following Loom logs in ${dataDir} and the startup fallback. Press Ctrl+C to exit.`,
+    );
+    await followLogs([
+      join(dataDir, 'recording.jsonl'),
+      join(dataDir, 'startup.jsonl'),
+      join(dataDir, 'service.log'),
+      join(homedir(), '.context-loom-startup.jsonl'),
+    ]);
     return;
   }
 

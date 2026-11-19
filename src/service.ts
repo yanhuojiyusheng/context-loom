@@ -27,7 +27,7 @@ function localAddress(value: string): URL {
   }
   return url;
 }
-function configuredDataDir() {
+export function configuredDataDir(): string {
   return resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom'));
 }
 
