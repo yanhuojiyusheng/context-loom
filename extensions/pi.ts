@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
-import { ensureService, serviceOptions } from '../src/service.ts';
+import { ensureService, reportStartupConfigurationError, serviceOptions } from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
 import { installPiProxyTransport } from './pi-transport.ts';
 
@@ -77,9 +77,16 @@ export function getPiProxyBaseUrl(upstreamBaseUrl: string, base = loomUrl()): st
 
 export function createPiProxyExtension(
   pi: PiExtensionApi,
-  ensure: () => Promise<unknown> = () => ensureService(serviceOptions()),
+  ensure: () => Promise<unknown> = () => ensureService(),
   options: { journal?: PiRequestJournal | false } = {},
 ): void {
+  let config: ReturnType<typeof serviceOptions>;
+  try {
+    config = serviceOptions();
+  } catch (error) {
+    void reportStartupConfigurationError(error);
+    throw error;
+  }
   let ready = false;
   const replayAbort = new AbortController();
   let journalWarning: { reason: string; count: number; reportedAt: number } | undefined;
@@ -105,7 +112,7 @@ export function createPiProxyExtension(
     options.journal === false
       ? undefined
       : (options.journal ??
-        new PiRequestJournal(join(serviceOptions().dataDir, 'pi-pending'), async (record) => {
+        new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
           if (!ready) return false;
           const response = await fetch(`${loomUrl()}/api/pi/replay`, {
             method: 'POST',
@@ -127,10 +134,10 @@ export function createPiProxyExtension(
   let replayTimer: ReturnType<typeof setInterval> | undefined;
   let attempt: PiReplayRecord | undefined;
   const journaled = new Set<string>();
-  const current = new PiCurrentReporter(pi, loomUrl());
+  const current = new PiCurrentReporter(pi, config.baseUrl);
   let bypassed: string | undefined;
   const stopTransport = installPiProxyTransport({
-    baseUrl: loomUrl(),
+    baseUrl: config.baseUrl,
     owns: (id) => id !== '' && id === attempt?.id,
     ready: () => ready,
     bypass: () => {

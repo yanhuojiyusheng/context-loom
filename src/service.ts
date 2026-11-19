@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
+import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -19,18 +20,25 @@ function localAddress(value: string): URL {
     url.search ||
     url.hash
   ) {
-    throw new Error('Loom must use local HTTP at 127.0.0.1 without credentials, path or query');
+    throw Object.assign(
+      new Error('Loom must use local HTTP at 127.0.0.1 without credentials, path or query'),
+      { code: 'LOOM_INVALID_ADDRESS' },
+    );
   }
   return url;
 }
+function configuredDataDir() {
+  return resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom'));
+}
+
 export function serviceOptions() {
   const explicit = process.env.LOOM_URL;
   const port = Number(process.env.LOOM_PORT ?? 18900);
   if (!explicit && (!Number.isInteger(port) || port < 1 || port > 65535))
-    throw new Error('LOOM_PORT must be 1–65535');
+    throw Object.assign(new Error('LOOM_PORT must be 1–65535'), { code: 'LOOM_INVALID_PORT' });
   return {
     baseUrl: localAddress(explicit ?? `http://127.0.0.1:${port}`).origin,
-    dataDir: resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom')),
+    dataDir: configuredDataDir(),
     cliPath: join(projectRoot, 'src', 'cli.ts'),
   };
 }
@@ -84,7 +92,12 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
   // A contender owns the port but has not finished opening storage: not ours to call yet,
   // and not a foreign listener either — report "not ready" so the caller retries.
   if (info.service === 'context-loom' && info.protocolVersion === 1 && info.failed === true)
-    throw new Error(`Loom failed to start: ${info.error ?? 'unknown startup error'}`);
+    throw Object.assign(
+      new Error(`Loom failed to start: ${info.error ?? 'unknown startup error'}`),
+      {
+        code: 'LOOM_STARTUP_REPORTED_FAILURE',
+      },
+    );
   if (info.service === 'context-loom' && info.starting === true) return null;
   if (
     !response.ok ||
@@ -93,7 +106,9 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
     typeof info.pid !== 'number' ||
     typeof info.dataDir !== 'string'
   ) {
-    throw new Error(`Port occupied by an incompatible service: ${baseUrl}`);
+    throw Object.assign(new Error(`Port occupied by an incompatible service: ${baseUrl}`), {
+      code: 'LOOM_PORT_OCCUPIED',
+    });
   }
   return info as ServiceInfo;
 }
@@ -116,14 +131,69 @@ async function listening(address: URL): Promise<boolean> {
     socket.once('timeout', () => finish(true)); // Unknown is not evidence that the port is free.
   });
 }
-export async function ensureService(
-  options: { baseUrl: string; cliPath: string; dataDir?: string } = serviceOptions(),
+type LaunchOptions = { baseUrl: string; cliPath: string; dataDir?: string };
+type LaunchTrace = {
+  stage: string;
+  port?: number;
+  childPid?: number;
+  outputOffset?: number;
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+};
+
+async function writeStartupFailure(
+  dataDir: string,
+  trace: LaunchTrace,
+  error: unknown,
+  started: number,
+) {
+  const log = new DiagnosticLog(
+    join(dataDir, 'startup.jsonl'),
+    join(homedir(), '.context-loom-startup.jsonl'),
+  );
+  log.write('startup_failed', {
+    ...trace,
+    elapsedMs: Math.round(performance.now() - started),
+    ...(trace.childPid ? { output: 'service.log' } : {}),
+    error: diagnosticError(error),
+  });
+  await log.flush(150);
+}
+
+export function reportStartupConfigurationError(error: unknown): Promise<void> {
+  return writeStartupFailure(
+    configuredDataDir(),
+    { stage: 'configuration' },
+    error,
+    performance.now(),
+  );
+}
+
+export async function ensureService(options?: LaunchOptions): Promise<ServiceInfo> {
+  const started = performance.now();
+  const trace: LaunchTrace = { stage: 'configuration' };
+  const dataDir = options?.dataDir ? resolve(options.dataDir) : configuredDataDir();
+  try {
+    return await ensureServiceReady(options ?? serviceOptions(), dataDir, trace);
+  } catch (error) {
+    await writeStartupFailure(dataDir, trace, error, started);
+    throw error;
+  }
+}
+
+async function ensureServiceReady(
+  options: LaunchOptions,
+  dataDir: string,
+  trace: LaunchTrace,
 ): Promise<ServiceInfo> {
   const address = localAddress(options.baseUrl);
-  const dataDir = options.dataDir ?? serviceOptions().dataDir;
+  trace.port = Number(address.port || 80);
+  trace.stage = 'probe';
   const checkDirectory = (info: ServiceInfo) => {
-    if (options.dataDir && resolve(info.dataDir) !== resolve(dataDir))
+    if (options.dataDir && resolve(info.dataDir) !== dataDir) {
+      trace.stage = 'directory_mismatch';
       throw new Error('Loom is already running with a different data directory');
+    }
     return info;
   };
   const existing = await probe(address.origin);
@@ -134,8 +204,12 @@ export async function ensureService(
   let waitingForDirectory = false;
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
-    if (spawnError) throw spawnError;
+    if (spawnError) {
+      trace.stage = 'spawn';
+      throw spawnError;
+    }
     // A bound listener can be slow or still opening storage. Give it time without spawning.
+    trace.stage = startup ? 'await_ready' : 'probe';
     const info = await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
     if (info) return checkDirectory(info);
     if (!startup && !(await listening(address))) {
@@ -145,12 +219,17 @@ export async function ensureService(
         await new Promise((resolve) => setTimeout(resolve, 100));
         continue;
       }
+      trace.stage = 'data_directory';
       await mkdir(dataDir, { recursive: true });
+      trace.stage = 'coordinate_launch';
       startup = await coordinateServiceStart(dataDir, address.origin, async () => {
+        trace.stage = 'cli_access';
         await access(options.cliPath);
+        trace.stage = 'open_output';
         const log = await open(logPath, 'a');
         try {
           const logStart = (await log.stat()).size;
+          trace.stage = 'spawn';
           const child = spawn(process.execPath, [options.cliPath, 'serve'], {
             detached: true,
             windowsHide: true,
@@ -166,6 +245,10 @@ export async function ensureService(
           child.on('error', (error) => {
             spawnError = error;
           });
+          child.once('exit', (code, signal) => {
+            trace.exitCode = code;
+            trace.signal = signal;
+          });
           child.unref();
           if (!child.pid) throw new Error('Unable to launch Loom process');
           return { pid: child.pid, logStart };
@@ -173,10 +256,19 @@ export async function ensureService(
           await log.close();
         }
       });
+      if (startup) {
+        trace.childPid = startup.pid;
+        trace.outputOffset = startup.logStart;
+      }
     }
     if (startup && !alive(startup.pid)) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  trace.stage = waitingForDirectory
+    ? 'directory_locked'
+    : startup && !alive(startup.pid)
+      ? 'child_exited'
+      : 'ready_timeout';
   let diagnostic = waitingForDirectory
     ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
     : '';

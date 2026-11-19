@@ -18,6 +18,7 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
+import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import {
   piContextRequest,
@@ -30,6 +31,7 @@ import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-histor
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
 import {
+  type PiReplayRecord,
   PiRequestJournal,
   piRequestJournalMaxBytes,
   validPiRequestId,
@@ -52,7 +54,7 @@ import {
   isSessionCostHistoryChanged,
   PiRevisionMismatchError,
 } from './storage-errors.ts';
-import { WriteQueue, type WriteQueueOptions } from './write-queue.ts';
+import { WriteQueue, type WriteQueueOptions, type WriteResult } from './write-queue.ts';
 
 const LIMIT = 32 * 1024 * 1024;
 const ID = /^[a-f0-9-]{36}$/;
@@ -184,7 +186,7 @@ export function createLoomServer({
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
-  const warn = (message: string) => {
+  const warn = (message: string, print = true) => {
     const now = new Date().toISOString();
     const previous = warnings.get(message);
     if (previous) {
@@ -197,7 +199,7 @@ export function createLoomServer({
       const oldest = warnings.keys().next().value;
       if (oldest !== undefined) warnings.delete(oldest);
     }
-    console.error(`[loom] ${message}`);
+    if (print) console.error(`[loom] ${message}`);
   };
   const active = new Set<string>();
   let homeStopped = false;
@@ -305,10 +307,22 @@ export function createLoomServer({
   let storageError: string | null = null;
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
+  const log = new DiagnosticLog(join(dataDir, 'recording.jsonl'));
   const details = new DetailService();
-  const offlineJournal = new PiRequestJournal(join(dataDir, 'pi-pending'), (record) =>
-    storage.replayPiRequest(record),
-  );
+  const replayRecord = async (record: PiReplayRecord) => {
+    try {
+      return await storage.replayPiRequest(record);
+    } catch (error) {
+      log.write('write_failed', {
+        stage: 'replay',
+        reason: 'failed',
+        piRequestId: record.id,
+        error: diagnosticError(error),
+      });
+      throw error;
+    }
+  };
+  const offlineJournal = new PiRequestJournal(join(dataDir, 'pi-pending'), replayRecord);
   let offlinePending: Promise<void> | undefined;
   const replayOffline = () => {
     offlinePending ??= offlineJournal
@@ -320,6 +334,7 @@ export function createLoomServer({
         } catch {
           return;
         }
+        log.write('replay_pass_failed', { error: diagnosticError(error) });
         warn(`Pi 临时存档补录失败，文件已保留：${errorReason(error)}`);
       })
       .finally(() => {
@@ -353,7 +368,7 @@ export function createLoomServer({
   const failed = (id: string, error: unknown) => {
     missing++;
     storageError = String(error);
-    warn(`记录失败：${id}（${errorReason(error)}）；模型通信继续，磁盘历史可能缺失。`);
+    warn(`记录失败：${id}（${errorReason(error)}）；模型通信继续，磁盘历史可能缺失。`, false);
   };
   const displayState = (id: string, state: string, error: string | null) =>
     state === 'in_progress' && !active.has(id)
@@ -671,9 +686,7 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid Pi replay record' });
           return;
         }
-        const persisted = await storage.replayPiRequest(
-          parsed as { id: string; sessionId: string },
-        );
+        const persisted = await replayRecord(parsed as PiReplayRecord);
         json(res, 200, { persisted });
         return;
       }
@@ -699,8 +712,17 @@ export function createLoomServer({
           json(res, 400, { error: 'Expected { sessionId, payload }' });
           return;
         }
-        const key = await payloads.put(parsed.sessionId, text);
-        json(res, 200, { key });
+        try {
+          const key = await payloads.put(parsed.sessionId, text);
+          json(res, 200, { key });
+        } catch (error) {
+          log.write('write_failed', {
+            stage: 'pi_payload',
+            reason: 'failed',
+            error: diagnosticError(error),
+          });
+          throw error;
+        }
         return;
       }
       if (path.startsWith('/api/pi/payload/') && req.method === 'GET') {
@@ -1551,16 +1573,27 @@ export function createLoomServer({
       });
       active.add(id);
       let reported = false;
-      const reportFailure = (error: unknown) => {
-        if (!reported) {
-          reported = true;
-          failed(id, error);
-        }
+      const reportFailure = (
+        stage: 'request' | 'response',
+        result: Extract<WriteResult, { ok: false }>,
+      ) => {
+        if (reported) return;
+        reported = true;
+        failed(id, result.error ?? result.reason);
+        log.write('write_failed', {
+          stage,
+          reason: result.reason,
+          recordId: id,
+          piRequestId,
+          requestBytes: body.length,
+          queue: queue.stats,
+          error: diagnosticError(result.error),
+        });
       };
       // Forwarding never waits for the disk. The queued create owns ordering: its completion
       // write depends on `requestTicket.done`, and a real failure is reported below.
       void requestTicket.done.then((result) => {
-        if (!result.ok) reportFailure(result.error ?? result.reason);
+        if (!result.ok) reportFailure('request', result);
       });
       const headers = headersWithoutHop(req.headers);
       for (const key of Object.keys(headers)) if (key.startsWith('x-loom-')) delete headers[key];
@@ -1630,8 +1663,7 @@ export function createLoomServer({
           const ticket = requestTicket.complete(completion);
           void Promise.all([requestTicket.done, ticket.done])
             .then(([, result]) => {
-              if (!result.ok && result.reason !== 'dependency')
-                reportFailure(result.error ?? result.reason);
+              if (!result.ok && result.reason !== 'dependency') reportFailure('response', result);
             })
             .finally(() => {
               // Stay "in progress" until the completion is actually on disk, otherwise a client
@@ -1738,6 +1770,7 @@ export function createLoomServer({
       try {
         const drained = await queue?.close();
         if (drained === false) {
+          log.write('queue_drain_failed', { reason: 'timeout', queue: queue.stats });
           warn('存储队列排空超时，记录可能缺失。');
           throw new Error('Storage queue drain timed out');
         }
@@ -1754,6 +1787,7 @@ export function createLoomServer({
       } catch (error) {
         errors.push(error);
       }
+      await log.flush();
       if (errors.length === 1) throw errors[0];
       if (errors.length > 1) throw new AggregateError(errors, 'Loom shutdown failed');
     },

@@ -411,12 +411,14 @@ test('streams upstream bytes and persists request plus latest response without c
 });
 
 for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
-  test(`configured queue limit ${JSON.stringify(queueOptions)} rejects storage while still forwarding the response`, async () => {
+  test(`configured queue limit ${JSON.stringify(queueOptions)} rejects storage while still forwarding the response`, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'loom-queue-limit-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
     const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
     const upstreamUrl = await listen(upstream);
     const loom = createLoomServer({ dataDir: dir, queueOptions });
     const base = await listen(loom);
+    let recordId: string | null;
     try {
       const response = await fetch(
         `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
@@ -431,11 +433,18 @@ for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
       assert.equal(status.storage.missing, 1);
       assert.match(status.warnings.join(' '), /记录失败/);
       assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+      recordId = response.headers.get('x-loom-record-id');
+      assert(recordId);
     } finally {
       await close(loom);
       await close(upstream);
-      await rm(dir, { recursive: true, force: true });
     }
+    const log = JSON.parse((await readFile(join(dir, 'recording.jsonl'), 'utf8')).trim());
+    assert.equal(log.event, 'write_failed');
+    assert.equal(log.stage, 'request');
+    assert.equal(log.reason, 'full');
+    assert.equal(log.recordId, recordId);
+    assert.equal(log.queue.rejectedFull, 1);
   });
 }
 
@@ -899,17 +908,22 @@ test('a blocked request write delays neither upstream nor the stream, then lands
   }
 });
 
-test('failed response persistence is shown as missing rather than in progress', async () => {
+test('failed response persistence is shown as missing rather than in progress', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-response-failure-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
   await storage.waitUntilReady();
   storage.complete = async () => {
-    throw new Error('disk full');
+    throw Object.assign(new Error('disk full; private-message-fragment'), {
+      code: 'ERR_SQLITE_ERROR',
+      errcode: 13,
+    });
   };
   const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
   const upstreamUrl = await listen(upstream);
   const loom = createLoomServer({ dataDir: dir, storage });
   const base = await listen(loom);
+  let recordId: string | null;
   try {
     const response = await fetch(
       `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
@@ -919,6 +933,8 @@ test('failed response persistence is shown as missing rather than in progress', 
       },
     );
     assert.equal(response.status, 200);
+    recordId = response.headers.get('x-loom-record-id');
+    assert(recordId);
     await response.text();
     let status: { storage: { missing: number } } = { storage: { missing: 0 } };
     for (let i = 0; i < 100; i++) {
@@ -936,6 +952,12 @@ test('failed response persistence is shown as missing rather than in progress', 
   } finally {
     await close(loom);
     await close(upstream);
-    await rm(dir, { recursive: true, force: true });
   }
+  const text = await readFile(join(dir, 'recording.jsonl'), 'utf8');
+  const log = JSON.parse(text.trim());
+  assert.equal(log.stage, 'response');
+  assert.equal(log.reason, 'failed');
+  assert.equal(log.recordId, recordId);
+  assert.deepEqual(log.error, { code: 'ERR_SQLITE_ERROR', sqliteCode: 13 });
+  assert.doesNotMatch(text, /private-message-fragment/);
 });

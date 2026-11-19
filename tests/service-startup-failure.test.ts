@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { ensureService, findService } from '../src/service.ts';
 
 test('a failed Loom startup reports its cause instead of an incompatible listener', async () => {
@@ -48,11 +50,55 @@ test('a service that exits before answering includes fresh startup diagnostics',
         return true;
       },
     );
+    const text = await readFile(join(dir, 'startup.jsonl'), 'utf8');
+    const log = JSON.parse(text.trim());
+    assert.equal(log.event, 'startup_failed');
+    assert.equal(log.stage, 'child_exited');
+    assert.equal(log.port, address.port);
+    assert(log.childPid > 0);
+    assert.equal(log.exitCode, 1);
+    assert.equal(log.output, 'service.log');
+    assert.doesNotMatch(text, /old unrelated failure|Database schema needs offline migration/);
   } finally {
     if (server.listening) {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pi records a startup configuration failure before Loom can launch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-start-config-'));
+  try {
+    const blocked = join(dir, 'blocked');
+    await writeFile(blocked, 'not a directory');
+    const extension = new URL('../extensions/pi.ts', import.meta.url).href;
+    const script = `import activate from ${JSON.stringify(extension)};
+      try { activate({}); } catch (error) {
+        if (error.code !== 'LOOM_INVALID_PORT') throw error;
+        process.exitCode = 2;
+      }`;
+    await assert.rejects(
+      promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
+        env: {
+          ...process.env,
+          HOME: dir,
+          USERPROFILE: dir,
+          LOOM_DATA_DIR: blocked,
+          LOOM_URL: '',
+          LOOM_PORT: 'invalid',
+        },
+        timeout: 5000,
+      }),
+      { code: 2 },
+    );
+    const text = await readFile(join(dir, '.context-loom-startup.jsonl'), 'utf8');
+    const log = JSON.parse(text.trim());
+    assert.equal(log.event, 'startup_failed');
+    assert.equal(log.stage, 'configuration');
+    assert.equal(log.error.code, 'LOOM_INVALID_PORT');
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
