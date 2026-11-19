@@ -1855,6 +1855,74 @@ test('projectedEntries origins classify custom extension messages in native hist
   );
 });
 
+test('double clicking a token map leaf reveals and highlights its matching context', async () => {
+  const captured = {
+    ...request,
+    request: {
+      messages: [
+        { role: 'user', content: 'First' },
+        { role: 'user', content: 'Second' },
+      ],
+    },
+    tokens: {
+      units: { 'messages[0].content': 10, 'messages[1].content': 20 },
+      estimated: 30,
+      scale: 1,
+    },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  openTokenMapCategory(view, 'user');
+  const leaf = tokenMapElements(view, 'token-map-tile')[0];
+  assert(leaf?.listeners.dblclick);
+  leaf.listeners.dblclick();
+  await tick();
+  const target = descendants([view.el('content')]).find(
+    (item) => item.dataset.tokenPath === 'messages[0].content',
+  );
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+});
+
+test('double clicking tool definition and result leaves locates the matching item', async () => {
+  const captured = {
+    ...request,
+    request: {
+      tools: [{ type: 'function', function: { name: 'read', description: 'Read file' } }],
+      messages: [
+        { role: 'user', content: 'Read' },
+        { role: 'tool', name: 'read', content: 'File contents' },
+      ],
+    },
+    tokens: {
+      units: { tools: 20, 'tools[0]': 20, 'messages[0].content': 10, 'messages[1].content': 30 },
+      estimated: 60,
+      scale: 1,
+    },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  openTokenMapCategory(view, 'tools');
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.dblclick?.();
+  await tick();
+  let target = descendants([view.el('content')]).find(
+    (item) => item.dataset.tokenPath === 'tools[0]',
+  );
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+  openTokenMapCategory(view, 'results');
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.click?.();
+  tokenMapElements(view, 'token-map-tile')[0]?.listeners.dblclick?.();
+  await tick();
+  target = descendants([view.el('content')]).find(
+    (item) => item.dataset.tokenPath === 'messages[1].content',
+  );
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+});
+
 test('token map follows new requests, chart selection, and updated request details', async () => {
   const first = {
     ...request,

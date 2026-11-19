@@ -1037,6 +1037,7 @@ function block(
   shareTitle?: string,
 ) {
   const box = node('details', undefined, `content-block block-${kind}`);
+  if (path !== undefined) box.dataset.tokenPath = path;
   // Collapsed by default; only the newest answered turn is opened by render().
   box.open = expanded;
   const summary = node('summary');
@@ -1191,6 +1192,7 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
   const description = typeof fn?.description === 'string' ? fn.description : '';
   const item = node('details', undefined, 'tool-item');
+  item.dataset.tokenPath = `tools[${index}]`;
   // Collapsed by default: 18 expanded tools make the page ~14k px tall.
   item.open = false;
   const summary = node('summary');
@@ -1271,6 +1273,7 @@ function toolsBlock(value: unknown) {
   const total = unitTokens('tools');
   const counts = blockTokenLabel(total);
   const box = node('details', undefined, 'content-block block-tools');
+  box.dataset.tokenPath = 'tools';
   box.open = false;
   const summary = node('summary');
   summary.append(
@@ -2189,7 +2192,7 @@ function renderTokenMap(
   if (hiddenBaseline !== null) summaryParts.push(`标定基线 ≈${formatTokens(hiddenBaseline)} token`);
   if (unattributed > 0)
     summaryParts.push(`未归因用量 ${formatTokens(Math.round(unattributed))} token`);
-  summaryParts.push('画布按已知内容占比绘制 · 逐层点开查看内容');
+  summaryParts.push('画布按已知内容占比绘制 · 逐层点开查看内容 · 双击最底层块定位上下文');
   const summary = node('p', summaryParts.join(' · '), 'token-map-summary');
   section.append(summary);
   const categories = [...new Set(blocks.map((block) => block.kind))]
@@ -2366,6 +2369,14 @@ function renderTokenMap(
           showPreview(block, entry);
         }
       });
+      if (!folder) {
+        button.title += ' · 双击定位上下文';
+        button.setAttribute('aria-label', button.title);
+        button.addEventListener('dblclick', () => {
+          const path = entry?.key ?? entries(block)[0]?.key;
+          if (path) void jumpToTokenPath(path);
+        });
+      }
       tiles.push(button);
       canvas.append(button);
     }
@@ -2412,6 +2423,58 @@ function renderTokenMap(
     notes.push(`${tokenUnknownImages.length} 张图片 token 未知，未计入面积与占比。`);
   section.append(legend, layout, node('p', notes.join(' '), 'token-map-note'));
   return section;
+}
+
+async function jumpToTokenPath(path: string): Promise<void> {
+  if (mode === 'raw') {
+    mode = 'conversation';
+    render();
+  }
+  const generation = appendGeneration;
+  const index = /^messages\[(\d+)\]/.exec(path)?.[1];
+  const content = el('content');
+  while (generation === appendGeneration) {
+    revealGroups(index);
+    const details = Array.from(content.querySelectorAll<HTMLElement>('details'));
+    let target = details.find((item) => item.dataset.tokenPath === path);
+    if (!target && index !== undefined) {
+      const message = Array.from(content.querySelectorAll<HTMLElement>('.message')).find(
+        (item) => item.dataset.messageIndex === index,
+      );
+      if (message) {
+        const candidates = Array.from(message.querySelectorAll<HTMLElement>('details'));
+        target =
+          candidates.find((item) => {
+            const candidate = item.dataset.tokenPath;
+            return (
+              candidate !== undefined &&
+              (path.startsWith(`${candidate}.`) ||
+                path.startsWith(`${candidate}[`) ||
+                candidate.startsWith(`${path}.`) ||
+                candidate.startsWith(`${path}[`))
+            );
+          }) ?? message;
+      }
+    }
+    if (target) {
+      for (const parent of details) {
+        if (
+          parent === target ||
+          Array.from(parent.querySelectorAll<HTMLElement>('details')).includes(target)
+        )
+          (parent as HTMLDetailsElement).open = true;
+      }
+      target.classList.remove('chart-jump-highlight');
+      void target.offsetWidth;
+      target.classList.add('chart-jump-highlight');
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    if (appendingGeneration !== generation) break;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  }
+  if (generation === appendGeneration)
+    el('meta').textContent = '无法在当前上下文中定位该内容，可能已被移除或修改。';
 }
 
 function readableReasoning(value: unknown): string {
