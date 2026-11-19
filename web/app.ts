@@ -3695,9 +3695,21 @@ function renderChart(retry = true) {
   const historyItems =
     source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
   const items = mergeCostRecords(actual, historyItems);
-  const stats = items.map((item) =>
-    cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id)),
-  );
+  const stats = items.map((item) => {
+    const usage = Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id);
+    const stats = cacheStats(usage);
+    // Pi keeps its initial zero counters when a failed reply never reports usage.
+    if (
+      (item.source === 'pi-offline' || item.source === 'pi-history') &&
+      !item.complete &&
+      stats.input === 0 &&
+      stats.output === 0 &&
+      stats.cached === 0
+    ) {
+      return cacheStats(undefined);
+    }
+    return stats;
+  });
   renderOverview(items, stats, false, items, actual.length);
   chartDots = [];
   const cacheWidth = renderMetricChart(

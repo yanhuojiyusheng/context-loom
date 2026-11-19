@@ -4610,6 +4610,40 @@ test('context size chart plots measured input, including zero, and leaves missin
   );
 });
 
+test('both charts leave a gap for a failed Pi replay with placeholder zero usage', async () => {
+  const zero = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
+  const measured = { prompt_tokens: 100, completion_tokens: 5, cached_tokens: 0 };
+  const records = denseChartRecords(5).map((record) => {
+    const placeholder = record.id === 'zoom-1';
+    const partial = record.id === 'zoom-4';
+    return {
+      ...record,
+      usage: placeholder || record.id === 'zoom-3' ? zero : measured,
+      ...(placeholder || partial ? { source: 'pi-offline', complete: false } : {}),
+    };
+  });
+  const view = await denseChartPage(records);
+  for (const graph of [chart(view), chart(view, 'context-chart')]) {
+    assert.equal(
+      graph.children.some((point) => point.dataset.id === 'zoom-1'),
+      false,
+    );
+    assert.equal(
+      graph.children.some((point) => point.dataset.id === 'zoom-4'),
+      true,
+    );
+  }
+  const input = chart(view, 'context-chart');
+  assert.equal(
+    input.children.filter((line) => line.attributes.class === 'chart-line chart-gap').length,
+    1,
+  );
+  assert.match(
+    input.children.find((point) => point.dataset.id === 'zoom-3')?.text() ?? '',
+    /输入 0/,
+  );
+});
+
 test('context size chart shades cached tokens at their share of the input', async () => {
   const usage = [
     { prompt_tokens: 100, cached_tokens: 25 },
