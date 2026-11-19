@@ -3985,7 +3985,8 @@ function renderMetricChart(
       metric === 'context' && pointStats?.rate !== undefined
         ? ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`
         : '';
-    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${point.item.model ?? point.item.responseModel ?? '未知模型'}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
+    const model = point.item.responseModel || point.item.model || '未知模型';
+    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${model}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
     dot.append(title);
     if (!point.item.history) {
       dot.setAttribute('role', 'button');

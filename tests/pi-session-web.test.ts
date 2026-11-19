@@ -1033,24 +1033,25 @@ test('file-based Pi current works offline and labels the recorded source without
   assert.doesNotMatch(view.el('content').text(), /需要.*连接|先.*reload|等待 Pi 扩展/);
 });
 
-test('chart tooltips use the recorded response model when the request model is absent', async () => {
+test('both chart tooltips prefer the recorded backend model', async () => {
   for (const [model, responseModel, expected] of [
     [undefined, 'codex/gpt-6.1-sol', 'codex/gpt-6.1-sol'],
-    ['requested-model', 'response-model', 'requested-model'],
+    ['requested-model', 'response-model', 'response-model'],
+    ['requested-model', null, 'requested-model'],
     [undefined, null, '未知模型'],
   ]) {
     const view = await page(
       '?session=session',
-      [{ ...request, source: 'pi-history', model, responseModel }],
+      [{ ...request, model, responseModel }],
       undefined,
       [],
     );
-    const graph = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
-    const point = graph?.children.find((child) => child.dataset.id === request.id);
-    const tooltip = point?.children.find((child) => child.tagName === 'title');
-    assert(tooltip);
-    assert.ok(tooltip.textContent.includes(` · ${expected}`), tooltip.textContent);
-    if (expected !== '未知模型') assert.doesNotMatch(tooltip.textContent, /未知模型/);
+    for (const id of ['cache-chart', 'context-chart'] as const) {
+      const point = chart(view, id).children.find((child) => child.dataset.id === request.id);
+      const tooltip = point?.children.find((child) => child.tagName === 'title');
+      assert(tooltip);
+      assert.equal(tooltip.textContent.split(' · ')[1], expected);
+    }
   }
 });
 
