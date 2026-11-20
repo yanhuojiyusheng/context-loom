@@ -4,6 +4,7 @@ import { lstat, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
+import { followDiagnostics, parseDiagnosticViewArgs } from './diagnostic-view.ts';
 import { followLogs } from './follow-logs.ts';
 import { installPi, uninstallPi } from './install.ts';
 import {
@@ -29,7 +30,7 @@ Usage:
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
   loom status          Show the running service identity (never starts it)
-  loom logs            Follow recording, startup and service logs
+  loom logs [--source <s>] [--since <d>] [--id <id>] [--json|--raw]   Follow diagnostics
   loom serve           Run the service in the foreground
   loom storage report                  Show database, logs, backups and migration artifacts (no database scan)
   loom storage backups                 List managed backup files
@@ -240,17 +241,26 @@ async function main(args: string[]): Promise<void> {
   }
 
   if (command === 'logs') {
-    noArgs('logs', args);
+    const options = parseDiagnosticViewArgs(args.slice(1));
     const dataDir = configuredDataDir();
+    const fallback = join(homedir(), '.context-loom-startup.jsonl');
+    if (options.mode === 'raw') {
+      console.error(
+        `Following Loom logs in ${dataDir} and the startup fallback. Press Ctrl+C to exit.`,
+      );
+      const raw = [
+        join(dataDir, 'recording.jsonl'),
+        join(dataDir, 'startup.jsonl'),
+        join(dataDir, 'service.log'),
+        fallback,
+      ];
+      await followLogs(raw);
+      return;
+    }
     console.error(
-      `Following Loom logs in ${dataDir} and the startup fallback. Press Ctrl+C to exit.`,
+      `Following Loom diagnostics in ${dataDir} and the startup fallback. Press Ctrl+C to exit.`,
     );
-    await followLogs([
-      join(dataDir, 'recording.jsonl'),
-      join(dataDir, 'startup.jsonl'),
-      join(dataDir, 'service.log'),
-      join(homedir(), '.context-loom-startup.jsonl'),
-    ]);
+    await followDiagnostics(dataDir, fallback, options);
     return;
   }
 

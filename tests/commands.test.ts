@@ -37,7 +37,7 @@ test('launcher propagates a child terminated by a signal', async () => {
   }
 });
 
-test('logs follows configured and fallback logs through creation and rotation', async () => {
+test('logs --raw follows configured and fallback logs through creation and rotation', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-logs-'));
   const dataDir = join(dir, 'custom data');
   const recording = join(dataDir, 'recording.jsonl');
@@ -45,7 +45,7 @@ test('logs follows configured and fallback logs through creation and rotation', 
   await writeFile(recording, `older-than-window\n${'previous-record\n'.repeat(19)}latest-record\n`);
   await writeFile(join(dataDir, 'service.log'), 'service-output\n');
   await writeFile(join(dir, '.context-loom-startup.jsonl'), 'fallback-startup\n');
-  const child = spawn(process.execPath, [CLI, 'logs'], {
+  const child = spawn(process.execPath, [CLI, 'logs', '--raw'], {
     env: {
       ...process.env,
       HOME: dir,
@@ -581,6 +581,188 @@ test('offline commands refuse to touch a database owned by a running service', a
     assert.match(backup.output, /loom stop/);
   } finally {
     await run(port, dir, 'stop');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+interface LogRun {
+  output: string;
+  stderr: string;
+  done: () => Promise<number | null>;
+}
+
+/** Runs `loom logs` with an unusable LOOM_URL, so the command must work without any service. */
+async function watchLogs(
+  dir: string,
+  dataDir: string,
+  args: string[],
+  until: (output: string) => boolean,
+): Promise<LogRun> {
+  const child = spawn(process.execPath, [CLI, 'logs', ...args], {
+    env: {
+      ...process.env,
+      HOME: dir,
+      USERPROFILE: dir,
+      LOOM_DATA_DIR: dataDir,
+      LOOM_URL: 'not-a-url',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const done = once(child, 'close').then(([code]) => code as number | null);
+  for await (const chunk of child.stdout) {
+    output += chunk;
+    if (until(output)) break;
+  }
+  return {
+    get output() {
+      return output;
+    },
+    get stderr() {
+      return stderr;
+    },
+    done: async () => {
+      child.kill();
+      return done;
+    },
+  };
+}
+
+function countLines(output: string): number {
+  return output === '' ? 0 : output.trimEnd().split('\n').length;
+}
+
+function diagnosticLines(count: number, start = 0): string {
+  return Array.from({ length: count }, (_, index) => {
+    const second = String(start + index).padStart(2, '0');
+    return `${JSON.stringify({
+      time: `2026-11-20T00:43:${second}.000Z`,
+      event: 'write_failed',
+      stage: 'request',
+      reason: 'queue_max_items',
+    })}\n`;
+  }).join('');
+}
+
+test('logs shows the newest 20 diagnostics across files without a service', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-view-'));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir);
+  try {
+    await writeFile(join(dataDir, 'recording.jsonl'), diagnosticLines(25));
+    await writeFile(
+      join(dataDir, 'startup.jsonl'),
+      `${JSON.stringify({ time: '2026-11-20T00:43:06.500Z', event: 'startup_failed', stage: 'probe', reason: 'port_occupied', port: 18900 })}\n`,
+    );
+    await writeFile(
+      join(dir, '.context-loom-startup.jsonl'),
+      `${JSON.stringify({ time: '2026-11-20T00:43:06.400Z', event: 'startup_ready' })}\n`,
+    );
+    const run = await watchLogs(dir, dataDir, [], (output) => countLines(output) >= 20);
+    const code = await run.done();
+    assert.equal(code, null);
+    const lines = run.output.trimEnd().split('\n');
+    assert.equal(lines.length, 20);
+    // 27 candidates, newest 20 kept: both 06.x startup records survive, recording 00-06 does not.
+    assert.match(lines[0] ?? '', /启动 {2}本地服务已就绪$/u);
+    assert.match(lines[1] ?? '', /启动 {2}18900 端口被其他服务占用，Loom 未启动$/u);
+    assert.doesNotMatch(run.output, /:43:0[0-6]\.000Z|08:43:0[0-6] WARN/u);
+    assert.equal(run.output.match(/写入队列达到条数上限/gu)?.length, 18);
+    assert.match(run.stderr, /Following Loom diagnostics/u);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('logs filters by source, id and since before applying the default limit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-filter-'));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir);
+  const record = '8c2ebcf2-264c-484b-9576-897ff5066629';
+  const pi = '7fa1cb92-cc85-459a-a8b5-b8e8786f6c97';
+  try {
+    await writeFile(
+      join(dataDir, 'recording.jsonl'),
+      Array.from({ length: 30 }, (_, index) =>
+        JSON.stringify({
+          time: `2026-11-20T00:43:${String(index).padStart(2, '0')}.000Z`,
+          event: 'write_failed',
+          stage: 'request',
+          reason: 'queue_max_items',
+          ...(index === 3 ? { recordId: record } : {}),
+          ...(index === 4 ? { piRequestId: pi } : {}),
+        }),
+      )
+        .map((line) => `${line}\n`)
+        .join(''),
+    );
+    await writeFile(
+      join(dataDir, 'startup.jsonl'),
+      `${JSON.stringify({ time: '2026-11-20T00:43:05.000Z', event: 'startup_failed', stage: 'bind', reason: 'port_occupied', port: 18900 })}\n`,
+    );
+    const bySource = await watchLogs(dir, dataDir, ['--source', 'startup'], (output) =>
+      output.includes('端口被其他服务占用'),
+    );
+    await bySource.done();
+    assert.equal(bySource.output.trimEnd().split('\n').length, 1);
+    assert.match(bySource.output, /启动 {2}18900 端口被其他服务占用，Loom 未启动/u);
+
+    for (const id of [record, pi]) {
+      const byId = await watchLogs(dir, dataDir, ['--id', id], (output) => output.includes(id));
+      await byId.done();
+      assert.equal(byId.output.trimEnd().split('\n').length, 1);
+      assert.match(
+        byId.output.trimEnd(),
+        new RegExp(`${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'u'),
+      );
+    }
+
+    // --since keeps every match inside the window, not just the default 20.
+    const since = await watchLogs(
+      dir,
+      dataDir,
+      ['--since', '1d'],
+      (output) => countLines(output) >= 31,
+    );
+    await since.done();
+    assert.equal(countLines(since.output), 31);
+
+    const json = await watchLogs(dir, dataDir, ['--json', '--source', 'startup'], (output) =>
+      output.includes('"startup_failed"'),
+    );
+    await json.done();
+    const parsed = JSON.parse(json.output.trim()) as Record<string, unknown>;
+    assert.equal(parsed.event, 'startup_failed');
+    assert.equal(parsed.stage, 'bind');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('logs rejects invalid options and unsafe raw combinations', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-args-'));
+  try {
+    for (const args of [
+      ['--json', '--raw'],
+      ['--source', 'bogus'],
+      ['--since', '5'],
+      ['--id', 'nope'],
+      ['--unknown'],
+    ]) {
+      const run = await watchLogs(dir, join(dir, 'data'), args, () => true);
+      await run.done();
+      assert.match(
+        run.stderr,
+        /(Unknown option|Unknown source|Invalid|Use at most one)/u,
+        args.join(' '),
+      );
+      assert.equal(run.output, '');
+    }
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

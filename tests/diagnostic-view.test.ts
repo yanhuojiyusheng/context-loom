@@ -1,0 +1,390 @@
+import assert from 'node:assert/strict';
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  type DiagnosticSink,
+  type DiagnosticViewOptions,
+  followDiagnostics,
+  matchesFilters,
+  parseDiagnosticViewArgs,
+  shortLine,
+} from '../src/diagnostic-view.ts';
+
+const record = '8c2ebcf2-264c-484b-9576-897ff5066629';
+const pi = '7fa1cb92-cc85-459a-a8b5-b8e8786f6c97';
+
+function event(fields: Record<string, unknown>): string {
+  return `${JSON.stringify({ time: '2026-11-20T00:43:07.000Z', pid: 1728, ...fields })}\n`;
+}
+
+function hasControlCode(value: string): boolean {
+  for (const character of value) {
+    const point = character.codePointAt(0) ?? 0;
+    if (point < 0x20 || point === 0x7f) return true;
+  }
+  return false;
+}
+
+function clockTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString('en-GB', { hour12: false });
+}
+
+/** Collects output and parks inside `write` for lines containing `marker`, so readers can be raced. */
+function gatedSink(marker: string): DiagnosticSink & {
+  lines: string[];
+  reached: Promise<void>;
+  release: () => void;
+} {
+  const lines: string[] = [];
+  let released = false;
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  return {
+    lines,
+    reached: reached.promise,
+    release: gate.resolve,
+    write(data) {
+      lines.push(data);
+      // Gate only the first matching line; later matches must not block the follower forever.
+      if (data.includes(marker) && !released) {
+        released = true;
+        reached.resolve();
+        return gate.promise;
+      }
+    },
+  };
+}
+
+async function directory(): Promise<{ dir: string; dataDir: string; fallback: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-diagnostics-'));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir);
+  return { dir, dataDir, fallback: join(dir, '.context-loom-startup.jsonl') };
+}
+
+async function waitFor(condition: () => boolean, label: string): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Runs the follower with an abort handle and always tears the fixture down. */
+async function follow(
+  fixture: { dir: string; dataDir: string; fallback: string },
+  options: DiagnosticViewOptions,
+  sink: DiagnosticSink & { lines: string[] },
+  body: (stop: (reason: Error) => void) => Promise<void>,
+): Promise<void> {
+  const controller = new AbortController();
+  sink.signal = controller.signal;
+  const stopped = new Error('fixture stopped');
+  let settled: unknown;
+  const running = followDiagnostics(fixture.dataDir, fixture.fallback, options, sink).catch(
+    (failure) => {
+      settled = failure;
+    },
+  );
+  const release = 'release' in sink ? (sink as { release: () => void }).release : () => {};
+  try {
+    await body(() => {
+      release();
+      controller.abort(stopped);
+    });
+  } finally {
+    // A gated sink must be released or the follower can never notice the abort.
+    release();
+    controller.abort(stopped);
+    await running;
+    assert.equal(settled, stopped);
+    await rm(fixture.dir, { force: true, recursive: true });
+  }
+}
+
+test('parses diagnostic view options and rejects unsafe combinations', () => {
+  assert.deepEqual(parseDiagnosticViewArgs([]), { mode: 'short' });
+  assert.deepEqual(parseDiagnosticViewArgs(['--source', 'replay', '--since', '2h', '--json']), {
+    mode: 'json',
+    source: 'replay',
+    sinceMs: 7_200_000,
+  });
+  assert.deepEqual(parseDiagnosticViewArgs(['--id', record]), { mode: 'short', id: record });
+  assert.deepEqual(parseDiagnosticViewArgs(['--raw']), { mode: 'raw' });
+  for (const args of [
+    ['--json', '--raw'],
+    ['--source', 'unknown'],
+    ['--since', '10'],
+    ['--since', '0m'],
+    ['--since', '99999999999999999999d'],
+    ['--id', 'not-an-id'],
+    ['--source'],
+    ['--source', 'replay', '--source', 'startup'],
+    ['--empty'],
+    ['--raw', '--source', 'startup'],
+    ['--since', '1h\n--raw'],
+  ])
+    assert.throws(() => parseDiagnosticViewArgs(args), Error, args.join(' '));
+});
+
+test('renders legacy and current events as bounded short lines with safe IDs', () => {
+  assert.equal(
+    shortLine({
+      time: '2026-11-20T00:43:07.000Z',
+      event: 'startup_failed',
+      stage: 'probe',
+      port: 18900,
+      error: { code: 'LOOM_PORT_OCCUPIED' },
+    }),
+    `${clockTime('2026-11-20T00:43:07.000Z')} ERROR 启动  18900 端口被其他服务占用，Loom 未启动`,
+  );
+  assert.equal(
+    shortLine({ event: 'write_failed', stage: 'request', reason: 'full', recordId: record }),
+    `时间未知 WARN  保存  写入队列已满，记录未入库  record=${record}`,
+  );
+  assert.equal(
+    shortLine({ event: 'request_bypassed', reason: 'connection_refused', piRequestId: pi }),
+    `时间未知 WARN  直连  本地连接被拒绝，此次已尝试直连上游  pi=${pi}`,
+  );
+  assert.match(shortLine({ event: 'request_bypassed' }), /直连 {2}本地服务未就绪/u);
+  // Unknown identifiers, injected newlines and terminal escapes never reach the terminal.
+  const hostile = shortLine({
+    time: '2026-11-20T00:43:07.000Z',
+    event: 'startup_ready',
+    recordId: '../../etc/passwd',
+    reason: 'x\u001b[31m\nINJECT',
+  });
+  assert.ok(!hasControlCode(hostile), hostile);
+  assert.doesNotMatch(hostile, /passwd/);
+  // Unknown events without an explicit source follow the file that carried them (order 0 = recording).
+  assert.equal(shortLine({ event: 'unheard_of' }), '时间未知 INFO  保存  原因未知');
+  assert.equal(shortLine({ event: 'unheard_of' }, 1), '时间未知 INFO  启动  原因未知');
+  // Legacy reasons map to their documented wording.
+  assert.match(shortLine({ event: 'log_dropped', count: 3 }), /丢弃 3 条记录/u);
+  assert.match(shortLine({ event: 'queue_drain_failed', reason: 'timeout' }), /写入队列未排空/u);
+  assert.match(
+    shortLine({ event: 'replay_pass_failed', reason: 'journal_read_failed' }),
+    /补录存档读取失败/u,
+  );
+  assert.match(shortLine({ event: 'replay_saved', status: 'error' }), /已补录错误记录/u);
+});
+
+test('classifies sources from explicit fields and legacy event names', () => {
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ event: 'startup_failed' }, '启动'],
+    [{ event: 'startup_ready' }, '启动'],
+    [{ event: 'write_failed', stage: 'request' }, '保存'],
+    [{ event: 'write_failed', stage: 'replay' }, '补录'],
+    [{ event: 'queue_drain_failed' }, '保存'],
+    [{ event: 'request_bypassed' }, '直连'],
+    [{ event: 'replay_saved' }, '补录'],
+    [{ event: 'replay_pass_failed' }, '补录'],
+    [{ event: 'future_event', source: 'transport' }, '直连'],
+  ];
+  for (const [fields, label] of cases) {
+    const line = shortLine(fields);
+    assert.match(
+      line,
+      new RegExp(`(?:ERROR|WARN |INFO ) {1,2}${label} {2}`, 'u'),
+      JSON.stringify(fields),
+    );
+  }
+});
+
+test('filters by source, id and a fixed since boundary', () => {
+  const options: DiagnosticViewOptions = { mode: 'short', source: 'recording' };
+  assert.ok(matchesFilters({ event: 'write_failed' }, 0, options, undefined));
+  assert.ok(!matchesFilters({ event: 'startup_failed' }, 1, options, undefined));
+  const byId: DiagnosticViewOptions = { mode: 'short', id: record };
+  assert.ok(matchesFilters({ event: 'write_failed', recordId: record }, 0, byId, undefined));
+  assert.ok(matchesFilters({ event: 'write_failed', piRequestId: record }, 0, byId, undefined));
+  assert.ok(!matchesFilters({ event: 'write_failed', recordId: pi }, 0, byId, undefined));
+  const since = Date.parse('2026-11-20T00:43:07.000Z');
+  assert.ok(matchesFilters({ time: '2026-11-20T00:43:07.000Z' }, 0, { mode: 'short' }, since));
+  assert.ok(!matchesFilters({ time: '2026-11-20T00:43:06.999Z' }, 0, { mode: 'short' }, since));
+  assert.ok(!matchesFilters({}, 0, { mode: 'short' }, since));
+});
+
+test('reads the newest events once, in time order, across files', async () => {
+  const fixture = await directory();
+  const lines = Array.from({ length: 25 }, (_, index) =>
+    event({
+      time: `2026-11-20T00:43:${String(index).padStart(2, '0')}.000Z`,
+      event: 'write_failed',
+      stage: 'request',
+      reason: 'queue_max_items',
+    }),
+  );
+  await writeFile(
+    join(fixture.dataDir, 'recording.jsonl'),
+    `${lines.slice(0, 20).join('')}corrupt line\n${lines.slice(20).join('')}`,
+  );
+  await writeFile(
+    join(fixture.dataDir, 'startup.jsonl'),
+    event({
+      time: '2026-11-20T00:43:07.500Z',
+      event: 'startup_failed',
+      reason: 'port_occupied',
+      port: 18900,
+    }),
+  );
+  await writeFile(
+    fixture.fallback,
+    event({ time: '2026-11-20T00:43:07.600Z', event: 'startup_ready' }),
+  );
+  const sink = gatedSink('never-gated-in-this-test');
+  await follow(fixture, { mode: 'short' }, sink, async (stop) => {
+    await waitFor(() => sink.lines.length === 20, 'newest window');
+    // 27 candidates newest-last: the window opens at 07, so 07 leads and 00-06 are dropped.
+    assert.match(sink.lines[0] ?? '', /保存 {2}写入队列达到条数上限/u);
+    assert.match(sink.lines[1] ?? '', /启动 {2}18900 端口被其他服务占用/u);
+    assert.match(sink.lines[2] ?? '', /启动 {2}本地服务已就绪/u);
+    assert.equal(sink.lines.filter((line) => line.includes('写入队列达到条数上限')).length, 18);
+    assert.doesNotMatch(sink.lines.join(''), /corrupt/u);
+    assert.doesNotMatch(sink.lines.join(''), /:(0[0-6])\./u);
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('keeps reading a rotated handle, a retained .1 and the current file exactly once', async () => {
+  const fixture = await directory();
+  const path = join(fixture.dataDir, 'recording.jsonl');
+  const ports: Record<string, number> = {};
+  let next = 20001;
+  const line = (marker: string) => {
+    ports[marker] = next++;
+    return event({
+      event: 'startup_failed',
+      reason: 'port_occupied',
+      stage: 'probe',
+      port: ports[marker],
+    });
+  };
+  await writeFile(path, `${line('a-open')}${line('hold-one')}`);
+  const sink = gatedSink(String(ports['hold-one']));
+  await follow(fixture, { mode: 'short' }, sink, async (stop) => {
+    await sink.reached;
+    // A gains a tail record while the reader still holds it, then two rotations land.
+    await appendFile(path, line('a-tail'));
+    await rename(path, `${path}.1`);
+    await writeFile(path, `${line('b-open')}${line('b-tail')}`);
+    await rename(path, `${path}.1`);
+    await writeFile(path, `${line('c-open')}${line('hold-two')}`);
+    assert.match(await readFile(`${path}.1`, 'utf8'), new RegExp(String(ports['b-open']), 'u'));
+    sink.release();
+    const marker = String(ports['hold-two']);
+    await waitFor(() => sink.lines.some((entry) => entry.includes(marker)), 'pending tail');
+    const seen = sink.lines.join('');
+    for (const [name, port] of Object.entries(ports))
+      assert.equal(seen.split(String(port)).length - 1, 1, `${name} must appear once`);
+    // Rotating a file that was already drained must not replay it.
+    await rename(path, `${path}.1`);
+    await writeFile(path, line('d-open'));
+    await waitFor(
+      () => sink.lines.some((entry) => entry.includes(String(ports['d-open']))),
+      'new file',
+    );
+    const after = sink.lines.join('');
+    assert.equal(after.split(String(ports['c-open'])).length - 1, 1);
+    assert.equal(after.split(String(ports['hold-two'])).length - 1, 1);
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('handles missing-then-created files, truncated files, split UTF-8 and bad lines', async () => {
+  const fixture = await directory();
+  const path = join(fixture.dataDir, 'startup.jsonl');
+  const sink = gatedSink('本地服务已就绪');
+  await follow(fixture, { mode: 'short' }, sink, async (stop) => {
+    await writeFile(path, event({ event: 'startup_ready' }));
+    await sink.reached;
+    sink.release();
+    // A multi-byte character split across two appends decodes once.
+    const encoded = Buffer.from(
+      event({ event: 'write_failed', stage: 'request', reason: '队列已满' }),
+      'utf8',
+    );
+    const cut = encoded.indexOf(Buffer.from('列'));
+    await appendFile(path, encoded.subarray(0, cut + 1));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(sink.lines.length, 1);
+    await appendFile(path, encoded.subarray(cut + 1));
+    await waitFor(() => sink.lines.length === 2, 'second record');
+    assert.match(sink.lines[1] ?? '', /请求记录未入库/u);
+    await appendFile(path, 'not json\n');
+    await appendFile(
+      path,
+      event({ event: 'startup_failed', reason: 'ready_timeout', stage: 'await_ready' }),
+    );
+    await waitFor(() => sink.lines.length === 3, 'third record');
+    assert.match(sink.lines[2] ?? '', /等待服务就绪超时/u);
+    // In-place truncation resets the cursor instead of waiting for the old size.
+    await truncate(path, 0);
+    await writeFile(path, event({ event: 'startup_ready', reason: 'again' }));
+    await waitFor(() => sink.lines.length === 4, 'record after truncation');
+    assert.match(sink.lines[3] ?? '', /本地服务已就绪/u);
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('distinguishes two byte-identical events by file position', async () => {
+  const fixture = await directory();
+  const line = event({ event: 'startup_ready' });
+  await writeFile(join(fixture.dataDir, 'startup.jsonl'), `${line}${line}`);
+  const sink = gatedSink('never-gated-in-this-test');
+  await follow(fixture, { mode: 'json' }, sink, async (stop) => {
+    await waitFor(() => sink.lines.length === 2, 'both identical events');
+    assert.equal(sink.lines[0], sink.lines[1]);
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('emits raw JSON lines for --json and respects the id filter', async () => {
+  const fixture = await directory();
+  await writeFile(
+    join(fixture.dataDir, 'recording.jsonl'),
+    event({ event: 'write_failed', stage: 'request', reason: 'queue_max_bytes', recordId: record }),
+  );
+  // A hostile reason reaches --json as an escaped string, never as raw terminal control bytes.
+  await writeFile(
+    join(fixture.dataDir, 'startup.jsonl'),
+    event({ event: 'startup_ready', reason: '\u001b[31m\u0007' }),
+  );
+  const sink = gatedSink('queue_max_bytes');
+  await follow(fixture, { mode: 'json', id: record }, sink, async (stop) => {
+    await sink.reached;
+    assert.equal(sink.lines.length, 1);
+    // Only the record separator newline remains; ESC and BEL stay JSON-escaped.
+    assert.ok(!hasControlCode((sink.lines[0] ?? '').trimEnd()));
+    const parsed = JSON.parse(sink.lines[0] ?? '') as Record<string, unknown>;
+    assert.equal(parsed.event, 'write_failed');
+    assert.equal(parsed.recordId, record);
+    // The same event without --id still emits the escaped reason as data.
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('skips an oversized line and keeps reading later records', async () => {
+  const fixture = await directory();
+  const path = join(fixture.dataDir, 'startup.jsonl');
+  await writeFile(path, `${'x'.repeat(70 * 1024)}\n`);
+  const sink = gatedSink('本地服务已就绪');
+  await follow(fixture, { mode: 'short' }, sink, async (stop) => {
+    await waitFor(() => sink.lines.length === 0, 'oversized line skip');
+    await appendFile(path, event({ event: 'startup_ready' }));
+    await sink.reached;
+    assert.equal(sink.lines.length, 1);
+    stop(new Error('fixture stopped'));
+  });
+});
