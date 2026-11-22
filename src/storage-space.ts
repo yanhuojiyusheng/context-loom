@@ -4,20 +4,30 @@ import { lockDataDirectory } from './data-directory-lock.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 
 const backupPattern = /^loom\.sqlite\.(?:backup|rollback|pre-rollback)-[a-f0-9-]{36}$/;
+const artifactPattern =
+  /^loom\.sqlite\.(?:migrate|working)-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?:-(?:wal|shm|journal))?$/;
 export type BackupInfo = { name: string; bytes: number; modified: string };
 export type SpaceReport = {
-  bytes: { database: number; companions: number; backups: number; other: number };
+  bytes: {
+    database: number;
+    companions: number;
+    backups: number;
+    migrationArtifacts: number;
+    other: number;
+  };
   total: number;
   backups: BackupInfo[];
+  migrationArtifacts: BackupInfo[];
   skippedLinks: string[];
 };
 
 /** Filesystem metadata only: safe while serving, no SQLite scans or symlink traversal. */
 export function storageReport(dataDir: string): SpaceReport {
   const result: SpaceReport = {
-    bytes: { database: 0, companions: 0, backups: 0, other: 0 },
+    bytes: { database: 0, companions: 0, backups: 0, migrationArtifacts: 0, other: 0 },
     total: 0,
     backups: [],
+    migrationArtifacts: [],
     skippedLinks: [],
   };
   const scan = (dir: string, prefix = '') => {
@@ -46,15 +56,18 @@ export function storageReport(dataDir: string): SpaceReport {
             ? 'companions'
             : backupPattern.test(relative)
               ? 'backups'
-              : 'other';
+              : artifactPattern.test(relative)
+                ? 'migrationArtifacts'
+                : 'other';
       result.bytes[category] += stat.size;
       result.total += stat.size;
-      if (category === 'backups')
-        result.backups.push({ name, bytes: stat.size, modified: stat.mtime.toISOString() });
+      if (category === 'backups' || category === 'migrationArtifacts')
+        result[category].push({ name, bytes: stat.size, modified: stat.mtime.toISOString() });
     }
   };
   scan(resolve(dataDir));
   result.backups.sort((a, b) => a.name.localeCompare(b.name));
+  result.migrationArtifacts.sort((a, b) => a.name.localeCompare(b.name));
   result.skippedLinks.sort();
   return result;
 }
@@ -66,14 +79,33 @@ export function deleteBackup(
 ): BackupInfo & { deleted: boolean } {
   if (!backupPattern.test(name))
     throw new Error('Select one exact backup basename from "loom storage backups"');
+  return deleteStorageFile(dataDir, name, confirm, 'Backup');
+}
+
+export function deleteMigrationArtifact(
+  dataDir: string,
+  name: string,
+  confirm = false,
+): BackupInfo & { deleted: boolean } {
+  if (!artifactPattern.test(name))
+    throw new Error('Select one exact migration artifact basename from "loom storage report"');
+  return deleteStorageFile(dataDir, name, confirm, 'Migration artifact');
+}
+
+function deleteStorageFile(dataDir: string, name: string, confirm: boolean, label: string) {
   const dir = resolve(dataDir);
   const release = lockDataDirectory(dir);
   try {
-    assertNoPendingMigration(join(dir, 'loom.sqlite'));
+    const active = join(dir, 'loom.sqlite');
+    assertNoPendingMigration(active);
+    if (label === 'Migration artifact' && !lstatSync(active, { throwIfNoEntry: false })?.isFile())
+      throw new Error(
+        'Main database is missing or not a regular file; preserving migration artifacts',
+      );
     const path = join(dir, name);
     const stat = lstatSync(path);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
-      throw new Error(`Backup must be a regular file, refusing symbolic/hard links: ${name}`);
+    if (!stat.isFile() || stat.nlink !== 1)
+      throw new Error(`${label} must be a regular file, refusing symbolic/hard links: ${name}`);
     const info = { name, bytes: stat.size, modified: stat.mtime.toISOString(), deleted: confirm };
     if (confirm) unlinkSync(path);
     return info;

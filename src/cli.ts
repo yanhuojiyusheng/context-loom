@@ -18,7 +18,7 @@ import {
 } from './service.ts';
 import { Storage, verifyBackup } from './storage.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
-import { deleteBackup, storageReport } from './storage-space.ts';
+import { deleteBackup, deleteMigrationArtifact, storageReport } from './storage-space.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
@@ -31,9 +31,10 @@ Usage:
   loom status          Show the running service identity (never starts it)
   loom logs            Follow recording, startup and service logs
   loom serve           Run the service in the foreground
-  loom storage report                  Show main/WAL/backup/other bytes (no database scan)
+  loom storage report                  Show database, logs, backups and migration artifacts (no database scan)
   loom storage backups                 List managed backup files
   loom storage delete-backup <name> [--confirm]   Preview or delete exactly one backup offline
+  loom storage delete-artifact <name> [--confirm] Preview or delete one migration artifact offline
   loom storage migrate [--confirm]      Preview or migrate offline, retaining original database
   loom storage recover                 Finish an interrupted, verified migration offline
   loom storage rollback [--confirm]     Roll back offline only while database contents are unchanged
@@ -180,10 +181,15 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
   }
   const confirm = rest.at(-1) === '--confirm';
   const values = confirm ? rest.slice(0, -1) : rest;
-  if (action === 'delete-backup' && values.length === 1 && values[0]) {
+  if (
+    (action === 'delete-backup' || action === 'delete-artifact') &&
+    values.length === 1 &&
+    values[0]
+  ) {
     const running = await findService(options.baseUrl);
     if (running) throw new Error('Service is running; run "loom stop" first.');
-    console.log(JSON.stringify(deleteBackup(options.dataDir, values[0], confirm), null, 2));
+    const remove = action === 'delete-backup' ? deleteBackup : deleteMigrationArtifact;
+    console.log(JSON.stringify(remove(options.dataDir, values[0], confirm), null, 2));
     return;
   }
   if (
@@ -215,7 +221,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     return;
   }
   throw new Error(
-    'Usage: loom storage report|backups|delete-backup <name> [--confirm]|migrate [--confirm]|recover|rollback [--confirm]',
+    'Usage: loom storage report|backups|delete-backup <name> [--confirm]|delete-artifact <name> [--confirm]|migrate [--confirm]|recover|rollback [--confirm]',
   );
 }
 

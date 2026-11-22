@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { lockDataDirectory } from '../src/data-directory-lock.ts';
 import { Storage } from '../src/storage.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from '../src/storage-migration.ts';
+import * as storageSpace from '../src/storage-space.ts';
 import { createLegacyDatabase } from './legacy-schema.ts';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
@@ -205,6 +206,37 @@ test('refused rollback preserves committed WAL contents', () => {
     } finally {
       active.close();
     }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('a hard stop before preparation leaves selectable migration artifacts', () => {
+  const f = fixture(9);
+  try {
+    const child = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import { migrateStorage } from ${JSON.stringify(new URL('../src/storage-migration.ts', import.meta.url).href)};
+       migrateStorage(${JSON.stringify(f.dir)}, { onProgress(phase) {
+         if (phase === 'verifying-every-row') process.kill(process.pid, 'SIGKILL');
+       } });`,
+    ]);
+    assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+    const active = readFileSync(f.path);
+    recoverMigration(f.dir);
+    const report = storageSpace.storageReport(f.dir);
+    assert.equal(report.migrationArtifacts.length, 2);
+    for (const { name } of report.migrationArtifacts) {
+      assert.equal(storageSpace.deleteMigrationArtifact(f.dir, name).deleted, false);
+      assert.equal(existsSync(join(f.dir, name)), true);
+      writeFileSync(join(f.dir, '.loom-migration.json'), '{}');
+      assert.throws(() => storageSpace.deleteMigrationArtifact(f.dir, name, true), /Incomplete/);
+      rmSync(join(f.dir, '.loom-migration.json'));
+      assert.equal(storageSpace.deleteMigrationArtifact(f.dir, name, true).deleted, true);
+    }
+    assert.deepEqual(storageSpace.storageReport(f.dir).migrationArtifacts, []);
+    assert.deepEqual(readFileSync(f.path), active);
   } finally {
     f.cleanup();
   }

@@ -22,6 +22,8 @@ loom storage delete-backup loom.sqlite.backup-<UUID> --confirm
 
 删除要求服务停止，并持有目录锁。命令拒绝路径、主库、符号链接及硬链接，只删除指定文件。删除本次迁移的 `rollback-<UUID>` 文件会使自动回退不可用。
 
+迁移若在写入切换标记前被强制终止，`loom storage report` 的 `migrationArtifacts` 会列出残留的工作副本、候选库和对应伴随文件。停服后用 `loom storage delete-artifact <完整文件名>` 预览，加 `--confirm` 后逐个删除。主库缺失或存在待恢复的切换标记时，命令会保留这些文件。
+
 ## 离线迁移
 
 确保使用新版 CLI 和相同的 `LOOM_DATA_DIR`，并暂停会触发 Loom 自动启动的 pi 模型请求。只执行 `loom stop` 而继续发请求，会被扩展重新启动服务。

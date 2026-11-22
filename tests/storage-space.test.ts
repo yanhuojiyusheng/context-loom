@@ -4,21 +4,41 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { lockDataDirectory } from '../src/data-directory-lock.ts';
-import { deleteBackup, storageReport } from '../src/storage-space.ts';
+import { deleteBackup, deleteMigrationArtifact, storageReport } from '../src/storage-space.ts';
 
 test('space report groups main database, companions, backups and other data without following links', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-space-'));
   try {
     writeFileSync(join(dir, 'loom.sqlite'), 'main');
     writeFileSync(join(dir, 'loom.sqlite-wal'), 'wal');
-    writeFileSync(join(dir, 'loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9'), 'backup');
+    const backup = 'loom.sqlite.backup-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9';
+    writeFileSync(join(dir, backup), 'backup');
+    const artifact = 'loom.sqlite.migrate-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9-wal';
+    writeFileSync(join(dir, artifact), 'work');
     writeFileSync(join(dir, 'service.log'), 'log');
     symlinkSync('/no-such-file', join(dir, 'ignored'));
     const result = storageReport(dir);
-    assert.deepEqual(result.bytes, { database: 4, companions: 3, backups: 6, other: 3 });
+    assert.deepEqual(result.bytes, {
+      database: 4,
+      companions: 3,
+      backups: 6,
+      migrationArtifacts: 4,
+      other: 3,
+    });
     assert.equal(result.backups.length, 1);
-    assert.equal(result.total, 16);
+    assert.deepEqual(
+      result.migrationArtifacts.map(({ name }) => name),
+      [artifact],
+    );
+    assert.equal(result.total, 20);
     assert.deepEqual(result.skippedLinks, ['ignored']);
+    assert.throws(() => deleteMigrationArtifact(dir, backup, true), /artifact basename/);
+    rmSync(join(dir, 'loom.sqlite'));
+    assert.throws(
+      () => deleteMigrationArtifact(dir, artifact, true),
+      /preserving migration artifacts/,
+    );
+    assert.equal(existsSync(join(dir, artifact)), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
