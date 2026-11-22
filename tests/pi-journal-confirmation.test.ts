@@ -62,38 +62,52 @@ test('a healthy HTTP service confirms committed archives while its writer is blo
   const address = server.address();
   assert(address && typeof address !== 'string');
   const base = `http://127.0.0.1:${address.port}`;
-  const lock = new DatabaseSync(path);
-  lock.exec('BEGIN IMMEDIATE');
-  let settled = false;
-  const writing = storage
-    .create({ id: randomUUID(), sessionId: 'session', createdAt: '2026-01-02', request: {} })
-    .finally(() => {
-      settled = true;
+  const probeArchive = (input: { id: string; sessionId: string }) =>
+    fetch(`${base}/api/pi/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+      signal: AbortSignal.timeout(10_000),
     });
+  const lock = new DatabaseSync(path);
+  let writing: Promise<void> | undefined;
   try {
+    // Open the read worker before testing independence from the blocked writer.
+    assert.deepEqual(await (await probeArchive({ id, sessionId: 'session' })).json(), {
+      persisted: true,
+    });
+    lock.exec('BEGIN IMMEDIATE');
+    let settled = false;
+    writing = storage
+      .create(
+        { id: randomUUID(), sessionId: 'session', createdAt: '2026-01-02', request: {} },
+        5000,
+      )
+      .finally(() => {
+        settled = true;
+      });
+    void writing.catch(() => {});
     assert.equal((await fetch(`${base}/api/status`)).status, 200);
     for (const [probe, persisted] of [
       [{ id, sessionId: 'session' }, true],
       [{ id, sessionId: 'wrong-session' }, false],
       [{ id: randomUUID(), sessionId: 'session' }, false],
     ] as const) {
-      const response = await fetch(`${base}/api/pi/replay`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(probe),
-        signal: AbortSignal.timeout(750),
-      });
+      const response = await probeArchive(probe);
       assert.deepEqual(await response.json(), { persisted });
     }
     assert.equal(settled, false, 'ACK probes must not wait for the queued write');
   } finally {
-    lock.exec('ROLLBACK');
+    if (lock.isTransaction) lock.exec('ROLLBACK');
     lock.close();
-    await writing;
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await server.shutdown();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await writing;
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await server.shutdown();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 

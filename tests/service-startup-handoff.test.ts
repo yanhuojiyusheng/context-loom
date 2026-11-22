@@ -69,15 +69,27 @@ process.send('locked');
   }
 }
 
-test('a start waits for a draining service to release the data directory', async () => {
+test('a start waits for a draining service to release the data directory', async (t) => {
   await fixture(async (options) => {
-    const release = setTimeout(() => options.holder.send('release'), 1500);
+    const fetch = globalThis.fetch;
+    let probes = 0;
+    const mock = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+      if (String(args[0]) === `${options.baseUrl}/api/status` && ++probes === 3) {
+        // Initial discovery, then two loop probes. The lock must prevent the first launch.
+        await assert.rejects(readFile(options.launches), { code: 'ENOENT' });
+        const exited = once(options.holder, 'exit');
+        options.holder.send('release');
+        await exited;
+      }
+      return fetch(...args);
+    });
     try {
       const info = await ensureService(options);
+      assert(probes >= 3);
       assert.equal(info.dataDir, options.dataDir);
       assert.equal(await readFile(options.launches, 'utf8'), 'launch\n');
     } finally {
-      clearTimeout(release);
+      mock.mock.restore();
     }
   });
 });
