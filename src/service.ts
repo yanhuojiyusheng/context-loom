@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
+import { defaultWriteQueueLimits } from './write-queue.ts';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 function localAddress(value: string): URL {
@@ -52,8 +53,8 @@ export function storageQueueOptions(env: NodeJS.ProcessEnv = process.env) {
     return value;
   };
   return {
-    maxBytes: limit('LOOM_QUEUE_MAX_BYTES', 128 * 1024 * 1024),
-    maxItems: limit('LOOM_QUEUE_MAX_ITEMS', 100),
+    maxBytes: limit('LOOM_QUEUE_MAX_BYTES', defaultWriteQueueLimits.maxBytes),
+    maxItems: limit('LOOM_QUEUE_MAX_ITEMS', defaultWriteQueueLimits.maxItems),
   };
 }
 export interface ServiceInfo {

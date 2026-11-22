@@ -39,6 +39,7 @@ type Job = {
   deadline: number;
 };
 const success: WriteResult = { ok: true };
+export const defaultWriteQueueLimits = { maxBytes: 256 * 1024 * 1024, maxItems: 256 } as const;
 
 /** Bounded FIFO. Size is UTF-8 JSON bytes, including the active job. */
 export class WriteQueue {
@@ -69,8 +70,8 @@ export class WriteQueue {
 
   constructor(storage: QueueStorage, options: WriteQueueOptions = {}) {
     this.storage = storage;
-    this.maxBytes = options.maxBytes ?? 128 * 1024 * 1024;
-    this.maxItems = options.maxItems ?? 100;
+    this.maxBytes = options.maxBytes ?? defaultWriteQueueLimits.maxBytes;
+    this.maxItems = options.maxItems ?? defaultWriteQueueLimits.maxItems;
     // The deadline is the default retry bound; an explicit attempt cap remains available.
     this.maxAttempts = options.maxAttempts ?? Number.MAX_SAFE_INTEGER;
     this.retryDelayMs = options.retryDelayMs ?? 100;
