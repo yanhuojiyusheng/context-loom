@@ -39,7 +39,7 @@ type Job = {
   deadline: number;
 };
 const success: WriteResult = { ok: true };
-export const defaultWriteQueueLimits = { maxBytes: 256 * 1024 * 1024, maxItems: 256 } as const;
+export const defaultWriteQueueLimits = { maxBytes: 256 * 1024 * 1024, maxItems: 1024 } as const;
 
 /** Bounded FIFO. Size is UTF-8 JSON bytes, including the active job. */
 export class WriteQueue {

@@ -191,10 +191,13 @@ test('simultaneous sessions, history sync and lists commit while an external rea
       status: 'available',
     }));
     await Promise.all(sources.map((source) => store.putPiSource(source)));
-    const requests = Array.from({ length: 100 }, (_, i) => {
-      const ticket = queue.create({ ...record(`parallel-${i}`), sessionId: `session-${i % 4}` });
-      return [ticket.done, ticket.complete(completion).done];
-    }).flat();
+    const tickets = Array.from({ length: 500 }, (_, i) =>
+      queue.create({ ...record(`parallel-${i}`), sessionId: `session-${i % 4}` }),
+    );
+    const requests = [
+      ...tickets.map((ticket) => ticket.done),
+      ...tickets.map((ticket) => ticket.complete(completion).done),
+    ];
     const syncs = sources.map((source) =>
       store.commitPiBatch({
         sourceId: source.id,
@@ -213,12 +216,13 @@ test('simultaneous sessions, history sync and lists commit while an external rea
     );
     const lists = Array.from({ length: 8 }, () => store.homeSessionPage(0, 20, 'tokens'));
     const [results] = await Promise.all([Promise.all(requests), ...syncs, ...lists]);
-    assert.equal(results.filter((result) => result.ok).length, 200);
+    assert.equal(results.filter((result) => result.ok).length, 1000);
     const stored = await store.list();
-    assert.equal(stored.length, 100);
+    assert.equal(stored.length, 500);
     assert.ok(stored.every((row) => row.status === 'complete'));
     for (const source of sources) assert.equal((await store.listPiEntries(source.id)).length, 32);
-    assert.equal(queue.stats.succeeded, 200);
+    assert.equal(queue.stats.succeeded, 1000);
+    assert.equal(queue.stats.rejectedFull, 0);
     assert.equal(queue.stats.failed + queue.stats.timedOut, 0);
     assert.equal(
       reader.prepare('SELECT count(*) AS n FROM records').get()?.n,

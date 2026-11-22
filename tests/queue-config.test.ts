@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { storageQueueOptions } from '../src/service.ts';
 
 test('storage queue environment uses defaults and accepts decimal integer limits', () => {
-  assert.deepEqual(storageQueueOptions({}), { maxBytes: 256 * 1024 * 1024, maxItems: 256 });
+  assert.deepEqual(storageQueueOptions({}), { maxBytes: 256 * 1024 * 1024, maxItems: 1024 });
   assert.deepEqual(
     storageQueueOptions({ LOOM_QUEUE_MAX_BYTES: '2048', LOOM_QUEUE_MAX_ITEMS: '3' }),
     {
