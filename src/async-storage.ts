@@ -435,9 +435,6 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['importPiRequests']>> {
     return this.call('importPiRequests', args, 'background');
   }
-  finishPiRequestImports(): Promise<void> {
-    return this.call('finishPiRequestImports', [], 'background');
-  }
   purgeCapturedPiHistory(limit = 256, sourceId?: string): Promise<number> {
     return this.call('purgeCapturedPiHistory', [limit, sourceId]);
   }

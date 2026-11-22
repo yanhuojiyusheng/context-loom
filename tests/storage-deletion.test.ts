@@ -78,6 +78,41 @@ test('deletion markers roll back with a failed deletion and retain no request bo
   }
 });
 
+test('a live completion reclaims only the bodies of the Pi archive it replaces', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-capture-release-'));
+  const path = join(dir, 'loom.sqlite');
+  const storage = new Storage(path);
+  const db = new DatabaseSync(path);
+  const archived = record();
+  const live = { ...record(), summary: { piRequestId: archived.id } };
+  try {
+    assert.equal(
+      storage.replayPiRequest({ ...archived, assistant: { responseId: 'reply' } }),
+      true,
+    );
+    const archivedBody = db
+      .prepare('SELECT response FROM records WHERE id=?')
+      .get(archived.id)?.response;
+    assert(typeof archivedBody === 'number');
+    db.exec(`INSERT INTO content_objects(hash, raw_size) VALUES ('unrelated', 0)`);
+    // A whole-store sweep in the completion transaction would reach this unrelated object.
+    db.exec(`CREATE TRIGGER reject_unrelated_sweep BEFORE DELETE ON content_objects
+      WHEN OLD.hash='unrelated' BEGIN SELECT RAISE(ABORT, 'swept unrelated content'); END`);
+    storage.create(live);
+    storage.complete(live.id, { ...completion, summary: { responseId: 'reply' } });
+    assert.equal(storage.get(archived.id), undefined);
+    assert.equal(storage.get(live.id)?.status, 'complete');
+    assert.equal(
+      db.prepare('SELECT id FROM content_objects WHERE id=?').get(archivedBody),
+      undefined,
+    );
+  } finally {
+    db.close();
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('an existing version 12 database gains deletion protection without rewriting saved requests', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-deletion-existing-'));
   const path = join(dir, 'loom.sqlite');

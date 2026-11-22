@@ -497,12 +497,7 @@ type Store = Pick<
   | 'getPiSyncState'
   | 'setPiSyncState'
 > &
-  Partial<
-    Pick<
-      AsyncStorage,
-      'importPiRequest' | 'importPiRequests' | 'finishPiRequestImports' | 'listPiEntriesBatch'
-    >
-  >;
+  Partial<Pick<AsyncStorage, 'importPiRequest' | 'importPiRequests' | 'listPiEntriesBatch'>>;
 export type PiSyncOptions = {
   roots: string[];
   /** Entry mode is retained for reading/testing legacy imports; production uses requests. */
@@ -742,7 +737,6 @@ export class PiSync {
           this.controller.signal,
           (inputs) => this.savePiRequests(inputs),
         );
-        await this.storage.finishPiRequestImports?.();
         while (
           !this.stopped &&
           (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096), id))
@@ -1565,7 +1559,6 @@ export class PiSync {
                 return result;
               },
             );
-            await this.storage.finishPiRequestImports?.();
             while (
               !this.stopped &&
               (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096), id))

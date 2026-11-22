@@ -199,8 +199,13 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 type Row = Record<string, unknown>;
+type RecordBodies = {
+  request: number;
+  forwarded_request: number;
+  response: number | null;
+  raw_response: number | null;
+};
 export class Storage {
-  private piImportGarbage = false;
   private unitLookup: StatementSync | undefined;
   private unitInsert: StatementSync | undefined;
   private readonly piUnitIds = new Map<string, number>();
@@ -759,20 +764,23 @@ export class Storage {
   ): Array<'imported' | 'unchanged' | 'captured'> {
     if (inputs.length > 16) throw new Error('Pi request import batch exceeds 16 calls');
     if (!inputs.length) return [];
-    const previousGarbage = this.piImportGarbage;
     const scope = inputs[0]?.sessionId;
     if (scope !== this.piUnitScope) {
       this.piUnitIds.clear();
       this.piUnitScope = scope;
     }
     try {
-      const results = this.transaction(() =>
-        inputs.map((input) => this.importPiRequestRow(input, this.piUnitIds)),
-      );
+      const results = this.transaction(() => {
+        const replaced: RecordBodies[] = [];
+        const results = inputs.map((input) =>
+          this.importPiRequestRow(input, this.piUnitIds, replaced),
+        );
+        this.releaseRecordBodies(replaced);
+        return results;
+      });
       if (results.includes('imported')) this.overviewRevision++;
       return results;
     } catch (error) {
-      this.piImportGarbage = previousGarbage;
       this.piUnitIds.clear();
       throw error;
     }
@@ -781,6 +789,7 @@ export class Storage {
   private importPiRequestRow(
     input: PiRequestImport,
     units: Map<string, number>,
+    replaced: RecordBodies[],
   ): 'imported' | 'unchanged' | 'captured' {
     const source = this.db
       .prepare("SELECT session_id FROM pi_sources WHERE id=? AND status<>'cleaned'")
@@ -813,7 +822,11 @@ export class Storage {
     )
       return 'captured' as const;
     if (this.requestDeleted(input.id)) return 'unchanged';
-    const existing = this.db.prepare('SELECT summary FROM records WHERE id=?').get(input.id);
+    const existing = this.db
+      .prepare(
+        'SELECT summary,request,forwarded_request,response,raw_response FROM records WHERE id=?',
+      )
+      .get(input.id) as (RecordBodies & { summary: string }) | undefined;
     if (existing) {
       const summary = JSON.parse(String(existing.summary)) as Record<string, unknown>;
       if (summary.source !== 'pi-history')
@@ -849,7 +862,7 @@ export class Storage {
       );
     if (existing) {
       this.db.prepare('DELETE FROM request_costs WHERE record_id=?').run(input.id);
-      this.piImportGarbage = true;
+      replaced.push(existing);
     }
     const oldCost = this.db
       .prepare('SELECT snapshot FROM pi_costs WHERE source_id=? AND entry_id=? AND content_hash=?')
@@ -870,12 +883,6 @@ export class Storage {
         .run(input.id, cost);
     this.clearOverviewSnapshot();
     return 'imported';
-  }
-
-  finishPiRequestImports(): void {
-    if (!this.piImportGarbage) return;
-    this.transaction(() => this.collectGarbage());
-    this.piImportGarbage = false;
   }
 
   complete(id: string, completion: Completion, budgetMs?: number): void {
@@ -1330,18 +1337,41 @@ export class Storage {
     const markPi = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
       SELECT json_extract(summary,'$.piRequestId') FROM records WHERE id=?
       AND json_type(summary,'$.piRequestId')='text'`);
-    const remove = this.db.prepare('DELETE FROM records WHERE id = ?');
-    let deleted = 0;
+    const remove = this.db.prepare(
+      'DELETE FROM records WHERE id=? RETURNING request,forwarded_request,response,raw_response',
+    );
+    const deleted: RecordBodies[] = [];
     for (const id of ids) {
       mark.run(id);
       markPi.run(id);
-      deleted += Number(remove.run(id).changes);
+      const row = remove.get(id) as RecordBodies | undefined;
+      if (row) deleted.push(row);
     }
-    if (deleted > 0) {
+    if (deleted.length) {
       this.clearOverviewSnapshot();
-      this.collectGarbage();
+      this.releaseRecordBodies(deleted);
     }
-    return deleted;
+    return deleted.length;
+  }
+
+  private releaseRecordBodies(records: readonly RecordBodies[]): void {
+    if (!records.length) return;
+    const { units, bodies } = this.snapshots.release(
+      records.flatMap((row) => [row.request, row.forwarded_request]),
+    );
+    if (units.length) {
+      const released = this.db
+        .prepare(`DELETE FROM units WHERE id IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS(SELECT 1 FROM refs WHERE unit_id=units.id) RETURNING content`)
+        .all(JSON.stringify(units));
+      if (released.length) this.piUnitIds.clear();
+      for (const row of released) bodies.push(Number(row.content));
+    }
+    for (const row of records) {
+      if (row.response !== null) bodies.push(row.response);
+      if (row.raw_response !== null) bodies.push(row.raw_response);
+    }
+    this.content.release(bodies);
   }
 
   private collectGarbage(): void {

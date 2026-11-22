@@ -157,6 +157,29 @@ export class SnapshotStore {
     return text;
   }
 
+  release(ids: readonly number[]): { units: number[]; bodies: number[] } {
+    const remove = this.db.prepare(`DELETE FROM request_snapshots WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM records WHERE request=request_snapshots.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=request_snapshots.id)
+      AND NOT EXISTS(SELECT 1 FROM request_snapshots AS child WHERE parent_id=request_snapshots.id)
+      RETURNING parent_id, body`);
+    const refs = this.db.prepare('SELECT unit_id FROM refs WHERE snapshot_id=?');
+    const units = new Set<number>();
+    const bodies: number[] = [];
+    const pending = new Set(ids);
+    // A parent's last child may disappear later in this walk, so it can be queued again.
+    for (const id of pending) {
+      pending.delete(id);
+      const touched = refs.all(id);
+      const removed = remove.get(id);
+      if (!removed) continue;
+      for (const row of touched) units.add(Number(row.unit_id));
+      bodies.push(Number(removed.body));
+      if (removed.parent_id !== null) pending.add(Number(removed.parent_id));
+    }
+    return { units: [...units], bodies };
+  }
+
   collect(): number[] {
     // Only leaves can be deleted. A removed record's base remains while any child needs it.
     const leaves = `SELECT s.id FROM request_snapshots s

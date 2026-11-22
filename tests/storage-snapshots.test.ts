@@ -107,6 +107,33 @@ test('无记录的基础快照在仍被后代引用时保留，释放最后引�
     assert.equal(db.prepare('SELECT count(*) AS n FROM refs').get()?.n, 0);
   }));
 
+test('定向回收保留被引用的基础快照，并在最后一个子快照释放后回收整条链', () =>
+  fixture((snapshots, db) => {
+    const first = snapshots.save('session:s', manifest(100));
+    const next = snapshots.save('session:s', manifest(101));
+    const unrelated = snapshots.save('session:other', manifest(100));
+    assert.equal(
+      db.prepare('SELECT parent_id FROM request_snapshots WHERE id=?').get(next)?.parent_id,
+      first,
+    );
+    db.prepare(
+      'INSERT INTO records(id,created_at,status,summary,request,forwarded_request) VALUES(?,?,?,?,?,?)',
+    ).run('a', '1', 'complete', '{}', next, next);
+    assert.deepEqual(snapshots.release([first, next]), { units: [], bodies: [] });
+    assert.equal(snapshots.read(next), manifest(101));
+    db.exec('DELETE FROM records');
+    const released = snapshots.release([first, next]);
+    assert.equal(released.bodies.length, 2);
+    assert.equal(new Set(released.units).size, 101);
+    assert.deepEqual(
+      db
+        .prepare('SELECT id FROM request_snapshots')
+        .all()
+        .map((row) => row.id),
+      [unrelated],
+    );
+  }));
+
 test('快照损坏或父版本丢失明确失败', () =>
   fixture((snapshots, db) => {
     const first = snapshots.save('session:s', manifest(100));
