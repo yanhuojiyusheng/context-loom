@@ -3,6 +3,7 @@ import type {
   CheckpointState,
   Completion,
   CreateRecord,
+  QueuedRecordWrite,
   Storage,
   StorageMaintenance,
 } from './storage.ts';
@@ -122,7 +123,10 @@ export class AsyncStorage {
       if (
         remaining !== undefined &&
         remaining <= 0 &&
-        (job.method === 'create' || job.method === 'complete' || job.method === 'putPiPayload')
+        (job.method === 'create' ||
+          job.method === 'complete' ||
+          job.method === 'writeRecordBatch' ||
+          job.method === 'putPiPayload')
       )
         throw new StorageDeadlineError();
       const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
@@ -169,6 +173,9 @@ export class AsyncStorage {
   }
   complete(id: string, completion: Completion, budgetMs?: number): Promise<void> {
     return this.call('complete', [id, completion], 'live', budgetMs);
+  }
+  writeRecordBatch(writes: readonly QueuedRecordWrite[], budgetMs: number): Promise<void> {
+    return this.call('writeRecordBatch', [writes], 'live', budgetMs);
   }
   replayPiRequest(...args: Parameters<Storage['replayPiRequest']>): Promise<boolean> {
     // Identity-only ACKs inspect committed metadata and must not wait behind request writes.

@@ -173,6 +173,53 @@ test('a short external write lock is retried and the record is stored once', asy
   }
 });
 
+test('a burst of queued writes shares WAL commits while preserving each record', async () => {
+  const { dir, path } = await temporary();
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const queue = new WriteQueue(store);
+  try {
+    const before = statSync(`${path}-wal`).size;
+    const tickets = Array.from({ length: 32 }, (_, i) => queue.create(record(`burst-${i}`)));
+    assert.ok(
+      (await Promise.all(tickets.map((ticket) => ticket.done))).every((result) => result.ok),
+    );
+    assert.equal((await store.list()).length, 32);
+    const frames = (statSync(`${path}-wal`).size - before) / (4096 + 24);
+    assert.ok(frames < 32, `expected fewer WAL frames than separate commits, got ${frames}`);
+  } finally {
+    await queue.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed write in a batch leaves other records and dependencies usable', async () => {
+  const { dir, path } = await temporary();
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const queue = new WriteQueue(store);
+  try {
+    await store.create(record('existing'));
+    const first = queue.create(record('first'));
+    const duplicate = queue.create(record('existing'));
+    const last = queue.create(record('last'));
+    const dependent = duplicate.complete(completion);
+    const finished = last.complete(completion);
+    assert.deepEqual(await first.done, { ok: true });
+    assert.equal((await duplicate.done).ok, false);
+    assert.deepEqual(await last.done, { ok: true });
+    assert.deepEqual(await dependent.done, { ok: false, reason: 'dependency' });
+    assert.deepEqual(await finished.done, { ok: true });
+    assert.equal((await store.get('existing'))?.status, 'in_progress');
+    assert.equal((await store.get('last'))?.status, 'complete');
+  } finally {
+    await queue.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('simultaneous sessions, history sync and lists commit while an external reader stays open', async () => {
   const { dir, path } = await temporary();
   const store = new AsyncStorage(path);

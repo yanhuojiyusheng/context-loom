@@ -198,6 +198,10 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+export type QueuedRecordWrite =
+  | { method: 'create'; input: CreateRecord }
+  | { method: 'complete'; id: string; input: Completion };
+
 type Row = Record<string, unknown>;
 type RecordBodies = {
   request: number;
@@ -219,6 +223,7 @@ export class Storage {
   private readonly readOnly: boolean;
   private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
+  private writingBatch = false;
   private readonly totalsBatches = new Map<
     string,
     {
@@ -473,6 +478,7 @@ export class Storage {
   }
 
   private transaction<T>(fn: () => T, budgetMs?: number): T {
+    if (this.writingBatch) return fn();
     return this.withBusyBudget(budgetMs, () => {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -592,6 +598,26 @@ export class Storage {
 
   private requestDeleted(id: string): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
+  }
+
+  writeRecordBatch(writes: readonly QueuedRecordWrite[], budgetMs: number): void {
+    const revision = this.overviewRevision;
+    try {
+      this.transaction(() => {
+        this.writingBatch = true;
+        try {
+          for (const write of writes) {
+            if (write.method === 'create') this.create(write.input);
+            else this.complete(write.id, write.input);
+          }
+        } finally {
+          this.writingBatch = false;
+        }
+      }, budgetMs);
+    } catch (error) {
+      this.overviewRevision = revision;
+      throw error;
+    }
   }
 
   create(input: CreateRecord, budgetMs?: number): void {

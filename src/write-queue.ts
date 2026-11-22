@@ -1,4 +1,4 @@
-import type { Completion, CreateRecord } from './storage.ts';
+import type { Completion, CreateRecord, QueuedRecordWrite } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
 export type WriteResult =
@@ -9,6 +9,7 @@ export type RequestTicket = WriteTicket & { complete: (completion: Completion) =
 export type QueueStorage = {
   create: (input: CreateRecord, budgetMs?: number) => void | Promise<void>;
   complete: (id: string, completion: Completion, budgetMs?: number) => void | Promise<void>;
+  writeRecordBatch?: (writes: readonly QueuedRecordWrite[], budgetMs: number) => Promise<void>;
 };
 export type WriteQueueOptions = {
   maxBytes?: number;
@@ -34,10 +35,13 @@ export type WriteQueueStats = {
 };
 type Job = {
   bytes: number;
-  run: () => Promise<WriteResult>;
   resolve: (result: WriteResult) => void;
   deadline: number;
+  write: QueuedRecordWrite;
+  dependency: Promise<WriteResult> | undefined;
 };
+const maxBatchItems = 32;
+const maxBatchBytes = 8 * 1024 * 1024;
 const success: WriteResult = { ok: true };
 export const defaultWriteQueueLimits = { maxBytes: 256 * 1024 * 1024, maxItems: 1024 } as const;
 
@@ -108,7 +112,7 @@ export class WriteQueue {
 
   private enqueue<T>(
     value: T,
-    operation: (snapshot: T, budgetMs: number) => void | Promise<void>,
+    prepare: (snapshot: T) => QueuedRecordWrite,
     dependency?: Promise<WriteResult>,
   ): WriteTicket {
     if (this.closed) return this.rejected('closed');
@@ -117,7 +121,7 @@ export class WriteQueue {
     const bytes = Buffer.byteLength(json);
     if (this.count >= this.maxItems || bytes > this.maxBytes - this.bytes)
       return this.rejected('full');
-    const snapshot = JSON.parse(json) as T;
+    const write = prepare(JSON.parse(json) as T);
     const deadline = performance.now() + this.deadlineMs;
     this.count++;
     this.bytes += bytes;
@@ -130,7 +134,8 @@ export class WriteQueue {
       bytes,
       resolve,
       deadline,
-      run: () => this.execute(operation, snapshot, deadline, dependency),
+      write,
+      dependency,
     });
     // Defer actual I/O until the caller has returned to the event loop.
     queueMicrotask(() => {
@@ -140,9 +145,7 @@ export class WriteQueue {
   }
 
   complete(id: string, completion: Completion): WriteTicket {
-    return this.enqueue(completion, (snapshot, budgetMs) =>
-      this.storage.complete(id, snapshot, budgetMs),
-    );
+    return this.enqueue(completion, (input) => ({ method: 'complete', id, input }));
   }
 
   create(input: CreateRecord): RequestTicket {
@@ -154,9 +157,7 @@ export class WriteQueue {
       const { forwardedRequest: _same, ...rest } = input;
       value = rest;
     }
-    const ticket = this.enqueue(value, (snapshot, budgetMs) =>
-      this.storage.create(snapshot, budgetMs),
-    );
+    const ticket = this.enqueue(value, (input) => ({ method: 'create', input }));
     return {
       ...ticket,
       complete: (completion) => {
@@ -167,7 +168,7 @@ export class WriteQueue {
         }
         return this.enqueue(
           completion,
-          (snapshot, budgetMs) => this.storage.complete(id, snapshot, budgetMs),
+          (input) => ({ method: 'complete', id, input }),
           ticket.done,
         );
       },
@@ -179,9 +180,8 @@ export class WriteQueue {
    * The remaining budget bounds SQLite's own lock wait. A started operation is never abandoned:
    * its result decides, because a write that already committed must not be reported as lost.
    */
-  private async execute<T>(
-    operation: (snapshot: T, budgetMs: number) => void | Promise<void>,
-    snapshot: T,
+  private async execute(
+    write: QueuedRecordWrite,
     deadline: number,
     dependency?: Promise<WriteResult>,
   ): Promise<WriteResult> {
@@ -193,7 +193,8 @@ export class WriteQueue {
       const remaining = deadline - performance.now();
       if (remaining <= 0) return this.timedOutResult();
       try {
-        await operation(snapshot, remaining);
+        if (write.method === 'create') await this.storage.create(write.input, remaining);
+        else await this.storage.complete(write.id, write.input, remaining);
         this.counters.succeeded++;
         return success;
       } catch (error) {
@@ -222,25 +223,80 @@ export class WriteQueue {
     return { ok: false, reason: 'timeout' };
   }
 
+  private finish(job: Job, result: WriteResult): void {
+    this.count--;
+    this.bytes -= job.bytes;
+    job.resolve(result);
+  }
+
   private async pump(): Promise<void> {
     if (this.running) return;
     this.running = true;
     while (this.jobs.length) {
-      const job = this.jobs.shift();
-      if (!job) break;
-      let result: WriteResult;
-      try {
-        result = this.timedOut ? this.timedOutResult() : await job.run();
-      } catch (error) {
-        this.counters.failed++;
-        result = { ok: false, reason: 'failed', error };
+      const first = this.jobs.shift();
+      if (!first) break;
+      const batch = [first];
+      let bytes = first.bytes;
+      if (this.storage.writeRecordBatch) {
+        // Completion dependencies belong to earlier create batches.
+        for (const job of this.jobs) {
+          if (
+            batch.length >= maxBatchItems ||
+            bytes + job.bytes > maxBatchBytes ||
+            job.write.method !== first.write.method
+          )
+            break;
+          batch.push(job);
+          bytes += job.bytes;
+        }
       }
-      this.count--;
-      this.bytes -= job.bytes;
-      job.resolve(result);
+      const remaining = batch.length > 1 ? await this.runBatch(batch) : batch;
+      for (const job of remaining) {
+        let result: WriteResult;
+        try {
+          result = this.timedOut
+            ? this.timedOutResult()
+            : await this.execute(job.write, job.deadline, job.dependency);
+        } catch (error) {
+          this.counters.failed++;
+          result = { ok: false, reason: 'failed', error };
+        }
+        this.finish(job, result);
+      }
     }
     this.running = false;
     for (const resolve of this.idleWaiters.splice(0)) resolve();
+  }
+
+  private async runBatch(batch: Job[]): Promise<Job[]> {
+    this.jobs.splice(0, batch.length - 1);
+    const writes: Job[] = [];
+    for (const job of batch) {
+      if (job.dependency && !(await job.dependency).ok) {
+        this.counters.dependencyFailed++;
+        this.finish(job, { ok: false, reason: 'dependency' });
+      } else if (job.deadline <= performance.now() || this.timedOut) {
+        this.finish(job, this.timedOutResult());
+      } else {
+        writes.push(job);
+      }
+    }
+    if (writes.length < 2) return writes;
+    const budget = Math.min(...writes.map((job) => job.deadline)) - performance.now();
+    if (budget > 0 && this.storage.writeRecordBatch) {
+      try {
+        await this.storage.writeRecordBatch(
+          writes.map((job) => job.write),
+          budget,
+        );
+        this.counters.succeeded += writes.length;
+        for (const job of writes) this.finish(job, success);
+        return [];
+      } catch {
+        // Retry individually after the transaction rolls back, with each job's own deadline.
+      }
+    }
+    return writes;
   }
 
   /** Reject new jobs and drain. Returns false at the deadline; in-flight I/O cannot be cancelled. */
@@ -262,10 +318,7 @@ export class WriteQueue {
     if (!result) {
       this.timedOut = true;
       for (const job of this.jobs.splice(0)) {
-        this.count--;
-        this.bytes -= job.bytes;
-        this.counters.timedOut++;
-        job.resolve({ ok: false, reason: 'timeout' });
+        this.finish(job, this.timedOutResult());
       }
     }
     return result;
