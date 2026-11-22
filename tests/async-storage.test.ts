@@ -160,6 +160,56 @@ test('an interactive detail read overtakes queued history batches while live wri
   }
 });
 
+test('pending proxy records and Pi payloads each get a turn on the writer', async () => {
+  const store = new AsyncStorage(':memory:');
+  const order: string[] = [];
+  const key = (i: number) => i.toString(16).padStart(16, '0');
+  try {
+    await store.waitUntilReady();
+    await store.readPiPayload(key(0));
+    await store.readPiPayload(key(0));
+    // While this read is in flight, queue up both kinds of write.
+    const read = store.readPiPayload(key(0));
+    const payloads = Array.from({ length: 5 }, (_, i) =>
+      store.putPiPayload(key(i), `payload-${i}`, i).then(() => order.push(`payload-${i}`)),
+    );
+    const createdAt = new Date().toISOString();
+    const proxy = store.create({ id: 'proxy', createdAt, request: {} }).then(async () => {
+      order.push('create');
+      await store.complete('proxy', { status: 'complete', response: {}, rawResponse: '' });
+      order.push('complete');
+    });
+    const batches = Array.from({ length: 3 }, (_, i) =>
+      store
+        .writeRecordBatch(
+          [
+            { method: 'create', input: { id: `batch-${i}-a`, createdAt, request: {} } },
+            { method: 'create', input: { id: `batch-${i}-b`, createdAt, request: {} } },
+          ],
+          30_000,
+        )
+        .then(() => order.push(`batch-${i}`)),
+    );
+    await Promise.all([read, ...payloads, proxy, ...batches]);
+    assert.deepEqual(order, [
+      'create',
+      'batch-0',
+      'payload-0',
+      'batch-1',
+      'batch-2',
+      'payload-1',
+      'complete',
+      'payload-2',
+      'payload-3',
+      'payload-4',
+    ]);
+    assert.equal(await store.readPiPayload(key(4)), 'payload-4');
+    assert.equal(await store.recordStatus('proxy'), 'complete');
+  } finally {
+    await store.close();
+  }
+});
+
 test('time spent waiting for the worker is deducted from the lock budget', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-storage-budget-'));
   const path = join(dir, 'loom.sqlite');

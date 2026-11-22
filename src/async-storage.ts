@@ -14,10 +14,11 @@ import {
   storageError,
 } from './storage-errors.ts';
 
-export type StoragePriority = 'live' | 'interactive' | 'background';
+export type StoragePriority = 'live' | 'payload' | 'interactive' | 'background';
 type Job = {
   id: number;
   method: string;
+  priority: StoragePriority;
   args: unknown[];
   /** 入队时刻与预算：单个 worker 一次只跑一个任务，排队时间必须从预算里扣除。 */
   budget?: { ms: number; at: number };
@@ -42,6 +43,8 @@ export class AsyncStorage {
   private closing = false;
   private closed: Promise<void> | undefined;
   private readonly live: Job[] = [];
+  private readonly payload: Job[] = [];
+  private recordTurns = 0;
   private readonly interactive: Job[] = [];
   private readonly background: Job[] = [];
   private readonly pending = new Map<
@@ -69,6 +72,7 @@ export class AsyncStorage {
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
       this.live.length = 0;
+      this.payload.length = 0;
       this.interactive.length = 0;
       this.background.length = 0;
       this.inFlight = undefined;
@@ -110,8 +114,13 @@ export class AsyncStorage {
   }
   private pump(): void {
     if (this.inFlight !== undefined || this.failure) return;
-    // Delivery order: request writes, then what the user is reading, then history and costs.
-    const job = this.live.shift() ?? this.interactive.shift() ?? this.background.shift();
+    // One proxy request can produce two record writes. Leave room for both while
+    // giving Pi a turn before it would otherwise have to wait for the record queue to drain.
+    const payloadTurn = this.recordTurns >= 2;
+    const writes = payloadTurn ? this.payload : this.live;
+    const otherWrites = payloadTurn ? this.live : this.payload;
+    const job =
+      writes.shift() ?? otherWrites.shift() ?? this.interactive.shift() ?? this.background.shift();
     if (!job) return;
     this.inFlight = job.id;
     try {
@@ -131,6 +140,8 @@ export class AsyncStorage {
         throw new StorageDeadlineError();
       const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
       this.worker.postMessage({ id: job.id, method: job.method, args });
+      if (job.priority === 'payload') this.recordTurns = 0;
+      else if (job.priority === 'live') this.recordTurns = Math.min(this.recordTurns + 1, 2);
     } catch (error) {
       this.pending.get(job.id)?.reject(error as Error);
       this.pending.delete(job.id);
@@ -151,10 +162,11 @@ export class AsyncStorage {
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
-      const queue = method === 'close' ? this.background : this[priority];
+      const queue = this[priority];
       queue.push({
         id,
         method,
+        priority,
         args,
         ...(budgetMs === undefined ? {} : { budget: { ms: budgetMs, at: enqueuedAt } }),
       });
@@ -183,7 +195,7 @@ export class AsyncStorage {
     return this.call('replayPiRequest', args, 'background');
   }
   putPiPayload(key: string, body: string, at: number): Promise<void> {
-    return this.call('putPiPayload', [key, body, at], 'live', 30_000);
+    return this.call('putPiPayload', [key, body, at], 'payload', 30_000);
   }
   readPiPayload(key: string): Promise<string | undefined> {
     return this.call('readPiPayload', [key], 'interactive');
