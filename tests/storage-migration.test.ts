@@ -174,12 +174,37 @@ test('rollback refuses new writes without deleting either database', () => {
     const s = new Storage(f.path);
     s.create({ id: 'new', createdAt: 'now', request: { messages: [] } });
     s.close();
+    const before = readFileSync(f.path);
+    assert.equal(before[18], 2, 'the database is in WAL mode');
     assert.throws(() => rollbackMigration(f.dir), /changed|writes/i);
+    assert.deepEqual(readFileSync(f.path), before);
     assert.equal(version(f.path), 12);
     assert.equal(existsSync(result.backup), true);
     const reopened = new Storage(f.path);
     assert.equal(reopened.get('new')?.id, 'new');
     reopened.close();
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('refused rollback preserves committed WAL contents', () => {
+  const f = fixture(9);
+  try {
+    migrateStorage(f.dir);
+    const active = new Storage(f.path);
+    try {
+      active.create({ id: 'wal-only', createdAt: '2026-01-01', request: { messages: [] } });
+      const wal = readFileSync(`${f.path}-wal`);
+      const main = readFileSync(f.path);
+      assert(wal.length > 0);
+      assert.throws(() => rollbackMigration(f.dir), /pending database journal/);
+      assert.deepEqual(readFileSync(`${f.path}-wal`), wal);
+      assert.deepEqual(readFileSync(f.path), main);
+      assert.equal(active.get('wal-only')?.id, 'wal-only');
+    } finally {
+      active.close();
+    }
   } finally {
     f.cleanup();
   }

@@ -154,9 +154,18 @@ export function rollbackMigration(dataDir: string, options: MigrationOptions = {
     const backup = join(dir, last.backup);
     noCompanions(backup);
     if (!matches(backup, last.old)) throw new Error('Rollback backup changed; refusing rollback');
-    normalizeDatabase(active);
+    regularFile(active);
+    // The main file alone cannot prove which pages SQLite would recover from a journal.
+    for (const suffix of ['-wal', '-journal']) {
+      const stat = lstatSync(`${active}${suffix}`, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > 0))
+        throw new Error(`Automatic rollback refused: pending database journal ${active}${suffix}`);
+    }
     if (lstatSync(active).size !== last.next.size || digest(active, true) !== last.contentHash)
       throw new Error('Database changed after migration (new writes); automatic rollback refused');
+    normalizeDatabase(active);
+    if (digest(active, true) !== last.contentHash)
+      throw new Error('Database changed while preparing rollback; automatic rollback refused');
     const state: Switch = {
       format: 1,
       operation: 'rollback',
