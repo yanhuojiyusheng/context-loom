@@ -159,6 +159,7 @@ export function createLoomServer({
   piRoots,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
+  piUploadMaxBytes = Math.max(piCurrentMaxBytes, piRequestJournalMaxBytes),
   webRoot = projectRoot,
 }: {
   dataDir: string;
@@ -168,6 +169,7 @@ export function createLoomServer({
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
+  piUploadMaxBytes?: number;
   webRoot?: string;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
@@ -360,6 +362,7 @@ export function createLoomServer({
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
   const piCurrent = new PiCurrentBroker();
+  let piUploadBytes = 0;
   const piCurrentFiles = new PiCurrentFiles(roots);
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
@@ -633,61 +636,114 @@ export function createLoomServer({
         return;
       }
       if (
-        (path === '/api/pi/current/poll' || path === '/api/pi/current/publish') &&
-        req.method === 'POST'
+        req.method === 'POST' &&
+        (path === '/api/pi/current/poll' ||
+          path === '/api/pi/current/publish' ||
+          path === '/api/pi/replay')
       ) {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const chunk of req) {
-          bytes += chunk.length;
-          if (bytes > piCurrentMaxBytes) {
-            json(res, 413, { error: 'Pi current context exceeds 512 MiB' });
-            return;
-          }
-          chunks.push(Buffer.from(chunk));
-        }
-        try {
-          const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if (path.endsWith('/poll')) json(res, 200, piCurrent.poll(value));
-          else {
-            piCurrent.publish(value);
-            json(res, 200, { ok: true });
-          }
-        } catch (error) {
-          const message = errorReason(error);
-          json(res, message.includes('exceeds') ? 413 : 400, { error: message });
-        }
-        return;
-      }
-      if (path === '/api/pi/replay' && req.method === 'POST') {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const chunk of req) {
-          bytes += chunk.length;
-          if (bytes > piRequestJournalMaxBytes) {
-            json(res, 413, { error: 'Pi replay exceeds 512 MiB' });
-            return;
-          }
-          chunks.push(Buffer.from(chunk));
-        }
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-          if (
-            !validPiRequestId(parsed.id) ||
-            typeof parsed.sessionId !== 'string' ||
-            !parsed.sessionId ||
-            (parsed.request !== undefined &&
-              !Array.isArray(requestContext(object(parsed.request)).messages)) ||
-            (parsed.assistant !== undefined && object(parsed.assistant).role !== 'assistant')
-          )
-            throw new Error();
-        } catch {
-          json(res, 400, { error: 'Invalid Pi replay record' });
+        const poll = path === '/api/pi/current/poll';
+        const replay = path === '/api/pi/replay';
+        const limit = poll ? 64 * 1024 : replay ? piRequestJournalMaxBytes : piCurrentMaxBytes;
+        const oversized = `Pi upload exceeds ${limit} bytes`;
+        const declared =
+          req.headers['content-length'] === undefined
+            ? undefined
+            : Number(req.headers['content-length']);
+        const rejectUpload = (status: number, error: string) => {
+          res.setHeader('connection', 'close');
+          if (status === 503) res.setHeader('retry-after', '1');
+          json(res, status, { error });
+        };
+        if (declared !== undefined && declared > limit) {
+          rejectUpload(413, oversized);
           return;
         }
-        const persisted = await replayRecord(parsed as PiReplayRecord);
-        json(res, 200, { persisted });
+        let reserved = declared ?? 0;
+        if (reserved > piUploadMaxBytes - piUploadBytes) {
+          rejectUpload(503, 'Pi upload budget exhausted; please retry');
+          return;
+        }
+        piUploadBytes += reserved;
+        try {
+          let body: Buffer | undefined;
+          const chunks: Buffer[] = [];
+          let bytes = 0;
+          let bodyTimedOut = false;
+          const bodyTimer = setTimeout(() => {
+            bodyTimedOut = true;
+            res.once('finish', () => req.destroy());
+            rejectUpload(408, 'Pi upload body timed out');
+          }, requestBodyTimeoutMs);
+          try {
+            for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+              if (bodyTimedOut) return;
+              if (chunk.length > limit - bytes) {
+                rejectUpload(413, oversized);
+                return;
+              }
+              if (declared !== undefined) {
+                body ??= Buffer.allocUnsafe(declared);
+                chunk.copy(body, bytes);
+              } else {
+                if (chunk.length > piUploadMaxBytes - piUploadBytes) {
+                  rejectUpload(503, 'Pi upload budget exhausted; please retry');
+                  return;
+                }
+                piUploadBytes += chunk.length;
+                reserved += chunk.length;
+                chunks.push(chunk);
+              }
+              bytes += chunk.length;
+            }
+          } catch (error) {
+            if (bodyTimedOut || req.aborted) return;
+            throw error;
+          } finally {
+            clearTimeout(bodyTimer);
+          }
+          if (bodyTimedOut) return;
+          let value: unknown;
+          try {
+            const buffered = body?.subarray(0, bytes) ?? Buffer.concat(chunks, bytes);
+            chunks.length = 0;
+            value = JSON.parse(buffered.toString('utf8'));
+          } catch (error) {
+            json(res, 400, { error: replay ? 'Invalid Pi replay record' : errorReason(error) });
+            return;
+          }
+          if (!replay) {
+            try {
+              if (poll) json(res, 200, piCurrent.poll(value));
+              else {
+                piCurrent.publish(value);
+                json(res, 200, { ok: true });
+              }
+            } catch (error) {
+              const message = errorReason(error);
+              json(res, message.includes('exceeds') ? 413 : 400, { error: message });
+            }
+            return;
+          }
+          try {
+            const parsed = object(value);
+            if (
+              !validPiRequestId(parsed.id) ||
+              typeof parsed.sessionId !== 'string' ||
+              !parsed.sessionId ||
+              (parsed.request !== undefined &&
+                !Array.isArray(requestContext(object(parsed.request)).messages)) ||
+              (parsed.assistant !== undefined && object(parsed.assistant).role !== 'assistant')
+            )
+              throw new Error();
+          } catch {
+            json(res, 400, { error: 'Invalid Pi replay record' });
+            return;
+          }
+          const persisted = await replayRecord(value as PiReplayRecord);
+          json(res, 200, { persisted });
+        } finally {
+          piUploadBytes -= reserved;
+        }
         return;
       }
       // pi 原始请求体（`before_provider_request` 的内容）：按会话排队，等代理记录认领。

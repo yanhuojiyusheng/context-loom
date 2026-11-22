@@ -51,6 +51,6 @@ POST /api/pi/current/publish
 
 GET 优先读取文件，`ready` 返回 `snapshotId`、`snapshot` 和后台计算的 `tokens`。响应中的 `snapshot.contextFormat="request"` 表示 `messages` / `tools` 已转换为请求视图的统一格式；`systemPrompt` 是有效指令元数据，页面不会再次把它追加到消息里。文件来源为 `snapshot.source="session-file"`，包含 `sourcePath`、`recordedAt`、`partial`；`since` 命中时省略正文，返回 `unchanged: true`。`refresh=1` 重新查找和读取文件。找不到文件时可返回运行时的 `offline`、`waiting`、`conflict`、`unsupported`、`error` 或 `ready`；文件解析失败不会被旧的运行时内容覆盖。
 
-`poll` / `publish` 供可选扩展使用，发布必须匹配查看需求、实例、会话、分支和版本；上传与单份快照上限为 512 MiB，运行时快照合计上限也是 512 MiB。接口保留 Host/Origin 限制，不导出凭据。
+`poll` / `publish` 供可选扩展使用，发布必须匹配查看需求、实例、会话、分支和版本。`poll` 消息最大 64 KiB，`publish` 和 `/api/pi/replay` 单次上传最大 512 MiB。三个接口共享 512 MiB 的并发请求正文预算，超出预算时返回 HTTP 503 和 `Retry-After: 1`。正文须在 120 秒内读完，超时返回 HTTP 408 并释放预算。上传仍需解析完整 JSON，解析对象和运行时快照另占内存。运行时快照合计上限为 512 MiB。接口保留 Host/Origin 限制，不导出凭据。
 
 该限制独立于普通代理请求和 `/api/pi/payload` 的 32 MiB 上限。后者保存已发生请求的原始对照，与「Pi 当前」的只读文件视图不同。
