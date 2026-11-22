@@ -6009,13 +6009,12 @@ async function refresh() {
       `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=${sessionMetadataComplete ? 0 : 100}${sessionMetadataComplete && sessionRevision ? `&since=${encodeURIComponent(sessionRevision)}` : ''}`,
     );
     clearOperationError('list');
-    if (
-      !Array.isArray(response) &&
-      response.firstUser !== undefined &&
-      sessionTitleHint !== response.firstUser
-    ) {
-      sessionTitleHint = titleUserText(response.firstUser) || null;
-      applySessionTitle(records);
+    if (!Array.isArray(response) && response.firstUser !== undefined) {
+      const titleHint = titleUserText(response.firstUser) || null;
+      if (sessionTitleHint !== titleHint) {
+        sessionTitleHint = titleHint;
+        applySessionTitle(records);
+      }
     }
     if (!Array.isArray(response) && response.unchanged) return;
     const next = Array.isArray(response) ? response : response.records;

@@ -100,7 +100,9 @@ const source = stripTypeScriptTypes(
 );
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-async function page(target = 'B', status?: Promise<Response>) {
+async function page(target = 'B', status?: Promise<Response>, readFirstUser?: () => string | null) {
+  let refresh: (() => void) | undefined;
+  let listLoaded = false;
   const elements = new Map<string, Element>();
   const element = (id: string) => {
     let result = elements.get(id);
@@ -126,14 +128,27 @@ async function page(target = 'B', status?: Promise<Response>) {
       confirmations++;
       return true;
     },
-    setTimeout: () => {},
+    setTimeout: (callback: () => void) => {
+      refresh = callback;
+      return 1;
+    },
     fetch: async (path: string, options?: { method?: string }) => {
       if (options?.method === 'DELETE') {
         deleted.push(path);
         return new Response(null, { status: 204 });
       }
-      if (path.startsWith('/api/requests?session='))
-        return Response.json([record('A'), record('B')]);
+      if (path.startsWith('/api/requests?session=')) {
+        const records = [record('A'), record('B')];
+        if (!readFirstUser) return Response.json(records);
+        const unchanged = listLoaded;
+        listLoaded = true;
+        return Response.json({
+          records,
+          unchanged,
+          revision: 'revision',
+          firstUser: readFirstUser(),
+        });
+      }
       if (path === '/api/status') return status ?? Response.json({ warnings: [] });
       if (path === '/api/requests/A' && !loadedA) {
         loadedA = true;
@@ -149,8 +164,35 @@ async function page(target = 'B', status?: Promise<Response>) {
   const dot = findById(element('cache-chart'), target);
   assert(dot);
   await dot.click();
-  return { element, pending, deleted, confirmations: () => confirmations };
+  return {
+    element,
+    pending,
+    deleted,
+    confirmations: () => confirmations,
+    refresh: () => refresh?.(),
+  };
 }
+
+test('polling only updates the title when its normalized first user text changes', async () => {
+  let firstUser: string | null = '  First\n   message  ';
+  const { element, refresh } = await page('B', undefined, () => firstUser);
+  const heading = element('session-title');
+  assert.equal(heading.textContent, 'First message');
+  const previousCode = heading.children[0];
+  refresh();
+  await settle();
+  assert.equal(heading.children[0], previousCode);
+
+  firstUser = ' \n ';
+  refresh();
+  await settle();
+  assert.equal(heading.textContent, 'session');
+  const emptyChildren = heading.children;
+  firstUser = null;
+  refresh();
+  await settle();
+  assert.equal(heading.children, emptyChildren);
+});
 
 test('Anthropic blocks reuse the context view and raw view links to native evidence', async () => {
   const { element, pending } = await page();
