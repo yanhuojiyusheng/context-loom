@@ -176,6 +176,47 @@ test('a stalled proxy request body receives 408 and releases the connection', as
   }
 });
 
+test('clients dropping a partial POST body do not cause storage warnings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-body-abort-'));
+  let upstreamRequests = 0;
+  const upstream = createServer((_req, res) => {
+    upstreamRequests++;
+    res.end('{"choices":[]}');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    for (const path of [
+      `/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      '/api/pi/payload',
+    ]) {
+      const request = httpRequest(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-length': '100' },
+      });
+      request.on('error', () => {});
+      const closed = new Promise<void>((resolve) => {
+        loom.once('request', (incoming) => {
+          incoming.once('data', () => request.destroy());
+          incoming.once('close', resolve);
+        });
+      });
+      request.write('{');
+      await closed;
+    }
+    const status = await (await fetch(`${base}/api/status`)).json();
+    assert.deepEqual(status.warnings, []);
+    assert.equal(upstreamRequests, 0);
+    assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('proxy forwards the exact original request bytes, including whitespace and UTF-8', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
   let received = Buffer.alloc(0);

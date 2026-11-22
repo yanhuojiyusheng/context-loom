@@ -1788,6 +1788,9 @@ export function createLoomServer({
       responseOwnsRequest = true;
       outgoing.end(body);
     } catch (error) {
+      // Node rejects the body iterator with ECONNRESET when the client disconnects mid-upload.
+      if (!req.complete && req.aborted && (error as NodeJS.ErrnoException)?.code === 'ECONNRESET')
+        return;
       warn(`请求处理或存储读取失败：${errorReason(error)}；请检查本地数据目录。`);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
