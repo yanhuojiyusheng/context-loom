@@ -607,7 +607,9 @@ export class Storage {
       // A separate prefix prevents a session identifier from colliding with an anonymous request.
       const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
       const request = this.snapshot(input.request, scope);
-      const forwarded = this.snapshot(input.forwardedRequest ?? input.request, scope);
+      const forwardedRequest = input.forwardedRequest ?? input.request;
+      const forwarded =
+        forwardedRequest === input.request ? request : this.snapshot(forwardedRequest, scope);
       this.db
         .prepare(
           'INSERT INTO records (id, session_id, branch_id, created_at, status, summary, request, forwarded_request, question) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1392,7 +1394,7 @@ export class Storage {
       const existing = this.db.prepare('SELECT body FROM pi_payloads WHERE key=?').get(key);
       if (existing && this.content.read(Number(existing.body)) !== body)
         throw new Error('Raw payload key collision');
-      const content = this.content.put(body);
+      const content = existing ? Number(existing.body) : this.content.put(body);
       this.db
         .prepare(`INSERT INTO pi_payloads(key,body,created_at) VALUES(?,?,?)
         ON CONFLICT(key) DO UPDATE SET created_at=max(excluded.created_at,pi_payloads.created_at+1)`)
