@@ -5,7 +5,8 @@ import { deflateSync, inflateSync } from 'node:zlib';
 const inlineLimit = 8 * 1024;
 const minChunk = 2 * 1024;
 const maxChunk = 32 * 1024;
-const boundaryMask = 8191;
+const boundaryBits = 13;
+const boundaryMask = (1 << boundaryBits) - 1;
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 // A deterministic gear hash forgets a changed prefix as it advances into unchanged bytes.
 const gear = Uint32Array.from({ length: 256 }, (_, i) => {
@@ -15,18 +16,24 @@ const gear = Uint32Array.from({ length: 256 }, (_, i) => {
 });
 
 function* chunks(bytes: Buffer): Generator<Buffer> {
+  const length = bytes.length;
   let start = 0;
-  let hash = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    hash = ((hash << 1) + (gear[bytes[i] ?? 0] ?? 0)) >>> 0;
-    const size = i + 1 - start;
-    if (size >= minChunk && ((hash & boundaryMask) === 0 || size >= maxChunk)) {
-      yield bytes.subarray(start, i + 1);
-      start = i + 1;
-      hash = 0;
+  while (length - start >= minChunk) {
+    const minimumEnd = start + minChunk;
+    const limit = Math.min(start + maxChunk, length);
+    let hash = 0;
+    // Earlier bytes have shifted out of the low bits. Both scans stay inside the buffer,
+    // and every byte indexes the 256-entry gear table.
+    let end = minimumEnd - boundaryBits;
+    for (; end < minimumEnd; end++) hash = (hash << 1) + (gear[bytes[end] as number] as number);
+    while (end < limit && (hash & boundaryMask) !== 0) {
+      hash = (hash << 1) + (gear[bytes[end] as number] as number);
+      end++;
     }
+    yield bytes.subarray(start, end);
+    start = end;
   }
-  if (start < bytes.length) yield bytes.subarray(start);
+  if (start < length) yield bytes.subarray(start);
 }
 
 /** Immutable, lossless UTF-8 objects. Mutations belong to the caller's SQLite transaction. */
