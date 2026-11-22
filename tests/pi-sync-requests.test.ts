@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiSync } from '../src/pi-sync.ts';
+import type { PiSyncState } from '../src/storage.ts';
 
 const lines = [
   { type: 'session', version: 3, id: 'session' },
@@ -78,6 +79,40 @@ test('default Pi sync stores canonical requests only, including missing calls in
     await sync.scan();
     assert.equal((await storage.list()).length, 2);
     assert.equal((await storage.getPiSyncState())?.failed, 0);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pi sync persists phase changes and final progress without a write per unchanged file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-progress-'));
+  const states: PiSyncState[] = [];
+  const storage = new (class extends AsyncStorage {
+    override setPiSyncState(state: PiSyncState) {
+      states.push(structuredClone(state));
+      return super.setPiSyncState(state);
+    }
+  })(join(dir, 'loom.sqlite'));
+  const sync = new PiSync(storage, { roots: [dir] });
+  try {
+    for (let i = 0; i < 8; i++) {
+      await writeFile(
+        join(dir, `session-${i}.jsonl`),
+        jsonl().replace('"id":"session"', `"id":"session-${i}"`),
+      );
+    }
+    await sync.scan();
+    assert.equal((await storage.listPiSourceRefs()).length, 8);
+    states.length = 0;
+    await sync.scan();
+    assert.ok(states.length < 8);
+    assert.deepEqual(
+      [...new Set(states.map((state) => state.phase))],
+      ['scanning', 'importing', 'idle'],
+    );
+    assert.equal(states.at(-1)?.completed, 8);
   } finally {
     await sync.stop();
     await storage.close();

@@ -1,11 +1,17 @@
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import {
+  isMainThread,
+  type MessagePort,
+  parentPort,
+  Worker,
+  workerData,
+} from 'node:worker_threads';
 import { readPiRecordedSource } from './pi-current-files.ts';
 import type { PiHistoryEntry } from './pi-history.ts';
 import type { IntegritySegment } from './pi-integrity.ts';
 import { type PiRequestImport, reconstructPiRequests } from './pi-reconstructed.ts';
 import type { PiSource } from './storage.ts';
 
-type ImportJob = {
+export type ImportJob = {
   source: PiSource;
   offset: number;
   hash: string;
@@ -15,9 +21,7 @@ type ImportJob = {
   entries?: PiHistoryEntry[];
 };
 
-if (!isMainThread && workerData?.piRequestImport && parentPort) {
-  const port = parentPort;
-  const job = workerData.job as ImportJob;
+export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boolean): void {
   void (async () => {
     const parsed = job.entries
       ? { entries: job.entries, header: { id: job.source.sessionId } }
@@ -51,7 +55,7 @@ if (!isMainThread && workerData?.piRequestImport && parentPort) {
       return size;
     };
     const prepare = (input: PiRequestImport): PiRequestImport => {
-      if (!workerData.batch) return input;
+      if (!batch) return input;
       let omitted = 0;
       const request = { ...input.request };
       for (const kind of kinds) {
@@ -72,9 +76,14 @@ if (!isMainThread && workerData?.piRequestImport && parentPort) {
       return { ...input, request, serializedBytes: input.serializedBytes - omitted };
     };
     const send = (values: PiRequestImport[], full = false) =>
-      new Promise<'continue' | { retryFull: true }>((resolve) => {
-        port.once('message', resolve);
-        port.postMessage(workerData.batch ? { requests: values, full } : { request: values[0] });
+      new Promise<'continue' | { retryFull: true }>((resolve, reject) => {
+        const disconnected = () => reject(new Error('Pi request import disconnected'));
+        port.once('close', disconnected);
+        port.once('message', (response: 'continue' | { retryFull: true }) => {
+          port.off('close', disconnected);
+          resolve(response);
+        });
+        port.postMessage(batch ? { requests: values, full } : { request: values[0] });
       });
     const flush = async () => {
       if (!requests.length) return;
@@ -113,7 +122,7 @@ if (!isMainThread && workerData?.piRequestImport && parentPort) {
       requests.push(request);
       transfers.push(transfer);
       bytes += transfer.serializedBytes;
-      if (!workerData.batch) await flush();
+      if (!batch) await flush();
     }
     await flush();
     port.postMessage({ done: count });
@@ -124,28 +133,37 @@ if (!isMainThread && workerData?.piRequestImport && parentPort) {
   });
 }
 
-/** One accepted storage operation at a time; raw Pi records remain only in this disposable worker. */
+if (!isMainThread && workerData?.piRequestImport && parentPort)
+  runPiRequestImport(parentPort, workerData.job as ImportJob, workerData.batch === true);
+
+/** One accepted storage operation at a time; each job keeps its own acknowledgement state. */
 export function importPiFileRequests(
   job: ImportJob,
   save: (input: PiRequestImport) => Promise<unknown>,
   signal: AbortSignal,
   saveBatch?: (inputs: readonly PiRequestImport[]) => Promise<unknown>,
+  openPort?: (job: ImportJob, batch: boolean) => MessagePort,
 ): Promise<number> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new Error('Sync stopped'));
       return;
     }
-    const worker = new Worker(new URL(import.meta.url), {
-      workerData: { piRequestImport: true, job, batch: saveBatch !== undefined },
-    });
+    const batch = saveBatch !== undefined;
+    const port = openPort?.(job, batch);
+    const worker =
+      port ??
+      new Worker(new URL(import.meta.url), {
+        workerData: { piRequestImport: true, job, batch },
+      });
     let settled = false;
     let pending = Promise.resolve<unknown>(undefined);
     const finish = (error?: Error, count?: number) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
-      void worker.terminate();
+      if (worker instanceof Worker) void worker.terminate();
+      else worker.close();
       void pending.then(() => (error ? reject(error) : resolve(count ?? 0)), reject);
     };
     const abort = () => finish(new Error('Sync stopped'));
@@ -190,8 +208,10 @@ export function importPiFileRequests(
       },
     );
     worker.once('error', (error) => finish(error));
-    worker.once('exit', (code) => {
-      if (!settled) finish(new Error(`Pi request import worker exited (${code})`));
-    });
+    if (worker instanceof Worker) {
+      worker.once('exit', (code) => finish(new Error(`Pi request import worker exited (${code})`)));
+    } else {
+      worker.once('close', () => finish(new Error('Pi request import worker disconnected')));
+    }
   });
 }

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { MessageChannel } from 'node:worker_threads';
 import { parsePiHistory } from '../src/pi-history.ts';
 import type { PiRequestImport } from '../src/pi-reconstructed.ts';
-import { importPiFileRequests } from '../src/pi-request-import.ts';
+import { importPiFileRequests, runPiRequestImport } from '../src/pi-request-import.ts';
 import { Storage } from '../src/storage.ts';
 
 function job(sizes: readonly number[], content = 'input') {
@@ -111,6 +112,45 @@ test('stopping canonical import waits for an accepted batch and does not submit 
   assert.equal(finished, false, 'an accepted storage transaction must settle before stop resolves');
   acknowledge();
   await assert.rejects(outcome, /Sync stopped/);
+  assert.equal(calls, 1);
+});
+
+test('a disconnected import port waits for the accepted storage batch', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const accepted = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  let settled = false;
+  const outcome = importPiFileRequests(
+    job(Array.from({ length: 40 }, () => 128)),
+    async () => {},
+    new AbortController().signal,
+    async () => {
+      calls++;
+      accepted.resolve();
+      await gate.promise;
+    },
+    (input, batch) => {
+      runPiRequestImport(port2, input, batch);
+      return port1;
+    },
+  ).finally(() => {
+    settled = true;
+  });
+  const rejected = assert.rejects(outcome, /Pi request import worker disconnected/);
+  try {
+    await Promise.race([accepted.promise, outcome]);
+    await new Promise<void>((resolve) => {
+      port1.once('close', resolve);
+      port2.close();
+    });
+    assert.equal(settled, false);
+  } finally {
+    gate.resolve();
+    port1.close();
+    port2.close();
+  }
+  await rejected;
   assert.equal(calls, 1);
 });
 
