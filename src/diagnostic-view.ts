@@ -247,7 +247,11 @@ export function shortLine(event: Record<string, unknown>, order = 0): string {
   const record = idOf(event, 'recordId');
   const pi = idOf(event, 'piRequestId');
   const ids = `${record ? `  record=${record}` : ''}${pi ? `  pi=${pi}` : ''}`;
-  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${ids}`;
+  // The fallback file mixes data directories, so an event without a directory key cannot be
+  // attributed to the instance in front of you. Say so instead of implying it belongs there.
+  const dirless = order === 2 && !text(event.directoryKey);
+  const note = dirless ? '  备用日志，数据目录未知' : '';
+  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${ids}${note}`;
 }
 
 export function matchesFilters(
@@ -465,6 +469,67 @@ async function advance(stream: Stream, initial: boolean): Promise<DiagnosticEven
   return events;
 }
 
+export const summaryWindowMs = 30_000;
+const summaryKeys = 128;
+
+export interface DiagnosticSummary {
+  /**
+   * Returns the line to print now, or undefined when the event joined an open window.
+   * The first event of a key always prints, so its wording stays authoritative.
+   */
+  add(key: string, line: string, source: DiagnosticSource): string | undefined;
+  /** Lines for windows that reached 30 seconds with more than one event. */
+  expire(): string[];
+}
+
+export function summaryKey(raw: Record<string, unknown>, source: DiagnosticSource): string {
+  const name = text(raw.event) ?? '';
+  const target =
+    source === 'startup' || source === 'transport'
+      ? `${text(raw.directoryKey) ?? ''}|${typeof raw.port === 'number' ? raw.port : ''}`
+      : '';
+  return [source, name, text(raw.stage) ?? '', text(raw.reason) ?? '', target].join('|');
+}
+
+// A recovery or dropped-log line must never hide inside a window: a warning that later cleared
+// looks identical to one that never happened.
+const directEvents = new Set(['startup_ready', 'replay_saved', 'log_dropped']);
+
+export function isDirectEvent(raw: Record<string, unknown>): boolean {
+  return directEvents.has(text(raw.event) ?? '');
+}
+
+export function createDiagnosticSummary(
+  now: () => number,
+  windowMs = summaryWindowMs,
+): DiagnosticSummary {
+  const active = new Map<string, { line: string; unit: string; count: number; deadline: number }>();
+  return {
+    add(key, line, source) {
+      const open = active.get(key);
+      if (open) {
+        open.count++;
+        return undefined;
+      }
+      const unit = source === 'recording' ? '条' : '次';
+      if (active.size >= summaryKeys) return line;
+      active.set(key, { line, unit, count: 1, deadline: now() + windowMs });
+      return line;
+    },
+    expire() {
+      const lines: string[] = [];
+      for (const [key, open] of active) {
+        if (open.deadline > now()) continue;
+        active.delete(key);
+        // The first occurrence already printed its own line, so report only the rest.
+        if (open.count > 1)
+          lines.push(`${open.line}（${windowMs / 1000} 秒内另有 ${open.count - 1} ${open.unit}）`);
+      }
+      return lines;
+    },
+  };
+}
+
 function byTime(a: DiagnosticEvent, b: DiagnosticEvent): number {
   return (a.time ?? 0) - (b.time ?? 0) || a.order - b.order || a.offset - b.offset;
 }
@@ -486,6 +551,7 @@ export async function followDiagnostics(
   fallbackPath: string,
   options: DiagnosticViewOptions,
   sink: DiagnosticSink = stdoutSink(),
+  windowMs = summaryWindowMs,
 ): Promise<void> {
   const streams: Stream[] = [
     { path: join(dataDir, 'recording.jsonl'), order: 0 },
@@ -506,14 +572,36 @@ export async function followDiagnostics(
   const shown = filtered ? candidates : candidates.slice(-initialEvents);
   for (const event of shown) await render(event, options, sink);
 
-  for (;;) {
-    if (sink.signal?.aborted) throw sink.signal.reason;
-    await delay(pollMs);
-    const batch: DiagnosticEvent[] = [];
-    for (const stream of streams) batch.push(...(await advance(stream, false)));
-    batch.sort(byTime);
-    for (const event of batch)
-      if (matchesFilters(event.raw, event.order, options, since))
-        await render(event, options, sink);
+  // Windows only collapse the live tail; history is already a bounded, numbered sample and
+  // --id/--json must stay one line per event.
+  const summary =
+    options.mode === 'short' && options.id === undefined
+      ? createDiagnosticSummary(() => performance.now(), windowMs)
+      : undefined;
+  try {
+    for (;;) {
+      if (sink.signal?.aborted) throw sink.signal.reason;
+      await delay(pollMs);
+      const batch: DiagnosticEvent[] = [];
+      for (const stream of streams) batch.push(...(await advance(stream, false)));
+      batch.sort(byTime);
+      for (const event of batch) {
+        if (!matchesFilters(event.raw, event.order, options, since)) continue;
+        if (!summary || isDirectEvent(event.raw)) {
+          await render(event, options, sink);
+          continue;
+        }
+        const source = diagnosticSource(event.raw, event.order);
+        const key = summaryKey(event.raw, source);
+        const line = summary.add(key, shortLine(event.raw, event.order), source);
+        if (line) await sink.write(`${line}\n`);
+      }
+      // Expiry cannot wait for the next event: silence is exactly when the count matters.
+      if (summary) for (const line of summary.expire()) await sink.write(`${line}\n`);
+    }
+  } finally {
+    // Abort is how the command exits, so open handles must be released here rather than at exit.
+    for (const stream of streams)
+      for (const cursor of stream.cursors.values()) await cursor.handle.close().catch(() => {});
   }
 }

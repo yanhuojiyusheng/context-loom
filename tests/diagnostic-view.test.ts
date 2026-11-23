@@ -13,12 +13,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  createDiagnosticSummary,
   type DiagnosticSink,
   type DiagnosticViewOptions,
   followDiagnostics,
   matchesFilters,
   parseDiagnosticViewArgs,
   shortLine,
+  summaryKey,
 } from '../src/diagnostic-view.ts';
 
 const record = '8c2ebcf2-264c-484b-9576-897ff5066629';
@@ -87,16 +89,21 @@ async function follow(
   options: DiagnosticViewOptions,
   sink: DiagnosticSink & { lines: string[] },
   body: (stop: (reason: Error) => void) => Promise<void>,
+  windowMs?: number,
 ): Promise<void> {
   const controller = new AbortController();
   sink.signal = controller.signal;
   const stopped = new Error('fixture stopped');
   let settled: unknown;
-  const running = followDiagnostics(fixture.dataDir, fixture.fallback, options, sink).catch(
-    (failure) => {
-      settled = failure;
-    },
-  );
+  const running = followDiagnostics(
+    fixture.dataDir,
+    fixture.fallback,
+    options,
+    sink,
+    windowMs,
+  ).catch((failure) => {
+    settled = failure;
+  });
   const release = 'release' in sink ? (sink as { release: () => void }).release : () => {};
   try {
     await body(() => {
@@ -167,6 +174,19 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
   });
   assert.ok(!hasControlCode(hostile), hostile);
   assert.doesNotMatch(hostile, /passwd/);
+  // Fallback-only events carry no directory key: the line must admit it cannot place them.
+  assert.match(
+    shortLine({ event: 'startup_failed', reason: 'port_occupied', port: 18900 }, 2),
+    /备用日志，数据目录未知$/u,
+  );
+  assert.doesNotMatch(
+    shortLine({ event: 'startup_failed', reason: 'port_occupied', directoryKey: 'abc' }, 2),
+    /备用日志/u,
+  );
+  assert.doesNotMatch(
+    shortLine({ event: 'startup_failed', reason: 'port_occupied' }, 0),
+    /备用日志/u,
+  );
   // Unknown events without an explicit source follow the file that carried them (order 0 = recording).
   assert.equal(shortLine({ event: 'unheard_of' }), '时间未知 INFO  保存  原因未知');
   assert.equal(shortLine({ event: 'unheard_of' }, 1), '时间未知 INFO  启动  原因未知');
@@ -392,4 +412,121 @@ test('skips an oversized line and keeps reading later records', async () => {
     assert.equal(sink.lines.length, 1);
     stop(new Error('fixture stopped'));
   });
+});
+
+test('windowed summary folds repeats, splits on reason, and expires without new events', () => {
+  const bypass = { event: 'request_bypassed', reason: 'service_not_ready' };
+  assert.notEqual(
+    summaryKey({ ...bypass, directoryKey: 'a'.repeat(64) }, 'transport'),
+    summaryKey({ ...bypass, directoryKey: 'b'.repeat(64) }, 'transport'),
+  );
+  let now = 1_000;
+  const summary = createDiagnosticSummary(() => now, 300);
+  const line = '08:43:07 WARN  保存  写入队列已满，记录未入库';
+  // The first event of a key sets the wording and is printed immediately.
+  assert.equal(summary.add('recording|write_failed||full', line, 'recording'), line);
+  assert.equal(summary.add('recording|write_failed||full', line, 'recording'), undefined);
+  assert.equal(summary.add('recording|write_failed||full', line, 'recording'), undefined);
+  // A different reason is a different problem and must not be folded into the same count.
+  assert.equal(summary.add('recording|write_failed||write_timeout', 'x', 'recording'), 'x');
+  // Only recording events count attempts (条); everything else counts occurrences (次).
+  assert.equal(summary.add('startup|startup_failed||port_occupied', 'y', 'startup'), 'y');
+  assert.equal(summary.add('startup|startup_failed||port_occupied', 'y', 'startup'), undefined);
+  // Nothing expires before the window closes, even when the files go quiet.
+  now += 299;
+  assert.deepEqual(summary.expire(), []);
+  now += 1;
+  assert.deepEqual(summary.expire(), [`${line}（0.3 秒内另有 2 条）`, 'y（0.3 秒内另有 1 次）']);
+  // An expired key starts a fresh window, and singletons never print a second line.
+  assert.equal(summary.add('recording|write_failed||full', line, 'recording'), line);
+  now += 400;
+  assert.deepEqual(summary.expire(), []);
+});
+
+test('caps the number of live windows and keeps printing past the cap', () => {
+  let now = 0;
+  const summary = createDiagnosticSummary(() => now, 300);
+  for (let index = 0; index < 128; index++)
+    assert.equal(summary.add(`k${index}`, `line ${index}`, 'startup'), `line ${index}`);
+  // 129th key cannot open a window, so it prints instead of being swallowed.
+  assert.equal(summary.add('overflow', 'line overflow', 'startup'), 'line overflow');
+  now += 300;
+  assert.deepEqual(summary.expire(), []);
+});
+
+test('live summaries fold repeats but never recovery lines, json or id views', async () => {
+  const fixture = await directory();
+  const recording = join(fixture.dataDir, 'recording.jsonl');
+  await writeFile(
+    recording,
+    event({ event: 'write_failed', stage: 'request', reason: 'queue_max_items' }),
+  );
+  const sink = gatedSink('never-gated-in-this-test');
+  await follow(
+    fixture,
+    { mode: 'short' },
+    sink,
+    async (stop) => {
+      await waitFor(() => sink.lines.length === 1, 'initial snapshot');
+      await appendFile(
+        recording,
+        [
+          event({ event: 'write_failed', stage: 'request', reason: 'queue_max_items' }),
+          event({ event: 'write_failed', stage: 'request', reason: 'queue_max_items' }),
+          event({ event: 'write_failed', stage: 'request', reason: 'write_timeout' }),
+          event({ event: 'log_dropped', count: 2 }),
+        ].join(''),
+      );
+      // The history line always prints; the first live repeat opens a window and prints too,
+      // the second repeat folds into it, and the new reason plus the dropped-log line print.
+      await waitFor(() => sink.lines.length === 4, 'live batch');
+      assert.match(sink.lines[3] ?? '', /丢弃 2 条记录/u);
+      assert.equal(
+        sink.lines.filter((line) => line.includes('写入队列达到条数上限')).length,
+        2,
+        sink.lines.join('|'),
+      );
+      // Silence must still expire the window, otherwise the count never reaches the terminal.
+      await waitFor(() => sink.lines.length === 5, 'window expiry');
+      assert.match(sink.lines[4] ?? '', /写入队列达到条数上限，记录未入库（1 秒内另有 1 条）/u);
+      stop(new Error('fixture stopped'));
+    },
+    1000,
+  );
+});
+
+test('filtered-out events never open a window', async () => {
+  const fixture = await directory();
+  await writeFile(
+    join(fixture.dataDir, 'recording.jsonl'),
+    event({ event: 'write_failed', stage: 'request', reason: 'full' }),
+  );
+  const sink = gatedSink('never-gated-in-this-test');
+  await follow(fixture, { mode: 'short', source: 'startup' }, sink, async (stop) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual(sink.lines, []);
+    stop(new Error('fixture stopped'));
+  });
+});
+
+test('json and id views stay one line per event', async () => {
+  for (const options of [{ mode: 'json' } as const, { mode: 'short', id: record } as const]) {
+    const fixture = await directory();
+    const recording = join(fixture.dataDir, 'recording.jsonl');
+    await writeFile(recording, '');
+    const sink = gatedSink('never-gated-in-this-test');
+    await follow(fixture, options, sink, async (stop) => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await appendFile(
+        recording,
+        [
+          event({ event: 'write_failed', stage: 'request', reason: 'full', recordId: record }),
+          event({ event: 'write_failed', stage: 'request', reason: 'full', recordId: record }),
+        ].join(''),
+      );
+      await waitFor(() => sink.lines.length === 2, `two ${options.mode} lines`);
+      assert.equal(sink.lines.length, 2, sink.lines.join('|'));
+      stop(new Error('fixture stopped'));
+    });
+  }
 });

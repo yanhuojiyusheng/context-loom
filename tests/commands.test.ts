@@ -717,7 +717,8 @@ test('logs shows the newest 20 diagnostics across files without a service', asyn
     const lines = run.output.trimEnd().split('\n');
     assert.equal(lines.length, 20);
     // 27 candidates, newest 20 kept: both 06.x startup records survive, recording 00-06 does not.
-    assert.match(lines[0] ?? '', /启动 {2}本地服务已就绪$/u);
+    // The fallback file mixes data directories: without a directory key the line says so.
+    assert.match(lines[0] ?? '', /启动 {2}本地服务已就绪 {2}备用日志，数据目录未知$/u);
     assert.match(lines[1] ?? '', /启动 {2}18900 端口被其他服务占用，Loom 未启动$/u);
     assert.doesNotMatch(run.output, /:43:0[0-6]\.000Z|08:43:0[0-6] WARN/u);
     assert.equal(run.output.match(/写入队列达到条数上限/gu)?.length, 18);
@@ -789,6 +790,57 @@ test('logs filters by source, id and since before applying the default limit', a
     const parsed = JSON.parse(json.output.trim()) as Record<string, unknown>;
     assert.equal(parsed.event, 'startup_failed');
     assert.equal(parsed.stage, 'bind');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('logs folds repeated live warnings and prints the window count once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-summary-'));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir);
+  const recording = join(dataDir, 'recording.jsonl');
+  try {
+    await writeFile(recording, diagnosticLines(1));
+    // A separate reader keeps collecting: the shared helper stops reading as soon as `until` matches.
+    const child = spawn(process.execPath, [CLI, 'logs'], {
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, LOOM_DATA_DIR: dataDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const closed = once(child, 'close');
+    let output = '';
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const reader = (async () => {
+      for await (const chunk of child.stdout) {
+        output += chunk;
+        if (/30 秒内另有 6 条/u.test(output)) break;
+      }
+    })();
+    const deadline = Date.now() + 60_000;
+    while (!output.includes('写入队列达到条数上限')) {
+      assert(Date.now() < deadline, `no history line: ${output}${stderr}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const burst = Array.from({ length: 7 }, (_, round) =>
+      JSON.stringify({
+        time: `2026-11-20T00:44:0${round}.000Z`,
+        event: 'write_failed',
+        stage: 'request',
+        reason: 'queue_max_items',
+      }),
+    ).join('\n');
+    await appendFile(recording, `${burst}\n`);
+    // One line shows at once, the other six fold into the window, and 30 seconds of silence must
+    // still produce the count with no newer event to wake the reader.
+    await reader;
+    child.kill();
+    await closed;
+    assert.match(output, /30 秒内另有 6 条/u, output);
+    // History line plus the one live line; the summary carries the remaining six.
+    assert.equal(output.match(/写入队列达到条数上限/gu)?.length, 3, output);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
