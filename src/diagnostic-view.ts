@@ -1,6 +1,7 @@
 import { type FileHandle, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { diagnosticStage, directoryKey } from './diagnostic-log.ts';
 
 const pollMs = 250;
 const readBytes = 64 * 1024;
@@ -16,6 +17,7 @@ export interface DiagnosticViewOptions {
   source?: DiagnosticSource;
   sinceMs?: number;
   id?: string;
+  directory?: string;
 }
 
 const sources: DiagnosticSource[] = ['startup', 'recording', 'transport', 'replay'];
@@ -33,12 +35,21 @@ export function parseDiagnosticViewArgs(args: string[]): DiagnosticViewOptions {
       options.mode = argument === '--json' ? 'json' : 'raw';
       continue;
     }
-    if (argument !== '--source' && argument !== '--since' && argument !== '--id')
+    if (
+      argument !== '--source' &&
+      argument !== '--since' &&
+      argument !== '--id' &&
+      argument !== '--dir'
+    )
       throw new Error(`Unknown option: ${argument || '<missing>'}`);
     if (seen.has(argument)) throw new Error(`Duplicate option: ${argument}`);
     seen.add(argument);
     const value = args[++index];
-    if (!value) throw new Error(`Missing value for ${argument}`);
+    if (!value || value.startsWith('--')) throw new Error(`Missing value for ${argument}`);
+    if (argument === '--dir') {
+      options.directory = value;
+      continue;
+    }
     if (argument === '--source') {
       if (!sources.includes(value as DiagnosticSource))
         throw new Error(`Unknown source: ${value} (expected ${sources.join(', ')})`);
@@ -58,8 +69,11 @@ export function parseDiagnosticViewArgs(args: string[]): DiagnosticViewOptions {
       throw new Error(`Invalid duration: ${value} (expected e.g. 30m or 2h)`);
     options.sinceMs = amount * scale;
   }
-  if (options.mode === 'raw' && (options.source || options.id || options.sinceMs !== undefined))
-    throw new Error('--raw cannot be combined with --source, --since or --id');
+  if (
+    options.mode === 'raw' &&
+    (options.source || options.id || options.directory || options.sinceMs !== undefined)
+  )
+    throw new Error('--raw cannot be combined with --source, --since, --id or --dir');
   return options;
 }
 
@@ -237,13 +251,17 @@ const labels: Record<DiagnosticSource, string> = {
   replay: '补录',
 };
 
+const localDateTime = new Intl.DateTimeFormat('sv-SE', {
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hourCycle: 'h23',
+});
+
 export function shortLine(event: Record<string, unknown>, order = 0): string {
   const { source, level, message } = describe(event, order);
   const rawTime = text(event.time);
   const parsed = rawTime ? Date.parse(rawTime) : Number.NaN;
-  const time = Number.isFinite(parsed)
-    ? new Date(parsed).toLocaleTimeString('en-GB', { hour12: false })
-    : '时间未知';
+  const time = Number.isFinite(parsed) ? localDateTime.format(parsed) : '时间未知';
   const record = idOf(event, 'recordId');
   const pi = idOf(event, 'piRequestId');
   const ids = `${record ? `  record=${record}` : ''}${pi ? `  pi=${pi}` : ''}`;
@@ -251,7 +269,8 @@ export function shortLine(event: Record<string, unknown>, order = 0): string {
   // attributed to the instance in front of you. Say so instead of implying it belongs there.
   const dirless = order === 2 && !text(event.directoryKey);
   const note = dirless ? '  备用日志，数据目录未知' : '';
-  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${ids}${note}`;
+  const stage = diagnosticStage(event.stage);
+  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${ids}${note}`;
 }
 
 export function matchesFilters(
@@ -559,18 +578,13 @@ export async function followDiagnostics(
     { path: fallbackPath, order: 2 },
   ].map((stream) => ({ ...stream, cursors: new Map(), error: '', gap: false }));
   const since = options.sinceMs === undefined ? undefined : Date.now() - options.sinceMs;
-  const filtered = options.sinceMs !== undefined || options.id !== undefined;
-
-  const snapshot: DiagnosticEvent[] = [];
-  for (const stream of streams) snapshot.push(...(await advance(stream, true)));
-  const initial = snapshot
-    .filter((event) => matchesFilters(event.raw, event.order, options, since))
-    .sort(byTime);
-  // Timestamp-less legacy records only surface through --id/--since or --raw.
-  const candidates = filtered ? initial : initial.filter((event) => event.time !== undefined);
-  // An explicit --source still starts from the newest 20 matches; --id/--since read the whole window.
-  const shown = filtered ? candidates : candidates.slice(-initialEvents);
-  for (const event of shown) await render(event, options, sink);
+  const wholeWindow = options.sinceMs !== undefined || options.id !== undefined;
+  const selectedDirectoryKey = options.directory === undefined ? undefined : directoryKey(dataDir);
+  const matches = ({ raw, order }: DiagnosticEvent) =>
+    (selectedDirectoryKey === undefined ||
+      order !== 2 ||
+      raw.directoryKey === selectedDirectoryKey) &&
+    matchesFilters(raw, order, options, since);
 
   // Windows only collapse the live tail; history is already a bounded, numbered sample and
   // --id/--json must stay one line per event.
@@ -579,6 +593,15 @@ export async function followDiagnostics(
       ? createDiagnosticSummary(() => performance.now(), windowMs)
       : undefined;
   try {
+    const snapshot: DiagnosticEvent[] = [];
+    for (const stream of streams) snapshot.push(...(await advance(stream, true)));
+    const initial = snapshot.filter(matches).sort(byTime);
+    // --id can include untimed legacy records. --since requires a valid time.
+    const shown = wholeWindow
+      ? initial
+      : initial.filter((event) => event.time !== undefined).slice(-initialEvents);
+    for (const event of shown) await render(event, options, sink);
+
     for (;;) {
       if (sink.signal?.aborted) throw sink.signal.reason;
       await delay(pollMs);
@@ -586,7 +609,7 @@ export async function followDiagnostics(
       for (const stream of streams) batch.push(...(await advance(stream, false)));
       batch.sort(byTime);
       for (const event of batch) {
-        if (!matchesFilters(event.raw, event.order, options, since)) continue;
+        if (!matches(event)) continue;
         if (!summary || isDirectEvent(event.raw)) {
           await render(event, options, sink);
           continue;

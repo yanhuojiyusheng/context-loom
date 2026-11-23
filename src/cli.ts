@@ -33,7 +33,7 @@ Usage:
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
   loom status          Show the running service identity (never starts it)
-  loom logs [--source <s>] [--since <d>] [--id <id>] [--json|--raw]   Follow diagnostics
+  loom logs [--source <s>] [--since <d>] [--id <id>] [--dir <path>] [--json|--raw]   Follow diagnostics
   loom serve           Run the service in the foreground
   loom storage report                  Show database, logs, backups and migration artifacts (no database scan)
   loom storage backups                 List managed backup files
@@ -271,7 +271,10 @@ async function main(args: string[]): Promise<void> {
 
   if (command === 'logs') {
     const options = parseDiagnosticViewArgs(args.slice(1));
-    const dataDir = configuredDataDir();
+    const dataDir =
+      options.directory === undefined
+        ? configuredDataDir()
+        : resolve(options.directory.replace(/^~(?=$|[\\/])/, () => homedir()));
     const fallback = join(homedir(), '.context-loom-startup.jsonl');
     if (options.mode === 'raw') {
       console.error(

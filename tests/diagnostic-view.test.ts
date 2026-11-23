@@ -39,7 +39,7 @@ function hasControlCode(value: string): boolean {
 }
 
 function clockTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString('en-GB', { hour12: false });
+  return new Date(iso).toLocaleString('sv-SE', { hourCycle: 'h23' });
 }
 
 /** Collects output and parks inside `write` for lines containing `marker`, so readers can be raced. */
@@ -129,6 +129,10 @@ test('parses diagnostic view options and rejects unsafe combinations', () => {
   });
   assert.deepEqual(parseDiagnosticViewArgs(['--id', record]), { mode: 'short', id: record });
   assert.deepEqual(parseDiagnosticViewArgs(['--raw']), { mode: 'raw' });
+  assert.deepEqual(parseDiagnosticViewArgs(['--dir', './data']), {
+    mode: 'short',
+    directory: './data',
+  });
   for (const args of [
     ['--json', '--raw'],
     ['--source', 'unknown'],
@@ -140,6 +144,8 @@ test('parses diagnostic view options and rejects unsafe combinations', () => {
     ['--source', 'replay', '--source', 'startup'],
     ['--empty'],
     ['--raw', '--source', 'startup'],
+    ['--raw', '--dir', './data'],
+    ['--dir', '--json'],
     ['--since', '1h\n--raw'],
   ])
     assert.throws(() => parseDiagnosticViewArgs(args), Error, args.join(' '));
@@ -154,11 +160,11 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
       port: 18900,
       error: { code: 'LOOM_PORT_OCCUPIED' },
     }),
-    `${clockTime('2026-11-20T00:43:07.000Z')} ERROR 启动  18900 端口被其他服务占用，Loom 未启动`,
+    `${clockTime('2026-11-20T00:43:07.000Z')} ERROR 启动  18900 端口被其他服务占用，Loom 未启动 [probe]`,
   );
   assert.equal(
     shortLine({ event: 'write_failed', stage: 'request', reason: 'full', recordId: record }),
-    `时间未知 WARN  保存  写入队列已满，记录未入库  record=${record}`,
+    `时间未知 WARN  保存  写入队列已满，记录未入库 [request]  record=${record}`,
   );
   assert.equal(
     shortLine({ event: 'request_bypassed', reason: 'connection_refused', piRequestId: pi }),
@@ -170,6 +176,7 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
     time: '2026-11-20T00:43:07.000Z',
     event: 'startup_ready',
     recordId: '../../etc/passwd',
+    stage: 'x\u001b[31m\nINJECT',
     reason: 'x\u001b[31m\nINJECT',
   });
   assert.ok(!hasControlCode(hostile), hostile);
@@ -488,7 +495,10 @@ test('live summaries fold repeats but never recovery lines, json or id views', a
       );
       // Silence must still expire the window, otherwise the count never reaches the terminal.
       await waitFor(() => sink.lines.length === 5, 'window expiry');
-      assert.match(sink.lines[4] ?? '', /写入队列达到条数上限，记录未入库（1 秒内另有 1 条）/u);
+      assert.match(
+        sink.lines[4] ?? '',
+        /写入队列达到条数上限，记录未入库 \[request\]（1 秒内另有 1 条）/u,
+      );
       stop(new Error('fixture stopped'));
     },
     1000,

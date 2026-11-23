@@ -125,6 +125,10 @@ const stages: ReadonlySet<string> = new Set([
   'send',
   'cleanup',
 ]);
+export function diagnosticStage(value: unknown): string | undefined {
+  return typeof value === 'string' && stages.has(value) ? value : undefined;
+}
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Per-event field allowlist: an event can never carry a field it has no business reporting. */
@@ -207,8 +211,8 @@ function safeFields(event: DiagnosticEventName, entry: DiagnosticEvent): Record<
   const fields: Record<string, unknown> = {};
   if (allowed.has('reason') && entry.reason !== undefined && reasons.has(entry.reason))
     fields.reason = entry.reason;
-  if (allowed.has('stage') && entry.stage !== undefined && stages.has(entry.stage))
-    fields.stage = entry.stage;
+  const stage = diagnosticStage(entry.stage);
+  if (allowed.has('stage') && stage !== undefined) fields.stage = stage;
   const port = count(entry.port, 65535);
   if (allowed.has('port') && port !== undefined && port > 0) fields.port = port;
   if (

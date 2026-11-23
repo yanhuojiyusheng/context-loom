@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { directoryKey } from '../src/diagnostic-log.ts';
 import { shortLine } from '../src/diagnostic-view.ts';
 import { Storage, verifyBackup } from '../src/storage.ts';
 
@@ -719,10 +720,47 @@ test('logs shows the newest 20 diagnostics across files without a service', asyn
     // 27 candidates, newest 20 kept: both 06.x startup records survive, recording 00-06 does not.
     // The fallback file mixes data directories: without a directory key the line says so.
     assert.match(lines[0] ?? '', /启动 {2}本地服务已就绪 {2}备用日志，数据目录未知$/u);
-    assert.match(lines[1] ?? '', /启动 {2}18900 端口被其他服务占用，Loom 未启动$/u);
-    assert.doesNotMatch(run.output, /:43:0[0-6]\.000Z|08:43:0[0-6] WARN/u);
+    assert.match(lines[1] ?? '', /启动 {2}18900 端口被其他服务占用，Loom 未启动 \[probe\]$/u);
+    assert.doesNotMatch(run.output, /:43:0[0-6] WARN/u);
     assert.equal(run.output.match(/写入队列达到条数上限/gu)?.length, 18);
     assert.match(run.stderr, /Following Loom diagnostics/u);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('logs --dir reads the selected directory and only its attributed fallback events', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-logs-directory-'));
+  const selected = join(dir, 'selected data');
+  const configured = join(dir, 'configured');
+  try {
+    await mkdir(selected);
+    await mkdir(configured);
+    const event = (day: number, port: number, key?: string) =>
+      `${JSON.stringify({
+        time: new Date(2026, 10, day, 12).toISOString(),
+        event: 'startup_failed',
+        stage: 'probe',
+        reason: 'port_occupied',
+        port,
+        directoryKey: key,
+      })}\n`;
+    await writeFile(join(selected, 'startup.jsonl'), event(19, 19901));
+    await writeFile(join(configured, 'startup.jsonl'), event(19, 19902));
+    await writeFile(
+      join(dir, '.context-loom-startup.jsonl'),
+      event(20, 19903, directoryKey(configured)) +
+        event(20, 19904) +
+        event(21, 19905, directoryKey(selected)),
+    );
+    const run = await watchLogs(dir, configured, ['--dir', '~/selected data'], (output) =>
+      output.includes('19905 端口'),
+    );
+    await run.done();
+    const lines = run.output.trimEnd().split('\n');
+    assert.equal(lines.length, 2);
+    assert.match(lines[0] ?? '', /^2026-11-19 12:00:00 .*19901 端口.*\[probe\]$/u);
+    assert.match(lines[1] ?? '', /^2026-11-21 12:00:00 .*19905 端口.*\[probe\]$/u);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -761,7 +799,16 @@ test('logs filters by source, id and since before applying the default limit', a
     );
     await bySource.done();
     assert.equal(bySource.output.trimEnd().split('\n').length, 1);
-    assert.match(bySource.output, /启动 {2}18900 端口被其他服务占用，Loom 未启动/u);
+    assert.match(bySource.output, /启动 {2}18900 端口被其他服务占用，Loom 未启动 \[bind\]/u);
+
+    const recording = await watchLogs(
+      dir,
+      dataDir,
+      ['--source', 'recording'],
+      (output) => countLines(output) >= 20,
+    );
+    await recording.done();
+    assert.equal(countLines(recording.output), 20);
 
     for (const id of [record, pi]) {
       const byId = await watchLogs(dir, dataDir, ['--id', id], (output) => output.includes(id));
