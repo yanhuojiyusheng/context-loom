@@ -18,7 +18,7 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
-import { DiagnosticLog } from './diagnostic-log.ts';
+import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import {
   piContextRequest,
@@ -203,7 +203,8 @@ export function createLoomServer({
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
-  const warn = (message: string, print = true) => {
+  let warningsOmitted = 0;
+  const warn = (message: string, printedMessage: string | false = message) => {
     const now = new Date().toISOString();
     const previous = warnings.get(message);
     if (previous) {
@@ -213,10 +214,18 @@ export function createLoomServer({
     }
     warnings.set(message, { count: 1, firstAt: now, lastAt: now });
     if (warnings.size > 20) {
-      const oldest = warnings.keys().next().value;
-      if (oldest !== undefined) warnings.delete(oldest);
+      const oldest = warnings.entries().next().value;
+      if (oldest) {
+        warningsOmitted += oldest[1].count;
+        warnings.delete(oldest[0]);
+      }
     }
-    if (print) console.error(`[loom] ${message}`);
+    if (printedMessage !== false) console.error(`[loom] ${printedMessage}`);
+  };
+  const warnError = (message: string, error: unknown) => {
+    const details = diagnosticError(error);
+    const printed = Object.keys(details).length ? `${message} ${JSON.stringify(details)}` : message;
+    warn(`${message}：${errorReason(error)}`, printed);
   };
   const active = new Set<string>();
   let homeStopped = false;
@@ -256,7 +265,7 @@ export function createLoomServer({
         if (!refreshed.pending) break;
       }
     })()
-      .catch((error) => warn(`首页索引更新失败：${errorReason(error)}`))
+      .catch((error) => warnError('首页索引更新失败', error))
       .finally(() => {
         homeCachePending = undefined;
         if (!homeStopped) homeCacheTimer = setTimeout(warmHomeCache, 250).unref();
@@ -297,7 +306,7 @@ export function createLoomServer({
         } else {
           overviewError = errorReason(error);
           overviewNextAt = Date.now() + 30_000;
-          warn(`首页汇总更新失败：${overviewError}`);
+          warnError('首页汇总更新失败', error);
         }
         throw error;
       })
@@ -324,7 +333,8 @@ export function createLoomServer({
   let storageError: string | null = null;
   let missing = 0;
   const queue = new WriteQueue(storage, queueOptions);
-  const log = new DiagnosticLog(join(dataDir, 'recording.jsonl'));
+  const diagnosticPath = join(resolve(dataDir), 'recording.jsonl');
+  const log = new DiagnosticLog(diagnosticPath);
   const details = new DetailService();
   const replayRecord = async (record: PiReplayRecord) => {
     let outcome: PiReplayOutcome;
@@ -377,7 +387,7 @@ export function createLoomServer({
           });
         if (!(error instanceof PiJournalReplayError))
           log.writeDiagnostic({ event: 'replay_pass_failed', reason: 'replay_pass_error', error });
-        warn(`Pi 临时存档补录失败，文件已保留：${errorReason(error)}`);
+        warnError('Pi 临时存档补录失败，文件已保留', error);
       })
       .finally(() => {
         offlinePending = undefined;
@@ -397,7 +407,7 @@ export function createLoomServer({
     // 存储本身打不开时另有「记录失败」告警，这里只在存储正常时报告归属出错。
     void storage
       .waitUntilReady()
-      .then(() => warn(`审核请求归属失败：${errorReason(error)}`))
+      .then(() => warnError('审核请求归属失败', error))
       .catch(() => {});
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
@@ -593,6 +603,8 @@ export function createLoomServer({
             ([message, entry]) =>
               `${entry.firstAt} ${message}${entry.count > 1 ? `（累计 ${entry.count} 次；最近 ${entry.lastAt}）` : ''}`,
           ),
+          warningsOmitted,
+          diagnostics: { path: diagnosticPath },
           storage: {
             // 队列分类计数与积压同一来源，前端据此说明「正在重试」和「已丢弃」，不能只看 pending。
             ...queue.stats,
@@ -902,7 +914,7 @@ export function createLoomServer({
             json(res, 409, { error: 'Session operation in progress' });
             return;
           }
-          void sync.scan(mode, target).catch((error) => warn(`pi 同步失败：${errorReason(error)}`));
+          void sync.scan(mode, target).catch((error) => warnError('pi 同步失败', error));
           json(res, 202, { accepted: true });
           return;
         }
@@ -1628,7 +1640,7 @@ export function createLoomServer({
           auditBranch = await storage.auditBranchId(sessionId, question, createdAt);
         } catch (error) {
           auditBranchMissing = true;
-          warn(`审核分支归属缺失：${id}（${errorReason(error)}）；请求继续转发。`);
+          warnError(`审核分支归属缺失，请求继续转发（${id}）`, error);
         }
       }
       const record = {
@@ -1844,7 +1856,7 @@ export function createLoomServer({
       // Node rejects the body iterator with ECONNRESET when the client disconnects mid-upload.
       if (!req.complete && req.aborted && (error as NodeJS.ErrnoException)?.code === 'ECONNRESET')
         return;
-      warn(`请求处理或存储读取失败：${errorReason(error)}；请检查本地数据目录。`);
+      warnError('请求处理或存储读取失败', error);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
     } finally {

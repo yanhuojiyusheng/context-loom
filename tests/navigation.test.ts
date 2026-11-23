@@ -572,9 +572,13 @@ test('storage warnings and in-progress records are visible without usage data', 
   };
   const { el } = await page('?session=first', [active], {
     warnings: ['原有警告'],
+    warningsOmitted: 3,
+    diagnostics: { path: '/tmp/loom data/recording.jsonl' },
     storage: { pending: 2, pendingBytes: 2048, error: '磁盘写入失败', missing: 1 },
   });
   assert.match(el('warning').text(), /原有警告/);
+  assert.match(el('warning').text(), /省略 3 次较早的警告/u);
+  assert.match(el('warning').text(), /loom logs.*\/tmp\/loom data\/recording\.jsonl/u);
   assert.match(el('warning').text(), /待写入.*2.*2048/);
   assert.match(el('warning').text(), /磁盘写入失败/);
   assert.match(el('warning').text(), /缺失.*1/);

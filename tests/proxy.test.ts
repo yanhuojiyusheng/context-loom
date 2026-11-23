@@ -568,9 +568,49 @@ for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
   });
 }
 
-test('storage read failure warning keeps the underlying reason', async () => {
+test('status exposes omitted warnings while durable diagnostics preserve each attempt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-warning-window-'));
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, queueOptions: { maxItems: 0 } });
+  const base = await listen(loom);
+  const logPath = join(dir, 'recording.jsonl');
+  let firstId: string | null = null;
+  try {
+    for (let index = 0; index < 21; index++) {
+      const response = await fetch(
+        `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ model: 'test', messages: [] }),
+        },
+      );
+      assert.equal(response.status, 200);
+      firstId ??= response.headers.get('x-loom-record-id');
+      await response.json();
+    }
+    assert(firstId);
+    const status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.storage.missing, 21);
+    assert.equal(status.warnings.length, 20);
+    assert.equal(status.warningsOmitted, 1);
+    assert.deepEqual(status.diagnostics, { path: logPath });
+    assert(!status.warnings.join(' ').includes(firstId));
+    await close(loom);
+    const events = (await readFile(logPath, 'utf8')).trim().split('\n');
+    assert.equal(events.length, 21);
+    assert.equal(JSON.parse(events[0] ?? '{}').recordId, firstId);
+  } finally {
+    if (loom.listening) await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage read failure keeps its reason in status and only a safe code on stderr', async (t) => {
+  const stderr = t.mock.method(console, 'error', () => {});
   const dir = await mkdtemp(join(tmpdir(), 'loom-reason-'));
-  const blocked = join(dir, 'file');
+  const blocked = join(dir, 'private-error-marker');
   await writeFile(blocked, 'not a directory');
   const loom = createLoomServer({ dataDir: blocked });
   const base = await listen(loom);
@@ -584,6 +624,9 @@ test('storage read failure warning keeps the underlying reason', async () => {
     assert.match(warning, /请求处理或存储读取失败：/);
     assert.match(warning, /EEXIST/);
     assert.doesNotMatch(warning, /失败：；/);
+    const messages = stderr.mock.calls.map(({ arguments: args }) => args.join(' ')).join(' ');
+    assert.match(messages, /请求处理或存储读取失败.*EEXIST/u);
+    assert.doesNotMatch(messages, /private-error-marker/u);
   } finally {
     await close(loom);
     await rm(dir, { recursive: true, force: true });

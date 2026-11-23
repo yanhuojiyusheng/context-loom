@@ -6156,6 +6156,8 @@ function poll() {
     statusPending = true;
     void api<{
       warnings?: string[];
+      warningsOmitted?: number;
+      diagnostics?: { path: string };
       storage?: {
         pending: number;
         pendingBytes: number;
@@ -6185,6 +6187,10 @@ function poll() {
         if (storage?.maintenanceError) messages.push(`日志维护失败：${storage.maintenanceError}`);
         if (storage?.error) messages.push(`存储失败：${storage.error}`);
         if (storage?.missing) messages.push(`记录可能缺失：${storage.missing} 条`);
+        if (status.warningsOmitted)
+          messages.push(`当前窗口省略 ${status.warningsOmitted} 次较早的警告。`);
+        if (status.diagnostics?.path && (storage?.missing || status.warningsOmitted))
+          messages.push(`在终端运行 loom logs 查看诊断。保存日志位于 ${status.diagnostics.path}。`);
         statusWarnings = messages;
         clearOperationError('status');
         renderWarnings();

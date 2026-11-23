@@ -12,7 +12,8 @@ test('diagnostics rotate and bound a burst of records', async () => {
     const previous = Buffer.alloc(2 * 1024 * 1024, 'x');
     await writeFile(path, previous);
     const log = new DiagnosticLog(path);
-    for (let index = 0; index < 1200; index++) log.write('write_failed', { index });
+    for (let index = 0; index < 1200; index++)
+      log.writeDiagnostic({ event: 'write_failed', stage: 'request', requestBytes: index });
     await log.flush(2000);
     assert.deepEqual(await readFile(`${path}.1`), previous);
     const records = (await readFile(path, 'utf8'))
@@ -21,7 +22,7 @@ test('diagnostics rotate and bound a burst of records', async () => {
       .map((line) => JSON.parse(line));
     const failures = records.filter(({ event }) => event === 'write_failed');
     assert.deepEqual(
-      failures.map(({ index }) => index),
+      failures.map(({ requestBytes }) => requestBytes),
       Array.from({ length: 1024 }, (_, index) => index),
     );
     assert.equal(records.find(({ event }) => event === 'log_dropped')?.count, 176);
@@ -91,12 +92,31 @@ test('startup diagnostics survive an unusable data directory', async () => {
     await writeFile(blocked, 'file occupying data directory');
     const fallback = join(dir, 'startup-fallback.jsonl');
     const log = new DiagnosticLog(join(blocked, 'startup.jsonl'), fallback);
-    log.write('startup_failed', { stage: 'data_directory' });
+    log.writeDiagnostic({ event: 'startup_failed', stage: 'data_directory' });
     await log.flush(2000);
     const entry = JSON.parse((await readFile(fallback, 'utf8')).trim());
     assert.equal(entry.stage, 'data_directory');
     assert.equal(entry.pid, process.pid);
     assert(Number.isFinite(Date.parse(entry.time)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed diagnostic write reports only the safe error and dropped count', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-diagnostic-stderr-'));
+  const stderr = t.mock.method(console, 'error', () => {});
+  try {
+    const blocked = join(dir, 'blocked');
+    await writeFile(blocked, 'file occupying data directory');
+    const log = new DiagnosticLog(join(blocked, 'primary'), join(blocked, 'fallback'));
+    const recordId = '11111111-1111-4111-8111-111111111111';
+    log.writeDiagnostic({ event: 'write_failed', recordId, stage: 'request' });
+    await log.flush(2000);
+    assert.equal(stderr.mock.callCount(), 1);
+    const output = String(stderr.mock.calls[0]?.arguments[0]);
+    assert.match(output, /EEXIST.*dropped 1 entries/u);
+    assert.doesNotMatch(output, /11111111|write_failed|recordId/u);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -113,6 +113,8 @@ pnpm start
 - JSONL 日志异步批量追加，每个文件写到约 2 MiB 时轮换，保留一份 `.1`。积压超过上限时优先保证转发，恢复写入时用 `log_dropped` 报告丢弃条数。JSONL 只记录诊断元数据，不保存请求或响应正文、认证头、完整上游地址、原始异常消息或堆栈。
 - `service.log` 保存托管子进程的原始输出。每次启动子进程前，Loom 将权限收紧到 `0600`（在支持 POSIX 权限的系统上），达到 2 MiB 时轮转为 `service.log.1`。单次持续运行期间文件可继续增长。`loom storage report` 的 `bytes.logs` 统计数据目录中这些日志及其轮转副本。
 
+网页保留最近进入告警窗口的 20 种告警，并显示被淘汰告警的累计次数。记录可能缺失或有更早告警被淘汰时，页面会给出 `loom logs` 命令和保存日志的路径。服务端应用告警写到 stderr 时使用固定描述及可用的安全错误码。
+
 ## 启动失败与直连诊断
 
 启动失败只记一条事件，原因按可核实的证据给出：`loom start` 在前置探针阶段看到不相符的身份记为 `stage=probe / reason=port_occupied`；`loom serve` 或托管子进程自己绑定失败记为 `stage=bind / reason=port_occupied`，数据目录仍被其他进程占用记为 `stage=directory_locked / reason=directory_locked`（错误码 `LOOM_DIRECTORY_LOCKED`），配置、取锁、打开输出、spawn 和等待就绪各自有自己的阶段。由 Loom 启动的子进程通过独立 IPC 通道只报告绑定和目录锁这两种已核实的失败，因此外部服务恰好占住端口时，启动方不会把通用的探针错误当作结论；确认同一数据目录下健康的 Loom 时可以复用它，且不会把赢者记成本次启动就绪。失败事件带上子进程 `pid` 和 `service.log` 偏移，记录写在该数据目录的 `startup.jsonl`。`start`、默认命令、`install pi`、`restart`、`serve` 以及存储类命令在读取 `LOOM_PORT`／`LOOM_URL` 时出错，同样写一条 `stage=configuration` 的 `invalid_port` 或 `invalid_address`；`restart` 的前置探针遇到外来监听者也记 `stage=probe / reason=port_occupied`，因此这些入口失败后都能用 `loom logs` 查到原因。

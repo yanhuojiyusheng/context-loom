@@ -292,7 +292,7 @@ export class DiagnosticLog {
     return `${JSON.stringify({ time: new Date().toISOString(), pid: process.pid, event, ...fields })}\n`;
   }
 
-  write(event: string, fields: Record<string, unknown>): void {
+  private write(event: DiagnosticEventName, fields: Record<string, unknown>): void {
     if (this.lines.length >= maxPending || Date.now() < this.retryAt) {
       this.dropped++;
       return;
@@ -340,7 +340,7 @@ export class DiagnosticLog {
           this.lines.length = 0;
           this.retryAt = Date.now() + retryMs;
           console.error(
-            `[loom] Diagnostic log unavailable (${JSON.stringify(diagnosticError(error))}), dropped ${this.dropped} entries. First event: ${batch[0]?.trimEnd()}`,
+            `[loom] Diagnostic log unavailable (${JSON.stringify(diagnosticError(error))}), dropped ${this.dropped} entries.`,
           );
         }
       }
