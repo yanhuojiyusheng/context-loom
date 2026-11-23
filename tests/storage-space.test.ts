@@ -16,6 +16,8 @@ test('space report groups main database, companions, backups and other data with
     const artifact = 'loom.sqlite.migrate-04d05449-8dab-4e83-9b70-6f5bf6b9ecb9-wal';
     writeFileSync(join(dir, artifact), 'work');
     writeFileSync(join(dir, 'service.log'), 'log');
+    writeFileSync(join(dir, 'startup.jsonl.1'), 'old');
+    writeFileSync(join(dir, 'other.jsonl'), 'other');
     symlinkSync('/no-such-file', join(dir, 'ignored'));
     const result = storageReport(dir);
     assert.deepEqual(result.bytes, {
@@ -23,14 +25,15 @@ test('space report groups main database, companions, backups and other data with
       companions: 3,
       backups: 6,
       migrationArtifacts: 4,
-      other: 3,
+      logs: 6,
+      other: 5,
     });
     assert.equal(result.backups.length, 1);
     assert.deepEqual(
       result.migrationArtifacts.map(({ name }) => name),
       [artifact],
     );
-    assert.equal(result.total, 20);
+    assert.equal(result.total, 28);
     assert.deepEqual(result.skippedLinks, ['ignored']);
     assert.throws(() => deleteMigrationArtifact(dir, backup, true), /artifact basename/);
     rmSync(join(dir, 'loom.sqlite'));

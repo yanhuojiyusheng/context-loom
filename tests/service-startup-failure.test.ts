@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +32,11 @@ test('a service that exits before answering includes fresh startup diagnostics',
   const dir = await mkdtemp(join(tmpdir(), 'loom-start-failure-'));
   const cliPath = join(dir, 'fail.mjs');
   await writeFile(cliPath, 'throw new Error("Database schema needs offline migration");\n');
-  await writeFile(join(dir, 'service.log'), 'old unrelated failure must not appear\n');
+  const path = join(dir, 'service.log');
+  const previous = Buffer.alloc(2 * 1024 * 1024, 'x');
+  previous.write('old unrelated failure must not appear\n');
+  await writeFile(path, previous);
+  if (process.platform !== 'win32') await chmod(path, 0o644);
   // Release the reservation on the first probe: a bound listener must never trigger a launch.
   const server = createServer((_req, res) => {
     res.destroy();
@@ -59,6 +63,12 @@ test('a service that exits before answering includes fresh startup diagnostics',
     assert(log.childPid > 0);
     assert.equal(log.exitCode, 1);
     assert.equal(log.output, 'service.log');
+    assert.equal(log.outputOffset, 0);
+    assert.deepEqual(await readFile(`${path}.1`), previous);
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
+      assert.equal((await stat(`${path}.1`)).mode & 0o777, 0o600);
+    }
     assert.doesNotMatch(text, /old unrelated failure|Database schema needs offline migration/);
     // The reason code is what `loom logs` renders, so it must survive the whitelist too.
     assert.equal(log.reason, 'child_exited');

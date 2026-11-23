@@ -13,6 +13,7 @@ export type SpaceReport = {
     companions: number;
     backups: number;
     migrationArtifacts: number;
+    logs: number;
     other: number;
   };
   total: number;
@@ -24,7 +25,7 @@ export type SpaceReport = {
 /** Filesystem metadata only: safe while serving, no SQLite scans or symlink traversal. */
 export function storageReport(dataDir: string): SpaceReport {
   const result: SpaceReport = {
-    bytes: { database: 0, companions: 0, backups: 0, migrationArtifacts: 0, other: 0 },
+    bytes: { database: 0, companions: 0, backups: 0, migrationArtifacts: 0, logs: 0, other: 0 },
     total: 0,
     backups: [],
     migrationArtifacts: [],
@@ -58,7 +59,9 @@ export function storageReport(dataDir: string): SpaceReport {
               ? 'backups'
               : artifactPattern.test(relative)
                 ? 'migrationArtifacts'
-                : 'other';
+                : /^(?:service\.log|recording\.jsonl|startup\.jsonl)(?:\.1)?$/.test(relative)
+                  ? 'logs'
+                  : 'other';
       result.bytes[category] += stat.size;
       result.total += stat.size;
       if (category === 'backups' || category === 'migrationArtifacts')

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { access, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -132,6 +132,23 @@ async function listening(address: URL): Promise<boolean> {
     socket.once('timeout', () => finish(true)); // Unknown is not evidence that the port is free.
   });
 }
+const serviceLogRotateBytes = 2 * 1024 * 1024;
+
+async function openServiceOutput(path: string) {
+  const file = await open(path, 'a', 0o600);
+  try {
+    const { size, mode } = await file.stat();
+    if (process.platform !== 'win32' && (mode & 0o777) !== 0o600) await file.chmod(0o600);
+    if (size < serviceLogRotateBytes) return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+  await file.close();
+  await rename(path, `${path}.1`);
+  return open(path, 'a', 0o600);
+}
+
 type LaunchOptions = { baseUrl: string; cliPath: string; dataDir?: string };
 type LaunchTrace = {
   stage: string;
@@ -334,6 +351,7 @@ async function ensureServiceReady(
   }
   const logPath = join(dataDir, 'service.log');
   let startup: { pid: number; logStart: number } | undefined;
+  let launchOutput: { dev: number; ino: number } | undefined;
   let spawnError: Error | undefined;
   let waitingForDirectory = false;
   // A child we spawned can name the exact bind or directory-lock failure over IPC. That evidence
@@ -400,9 +418,11 @@ async function ensureServiceReady(
         trace.stage = 'cli_access';
         await access(options.cliPath);
         trace.stage = 'open_output';
-        const log = await open(logPath, 'a');
+        // Rotate within the launch coordinator so competing starts don't rotate twice.
+        const log = await openServiceOutput(logPath);
         try {
-          const logStart = (await log.stat()).size;
+          const { dev, ino, size: logStart } = await log.stat();
+          launchOutput = { dev, ino };
           trace.stage = 'spawn';
           const child = spawn(process.execPath, [options.cliPath, 'serve'], {
             detached: true,
@@ -471,11 +491,13 @@ async function ensureServiceReady(
     const output = await open(logPath, 'r').catch(() => undefined);
     if (output)
       try {
-        const size = (await output.stat()).size;
-        const position = Math.max(startup.logStart, size - 8192);
-        const buffer = Buffer.alloc(Math.max(0, size - position));
-        const { bytesRead } = await output.read(buffer, 0, buffer.length, position);
-        diagnostic = buffer.subarray(0, bytesRead).toString('utf8').trim();
+        const { dev, ino, size } = await output.stat();
+        if (!launchOutput || (dev === launchOutput.dev && ino === launchOutput.ino)) {
+          const position = Math.max(startup.logStart, size - 8192);
+          const buffer = Buffer.alloc(Math.max(0, size - position));
+          const { bytesRead } = await output.read(buffer, 0, buffer.length, position);
+          diagnostic = buffer.subarray(0, bytesRead).toString('utf8').trim() || diagnostic;
+        }
       } finally {
         await output.close();
       }
