@@ -11,7 +11,10 @@ import {
   configuredDataDir,
   ensureService,
   findService,
+  findServiceReportingFailure,
   projectRoot,
+  reportServiceProbeFailure,
+  reportStartupConfigurationError,
   type ServiceInfo,
   type ServiceOptions,
   serviceOptions,
@@ -226,6 +229,32 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
   );
 }
 
+/**
+ * Startup-class errors raised outside `ensureService()`. Port occupancy comes from a probe;
+ * a bad `LOOM_PORT`/`LOOM_URL` is a configuration failure. Anything else keeps its old exit.
+ */
+async function reportStartupClassFailure(error: unknown, baseUrl: string): Promise<void> {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === 'LOOM_PORT_OCCUPIED' || code === 'LOOM_STARTUP_REPORTED_FAILURE')
+    await reportServiceProbeFailure(error, baseUrl);
+  else if (
+    code === 'LOOM_INVALID_PORT' ||
+    code === 'LOOM_INVALID_ADDRESS' ||
+    code === 'ERR_INVALID_URL'
+  )
+    await reportStartupConfigurationError(error);
+}
+
+/** `serviceOptions()` for read-only commands: report a bad setting, then fail as before. */
+async function serviceOptionsReportingFailure() {
+  try {
+    return serviceOptions();
+  } catch (error) {
+    await reportStartupConfigurationError(error);
+    throw error;
+  }
+}
+
 async function main(args: string[]): Promise<void> {
   const [command, target] = args;
   if (command === 'help' || command === '--help' || command === '-h') {
@@ -264,7 +293,10 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
-  const options = serviceOptions();
+  // A bad credential-free setting (LOOM_PORT/LOOM_URL) is a startup failure even here, where
+  // nothing starts a service: without this the raw stack is the only trace, so `loom logs` --
+  // the command that exists to explain startup problems -- would show nothing.
+  const options = await serviceOptionsReportingFailure();
   if (command === 'storage') {
     await storageCommand(options, args.slice(1));
     return;
@@ -304,7 +336,7 @@ async function main(args: string[]): Promise<void> {
 
   if (command === 'status') {
     noArgs('status', args);
-    const info = await findService(options.baseUrl);
+    const info = await findServiceReportingFailure(options.baseUrl);
     if (!info) {
       console.log(`service: not running · port ${portOf(options)}`);
       console.log(`records: ${options.dataDir}`);
@@ -328,14 +360,22 @@ async function main(args: string[]): Promise<void> {
 
   if (command === 'restart') {
     noArgs('restart', args);
-    const stopped = await stopService(options);
+    // stopService() probes before stopping; a foreign listener there is a startup-class failure
+    // rather than a reason to write nothing.
+    let stopped: ServiceInfo | null;
+    try {
+      stopped = await stopService(options);
+    } catch (error) {
+      await reportStartupClassFailure(error, options.baseUrl);
+      throw error;
+    }
     if (stopped) console.log(`service: stopped · pid ${stopped.pid} · port ${portOf(options)}`);
     report(await ensureService(options), options, stopped ? 'restarted' : 'started');
     return;
   }
 
   if (command === 'start') noArgs('start', args);
-  const running = await findService(options.baseUrl);
+  const running = await findServiceReportingFailure(options.baseUrl);
   const service = running ?? (await ensureService(options));
   if (command === 'install') {
     if (

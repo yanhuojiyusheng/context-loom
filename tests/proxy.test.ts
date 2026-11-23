@@ -9,6 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse, restoreReasoning } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
+import { defaultWriteQueueLimits } from '../src/write-queue.ts';
 
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -70,14 +71,15 @@ async function waitForRecords(
   throw new Error(`expected ${count} finished records`);
 }
 // 响应流结束后还要解码并落盘，这里轮询到记录进入终态（不是 in_progress）再返回。
-async function latestRecord(base: string): Promise<RecordDetail> {
+async function latestRecord(base: string, expectedState?: string): Promise<RecordDetail> {
   for (let i = 0; i < 200; i++) {
     const list = (await (await fetch(`${base}/api/requests`)).json()) as Array<{ id: string }>;
     if (list[0]) {
       const detail = (await (
         await fetch(`${base}/api/requests/${list[0].id}`)
       ).json()) as RecordDetail;
-      if (detail.state !== 'in_progress') return detail;
+      if (expectedState ? detail.state === expectedState : detail.state !== 'in_progress')
+        return detail;
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -143,6 +145,71 @@ test('a 413 response does not consume the pending original request for a valid r
   } finally {
     await close(loom);
     await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a raw payload copy that cannot be stored is reported without blocking the proxy', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-fail-'));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  await storage.waitUntilReady();
+  // Storage writes go through the worker: fail only the raw-copy call so the record path stays real.
+  const original = storage.putPiPayload.bind(storage);
+  storage.putPiPayload = async () => {
+    // EIO-shaped codes survive the diagnostic whitelist; arbitrary text does not.
+    throw Object.assign(new Error('injected payload store failure'), { code: 'EIO' });
+  };
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: 'raw-copy',
+        model: 'test',
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 2, completion_tokens: 1 },
+      }),
+    );
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, storage });
+  await loom.ready();
+  const base = await listen(loom);
+  const proxy = `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`;
+  const sessionId = 'payload-store-failure';
+  const payload = { model: 'test', messages: [{ role: 'user', content: '保存副本失败' }] };
+  try {
+    const saved = await fetch(`${base}/api/pi/payload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, payload }),
+    });
+    assert.equal(saved.status, 500);
+    const forwarded = await fetch(proxy, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(forwarded.status, 200);
+    await forwarded.arrayBuffer();
+    const [record] = await waitForRecords(base, 1);
+    // The copy failed, so the proxy record simply has no raw payload to attach.
+    assert.equal(record?.piRequest ?? null, null);
+    const text = await readFile(join(dir, 'recording.jsonl'), 'utf8').catch(() => '');
+    const events = text
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(
+      events.map((event) => [event.event, event.stage, event.reason]),
+      [['write_failed', 'pi_payload', 'payload_store_failed']],
+    );
+    assert.deepEqual(events[0]?.error, { code: 'EIO' });
+  } finally {
+    storage.putPiPayload = original;
+    await close(loom);
+    await close(upstream);
+    await storage.close?.();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -329,7 +396,8 @@ test('forwards a compressed upstream response but marks its undecoded capture in
       },
     );
     assert.match(await response.text(), /hello/);
-    const record = await latestRecord(base);
+    // The read can briefly see a missing completion while the batched write becomes visible.
+    const record = await latestRecord(base, 'error');
     assert.equal(record.response.complete, false);
     assert.match(record.error ?? '', /encoding/i);
   } finally {
@@ -482,10 +550,21 @@ for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
     }
     const log = JSON.parse((await readFile(join(dir, 'recording.jsonl'), 'utf8')).trim());
     assert.equal(log.event, 'write_failed');
+    assert.equal(log.source, 'recording');
+    assert.equal(log.level, 'warn');
+    assert.equal(log.version, 1);
     assert.equal(log.stage, 'request');
-    assert.equal(log.reason, 'full');
+    // The rejection names the limit that fired and the counters seen at that moment.
+    const limit = 'maxItems' in queueOptions ? 'items' : 'bytes';
+    assert.equal(log.reason, limit === 'items' ? 'queue_max_items' : 'queue_max_bytes');
+    assert.equal(log.limit, limit);
+    assert.equal(log.limitItems, queueOptions.maxItems ?? defaultWriteQueueLimits.maxItems);
+    assert.equal(log.limitBytes, queueOptions.maxBytes ?? defaultWriteQueueLimits.maxBytes);
+    assert.equal(log.pendingItems, 0);
+    assert.equal(log.pendingBytes, 0);
+    assert(log.writeBytes > 0);
     assert.equal(log.recordId, recordId);
-    assert.equal(log.queue.rejectedFull, 1);
+    assert.equal('queue' in log, false);
   });
 }
 
@@ -997,7 +1076,7 @@ test('failed response persistence is shown as missing rather than in progress', 
   const text = await readFile(join(dir, 'recording.jsonl'), 'utf8');
   const log = JSON.parse(text.trim());
   assert.equal(log.stage, 'response');
-  assert.equal(log.reason, 'failed');
+  assert.equal(log.reason, 'storage_failed');
   assert.equal(log.recordId, recordId);
   assert.deepEqual(log.error, { code: 'ERR_SQLITE_ERROR', sqliteCode: 13 });
   assert.doesNotMatch(text, /private-message-fragment/);

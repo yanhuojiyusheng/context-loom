@@ -2,12 +2,14 @@ import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { shortLine } from '../src/diagnostic-view.ts';
 import { Storage, verifyBackup } from '../src/storage.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -93,6 +95,29 @@ test('logs --raw follows configured and fallback logs through creation and rotat
   }
 });
 
+/** Reads newline-delimited diagnostic events from a log file, tolerating a missing file. */
+async function readEvents(path: string): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(path, 'utf8').catch(() => '');
+  return text
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function assertNoReadyEvent(dataDir: string): Promise<void> {
+  for (const path of [
+    join(dataDir, 'startup.jsonl'),
+    join(dataDir, '.context-loom-startup.jsonl'),
+  ]) {
+    const events = await readEvents(path).catch(() => []);
+    assert.equal(
+      events.filter((event) => event.event === 'startup_ready').length,
+      0,
+      `unexpected startup_ready in ${path}`,
+    );
+  }
+}
+
 async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -122,13 +147,27 @@ function run(
   dataDir: string,
   ...args: string[]
 ): Promise<{ code: number | null; output: string }> {
+  return runWithHome(port, dataDir, undefined, ...args);
+}
+
+function runWithHome(
+  port: number,
+  dataDir: string,
+  home: string | undefined,
+  ...rest: Array<string | Record<string, string>>
+): Promise<{ code: number | null; output: string }> {
+  // A trailing object overrides the generated environment (invalid port/address fixtures).
+  const override = typeof rest.at(-1) === 'object' ? (rest.pop() as Record<string, string>) : {};
+  const args = rest as string[];
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       env: {
         ...process.env,
+        ...(home === undefined ? {} : { HOME: home, USERPROFILE: home }),
         LOOM_PORT: String(port),
         LOOM_DATA_DIR: dataDir,
         LOOM_URL: `http://127.0.0.1:${port}`,
+        ...override,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -614,9 +653,19 @@ async function watchLogs(
     stderr += chunk;
   });
   const done = once(child, 'close').then(([code]) => code as number | null);
-  for await (const chunk of child.stdout) {
-    output += chunk;
-    if (until(output)) break;
+  const timer = setTimeout(() => child.kill(), 10_000);
+  try {
+    for await (const chunk of child.stdout) {
+      output += chunk;
+      if (until(output)) break;
+    }
+    assert(until(output), `loom logs did not produce the expected output: ${output}${stderr}`);
+  } catch (error) {
+    child.kill();
+    await done;
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
   return {
     get output() {
@@ -684,12 +733,14 @@ test('logs filters by source, id and since before applying the default limit', a
   await mkdir(dataDir);
   const record = '8c2ebcf2-264c-484b-9576-897ff5066629';
   const pi = '7fa1cb92-cc85-459a-a8b5-b8e8786f6c97';
+  const now = Date.now();
+  const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString();
   try {
     await writeFile(
       join(dataDir, 'recording.jsonl'),
-      Array.from({ length: 30 }, (_, index) =>
+      Array.from({ length: 31 }, (_, index) =>
         JSON.stringify({
-          time: `2026-11-20T00:43:${String(index).padStart(2, '0')}.000Z`,
+          time: at(index === 30 ? 48 * 3600 : 60 - index),
           event: 'write_failed',
           stage: 'request',
           reason: 'queue_max_items',
@@ -702,7 +753,7 @@ test('logs filters by source, id and since before applying the default limit', a
     );
     await writeFile(
       join(dataDir, 'startup.jsonl'),
-      `${JSON.stringify({ time: '2026-11-20T00:43:05.000Z', event: 'startup_failed', stage: 'bind', reason: 'port_occupied', port: 18900 })}\n`,
+      `${JSON.stringify({ time: at(55), event: 'startup_failed', stage: 'bind', reason: 'port_occupied', port: 18900 })}\n`,
     );
     const bySource = await watchLogs(dir, dataDir, ['--source', 'startup'], (output) =>
       output.includes('端口被其他服务占用'),
@@ -738,6 +789,195 @@ test('logs filters by source, id and since before applying the default limit', a
     const parsed = JSON.parse(json.output.trim()) as Record<string, unknown>;
     assert.equal(parsed.event, 'startup_failed');
     assert.equal(parsed.stage, 'bind');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('every CLI entrypoint reports an unstartable configuration or foreign listener', async () => {
+  const cases: Array<{
+    name: string;
+    args: string[];
+    env: Record<string, string>;
+    reason: string;
+    stage: string;
+    code: string;
+    foreign?: boolean;
+  }> = [
+    {
+      name: 'start 与无效端口',
+      args: ['start'],
+      env: { LOOM_PORT: 'invalid', LOOM_URL: '' },
+      reason: 'invalid_port',
+      stage: 'configuration',
+      code: 'LOOM_INVALID_PORT',
+    },
+    {
+      name: '默认命令与无效地址',
+      args: [],
+      env: { LOOM_URL: 'not-a-url' },
+      reason: 'invalid_address',
+      stage: 'configuration',
+      code: 'ERR_INVALID_URL',
+    },
+    {
+      name: 'install pi 与无效端口',
+      args: ['install', 'pi'],
+      env: { LOOM_PORT: 'invalid', LOOM_URL: '' },
+      reason: 'invalid_port',
+      stage: 'configuration',
+      code: 'LOOM_INVALID_PORT',
+    },
+  ];
+  for (const scenario of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-startup-config-'));
+    const dataDir = join(dir, 'data');
+    try {
+      const result = await runWithHome(0, dataDir, dir, ...scenario.args, {
+        ...scenario.env,
+        // Keep pi's install targets inside the fixture home.
+        HOME: dir,
+        USERPROFILE: dir,
+      });
+      assert.notEqual(result.code, 0, `${scenario.name}: ${result.output}`);
+      const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+      assert.equal(lines.length, 1, `${scenario.name}: ${JSON.stringify(lines)}`);
+      const [event] = lines;
+      assert.equal(event?.event, 'startup_failed', scenario.name);
+      assert.equal(event?.reason, scenario.reason, scenario.name);
+      assert.equal(event?.stage, scenario.stage, scenario.name);
+      assert.equal((event?.error as { code?: string } | undefined)?.code, scenario.code);
+      assert.equal(typeof event?.directoryKey, 'string', scenario.name);
+      assert.match(shortLine(event as Record<string, unknown>, 1), /Loom 未启动/u, scenario.name);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // restart probes before stopping: a foreign listener there is a startup-class failure too.
+  const dir = await mkdtemp(join(tmpdir(), 'loom-startup-restart-'));
+  const dataDir = join(dir, 'data');
+  const foreign = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ service: 'something-else' }));
+  });
+  await new Promise<void>((resolve) => foreign.listen(0, '127.0.0.1', resolve));
+  const address = foreign.address();
+  assert(address && typeof address !== 'string');
+  try {
+    const result = await run(address.port, dataDir, 'restart');
+    assert.notEqual(result.code, 0, result.output);
+    const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]?.reason, 'port_occupied');
+    assert.equal(lines[0]?.stage, 'probe');
+    assert.equal((lines[0]?.error as { code?: string } | undefined)?.code, 'LOOM_PORT_OCCUPIED');
+  } finally {
+    foreign.closeAllConnections();
+    await new Promise<void>((resolve) => foreign.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('port occupied by a foreign listener is logged once by start and by serve', async () => {
+  for (const command of ['start', 'serve'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-port-occupied-'));
+    const dataDir = join(dir, 'data');
+    const foreign = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ service: 'something-else' }));
+    });
+    await new Promise<void>((resolve) => foreign.listen(0, '127.0.0.1', resolve));
+    const address = foreign.address();
+    assert(address && typeof address !== 'string');
+    const port = address.port;
+    try {
+      const result = await run(port, dataDir, command);
+      assert.notEqual(result.code, 0, `${command} must fail: ${result.output}`);
+      // serve fails on bind without opening storage; start fails on the status probe.
+      assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
+      const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+      assert.equal(lines.length, 1, `${command}: ${JSON.stringify(lines)}`);
+      const [event] = lines;
+      assert.equal(event?.event, 'startup_failed');
+      assert.equal(event?.reason, 'port_occupied');
+      assert.equal(event?.stage, command === 'serve' ? 'bind' : 'probe');
+      assert.equal(event?.port, port);
+      assert.equal(typeof event?.directoryKey, 'string');
+      assert.equal(event?.version, 1);
+      assert.equal(event?.level, 'error');
+      assert.equal(event?.source, 'startup');
+      // The raw system error is preserved for the terminal, not just the mapped reason.
+      if (command === 'serve') assert.deepEqual(event?.error, { code: 'EADDRINUSE' });
+      await assertNoReadyEvent(dataDir);
+      // The reader maps this reason to a stable short line, so the timeline stays readable.
+      assert.match(shortLine(lines[0] ?? {}), /端口被其他服务占用，Loom 未启动/u);
+    } finally {
+      foreign.closeAllConnections();
+      await new Promise<void>((resolve) => foreign.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a foreground serve reports a held data directory lock and leaves the port reusable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-dir-locked-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePort();
+  // The fixture holds the same lock a running service or offline command takes.
+  const holder = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import {lockDataDirectory} from ${JSON.stringify(new URL('../src/data-directory-lock.ts', import.meta.url).href)};
+       const release = lockDataDirectory(process.env.LOOM_DATA_DIR);
+       console.log('locked');
+       process.on('SIGTERM', () => { release(); process.exit(0); });
+       setInterval(() => {}, 1000);`,
+    ],
+    { env: { ...process.env, LOOM_DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  try {
+    await once(holder.stdout, 'data');
+    const result = await run(port, dataDir, 'serve');
+    assert.notEqual(result.code, 0, result.output);
+    assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
+    const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    const [event] = lines;
+    assert.equal(event?.event, 'startup_failed');
+    assert.equal(event?.stage, 'directory_locked');
+    assert.equal(event?.reason, 'directory_locked');
+    assert.deepEqual(event?.error, { code: 'LOOM_DIRECTORY_LOCKED' });
+    await assertNoReadyEvent(dataDir);
+    // The listener was released, so the port can be bound again immediately.
+    const again = createServer();
+    await new Promise<void>((resolve) => again.listen(port, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => again.close(() => resolve()));
+    assert.match(shortLine(lines[0] ?? {}), /数据目录仍被占用/u);
+  } finally {
+    holder.kill('SIGTERM');
+    await once(holder, 'exit').catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a regular file at the data directory path is not reported as a lock conflict', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-blocked-dir-'));
+  const dataDir = join(dir, 'data');
+  await writeFile(dataDir, 'not a directory');
+  const port = await freePort();
+  try {
+    const result = await runWithHome(port, dataDir, dir, 'serve');
+    assert.notEqual(result.code, 0, result.output);
+    // The data directory cannot hold the log, so the shared fallback carries the event.
+    const lines = await readEvents(join(dir, '.context-loom-startup.jsonl'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]?.event, 'startup_failed');
+    assert.notEqual(lines[0]?.reason, 'directory_locked');
+    const error = lines[0]?.error as { code?: string } | undefined;
+    assert.notEqual(error?.code, 'LOOM_DIRECTORY_LOCKED');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

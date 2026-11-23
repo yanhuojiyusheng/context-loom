@@ -152,6 +152,20 @@ function json(res: ServerResponse, status: number, value: unknown) {
   });
   res.end(JSON.stringify(value));
 }
+/** Stable reason codes for a failed disk write; the queue limit decides items versus bytes. */
+function writeFailureReason(result: Extract<WriteResult, { ok: false }>): string {
+  switch (result.reason) {
+    case 'full':
+      return result.limit === 'items' ? 'queue_max_items' : 'queue_max_bytes';
+    case 'closed':
+      return 'queue_closed';
+    case 'timeout':
+      return 'write_timeout';
+    default:
+      return 'storage_failed';
+  }
+}
+
 export function createLoomServer({
   dataDir,
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
@@ -772,10 +786,11 @@ export function createLoomServer({
           const key = await payloads.put(parsed.sessionId, text);
           json(res, 200, { key });
         } catch (error) {
-          log.write('write_failed', {
+          log.writeDiagnostic({
+            event: 'write_failed',
             stage: 'pi_payload',
-            reason: 'failed',
-            error: diagnosticError(error),
+            reason: 'payload_store_failed',
+            error,
           });
           throw error;
         }
@@ -1635,15 +1650,27 @@ export function createLoomServer({
       ) => {
         if (reported) return;
         reported = true;
-        failed(id, result.error ?? result.reason);
-        log.write('write_failed', {
+        const reason = writeFailureReason(result);
+        failed(id, 'error' in result && result.error ? result.error : reason);
+        log.writeDiagnostic({
+          event: 'write_failed',
           stage,
-          reason: result.reason,
+          reason,
           recordId: id,
-          piRequestId,
+          ...(piRequestId ? { piRequestId } : {}),
           requestBytes: body.length,
-          queue: queue.stats,
-          error: diagnosticError(result.error),
+          // A rejected payload names the limit that stopped it; other failures carry no counters.
+          ...(result.reason === 'full'
+            ? {
+                limit: result.limit,
+                pendingItems: result.pendingItems,
+                pendingBytes: result.pendingBytes,
+                limitItems: result.limitItems,
+                limitBytes: result.limitBytes,
+                writeBytes: result.writeBytes,
+              }
+            : {}),
+          ...('error' in result ? { error: result.error } : {}),
         });
       };
       // Forwarding never waits for the disk. The queued create owns ordering: its completion
@@ -1829,7 +1856,7 @@ export function createLoomServer({
       try {
         const drained = await queue?.close();
         if (drained === false) {
-          log.write('queue_drain_failed', { reason: 'timeout', queue: queue.stats });
+          log.writeDiagnostic({ event: 'queue_drain_failed', reason: 'write_timeout' });
           warn('存储队列排空超时，记录可能缺失。');
           throw new Error('Storage queue drain timed out');
         }

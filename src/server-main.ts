@@ -2,8 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { listen, shutdownServer } from './server-listen.ts';
-import { serviceOptions, shutdownTokenPath, storageQueueOptions } from './service.ts';
+import {
+  serviceOptions,
+  shutdownTokenPath,
+  storageQueueOptions,
+  writeStartupFailure,
+} from './service.ts';
 
+const started = performance.now();
 const options = serviceOptions();
 const queueOptions = storageQueueOptions();
 let stopping = false;
@@ -28,15 +34,65 @@ async function stop() {
   await rm(shutdownTokenPath(options.dataDir), { force: true });
   process.exit(result === 'ok' ? 0 : 1);
 }
+
+/**
+ * A managed child reports through the fixed IPC pair so the launcher can attribute the failure to
+ * this spawn; a foreground `loom serve` writes the same event itself. Both keep the real error.
+ */
+async function reportStartupFailure(error: unknown): Promise<void> {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const stage =
+    (error as { startupStage?: string } | undefined)?.startupStage === 'bind'
+      ? 'bind'
+      : code === 'LOOM_DIRECTORY_LOCKED'
+        ? 'directory_locked'
+        : 'configuration';
+  const bound = stage === 'bind' ? { stage: 'bind' as const, code: 'EADDRINUSE' } : undefined;
+  const locked =
+    stage === 'directory_locked'
+      ? { stage: 'directory_locked' as const, code: 'LOOM_DIRECTORY_LOCKED' }
+      : undefined;
+  const signal = bound ?? locked;
+  if (signal && process.channel && process.connected && process.send) {
+    try {
+      process.send(signal);
+      return;
+    } catch {
+      // Fall through: a broken channel still gets a local diagnostic.
+    }
+  }
+  let port: number | undefined;
+  try {
+    port = Number(new URL(options.baseUrl).port || 80);
+  } catch {
+    port = undefined;
+  }
+  await writeStartupFailure(
+    options.dataDir,
+    { stage, ...(port && Number.isInteger(port) ? { port } : {}) },
+    error,
+    started,
+  );
+}
+
 // Windows has no SIGTERM, so `loom stop` asks for shutdown over HTTP with this token.
 const shutdownToken = randomUUID();
-const server = await listen({
-  ...options,
-  queueOptions,
-  shutdownToken,
-  onShutdown: () => void stop(),
-  port: Number(new URL(options.baseUrl).port),
-});
+let server: Awaited<ReturnType<typeof listen>>;
+try {
+  server = await listen({
+    ...options,
+    queueOptions,
+    shutdownToken,
+    onShutdown: () => void stop(),
+    port: Number(new URL(options.baseUrl).port),
+  });
+} catch (error) {
+  await reportStartupFailure(error);
+  // Keep the human-readable cause on stderr too: for a managed child it lands in service.log,
+  // which the launcher points at with outputOffset.
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 // Register handlers before publishing the token; shutdown also waits for an in-flight write.
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);

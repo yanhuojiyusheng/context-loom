@@ -11,8 +11,14 @@ export function lockDataDirectory(dataDir: string): () => void {
     db.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
   } catch (error) {
     db.close();
-    if (error instanceof Error && /database is locked/i.test(error.message)) {
-      throw new Error(`Data directory is already in use: ${dataDir}`, { cause: error });
+    if (isLockedError(error)) {
+      // A stable code lets startup diagnostics say "still locked" instead of guessing from text.
+      throw Object.assign(
+        new Error(`Data directory is already in use: ${dataDir}`, { cause: error }),
+        {
+          code: 'LOOM_DIRECTORY_LOCKED',
+        },
+      );
     }
     throw error;
   }

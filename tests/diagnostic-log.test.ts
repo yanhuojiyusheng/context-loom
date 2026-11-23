@@ -31,6 +31,59 @@ test('diagnostics rotate and bound a burst of records', async () => {
   }
 });
 
+test('structured diagnostics keep only whitelisted fields for the event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-diagnostic-safe-'));
+  try {
+    const path = join(dir, 'startup.jsonl');
+    const log = new DiagnosticLog(path);
+    const secret = 'sk-live-fixture-marker';
+    log.writeDiagnostic({
+      event: 'startup_failed',
+      reason: 'port_occupied',
+      stage: 'bind',
+      port: 18900,
+      childPid: 1728,
+      elapsedMs: 41,
+      error: Object.assign(new Error(`boom ${secret}`), { code: 'EADDRINUSE' }),
+      // Fields that do not belong to this event, or are not safe, must be dropped.
+      recordId: '11111111-1111-4111-8111-111111111111',
+      piRequestId: 'nor-this',
+      limit: 'items',
+      requestBytes: secret.length,
+      count: -1,
+    } as never);
+    log.writeDiagnostic({ event: 'write_failed', reason: 'made_up_reason', stage: 'nowhere' });
+    await log.flush(2000);
+    const [failure, unknown] = (await readFile(path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(failure?.event, 'startup_failed');
+    assert.equal(failure?.version, 1);
+    assert.equal(failure?.level, 'error');
+    assert.equal(failure?.source, 'startup');
+    assert.equal(failure?.reason, 'port_occupied');
+    assert.equal(failure?.stage, 'bind');
+    assert.equal(failure?.port, 18900);
+    assert.equal(failure?.childPid, 1728);
+    assert.equal(failure?.elapsedMs, 41);
+    assert.deepEqual(failure?.error, { code: 'EADDRINUSE' });
+    assert.equal(failure?.recordId, undefined);
+    assert.equal(failure?.piRequestId, undefined);
+    assert.equal(failure?.requestBytes, undefined);
+    assert.equal(failure?.limit, undefined);
+    assert.equal(failure?.count, undefined);
+    assert.doesNotMatch(JSON.stringify(failure), new RegExp(secret));
+    // An unrecognised reason or stage is dropped rather than passed through.
+    assert.equal(unknown?.event, 'write_failed');
+    assert.equal(unknown?.reason, undefined);
+    assert.equal(unknown?.stage, undefined);
+    assert.equal(unknown?.source, 'recording');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('startup diagnostics survive an unusable data directory', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-diagnostic-fallback-'));
   try {

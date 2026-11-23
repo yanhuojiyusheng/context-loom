@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   createPiProxyExtension,
@@ -35,6 +38,9 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
     await (await fetch(loomUrl)).arrayBuffer();
     const saved = process.env.LOOM_URL;
     process.env.LOOM_URL = loomUrl;
+    const dir = await mkdtemp(join(tmpdir(), 'loom-failover-'));
+    const savedDataDir = process.env.LOOM_DATA_DIR;
+    process.env.LOOM_DATA_DIR = dir;
     let available = true;
     let models: PiExtensionModel[] = [
       { id: 'chat', provider: 'test', api: 'openai-completions', baseUrl: `${upstreamUrl}/v1` },
@@ -109,6 +115,29 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
         warnings.some((value) => /直连/.test(value) && /记录可能缺失/.test(value)),
         'the bypass must be visible',
       );
+      // The terminal message is not the record: the same bypass is one structured event.
+      // The writer batches asynchronously, so poll instead of assuming it landed already.
+      const deadline = Date.now() + 5000;
+      let events: Record<string, unknown>[] = [];
+      while (Date.now() < deadline) {
+        events = (await readFile(join(dir, 'startup.jsonl'), 'utf8').catch(() => ''))
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        if (events.some(({ event }) => event === 'request_bypassed')) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const bypasses = events.filter(({ event }) => event === 'request_bypassed');
+      assert.equal(bypasses.length, 1, JSON.stringify(events));
+      assert.equal(bypasses[0]?.source, 'transport');
+      assert.equal(bypasses[0]?.level, 'warn');
+      assert.equal(
+        bypasses[0]?.reason,
+        stage === 'probe failure' ? 'service_not_ready' : 'connection_refused',
+      );
+      assert.match(String(bypasses[0]?.piRequestId), /^[0-9a-f-]{36}$/u);
+      assert.equal(typeof bypasses[0]?.directoryKey, 'string');
     } finally {
       await handlers.get('session_shutdown')?.({}, ctx);
       globalThis.fetch = previousFetch;
@@ -117,5 +146,8 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
       await close(upstream);
       if (saved === undefined) delete process.env.LOOM_URL;
       else process.env.LOOM_URL = saved;
+      if (savedDataDir === undefined) delete process.env.LOOM_DATA_DIR;
+      else process.env.LOOM_DATA_DIR = savedDataDir;
+      await rm(dir, { recursive: true, force: true });
     }
   });

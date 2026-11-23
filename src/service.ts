@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
-import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
 import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
 import { defaultWriteQueueLimits } from './write-queue.ts';
 
@@ -142,7 +142,33 @@ type LaunchTrace = {
   signal?: NodeJS.Signals | null;
 };
 
-async function writeStartupFailure(
+/**
+ * Map a failure to the reason code shown by `loom logs`. Only codes this build can prove are
+ * returned; anything else reports the stage alone rather than guessing.
+ */
+export function startupFailureReason(trace: LaunchTrace, error: unknown): string | undefined {
+  const code = errorCode(error);
+  if (code === 'LOOM_PORT_OCCUPIED') return 'port_occupied';
+  if (code === 'LOOM_STARTUP_REPORTED_FAILURE') return 'probe_failed';
+  if (code === 'LOOM_DIRECTORY_LOCKED') return 'directory_locked';
+  if (code === 'LOOM_INVALID_PORT') return 'invalid_port';
+  if (code === 'LOOM_INVALID_ADDRESS' || code === 'ERR_INVALID_URL') return 'invalid_address';
+  if (code === 'EADDRINUSE') return 'port_occupied';
+  if (trace.stage === 'spawn' || trace.stage === 'cli_access' || trace.stage === 'open_output')
+    return 'launch_failed';
+  if (trace.stage === 'directory_mismatch') return 'directory_mismatch';
+  if (trace.stage === 'child_exited') return 'child_exited';
+  if (trace.stage === 'ready_timeout' || trace.stage === 'await_ready') return 'ready_timeout';
+  if (trace.stage === 'directory_locked') return 'directory_locked';
+  if (trace.stage === 'configuration') return undefined;
+  return undefined;
+}
+
+function startupField(trace: LaunchTrace, key: keyof LaunchTrace): unknown {
+  return trace[key];
+}
+
+export async function writeStartupFailure(
   dataDir: string,
   trace: LaunchTrace,
   error: unknown,
@@ -152,13 +178,114 @@ async function writeStartupFailure(
     join(dataDir, 'startup.jsonl'),
     join(homedir(), '.context-loom-startup.jsonl'),
   );
-  log.write('startup_failed', {
-    ...trace,
+  const reason = startupFailureReason(trace, error);
+  log.writeDiagnostic({
+    event: 'startup_failed',
+    directoryKey: diagnosticDirectoryKey(dataDir),
+    ...(reason ? { reason } : {}),
+    stage: trace.stage,
+    ...(startupField(trace, 'port') === undefined ? {} : { port: trace.port as number }),
+    ...(trace.childPid ? { childPid: trace.childPid } : {}),
+    ...(trace.outputOffset === undefined ? {} : { outputOffset: trace.outputOffset }),
+    ...(trace.exitCode === undefined || trace.exitCode === null
+      ? {}
+      : { exitCode: trace.exitCode }),
+    ...(trace.signal === undefined || trace.signal === null ? {} : { signal: trace.signal }),
     elapsedMs: Math.round(performance.now() - started),
-    ...(trace.childPid ? { output: 'service.log' } : {}),
-    error: diagnosticError(error),
+    ...(trace.childPid ? { output: 'service.log' as const } : {}),
+    error,
   });
   await log.flush(150);
+}
+
+/** Failure keys this process saw and has not yet logged a recovery for; bounded to 32 entries. */
+const failedTargets = new Map<string, true>();
+
+function targetKey(dataDir: string, port: number): string {
+  return `${resolve(dataDir)}|${port}`;
+}
+
+/** Remember this process' last startup failure so a later recovery can be logged exactly once. */
+export function noteStartupFailure(dataDir: string, baseUrl: string): void {
+  let port: number;
+  try {
+    port = Number(new URL(baseUrl).port || 80);
+  } catch {
+    return;
+  }
+  const key = targetKey(dataDir, port);
+  failedTargets.delete(key);
+  failedTargets.set(key, true);
+  while (failedTargets.size > 32) {
+    const oldest = failedTargets.keys().next().value;
+    if (oldest === undefined) break;
+    failedTargets.delete(oldest);
+  }
+}
+
+/**
+ * Log exactly one `startup_ready`: either the child this call actually spawned answered, or a
+ * target that failed earlier in this process answers now. A healthy service reused on the first
+ * probe is routine and stays silent, so `loom` in a fresh shell does not rewrite the log.
+ */
+async function reportStartupReady(
+  dataDir: string,
+  port: number,
+  spawnedPid: number | undefined,
+  info: ServiceInfo,
+): Promise<void> {
+  const key = targetKey(dataDir, port);
+  const recovered = failedTargets.delete(key);
+  const spawned = spawnedPid !== undefined && info.pid === spawnedPid;
+  if (!recovered && !spawned) return;
+  const log = new DiagnosticLog(
+    join(dataDir, 'startup.jsonl'),
+    join(homedir(), '.context-loom-startup.jsonl'),
+  );
+  log.writeDiagnostic({
+    event: 'startup_ready',
+    reason: 'probe_ready',
+    directoryKey: diagnosticDirectoryKey(dataDir),
+    ...(Number.isSafeInteger(port) && port > 0 && port <= 65535 ? { port } : {}),
+  });
+  await log.flush(150);
+}
+
+/** Report a failed launch attempt triggered outside `ensureService` (e.g. a pre-probe). */
+async function reportIfLaunchFailure(error: unknown, baseUrl: string): Promise<void> {
+  const code = errorCode(error);
+  if (code !== 'LOOM_PORT_OCCUPIED' && code !== 'LOOM_STARTUP_REPORTED_FAILURE') return;
+  let port: number;
+  try {
+    port = Number(new URL(baseUrl).port || 80);
+  } catch {
+    return;
+  }
+  noteStartupFailure(configuredDataDir(), baseUrl);
+  await writeStartupFailure(
+    configuredDataDir(),
+    { stage: 'probe', port },
+    error,
+    performance.now(),
+  );
+}
+
+/** `findService()` fails when the port belongs to another program: that never launched ours. */
+export async function findServiceReportingFailure(baseUrl: string): Promise<ServiceInfo | null> {
+  try {
+    return await findService(baseUrl);
+  } catch (error) {
+    await reportIfLaunchFailure(error, baseUrl);
+    throw error;
+  }
+}
+
+/**
+ * Report a pre-probe failure (`port_occupied`, reported startup failure) from any CLI entrypoint.
+ * Only codes this build can prove are logged; other errors keep their old exit path.
+ */
+export function reportServiceProbeFailure(error: unknown, baseUrl: string): Promise<void> {
+  return reportIfLaunchFailure(error, baseUrl);
 }
 
 export function reportStartupConfigurationError(error: unknown): Promise<void> {
@@ -174,9 +301,11 @@ export async function ensureService(options?: LaunchOptions): Promise<ServiceInf
   const started = performance.now();
   const trace: LaunchTrace = { stage: 'configuration' };
   const dataDir = options?.dataDir ? resolve(options.dataDir) : configuredDataDir();
+  const target = options ?? serviceOptions();
   try {
-    return await ensureServiceReady(options ?? serviceOptions(), dataDir, trace);
+    return await ensureServiceReady(target, dataDir, trace);
   } catch (error) {
+    noteStartupFailure(dataDir, target.baseUrl);
     await writeStartupFailure(dataDir, trace, error, started);
     throw error;
   }
@@ -198,12 +327,49 @@ async function ensureServiceReady(
     return info;
   };
   const existing = await probe(address.origin);
-  if (existing) return checkDirectory(existing);
+  if (existing) {
+    const confirmed = checkDirectory(existing);
+    await reportStartupReady(dataDir, trace.port, undefined, confirmed);
+    return confirmed;
+  }
   const logPath = join(dataDir, 'service.log');
   let startup: { pid: number; logStart: number } | undefined;
   let spawnError: Error | undefined;
   let waitingForDirectory = false;
+  // A child we spawned can name the exact bind or directory-lock failure over IPC. That evidence
+  // outranks the generic probe/exit guess, because the probe only sees "someone else answered".
+  let childSignal: { stage: 'bind' | 'directory_locked'; code: string } | undefined;
+  let probeFailure: unknown;
+  let spawned: import('node:child_process').ChildProcess | undefined;
+  let signalArrived!: () => void;
+  const signalReceived = new Promise<void>((resolve) => {
+    signalArrived = resolve;
+  });
+  const releaseChild = () => {
+    if (!spawned) return;
+    spawned.removeAllListeners('message');
+    try {
+      if (spawned.connected) spawned.disconnect();
+    } catch {
+      /* the child may have exited already */
+    }
+    spawned = undefined;
+  };
   const deadline = Date.now() + 4000;
+  // A probe can fail because an external listener answered first, or because our own child lost
+  // the bind race. Only a running child of ours has authority to name the real cause, so keep
+  // waiting for its IPC report instead of blaming the transient foreign answer.
+  const probeOrChildEvidence = async (): Promise<ServiceInfo | null> => {
+    try {
+      return await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
+    } catch (error) {
+      if (!startup) throw error;
+      if (childSignal) return null;
+      if (!alive(startup.pid)) return null;
+      probeFailure = error;
+      return null;
+    }
+  };
   while (Date.now() < deadline) {
     if (spawnError) {
       trace.stage = 'spawn';
@@ -211,8 +377,15 @@ async function ensureServiceReady(
     }
     // A bound listener can be slow or still opening storage. Give it time without spawning.
     trace.stage = startup ? 'await_ready' : 'probe';
-    const info = await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
-    if (info) return checkDirectory(info);
+    const info = await probeOrChildEvidence();
+    if (info) {
+      const confirmed = checkDirectory(info);
+      await reportStartupReady(dataDir, trace.port, startup?.pid, confirmed);
+      releaseChild();
+      return confirmed;
+    }
+    // The child already named its failure; no probe can improve on that evidence.
+    if (childSignal) break;
     if (!startup && !(await listening(address))) {
       // Closing the HTTP listener precedes draining storage and releasing the directory lock.
       waitingForDirectory = dataDirectoryLocked(dataDir);
@@ -234,7 +407,9 @@ async function ensureServiceReady(
           const child = spawn(process.execPath, [options.cliPath, 'serve'], {
             detached: true,
             windowsHide: true,
-            stdio: ['ignore', log.fd, log.fd],
+            // The extra IPC fd lets the child report one fixed bind/lock failure; stdout and
+            // stderr still go to service.log so a crash keeps its original output.
+            stdio: ['ignore', log.fd, log.fd, 'ipc'],
             env: {
               ...process.env,
               LOOM_URL: address.origin,
@@ -250,7 +425,18 @@ async function ensureServiceReady(
             trace.exitCode = code;
             trace.signal = signal;
           });
+          child.on('message', (message) => {
+            if (childSignal || !message || typeof message !== 'object') return;
+            const { stage, code } = message as { stage?: unknown; code?: unknown };
+            if (stage === 'bind' && code === 'EADDRINUSE')
+              childSignal = { stage: 'bind', code: 'EADDRINUSE' };
+            else if (stage === 'directory_locked' && code === 'LOOM_DIRECTORY_LOCKED')
+              childSignal = { stage: 'directory_locked', code: 'LOOM_DIRECTORY_LOCKED' };
+            else return;
+            signalArrived();
+          });
           child.unref();
+          spawned = child;
           if (!child.pid) throw new Error('Unable to launch Loom process');
           return { pid: child.pid, logStart };
         } finally {
@@ -262,17 +448,25 @@ async function ensureServiceReady(
         trace.outputOffset = startup.logStart;
       }
     }
-    if (startup && !alive(startup.pid)) break;
+    if (startup && !alive(startup.pid)) {
+      // Read whatever the child managed to send before it exited.
+      await Promise.race([signalReceived, new Promise((resolve) => setTimeout(resolve, 300))]);
+      break;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  trace.stage = waitingForDirectory
-    ? 'directory_locked'
-    : startup && !alive(startup.pid)
-      ? 'child_exited'
-      : 'ready_timeout';
+  trace.stage = childSignal
+    ? childSignal.stage
+    : waitingForDirectory
+      ? 'directory_locked'
+      : startup && !alive(startup.pid)
+        ? 'child_exited'
+        : 'ready_timeout';
   let diagnostic = waitingForDirectory
     ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
     : '';
+  if (!diagnostic && probeFailure && !childSignal)
+    diagnostic = probeFailure instanceof Error ? probeFailure.message : String(probeFailure);
   if (startup) {
     const output = await open(logPath, 'r').catch(() => undefined);
     if (output)
@@ -286,8 +480,12 @@ async function ensureServiceReady(
         await output.close();
       }
   }
-  throw new Error(
-    `Loom did not become ready; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`,
+  releaseChild();
+  throw Object.assign(
+    new Error(
+      `Loom did not become ready; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`,
+    ),
+    childSignal ? { code: childSignal.code } : {},
   );
 }
 /**

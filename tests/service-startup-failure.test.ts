@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { shortLine } from '../src/diagnostic-view.ts';
 import { ensureService, findService } from '../src/service.ts';
 
 test('a failed Loom startup reports its cause instead of an incompatible listener', async () => {
@@ -59,11 +60,53 @@ test('a service that exits before answering includes fresh startup diagnostics',
     assert.equal(log.exitCode, 1);
     assert.equal(log.output, 'service.log');
     assert.doesNotMatch(text, /old unrelated failure|Database schema needs offline migration/);
+    // The reason code is what `loom logs` renders, so it must survive the whitelist too.
+    assert.equal(log.reason, 'child_exited');
   } finally {
     if (server.listening) {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a child that never becomes ready is reported as a timeout with its launch evidence', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-ready-timeout-'));
+  const cliPath = join(dir, 'slow.mjs');
+  // Stays alive past the readiness deadline without ever binding the port.
+  await writeFile(cliPath, 'setTimeout(() => process.exit(0), 30000);\n');
+  const server = createServer((_req, res) => {
+    res.destroy();
+    server.close();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      ensureService({ baseUrl: `http://127.0.0.1:${address.port}`, cliPath, dataDir: dir }),
+      /did not become ready/,
+    );
+    assert.ok(Date.now() - started >= 3000, 'the readiness deadline must actually pass');
+    const lines = (await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim().split('\n');
+    assert.equal(lines.length, 1, `one event per attempt: ${lines.length}`);
+    const log = JSON.parse(lines[0] ?? '{}');
+    assert.equal(log.event, 'startup_failed');
+    assert.equal(log.stage, 'ready_timeout');
+    assert.equal(log.reason, 'ready_timeout');
+    assert.equal(log.port, address.port);
+    assert(log.childPid > 0);
+    assert.equal(log.exitCode, undefined);
+    assert.equal(log.output, 'service.log');
+    assert.equal(shortLine(log, 1).includes('Loom 未启动'), true);
+  } finally {
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    // The spawned stand-in is detached; it exits on its own timer, so nothing else to clean up.
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DiagnosticLog, directoryKey } from '../src/diagnostic-log.ts';
 import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
 import { ensureService, reportStartupConfigurationError, serviceOptions } from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
@@ -88,6 +90,12 @@ export function createPiProxyExtension(
     throw error;
   }
   let ready = false;
+  // One long-lived writer for this Pi process: transport events share the startup diagnostic
+  // stream so `loom logs` shows them together, and batching avoids a file write per request.
+  const diagnostics = new DiagnosticLog(
+    join(config.dataDir, 'startup.jsonl'),
+    join(homedir(), '.context-loom-startup.jsonl'),
+  );
   const replayAbort = new AbortController();
   let journalWarning: { reason: string; count: number; reportedAt: number } | undefined;
   const reportJournalError = (error: unknown) => {
@@ -140,12 +148,23 @@ export function createPiProxyExtension(
     baseUrl: config.baseUrl,
     owns: (id) => id !== '' && id === attempt?.id,
     ready: () => ready,
-    bypass: () => {
+    bypass: ({ piRequestId, reason }) => {
       ready = false;
       current.stop();
+      // The event says "at least one attempt went direct" even when the terminal hint is deduped.
+      diagnostics.writeDiagnostic({
+        event: 'request_bypassed',
+        reason,
+        piRequestId,
+        directoryKey: directoryKey(config.dataDir),
+      });
       if (bypassed === attempt?.id) return;
       bypassed = attempt?.id;
-      console.error('[context-loom] 本次请求已直连原始上游，未经过 Loom，记录可能缺失。');
+      console.error(
+        reason === 'connection_refused'
+          ? '[context-loom] 本地连接被拒绝，本次请求已直连原始上游，未经过 Loom，记录可能缺失。'
+          : '[context-loom] Loom 未就绪，本次请求已直连原始上游，记录可能缺失。',
+      );
     },
   });
   const setReady = (value: boolean, ctx: PiExtensionContext) => {
@@ -159,6 +178,8 @@ export function createPiProxyExtension(
     stopTransport();
     if (replayTimer) clearInterval(replayTimer);
     replayAbort.abort();
+    // Flush queued transport events before the process loses its only writer.
+    const flushed = diagnostics.flush(500);
     const stopped = journal?.stop().catch(reportJournalError);
     // pi keeps provider overrides across reloads, including when Loom was uninstalled.
     const prefix = `${loomUrl()}/proxy/`;
@@ -176,6 +197,7 @@ export function createPiProxyExtension(
     }
     routedProviders.clear();
     await stopped;
+    await flushed;
   });
   pi.on('message_end', async (event, ctx) => {
     current.update(ctx);

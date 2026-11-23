@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -118,3 +119,134 @@ setTimeout(()=>{ready=true;},1000);
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/** A managed child that waits for a gate, then runs the real foreground server. */
+async function gatedServerFixture(
+  dir: string,
+): Promise<{ cliPath: string; spawned: string; go: string }> {
+  const cliPath = join(dir, 'gated-serve.mjs');
+  const spawned = join(dir, 'spawned');
+  const go = join(dir, 'go');
+  const main = new URL('../src/server-main.ts', import.meta.url).href;
+  await writeFile(
+    cliPath,
+    `import { writeFileSync, existsSync } from 'node:fs';
+writeFileSync(${JSON.stringify(spawned)}, String(process.pid));
+while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
+await import(${JSON.stringify(main)});
+`,
+  );
+  return { cliPath, spawned, go };
+}
+
+async function waitForFile(path: string): Promise<string> {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try {
+      return await readFile(path, 'utf8');
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  throw new Error(`timed out waiting for ${path}`);
+}
+
+test('a managed child that loses the bind race reports bind, not a generic probe failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-bind-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePortPort();
+  const { cliPath, spawned, go } = await gatedServerFixture(dir);
+  let foreign: Server | undefined;
+  let childPid: number | undefined;
+  try {
+    const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+    childPid = Number((await waitForFile(spawned)).trim());
+    // The child passed its own pre-checks; only now does another program take the port. Its probe
+    // will therefore see a foreign identity, while the child knows the real EADDRINUSE.
+    foreign = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ service: 'something-else' }));
+    });
+    await listenOn(foreign, port);
+    await writeFile(go, 'go');
+    await assert.rejects(pending, /did not become ready/u);
+    const events = (await readFile(join(dataDir, 'startup.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(events.length, 1, JSON.stringify(events));
+    const [event] = events;
+    assert.equal(event?.event, 'startup_failed');
+    assert.equal(event?.stage, 'bind');
+    assert.equal(event?.reason, 'port_occupied');
+    assert.equal(event?.childPid, childPid);
+    assert.equal(typeof event?.outputOffset, 'number');
+    assert.deepEqual(event?.error, { code: 'EADDRINUSE' });
+    // The child never got as far as storage; the startup coordinator may have left its own file.
+    assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
+    assert.equal(existsSync(join(dataDir, '.loom-lock.sqlite')), false);
+  } finally {
+    if (childPid) {
+      try {
+        process.kill(childPid, 'SIGKILL');
+      } catch {}
+    }
+    if (foreign?.listening) await close(foreign);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a healthy matching listener that wins the race is reused without a spawned-ready event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-reuse-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePortPort();
+  const { cliPath, spawned, go } = await gatedServerFixture(dir);
+  let winner: Server | undefined;
+  let childPid: number | undefined;
+  try {
+    const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+    childPid = Number((await waitForFile(spawned)).trim());
+    winner = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 4242, dataDir }));
+    });
+    await listenOn(winner, port);
+    await writeFile(go, 'go');
+    const info = await pending;
+    assert.equal(info.pid, 4242);
+    // The winner is not the child this call spawned, so it must not be claimed as our ready.
+    const log = join(dataDir, 'startup.jsonl');
+    const events = existsSync(log)
+      ? (await readFile(log, 'utf8'))
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+      : [];
+    assert.equal(
+      events.filter((event) => event.event === 'startup_ready').length,
+      0,
+      JSON.stringify(events),
+    );
+  } finally {
+    if (childPid) {
+      try {
+        process.kill(childPid, 'SIGKILL');
+      } catch {}
+    }
+    if (winner?.listening) await close(winner);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function freePortPort(): Promise<number> {
+  const probe = createServer();
+  const base = await listen(probe);
+  const port = Number(new URL(base).port);
+  await close(probe);
+  return port;
+}
+
+async function listenOn(server: Server, port: number): Promise<void> {
+  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+}

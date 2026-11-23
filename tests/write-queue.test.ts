@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { WriteQueue } from '../src/write-queue.ts';
+import { defaultWriteQueueLimits, WriteQueue } from '../src/write-queue.ts';
 
 const record = (id: string) => ({ id, createdAt: '2026-01-01', request: { messages: [] } });
 const completion = { status: 'complete' as const, response: {}, rawResponse: '' };
@@ -48,27 +48,52 @@ test('transient locks use the deadline budget rather than stopping at three atte
   await queue.close();
 });
 
-test('capacity includes active writes and uses UTF-8 bytes', async () => {
+test('capacity includes active writes and reports the limit that rejected the item', async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
   const input = record('中文');
   const size = Buffer.byteLength(JSON.stringify(input));
+  const rejected = record('b');
+  const rejectedSize = Buffer.byteLength(JSON.stringify(rejected));
   const queue = new WriteQueue(
     { create: () => gate, complete() {} },
-    { maxItems: 1, maxBytes: size },
+    { maxItems: 1, maxBytes: size + rejectedSize },
   );
   const first = queue.create(input);
   assert.equal(first.accepted, true);
   assert.deepEqual(queue.pending, { items: 1, bytes: size });
-  assert.deepEqual(await queue.create(record('b')).done, { ok: false, reason: 'full' });
+  // The item limit fires even though the bytes would have fit.
+  assert.deepEqual(await queue.create(rejected).done, {
+    ok: false,
+    reason: 'full',
+    limit: 'items',
+    pendingItems: 1,
+    pendingBytes: size,
+    limitItems: 1,
+    limitBytes: size + rejectedSize,
+    writeBytes: rejectedSize,
+  });
   release();
   assert.equal((await first.done).ok, true);
   assert.deepEqual(queue.pending, { items: 0, bytes: 0 });
   assert.equal(await queue.close(), true);
-  const limited = new WriteQueue({ create() {}, complete() {} }, { maxBytes: size - 1 });
-  assert.deepEqual(await limited.create(input).done, { ok: false, reason: 'full' });
+
+  const tight = new WriteQueue({ create() {}, complete() {} }, { maxBytes: size - 1 });
+  assert.deepEqual(await tight.create(input).done, {
+    ok: false,
+    reason: 'full',
+    limit: 'bytes',
+    pendingItems: 0,
+    pendingBytes: 0,
+    limitItems: defaultWriteQueueLimits.maxItems,
+    limitBytes: size - 1,
+    writeBytes: size,
+  });
+  // Items are checked first when both limits are exceeded.
+  const both = new WriteQueue({ create() {}, complete() {} }, { maxItems: 0, maxBytes: 0 });
+  assert.equal(((await both.create(record('c')).done) as { limit?: string }).limit, 'items');
 });
 
 test('a request repeated as forwardedRequest is serialized once', async () => {

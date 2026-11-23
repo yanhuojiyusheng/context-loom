@@ -73,13 +73,19 @@ export async function listen({
       res.end('Context Loom failed to start');
     }
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(Number(new URL(baseUrl).port || 80), '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(Number(new URL(baseUrl).port || 80), '127.0.0.1', () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    // The caller decides how to report it; the raw system error and its code stay attached.
+    Object.assign(error as object, { startupStage: 'bind' });
+    throw error;
+  }
   let loom: ReturnType<typeof createLoomServer> | undefined;
   let releaseLock: (() => void) | undefined;
   try {

@@ -45,6 +45,70 @@ test('ambiguous network failures and upstream HTTP errors never trigger a direct
   }
 });
 
+test('transport reports the direct branch only, with the owning request id and reason', async () => {
+  const saved = globalThis.fetch;
+  const urls: string[] = [];
+  const events: Array<{ piRequestId: string; reason: string }> = [];
+  let stop: (() => void) | undefined;
+  try {
+    // Not ready: the request is sent upstream and reported once as service_not_ready.
+    globalThis.fetch = async (input) => {
+      urls.push(input instanceof Request ? input.url : String(input));
+      return new Response('ok');
+    };
+    stop = installPiProxyTransport({
+      baseUrl,
+      owns: (id) => id === 'owned',
+      ready: () => false,
+      bypass: (event) => {
+        events.push(event);
+      },
+    });
+    await fetch(proxy, { headers: { 'x-loom-request-id': 'owned' } });
+    assert.deepEqual(events, [{ piRequestId: 'owned', reason: 'service_not_ready' }]);
+    events.length = 0;
+    // A request this extension does not own never reports a bypass.
+    await fetch(proxy, { headers: { 'x-loom-request-id': 'other' } });
+    assert.deepEqual(events, [] as typeof events);
+    stop();
+
+    // A refused local connection resends the same body upstream and reports connection_refused.
+    const bodies: string[] = [];
+    let attempt = 0;
+    globalThis.fetch = async (input, init) => {
+      attempt++;
+      const request = new Request(input, init);
+      bodies.push(await request.clone().text());
+      if (attempt === 1)
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+        });
+      urls.push(request.url);
+      return new Response('direct reply');
+    };
+    stop = installPiProxyTransport({
+      baseUrl,
+      owns: (id) => id === 'owned',
+      ready: () => true,
+      bypass: (event) => {
+        events.push(event);
+      },
+    });
+    const reply = await fetch(proxy, {
+      method: 'POST',
+      headers: { 'x-loom-request-id': 'owned' },
+      body: '{"fixture":true}',
+    });
+    assert.equal(await reply.text(), 'direct reply');
+    assert.deepEqual(bodies, ['{"fixture":true}', '{"fixture":true}']);
+    assert.deepEqual(events, [{ piRequestId: 'owned', reason: 'connection_refused' }]);
+    assert.equal(urls.at(-1), 'https://upstream.test/v1/responses');
+  } finally {
+    stop?.();
+    globalThis.fetch = saved;
+  }
+});
+
 test('transport scopes ownership and preserves wrappers installed after it on reload', async () => {
   const saved = globalThis.fetch;
   const urls: string[] = [];

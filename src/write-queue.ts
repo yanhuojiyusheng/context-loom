@@ -1,9 +1,22 @@
 import type { Completion, CreateRecord, QueuedRecordWrite } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
+/** A rejected payload carries the limit that actually stopped it and the state at that moment. */
+export type QueueFull = {
+  ok: false;
+  reason: 'full';
+  limit: 'items' | 'bytes';
+  pendingItems: number;
+  pendingBytes: number;
+  limitItems: number;
+  limitBytes: number;
+  /** UTF-8 bytes of the rejected payload; unrelated to the HTTP request size. */
+  writeBytes: number;
+};
 export type WriteResult =
   | { ok: true }
-  | { ok: false; reason: 'full' | 'closed' | 'failed' | 'dependency' | 'timeout'; error?: unknown };
+  | QueueFull
+  | { ok: false; reason: 'closed' | 'failed' | 'dependency' | 'timeout'; error?: unknown };
 export type WriteTicket = { accepted: boolean; done: Promise<WriteResult> };
 export type RequestTicket = WriteTicket & { complete: (completion: Completion) => WriteTicket };
 export type QueueStorage = {
@@ -105,9 +118,22 @@ export class WriteQueue {
     };
   }
 
-  private rejected(reason: 'full' | 'closed'): WriteTicket {
-    if (reason === 'full') this.counters.rejectedFull++;
-    return { accepted: false, done: Promise.resolve({ ok: false, reason }) };
+  private rejected(result: WriteResult & { ok: false }): WriteTicket {
+    if (result.reason === 'full') this.counters.rejectedFull++;
+    return { accepted: false, done: Promise.resolve(result) };
+  }
+
+  private full(limit: 'items' | 'bytes', writeBytes: number): QueueFull {
+    return {
+      ok: false,
+      reason: 'full',
+      limit,
+      pendingItems: this.count,
+      pendingBytes: this.bytes,
+      limitItems: this.maxItems,
+      limitBytes: this.maxBytes,
+      writeBytes,
+    };
   }
 
   private enqueue<T>(
@@ -115,12 +141,13 @@ export class WriteQueue {
     prepare: (snapshot: T) => QueuedRecordWrite,
     dependency?: Promise<WriteResult>,
   ): WriteTicket {
-    if (this.closed) return this.rejected('closed');
+    if (this.closed) return this.rejected({ ok: false, reason: 'closed' });
     const json = JSON.stringify(value);
     if (json === undefined) throw new TypeError('Write payload must be JSON serializable');
     const bytes = Buffer.byteLength(json);
-    if (this.count >= this.maxItems || bytes > this.maxBytes - this.bytes)
-      return this.rejected('full');
+    // Items are checked first: when both limits are hit, the count is the reported cause.
+    if (this.count >= this.maxItems) return this.rejected(this.full('items', bytes));
+    if (bytes > this.maxBytes - this.bytes) return this.rejected(this.full('bytes', bytes));
     const write = prepare(JSON.parse(json) as T);
     const deadline = performance.now() + this.deadlineMs;
     this.count++;

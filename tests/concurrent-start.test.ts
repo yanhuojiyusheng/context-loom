@@ -1,7 +1,8 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -88,7 +89,10 @@ test('failed port contender cannot recover an active record', async () => {
       child.on('close', resolve);
     });
     assert.notEqual(other, 0);
-    await assert.rejects(access(unusedDir), { code: 'ENOENT' });
+    // A bind failure is reported into that data directory, so it may exist. Storage must not:
+    // neither the database nor its lock file is created by a failed startup.
+    assert.equal(existsSync(join(unusedDir, 'loom.sqlite')), false);
+    assert.equal(existsSync(join(unusedDir, '.loom-lock.sqlite')), false);
   } finally {
     storage.close();
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
