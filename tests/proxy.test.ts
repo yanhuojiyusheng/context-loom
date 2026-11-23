@@ -331,7 +331,7 @@ test('malformed upstream response headers produce a 502 and an incomplete record
       { method: 'POST', body: JSON.stringify({ messages: [] }) },
     );
     assert.equal(response.status, 502);
-    const record = await latestRecord(base);
+    const record = await latestRecord(base, 'error');
     assert.equal(record.response.complete, false);
     assert.match(record.error ?? '', /Upstream/);
   } finally {
@@ -362,7 +362,7 @@ test('a short upstream content-length response is marked incomplete', async () =
       },
     );
     await assert.rejects(response.text());
-    const record = await latestRecord(base);
+    const record = await latestRecord(base, 'error');
     assert.equal(record.response.complete, false);
     assert.match(record.error ?? '', /interrupted/i);
   } finally {
@@ -908,7 +908,8 @@ test('a client hanging up after the terminal chunk still records a complete resp
       text += new TextDecoder().decode(value);
     }
     controller.abort();
-    const record = await latestRecord(base);
+    // The detail can briefly appear interrupted between the disconnect and the queued write.
+    const record = await latestRecord(base, 'complete');
     assert.equal(record.error, null);
     assert.equal(record.response.complete, true);
     assert.equal(record.response.messages[0]?.content, '你好');
@@ -950,7 +951,7 @@ test('a client hanging up mid-stream still records an interrupted response', asy
     assert(reader);
     await reader.read();
     controller.abort();
-    const record = await latestRecord(base);
+    const record = await latestRecord(base, 'error');
     assert.equal(record.error, 'Client disconnected');
     assert.equal(record.response.complete, false);
     assert.match(record.response.raw, /前半/);
