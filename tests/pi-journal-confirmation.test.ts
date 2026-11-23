@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -182,6 +182,69 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
     else process.env.LOOM_DATA_DIR = savedDir;
     globalThis.fetch = fetch;
     AbortSignal.timeout = timeout;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pi reports a confirmed archive whose cleanup failed and finishes it on the next scan', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-pi-cleanup-'));
+  const savedDir = process.env.LOOM_DATA_DIR;
+  const fetch = globalThis.fetch;
+  const error = console.error;
+  process.env.LOOM_DATA_DIR = dir;
+  const pending = join(dir, 'pi-pending');
+  const stash = join(dir, 'stashed-request.json');
+  const warnings: string[] = [];
+  console.error = (...args) => {
+    warnings.push(args.join(' '));
+  };
+  let replayCalls = 0;
+  let confirmed: string | undefined;
+  globalThis.fetch = async (input, init) => {
+    if (!String(input).endsWith('/api/pi/replay')) return new Response('{}');
+    replayCalls++;
+    const record = JSON.parse(String(init?.body ?? '{}')) as { id: string; request?: unknown };
+    // The metadata ACK is answered, then the request file is hidden behind a directory so only
+    // its deletion fails while the reply file is removed normally.
+    if (record.request === undefined && confirmed === undefined) {
+      confirmed = record.id;
+      await rename(join(pending, `${record.id}.request.json`), stash);
+      await mkdir(join(pending, `${record.id}.request.json`));
+    }
+    return new Response(JSON.stringify({ persisted: true }));
+  };
+  const handlers = extension();
+  const settle = async (ready: () => Promise<boolean>) => {
+    for (let n = 0; n < 300 && !(await ready()); n++) await new Promise((r) => setTimeout(r, 10));
+  };
+  try {
+    await completeAttempt(handlers);
+    assert.equal((await readdir(pending)).length, 2, 'request and reply archives exist');
+    await handlers.get('session_start')?.({}, context);
+    await settle(async () => warnings.length > 0);
+    assert.equal(warnings.length, 1, 'one operation reports one hint');
+    assert.match(warnings[0] ?? '', /补录已确认，临时文件清理失败/);
+    assert.equal(replayCalls, 1, 'the archive was confirmed once');
+    assert.ok(confirmed, 'the fixture must observe the ACK');
+    assert.deepEqual(await readdir(pending), [`${confirmed}.request.json`]);
+    // Repair the file system; the same Pi instance rescans and finishes the cleanup.
+    await rm(join(pending, `${confirmed}.request.json`), { recursive: true, force: true });
+    await rename(stash, join(pending, `${confirmed}.request.json`));
+    await handlers.get('session_start')?.({}, context);
+    await settle(async () => (await readdir(pending)).length === 0);
+    assert.deepEqual(await readdir(pending), []);
+    assert.equal(replayCalls, 1, 'cleanup retry never re-sends the archive');
+    assert.equal(warnings.length, 1, 'a repaired cleanup is silent');
+    assert.equal(
+      warnings.some((line) => line.includes('尚未补录')),
+      false,
+    );
+  } finally {
+    await handlers.get('session_shutdown')?.({}, context);
+    if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = savedDir;
+    globalThis.fetch = fetch;
+    console.error = error;
     await rm(dir, { recursive: true, force: true });
   }
 });

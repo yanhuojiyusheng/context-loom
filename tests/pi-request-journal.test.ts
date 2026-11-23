@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
+import {
+  PiJournalReplayError,
+  type PiReplayRecord,
+  PiRequestJournal,
+} from '../src/pi-request-journal.ts';
 import { Storage } from '../src/storage.ts';
 
 const input = (): PiReplayRecord => ({
@@ -282,6 +286,183 @@ test('journal confirmation identifies the final reply without uploading the arch
       { id: saved.id, sessionId: saved.sessionId, responseId: 'final-reply' },
     ]);
     assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a directory that is not readable fails the pass with the directory stage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-directory-'));
+  try {
+    // A regular file where the journal directory belongs makes readdir() fail with ENOTDIR.
+    await rm(dir, { recursive: true, force: true });
+    await writeFile(dir, 'not a directory');
+    const journal = new PiRequestJournal(dir, async () => true);
+    await assert.rejects(journal.replay(), (error: unknown) => {
+      assert.ok(error instanceof PiJournalReplayError);
+      assert.equal(error.stage, 'directory');
+      assert.equal(error.failures.length, 1);
+      const [failure] = error.failures;
+      assert.ok(failure?.cause instanceof Error);
+      assert.equal((failure.cause as NodeJS.ErrnoException).code, 'ENOTDIR');
+      return true;
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable archive is reported as read while other archives still replay', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-read-'));
+  const good = input();
+  const broken = input();
+  const unavailable = input();
+  const storageError = Object.assign(new Error('storage unavailable'), { code: 'ENOENT' });
+  const sent: string[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    if (record.id === unavailable.id) throw storageError;
+    // Only the healthy archive is already durable; the broken one needs a full upload, which
+    // must fail while reading its malformed reply.
+    if (record.id !== good.id) return false;
+    sent.push(record.id);
+    return true;
+  });
+  try {
+    await journal.begin(good);
+    await journal.finish(good.id, assistant, { replay: false });
+    await journal.begin(broken);
+    // A malformed reply fails parsing, which is a read failure rather than a send failure.
+    await writeFile(join(dir, `${broken.id}.response.json`), '{"role":');
+    await journal.begin(unavailable);
+    await journal.finish(unavailable.id, assistant, { replay: false });
+    await assert.rejects(journal.replay(), (error: unknown) => {
+      assert.ok(error instanceof PiJournalReplayError);
+      const read = error.failures.find((failure) => failure.stage === 'read');
+      assert.ok(read, 'the malformed archive is attributed to reading');
+      assert.equal(read.piRequestId, broken.id);
+      assert.ok(read.cause instanceof SyntaxError);
+      const send = error.failures.find((failure) => failure.stage === 'send');
+      assert.equal(send?.piRequestId, unavailable.id);
+      assert.equal(send?.cause, storageError);
+      return true;
+    });
+    assert.deepEqual(sent, [good.id], 'the healthy archive still persisted');
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      [
+        `${broken.id}.request.json`,
+        `${broken.id}.response.json`,
+        `${unavailable.id}.request.json`,
+        `${unavailable.id}.response.json`,
+      ].sort(),
+    );
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a full archive whose storage write fails is reported as send and kept for a retry', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-send-'));
+  const saved = input();
+  let attempts = 0;
+  const journal = new PiRequestJournal(dir, async (record) => {
+    attempts++;
+    // The metadata probe cannot confirm; the full upload then hits a failed database write.
+    if (record.request === undefined) return false;
+    throw new Error('storage failed');
+  });
+  try {
+    await journal.begin(saved);
+    await journal.finish(saved.id, assistant, { replay: false });
+    await assert.rejects(journal.replay(), (error: unknown) => {
+      assert.ok(error instanceof PiJournalReplayError);
+      assert.equal(error.failures.length, 1);
+      assert.equal(error.stage, 'send');
+      assert.equal(error.failures[0]?.piRequestId, saved.id);
+      assert.match(String(error.failures[0]?.cause), /storage failed/);
+      return true;
+    });
+    assert.equal(attempts, 2, 'the metadata probe and the full upload are distinct attempts');
+    assert.equal((await readdir(dir)).length, 2, 'both archive files survive a storage failure');
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a response whose deletion fails is retried without another upload', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-cleanup-'));
+  const saved = input();
+  const sends: string[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    sends.push(record.request === undefined ? 'metadata' : 'full');
+    return true;
+  });
+  try {
+    await journal.begin(saved);
+    // Keep the request file and turn the response path into a directory so its rm() fails.
+    await journal.finish(saved.id, assistant, { replay: false });
+    await writeFile(join(dir, `${saved.id}.response.json.keep`), 'x');
+    await rm(join(dir, `${saved.id}.response.json`));
+    await mkdir(join(dir, `${saved.id}.response.json`));
+    await assert.rejects(journal.replay(), (error: unknown) => {
+      assert.ok(error instanceof PiJournalReplayError);
+      assert.equal(error.failures.length, 1);
+      assert.equal(error.stage, 'cleanup');
+      assert.equal(error.failures[0]?.piRequestId, saved.id);
+      return true;
+    });
+    assert.deepEqual(sends, ['metadata'], 'the ACK is not sent again');
+    assert.deepEqual(await readdir(dir), [
+      `${saved.id}.request.json`,
+      `${saved.id}.response.json`,
+      `${saved.id}.response.json.keep`,
+    ]);
+    // Fix the file system and let the next pass finish the cleanup without any send.
+    await rm(join(dir, `${saved.id}.response.json`), { recursive: true, force: true });
+    await journal.replay();
+    assert.deepEqual(sends, ['metadata'], 'cleanup retry never re-sends');
+    assert.deepEqual(await readdir(dir), [`${saved.id}.response.json.keep`]);
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a full cleanup set defers new confirmations and keeps every archive', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-budget-'));
+  const sends: string[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    sends.push(record.id);
+    return true;
+  });
+  try {
+    // 20 complete archives: at most 16 confirmations per pass.
+    const ids: string[] = [];
+    for (let index = 0; index < 20; index++) {
+      const saved = input();
+      ids.push(saved.id);
+      await journal.begin(saved);
+      await journal.finish(saved.id, assistant, { replay: false });
+    }
+    await journal.replay();
+    assert.equal(sends.length, 16, 'one pass confirms at most 16 archives');
+    assert.equal(
+      (await readdir(dir)).filter((name) => name.endsWith('.request.json')).length,
+      4,
+      'the remaining archives stay intact',
+    );
+    sends.length = 0;
+    await journal.replay();
+    assert.equal(sends.length, 4, 'the next pass continues with the leftovers');
+    assert.deepEqual(
+      (await readdir(dir)).filter((name) => name.endsWith('.json')),
+      [],
+      'all archives are cleared once the budget catches up',
+    );
+    assert.equal(new Set(ids).size, 20);
   } finally {
     await journal.stop();
     await rm(dir, { recursive: true, force: true });

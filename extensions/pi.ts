@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DiagnosticLog, directoryKey } from '../src/diagnostic-log.ts';
-import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
+import {
+  PiJournalReplayError,
+  type PiReplayRecord,
+  PiRequestJournal,
+} from '../src/pi-request-journal.ts';
 import { ensureService, reportStartupConfigurationError, serviceOptions } from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
 import { installPiProxyTransport } from './pi-transport.ts';
@@ -97,24 +101,51 @@ export function createPiProxyExtension(
     join(homedir(), '.context-loom-startup.jsonl'),
   );
   const replayAbort = new AbortController();
-  let journalWarning: { reason: string; count: number; reportedAt: number } | undefined;
-  const reportJournalError = (error: unknown) => {
-    if (replayAbort.signal.aborted && error instanceof Error && error.name === 'AbortError') return;
-    const reason =
-      error instanceof Error && error.name === 'TimeoutError'
-        ? '补录确认等待超时（服务繁忙时也可能发生）'
-        : error instanceof Error
-          ? error.message
-          : String(error);
+  const journalWarnings = new Map<string, { count: number; reportedAt: number }>();
+  const warnJournal = (kind: string, text: string) => {
     const now = Date.now();
-    if (journalWarning?.reason === reason) {
-      journalWarning.count++;
-      if (now - journalWarning.reportedAt < 30_000) return;
-      journalWarning.reportedAt = now;
-    } else journalWarning = { reason, count: 1, reportedAt: now };
-    console.error(
-      `[context-loom] 临时存档尚未补录，文件已保留：${reason}${journalWarning.count > 1 ? `（累计 ${journalWarning.count} 次）` : ''}`,
-    );
+    const state = journalWarnings.get(kind);
+    const count = state ? state.count + 1 : 1;
+    if (state && now - state.reportedAt < 30_000) {
+      state.count = count;
+      return;
+    }
+    journalWarnings.set(kind, { count, reportedAt: now });
+    console.error(`[context-loom] ${text}${count > 1 ? `（30 秒内累计 ${count} 次）` : ''}`);
+  };
+  const reasonOf = (error: unknown) => {
+    if (error instanceof Error && error.name === 'TimeoutError')
+      return '补录确认等待超时（服务繁忙时也可能发生）';
+    return error instanceof Error ? error.message : String(error);
+  };
+  const reportJournalError = (error: unknown) => {
+    const cancelled = (cause: unknown) =>
+      replayAbort.signal.aborted && cause instanceof Error && cause.name === 'AbortError';
+    // The replay pass reports one failure per operation, so the terminal hint stays truthful.
+    const failures = error instanceof PiJournalReplayError ? error.failures : [];
+    if (!failures.length) {
+      if (cancelled(error)) return;
+      const reason = reasonOf(error);
+      warnJournal(`pass|${reason}`, `临时存档尚未补录，文件已保留：${reason}`);
+      return;
+    }
+    for (const failure of failures) {
+      if (cancelled(failure.cause)) continue;
+      const reason = reasonOf(failure.cause);
+      const text =
+        failure.stage === 'cleanup'
+          ? `补录已确认，临时文件清理失败，将在下次扫描重试：${reason}`
+          : failure.stage === 'send'
+            ? `临时存档确认未取得，文件已保留：${reason}`
+            : failure.stage === 'directory'
+              ? `临时存档目录读取失败，文件已保留：${reason}`
+              : `临时存档读取失败，文件已保留：${reason}`;
+      warnJournal(`${failure.stage}|${reason}`, text);
+    }
+  };
+  const reportJournalWriteError = (error: unknown) => {
+    const reason = reasonOf(error);
+    warnJournal(`write|${reason}`, `临时存档写入失败：${reason}`);
   };
   const journal =
     options.journal === false
@@ -211,7 +242,7 @@ export function createPiProxyExtension(
       return;
     const id = attempt.id;
     journaled.delete(id);
-    await journal?.finish(id, message, { replay: false }).catch(reportJournalError);
+    await journal?.finish(id, message, { replay: false }).catch(reportJournalWriteError);
     replay();
   });
   for (const event of [
@@ -286,7 +317,7 @@ export function createPiProxyExtension(
         await journal.begin({ ...attempt, request: payload as Record<string, unknown> });
         journaled.add(attempt.id);
       } catch (error) {
-        reportJournalError(error);
+        reportJournalWriteError(error);
       }
     }
     if (!ready) return;

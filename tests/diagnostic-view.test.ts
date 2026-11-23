@@ -177,7 +177,12 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
     shortLine({ event: 'replay_pass_failed', reason: 'journal_read_failed' }),
     /补录存档读取失败/u,
   );
+  assert.match(
+    shortLine({ event: 'replay_pass_failed', reason: 'journal_cleanup_failed' }),
+    /补录已确认，临时文件清理失败/u,
+  );
   assert.match(shortLine({ event: 'replay_saved', status: 'error' }), /已补录错误记录/u);
+  assert.match(shortLine({ event: 'replay_saved', reason: 'interrupted' }), /已补录中断记录/u);
 });
 
 test('classifies sources from explicit fields and legacy event names', () => {

@@ -107,7 +107,7 @@ pnpm start
 - `--json` 每行一个原始事件，可与筛选组合；`--raw` 保持原来的原始字节跟踪，包括 `service.log`，且不能与筛选或 `--json` 同用。
 - 每次初始快照每个文件最多读取末尾 4 MiB，更早内容请用 `--raw` 或直接查看文件；重叠写入造成的残缺行会被跳过并在 stderr 说明。
 
-- `recording.jsonl` 记录请求入库、响应落盘、Pi 原始请求副本和服务端补录失败。可用响应头 `x-loom-record-id` 或网页请求 ID 查找代理记录，也可用 `piRequestId` 关联 Pi 补录。队列满、关闭和超时保留各自的原因，代理记录还附带队列计数和可用的系统或 SQLite 错误码。队列拒绝区分条数上限（`queue_max_items`）和字节上限（`queue_max_bytes`），两者同时超过时记为条数上限，`writeBytes` 是入库对象的 UTF-8 大小，与网络请求体无关。
+- `recording.jsonl` 记录请求入库、响应落盘、Pi 原始请求副本和服务端补录。补录成功写一条 `replay_saved`，`recordId` 指向实际入库的那条记录，`reason` 为完整、错误或中断终态；确认后临时文件清理失败写 `replay_pass_failed / journal_cleanup_failed`，存档目录或文件读取失败写 `journal_read_failed` 并保留文件，补录的存储写入失败在「补录」来源下记一条 `write_failed / storage_failed`。可用响应头 `x-loom-record-id` 或网页请求 ID 查找代理记录，也可用 `piRequestId` 关联 Pi 补录。队列满、关闭和超时保留各自的原因，代理记录还附带队列计数和可用的系统或 SQLite 错误码。队列拒绝区分条数上限（`queue_max_items`）和字节上限（`queue_max_bytes`），两者同时超过时记为条数上限，`writeBytes` 是入库对象的 UTF-8 大小，与网络请求体无关。
 - `startup.jsonl` 由尝试拉起 Loom 的进程写入。端口冲突、启动配置错误、目录被占用、子进程退出或等待就绪超时均可按阶段排查。若子进程已启动，可根据记录中的 `outputOffset` 在 `service.log` 里查看本次输出。数据目录不可写时，启动诊断备用路径为 `~/.context-loom-startup.jsonl`。记录只保留固定白名单字段，按事件决定可写哪些：`time`、`pid`、`event`、`version`、`source`、`level` 由写入器生成，其余字段逐项校验（原因码、阶段、UUID、数字范围）。
 - JSONL 日志异步批量追加，每个文件写到约 2 MiB 时轮换，保留一份 `.1`。积压超过上限时优先保证转发，恢复写入时用 `log_dropped` 报告丢弃条数。JSONL 只记录诊断元数据，不保存请求或响应正文、认证头、完整上游地址、原始异常消息或堆栈。`service.log` 仍是子进程的原始输出。
 

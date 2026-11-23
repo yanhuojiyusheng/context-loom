@@ -3,6 +3,7 @@ import type {
   CheckpointState,
   Completion,
   CreateRecord,
+  PiReplayOutcome,
   QueuedRecordWrite,
   Storage,
   StorageMaintenance,
@@ -193,6 +194,13 @@ export class AsyncStorage {
     // Identity-only ACKs inspect committed metadata and must not wait behind request writes.
     if (args[0].request === undefined) return this.read('replayPiRequest', args);
     return this.call('replayPiRequest', args, 'background');
+  }
+  replayPiRequestOutcome(
+    ...args: Parameters<Storage['replayPiRequestOutcome']>
+  ): Promise<PiReplayOutcome> {
+    // Same priority split: a metadata probe is cheap, a full archive replay is background work.
+    if (args[0].request === undefined) return this.read('replayPiRequestOutcome', args);
+    return this.call('replayPiRequestOutcome', args, 'background');
   }
   putPiPayload(key: string, body: string, at: number): Promise<void> {
     return this.call('putPiPayload', [key, body, at], 'payload', 30_000);

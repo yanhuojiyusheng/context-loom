@@ -18,7 +18,7 @@ import {
   isDetailCancelled,
   type PiDetailResult,
 } from './detail-service.ts';
-import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import { DiagnosticLog } from './diagnostic-log.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import {
   piContextRequest,
@@ -31,6 +31,7 @@ import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-histor
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
 import {
+  PiJournalReplayError,
   type PiReplayRecord,
   PiRequestJournal,
   piRequestJournalMaxBytes,
@@ -47,7 +48,7 @@ import {
 import { decodeResponse, object, requestContext, restoreReasoning } from './protocol.ts';
 import { projectRoot } from './service.ts';
 import { firstUserTitle } from './session-title.ts';
-import type { HomeSessionSort, HomeSortDirection, PiEntryRow } from './storage.ts';
+import type { HomeSessionSort, HomeSortDirection, PiEntryRow, PiReplayOutcome } from './storage.ts';
 import {
   isPiEntryBodyMissingError,
   isPiRevisionMismatch,
@@ -326,17 +327,28 @@ export function createLoomServer({
   const log = new DiagnosticLog(join(dataDir, 'recording.jsonl'));
   const details = new DetailService();
   const replayRecord = async (record: PiReplayRecord) => {
+    let outcome: PiReplayOutcome;
     try {
-      return await storage.replayPiRequest(record);
+      outcome = await storage.replayPiRequestOutcome(record);
     } catch (error) {
-      log.write('write_failed', {
+      log.writeDiagnostic({
+        event: 'write_failed',
         stage: 'replay',
-        reason: 'failed',
+        reason: 'storage_failed',
         piRequestId: record.id,
-        error: diagnosticError(error),
+        error,
       });
       throw error;
     }
+    // Only a row this call actually wrote is a save; existing captures and tombstones stay silent.
+    if (outcome.kind === 'saved')
+      log.writeDiagnostic({
+        event: 'replay_saved',
+        reason: outcome.status,
+        recordId: outcome.recordId,
+        piRequestId: record.id,
+      });
+    return outcome.kind !== 'pending';
   };
   const offlineJournal = new PiRequestJournal(join(dataDir, 'pi-pending'), replayRecord);
   let offlinePending: Promise<void> | undefined;
@@ -350,7 +362,21 @@ export function createLoomServer({
         } catch {
           return;
         }
-        log.write('replay_pass_failed', { error: diagnosticError(error) });
+        // Storage failures are logged by replayRecord. Report what the pass itself hit.
+        const failures =
+          error instanceof PiJournalReplayError
+            ? error.failures.filter((failure) => failure.stage !== 'send')
+            : [];
+        for (const failure of failures)
+          log.writeDiagnostic({
+            event: 'replay_pass_failed',
+            stage: failure.stage,
+            reason: failure.stage === 'cleanup' ? 'journal_cleanup_failed' : 'journal_read_failed',
+            ...(failure.piRequestId ? { piRequestId: failure.piRequestId } : {}),
+            error: failure.cause,
+          });
+        if (!(error instanceof PiJournalReplayError))
+          log.writeDiagnostic({ event: 'replay_pass_failed', reason: 'replay_pass_error', error });
         warn(`Pi 临时存档补录失败，文件已保留：${errorReason(error)}`);
       })
       .finally(() => {

@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import type { RequestBody } from './storage.ts';
 
 export const piRequestJournalMaxBytes = 512 * 1024 * 1024;
+/** Per pass: at most 16 files touched, and at most 8 of them cleanup retries. */
+const passLimit = 16;
+const cleanupRetryLimit = 8;
+const cleanupLimit = 16;
 
 export type PiReplayRecord = {
   id: string;
@@ -43,6 +47,28 @@ function ownerAlive(owner: { pid?: number; start?: string }): boolean {
   return !now || !owner.start || now === owner.start;
 }
 
+/** Which step of a replay pass failed, so the caller can log the real operation. */
+export type PiJournalStage = 'directory' | 'read' | 'send' | 'cleanup';
+
+/** One failure inside a replay pass; `piRequestId` is only set when it was verified. */
+export type PiJournalFailure = { stage: PiJournalStage; piRequestId?: string; cause: unknown };
+
+/**
+ * A failed replay pass. It keeps the original error (Pi still shows that message) and records the
+ * first failure of every stage, so one unreadable archive cannot hide a storage or cleanup error.
+ */
+export class PiJournalReplayError extends Error {
+  readonly stage: PiJournalStage;
+  readonly failures: readonly PiJournalFailure[];
+  constructor(failures: readonly PiJournalFailure[]) {
+    const cause = failures[0]?.cause;
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'PiJournalReplayError';
+    this.stage = failures[0]?.stage ?? 'read';
+    this.failures = failures;
+  }
+}
+
 /** Short-lived disk journal: request bytes once, a separate small terminal reply, delete on ACK. */
 export class PiRequestJournal {
   private readonly directory: string;
@@ -53,6 +79,8 @@ export class PiRequestJournal {
   >();
   private running: Promise<void> | undefined;
   private stopped = false;
+  // IDs whose files are already acknowledged but not yet gone; retried before any new send.
+  private readonly cleanup = new Set<string>();
   constructor(directory: string, send: (record: PiReplayRecord) => Promise<boolean>) {
     this.directory = directory;
     this.send = send;
@@ -170,16 +198,41 @@ export class PiRequestJournal {
       files = await readdir(this.directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw error;
+      throw new PiJournalReplayError([{ stage: 'directory', cause: error }]);
     }
-    let failure: unknown;
+    const failures = new Map<PiJournalStage, PiJournalFailure>();
+    const fail = (stage: PiJournalStage, error: unknown, piRequestId: string) => {
+      if (stage !== 'send' && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      if (!failures.has(stage)) failures.set(stage, { stage, piRequestId, cause: error });
+    };
+    // Remove files for IDs that already persisted. No request read and no second upload.
     let processed = 0;
+    let retried = 0;
+    for (const id of [...this.cleanup]) {
+      if (this.stopped || processed >= passLimit || retried >= cleanupRetryLimit) break;
+      processed++;
+      retried++;
+      try {
+        await this.removeFiles(id);
+        this.cleanup.delete(id);
+        this.metadata.delete(id);
+      } catch (error) {
+        // Keep the ACK: move the ID to the tail so other entries still get a turn.
+        this.cleanup.delete(id);
+        this.cleanup.add(id);
+        fail('cleanup', error, id);
+      }
+    }
     const names = new Set(files);
     for (const name of files) {
-      if (this.stopped || processed >= 16) break;
+      if (this.stopped || processed >= passLimit) break;
       if (!name.endsWith('.request.json')) continue;
       const id = name.slice(0, -'.request.json'.length);
       if (!validPiRequestId(id)) continue;
+      if (this.cleanup.has(id)) continue;
+      // A full cleanup set means every confirmation slot is taken; keep files for the next round.
+      if (this.cleanup.size >= cleanupLimit) break;
+      let stage: PiJournalStage = 'read';
       try {
         const hasResponse = names.has(`${id}.response.json`);
         let record: Record<string, unknown> | undefined;
@@ -193,26 +246,36 @@ export class PiRequestJournal {
             continue;
         }
         processed++;
+        stage = 'send';
         // Normal successful captures need just a tiny ACK probe, not another context transfer.
         let persisted = await this.send(metadata);
         if (!persisted) {
+          stage = 'read';
           record ??= await this.read(name);
           const { owner: _owner, ...request } = record;
           const assistant = hasResponse ? await this.read(`${id}.response.json`) : undefined;
+          stage = 'send';
           persisted = await this.send({
             ...request,
             ...(assistant ? { assistant } : {}),
           } as PiReplayRecord);
         }
         if (persisted) {
-          await rm(join(this.directory, `${id}.response.json`), { force: true });
-          await rm(join(this.directory, name), { force: true });
+          this.cleanup.add(id);
+          stage = 'cleanup';
+          await this.removeFiles(id);
+          this.cleanup.delete(id);
           this.metadata.delete(id);
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failure ??= error;
+        // A stored ACK stays authoritative even when only the request file resisted deletion.
+        fail(stage, error, id);
       }
     }
-    if (failure) throw failure;
+    if (failures.size) throw new PiJournalReplayError([...failures.values()]);
+  }
+  private async removeFiles(id: string): Promise<void> {
+    await rm(join(this.directory, `${id}.response.json`), { force: true });
+    await rm(join(this.directory, `${id}.request.json`), { force: true });
   }
 }

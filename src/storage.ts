@@ -76,6 +76,12 @@ export type Completion = {
   error?: string | null;
   summary?: Record<string, unknown>;
 };
+/** What an offline Pi replay actually did. `recordId` is always the row that holds the reply. */
+export type PiReplayOutcome =
+  | { kind: 'pending' }
+  | { kind: 'suppressed' }
+  | { kind: 'existing'; recordId: string; complete: boolean }
+  | { kind: 'saved'; recordId: string; status: 'complete' | 'error' | 'interrupted' };
 export type PiSource = {
   id: string;
   sessionId: string;
@@ -657,34 +663,48 @@ export class Storage {
 
   /** Idempotent offline recovery. ACK only committed rows, never overwrite a wire capture. */
   replayPiRequest(input: PiReplayRecord): boolean {
+    return this.replayPiRequestOutcome(input).kind !== 'pending';
+  }
+
+  /**
+   * Same recovery as `replayPiRequest`, but reports what was found or written so the caller can
+   * log the real outcome instead of inferring it from `persisted: true`.
+   */
+  replayPiRequestOutcome(input: PiReplayRecord): PiReplayOutcome {
     if (!validPiRequestId(input.id) || typeof input.sessionId !== 'string' || !input.sessionId)
       throw new Error('Invalid Pi replay identity');
     // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
-    if (this.requestDeleted(input.id)) return true;
+    if (this.requestDeleted(input.id)) return { kind: 'suppressed' };
     const row = this.db
       .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
       .get(input.id);
-    if (row && row.session_id !== input.sessionId) return false;
-    if (
-      typeof input.responseId === 'string' &&
-      this.db
-        .prepare(`SELECT 1 FROM records
+    if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
+    if (typeof input.responseId === 'string') {
+      const confirmed = this.db
+        .prepare(`SELECT id FROM records
       WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
       AND json_extract(summary,'$.responseId')=? AND status='complete'
       AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL`)
-        .get(input.sessionId, input.id, input.responseId)
-    )
-      return true;
+        .get(input.sessionId, input.id, input.responseId);
+      // Report the row that actually holds the reply, not the Pi correlation ID.
+      if (confirmed) return { kind: 'existing', recordId: String(confirmed.id), complete: true };
+    }
     const owned = row && object(JSON.parse(String(row.summary))).source === 'pi-offline';
-    if (row && row.status !== 'in_progress' && row.response !== null) return true;
+    if (row && row.status !== 'in_progress' && row.response !== null)
+      return {
+        kind: 'existing',
+        recordId: input.id,
+        complete: row.status === 'complete',
+      };
     if (
       !input.request ||
       !Array.isArray(requestContext(input.request).messages) ||
       typeof input.createdAt !== 'string' ||
       !Number.isFinite(Date.parse(input.createdAt))
     )
-      return false;
-    if (row && !owned && !(row.status === 'interrupted' && row.response === null)) return false;
+      return { kind: 'pending' };
+    if (row && !owned && !(row.status === 'interrupted' && row.response === null))
+      return { kind: 'pending' };
     const assistant = input.assistant;
     const model = assistant?.responseModel ?? assistant?.model ?? null;
     const usage = recordedUsage(assistant?.usage);
@@ -703,21 +723,26 @@ export class Storage {
     };
     const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
     const captures = this.db
-      .prepare(`SELECT response,json_extract(summary,'$.responseId') AS reply_id FROM records
+      .prepare(`SELECT id,status,response,json_extract(summary,'$.complete') AS complete,
+        json_extract(summary,'$.responseId') AS reply_id FROM records
         WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
         AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND status<>'in_progress'`)
       .all(input.sessionId, input.id);
-    if (
-      captures.some((capture) =>
-        this.matchesPiReply(
-          capture,
-          responseId,
-          response,
-          responseId === null || capture.reply_id == null,
-        ),
-      )
-    )
-      return true;
+    const matching = captures.find((capture) =>
+      this.matchesPiReply(
+        capture,
+        responseId,
+        response,
+        responseId === null || capture.reply_id == null,
+      ),
+    );
+    if (matching)
+      return {
+        kind: 'existing',
+        recordId: String(matching.id),
+        complete:
+          matching.status === 'complete' && matching.complete !== 0 && matching.response !== null,
+      };
     if (!row)
       this.create({
         id: input.id,
@@ -760,7 +785,11 @@ export class Storage {
         piOffline: true,
       },
     });
-    return true;
+    // Confirm the row and its terminal state in this same call: `saved` must name real data.
+    const written = this.db.prepare('SELECT status,response FROM records WHERE id=?').get(input.id);
+    if (!written || written.response === null)
+      throw new Error('Pi replay finished without a stored reply');
+    return { kind: 'saved', recordId: input.id, status };
   }
 
   private matchesPiReply(
