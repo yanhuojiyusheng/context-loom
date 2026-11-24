@@ -2327,7 +2327,11 @@ export class Storage {
         )
         .all(sourceId, fromGeneration, expectedOffset, limit + 1);
       let count = Math.min(limit, rows.length);
-      while (count > 1 && Number(rows[count]?.offset ?? end) - expectedOffset > 1024 * 1024)
+      while (
+        count > 1 &&
+        count < rows.length &&
+        Number(rows[count]?.offset) - expectedOffset > 1024 * 1024
+      )
         count--;
       const offset = Number(rows[count]?.offset ?? end);
       this.db
@@ -2519,6 +2523,21 @@ export class Storage {
     });
   }
 
+  /** Retain frozen costs for equal entries in every surviving generation. */
+  private releasePiGenerationCosts(sourceId: string, generation: number, rowIds?: string): void {
+    const batch = rowIds === undefined ? '' : 'AND rowid IN (SELECT value FROM json_each(?))';
+    this.db
+      .prepare(`DELETE FROM pi_costs AS c WHERE c.source_id = ?
+        AND (c.entry_id, c.content_hash) IN (
+          SELECT id, hash FROM pi_entries WHERE source_id = ? AND generation = ? ${batch}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pi_entries e WHERE e.source_id = c.source_id AND e.id = c.entry_id
+            AND e.hash = c.content_hash AND e.generation <> ?
+        )`)
+      .run(sourceId, sourceId, generation, ...(rowIds === undefined ? [] : [rowIds]), generation);
+  }
+
   /** Remove one bounded batch from an obsolete generation after a successful activation. */
   prunePiGenerations(sourceId: string, limit: number): boolean {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid pi prune limit');
@@ -2543,9 +2562,11 @@ export class Storage {
         ON e.source_id=b.source_id AND e.generation=b.generation AND e.id=b.id
         WHERE e.source_id=? AND e.generation=? LIMIT ?`)
         .all(sourceId, generation, limit);
+      const rowIds = JSON.stringify(bodyIds.map((row) => Number(row.row_id)));
+      this.releasePiGenerationCosts(sourceId, generation, rowIds);
       this.db
         .prepare('DELETE FROM pi_entries WHERE rowid IN (SELECT value FROM json_each(?))')
-        .run(JSON.stringify(bodyIds.map((row) => Number(row.row_id))));
+        .run(rowIds);
       this.content.release(bodyIds.map((row) => Number(row.body)));
       this.db
         .prepare(`DELETE FROM pi_generations WHERE source_id = ? AND generation = ?
@@ -2565,6 +2586,7 @@ export class Storage {
       const bodyIds = this.db
         .prepare('SELECT body FROM pi_entry_bodies WHERE source_id=? AND generation=?')
         .all(sourceId, generation);
+      this.releasePiGenerationCosts(sourceId, generation);
       this.db
         .prepare('DELETE FROM pi_generations WHERE source_id = ? AND generation = ?')
         .run(sourceId, generation);

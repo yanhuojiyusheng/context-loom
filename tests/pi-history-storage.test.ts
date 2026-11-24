@@ -128,7 +128,7 @@ test('copying a verified generation is bounded, durable, and keeps the active vi
     assert.equal(await storage.getPiProgress(source.id, next), 30);
     assert.deepEqual(await storage.getPiCheckpoint(source.id, next), { hash: 'target' });
     assert.equal(
-      await storage.copyPiGenerationBatch(source.id, 0, next, 30, 64, { hash: 'target' }),
+      await storage.copyPiGenerationBatch(source.id, 0, next, 30, 1, { hash: 'target' }),
       2000010,
     );
     assert.equal(
@@ -142,6 +142,89 @@ test('copying a verified generation is bounded, durable, and keeps the active vi
     );
   } finally {
     await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('copying the final batch uses the committed end even across a large offset span', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const entries = Array.from({ length: 20 }, (_, index) =>
+      entry(`entry-${index}`, index * 200_000),
+    );
+    storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 4_000_000,
+      entries,
+      checkpoint: { hash: 'original' },
+    });
+    const next = storage.beginPiGeneration(source.id);
+    assert.equal(
+      storage.copyPiGenerationBatch(source.id, 0, next, 0, 256, { hash: 'copied' }),
+      4_000_000,
+    );
+    storage.activatePiGeneration(source.id, next);
+    assert.deepEqual(
+      storage.listPiEntries(source.id).map((item) => item.id),
+      entries.map((item) => item.id),
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('pruning and discarding remove only costs with no surviving generation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-cost-prune-'));
+  const path = join(dir, 'db.sqlite');
+  const storage = new Storage(path);
+  try {
+    storage.putPiSource(source);
+    const priced = (id: string, offset: number, input: number) => ({
+      ...entry(id, offset),
+      timestamp: '2026-11-01T01:00:00Z',
+      raw: {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          model: 'group/sol',
+          responseModel: 'codex/gpt-6.1-terra',
+          usage: { input, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      },
+    });
+    const commit = (generation: number, entries: ReturnType<typeof priced>[]) =>
+      storage.commitPiBatch({
+        sourceId: source.id,
+        generation,
+        expectedOffset: 0,
+        offset: entries.length,
+        entries,
+        checkpoint: { hash: `generation-${generation}` },
+      });
+    commit(0, [priced('same', 0, 100), priced('changed', 1, 200), priced('old', 2, 300)]);
+    const active = storage.beginPiGeneration(source.id);
+    commit(active, [priced('same', 0, 100), priced('changed', 1, 400)]);
+    storage.activatePiGeneration(source.id, active);
+    const staged = storage.beginPiGeneration(source.id);
+    commit(staged, [priced('old', 0, 300), priced('staged', 1, 500)]);
+    using db = new DatabaseSync(path, { readOnly: true });
+    const costs = () =>
+      db
+        .prepare('SELECT entry_id FROM pi_costs ORDER BY entry_id')
+        .all()
+        .map((row) => row.entry_id);
+    assert.deepEqual(costs(), ['changed', 'changed', 'old', 'same', 'staged']);
+    for (let index = 0; index < 3; index++)
+      assert.equal(storage.prunePiGenerations(source.id, 1), true);
+    assert.deepEqual(costs(), ['changed', 'old', 'same', 'staged']);
+    storage.discardPiGeneration(source.id, staged);
+    assert.deepEqual(costs(), ['changed', 'same']);
+    assert.ok(storage.listPiEntries(source.id).every((item) => item.cost));
+  } finally {
+    storage.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
