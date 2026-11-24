@@ -526,14 +526,25 @@ async function seedOffline(dataDir: string): Promise<void> {
   storage.close();
 }
 
-test('prune requires confirmation and a single selection rule', async () => {
+test('prune previews the deletion count without rewriting the database and rejects invalid dates', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-prune-'));
   const port = await freePort();
   try {
     await seedOffline(dir);
-    const noConfirm = await run(port, dir, 'prune', '--keep', '1');
-    assert.equal(noConfirm.code, 1);
-    assert.match(noConfirm.output, /--confirm/);
+    const path = join(dir, 'loom.sqlite');
+    const before = await readFile(path);
+    const preview = await run(port, dir, 'prune', '--keep', '1');
+    assert.equal(preview.code, 0);
+    assert.match(preview.output, /would delete 1 record\(s\).*1 in-progress retained.*--confirm/i);
+    const datePreview = await run(port, dir, 'prune', '--before', '2026-01-02');
+    assert.equal(datePreview.code, 0);
+    assert.match(datePreview.output, /would delete 1 record\(s\)/i);
+    for (const date of ['2024', '2023-02-29', '2024-02-31', '2024-02-29T24:00:00Z']) {
+      const invalid = await run(port, dir, 'prune', '--before', date, '--confirm');
+      assert.equal(invalid.code, 1);
+      assert.match(invalid.output, /invalid date/i);
+    }
+    assert.deepEqual(await readFile(path), before);
     const both = await run(
       port,
       dir,
@@ -550,6 +561,9 @@ test('prune requires confirmation and a single selection rule', async () => {
     assert.equal(storage.list().length, 3);
     assert.equal(storage.listPiSources().length, 1);
     storage.close();
+    const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
+    assert.equal(pruned.code, 0);
+    assert.match(pruned.output, /deleted 1 record\(s\).*1 in-progress retained/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

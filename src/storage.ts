@@ -215,6 +215,28 @@ type RecordBodies = {
   response: number | null;
   raw_response: number | null;
 };
+type PrunePolicy = { before?: string; keepLatest?: number };
+type PruneResult = { deleted: number; retainedInProgress: number };
+
+function pruneSelection(policy: PrunePolicy): { sql: string; value: string | number } {
+  const { before, keepLatest } = policy;
+  if ((before === undefined) === (keepLatest === undefined))
+    throw new Error('Prune needs exactly one of before or keepLatest');
+  const finished = "SELECT id FROM records WHERE status <> 'in_progress'";
+  if (before !== undefined) return { sql: `${finished} AND created_at < ?`, value: before };
+  if (keepLatest === undefined || !Number.isSafeInteger(keepLatest) || keepLatest < 0)
+    throw new Error('Invalid keepLatest');
+  return {
+    sql: `${finished} AND id NOT IN (${finished} ORDER BY created_at DESC, id DESC LIMIT ?)`,
+    value: keepLatest,
+  };
+}
+
+function countUnfinished(db: DatabaseSync): number {
+  const row = db.prepare("SELECT count(*) AS n FROM records WHERE status = 'in_progress'").get();
+  return Number(row?.n ?? 0);
+}
+
 export class Storage {
   private unitLookup: StatementSync | undefined;
   private unitInsert: StatementSync | undefined;
@@ -1350,38 +1372,25 @@ export class Storage {
     return this.transaction(() => this.deleteRecordIds([id]) > 0);
   }
 
-  /**
-   * Delete finished records only. In-progress records stay so a running response can still be
-   * written, and pi tables are never touched. Cost caches keyed on records are invalidated.
-   */
-  pruneRecords(policy: { before?: string; keepLatest?: number }): {
-    deleted: number;
-    retainedInProgress: number;
-  } {
-    const hasBefore = policy.before !== undefined;
-    const hasKeep = policy.keepLatest !== undefined;
-    if (hasBefore === hasKeep) throw new Error('Prune needs exactly one of before or keepLatest');
-    if (hasKeep) {
-      const keep = policy.keepLatest;
-      if (typeof keep !== 'number' || !Number.isSafeInteger(keep) || keep < 0)
-        throw new Error('Invalid keepLatest');
-    }
+  /** Count the same selection as pruneRecords without opening a writable database. */
+  static previewPrune(path: string, policy: PrunePolicy): PruneResult {
+    using db = new DatabaseSync(path, { readOnly: true });
+    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+    if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
+    if (version !== storageSchemaVersion) throw legacySchemaError(version);
+    db.exec('BEGIN');
+    const { sql, value } = pruneSelection(policy);
+    const row = db.prepare(`SELECT count(*) AS n FROM (${sql})`).get(value);
+    return { deleted: Number(row?.n ?? 0), retainedInProgress: countUnfinished(db) };
+  }
+
+  /** Delete only finished records and invalidate the affected cost snapshots. */
+  pruneRecords(policy: PrunePolicy): PruneResult {
+    const { sql, value } = pruneSelection(policy);
     return this.transaction(() => {
-      const rows = hasBefore
-        ? this.db
-            .prepare("SELECT id FROM records WHERE status <> 'in_progress' AND created_at < ?")
-            .all(String(policy.before))
-        : this.db
-            .prepare(`SELECT id FROM records WHERE status <> 'in_progress' AND id NOT IN (
-              SELECT id FROM records WHERE status <> 'in_progress'
-              ORDER BY created_at DESC, id DESC LIMIT ?
-            )`)
-            .all(Number(policy.keepLatest));
+      const rows = this.db.prepare(sql).all(value);
       const deleted = this.deleteRecordIds(rows.map((row) => String(row.id)));
-      const retained = this.db
-        .prepare("SELECT count(*) AS n FROM records WHERE status = 'in_progress'")
-        .get();
-      return { deleted, retainedInProgress: Number(retained?.n ?? 0) };
+      return { deleted, retainedInProgress: countUnfinished(this.db) };
     });
   }
 

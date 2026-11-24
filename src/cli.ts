@@ -43,8 +43,8 @@ Usage:
   loom storage recover                 Finish an interrupted, verified migration offline
   loom storage rollback [--confirm]     Roll back offline only while database contents are unchanged
   loom backup <file>   Copy the record database to a new file (service must be stopped)
-  loom prune --before <date> --confirm   Delete finished records older than an ISO date
-  loom prune --keep <n> --confirm        Keep only the newest n finished records`;
+  loom prune --before <date> [--confirm] Preview or delete finished records older than an ISO date
+  loom prune --keep <n> [--confirm]      Preview or keep only the newest n finished records`;
 
 function portOf(options: ServiceOptions): string {
   return new URL(options.baseUrl).port || '80';
@@ -91,26 +91,31 @@ function noArgs(command: string, args: string[]): void {
  * The record database is owned by the running service; offline commands refuse to touch it
  * while that process is alive, then hold the same directory lock the service uses.
  */
-async function withOfflineStorage<T>(
+async function withOfflineDatabase<T>(
   options: ServiceOptions,
-  run: (storage: Storage) => T,
+  run: (path: string) => T,
 ): Promise<T> {
   const running = await findService(options.baseUrl);
   if (running) throw new Error(`Service is running (pid ${running.pid}); run "loom stop" first.`);
   const database = join(options.dataDir, 'loom.sqlite');
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
   const release = lockDataDirectory(options.dataDir);
-  let storage: Storage | undefined;
   try {
-    storage = new Storage(database);
-    return run(storage);
+    return run(database);
   } finally {
-    try {
-      storage?.close();
-    } finally {
-      release();
-    }
+    release();
   }
+}
+
+function withOfflineStorage<T>(options: ServiceOptions, run: (storage: Storage) => T): Promise<T> {
+  return withOfflineDatabase(options, (path) => {
+    const storage = new Storage(path);
+    try {
+      return run(storage);
+    } finally {
+      storage.close();
+    }
+  });
 }
 
 async function backupCommand(options: ServiceOptions, args: string[]): Promise<void> {
@@ -153,9 +158,13 @@ async function pruneCommand(options: ServiceOptions, args: string[]): Promise<vo
     const value = args[++index];
     if (!value) throw new Error(`Missing value for ${argument}`);
     if (argument === '--before') {
-      const time = Date.parse(value);
-      if (!Number.isFinite(time)) throw new Error(`Invalid date: ${value}`);
-      before = new Date(time).toISOString();
+      const iso = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z)?$/u.exec(value);
+      if (!iso) throw new Error(`Invalid date: ${value}`);
+      const canonical = `${iso[1]}T${iso[2] ?? '00:00:00'}.${(iso[3] ?? '').padEnd(3, '0')}Z`;
+      const date = new Date(canonical);
+      if (!Number.isFinite(date.getTime()) || date.toISOString() !== canonical)
+        throw new Error(`Invalid date: ${value}`);
+      before = canonical;
     } else {
       if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
         throw new Error(`Invalid count: ${value}`);
@@ -164,16 +173,18 @@ async function pruneCommand(options: ServiceOptions, args: string[]): Promise<vo
   }
   if ((before === undefined) === (keepLatest === undefined))
     throw new Error('Use exactly one of --before <date> or --keep <n>');
-  if (!confirm) throw new Error('Prune deletes records permanently; pass --confirm to proceed');
-  await withOfflineStorage(options, (storage) => {
-    const result = storage.pruneRecords({
-      ...(before === undefined ? {} : { before }),
-      ...(keepLatest === undefined ? {} : { keepLatest }),
-    });
-    console.log(
-      `prune: deleted ${result.deleted} record(s) · ${result.retainedInProgress} in-progress retained · pi history untouched`,
-    );
-  });
+  const policy = {
+    ...(before === undefined ? {} : { before }),
+    ...(keepLatest === undefined ? {} : { keepLatest }),
+  };
+  const result = confirm
+    ? await withOfflineStorage(options, (storage) => storage.pruneRecords(policy))
+    : await withOfflineDatabase(options, (path) => Storage.previewPrune(path, policy));
+  const action = confirm ? 'deleted' : 'would delete';
+  const note = confirm ? '' : ' · pass --confirm to delete';
+  console.log(
+    `prune: ${action} ${result.deleted} record(s) · ${result.retainedInProgress} in-progress retained · pi history untouched${note}`,
+  );
 }
 
 async function storageCommand(options: ServiceOptions, args: string[]): Promise<void> {
