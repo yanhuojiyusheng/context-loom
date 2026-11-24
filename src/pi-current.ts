@@ -204,7 +204,7 @@ export class PiCurrentBroker {
       0,
     );
     for (const item of [...this.clients.values()].sort((a, b) => a.seen - b.seen)) {
-      if (total <= piCurrentMaxBytes) break;
+      if (total <= this.maxBytes) break;
       if (item === client) continue;
       total -= item.result?.bytes ?? 0;
       delete item.result;

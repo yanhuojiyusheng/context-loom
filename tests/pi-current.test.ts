@@ -81,6 +81,23 @@ test('multiple live Pi instances require a choice, and late or foreign replies a
   assert.equal(broker.view('another').state, 'offline');
 });
 
+test('eviction uses the configured aggregate snapshot budget', () => {
+  let now = 0;
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+  const broker = new PiCurrentBroker({ maxBytes: bytes * 2, now: () => now });
+  for (const sessionId of ['first', 'second', 'third']) {
+    now++;
+    const client = { ...hello, sessionId, instanceId: sessionId };
+    broker.view(sessionId);
+    const { requestId } = broker.poll(client);
+    assert.ok(requestId);
+    broker.publish({ ...client, requestId, snapshot });
+  }
+  assert.equal(broker.view('first').snapshot, undefined);
+  assert.deepEqual(broker.view('second').snapshot, snapshot);
+  assert.deepEqual(broker.view('third').snapshot, snapshot);
+});
+
 test('unsupported clients, size limits and explicit refresh have truthful states', () => {
   const broker = new PiCurrentBroker({ maxBytes: 1024 });
   broker.poll({ ...hello, supported: false });
