@@ -173,6 +173,7 @@ async function page(
   animationFrames?: (() => void)[],
   costResponse?: Promise<Response>,
   initialCurrent?: Record<string, unknown>,
+  deadlines?: AbortController[],
 ) {
   const elements = new Map<string, Element>();
   const el = (id: string) => {
@@ -261,7 +262,7 @@ async function page(
     createElement: (tag: string) => Object.assign(new Element(), { tagName: tag }),
     createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
   };
-  runInNewContext(source, {
+  const sandbox = {
     location: {
       search,
       get href() {
@@ -304,6 +305,16 @@ async function page(
       },
     }),
     AbortController,
+    AbortSignal: deadlines
+      ? {
+          any: AbortSignal.any,
+          timeout: () => {
+            const controller = new AbortController();
+            deadlines.push(controller);
+            return controller.signal;
+          },
+        }
+      : AbortSignal,
     TextDecoder,
     clearTimeout: () => {},
     setTimeout: (callback: () => void) => {
@@ -318,12 +329,18 @@ async function page(
       options?: { method?: string; body?: string; signal?: AbortSignal },
     ) => {
       const method = options?.method ?? 'GET';
-      calls.push({ path, method, ...(options?.body === undefined ? {} : { body: options.body }) });
+      calls.push({
+        path,
+        method,
+        ...(options?.body === undefined ? {} : { body: options.body }),
+      });
       if (options?.signal) signals.set(path, options.signal);
       if (Object.hasOwn(initialResponses, path)) {
-        const value = await initialResponses[path];
+        const override = initialResponses[path];
+        const value = await (typeof override === 'function' ? override(options?.signal) : override);
         return value instanceof Response ? value : Response.json(value);
       }
+      if (path === '/api/home/overview') return new Response(null, { status: 404 });
       if (path === '/api/cost-totals') return costResponse ?? Response.json(costTotals);
       if (path === '/api/requests' || path.startsWith('/api/requests?session='))
         return Response.json(
@@ -504,9 +521,21 @@ async function page(
       }
       throw new Error(`Unexpected fake API call: ${method} ${path}`);
     },
-  });
+  };
+  const application = runInNewContext(
+    `${source}\n({ refresh, getPiDetail,
+      historySize: () => piDetailCache.size, historyRequests: () => pendingPiDetails.size +
+        (typeof piDetailRequestSeq === 'undefined' ? 0 : piDetailRequestSeq.size) })`,
+    sandbox,
+  ) as {
+    refresh(): Promise<void>;
+    getPiDetail(path: string, revision: string): Promise<unknown>;
+    historySize(): number;
+    historyRequests(): number;
+  };
   await tick();
   return {
+    ...application,
     el,
     elements,
     calls,
@@ -971,6 +1000,194 @@ test('session selects the first bounded page before filling metadata and polls b
   assert.ok(app.calls.some((call) => call.path === `${rest}&since=r1`));
   assert.equal(app.calls.filter((call) => call.path === rest).length, 1);
 });
+
+test('timed-out list bodies and status requests release polling and recover the connection', async () => {
+  const deadlines: AbortController[] = [];
+  const pending = (signal?: AbortSignal) =>
+    new Promise<never>((_resolve, reject) =>
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+    );
+  const list = '/api/requests?session=session&view=page&limit=100';
+  const hangingBody = new Response('[]');
+  const overrides: Record<string, unknown> = {
+    [list]: (signal?: AbortSignal) => {
+      hangingBody.json = () =>
+        pending(signal).catch(() => {
+          throw new DOMException('response body aborted', 'AbortError');
+        });
+      return hangingBody;
+    },
+    '/api/status': pending,
+  };
+  const app = await page(
+    '?session=session',
+    [],
+    undefined,
+    [],
+    overrides,
+    undefined,
+    undefined,
+    undefined,
+    deadlines,
+  );
+  for (const controller of deadlines)
+    controller.abort(new DOMException('fixture deadline', 'TimeoutError'));
+  await tick();
+  assert.match(app.el('connection').text(), /连接或读取失败/);
+  assert.match(app.el('warning').text(), /读取超时/);
+  overrides[list] = [request];
+  overrides['/api/status'] = { warnings: [] };
+  await app.poll();
+  assert.match(app.el('connection').text(), /本地已连接/);
+  assert.doesNotMatch(app.el('warning').text(), /读取超时/);
+  assert.match(app.el('content').text(), /代理请求/);
+});
+
+test('late list refreshes and metadata cannot overwrite a newer accepted list', async () => {
+  const oldRefresh = Promise.withResolvers<Response>();
+  const oldMetadata = Promise.withResolvers<Response>();
+  const first = '/api/requests?session=session&view=page&limit=100';
+  const rest = '/api/requests?session=session&view=page&limit=0';
+  const overrides: Record<string, unknown> = {
+    [first]: { records: [request], revision: 'r1', limited: true },
+    [rest]: oldMetadata.promise,
+  };
+  const app = await page('?session=session', [], undefined, [], overrides);
+  overrides[first] = oldRefresh.promise;
+  const earlier = app.refresh();
+  const fresh = { ...request, id: 'request-2' };
+  overrides[first] = { records: [fresh], revision: 'r2', limited: false };
+  await app.refresh();
+  await tick();
+  oldMetadata.resolve(Response.json({ records: [request], revision: 'r1', limited: false }));
+  oldRefresh.resolve(Response.json({ records: [request], revision: 'r1', limited: false }));
+  await earlier;
+  await tick();
+  assert.match(app.el('content').text(), /后续问题/);
+  overrides[`${rest}&since=r2`] = { records: [], revision: 'r2', unchanged: true };
+  await app.poll();
+  assert.ok(app.calls.some((call) => call.path === `${rest}&since=r2`));
+});
+
+test('home overview retries a transient failure without losing saved totals', async () => {
+  const clock = { now: Date.UTC(2026, 10, 23) };
+  const path = '/api/home/overview';
+  const snapshot = (amount: number) => ({
+    totals: [{ amount, covered: 1, count: 1 }],
+    generatedAt: new Date(clock.now).toISOString(),
+    stale: false,
+    error: null,
+  });
+  const overrides: Record<string, unknown> = { [path]: snapshot(1) };
+  const app = await page('', [], clock, [], overrides);
+  assert.match(app.el('home-overview').text(), /1\.0000/);
+  overrides[path] = new Response(null, { status: 503 });
+  await app.poll();
+  assert.match(app.el('home-overview').text(), /1\.0000/);
+  assert.match(app.el('home-overview').text(), /将继续重试/);
+  clock.now += 10_000;
+  overrides[path] = snapshot(2);
+  await app.poll();
+  assert.match(app.el('home-overview').text(), /2\.0000/);
+  assert.doesNotMatch(app.el('home-overview').text(), /将继续重试/);
+  assert.equal(app.calls.filter((call) => call.path === '/api/cost-totals').length, 0);
+});
+
+test('legacy lists larger than 512 keep complete totals and chart points with bounded detail loads', async () => {
+  const first = '/api/requests?session=session&view=page&limit=100';
+  const { usage: _usage, ...legacy } = request;
+  const records = Array.from({ length: 700 }, (_, index) => ({ ...legacy, id: `legacy-${index}` }));
+  let active = 0;
+  let peak = 0;
+  const overrides: Record<string, unknown> = { [first]: records };
+  for (const record of records) {
+    overrides[`/api/requests/${record.id}`] = async () => {
+      peak = Math.max(peak, ++active);
+      await tick();
+      active--;
+      return { ...request, id: record.id };
+    };
+  }
+  const app = await page('?session=session', [], undefined, [], overrides);
+  const plotted = (id: string) =>
+    descendants([app.el(id)])
+      .filter((element) => element.tagName === 'polyline')
+      .reduce((count, line) => count + (line.attributes.points?.split(' ').length ?? 0), 0);
+  for (let i = 0; i < 150 && plotted('context-chart') !== 700; i++) await tick();
+  assert.match(app.el('session-overview').text(), /输入 token7,000/);
+  assert.match(app.el('session-overview').text(), /输出 token3,500/);
+  assert.match(app.el('session-overview').text(), /总缓存命中率50\.0%/);
+  assert.equal(plotted('context-chart'), 700);
+  assert.equal(plotted('cache-chart'), 700);
+  assert.ok(peak <= 9); // Eight usage lookups plus the selected request detail.
+
+  const refreshed = { ...legacy, id: 'replacement' };
+  overrides['/api/requests?session=session&view=page&limit=0'] = [
+    ...records.slice(0, -1),
+    refreshed,
+  ];
+  overrides['/api/requests/replacement'] = {
+    ...request,
+    id: refreshed.id,
+    response: { ...request.response, usage: { prompt_tokens: 30, completion_tokens: 5 } },
+  };
+  const fetches = app.calls.length;
+  await app.refresh();
+  await tick();
+  assert.match(app.el('session-overview').text(), /输入 token7,020/);
+  assert.equal(plotted('context-chart'), 700);
+  assert.deepEqual(
+    app.calls
+      .slice(fetches)
+      .filter((call) => call.path.startsWith('/api/requests/'))
+      .map((call) => call.path),
+    ['/api/requests/replacement'],
+  );
+});
+
+test('settled history request bookkeeping and cached details stay bounded', async () => {
+  const app = await page('?session=session', []);
+  for (let index = 0; index < 12; index++) {
+    await app.getPiDetail(
+      `/api/pi/sessions/${encodeURIComponent(piSource.id)}?leaf=${index}`,
+      'r1',
+    );
+    assert.ok(app.historySize() <= 6);
+    assert.equal(app.historyRequests(), 0);
+  }
+  assert.equal(app.historySize(), 6);
+});
+
+for (const disconnect of [false, true]) {
+  test(`a detail stream preserves its body across a ${disconnect ? 'disconnect' : 'truncated final line'}`, async () => {
+    const encoder = new TextEncoder();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      {
+        headers: { 'content-type': 'application/x-ndjson' },
+      },
+    );
+    stream.enqueue(
+      encoder.encode(`bad line\n${JSON.stringify({ type: 'record', record: request })}\n`),
+    );
+    const app = await page('?session=session', [request], undefined, [], {
+      '/api/requests/request-1': response,
+    });
+    assert.match(app.el('content').text(), /代理请求/);
+    stream.enqueue(encoder.encode('{"type":"metrics"'));
+    if (disconnect) stream.error(new Error('fixture disconnect'));
+    else stream.close();
+    await tick();
+    assert.match(app.el('content').text(), /代理请求/);
+    assert.match(app.el('warning').text(), /正文已加载/);
+    assert.equal(app.el('delete').disabled, false);
+  });
+}
 
 test('detail paints streamed context and image count before delayed token metrics arrive', async () => {
   const encoder = new TextEncoder();

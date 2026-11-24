@@ -117,6 +117,7 @@ async function page(target = 'B', status?: Promise<Response>, readFirstUser?: ()
   let confirmations = 0;
   let loadedA = false;
   runInNewContext(source, {
+    AbortSignal,
     location: { search: '?session=session' },
     URLSearchParams,
     document: {
@@ -1558,6 +1559,7 @@ test('cache chart plots requests oldest first and switches the view when a dot i
   // The chart spans the column it is measured in, not a fixed 640px.
   element('cache-chart').clientWidth = 900;
   runInNewContext(source, {
+    AbortSignal,
     location: { search: '?session=session' },
     URLSearchParams,
     document: {
@@ -1643,6 +1645,7 @@ test('cache chart marks a hit-rate drop with an orange dot on a dashed stem', as
   }));
   element('cache-chart').clientWidth = 900;
   runInNewContext(source, {
+    AbortSignal,
     location: { search: '?session=session' },
     URLSearchParams,
     document: {
@@ -1711,6 +1714,7 @@ test('cache chart reads usage from request details when the list omits it', asyn
   // An older server answers the list without usage; the details still carry it.
   const list = [bare('C', '2026-01-01T03:00:00Z', 80), bare('B', '2026-01-01T02:00:00Z', 50)];
   runInNewContext(source, {
+    AbortSignal,
     location: { search: '?session=session' },
     URLSearchParams,
     document: {

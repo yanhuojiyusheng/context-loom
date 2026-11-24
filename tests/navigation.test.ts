@@ -99,6 +99,7 @@ async function page(
     },
   };
   runInNewContext(source, {
+    AbortSignal,
     location: { search },
     URLSearchParams,
     document: doc,
@@ -107,6 +108,7 @@ async function page(
     },
     fetch: async (path: string) => {
       requested.push(path);
+      if (path === '/api/home/overview') return new Response(null, { status: 404 });
       if (path === '/api/cost-totals/snapshot') return Response.json(snapshot);
       if (path === '/api/cost-totals') {
         if (blockedCosts) return new Promise<Response>(() => {});
@@ -624,6 +626,7 @@ test('polling clears pending warnings and reloads completed request', async () =
   let storage = { pending: 1, pendingBytes: 10, error: null, missing: 0 };
   let poll: (() => void) | undefined;
   runInNewContext(source, {
+    AbortSignal,
     location: { search: '?session=first' },
     URLSearchParams,
     document: {

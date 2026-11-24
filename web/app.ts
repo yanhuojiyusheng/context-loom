@@ -374,7 +374,7 @@ const sessionsPerPage = 20;
 let sessionPage = 0;
 let homeSessionTotal = 0;
 let homeHiddenSources: PiSource[] = [];
-let homePageSequence = 0;
+let listSequence = 0;
 type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
 const sessionSortColumns: { key: SessionSort; id: string }[] = [
   { key: 'requests', id: 'sort-requests' },
@@ -409,10 +409,31 @@ for (const { key, id } of sessionSortColumns)
   el(id).addEventListener('click', () => changeSessionSort(key));
 renderSessionSort();
 
+class ApiResponseError extends Error {
+  constructor(status: number) {
+    super(`读取失败（${status}）`);
+    this.status = status;
+  }
+  readonly status: number;
+}
+function readDeadline(signal?: AbortSignal | null): AbortSignal {
+  const deadline = AbortSignal.timeout(15_000);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, options);
-  if (!response.ok) throw new Error(`读取失败（${response.status}）`);
-  return (response.status === 204 ? null : await response.json()) as T;
+  const method = options?.method?.toUpperCase() ?? 'GET';
+  const signal = method === 'GET' ? readDeadline(options?.signal) : undefined;
+  try {
+    const response = await fetch(path, signal ? { ...options, signal } : options);
+    if (!response.ok) throw new ApiResponseError(response.status);
+    return (response.status === 204 ? null : await response.json()) as T;
+  } catch (error) {
+    // 浏览器读取响应正文时可能把超时表现为 AbortError，使用请求信号的原始原因。
+    throw signal?.aborted ? signal.reason : error;
+  }
+}
+function isTimeout(error: unknown): boolean {
+  return (error as { name?: string } | null)?.name === 'TimeoutError';
 }
 // 切换选择后旧请求的结果不能再覆写新选择；调用方 abort 后要能认出这次失败不是真错误。
 function isAbort(error: unknown): boolean {
@@ -3006,28 +3027,50 @@ const chartBox = { width: 640, height: 280, top: 28, right: 14, bottom: 44, left
 function svg<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] {
   return document.createElementNS(SVG_NS, tag);
 }
-// A list response from a server older than the list-usage field carries no usage; read each
-// request once so the chart still has values instead of drawing nothing.
-const usageById = new Map<string, unknown>();
-const usagePending = new Set<string>();
+// 旧服务的列表没有 usage。用量跟随当前摘要对象，只保留图表需要的数字；
+// 摘要移出列表后，补载结果也可以被回收。
+const legacyUsage = new WeakMap<Summary, CacheStats>();
+const usageBatchSize = 8;
+let usageLoad: { controller: AbortController | undefined } | undefined;
+function summaryCacheStats(item: Summary): CacheStats {
+  return legacyUsage.get(item) ?? cacheStats(item.usage);
+}
+function replaceSessionRecords(next: Summary[]) {
+  usageLoad?.controller?.abort();
+  usageLoad = undefined;
+  let previousById: Map<string, Summary> | undefined;
+  for (const item of next) {
+    if (Object.hasOwn(item, 'usage')) continue;
+    previousById ??= new Map(records.map((record) => [record.id, record]));
+    const previous = previousById.get(item.id);
+    const stats = previous && legacyUsage.get(previous);
+    if (stats && JSON.stringify(previous) === JSON.stringify(item)) legacyUsage.set(item, stats);
+  }
+  records = next;
+}
 async function fillUsage(items: Summary[]) {
-  const missing = items.filter(
-    (item) =>
-      !Object.hasOwn(item, 'usage') && !usageById.has(item.id) && !usagePending.has(item.id),
-  );
+  if (usageLoad) return;
+  const missing = items.filter((item) => !Object.hasOwn(item, 'usage') && !legacyUsage.has(item));
   if (!missing.length) return;
-  for (const item of missing) usagePending.add(item.id);
-  await Promise.all(
-    missing.map(async (item) => {
-      try {
-        usageById.set(item.id, (await api<Detail>(`/api/requests/${item.id}`)).response.usage);
-      } catch {
-        usageById.set(item.id, null);
-      } finally {
-        usagePending.delete(item.id);
-      }
-    }),
-  );
+  const load = { controller: newAbortController() };
+  usageLoad = load;
+  const signal = load.controller?.signal;
+  for (let offset = 0; offset < missing.length && usageLoad === load; offset += usageBatchSize) {
+    await Promise.all(
+      missing.slice(offset, offset + usageBatchSize).map(async (item) => {
+        let usage: unknown;
+        try {
+          usage = (await api<Detail>(`/api/requests/${item.id}`, signal ? { signal } : undefined))
+            .response.usage;
+        } catch {
+          // Keep unavailable usage unknown until the summary changes.
+        }
+        if (usageLoad === load) legacyUsage.set(item, cacheStats(usage));
+      }),
+    );
+  }
+  if (usageLoad !== load) return;
+  usageLoad = undefined;
   renderChart();
 }
 let modelChartMetric: 'tokens' | 'amount' = 'tokens';
@@ -3572,7 +3615,7 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
     if (!item.historyParentId || item.historyParentId !== record.branchId || !record.complete)
       return false;
     const h = cacheStats(item.usage);
-    const a = cacheStats(Object.hasOwn(record, 'usage') ? record.usage : usageById.get(record.id));
+    const a = summaryCacheStats(record);
     const start = Date.parse(record.createdAt),
       end = Date.parse(item.createdAt);
     return (
@@ -3589,7 +3632,7 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
   };
   const fallbackKey = (item: Summary, historical: boolean): string | undefined => {
     const branch = historical ? item.historyParentId : item.branchId;
-    const stats = cacheStats(Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id));
+    const stats = summaryCacheStats(item);
     if (
       !branch ||
       (!historical && !item.complete) ||
@@ -3639,10 +3682,8 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
     if (!candidate || candidates.length !== 1 || candidatesFor(candidate, true).length !== 1)
       return record;
     const historyUsage = cacheStats(candidate.usage);
-    const capturedUsage = cacheStats(
-      Object.hasOwn(record, 'usage') ? record.usage : usageById.get(record.id),
-    );
-    return {
+    const capturedUsage = summaryCacheStats(record);
+    const combined = {
       ...record,
       historyEntryId: candidate.id,
       ...(historyUsage.input !== undefined ||
@@ -3666,6 +3707,8 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
       ...(candidate.model ? { model: candidate.model } : {}),
       cost: record.cost ?? candidate.cost ?? null,
     };
+    if (!Object.hasOwn(combined, 'usage')) legacyUsage.set(combined, capturedUsage);
+    return combined;
   });
   return [...history, ...actualForChart].sort((a, b) => {
     const left = Date.parse(a.createdAt),
@@ -3696,8 +3739,7 @@ function renderChart(retry = true) {
     source && !source.hidden && piChart?.sourceId === source.id ? piChart.items : [];
   const items = mergeCostRecords(actual, historyItems);
   const stats = items.map((item) => {
-    const usage = Object.hasOwn(item, 'usage') ? item.usage : usageById.get(item.id);
-    const stats = cacheStats(usage);
+    const stats = summaryCacheStats(item);
     // Pi keeps its initial zero counters when a failed reply never reports usage.
     if (
       (item.source === 'pi-offline' || item.source === 'pi-history') &&
@@ -4106,12 +4148,13 @@ if (typeof window !== 'undefined') {
 }
 async function readDetail(
   id: string,
-  signal: AbortSignal | undefined,
+  signal: AbortSignal,
   receive: (value: Detail, metrics: boolean) => void,
+  metricsFailed: () => void,
 ) {
   const response = await fetch(`/api/requests/${id}`, {
     headers: { accept: 'application/x-ndjson' },
-    ...(signal ? { signal } : {}),
+    signal,
   });
   if (!response.ok) throw new Error(`读取失败（${response.status}）`);
   if (!response.headers.get('content-type')?.includes('application/x-ndjson') || !response.body) {
@@ -4122,24 +4165,38 @@ async function readDetail(
   const decoder = new TextDecoder();
   let fragments: string[] = [];
   let current: Detail | undefined;
+  let metricsUnavailable = false;
   const line = (text: string) => {
     if (!text.trim()) return;
-    const event = JSON.parse(text) as { type: string; record?: Detail } & Partial<Detail>;
-    if (event.type === 'record' && event.record) {
+    let event: ({ type: string; record?: Detail } & Partial<Detail>) | null;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      metricsUnavailable = true;
+      return;
+    }
+    if (event?.type === 'record' && event.record) {
       current = event.record;
       receive(current, false);
-    } else if (event.type === 'metrics' && current) {
+    } else if (event?.type === 'metrics' && current) {
       const { type: _type, record: _record, ...metrics } = event;
       current = { ...current, ...metrics };
+      metricsUnavailable = false;
       receive(current, true);
-    } else if (event.type === 'metrics-error') {
-      if (!signal?.aborted)
-        showError('正文已加载；token 统计暂不可用，可稍后重试。', 'detail-metrics');
+    } else if (event?.type === 'metrics-error') {
+      metricsUnavailable = true;
     }
   };
   try {
     for (;;) {
-      const part = await reader.read();
+      let part: ReadableStreamReadResult<Uint8Array>;
+      try {
+        part = await reader.read();
+      } catch (error) {
+        if (!current) throw error;
+        metricsUnavailable = true;
+        break;
+      }
       const chunk = decoder.decode(part.value, { stream: !part.done });
       let start = 0;
       let end = chunk.indexOf('\n');
@@ -4155,6 +4212,7 @@ async function readDetail(
     }
     line(fragments.join(''));
     if (!current) throw new Error('请求正文未完整返回');
+    if (metricsUnavailable) metricsFailed();
   } finally {
     reader.releaseLock();
   }
@@ -4177,22 +4235,31 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
     renderPending(id);
   }
   if (updateChart) renderChart();
+  const signal = readDeadline(controller?.signal);
   try {
-    await readDetail(id, controller?.signal, (next, metrics) => {
-      if (version !== sequence) return;
-      clearOperationError('detail');
-      clearOperationError('detail-metrics');
-      const preserve = (preserveOpen || metrics) && detail !== null;
-      detail = next;
-      applySessionTitle(records);
-      if (preserve) preserveContentViews(render);
-      else render();
-      deleteButton.disabled = detail.id !== selected;
-    });
+    await readDetail(
+      id,
+      signal,
+      (next, metrics) => {
+        if (version !== sequence) return;
+        clearOperationError('detail');
+        clearOperationError('detail-metrics');
+        const preserve = (preserveOpen || metrics) && detail !== null;
+        detail = next;
+        applySessionTitle(records);
+        if (preserve) preserveContentViews(render);
+        else render();
+        deleteButton.disabled = detail.id !== selected;
+      },
+      () => {
+        if (version === sequence && !controller?.signal.aborted)
+          showError('正文已加载；token 统计可能不完整，可稍后重试。', 'detail-metrics');
+      },
+    );
   } catch (error) {
     // 用户已经切走（abort）时不报错，也不用旧失败覆写新选择。
-    if (version === sequence && !isAbort(error)) {
-      showError(error, 'detail');
+    if (version === sequence && !controller?.signal.aborted) {
+      showError(signal.aborted ? signal.reason : error, 'detail');
       if (detail?.id !== id) {
         el('meta').textContent = '';
         el('token-map').replaceChildren();
@@ -4727,9 +4794,6 @@ const pendingPiDetails = new Map<
   string,
   { revision: string; promise: Promise<PiDetail>; controller?: AbortController }
 >();
-// 每个路径最近一次请求的序号：晚到的旧版本不能覆盖新版本写进缓存的结果。
-const piDetailRequestSeq = new Map<string, number>();
-let piDetailSeq = 0;
 // 汇总行的字段都随新条目变化；用它判断「历史有没有变」，不必比对展开后的整棵投影。
 function piSourceRevision(source: PiSource): string {
   return [
@@ -4756,12 +4820,10 @@ function getPiDetail(path: string, revision: string): Promise<PiDetail> {
   // 同一路径换了版本：旧请求的结果已经没人要，直接取消，别再占着后端一次只跑一个的队列。
   pending?.controller?.abort();
   const controller = newAbortController();
-  const seq = ++piDetailSeq;
-  piDetailRequestSeq.set(path, seq);
   const request = api<PiDetail>(path, { ...(controller ? { signal: controller.signal } : {}) })
     .then((result) => {
       const expanded = expandPiDetail(result);
-      if (piDetailRequestSeq.get(path) === seq) {
+      if (pendingPiDetails.get(path)?.promise === request && !controller?.signal.aborted) {
         piDetailCache.set(path, { revision, detail: expanded });
         // 只留最近几个分支：翻历史时不会无限堆积。
         const oldest = piDetailCache.keys().next().value;
@@ -5261,6 +5323,7 @@ interface HomeCostTotal {
   cachedCount?: number;
 }
 let homeOverviewAvailable: boolean | undefined;
+let homeOverviewRetryAt = 0;
 let homeOverviewGeneratedAt: string | null = null;
 let homeOverviewPending = false;
 let homeCostTotals: HomeCostTotal[] | null = null;
@@ -5290,6 +5353,115 @@ function updatePiSyncError(status: PiSyncStatus | null) {
 function renderHomeOverview() {
   if (homeRows !== undefined || !homePageReady) renderOverview([], [], true);
   else renderList();
+}
+function refreshHomeCostSnapshot() {
+  if (homeSnapshotRequested || homeCostTotals !== null) return;
+  homeSnapshotRequested = true;
+  const revision = homeSnapshotRevision;
+  void api<HomeCostTotal[] | null>('/api/cost-totals/snapshot')
+    .then((snapshot) => {
+      if (
+        revision === homeSnapshotRevision &&
+        homeOverviewAvailable !== true &&
+        homeCostTotals === null &&
+        Array.isArray(snapshot)
+      ) {
+        homeCostTotals = snapshot;
+        homeCostStale = true;
+        renderHomeOverview();
+      }
+    })
+    .catch(() => {});
+}
+function refreshLegacyHomeCosts() {
+  refreshHomeCostSnapshot();
+  if (homeCostPending) return;
+  // 旧接口的全量计算只在数据变化时触发，另加 30 秒的兜底刷新。
+  const costKey = JSON.stringify([
+    records.map((item) => [item.id, item.cost?.amount ?? null]),
+    piSources.map((item) => [item.id, item.hidden, item.replies ?? 0, item.totalTokens ?? 0]),
+  ]);
+  if (homeCostKey === costKey && Date.now() - homeCostFetchedAt < 30_000) return;
+  homeCostKey = costKey;
+  homeCostFetchedAt = Date.now();
+  homeCostPending = true;
+  const revision = homeSnapshotRevision;
+  void api<HomeCostTotal[] | null>('/api/cost-totals')
+    .then(
+      (totals) => {
+        if (revision !== homeSnapshotRevision) return;
+        const next = Array.isArray(totals) ? totals : homeCostTotals;
+        const stale = !Array.isArray(totals) && next !== null;
+        const changed =
+          homeCostError ||
+          homeCostStale !== stale ||
+          JSON.stringify(homeCostTotals) !== JSON.stringify(next);
+        homeCostTotals = next;
+        homeCostError = false;
+        homeCostStale = stale;
+        if (changed) renderHomeOverview();
+      },
+      () => {
+        if (revision !== homeSnapshotRevision) return;
+        homeCostKey = '';
+        homeCostError = true;
+        homeCostStale = homeCostTotals !== null;
+        renderHomeOverview();
+      },
+    )
+    .finally(() => {
+      homeCostPending = false;
+    });
+}
+function refreshHomeCosts() {
+  if (homeOverviewAvailable === false) {
+    refreshLegacyHomeCosts();
+    return;
+  }
+  if (homeOverviewPending || Date.now() < homeOverviewRetryAt) return;
+  homeOverviewPending = true;
+  const revision = homeSnapshotRevision;
+  void api<{
+    totals: HomeCostTotal[] | null;
+    generatedAt: string | null;
+    stale: boolean;
+    error: string | null;
+  }>('/api/home/overview')
+    .then((snapshot) => {
+      if (revision !== homeSnapshotRevision) return;
+      homeOverviewAvailable = true;
+      homeOverviewRetryAt = 0;
+      const changed =
+        JSON.stringify([homeCostTotals, homeCostStale, homeCostError, homeOverviewGeneratedAt]) !==
+        JSON.stringify([
+          snapshot.totals,
+          snapshot.stale,
+          Boolean(snapshot.error),
+          snapshot.generatedAt,
+        ]);
+      homeCostTotals = snapshot.totals;
+      homeCostStale = snapshot.stale;
+      homeCostError = Boolean(snapshot.error);
+      homeOverviewGeneratedAt = snapshot.generatedAt;
+      if (changed) renderHomeOverview();
+    })
+    .catch((error) => {
+      if (revision !== homeSnapshotRevision) return;
+      if (error instanceof ApiResponseError && error.status === 404) {
+        homeOverviewAvailable = false;
+        refreshLegacyHomeCosts();
+        return;
+      }
+      homeOverviewAvailable = undefined;
+      homeOverviewRetryAt = Date.now() + 5_000;
+      homeCostError = true;
+      homeCostStale = homeCostTotals !== null;
+      refreshHomeCostSnapshot();
+      renderHomeOverview();
+    })
+    .finally(() => {
+      homeOverviewPending = false;
+    });
 }
 async function refreshPi() {
   if (!el('pi-sync').children.length) renderPiSync(null);
@@ -5334,97 +5506,7 @@ async function refreshPi() {
     },
   );
   const syncRequest = api<PiSyncStatus>('/api/pi/sync');
-  if (sessionId === null && homeOverviewAvailable !== false && !homeOverviewPending) {
-    homeOverviewPending = true;
-    void api<{
-      totals: HomeCostTotal[] | null;
-      generatedAt: string | null;
-      stale: boolean;
-      error: string | null;
-    }>('/api/home/overview')
-      .then((snapshot) => {
-        homeOverviewAvailable = true;
-        const changed =
-          JSON.stringify([
-            homeCostTotals,
-            homeCostStale,
-            homeCostError,
-            homeOverviewGeneratedAt,
-          ]) !==
-          JSON.stringify([
-            snapshot.totals,
-            snapshot.stale,
-            Boolean(snapshot.error),
-            snapshot.generatedAt,
-          ]);
-        homeCostTotals = snapshot.totals;
-        homeCostStale = snapshot.stale;
-        homeCostError = Boolean(snapshot.error);
-        homeOverviewGeneratedAt = snapshot.generatedAt;
-        if (changed) renderHomeOverview();
-      })
-      .catch(() => {
-        homeOverviewAvailable = false;
-      })
-      .finally(() => {
-        homeOverviewPending = false;
-        if (homeOverviewAvailable === false) void refreshPi();
-      });
-  }
-  if (sessionId === null && homeOverviewAvailable === false && !homeSnapshotRequested) {
-    homeSnapshotRequested = true;
-    const snapshotRevision = homeSnapshotRevision;
-    void api<HomeCostTotal[] | null>('/api/cost-totals/snapshot')
-      .then((snapshot) => {
-        if (
-          snapshotRevision === homeSnapshotRevision &&
-          homeCostTotals === null &&
-          Array.isArray(snapshot)
-        ) {
-          homeCostTotals = snapshot;
-          homeCostStale = true;
-          renderHomeOverview();
-        }
-      })
-      .catch(() => {});
-  }
-  // 费用汇总要扫全库并重算缓存；每 2 秒跑一次会拖慢所有接口。数据指纹变了才重取，
-  // 另外每 30 秒兜底刷新一次，新记录和迟到的费用最终都会出现。
-  if (sessionId === null && homeOverviewAvailable === false && !homeCostPending) {
-    const costKey = JSON.stringify([
-      records.map((item) => [item.id, item.cost?.amount ?? null]),
-      piSources.map((item) => [item.id, item.hidden, item.replies ?? 0, item.totalTokens ?? 0]),
-    ]);
-    if (homeCostKey !== costKey || Date.now() - homeCostFetchedAt >= 30000) {
-      homeCostKey = costKey;
-      homeCostFetchedAt = Date.now();
-      homeCostPending = true;
-      void api<HomeCostTotal[]>('/api/cost-totals')
-        .then(
-          (totals) => {
-            const next = Array.isArray(totals) ? totals : null;
-            const changed =
-              homeCostError ||
-              homeCostStale ||
-              JSON.stringify(homeCostTotals) !== JSON.stringify(next);
-            homeCostTotals = next;
-            homeCostError = false;
-            homeCostStale = false;
-            if (changed) renderHomeOverview();
-          },
-          () => {
-            // 失败后清掉指纹：下一次轮询立刻重试，而不是等 30 秒兜底。
-            homeCostKey = '';
-            homeCostError = true;
-            homeCostStale = homeCostTotals !== null;
-            renderHomeOverview();
-          },
-        )
-        .finally(() => {
-          homeCostPending = false;
-        });
-    }
-  }
+  if (sessionId === null) refreshHomeCosts();
   const syncTask = syncRequest.then(
     (status) => {
       updatePiSyncError(status);
@@ -5435,6 +5517,15 @@ async function refreshPi() {
     },
   );
   const [sourcesResult, syncResult] = await Promise.allSettled([sourcesRequest, syncRequest]);
+  if (
+    [sourcesResult, syncResult].some(
+      (result) => result.status === 'rejected' && isTimeout(result.reason),
+    )
+  ) {
+    showError('Pi 历史刷新超时，将自动重试。', 'history-refresh');
+  } else {
+    clearOperationError('history-refresh');
+  }
   void syncTask;
   const previousCosts = JSON.stringify([homeCostTotals, homeCostError]);
   const previous = `${piSourcesAvailable}:${piListKey}`;
@@ -5637,24 +5728,25 @@ function renderHomeSummary() {
   refreshSessionTimes();
   renderSessionPagination();
 }
-let remainingMetadataPending = false;
-async function loadRemainingSessionMetadata(revision: string) {
-  if (remainingMetadataPending || sessionId === null) return;
-  remainingMetadataPending = true;
+let remainingMetadataPending: number | undefined;
+async function loadRemainingSessionMetadata(revision: string, seq: number) {
+  if (remainingMetadataPending === seq || sessionId === null) return;
+  remainingMetadataPending = seq;
   try {
     const result = await api<{ records: Summary[]; revision: string; limited: boolean }>(
       `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=0`,
     );
-    if (sessionRevision !== revision) return;
+    if (seq !== listSequence || sessionRevision !== revision) return;
+    clearOperationError('list');
     sessionRevision = result.revision;
     sessionMetadataComplete = !result.limited;
-    records = result.records;
+    replaceSessionRecords(result.records);
     listKey = JSON.stringify(records);
     renderList();
   } catch (error) {
-    showError(error, 'list');
+    if (seq === listSequence) showError(error, 'list');
   } finally {
-    remainingMetadataPending = false;
+    if (remainingMetadataPending === seq) remainingMetadataPending = undefined;
   }
 }
 function renderList() {
@@ -5887,25 +5979,31 @@ function renderList() {
 }
 const operationErrors = new Map<string, string>();
 let statusWarnings: string[] = [];
+let statusConnected = false;
 function renderWarnings() {
   const messages = [...operationErrors.values(), ...statusWarnings];
   el('warning').hidden = messages.length === 0;
   el('warning').textContent = messages.join('\n');
   if (operationErrors.size) el('connection').textContent = '连接或读取失败';
+  else if (statusConnected) el('connection').textContent = '本地已连接 · 每 2 秒更新';
 }
 function clearOperationError(scope: string) {
   if (operationErrors.delete(scope)) renderWarnings();
 }
 function showError(error: unknown, scope = 'operation') {
-  el('connection').textContent = '连接或读取失败';
-  operationErrors.set(scope, error instanceof Error ? error.message : String(error));
+  const message = isTimeout(error)
+    ? '读取超时，可稍后重试。'
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  operationErrors.set(scope, message);
   renderWarnings();
 }
 async function refresh() {
+  const seq = ++listSequence;
   try {
     if (sessionId === null) {
       if (!homePageReady) renderList();
-      const seq = ++homePageSequence;
       const page = await api<{
         total: number;
         sources: PiSource[];
@@ -5919,7 +6017,7 @@ async function refresh() {
       }>(
         `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary`,
       );
-      if (seq !== homePageSequence) return;
+      if (seq !== listSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
         clearOperationError('list');
         homePageReady = true;
@@ -6008,6 +6106,7 @@ async function refresh() {
     >(
       `/api/requests?session=${encodeURIComponent(sessionId)}&view=page&limit=${sessionMetadataComplete ? 0 : 100}${sessionMetadataComplete && sessionRevision ? `&since=${encodeURIComponent(sessionRevision)}` : ''}`,
     );
+    if (seq !== listSequence) return;
     clearOperationError('list');
     if (!Array.isArray(response) && response.firstUser !== undefined) {
       const titleHint = titleUserText(response.firstUser) || null;
@@ -6025,19 +6124,19 @@ async function refresh() {
     const key = JSON.stringify(next);
     if (key === listKey) {
       if (!Array.isArray(response) && response.limited)
-        void loadRemainingSessionMetadata(response.revision);
+        void loadRemainingSessionMetadata(response.revision, seq);
       return;
     }
     const previousSelected = records.find((record) => record.id === selected);
     const followingLatest =
       !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
-    records = next;
+    replaceSessionRecords(next);
     listKey = key;
     const latestId = next.find((record) => record.sessionId === sessionId)?.id;
     if (followingLatest && selected && latestId !== selected && !historyViewLeaf) selected = null;
     renderList();
     if (!Array.isArray(response) && response.limited)
-      void loadRemainingSessionMetadata(response.revision);
+      void loadRemainingSessionMetadata(response.revision, seq);
     if (
       !historyViewLeaf &&
       selected &&
@@ -6046,7 +6145,7 @@ async function refresh() {
     )
       void select(selected, true, true);
   } catch (error) {
-    showError(error, 'list');
+    if (seq === listSequence) showError(error, 'list');
   }
 }
 el('conversation').addEventListener('click', () => {
@@ -6146,7 +6245,7 @@ function poll() {
   if (pageSuspended || document.visibilityState === 'hidden') return;
   schedulePoll();
   if (mode === 'pi-current') void renderPiCurrent();
-  if (!refreshPending) {
+  if (!refreshPending && remainingMetadataPending !== listSequence) {
     refreshPending = true;
     void refresh().finally(() => {
       refreshPending = false;
@@ -6173,7 +6272,7 @@ function poll() {
       };
     }>('/api/status')
       .then((status) => {
-        el('connection').textContent = '本地已连接 · 每 2 秒更新';
+        statusConnected = true;
         const messages = [...(status.warnings ?? [])];
         const storage = status.storage;
         if (storage?.pending)
