@@ -556,6 +556,21 @@ async function portFree(baseUrl: string): Promise<boolean> {
     return false;
   }
 }
+async function shutdownResult(path: string): Promise<string> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readFile(path, 'utf8');
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT' || attempt === 3) {
+        throw new Error('Loom stopped, but the graceful shutdown result is unknown', {
+          cause: error,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 /**
  * 停掉 `baseUrl` 上的 Loom 服务。没在跑时返回 null；通过 /api/status 确认身份后才发信号，
  * 因此不会误杀端口上的其他程序，也拒绝 pid 明显不属于服务的应答。
@@ -587,13 +602,8 @@ export async function stopService(
   }
   for (let attempt = 0; attempt < 650; attempt++) {
     if (!alive(existing.pid) && (await portFree(baseUrl))) {
-      let result: string;
-      try {
-        result = await readFile(resultPath, 'utf8');
-        await rm(resultPath, { force: true });
-      } catch {
-        throw new Error('Loom stopped without confirming graceful shutdown; records may be lost');
-      }
+      const result = await shutdownResult(resultPath);
+      await rm(resultPath, { force: true });
       if (result !== 'ok') throw new Error(`Loom shutdown failed: ${result}`);
       releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
       return existing;

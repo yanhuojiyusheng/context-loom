@@ -42,6 +42,46 @@ test('launcher propagates a child terminated by a signal', async () => {
   }
 });
 
+test('launcher forwards a signal sent only to its parent PID and waits for graceful shutdown', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-launcher-signal-'));
+  const base = `http://127.0.0.1:${await freePort()}`;
+  const child = spawn(process.execPath, [LAUNCHER, 'serve'], {
+    env: { ...process.env, HOME: dir, LOOM_URL: base, LOOM_DATA_DIR: dir },
+    stdio: 'ignore',
+  });
+  const exited = once(child, 'exit');
+  const token = join(dir, '.shutdown-token');
+  let servicePid: number | undefined;
+  try {
+    for (let attempt = 0; attempt < 600 && !existsSync(token); attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(existsSync(token));
+    const status = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(status.dataDir, dir);
+    assert.notEqual(status.pid, child.pid);
+    servicePid = Number(status.pid);
+    child.kill('SIGTERM');
+    assert.deepEqual(await exited, [0, null]);
+    assert.equal(await readFile(join(dir, `.shutdown-${servicePid}`), 'utf8'), 'ok');
+    await assert.rejects(fetch(`${base}/api/status`));
+    assert.throws(() => process.kill(servicePid as number, 0), { code: 'ESRCH' });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+    if (servicePid !== undefined)
+      await fetch(`${base}/api/shutdown`, {
+        method: 'POST',
+        headers: { 'x-loom-shutdown': await readFile(token, 'utf8').catch(() => '') },
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+    for (let attempt = 0; attempt < 300 && existsSync(token); attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('logs --raw follows configured and fallback logs through creation and rotation', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-logs-'));
   const dataDir = join(dir, 'custom data');

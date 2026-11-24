@@ -96,5 +96,6 @@ try {
 // Register handlers before publishing the token; shutdown also waits for an in-flight write.
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
+if (process.platform !== 'win32') process.on('SIGHUP', stop);
 tokenWritten = writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
 await tokenWritten;
