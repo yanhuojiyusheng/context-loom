@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installPi } from '../src/install.ts';
 import { projectRoot, stopService } from '../src/service.ts';
+import { type RpcEvent, readRpcOutput } from './rpc-output.ts';
 
 // Point PI_CLI to pi's actual JavaScript entry, never a .cmd wrapper.
 const cli = process.env.PI_CLI;
@@ -313,27 +314,18 @@ try {
         stdio: ['pipe', 'pipe', 'pipe'],
       },
     );
-    const events: Array<{
-      type: string;
-      id?: string;
-      success?: boolean;
-      messages?: Array<{ stopReason?: string }>;
-    }> = [];
-    let buffer = '';
+    const events: RpcEvent[] = [];
     let rpcErrors = '';
     rpc.stderr.on('data', (data) => {
       rpcErrors += data;
     });
-    rpc.stdout.on('data', (data) => {
-      buffer += data;
-      let newline = buffer.indexOf('\n');
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        if (line.startsWith('{')) events.push(JSON.parse(line));
-        newline = buffer.indexOf('\n');
-      }
-    });
+    readRpcOutput(
+      rpc.stdout,
+      (event) => events.push(event),
+      (line) => {
+        rpcErrors += `${line}\n`;
+      },
+    );
     const waitEvent = async (predicate: (event: (typeof events)[number]) => boolean) => {
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
