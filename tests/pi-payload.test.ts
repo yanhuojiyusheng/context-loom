@@ -23,6 +23,26 @@ test('认领只匹配同一会话和模型，且过期捕获不能认领', async
   }
 });
 
+test('并行请求按调用 ID 认领原始副本，重试可以复用同一副本', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
+  try {
+    const store = new PiPayloadStore(dir);
+    const payload = { model: 'same', messages: [{ role: 'user', content: 'same' }] };
+    const first = await store.put('s', JSON.stringify({ ...payload, temperature: 0 }), 'first');
+    const second = await store.put('s', JSON.stringify({ ...payload, temperature: 1 }), 'second');
+    assert.notEqual(first, second);
+    assert.equal(store.take('other', payload, Date.now(), 'first'), undefined);
+    assert.equal(store.take('s', payload, Date.now(), 'missing'), undefined);
+    assert.equal(store.take('s', payload, Date.now(), 'first'), first);
+    assert.equal(store.take('s', payload, Date.now(), 'second'), second);
+    assert.equal(store.take('s', payload, Date.now(), 'first'), first);
+    assert.equal(store.take('s', payload), undefined);
+    assert.equal(store.take('s', payload, Date.now() + 120_001, 'first'), undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('较新的匹配请求不会被未到达代理的旧请求顶替', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
   try {

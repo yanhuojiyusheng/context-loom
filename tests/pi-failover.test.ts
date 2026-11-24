@@ -4,12 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import {
-  createPiProxyExtension,
-  type PiExtensionApi,
-  type PiExtensionContext,
-  type PiExtensionModel,
-} from '../extensions/pi.ts';
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -42,10 +37,6 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
     const savedDataDir = process.env.LOOM_DATA_DIR;
     process.env.LOOM_DATA_DIR = dir;
     let available = true;
-    let models: PiExtensionModel[] = [
-      { id: 'chat', provider: 'test', api: 'openai-completions', baseUrl: `${upstreamUrl}/v1` },
-    ];
-    const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
     const previousFetch = globalThis.fetch;
     let closed = false;
     if (stage === 'connection refused after probe')
@@ -57,58 +48,53 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
           });
         return previousFetch(input, init);
       };
-    const ctx: PiExtensionContext = {
-      model: models[0]!,
-      modelRegistry: { getModelsOfType: (type) => (type === 'chat' ? models : []) },
-      sessionManager: { getSessionId: () => 'failover-session', getLeafId: () => null },
+    const body = {
+      model: 'chat',
+      messages: [{ role: 'user', content: 'Keep this body 中文' }],
     };
-    createPiProxyExtension(
-      {
-        registerProvider: (_provider, config) => {
-          models = config.models;
-          ctx.model = models[0]!;
+    const fixture = piProviderFixture({
+      context: {
+        model: {
+          id: 'chat',
+          provider: 'test',
+          api: 'openai-completions',
+          baseUrl: `${upstreamUrl}/v1`,
         },
-        on: (event, handler) => handlers.set(event, handler),
+        modelRegistry: {},
+        sessionManager: { getSessionId: () => 'failover-session', getLeafId: () => null },
       },
-      async () => {
+      ensure: async () => {
         if (!available) throw new Error('service unavailable');
       },
-      { journal: false },
-    );
+      send: async (target, payload, options) => {
+        if (!closed) {
+          await close(loom);
+          closed = true;
+        }
+        const response = await fetch(`${target.baseUrl}/chat/completions?fixture=yes`, {
+          method: 'POST',
+          headers: options?.headers as HeadersInit,
+          body: JSON.stringify(payload),
+        });
+        assert.equal(await response.text(), 'direct reply');
+      },
+    });
     const warnings: string[] = [];
     const previousError = console.error;
     console.error = (...values: unknown[]) => {
       warnings.push(values.join(' '));
     };
     try {
-      await handlers.get('session_start')?.({}, ctx);
-      assert(ctx.model?.baseUrl.startsWith(loomUrl));
-      // Pi resolves auth/baseUrl before before_provider_headers; registry changes are too late.
-      const resolved = { ...ctx.model! };
+      await fixture.start();
       if (stage === 'probe failure') {
         available = false;
         await close(loom);
         closed = true;
       }
-      const headers: Record<string, string | null> = { authorization: 'Bearer fixture-key' };
-      await handlers.get('before_provider_headers')?.({ headers }, ctx);
-      if (!closed) {
-        await close(loom);
-        closed = true;
-      }
-      const body = JSON.stringify({
-        model: 'chat',
-        messages: [{ role: 'user', content: 'Keep this body 中文' }],
-      });
-      const response = await fetch(`${resolved.baseUrl}/chat/completions?fixture=yes`, {
-        method: 'POST',
-        headers: headers as Record<string, string>,
-        body,
-      });
-      assert.equal(await response.text(), 'direct reply');
+      await fixture.request(body, undefined, { authorization: 'Bearer fixture-key' });
       assert.equal(seen.length, 1);
       assert.equal(seen[0]?.path, '/v1/chat/completions?fixture=yes');
-      assert.equal(seen[0]?.body, body);
+      assert.equal(seen[0]?.body, JSON.stringify(body));
       assert.equal(seen[0]?.headers.authorization, 'Bearer fixture-key');
       assert(!Object.keys(seen[0]!.headers).some((name) => name.startsWith('x-loom-')));
       assert(
@@ -139,7 +125,7 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
       assert.match(String(bypasses[0]?.piRequestId), /^[0-9a-f-]{36}$/u);
       assert.equal(typeof bypasses[0]?.directoryKey, 'string');
     } finally {
-      await handlers.get('session_shutdown')?.({}, ctx);
+      await fixture.shutdown();
       globalThis.fetch = previousFetch;
       console.error = previousError;
       if (!closed) await close(loom);

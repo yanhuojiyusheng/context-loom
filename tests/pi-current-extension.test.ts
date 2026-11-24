@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import {
-  createPiProxyExtension,
-  type PiExtensionApi,
-  type PiExtensionContext,
-} from '../extensions/pi.ts';
+import type { PiExtensionApi, PiExtensionContext } from '../extensions/pi.ts';
 import { nativePiContext, PiCurrentReporter } from '../extensions/pi-current.ts';
 import { PiCurrentBroker } from '../src/pi-current.ts';
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
 function runtime() {
   let leaf = 'branch-new';
@@ -32,7 +29,7 @@ function runtime() {
     model,
     getSystemPrompt: () => '当前系统提示',
     isIdle: () => true,
-    modelRegistry: { getModelsOfType: () => [] },
+    modelRegistry: {},
     sessionManager: {
       getSessionId: () => 'runtime-session',
       getLeafId: () => leaf,
@@ -53,39 +50,37 @@ function runtime() {
   };
 }
 
-for (const event of ['input', 'before_provider_headers'] as const) {
+for (const event of ['input', 'provider request'] as const) {
   test(`context reporting starts after service recovery through ${event} and survives later outages`, async (t) => {
     const { pi, ctx } = runtime();
-    const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
-    pi.on = (name, handler) => {
-      handlers.set(name, handler);
-    };
     const started = t.mock.method(PiCurrentReporter.prototype, 'start', () => {});
     const stopped = t.mock.method(PiCurrentReporter.prototype, 'stop', () => {});
+    t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
     let available = false;
-    createPiProxyExtension(
-      pi,
-      async () => {
+    const fixture = piProviderFixture({
+      context: ctx,
+      api: pi,
+      ensure: async () => {
         if (!available) throw new Error('service unavailable');
       },
-      { journal: false },
-    );
+    });
     try {
-      await handlers.get('session_start')?.({}, ctx);
+      await fixture.start();
       assert.equal(started.mock.callCount(), 0);
       available = true;
-      await handlers.get(event)?.({ headers: {} }, ctx);
+      if (event === 'input') await fixture.handlers.get('input')?.({}, fixture.ctx);
+      else await fixture.request();
       assert.equal(started.mock.callCount(), 1);
-      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      await fixture.request();
       assert.equal(started.mock.callCount(), 1, 'healthy requests keep the existing reporter');
       available = false;
-      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      await fixture.request();
       assert.equal(stopped.mock.callCount(), 1, 'unavailability stops stale reporting');
       available = true;
-      await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+      await fixture.request();
       assert.equal(started.mock.callCount(), 2);
     } finally {
-      await handlers.get('session_shutdown')?.({}, ctx);
+      await fixture.shutdown();
     }
   });
 }

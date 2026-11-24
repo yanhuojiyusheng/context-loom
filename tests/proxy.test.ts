@@ -149,6 +149,66 @@ test('a 413 response does not consume the pending original request for a valid r
   }
 });
 
+test('interleaved Pi calls attach only the copy saved under their own request ID', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-identity-'));
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.end('{"choices":[]}');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  const proxy = `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`;
+  const sessionId = 'same-session';
+  const payload = { model: 'test', messages: [{ role: 'user', content: 'same question' }] };
+  const ids = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '33333333-3333-4333-8333-333333333333',
+  ];
+  try {
+    const keys = new Map<string, string>();
+    for (const [index, piRequestId] of [...ids.slice(0, 2), undefined].entries()) {
+      const saved = await fetch(`${base}/api/pi/payload`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId, piRequestId, payload: { ...payload, original: index } }),
+      });
+      assert.equal(saved.status, 200);
+      const { key } = (await saved.json()) as { key: string };
+      if (piRequestId) keys.set(piRequestId, key);
+    }
+    const records = new Map<string, string>();
+    for (const piRequestId of ids) {
+      const sent = await fetch(proxy, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-loom-session': sessionId,
+          'x-loom-request-id': piRequestId,
+          'x-loom-payload-id': piRequestId,
+        },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(sent.status, 200);
+      const recordId = sent.headers.get('x-loom-record-id');
+      assert(recordId);
+      records.set(recordId, piRequestId);
+      await sent.arrayBuffer();
+    }
+    for (const record of await waitForRecords(base, 3)) {
+      const piRequestId = records.get(record.id);
+      assert(piRequestId);
+      assert.equal(record.piRequest, keys.get(piRequestId) ?? null);
+    }
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a raw payload copy that cannot be stored is reported without blocking the proxy', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-fail-'));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));

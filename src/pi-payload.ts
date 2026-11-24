@@ -61,7 +61,7 @@ function describe(body: string): Pick<Queued, 'model' | 'tail'> {
 }
 
 /**
- * pi 在 `before_provider_request` 里送来的原始请求体。
+ * pi 在 provider 调用进入 fetch 前送来的原始请求体。
  *
  * bili（ACP）在 pi 进程内拦截 fetch 后重建请求，代理只能收到改写后的 body；这份原始
  * 请求由扩展先一步送到这里，用来对照「pi 原本要发什么」和「实际转发了什么」。
@@ -77,6 +77,7 @@ type PayloadBackend = {
 export class PiPayloadStore {
   private readonly dir: string;
   private readonly pending = new Map<string, Queued[]>();
+  private readonly exact = new Map<string, Pick<Queued, 'key' | 'at'>>();
   private writes = 0;
   private pendingBytes = 0;
   private pruning: Promise<void> | undefined;
@@ -88,8 +89,8 @@ export class PiPayloadStore {
     this.backend = backend;
   }
 
-  /** 保存一份原始请求体，返回内容哈希；同一会话里按到达顺序排队等待代理记录认领。 */
-  async put(sessionId: string, body: string): Promise<string> {
+  /** 新客户端按调用 ID 关联。旧客户端仍按会话维护待认领队列。 */
+  async put(sessionId: string, body: string, requestId?: string): Promise<string> {
     const key = createHash('sha256')
       .update(sessionId)
       .update('\n')
@@ -110,20 +111,41 @@ export class PiPayloadStore {
       await mkdir(this.dir, { recursive: true });
       await writeFile(join(this.dir, `${key}.json`), body);
     }
-    const queued = (this.pending.get(sessionId) ?? []).filter((item) => item.key !== key);
-    queued.push({ key, at: Date.now(), ...describe(body) });
-    // 只留最近的几个：请求失败或没走到代理时，旧条目不该无限堆积。
-    this.pending.set(sessionId, queued.slice(-QUEUED));
+    if (requestId !== undefined) {
+      const identity = JSON.stringify([sessionId, requestId]);
+      this.exact.delete(identity);
+      this.exact.set(identity, { key, at: Date.now() });
+      if (this.exact.size > KEEP) {
+        const oldest = this.exact.keys().next().value;
+        if (oldest !== undefined) this.exact.delete(oldest);
+      }
+    } else {
+      const queued = (this.pending.get(sessionId) ?? []).filter((item) => item.key !== key);
+      queued.push({ key, at: Date.now(), ...describe(body) });
+      this.pending.set(sessionId, queued.slice(-QUEUED));
+    }
     this.writes += 1;
     if (this.writes % PRUNE_EVERY === 0) this.requestPrune();
     return key;
   }
 
   /**
-   * 按模型和用户消息筛选未过期的捕获，优先认领最新匹配项。内容校验只是启发式，
-   * 相同内容的多次请求仍无法仅靠这些字段确定对应关系。
+   * 新协议只按会话和调用 ID 查找。旧协议仍按模型和用户消息筛选未过期的捕获。
    */
-  take(sessionId: string, payload: unknown, now = Date.now()): string | undefined {
+  take(
+    sessionId: string,
+    payload: unknown,
+    now = Date.now(),
+    requestId?: string,
+  ): string | undefined {
+    if (requestId !== undefined) {
+      const identity = JSON.stringify([sessionId, requestId]);
+      const exact = this.exact.get(identity);
+      if (!exact) return undefined;
+      if (now - exact.at <= CLAIM_TTL_MS) return exact.key;
+      this.exact.delete(identity);
+      return undefined;
+    }
     const queued = this.pending.get(sessionId);
     if (!queued) return undefined;
     const received = requestContext(asObject(payload) ?? {});

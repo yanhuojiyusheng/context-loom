@@ -4,24 +4,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createPiProxyExtension, type PiExtensionApi } from '../extensions/pi.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 
-const ctx = {
-  model: { provider: 'test', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
-  modelRegistry: { getModelsOfType: () => [] },
-  sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
-};
-
-function extension(journal: PiRequestJournal | false = false) {
-  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
-  createPiProxyExtension(
-    { registerProvider: () => {}, on: (event, handler) => handlers.set(event, handler) },
-    async () => {},
-    { journal },
-  );
-  return handlers;
-}
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
 test('a payload receiver that never replies cannot hold up the provider request', async () => {
   const saved = process.env.LOOM_URL;
@@ -33,14 +18,12 @@ test('a payload receiver that never replies cannot hold up the provider request'
   const address = server.address();
   assert(address && typeof address !== 'string');
   process.env.LOOM_URL = `http://127.0.0.1:${address.port}`;
-  const handlers = extension();
+  const fixture = piProviderFixture();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
+    await fixture.start();
     const completed = await Promise.race([
-      Promise.resolve(
-        handlers.get('before_provider_request')?.({ payload: { messages: [] } }, ctx),
-      ).then(() => true),
+      fixture.request().then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), 2000);
       }),
@@ -49,6 +32,7 @@ test('a payload receiver that never replies cannot hold up the provider request'
     assert.equal(completed, true, 'the optional payload upload must have a bounded wait');
   } finally {
     if (timer) clearTimeout(timer);
+    await fixture.shutdown();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (saved === undefined) delete process.env.LOOM_URL;
@@ -63,36 +47,38 @@ test('message completion persists the response without waiting for replay confir
     confirm = resolve;
   });
   const journal = new PiRequestJournal(dir, () => confirmation);
-  const handlers = extension(journal);
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response('{}');
+  let id: string | undefined;
+  const fixture = piProviderFixture({
+    journal: { journal },
+    send: async (_model, _payload, options) => {
+      id = options?.headers?.['x-loom-request-id'] ?? undefined;
+    },
+  });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const headers: Record<string, string | null> = {};
-    await handlers.get('before_provider_headers')?.({ headers }, ctx);
-    await handlers.get('before_provider_request')?.({ payload: { messages: [] } }, ctx);
+    await fixture.start();
     const assistant = { role: 'assistant', content: [{ type: 'text', text: 'Saved reply' }] };
     const completed = await Promise.race([
-      Promise.resolve(handlers.get('message_end')?.({ message: assistant }, ctx)).then(() => true),
+      fixture.request({ messages: [] }, assistant).then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), 1000);
       }),
     ]);
-    assert.equal(completed, true, 'network confirmation must run outside message_end');
+    assert.equal(completed, true, 'network confirmation must run outside result persistence');
     assert.equal((await readdir(dir)).length, 2, 'unconfirmed archives must remain on disk');
-    assert.deepEqual(
-      JSON.parse(
-        await readFile(join(dir, `${headers['x-loom-request-id']}.response.json`), 'utf8'),
-      ),
-      assistant,
-    );
+    assert.deepEqual(JSON.parse(await readFile(join(dir, `${id}.response.json`), 'utf8')), {
+      ...assistant,
+      thinkingLevel: 'off',
+    });
     confirm(true);
     await journal.replay();
     assert.equal((await readdir(dir)).length, 0, 'only confirmation may remove the archives');
   } finally {
     if (timer) clearTimeout(timer);
     confirm(false);
-    await handlers.get('session_shutdown')?.({}, ctx);
+    await fixture.shutdown();
     globalThis.fetch = originalFetch;
     await rm(dir, { recursive: true, force: true });
   }

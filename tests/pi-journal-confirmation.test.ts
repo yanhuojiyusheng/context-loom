@@ -5,41 +5,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createPiProxyExtension, type PiExtensionApi } from '../extensions/pi.ts';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { createLoomServer } from '../src/server.ts';
 import { Storage } from '../src/storage.ts';
 
-const context = {
-  model: { provider: 'test', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
-  modelRegistry: { getModelsOfType: () => [] },
-  sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
-};
-function extension(journal?: PiRequestJournal) {
-  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
-  createPiProxyExtension(
-    { registerProvider: () => {}, on: (name, handler) => handlers.set(name, handler) },
-    async () => {},
-    journal ? { journal } : {},
-  );
-  return handlers;
-}
-async function completeAttempt(handlers: ReturnType<typeof extension>) {
-  await handlers.get('before_provider_headers')?.({ headers: {} }, context);
-  await handlers.get('before_provider_request')?.(
-    { payload: { messages: [{ role: 'user', content: 'Preserve this request' }] } },
-    context,
-  );
-  await handlers.get('message_end')?.(
+import { piProviderFixture } from './pi-provider-fixture.ts';
+
+function completeAttempt(fixture: ReturnType<typeof piProviderFixture>) {
+  return fixture.request(
+    { messages: [{ role: 'user', content: 'Preserve this request' }] },
     {
-      message: {
-        role: 'assistant',
-        content: [{ type: 'text', text: 'Answer' }],
-        stopReason: 'stop',
-      },
+      role: 'assistant',
+      content: [{ type: 'text', text: 'Answer' }],
+      stopReason: 'stop',
     },
-    context,
   );
 }
 
@@ -126,21 +106,22 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
   const journal = new PiRequestJournal(dir, async () => {
     throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
   });
-  const handlers = extension(journal);
+  const fixture = piProviderFixture({ journal: { journal } });
   try {
+    await fixture.start();
     for (let n = 0; n < 3; n++) {
-      await completeAttempt(handlers);
+      await completeAttempt(fixture);
       await journal.replay().catch(() => undefined);
     }
     assert.equal(warnings.length, 1, 'identical retries must not print a line every time');
     now += 30_001;
-    await completeAttempt(handlers);
+    await completeAttempt(fixture);
     await journal.replay().catch(() => undefined);
     assert.equal(warnings.length, 2);
     assert.match(warnings[1] ?? '', /累计 4 次/);
     assert.equal((await readdir(dir)).length, 8, 'unconfirmed archives must remain on disk');
   } finally {
-    await handlers.get('session_shutdown')?.({}, context);
+    await fixture.shutdown();
     globalThis.fetch = fetch;
     console.error = error;
     Date.now = clock;
@@ -169,15 +150,16 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
     if (replay && record.request) uploaded();
     return new Response(JSON.stringify(replay ? { persisted: !!record.request } : {}));
   };
-  const handlers = extension();
+  const fixture = piProviderFixture({ journal: {} });
   try {
-    await completeAttempt(handlers);
+    await fixture.start();
+    await completeAttempt(fixture);
     await upload;
-    await handlers.get('session_shutdown')?.({}, context);
+    await fixture.shutdown();
     assert.deepEqual(deadlines, [1000, 5_000, 30_000]);
     assert.deepEqual(await readdir(join(dir, 'pi-pending')), []);
   } finally {
-    await handlers.get('session_shutdown')?.({}, context);
+    await fixture.shutdown();
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = savedDir;
     globalThis.fetch = fetch;
@@ -213,14 +195,13 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     }
     return new Response(JSON.stringify({ persisted: true }));
   };
-  const handlers = extension();
+  const fixture = piProviderFixture({ journal: {} });
   const settle = async (ready: () => Promise<boolean>) => {
     for (let n = 0; n < 300 && !(await ready()); n++) await new Promise((r) => setTimeout(r, 10));
   };
   try {
-    await completeAttempt(handlers);
-    assert.equal((await readdir(pending)).length, 2, 'request and reply archives exist');
-    await handlers.get('session_start')?.({}, context);
+    await fixture.start();
+    await completeAttempt(fixture);
     await settle(async () => warnings.length > 0);
     assert.equal(warnings.length, 1, 'one operation reports one hint');
     assert.match(warnings[0] ?? '', /补录已确认，临时文件清理失败/);
@@ -230,7 +211,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     // Repair the file system; the same Pi instance rescans and finishes the cleanup.
     await rm(join(pending, `${confirmed}.request.json`), { recursive: true, force: true });
     await rename(stash, join(pending, `${confirmed}.request.json`));
-    await handlers.get('session_start')?.({}, context);
+    await fixture.start();
     await settle(async () => (await readdir(pending)).length === 0);
     assert.deepEqual(await readdir(pending), []);
     assert.equal(replayCalls, 1, 'cleanup retry never re-sends the archive');
@@ -240,7 +221,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
       false,
     );
   } finally {
-    await handlers.get('session_shutdown')?.({}, context);
+    await fixture.shutdown();
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = savedDir;
     globalThis.fetch = fetch;

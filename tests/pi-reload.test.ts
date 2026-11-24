@@ -4,50 +4,20 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import {
-  createPiProxyExtension,
-  type PiExtensionApi,
-  type PiExtensionContext,
-  type PiExtensionModel,
-} from '../extensions/pi.ts';
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
-test('shutdown restores each upstream while preserving other model changes', async () => {
-  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
-  let models: PiExtensionModel[] = [
-    { id: 'chat', provider: 'custom', api: 'openai-completions', baseUrl: 'https://one.test/v1' },
-    {
-      id: 'responses',
-      provider: 'custom',
-      api: 'openai-responses',
-      baseUrl: 'https://two.test/v2',
-    },
-    { id: 'claude', provider: 'custom', api: 'anthropic-messages', baseUrl: 'https://three.test' },
-    { id: 'other', provider: 'custom', api: 'google-generative-ai', baseUrl: 'https://four.test' },
-  ];
-  const ctx: PiExtensionContext = {
-    model: models[0]!,
-    modelRegistry: { getModelsOfType: (type) => (type === 'chat' ? models : []) },
-    sessionManager: { getSessionId: () => 'reload-session', getLeafId: () => null },
-  };
-  createPiProxyExtension(
-    {
-      registerProvider: (_provider, config) => {
-        models = config.models;
-      },
-      on: (event, handler) => handlers.set(event, handler),
-    },
-    async () => {},
-    { journal: false },
-  );
-  await handlers.get('session_start')?.({}, ctx);
-  assert(models[0]?.baseUrl.includes('/proxy/'));
-  // Another extension may update a model after Loom routes this provider.
-  models[3] = { ...models[3]!, baseUrl: 'https://updated.test' };
-  await handlers.get('session_shutdown')?.({}, ctx);
-  assert.deepEqual(
-    models.map((model) => model.baseUrl),
-    ['https://one.test/v1', 'https://two.test/v2', 'https://three.test', 'https://updated.test'],
-  );
+test('shutdown preserves a provider installed later by another extension', async () => {
+  const fixture = piProviderFixture();
+  try {
+    await fixture.start();
+    assert.notEqual(fixture.provider(), fixture.original);
+    const updated = { ...fixture.provider(), streamSimple: fixture.original.streamSimple };
+    fixture.replace(updated);
+    await fixture.shutdown();
+    assert.equal(fixture.provider(), updated);
+  } finally {
+    await fixture.shutdown();
+  }
 });
 
 test('reload aborts an unconfirmed replay and leaves its archive for the next instance', async () => {
@@ -74,25 +44,14 @@ test('reload aborts an unconfirmed replay and leaves its archive for the next in
   assert(address && typeof address !== 'string');
   process.env.LOOM_URL = `http://127.0.0.1:${address.port}`;
   process.env.LOOM_DATA_DIR = dir;
-  const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
-  const ctx: PiExtensionContext = {
-    model: { provider: 'custom', api: 'openai-completions', baseUrl: 'https://one.test/v1' },
-    modelRegistry: { getModelsOfType: () => [] },
-    sessionManager: { getSessionId: () => 'reload-session', getLeafId: () => null },
-  };
-  createPiProxyExtension(
-    { registerProvider: () => {}, on: (event, handler) => handlers.set(event, handler) },
-    async () => {},
-  );
+  const fixture = piProviderFixture({ journal: {} });
   let shutdown: Promise<unknown> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await handlers.get('session_start')?.({}, ctx);
-    await handlers.get('before_provider_headers')?.({ headers: {} }, ctx);
-    await handlers.get('before_provider_request')?.({ payload: { messages: [] } }, ctx);
-    await handlers.get('message_end')?.({ message: { role: 'assistant', content: [] } }, ctx);
+    await fixture.start();
+    await fixture.request();
     await uploadArrived;
-    shutdown = Promise.resolve(handlers.get('session_shutdown')?.({}, ctx));
+    shutdown = Promise.resolve(fixture.shutdown());
     const completed = await Promise.race([
       shutdown.then(() => true),
       new Promise<boolean>((resolve) => {
@@ -106,7 +65,7 @@ test('reload aborts an unconfirmed replay and leaves its archive for the next in
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await shutdown;
-    if (!shutdown) await handlers.get('session_shutdown')?.({}, ctx);
+    if (!shutdown) await fixture.shutdown();
     if (savedUrl === undefined) delete process.env.LOOM_URL;
     else process.env.LOOM_URL = savedUrl;
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;

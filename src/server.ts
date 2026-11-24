@@ -798,7 +798,7 @@ export function createLoomServer({
         }
         return;
       }
-      // pi 原始请求体（`before_provider_request` 的内容）：按会话排队，等代理记录认领。
+      // 原始副本在模型请求之前上传，支持按确切调用 ID 关联。
       if (path === '/api/pi/payload' && req.method === 'POST') {
         const chunks: Buffer[] = [];
         let bytes = 0;
@@ -816,12 +816,18 @@ export function createLoomServer({
           parsed = object(JSON.parse(text));
           object(parsed.payload);
           if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) throw new Error();
+          if (parsed.piRequestId !== undefined && !validPiRequestId(parsed.piRequestId))
+            throw new Error();
         } catch {
-          json(res, 400, { error: 'Expected { sessionId, payload }' });
+          json(res, 400, { error: 'Expected { sessionId, payload, piRequestId? }' });
           return;
         }
         try {
-          const key = await payloads.put(parsed.sessionId, text);
+          const key = await payloads.put(
+            parsed.sessionId,
+            text,
+            validPiRequestId(parsed.piRequestId) ? parsed.piRequestId : undefined,
+          );
           json(res, 200, { key });
         } catch (error) {
           log.writeDiagnostic({
@@ -1617,9 +1623,17 @@ export function createLoomServer({
       // Provider retries share a Pi ID; every HTTP arrival is a separate upstream attempt.
       const id = randomUUID();
       res.setHeader('x-loom-record-id', id);
-      // 原始请求由扩展在 bili 改写前送来：请求体到手、确认能记了再认领，413/400 不消耗队首。
+      // 旧扩展没有显式副本 ID。新版上传缺失时只少一份对照，无须猜测候选副本。
+      const payloadId = req.headers['x-loom-payload-id'];
       const piRequestKey =
-        typeof sessionHeader === 'string' ? payloads.take(sessionHeader, payload) : undefined;
+        typeof sessionHeader === 'string' && (payloadId === undefined || payloadId === piRequestId)
+          ? payloads.take(
+              sessionHeader,
+              payload,
+              Date.now(),
+              piRequestId && payloadId === piRequestId ? piRequestId : undefined,
+            )
+          : undefined;
       const branchHeader = req.headers['x-loom-branch'];
       // pi-goal 的审核跑在隔离会话里，不带 x-loom-session；提示词里的 goal id 是它的身份。
       const context = requestContext(payload);

@@ -9,7 +9,7 @@ export type BypassReason = 'connection_refused' | 'service_not_ready';
 export function installPiProxyTransport(options: {
   baseUrl: string;
   owns(id: string): boolean;
-  ready(): boolean;
+  ready(id: string): boolean;
   /** Called only when this request will actually be sent to the upstream directly. */
   bypass(event: { piRequestId: string; reason: BypassReason }): void;
 }): () => void {
@@ -34,7 +34,7 @@ export function installPiProxyTransport(options: {
       options.bypass({ piRequestId: id, reason });
       return previous(forwarded);
     };
-    if (!options.ready()) return direct(request, 'service_not_ready');
+    if (!options.ready(id)) return direct(request, 'service_not_ready');
     // Keep a replayable body only for a refused local TCP connection, before any request was accepted.
     const backup = request.clone();
     try {

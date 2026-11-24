@@ -4,10 +4,10 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createPiProxyExtension, type PiExtensionContext } from '../extensions/pi.ts';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse, object, requestContext } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
 const input = {
   model: 'claude-route',
@@ -155,38 +155,37 @@ test('Anthropic request view includes system and tools without changing captured
   );
 });
 
-test('pi routes Anthropic chat models and attaches session headers while preserving image routing', async () => {
-  const handlers = new Map<string, (event: unknown, ctx: PiExtensionContext) => unknown>();
+test('pi routes Anthropic chat calls while leaving other APIs untouched', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
   const model = {
-    id: 'claude',
+    id: 'fixture',
     api: 'anthropic-messages',
     provider: 'p',
     baseUrl: 'https://upstream.invalid/v1',
   };
-  const image = { ...model, id: 'image' };
-  const configs: Array<{ models: (typeof model)[] }> = [];
-  const ctx: PiExtensionContext = {
-    model,
-    modelRegistry: {
-      getModelsOfType: (type) => (type === 'chat' ? [model] : type === 'image' ? [image] : []),
+  const sent: { baseUrl: string; session: string | null | undefined }[] = [];
+  const fixture = piProviderFixture({
+    context: {
+      model,
+      modelRegistry: {},
+      sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
     },
-    sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
-  };
-  createPiProxyExtension(
-    {
-      registerProvider: (_p, config) => configs.push(config as { models: (typeof model)[] }),
-      on: (event, fn) => handlers.set(event, fn),
+    send: async (target, _payload, options) => {
+      sent.push({ baseUrl: target.baseUrl, session: options?.headers?.['x-loom-session'] });
     },
-    async () => {},
-    { journal: false },
-  );
-  await handlers.get('session_start')?.({}, ctx);
-  assert.match(configs[0]?.models[0]?.baseUrl ?? '', /\/proxy\//);
-  assert.equal(configs[0]?.models[1]?.baseUrl, image.baseUrl);
-  const headers: Record<string, string> = {};
-  await handlers.get('before_provider_headers')?.({ headers }, ctx);
-  assert.equal(headers['x-loom-session'], 'session');
-  assert.ok(headers['x-loom-request-id']);
+  });
+  try {
+    await fixture.start();
+    await fixture.request();
+    assert.match(sent[0]?.baseUrl ?? '', /\/proxy\//);
+    assert.equal(sent[0]?.session, 'session');
+    assert.equal(model.baseUrl, 'https://upstream.invalid/v1');
+    fixture.ctx.model = { ...model, api: 'google-generative-ai' };
+    await fixture.request();
+    assert.deepEqual(sent[1], { baseUrl: model.baseUrl, session: undefined });
+  } finally {
+    await fixture.shutdown();
+  }
 });
 
 for (const streaming of [true, false]) {

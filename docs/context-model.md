@@ -22,7 +22,7 @@ assistant: 思考（reasoning_content / reasoning_details） → 正文（conten
 
 JSON 对象成员顺序不表示模型输入顺序；pi 在部分上游会把思考作为 `reasoning_details` 数组回传并进入后续请求。页面可以展示记录的字段，但不能据此确定上游的 token 顺序或包装方式。
 
-代理记录的是它收到的请求，而请求在到达代理前可能已经被 pi 进程内的其他扩展改写。已知一例：ACP（bili）在 fetch 层重建 OpenAI 请求体，只认 `reasoning_content`，把 pi 以 `reasoning` 回传的历史思考当未知字段丢掉，并可能裁掉更早的消息。因此「请求里有／没有思考」不等于「pi 侧有没有」：页面用扩展在 `before_provider_request` 捕获的原始请求（有则优先）或已同步的 pi 会话历史，按 `tool_calls` 里的 id 对上号，把丢失的思考按普通思考块补显示在对应消息上，不额外标注。对照数据只影响展示，代理仍然原字节转发它收到的请求。
+代理记录的是它收到的请求，而请求在到达代理前可能已经被 pi 进程内的其他扩展改写。已知一例：ACP（bili）在 fetch 层重建 OpenAI 请求体，只认 `reasoning_content`，把 pi 以 `reasoning` 回传的历史思考当未知字段丢掉，并可能裁掉更早的消息。因此「请求里有／没有思考」不等于「pi 侧有没有」：页面用扩展在该次 provider 调用进入 fetch 前捕获的原始请求（有则优先）或已同步的 pi 会话历史，按 `tool_calls` 里的 id 对上号，把丢失的思考按普通思考块补显示在对应消息上，不额外标注。对照数据只影响展示，代理仍然原字节转发它收到的请求。
 
 ## 2. 内存模型（编辑功能的基础）
 
