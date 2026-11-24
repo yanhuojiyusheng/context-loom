@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isTransientStorageError } from './storage-errors.ts';
 
 interface Launch {
   pid: number;
@@ -75,7 +76,7 @@ export async function coordinateServiceStart(
     return child;
   } catch (error) {
     // Another launcher owns the short transaction; the caller probes again instead of blocking SQLite.
-    if ([5, 6].includes(Number((error as { errcode?: number }).errcode))) return undefined;
+    if (isTransientStorageError(error)) return undefined;
     throw error;
   } finally {
     db.close();

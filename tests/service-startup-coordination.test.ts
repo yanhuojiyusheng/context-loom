@@ -8,6 +8,35 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { ensureService } from '../src/service.ts';
+import { coordinateServiceStart } from '../src/service-startup.ts';
+
+test('startup coordination yields for SQLite extended busy and locked errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-startup-busy-'));
+  const baseUrl = 'http://127.0.0.1:1234';
+  try {
+    for (const error of [
+      Object.assign(new Error('snapshot busy'), { errcode: 517 }),
+      Object.assign(new Error('shared cache locked'), { errcode: 262 }),
+      new Error('SQLITE_BUSY: another launcher'),
+    ]) {
+      assert.equal(
+        await coordinateServiceStart(dir, baseUrl, async () => {
+          throw error;
+        }),
+        undefined,
+      );
+    }
+    const fatal = Object.assign(new Error('disk error'), { errcode: 10 });
+    await assert.rejects(
+      coordinateServiceStart(dir, baseUrl, async () => {
+        throw fatal;
+      }),
+      (error) => error === fatal,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 async function listen(server: Server) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
