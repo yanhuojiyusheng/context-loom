@@ -15,6 +15,7 @@ import {
 import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { lockDataDirectory } from './data-directory-lock.ts';
+import { createHomeSchema } from './home-index.ts';
 import {
   type MigrationVerification,
   migrateStorageCopy,
@@ -22,6 +23,7 @@ import {
 } from './storage-migration-copy.ts';
 import { upgradeLegacyCopy } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration, migrationMarker } from './storage-migration-state.ts';
+import { rollbackDigest } from './storage-rollback-digest.ts';
 import { storageSchemaVersion } from './storage-schema.ts';
 
 type Identity = { dev: number; ino: number; size: number; hash: string };
@@ -35,6 +37,8 @@ type Switch = {
   next: Identity;
   /** Ignores only SQLite header bookkeeping, after checkpointing into a standalone file. */
   contentHash: string;
+  /** Present on receipts which fingerprint durable rows separately from derived caches. */
+  durableHash?: string;
 };
 export type MigrationOptions = {
   onProgress?: (phase: string) => void;
@@ -99,6 +103,13 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
     // Verification just checked integrity and foreign keys; no writes followed it. Normalize
     // the standalone file without repeating that full scan of the same unchanged database.
     noCompanions(candidate);
+    // Include the exact cache schema in the receipt. Service startup will only seed its rows.
+    const target = new DatabaseSync(candidate);
+    try {
+      createHomeSchema(target);
+    } finally {
+      target.close();
+    }
     options.onProgress?.('normalizing-verified-copy');
     normalizeDatabase(candidate, false);
     options.onProgress?.('hashing-for-publication');
@@ -111,6 +122,7 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
       old: identity(active),
       next: identity(candidate),
       contentHash: digest(candidate, true),
+      durableHash: readRollbackDigest(candidate),
     };
     syncFile(active);
     syncFile(candidate);
@@ -161,10 +173,10 @@ export function rollbackMigration(dataDir: string, options: MigrationOptions = {
       if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > 0))
         throw new Error(`Automatic rollback refused: pending database journal ${active}${suffix}`);
     }
-    if (lstatSync(active).size !== last.next.size || digest(active, true) !== last.contentHash)
+    if (!matchesRollbackContents(active, last, true))
       throw new Error('Database changed after migration (new writes); automatic rollback refused');
-    normalizeDatabase(active);
-    if (digest(active, true) !== last.contentHash)
+    normalizeDatabase(active, last.durableHash === undefined);
+    if (!matchesRollbackContents(active, last))
       throw new Error('Database changed while preparing rollback; automatic rollback refused');
     const state: Switch = {
       format: 1,
@@ -184,6 +196,35 @@ export function rollbackMigration(dataDir: string, options: MigrationOptions = {
   } finally {
     release();
   }
+}
+
+function matchesRollbackContents(path: string, receipt: Switch, checkIntegrity = false): boolean {
+  const { size, dev, ino } = lstatSync(path);
+  if (receipt.durableHash === undefined)
+    return size === receipt.next.size && digest(path, true) === receipt.contentHash;
+  return (
+    dev === receipt.next.dev &&
+    ino === receipt.next.ino &&
+    readRollbackDigest(path, checkIntegrity) === receipt.durableHash
+  );
+}
+
+function readRollbackDigest(path: string, checkIntegrity = false): string {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=100; PRAGMA cache_size=-65536');
+    if (checkIntegrity) verifyIntegrity(db);
+    return rollbackDigest(db);
+  } finally {
+    db.close();
+  }
+}
+
+function verifyIntegrity(db: DatabaseSync): void {
+  const integrity = db.prepare('PRAGMA integrity_check').get()?.integrity_check;
+  if (integrity !== 'ok') throw new Error(`Database integrity check failed: ${integrity}`);
+  if (db.prepare('PRAGMA foreign_key_check').get())
+    throw new Error('Database foreign key check failed');
 }
 
 function finishSwitch(dir: string, state: Switch, progress?: (phase: string) => void): void {
@@ -239,12 +280,7 @@ function normalizeDatabase(path: string, checkIntegrity = true): void {
     db.exec('PRAGMA busy_timeout=100; PRAGMA synchronous=FULL; PRAGMA cache_size=-65536');
     const result = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
     if (Number(result?.busy) !== 0) throw new Error(`WAL checkpoint busy: ${path}`);
-    if (checkIntegrity) {
-      const integrity = db.prepare('PRAGMA integrity_check').get()?.integrity_check;
-      if (integrity !== 'ok') throw new Error(`Database integrity check failed: ${integrity}`);
-      if (db.prepare('PRAGMA foreign_key_check').all().length)
-        throw new Error('Database foreign key check failed');
-    }
+    if (checkIntegrity) verifyIntegrity(db);
     const mode = db.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode;
     if (mode !== 'delete') throw new Error(`Unable to normalize database journaling: ${mode}`);
   } finally {
@@ -390,7 +426,9 @@ function readSwitch(path: string): Switch {
     state.backup === state.candidate ||
     !validIdentity(state.old) ||
     !validIdentity(state.next) ||
-    !/^[a-f0-9]{64}$/.test(state.contentHash)
+    !/^[a-f0-9]{64}$/.test(state.contentHash) ||
+    (state.durableHash !== undefined &&
+      (typeof state.durableHash !== 'string' || !/^[a-f0-9]{64}$/.test(state.durableHash)))
   )
     throw new Error(`Invalid migration marker: ${path}`);
   return state;

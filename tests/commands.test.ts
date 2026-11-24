@@ -7,11 +7,13 @@ import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'nod
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { directoryKey } from '../src/diagnostic-log.ts';
 import { shortLine } from '../src/diagnostic-view.ts';
 import { Storage, verifyBackup } from '../src/storage.ts';
+import { schema10Ddl } from './storage-migration-fixture.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const LAUNCHER = fileURLToPath(new URL('../bin/loom.js', import.meta.url));
@@ -243,6 +245,54 @@ test('start, status, stop and restart manage one service process', async () => {
     pid = undefined;
   } finally {
     if (pid) await run(port, dir, 'stop');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a migrated database can be browsed and rolled back by the CLI', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-rollback-cli-'));
+  const port = await freePort();
+  const path = join(dir, 'loom.sqlite');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const legacy = new DatabaseSync(path);
+    legacy.exec(schema10Ddl);
+    legacy.exec(`PRAGMA user_version=10;
+      INSERT INTO records(id, session_id, created_at, status, summary, request, forwarded_request, response)
+      VALUES ('old', 'old-session', '2026-11-01', 'complete', '{}', '[]', '[]', '{"answer":"original"}');`);
+    legacy.close();
+    const migrate = await run(port, dir, 'storage', 'migrate', '--confirm');
+    assert.equal(migrate.code, 0, migrate.output);
+    const started = await run(port, dir, 'start');
+    assert.equal(started.code, 0, started.output);
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const response = await fetch(`${base}/api/home/sessions?format=summary`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(response.status, 200);
+      const result = (await response.json()) as { rows: { sessionId: string }[] };
+      if (result.rows.some((row) => row.sessionId === 'old-session')) break;
+      assert.ok(Date.now() < deadline, 'the homepage never indexed the migrated session');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const stopped = await run(port, dir, 'stop');
+    assert.equal(stopped.code, 0, stopped.output);
+    await assert.rejects(fetch(`${base}/api/status`, { signal: AbortSignal.timeout(500) }));
+    const rollback = await run(port, dir, 'storage', 'rollback', '--confirm');
+    assert.equal(rollback.code, 0, rollback.output);
+    const restored = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(restored.prepare('PRAGMA user_version').get()?.user_version, 10);
+      assert.equal(
+        restored.prepare("SELECT response FROM records WHERE id='old'").get()?.response,
+        '{"answer":"original"}',
+      );
+    } finally {
+      restored.close();
+    }
+  } finally {
+    if (await responds(port)) await run(port, dir, 'stop');
     await rm(dir, { recursive: true, force: true });
   }
 });

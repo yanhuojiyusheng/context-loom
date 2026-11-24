@@ -31,6 +31,62 @@ const fields = {
   model: 'model',
 };
 
+export function createHomeSchema(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS home_cache_state (
+    id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS home_session_versions (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS home_cache_dirty (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS home_session_rows (
+    key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
+    updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
+    summary TEXT NOT NULL, generated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
+  CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id);`);
+  for (const [sort, column] of Object.entries(fields)) {
+    for (const direction of ['asc', 'desc'])
+      db.exec(`CREATE INDEX IF NOT EXISTS home_rank_${sort}_${direction}
+      ON home_session_rows((${column} IS NULL), ${column} ${direction}, updated DESC, key)`);
+  }
+  const mark = (select: string) => `
+    INSERT INTO home_session_versions(session_id,revision) ${select}
+      ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+    INSERT INTO home_cache_dirty(session_id,revision) ${select}
+      ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+    UPDATE home_cache_state SET revision=revision+1 WHERE id=1;`;
+  const direct = (expression: string) => `SELECT ${expression},1 WHERE ${expression} IS NOT NULL`;
+  const source = (expression: string) =>
+    `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL`;
+  const record = (expression: string) =>
+    `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL`;
+  for (const table of [
+    'records',
+    'pi_sources',
+    'pi_hidden',
+    'pi_generations',
+    'request_costs',
+    'pi_costs',
+  ]) {
+    for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+      const refs = event === 'INSERT' ? ['NEW'] : event === 'DELETE' ? ['OLD'] : ['OLD', 'NEW'];
+      const body = refs
+        .map((ref) =>
+          mark(
+            table === 'pi_generations' || table === 'pi_costs'
+              ? source(`${ref}.source_id`)
+              : table === 'request_costs'
+                ? record(`${ref}.record_id`)
+                : direct(`${ref}.session_id`),
+          ),
+        )
+        .join('\n');
+      db.exec(`CREATE TRIGGER IF NOT EXISTS home_dirty_${table}_${event.toLowerCase()}
+        AFTER ${event} ON ${table} BEGIN ${body} END;`);
+    }
+  }
+}
+
 /** One row per ranked session; writes mark a key, and background work replaces just that key. */
 export class HomeIndex {
   private readonly db: DatabaseSync;
@@ -40,59 +96,7 @@ export class HomeIndex {
     this.db = db;
     this.load = load;
     if (!initialize) return;
-    db.exec(`CREATE TABLE IF NOT EXISTS home_cache_state (
-      id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS home_session_versions (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS home_cache_dirty (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS home_session_rows (
-      key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
-      updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
-      summary TEXT NOT NULL, generated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
-    CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id);`);
-    for (const [sort, column] of Object.entries(fields)) {
-      for (const direction of ['asc', 'desc'])
-        db.exec(`CREATE INDEX IF NOT EXISTS home_rank_${sort}_${direction}
-        ON home_session_rows((${column} IS NULL), ${column} ${direction}, updated DESC, key)`);
-    }
-    const mark = (select: string) => `
-      INSERT INTO home_session_versions(session_id,revision) ${select}
-        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
-      INSERT INTO home_cache_dirty(session_id,revision) ${select}
-        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
-      UPDATE home_cache_state SET revision=revision+1 WHERE id=1;`;
-    const direct = (expression: string) => `SELECT ${expression},1 WHERE ${expression} IS NOT NULL`;
-    const source = (expression: string) =>
-      `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL`;
-    const record = (expression: string) =>
-      `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL`;
-    for (const table of [
-      'records',
-      'pi_sources',
-      'pi_hidden',
-      'pi_generations',
-      'request_costs',
-      'pi_costs',
-    ]) {
-      for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
-        const refs = event === 'INSERT' ? ['NEW'] : event === 'DELETE' ? ['OLD'] : ['OLD', 'NEW'];
-        const body = refs
-          .map((ref) =>
-            mark(
-              table === 'pi_generations' || table === 'pi_costs'
-                ? source(`${ref}.source_id`)
-                : table === 'request_costs'
-                  ? record(`${ref}.record_id`)
-                  : direct(`${ref}.session_id`),
-            ),
-          )
-          .join('\n');
-        db.exec(`CREATE TRIGGER IF NOT EXISTS home_dirty_${table}_${event.toLowerCase()}
-          AFTER ${event} ON ${table} BEGIN ${body} END;`);
-      }
-    }
+    createHomeSchema(db);
     const state = db.prepare('SELECT version FROM home_cache_state WHERE id=1').get();
     if (state?.version !== version) {
       db.exec('SAVEPOINT home_seed');

@@ -189,6 +189,23 @@ test('rollback refuses new writes without deleting either database', () => {
   }
 });
 
+test('rollback refuses a damaged migrated database without changing either file', () => {
+  const f = fixture();
+  try {
+    const { backup } = migrateStorage(f.dir);
+    const backupBytes = readFileSync(backup);
+    const activeBytes = readFileSync(f.path);
+    // The first btree page starts after the 100-byte SQLite header.
+    activeBytes[100] = 0;
+    writeFileSync(f.path, activeBytes);
+    assert.throws(() => rollbackMigration(f.dir), /malformed|integrity|corrupt/i);
+    assert.deepEqual(readFileSync(f.path), activeBytes);
+    assert.deepEqual(readFileSync(backup), backupBytes);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test('refused rollback preserves committed WAL contents', () => {
   const f = fixture(9);
   try {
