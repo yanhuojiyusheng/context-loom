@@ -36,7 +36,12 @@ import {
   PiRevisionMismatchError,
 } from './storage-errors.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
-import { createStorageSchema, legacySchemaError, storageSchemaVersion } from './storage-schema.ts';
+import {
+  createStorageSchema,
+  legacySchemaError,
+  restartRecoveryError,
+  storageSchemaVersion,
+} from './storage-schema.ts';
 import { type SnapshotEntry, SnapshotStore } from './storage-snapshots.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
@@ -1504,9 +1509,9 @@ export class Storage {
     return Number(
       this.db
         .prepare(
-          "UPDATE records SET status = 'interrupted', error = 'Interrupted by restart' WHERE status = 'in_progress'",
+          "UPDATE records SET status = 'interrupted', error = ? WHERE status = 'in_progress'",
         )
-        .run().changes,
+        .run(restartRecoveryError).changes,
     );
   }
 

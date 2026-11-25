@@ -39,6 +39,8 @@ type Switch = {
   contentHash: string;
   /** Present on receipts which fingerprint durable rows separately from derived caches. */
   durableHash?: string;
+  /** Exact durable contents expected after startup marks the original unfinished records. */
+  recoveredHash?: string;
 };
 export type MigrationOptions = {
   onProgress?: (phase: string) => void;
@@ -113,6 +115,7 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
     options.onProgress?.('normalizing-verified-copy');
     normalizeDatabase(candidate, false);
     options.onProgress?.('hashing-for-publication');
+    const [durableHash, recoveredHash] = readRollbackDigests(candidate, false, true);
     const state: Switch = {
       format: 1,
       operation: 'migrate',
@@ -122,7 +125,8 @@ export function migrateStorage(dataDir: string, options: MigrationOptions = {}):
       old: identity(active),
       next: identity(candidate),
       contentHash: digest(candidate, true),
-      durableHash: readRollbackDigest(candidate),
+      durableHash,
+      ...(recoveredHash === undefined ? {} : { recoveredHash }),
     };
     syncFile(active);
     syncFile(candidate);
@@ -202,19 +206,21 @@ function matchesRollbackContents(path: string, receipt: Switch, checkIntegrity =
   const { size, dev, ino } = lstatSync(path);
   if (receipt.durableHash === undefined)
     return size === receipt.next.size && digest(path, true) === receipt.contentHash;
-  return (
-    dev === receipt.next.dev &&
-    ino === receipt.next.ino &&
-    readRollbackDigest(path, checkIntegrity) === receipt.durableHash
-  );
+  if (dev !== receipt.next.dev || ino !== receipt.next.ino) return false;
+  const [current] = readRollbackDigests(path, checkIntegrity);
+  return current === receipt.durableHash || current === receipt.recoveredHash;
 }
 
-function readRollbackDigest(path: string, checkIntegrity = false): string {
+function readRollbackDigests(path: string, checkIntegrity: boolean, includeRecovery = false) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout=100; PRAGMA cache_size=-65536');
     if (checkIntegrity) verifyIntegrity(db);
-    return rollbackDigest(db);
+    const durable = rollbackDigest(db);
+    const recoverable =
+      includeRecovery &&
+      db.prepare("SELECT 1 FROM records WHERE status = 'in_progress' LIMIT 1").get();
+    return [durable, recoverable ? rollbackDigest(db, true) : undefined] as const;
   } finally {
     db.close();
   }
@@ -428,7 +434,11 @@ function readSwitch(path: string): Switch {
     !validIdentity(state.next) ||
     !/^[a-f0-9]{64}$/.test(state.contentHash) ||
     (state.durableHash !== undefined &&
-      (typeof state.durableHash !== 'string' || !/^[a-f0-9]{64}$/.test(state.durableHash)))
+      (typeof state.durableHash !== 'string' || !/^[a-f0-9]{64}$/.test(state.durableHash))) ||
+    (state.recoveredHash !== undefined &&
+      (state.durableHash === undefined ||
+        typeof state.recoveredHash !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(state.recoveredHash)))
   )
     throw new Error(`Invalid migration marker: ${path}`);
   return state;

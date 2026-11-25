@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -188,6 +196,84 @@ test('rollback refuses new writes without deleting either database', () => {
     f.cleanup();
   }
 });
+
+test('verified automatic recovery alone still allows rollback', () => {
+  const f = fixture();
+  try {
+    const legacy = new DatabaseSync(f.path);
+    legacy.exec(`INSERT INTO records (id, created_at, status, summary, request, forwarded_request)
+      VALUES ('unfinished', '2026-11-02', 'in_progress', '{}', '[]', '[]')`);
+    legacy.close();
+    migrateStorage(f.dir);
+    const storage = new Storage(f.path);
+    // The only write after migration is the restart marker the migration itself predicted.
+    assert.equal(storage.recover(), 1);
+    assert.deepEqual(
+      storage.get('unfinished')?.status,
+      'interrupted',
+      'recovery must have rewritten the unfinished record',
+    );
+    storage.close();
+    rollbackMigration(f.dir);
+    assert.equal(version(f.path), 10);
+    const restored = new DatabaseSync(f.path, { readOnly: true });
+    try {
+      assert.deepEqual(
+        { ...restored.prepare("SELECT status, error FROM records WHERE id='unfinished'").get() },
+        { status: 'in_progress', error: null },
+      );
+    } finally {
+      restored.close();
+    }
+    // The schema 10 file becomes the active database and the migrated one is kept aside.
+    assert.equal(existsSync(join(f.dir, '.loom-migration.json')), false);
+    const aside = readdirSync(f.dir).filter((name) => name.startsWith('loom.sqlite.pre-rollback-'));
+    assert.equal(aside.length, 1, `expected one pre-rollback copy, got ${aside.join(', ')}`);
+    assert.ok(aside[0]);
+    assert.equal(version(join(f.dir, aside[0])), 12);
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const change of ['body', 'error', 'other status', 'old receipt'] as const) {
+  test(`rollback rejects recovery accompanied by a changed ${change}`, () => {
+    const f = fixture();
+    try {
+      const legacy = new DatabaseSync(f.path);
+      legacy.exec(`INSERT INTO records (id, created_at, status, summary, request, forwarded_request)
+        VALUES ('unfinished', '2026-11-02', 'in_progress', '{}', '[]', '[]')`);
+      legacy.close();
+      const { backup } = migrateStorage(f.dir);
+      if (change === 'old receipt') {
+        const path = join(f.dir, '.loom-migration-last.json');
+        const receipt = JSON.parse(readFileSync(path, 'utf8'));
+        delete receipt.recoveredHash;
+        writeFileSync(path, JSON.stringify(receipt));
+      }
+      const storage = new Storage(f.path);
+      assert.equal(storage.recover(), 1);
+      storage.close();
+      const active = new DatabaseSync(f.path);
+      if (change === 'body')
+        active.exec("UPDATE records SET question = 'changed' WHERE id = 'unfinished'");
+      else if (change === 'error')
+        active.exec("UPDATE records SET error = 'different cause' WHERE id = 'unfinished'");
+      else if (change === 'other status')
+        active.exec(
+          "UPDATE records SET status = 'interrupted', error = 'Interrupted by restart' WHERE id = 'old'",
+        );
+      active.close();
+      const activeBytes = readFileSync(f.path);
+      const backupBytes = readFileSync(backup);
+      assert.throws(() => rollbackMigration(f.dir), /changed|writes/i);
+      assert.deepEqual(readFileSync(f.path), activeBytes);
+      assert.deepEqual(readFileSync(backup), backupBytes);
+    } finally {
+      f.cleanup();
+    }
+  });
+}
 
 test('rollback refuses a damaged migrated database without changing either file', () => {
   const f = fixture();

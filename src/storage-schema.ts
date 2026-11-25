@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
  * an automatic upgrade at startup.
  */
 export const storageSchemaVersion = 12;
+export const restartRecoveryError = 'Interrupted by restart';
 
 /** Newest legacy version the offline migration must be able to read as a source. */
 export const lastMigratableSchemaVersion = 11;

@@ -299,12 +299,20 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
     legacy.exec(schema10Ddl);
     legacy.exec(`PRAGMA user_version=10;
       INSERT INTO records(id, session_id, created_at, status, summary, request, forwarded_request, response)
-      VALUES ('old', 'old-session', '2026-11-01', 'complete', '{}', '[]', '[]', '{"answer":"original"}');`);
+      VALUES ('old', 'old-session', '2026-11-01', 'complete', '{}', '[]', '[]', '{"answer":"original"}'),
+             ('00000000-0000-4000-8000-000000000002', 'old-session', '2026-11-02', 'in_progress', '{}', '[]', '[]', NULL);`);
     legacy.close();
     const migrate = await run(port, dir, 'storage', 'migrate', '--confirm');
     assert.equal(migrate.code, 0, migrate.output);
     const started = await run(port, dir, 'start');
     assert.equal(started.code, 0, started.output);
+    const detail = await fetch(`${base}/api/requests/00000000-0000-4000-8000-000000000002`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(detail.status, 200);
+    const interrupted = await detail.json();
+    assert.equal(interrupted.state, 'interrupted');
+    assert.equal(interrupted.error, 'Interrupted by restart');
     const deadline = Date.now() + 10_000;
     for (;;) {
       const response = await fetch(`${base}/api/home/sessions?format=summary`, {
@@ -328,6 +336,12 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
         restored.prepare("SELECT response FROM records WHERE id='old'").get()?.response,
         '{"answer":"original"}',
       );
+      const unfinished = restored
+        .prepare(
+          "SELECT status, error, response FROM records WHERE id='00000000-0000-4000-8000-000000000002'",
+        )
+        .get();
+      assert.deepEqual({ ...unfinished }, { status: 'in_progress', error: null, response: null });
     } finally {
       restored.close();
     }
@@ -336,6 +350,60 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const change of ['new write', 'database damage'] as const) {
+  test(`CLI refuses rollback after ${change} and preserves both databases`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-rollback-refused-'));
+    const port = await freePort();
+    const path = join(dir, 'loom.sqlite');
+    try {
+      {
+        using legacy = new DatabaseSync(path);
+        legacy.exec(schema10Ddl);
+        legacy.exec(`PRAGMA user_version=10;
+          INSERT INTO records(id, created_at, status, summary, request, forwarded_request)
+          VALUES ('old', '2026-11-01', 'complete', '{}', '[]', '[]');`);
+      }
+      const migrate = await runWithHome(port, dir, dir, 'storage', 'migrate', '--confirm');
+      assert.equal(migrate.code, 0, migrate.output);
+      const receiptPath = join(dir, '.loom-migration-last.json');
+      const receipt = await readFile(receiptPath, 'utf8');
+      const backupPath = join(dir, (JSON.parse(receipt) as { backup: string }).backup);
+      const backup = await readFile(backupPath);
+      if (change === 'new write') {
+        const storage = new Storage(path);
+        try {
+          storage.create({ id: 'new-write', createdAt: '2026-11-03', request: { messages: [] } });
+        } finally {
+          storage.close();
+        }
+      } else {
+        const bytes = await readFile(path);
+        bytes[100] = 0; // Invalidate the first btree page, after the SQLite header.
+        await writeFile(path, bytes);
+      }
+      const active = await readFile(path);
+      const refused = await runWithHome(port, dir, dir, 'storage', 'rollback', '--confirm');
+      assert.equal(refused.code, 1, refused.output);
+      assert.match(
+        refused.output,
+        change === 'new write' ? /changed.*new writes/i : /malformed|integrity|corrupt/i,
+      );
+      assert.deepEqual(await readFile(path), active);
+      assert.deepEqual(await readFile(backupPath), backup);
+      assert.equal(await readFile(receiptPath, 'utf8'), receipt);
+      if (change === 'new write') {
+        using kept = new DatabaseSync(path, { readOnly: true });
+        assert.equal(
+          kept.prepare("SELECT id FROM records WHERE id='new-write'").get()?.id,
+          'new-write',
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('restart stops the old process before starting a new one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-cmd-'));
