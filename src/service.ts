@@ -548,14 +548,6 @@ function alive(pid: number): boolean {
     return errorCode(error) === 'EPERM';
   }
 }
-async function portFree(baseUrl: string): Promise<boolean> {
-  try {
-    return (await probe(baseUrl)) === null;
-  } catch {
-    // 端口被别的服务接管了：我们的进程已经不监听这里。
-    return false;
-  }
-}
 async function shutdownResult(path: string): Promise<string> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -601,11 +593,11 @@ export async function stopService(
     }
   }
   for (let attempt = 0; attempt < 650; attempt++) {
-    if (!alive(existing.pid) && (await portFree(baseUrl))) {
+    if (!alive(existing.pid) && !(await listening(new URL(baseUrl)))) {
+      releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
       const result = await shutdownResult(resultPath);
       await rm(resultPath, { force: true });
       if (result !== 'ok') throw new Error(`Loom shutdown failed: ${result}`);
-      releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
       return existing;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
