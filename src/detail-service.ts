@@ -5,7 +5,9 @@ import type {
   RecordDetailJob,
   RecordDetailResult,
 } from './pi-detail-worker.ts';
+import type { piHistoryThinking } from './pi-thinking.ts';
 import type { decodeResponse } from './protocol.ts';
+import { runRead } from './read-deadline.ts';
 import type { TokenEstimate } from './tokens.ts';
 
 type CurrentTokenResult = { tokens: TokenEstimate; bytes: number };
@@ -92,6 +94,7 @@ export class DetailService {
         record?: RecordDetailResult;
         current?: CurrentTokenResult;
         response?: DecodedResponse;
+        thinking?: ReturnType<typeof piHistoryThinking>;
         error?: string;
       }) => {
         if (message.id === undefined) return;
@@ -99,7 +102,10 @@ export class DetailService {
         if (!task) return;
         this.active.delete(message.id);
         if (message.error !== undefined) task.reject(new Error(message.error));
-        else task.resolve(message.current ?? message.record ?? message.response ?? message);
+        else
+          task.resolve(
+            message.current ?? message.record ?? message.response ?? message.thinking ?? message,
+          );
         this.pump();
       },
     );
@@ -196,6 +202,12 @@ export class DetailService {
         if (index >= 0) {
           queue.splice(index, 1);
           task.reject(new Error(cancelled));
+        } else if (!task.live && this.active.delete(task.id)) {
+          task.reject(new Error(cancelled));
+          const worker = this.worker;
+          this.worker = undefined;
+          void worker?.terminate();
+          this.pump();
         }
       },
     };
@@ -236,7 +248,7 @@ export class DetailService {
   }
 
   /** Project a pi branch; `load` reads storage and runs only on a cache miss. */
-  piDetail(key: string, load: () => Promise<PiDetailJob | null>) {
+  piDetail(key: string, load: (signal: AbortSignal) => Promise<PiDetailJob | null>) {
     const cached = this.piCache.get(key);
     if (cached) {
       // Keep a repeatedly opened history at the young end of the cache.
@@ -248,12 +260,11 @@ export class DetailService {
       const release = this.reservePi();
       if (!release) return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
       let cancelJob = () => {};
-      let abandoned = false;
+      const controller = new AbortController();
       const promise = (async () => {
         try {
-          const job = await load();
-          // Everyone stopped waiting while storage was read; never start the projection.
-          if (abandoned) throw new Error(cancelled);
+          const job = await runRead(controller.signal, () => load(controller.signal));
+          controller.signal.throwIfAborted();
           if (!job)
             return {
               status: 404,
@@ -268,6 +279,7 @@ export class DetailService {
           );
           cancelJob = submitted.cancel;
           const result = await submitted.promise;
+          controller.signal.throwIfAborted();
           this.cachePiDetail(key, result);
           return result;
         } finally {
@@ -277,7 +289,8 @@ export class DetailService {
       return {
         promise,
         cancel: () => {
-          abandoned = true;
+          controller.abort(new Error(cancelled));
+          release();
           cancelJob();
         },
       };
@@ -300,7 +313,7 @@ export class DetailService {
 
   /** Token estimates for one captured request and its predecessor, keyed by content version.
    * `load` runs only on a cache miss, so a warm entry never re-reads the previous record. */
-  recordDetail(key: string, load: () => Promise<RecordDetailJob>) {
+  recordDetail(key: string, load: (signal: AbortSignal) => Promise<RecordDetailJob>) {
     const cached = this.recordCache.get(key);
     if (cached) {
       this.recordCache.delete(key);
@@ -309,17 +322,17 @@ export class DetailService {
     }
     return this.share(key, this.recordShared, () => {
       let cancelJob = () => {};
-      let abandoned = false;
+      const controller = new AbortController();
       const promise = (async () => {
-        const job = await load();
-        // The browser stopped waiting while storage was being read; skip the worker job.
-        if (abandoned) throw new Error(cancelled);
+        const job = await runRead(controller.signal, () => load(controller.signal));
+        controller.signal.throwIfAborted();
         const submitted = this.submit<RecordDetailResult>(
           (id) => ({ id, kind: 'record', ...job }),
           false,
         );
         cancelJob = submitted.cancel;
         const result = await submitted.promise;
+        controller.signal.throwIfAborted();
         if (this.recordCache.size >= maxRecordCacheEntries) {
           const oldest = this.recordCache.keys().next();
           if (!oldest.done) this.recordCache.delete(oldest.value);
@@ -330,7 +343,7 @@ export class DetailService {
       return {
         promise,
         cancel: () => {
-          abandoned = true;
+          controller.abort(new Error(cancelled));
           cancelJob();
         },
       };
@@ -373,6 +386,14 @@ export class DetailService {
     });
   }
 
+  /** Recover readable thinking from stored history under the same projection capacity limit. */
+  historyThinking(rows: PiDetailJob['rows'], branchId: string | null) {
+    return this.submit<ReturnType<typeof piHistoryThinking>>(
+      (id) => ({ id, kind: 'thinking', rows, branchId }),
+      true,
+    );
+  }
+
   /** Reconstruct a response off the HTTP thread; 32 MiB of SSE must not stall other requests. */
   decode(raw: string, streaming: boolean): Promise<DecodedResponse> {
     return this.submit<DecodedResponse>(
@@ -385,6 +406,9 @@ export class DetailService {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const entry of this.piShared.values()) entry.cancel();
+    for (const entry of this.recordShared.values()) entry.cancel();
+    for (const entry of this.currentShared.values()) entry.cancel();
     const worker = this.worker;
     this.worker = undefined;
     const tasks = [...this.liveTasks.splice(0), ...this.tasks.splice(0), ...this.active.values()];

@@ -1,8 +1,10 @@
 import { Worker } from 'node:worker_threads';
+import { ReadDeadlineError, readScope, waitForRead } from './read-deadline.ts';
 import type {
   CheckpointState,
   Completion,
   CreateRecord,
+  PiHistoryBackfill,
   PiReplayOutcome,
   QueuedRecordWrite,
   Storage,
@@ -30,6 +32,11 @@ export class AsyncStorage {
   private readonly path: string;
   private readonly readOnly: boolean;
   private reader: AsyncStorage | undefined;
+  private readerRetiring: Promise<number> | undefined;
+  /** Serialized background home-index rebuilds on their own connection. */
+  private homePending: Promise<unknown> | undefined;
+  private homeWorker: Worker | undefined;
+  private readonly fail: (error: Error) => void;
   private pendingHomeTitles: Promise<void> | undefined;
   private lastMaintenance: StorageMaintenance | null = null;
   private lastMaintenanceError: string | null = null;
@@ -78,6 +85,7 @@ export class AsyncStorage {
       this.background.length = 0;
       this.inFlight = undefined;
     };
+    this.fail = fail;
     this.worker.on(
       'message',
       (message: {
@@ -155,31 +163,89 @@ export class AsyncStorage {
     args: unknown[],
     priority: StoragePriority = 'background',
     budgetMs?: number,
+    signal?: AbortSignal,
+    cancelActive?: () => void,
   ): Promise<T> {
     if (this.closing && method !== 'close') throw new Error('Storage is closing');
     const enqueuedAt = performance.now();
-    await this.ready;
+    if (signal) await waitForRead(this.ready, signal);
+    else await this.ready;
+    signal?.throwIfAborted();
     if (this.failure) throw this.failure;
     return new Promise<T>((resolve, reject) => {
       const id = ++this.nextId;
-      this.pending.set(id, { resolve: (value) => resolve(value as T), reject });
       const queue = this[priority];
-      queue.push({
+      const job: Job = {
         id,
         method,
         priority,
         args,
         ...(budgetMs === undefined ? {} : { budget: { ms: budgetMs, at: enqueuedAt } }),
+      };
+      const cleanup = () => signal?.removeEventListener('abort', abort);
+      const abort = () => {
+        const index = queue.indexOf(job);
+        if (index >= 0) {
+          queue.splice(index, 1);
+          this.pending.delete(id);
+        } else if (this.inFlight === id) cancelActive?.();
+        reject(signal?.reason);
+      };
+      this.pending.set(id, {
+        resolve: (value) => {
+          cleanup();
+          resolve(value as T);
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
       });
+      signal?.addEventListener('abort', abort, { once: true });
+      queue.push(job);
       this.pump();
     });
   }
+  private scopedRead<T>(
+    method: string,
+    args: unknown[],
+    priority: StoragePriority = 'interactive',
+  ): Promise<T> {
+    return readScope.getStore() ? this.read(method, args) : this.call(method, args, priority);
+  }
   private async read<T>(method: string, args: unknown[]): Promise<T> {
-    await this.ready;
+    const signal = readScope.getStore();
+    if (this.readOnly || this.path === ':memory:')
+      return this.call<T>(method, args, 'interactive', undefined, signal);
+    if (signal) await waitForRead(this.ready, signal);
+    else await this.ready;
+    if (this.readerRetiring) {
+      if (signal) await waitForRead(this.readerRetiring, signal);
+      else await this.readerRetiring;
+    }
+    signal?.throwIfAborted();
     if (this.closing) throw new Error('Storage is closing');
-    if (this.readOnly || this.path === ':memory:') return this.call<T>(method, args, 'interactive');
     this.reader ??= new AsyncStorage(this.path, true);
-    return this.reader.call<T>(method, args, 'interactive');
+    const reader = this.reader;
+    const retire = () => {
+      if (this.reader !== reader) return;
+      this.reader = undefined;
+      clearInterval(reader.maintenanceTimer);
+      reader.fail(new ReadDeadlineError());
+      reader.worker.unref();
+      // Keep at most one retiring reader if SQLite is inside an uninterruptible native call.
+      this.readerRetiring = reader.worker.terminate().finally(() => {
+        this.readerRetiring = undefined;
+      });
+      void this.readerRetiring.catch(() => {});
+    };
+    try {
+      return await reader.call<T>(method, args, 'interactive', undefined, signal, retire);
+    } catch (error) {
+      if (reader.failure || (signal?.aborted && this.reader === reader && !reader.inFlight))
+        retire();
+      throw error;
+    }
   }
   create(input: CreateRecord, budgetMs?: number): Promise<void> {
     return this.call('create', [input], 'live', budgetMs);
@@ -206,7 +272,7 @@ export class AsyncStorage {
     return this.call('putPiPayload', [key, body, at], 'payload', 30_000);
   }
   readPiPayload(key: string): Promise<string | undefined> {
-    return this.call('readPiPayload', [key], 'interactive');
+    return this.scopedRead('readPiPayload', [key]);
   }
   listPiPayloads(): Promise<ReturnType<Storage['listPiPayloads']>> {
     return this.call('listPiPayloads', []);
@@ -287,10 +353,83 @@ export class AsyncStorage {
     return page;
   }
   refreshHomeCache(limit = 4): Promise<ReturnType<Storage['refreshHomeCache']>> {
-    return this.call('refreshHomeCache', [limit]);
+    const signal = readScope.getStore();
+    // 首页索引只重建可重算的派生表；它跑在独立连接上，超时能直接终止连接，
+    // 不会把主队列（真实写入）堵在一条不可中断的同步 SQL 后面。
+    if (this.readOnly || this.path === ':memory:')
+      return this.call('refreshHomeCache', [limit], 'background', undefined, signal);
+    return this.homeRefresh(limit, signal);
+  }
+  private async homeRefresh(
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<ReturnType<Storage['refreshHomeCache']>> {
+    if (this.homePending) await (signal ? waitForRead(this.homePending, signal) : this.homePending);
+    if (this.closing) throw new Error('Storage is closing');
+    this.homeWorker ??= this.spawnHome();
+    const worker = this.homeWorker;
+    const done = new Promise<ReturnType<Storage['refreshHomeCache']>>((resolve, reject) => {
+      const cleanup = () => {
+        worker.off('message', message);
+        worker.off('error', failed);
+        worker.off('exit', exited);
+        signal?.removeEventListener('abort', abort);
+      };
+      const stop = () => {
+        if (this.homeWorker === worker) this.homeWorker = undefined;
+        void worker.terminate();
+      };
+      const message = (value: { ready?: boolean; refreshed?: unknown; error?: string }) => {
+        if (value.ready === false) {
+          cleanup();
+          stop();
+          reject(storageError(value.error ?? 'Home worker failed'));
+        } else if (value.refreshed !== undefined) {
+          cleanup();
+          resolve(value.refreshed as ReturnType<Storage['refreshHomeCache']>);
+        }
+      };
+      const failed = (error: Error) => {
+        cleanup();
+        stop();
+        reject(error);
+      };
+      const exited = (code: number) => {
+        cleanup();
+        stop();
+        reject(new Error(`Home worker exited (${code})`));
+      };
+      const abort = () => {
+        cleanup();
+        stop();
+        reject(signal?.reason ?? new ReadDeadlineError());
+      };
+      worker.on('message', message);
+      worker.on('error', failed);
+      worker.on('exit', exited);
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener('abort', abort, { once: true });
+      worker.postMessage({ limit });
+    });
+    const tracked = done.finally(() => {
+      if (this.homePending === tracked) this.homePending = undefined;
+    });
+    this.homePending = tracked;
+    return tracked;
+  }
+  private spawnHome(): Worker {
+    const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
+      workerData: { path: this.path, readOnly: false, home: true },
+    });
+    // 后台索引连接不能自己吊住进程。
+    worker.unref();
+    return worker;
   }
   homeOverviewSnapshot(): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
-    return this.call('homeOverviewSnapshot', [], 'interactive');
+    return this.scopedRead('homeOverviewSnapshot', []);
   }
   sessionRecordPage(
     ...args: Parameters<Storage['sessionRecordPage']>
@@ -300,7 +439,7 @@ export class AsyncStorage {
   homeSessionPage(
     ...args: Parameters<Storage['homeSessionPage']>
   ): Promise<ReturnType<Storage['homeSessionPage']>> {
-    return this.call('homeSessionPage', args, 'interactive');
+    return this.scopedRead('homeSessionPage', args);
   }
   previousRecordId(id: string): Promise<string | undefined> {
     return this.read('previousRecordId', [id]);
@@ -308,7 +447,7 @@ export class AsyncStorage {
   compareRequests(
     ...args: Parameters<Storage['compareRequests']>
   ): Promise<ReturnType<Storage['compareRequests']>> {
-    return this.call('compareRequests', args, 'interactive');
+    return this.scopedRead('compareRequests', args);
   }
   get(id: string): Promise<ReturnType<Storage['get']>> {
     return this.read('get', [id]);
@@ -331,18 +470,36 @@ export class AsyncStorage {
     return this.call('putPiSource', args);
   }
   listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
-    return this.call('listPiSourceRefs', [], 'interactive');
+    return this.scopedRead('listPiSourceRefs', []);
   }
   piHistoryRevision(
     ...args: Parameters<Storage['piHistoryRevision']>
   ): Promise<ReturnType<Storage['piHistoryRevision']>> {
-    return this.call('piHistoryRevision', args, 'interactive');
+    return this.scopedRead('piHistoryRevision', args);
+  }
+  private async historyRead<T>(method: string, args: unknown[]): Promise<T> {
+    const signal = readScope.getStore();
+    if ((!signal && !this.readOnly) || this.path === ':memory:')
+      return this.call<T>(method, args, 'interactive', undefined, signal);
+    const { result, backfill } = await this.read<{ result: T; backfill: PiHistoryBackfill }>(
+      method,
+      args,
+    );
+    signal?.throwIfAborted();
+    // Once dispatched, a transaction keeps its normal commit behavior. Expired work still queued
+    // for the writer is removed by call(), so a cancelled read cannot start a new write.
+    if (
+      !this.readOnly &&
+      (backfill.costs.length || backfill.views.length || backfill.totals.length)
+    )
+      await this.call('commitPiHistoryBackfill', [backfill], 'interactive', undefined, signal);
+    signal?.throwIfAborted();
+    return result;
   }
   listPiSources(
     sourceIds?: Parameters<Storage['listPiSources']>[0],
   ): Promise<ReturnType<Storage['listPiSources']>> {
-    // 一次 worker 往返：批量与全量都由 Storage 内部处理，不再逐来源循环。
-    return this.call('listPiSources', [sourceIds], 'interactive');
+    return this.historyRead('listPiSources', [sourceIds]);
   }
   beginPiGeneration(
     ...args: Parameters<Storage['beginPiGeneration']>
@@ -362,17 +519,17 @@ export class AsyncStorage {
   getPiSourceRef(
     ...args: Parameters<Storage['getPiSourceRef']>
   ): Promise<ReturnType<Storage['getPiSourceRef']>> {
-    return this.call('getPiSourceRef', args, 'interactive');
+    return this.scopedRead('getPiSourceRef', args);
   }
   getPiProgress(
     ...args: Parameters<Storage['getPiProgress']>
   ): Promise<ReturnType<Storage['getPiProgress']>> {
-    return this.call('getPiProgress', args, 'interactive');
+    return this.scopedRead('getPiProgress', args);
   }
   getPiCheckpoint(
     ...args: Parameters<Storage['getPiCheckpoint']>
   ): Promise<ReturnType<Storage['getPiCheckpoint']>> {
-    return this.call('getPiCheckpoint', args, 'interactive');
+    return this.scopedRead('getPiCheckpoint', args);
   }
   savePiVerifiedFile(
     ...args: Parameters<Storage['savePiVerifiedFile']>
@@ -383,7 +540,7 @@ export class AsyncStorage {
   listPiGenerations(
     ...args: Parameters<Storage['listPiGenerations']>
   ): Promise<ReturnType<Storage['listPiGenerations']>> {
-    return this.call('listPiGenerations', args, 'interactive');
+    return this.scopedRead('listPiGenerations', args);
   }
   commitPiBatch(
     ...args: Parameters<Storage['commitPiBatch']>
@@ -411,23 +568,29 @@ export class AsyncStorage {
     return this.call('discardPiGeneration', args);
   }
   lastSessionCostTotals(): Promise<ReturnType<Storage['lastSessionCostTotals']>> {
-    return this.call('lastSessionCostTotals', []);
+    return this.scopedRead('lastSessionCostTotals', [], 'background');
   }
   async listSessionCostTotals(): Promise<ReturnType<Storage['listSessionCostTotals']>> {
     for (let attempt = 0; attempt < 3; attempt++) {
+      const signal = readScope.getStore();
       const sources = await this.call<ReturnType<Storage['sessionCostPreparation']>>(
         'sessionCostPreparation',
         [],
+        'background',
+        undefined,
+        signal,
       );
       for (const source of sources) {
         const token = String(++this.costBatchId);
         try {
           while (
-            !(await this.call<boolean>('prepareSessionCostBatch', [
-              token,
-              source.id,
-              source.identity,
-            ]))
+            !(await this.call<boolean>(
+              'prepareSessionCostBatch',
+              [token, source.id, source.identity],
+              'background',
+              undefined,
+              signal,
+            ))
           ) {}
         } finally {
           await this.call('cancelCostBatch', [token]);
@@ -436,9 +599,13 @@ export class AsyncStorage {
       const token = String(++this.costBatchId);
       try {
         for (;;) {
-          const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>('nextTotalsBatch', [
-            token,
-          ]);
+          const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>(
+            'nextTotalsBatch',
+            [token],
+            'background',
+            undefined,
+            signal,
+          );
           if (!step.done) continue;
           if (step.result != null) return step.result;
           break;
@@ -468,7 +635,7 @@ export class AsyncStorage {
   listPiEntryPreview(
     ...args: Parameters<Storage['listPiEntryPreview']>
   ): Promise<ReturnType<Storage['listPiEntryPreview']>> {
-    return this.call('listPiEntryPreview', args, 'interactive');
+    return this.scopedRead('listPiEntryPreview', args);
   }
   /**
    * One page of full history entries. The caller drives the cursor and passes `revision` back as
@@ -478,7 +645,7 @@ export class AsyncStorage {
   listPiEntriesBatch(
     ...args: Parameters<Storage['listPiEntriesBatch']>
   ): Promise<ReturnType<Storage['listPiEntriesBatch']>> {
-    return this.call('listPiEntriesBatch', args, 'interactive');
+    return this.historyRead('listPiEntriesBatch', args);
   }
   async listPiEntries(sourceId: string): Promise<ReturnType<Storage['listPiEntries']>> {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -490,10 +657,9 @@ export class AsyncStorage {
       const entries: ReturnType<Storage['listPiEntries']> = [];
       let after = -1;
       for (;;) {
-        const batch = await this.call<ReturnType<Storage['listPiEntries']>>(
+        const batch = await this.historyRead<ReturnType<Storage['listPiEntries']>>(
           'listPiEntries',
           [sourceId, after, 32],
-          'interactive',
         );
         entries.push(...batch);
         const last = batch.at(-1);
@@ -548,7 +714,7 @@ export class AsyncStorage {
   getPiSyncState(
     ...args: Parameters<Storage['getPiSyncState']>
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
-    return this.call('getPiSyncState', args);
+    return this.scopedRead('getPiSyncState', args, 'background');
   }
   close(): Promise<void> {
     clearInterval(this.maintenanceTimer);
@@ -559,6 +725,7 @@ export class AsyncStorage {
         if (!this.failure) await this.call('close', []);
       } finally {
         await this.reader?.close();
+        void this.homeWorker?.terminate();
         await this.worker.terminate();
       }
     })();

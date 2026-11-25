@@ -1594,11 +1594,12 @@ test('a starting request is forwarded while a cleanup is already running', async
   await fixture(async ({ base, storage, dir }) => {
     const { file, path } = await importSource(base, storage, dir);
     await rm(file);
-    const create = storage.create.bind(storage);
-    let captured: Promise<void> | undefined;
-    storage.create = (...args) => {
-      captured = create(...args);
-      return captured;
+    const completion = Promise.withResolvers<void>();
+    const complete = storage.complete.bind(storage);
+    storage.complete = (...args) => {
+      const saved = complete(...args);
+      completion.resolve(saved);
+      return saved;
     };
     let release!: () => void;
     let entered!: () => void;
@@ -1628,10 +1629,16 @@ test('a starting request is forwarded while a cleanup is already running', async
         },
       );
       assert.equal(forwarded.status, 502);
-      // A reader returns committed state without waiting behind asynchronous capture writes.
-      assert.ok(captured);
-      await captured;
-      assert.equal((await storage.list()).length, 1, 'cleanup still finishes its own work');
+      // The upstream failure reaches the client before the terminal write necessarily commits.
+      // Finish the capture before letting cleanup check for in-progress records.
+      const deadline = AbortSignal.timeout(5000);
+      const persisted = new Promise<void>((_, reject) => {
+        deadline.addEventListener('abort', () => reject(deadline.reason), { once: true });
+      });
+      await Promise.race([completion.promise, persisted]);
+      const rows = await storage.list();
+      assert.equal(rows.length, 1, 'cleanup still finishes its own work');
+      assert.equal(rows[0]?.status, 'error');
     } finally {
       release();
       await deleting.catch(() => {});

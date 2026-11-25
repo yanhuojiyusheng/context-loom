@@ -4,6 +4,7 @@ import {
   createServer,
   request as httpRequest,
   type IncomingHttpHeaders,
+  type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -19,6 +20,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import { type EncodeOptions, encodeJson } from './json-encode.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import {
   piContextRequest,
@@ -27,7 +29,7 @@ import {
 } from './pi-current-context.ts';
 import { PiCurrentFiles } from './pi-current-files.ts';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
-import { type PiHistoryEntry, type PiRecord, projectPiBranch } from './pi-history.ts';
+import type { PiRecord } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
 import {
@@ -41,11 +43,18 @@ import { PiSync } from './pi-sync.ts';
 import {
   missingThinking,
   needsThinkingBackfill,
-  piHistoryThinking,
   requestThinking,
   thinkingDigest,
 } from './pi-thinking.ts';
 import { decodeResponse, object, requestContext, restoreReasoning } from './protocol.ts';
+import {
+  checkReadDeadline,
+  defaultReadTimeoutMs,
+  ReadDeadlineError,
+  readScope,
+  runRead,
+  waitForRead,
+} from './read-deadline.ts';
 import { projectRoot } from './service.ts';
 import { firstUserTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection, PiEntryRow, PiReplayOutcome } from './storage.ts';
@@ -128,14 +137,22 @@ async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready
 }
 const missingBuildScript =
   "document.body.textContent = '网页资源尚未构建：请在项目目录运行 pnpm build 后刷新页面。';";
-async function writeDetailFrame(res: ServerResponse, value: unknown): Promise<boolean> {
+async function serializeDetailFrame(value: unknown, encode?: EncodeOptions): Promise<string> {
+  const bytes = await encodeJson(value, encode);
+  checkReadDeadline();
+  return `${new TextDecoder().decode(bytes)}\n`;
+}
+async function writeDetailFrame(res: ServerResponse, frame: string): Promise<boolean> {
+  const signal = readScope.getStore();
+  checkReadDeadline();
   if (res.destroyed || res.writableEnded) return false;
-  if (res.write(`${JSON.stringify(value)}\n`)) return true;
+  if (res.write(frame)) return true;
   return new Promise<boolean>((resolve) => {
     const finish = (ready: boolean) => {
       res.off('drain', drained);
       res.off('close', closed);
       res.off('error', closed);
+      signal?.removeEventListener('abort', closed);
       resolve(ready);
     };
     const drained = () => finish(true);
@@ -143,15 +160,44 @@ async function writeDetailFrame(res: ServerResponse, value: unknown): Promise<bo
     res.once('drain', drained);
     res.once('close', closed);
     res.once('error', closed);
+    signal?.addEventListener('abort', closed, { once: true });
   });
 }
 function json(res: ServerResponse, status: number, value: unknown) {
+  checkReadDeadline();
+  const body = JSON.stringify(value);
+  checkReadDeadline();
+  if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
   });
-  res.end(JSON.stringify(value));
+  res.end(body);
+}
+/**
+ * Same contract as `json`, but the body is serialized in slices that hand the event loop back to
+ * the deadline timer. A page of full records takes hundreds of milliseconds to stringify; doing it
+ * in one call means the read deadline can only fire after all the work, so the caller would answer
+ * 503 only once the whole body was already built. Slicing lets an expired read answer before that.
+ */
+async function jsonRead(
+  res: ServerResponse,
+  status: number,
+  value: unknown,
+  encode?: EncodeOptions,
+) {
+  checkReadDeadline();
+  const bytes = await encodeJson(value, encode);
+  checkReadDeadline();
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'content-length': bytes.byteLength,
+  });
+  res.end(bytes);
 }
 /** Stable reason codes for a failed disk write; the queue limit decides items versus bytes. */
 function writeFailureReason(result: Extract<WriteResult, { ok: false }>): string {
@@ -174,8 +220,10 @@ export function createLoomServer({
   piRoots,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
+  readTimeoutMs = defaultReadTimeoutMs,
   piUploadMaxBytes = Math.max(piCurrentMaxBytes, piRequestJournalMaxBytes),
   webRoot = projectRoot,
+  encode,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -184,8 +232,11 @@ export function createLoomServer({
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
+  readTimeoutMs?: number;
   piUploadMaxBytes?: number;
   webRoot?: string;
+  /** Slice sizes for read-response encoding; tests inject a yield to observe hand-offs. */
+  encode?: EncodeOptions;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -237,35 +288,34 @@ export function createLoomServer({
   let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
-  let overviewReadPending:
-    | Promise<Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>>
-    | undefined;
-  const readHomeOverview = () => {
-    if (overviewSnapshot) return Promise.resolve(overviewSnapshot);
-    overviewReadPending ??= storage
-      .homeOverviewSnapshot()
-      .then((snapshot) => {
-        overviewSnapshot = snapshot;
-        return snapshot;
-      })
-      .finally(() => {
-        overviewReadPending = undefined;
-      });
-    return overviewReadPending;
+  const homeController = new AbortController();
+  const backgroundRead = <T>(work: () => Promise<T>) =>
+    runRead(homeController.signal, work, readTimeoutMs);
+  const readHomeOverview = async () => {
+    if (overviewSnapshot) return overviewSnapshot;
+    const signal = readScope.getStore();
+    const snapshot = await storage.homeOverviewSnapshot();
+    signal?.throwIfAborted();
+    overviewSnapshot ??= snapshot;
+    return overviewSnapshot;
   };
   const warmHomeCache = () => {
     if (homeStopped || homeCachePending) return;
     if (homeCacheTimer) clearTimeout(homeCacheTimer);
-    homeCachePending = (async () => {
+    homeCachePending = backgroundRead(async () => {
+      const signal = readScope.getStore();
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
       for (let i = 0; i < 8 && !homeStopped; i++) {
         const refreshed = await storage.refreshHomeCache(1);
+        signal?.throwIfAborted();
         if (refreshed.updated && overviewSnapshot)
           overviewSnapshot = { ...overviewSnapshot, stale: true };
         if (!refreshed.pending) break;
       }
-    })()
-      .catch((error) => warnError('首页索引更新失败', error))
+    })
+      .catch((error) => {
+        if (!homeStopped) warnError('首页索引更新失败', error);
+      })
       .finally(() => {
         homeCachePending = undefined;
         if (!homeStopped) homeCacheTimer = setTimeout(warmHomeCache, 250).unref();
@@ -287,17 +337,21 @@ export function createLoomServer({
       if (!overviewTimer) scheduleHomeOverview(wait);
       return false;
     }
-    costTotalsPending = storage
-      .listSessionCostTotals()
-      .then(async (totals) => {
-        overviewSnapshot = await storage.homeOverviewSnapshot();
-        overviewError = null;
-        overviewRetryMs = 1000;
-        overviewHistoryChanged = false;
-        overviewNextAt = Date.now() + 30_000;
-        return totals;
-      })
+    costTotalsPending = backgroundRead(async () => {
+      const signal = readScope.getStore();
+      const totals = await storage.listSessionCostTotals();
+      signal?.throwIfAborted();
+      const snapshot = await storage.homeOverviewSnapshot();
+      signal?.throwIfAborted();
+      overviewSnapshot = snapshot;
+      overviewError = null;
+      overviewRetryMs = 1000;
+      overviewHistoryChanged = false;
+      overviewNextAt = Date.now() + 30_000;
+      return totals;
+    })
       .catch((error) => {
+        if (homeStopped) throw error;
         if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
         overviewHistoryChanged = isSessionCostHistoryChanged(error);
         if (overviewHistoryChanged) {
@@ -336,6 +390,10 @@ export function createLoomServer({
   const diagnosticPath = join(resolve(dataDir), 'recording.jsonl');
   const log = new DiagnosticLog(diagnosticPath);
   const details = new DetailService();
+  // 大响应在切片编码里让出事件循环，读取期限才能在中途生效。
+  const sendJson = (res: ServerResponse, status: number, value: unknown) =>
+    jsonRead(res, status, value, encode);
+  const sendDetailFrame = (value: unknown) => serializeDetailFrame(value, encode);
   const replayRecord = async (record: PiReplayRecord) => {
     let outcome: PiReplayOutcome;
     try {
@@ -473,19 +531,22 @@ export function createLoomServer({
   const payloadMessagesOf = async (key: string) => {
     const cached = payloadMessages.get(key);
     if (cached) return cached;
-    const text = await payloads.read(key);
+    const signal = readScope.getStore();
+    const text = await payloads.read(key, signal);
+    checkReadDeadline();
     if (text === undefined) return undefined;
+    let messages: Record<string, unknown>[];
     try {
       const captured = requestContext(object(object(JSON.parse(text)).payload)).messages;
       if (!Array.isArray(captured)) return undefined;
-      const messages = captured.map((item) => object(item) ?? {});
-      payloadMessages.set(key, messages);
-      if (payloadMessages.size > 4)
-        payloadMessages.delete(payloadMessages.keys().next().value ?? '');
-      return messages;
+      messages = captured.map((item) => object(item) ?? {});
     } catch {
       return undefined;
     }
+    checkReadDeadline();
+    payloadMessages.set(key, messages);
+    if (payloadMessages.size > 4) payloadMessages.delete(payloadMessages.keys().next().value ?? '');
+    return messages;
   };
   // pi 历史里的思考按 tool_call id 建索引：会话很长时投影一次要几百毫秒，缓存一段时间。
   const piThinkingOf = async (sessionId: string, branchId: string | null) => {
@@ -500,18 +561,19 @@ export function createLoomServer({
     const cached = thinkingIndex.get(key);
     if (cached && cached.revision === revision) return cached.map;
     const rows = await storage.listPiEntries(String(source.id));
-    const entries: PiHistoryEntry[] = rows.map((row, index) => ({
-      ...row,
-      raw: (row.raw ?? {}) as PiRecord,
-      line: index + 2,
-      data: (row.raw ?? {}) as PiRecord,
-    }));
-    let projection = projectPiBranch(entries, branchId ?? undefined);
-    // 分支 id 可能是已不在当前 generation 里的旧叶子，退回最新条目而不是空投影。
-    if (!projection.path.length && branchId) projection = projectPiBranch(entries);
-    const map = piHistoryThinking(projection.messages);
-    thinkingIndex.set(key, { revision, map });
-    if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
+    checkReadDeadline();
+    const work = details.historyThinking(rows, branchId);
+    const signal = readScope.getStore();
+    const map = await (signal ? waitForRead(work.promise, signal) : work.promise).finally(
+      work.cancel,
+    );
+    // A concurrent reader may already have cached the projection for a newer revision.
+    const currentRevision = await storage.piHistoryRevision(String(source.id));
+    checkReadDeadline();
+    if (currentRevision === revision && thinkingIndex.get(key) === cached) {
+      thinkingIndex.set(key, { revision, map });
+      if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
+    }
     return map;
   };
   /**
@@ -543,7 +605,10 @@ export function createLoomServer({
     if (!index) return {};
     return { piThinking: missingThinking(index, messages), piThinkingSource: 'pi-history' };
   };
-  const server = createServer(async (req, res) => {
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    const signal = readScope.getStore();
+    const wait = <T>(promise: Promise<T>): Promise<T> =>
+      signal ? waitForRead(promise, signal) : promise;
     let releaseRequest = () => {};
     let responseOwnsRequest = false;
     try {
@@ -564,6 +629,7 @@ export function createLoomServer({
       const asset = assets[path];
       if (req.method === 'GET' && asset) {
         const build = path === '/app.js' ? await webBuildState(webRoot) : null;
+        readScope.getStore()?.throwIfAborted();
         if (build === 'missing') {
           res.writeHead(200, {
             'content-type': 'text/javascript; charset=utf-8',
@@ -580,7 +646,9 @@ export function createLoomServer({
         }
         const body = await readFile(
           join(webRoot, path === '/app.js' ? 'dist/web/app.js' : `web/${asset[0]}`),
+          { signal },
         );
+        readScope.getStore()?.throwIfAborted();
         res.writeHead(200, {
           'content-type': asset[1],
           'cache-control': 'no-store',
@@ -628,8 +696,9 @@ export function createLoomServer({
             session,
             since,
             query.get('refresh') === '1',
-            controller.signal,
+            signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
           );
+          signal?.throwIfAborted();
           controller.signal.throwIfAborted();
           const view =
             fileView ??
@@ -650,9 +719,9 @@ export function createLoomServer({
             );
             res.once('close', estimate.cancel);
             try {
-              const tokens = await estimate.promise;
+              const tokens = await wait(estimate.promise);
               if (res.destroyed) return;
-              json(res, 200, {
+              await sendJson(res, 200, {
                 ...view,
                 tokens,
                 snapshot: {
@@ -665,8 +734,9 @@ export function createLoomServer({
               });
             } finally {
               res.off('close', estimate.cancel);
+              estimate.cancel();
             }
-          } else json(res, 200, view);
+          } else await sendJson(res, 200, view);
         } catch (error) {
           if (controller.signal.aborted || res.destroyed || isDetailCancelled(error)) return;
           if (isDetailBusyError(error)) {
@@ -676,7 +746,7 @@ export function createLoomServer({
           const message = errorReason(error);
           if (message.includes('Invalid')) json(res, 400, { error: message });
           else
-            json(res, 200, {
+            await sendJson(res, 200, {
               state: 'error',
               sessionId: query.get('session'),
               instances: [],
@@ -842,7 +912,7 @@ export function createLoomServer({
       }
       if (path.startsWith('/api/pi/payload/') && req.method === 'GET') {
         const key = path.slice('/api/pi/payload/'.length);
-        const text = await payloads.read(key);
+        const text = await payloads.read(key, signal);
         if (text === undefined) {
           json(res, 404, { error: 'Payload not found' });
           return;
@@ -854,7 +924,7 @@ export function createLoomServer({
           json(res, 500, { error: 'Payload is not valid JSON' });
           return;
         }
-        json(res, 200, payload);
+        await sendJson(res, 200, payload);
         return;
       }
       if (path === '/api/pi/sync') {
@@ -951,7 +1021,7 @@ export function createLoomServer({
         if (params.get('format') === 'summary') {
           const result = await storage.homeSummaryPage(page, limit, sort, direction);
           warmHomeCache();
-          json(res, 200, {
+          await sendJson(res, 200, {
             ...result,
             format: 'summary',
             hidden: await storage.listHiddenPiSessions(),
@@ -995,7 +1065,7 @@ export function createLoomServer({
           ...row.summary,
           ...displayState(row.id, row.status, row.error),
         }));
-        json(res, 200, {
+        await sendJson(res, 200, {
           total: result.total,
           order: result.rows.map((row) => ({
             sessionId: String(row.sessionId),
@@ -1058,7 +1128,7 @@ export function createLoomServer({
             session === null && last && refs.some((source) => String(source.id) > String(last.id))
               ? String(last.id)
               : null;
-          json(res, 200, { sources, next });
+          await sendJson(res, 200, { sources, next });
           return;
         }
         const sources = (await storage.listPiSources()).filter(
@@ -1071,7 +1141,7 @@ export function createLoomServer({
           const sessionId = String(source.sessionId);
           peersBySession.set(sessionId, (peersBySession.get(sessionId) ?? 0) + 1);
         }
-        json(
+        await sendJson(
           res,
           200,
           sources.map((source) => {
@@ -1107,7 +1177,7 @@ export function createLoomServer({
           return;
         }
         if (req.method === 'GET' && parts.length === 2 && parts[1] === 'preview') {
-          json(res, 200, { entries: await storage.listPiEntryPreview(id) });
+          await sendJson(res, 200, { entries: await storage.listPiEntryPreview(id) });
           return;
         }
         if (req.method === 'GET' && parts.length === 1) {
@@ -1153,7 +1223,7 @@ export function createLoomServer({
           res.once('close', detail.cancel);
           let result: PiDetailResult;
           try {
-            result = await detail.promise;
+            result = await wait(detail.promise);
           } catch (error) {
             // The browser went away (or the projection was dropped because nobody waits for it):
             // nothing to answer, and not a storage failure.
@@ -1177,7 +1247,9 @@ export function createLoomServer({
             throw error;
           } finally {
             res.off('close', detail.cancel);
+            detail.cancel();
           }
+          checkReadDeadline();
           res.writeHead(result.status, {
             'content-type': 'application/json; charset=utf-8',
             'cache-control': 'no-store',
@@ -1320,7 +1392,7 @@ export function createLoomServer({
       if (req.method === 'GET' && path === '/api/home/overview') {
         const snapshot = await readHomeOverview();
         const refreshing = refreshHomeOverview();
-        json(res, 200, {
+        await sendJson(res, 200, {
           ...snapshot,
           stale: snapshot.stale || refreshing,
           refreshing,
@@ -1329,12 +1401,12 @@ export function createLoomServer({
         return;
       }
       if (req.method === 'GET' && path === '/api/cost-totals/snapshot') {
-        json(res, 200, await storage.lastSessionCostTotals());
+        await sendJson(res, 200, await storage.lastSessionCostTotals());
         return;
       }
       if (req.method === 'GET' && path === '/api/cost-totals') {
         const totals = await readCostTotals(true);
-        json(res, totals === null ? 202 : 200, totals);
+        await sendJson(res, totals === null ? 202 : 200, totals);
         return;
       }
       if (req.method === 'GET' && path === '/api/requests') {
@@ -1352,7 +1424,7 @@ export function createLoomServer({
             limit,
             params.get('since') ?? undefined,
           );
-          json(res, 200, {
+          await sendJson(res, 200, {
             ...result,
             records: result.records.map((row) => ({
               id: row.id,
@@ -1377,7 +1449,7 @@ export function createLoomServer({
             ...displayState(row.id, row.status, row.error),
           }),
         );
-        json(res, 200, records);
+        await sendJson(res, 200, records);
         return;
       }
       if (req.method === 'GET' && path === '/api/requests/diff') {
@@ -1397,7 +1469,7 @@ export function createLoomServer({
         }
         try {
           const diff = await storage.compareRequests(before, after, version);
-          json(res, diff ? 200 : 404, diff ?? { error: 'Record not found' });
+          await sendJson(res, diff ? 200 : 404, diff ?? { error: 'Record not found' });
         } catch (error) {
           if ((error as Error).name !== 'RequestComparisonError') throw error;
           json(res, 400, { error: (error as Error).message });
@@ -1414,7 +1486,7 @@ export function createLoomServer({
           const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
           if (params.get('native') === '1') {
             const row = await storage.getDetail(id);
-            json(
+            await sendJson(
               res,
               row ? 200 : 404,
               row
@@ -1435,15 +1507,17 @@ export function createLoomServer({
             json(res, 404, { error: 'Record not found' });
             return;
           }
+          checkReadDeadline();
           if (res.destroyed) return;
           if (streaming) {
+            const frame = await sendDetailFrame({ type: 'record', record });
+            res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
             res.writeHead(200, {
-              'content-type': 'application/x-ndjson; charset=utf-8',
               'cache-control': 'no-store',
               'x-content-type-options': 'nosniff',
             });
             res.flushHeaders();
-            if (!(await writeDetailFrame(res, { type: 'record', record }))) return;
+            if (!(await writeDetailFrame(res, frame))) return;
           }
           // 请求里缺的思考在 pi 侧还有；先拿到它，估算时才能把这些思考的 token 一并算上。
           const thinking = await piThinkingFor(record);
@@ -1465,6 +1539,7 @@ export function createLoomServer({
             '|',
           );
           if (res.destroyed) return;
+          checkReadDeadline();
           const estimate = details.recordDetail(key, async () => {
             const previous = previousId ? await load(previousId) : undefined;
             return {
@@ -1488,33 +1563,41 @@ export function createLoomServer({
           res.once('close', estimate.cancel);
           let estimated: Awaited<typeof estimate.promise>;
           try {
-            estimated = await estimate.promise;
+            estimated = await wait(estimate.promise);
           } catch (error) {
             // The browser went away (or the estimate was dropped because nobody waits for it).
             if (res.destroyed || isDetailCancelled(error)) return;
+            if (error instanceof ReadDeadlineError) throw error;
             if (streaming) {
-              await writeDetailFrame(res, {
-                type: 'metrics-error',
-                error: 'Token estimates are unavailable; request content is complete',
-              });
+              await writeDetailFrame(
+                res,
+                await sendDetailFrame({
+                  type: 'metrics-error',
+                  error: 'Token estimates are unavailable; request content is complete',
+                }),
+              );
               res.end();
               return;
             }
             throw error;
           } finally {
             res.off('close', estimate.cancel);
+            estimate.cancel();
           }
           if (streaming) {
-            await writeDetailFrame(res, {
-              type: 'metrics',
-              ...thinking,
-              tokens: estimated.tokens,
-              inferredUserTokens: estimated.inferredUserTokens,
-            });
+            await writeDetailFrame(
+              res,
+              await sendDetailFrame({
+                type: 'metrics',
+                ...thinking,
+                tokens: estimated.tokens,
+                inferredUserTokens: estimated.inferredUserTokens,
+              }),
+            );
             res.end();
             return;
           }
-          json(res, 200, {
+          await sendJson(res, 200, {
             ...record,
             ...thinking,
             tokens: estimated.tokens,
@@ -1870,11 +1953,36 @@ export function createLoomServer({
       // Node rejects the body iterator with ECONNRESET when the client disconnects mid-upload.
       if (!req.complete && req.aborted && (error as NodeJS.ErrnoException)?.code === 'ECONNRESET')
         return;
+      checkReadDeadline();
+      if (signal && error instanceof ReadDeadlineError) throw error;
       warnError('请求处理或存储读取失败', error);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
     } finally {
       if (!responseOwnsRequest) releaseRequest();
+    }
+  };
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'GET') {
+      await handle(req, res);
+      return;
+    }
+    const controller = new AbortController();
+    const disconnected = () => controller.abort();
+    res.once('close', disconnected);
+    try {
+      await runRead(controller.signal, () => handle(req, res), readTimeoutMs);
+    } catch (error) {
+      if (res.destroyed || res.writableEnded) return;
+      if (error instanceof ReadDeadlineError) {
+        const retry = { error: error.message, retry: true };
+        if (!res.headersSent) json(res, 503, retry);
+        else if (String(res.getHeader('content-type')).startsWith('application/x-ndjson'))
+          res.end(`${JSON.stringify({ type: 'metrics-error', ...retry })}\n`);
+        else res.destroy();
+      } else res.destroy();
+    } finally {
+      res.off('close', disconnected);
     }
   });
   server.once('listening', () => {
@@ -1892,6 +2000,7 @@ export function createLoomServer({
       await offlineJournal.stop();
       await offlinePending;
       homeStopped = true;
+      homeController.abort();
       if (homeCacheTimer) clearTimeout(homeCacheTimer);
       if (overviewTimer) clearTimeout(overviewTimer);
       await homeCachePending;

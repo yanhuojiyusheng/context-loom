@@ -43,6 +43,32 @@ test('reopening a context after cancelling its storage read starts a fresh read'
   }
 });
 
+test('last waiter cancellation releases repeated blocked projection reservations', async () => {
+  const details = new DetailService();
+  const gate = Promise.withResolvers<void>();
+  try {
+    for (let i = 0; i < 12; i++) {
+      const first = details.piDetail(String(i), async () => {
+        await gate.promise;
+        return emptyHistory('abandoned');
+      });
+      const second = details.piDetail(String(i), async () =>
+        assert.fail('must share the active read'),
+      );
+      assert.equal(first.promise, second.promise);
+      const rejected = assert.rejects(second.promise, /Detail request cancelled/);
+      first.cancel();
+      second.cancel();
+      await rejected;
+    }
+    const reopened = details.piDetail('0', async () => emptyHistory('new'));
+    assert.equal((await reopened.promise).status, 200);
+  } finally {
+    gate.resolve();
+    await details.close();
+  }
+});
+
 test('a failed worker message cannot prevent the next response from being decoded', async () => {
   const details = new DetailService();
   try {

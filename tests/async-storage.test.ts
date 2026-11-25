@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import type { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
 import { isTransientStorageError } from '../src/storage-errors.ts';
 
 test('a brief external write lock does not lose a queued record', async () => {
@@ -160,6 +163,110 @@ test('an interactive detail read overtakes queued history batches while live wri
   }
 });
 
+test('an expired history read drops queued backfill but keeps a dispatched commit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-history-deadline-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  const { worker, interactive } = store as unknown as {
+    worker: Worker;
+    interactive: { method: string }[];
+  };
+  const postMessage = worker.postMessage.bind(worker);
+  const dispatched = Promise.withResolvers<void>();
+  const active = new AbortController();
+  const queued = new AbortController();
+  let held: { method: string } | undefined;
+  let commits = 0;
+  const post = t.mock.method(worker, 'postMessage', (message: { method: string }) => {
+    if (message.method === 'commitPiHistoryBackfill' && ++commits === 1) {
+      held = message;
+      dispatched.resolve();
+    } else postMessage(message);
+  });
+  try {
+    await store.waitUntilReady();
+    for (const id of ['active', 'queued']) {
+      await store.putPiSource({
+        id,
+        sessionId: id,
+        path: join(dir, `${id}.jsonl`),
+        root: dir,
+        identity: id,
+        status: 'available',
+      });
+      await store.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 20,
+        entries: [
+          {
+            id: 'reply',
+            parentId: null,
+            type: 'message',
+            offset: 0,
+            timestamp: '2026-11-01T01:00:00Z',
+            raw: {
+              type: 'message',
+              message: {
+                role: 'assistant',
+                model: 'deepseek-flash',
+                usage: { input: 100, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 101 },
+              },
+            },
+          },
+        ],
+      });
+    }
+    using db = new DatabaseSync(path);
+    db.exec('DELETE FROM pi_costs');
+    const timeout = AbortSignal.timeout(5000);
+    const first = readScope.run(AbortSignal.any([active.signal, timeout]), () =>
+      store.listPiSources('active'),
+    );
+    const firstExpired = assert.rejects(first, ReadDeadlineError);
+    await Promise.race([dispatched.promise, first.then(() => assert.fail('no cost commit'))]);
+    const second = readScope.run(AbortSignal.any([queued.signal, timeout]), () =>
+      store.listPiSources('queued'),
+    );
+    const secondExpired = assert.rejects(second, ReadDeadlineError);
+    while (!interactive.some((job) => job.method === 'commitPiHistoryBackfill')) {
+      timeout.throwIfAborted();
+      await nextTurn();
+    }
+    queued.abort(new ReadDeadlineError());
+    active.abort(new ReadDeadlineError());
+    await Promise.all([firstExpired, secondExpired]);
+    postMessage(held);
+    held = undefined;
+    await store.setPiSyncState({ phase: 'idle', completed: 1, failed: 0, error: null });
+    assert.equal((await store.getPiSyncState())?.completed, 1);
+    for (const table of ['pi_costs', 'pi_cost_views']) {
+      assert.deepEqual(
+        db
+          .prepare(`SELECT source_id FROM ${table}`)
+          .all()
+          .map((row) => row.source_id),
+        ['active'],
+      );
+    }
+    assert.equal(
+      db
+        .prepare('SELECT COUNT(*) AS n FROM session_cost_totals WHERE scope = ?')
+        .get('row:source:active')?.n,
+      1,
+    );
+    assert.equal(commits, 1);
+  } finally {
+    active.abort(new ReadDeadlineError());
+    queued.abort(new ReadDeadlineError());
+    if (held) postMessage(held);
+    post.mock.restore();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('pending proxy records and Pi payloads each get a turn on the writer', async () => {
   const store = new AsyncStorage(':memory:');
   const order: string[] = [];
@@ -278,6 +385,49 @@ test('an expired worker job is never dispatched even if the database unlocks bef
     assert.equal(await store.get('expired'), undefined);
   } finally {
     locker.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a background home refresh never holds the writer past its deadline', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-deadline-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  await store.create({ id: 'live', createdAt: 'now', request: { messages: [] } });
+  // 记录主连接真正派发了哪些作业：首页重建若占着这条唯一的连接，后续写入就排不上。
+  const dispatched: string[] = [];
+  const worker = (store as unknown as { worker: { postMessage: (message: unknown) => void } })
+    .worker;
+  const post = worker.postMessage.bind(worker);
+  worker.postMessage = (message) => {
+    dispatched.push((message as { method: string }).method);
+    post(message);
+  };
+  // 真实锁住整库，让首页索引的派生写入无法完成。
+  const other = new DatabaseSync(path);
+  other.exec('BEGIN EXCLUSIVE');
+  try {
+    const started = performance.now();
+    await assert.rejects(
+      runRead(new AbortController().signal, () => store.refreshHomeCache(1), 150),
+      ReadDeadlineError,
+    );
+    assert.ok(performance.now() - started < 2000, 'refresh deadline must not wait for the lock');
+    // 超时后首页索引连接被终止，主连接必须立刻能派发真实写入，而不是排在它后面。
+    void store.create({ id: 'after', createdAt: 'now', request: { messages: [] } }).catch(() => {});
+    const dispatchDeadline = performance.now() + 1000;
+    while (!dispatched.includes('create') && performance.now() < dispatchDeadline)
+      await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(dispatched.includes('create'), 'write was still queued behind the expired refresh');
+  } finally {
+    try {
+      other.exec('ROLLBACK');
+    } catch {
+      /* already released */
+    }
+    other.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }

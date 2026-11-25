@@ -1,9 +1,37 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fsPromises, { mkdtemp, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PiPayloadStore } from '../src/pi-payload.ts';
+
+test('the legacy payload file read receives and propagates cancellation', async (t) => {
+  const store = new PiPayloadStore('/fixture/legacy');
+  const controller = new AbortController();
+  const reason = new Error('fixture deadline');
+  const read = t.mock.method(
+    fsPromises,
+    'readFile',
+    async (path: unknown, options?: { signal?: AbortSignal } | string | null) => {
+      assert.equal(path, join('/fixture/legacy', '0000000000000001.json'));
+      assert.equal(typeof options === 'object' && options?.signal, controller.signal);
+      controller.abort(reason);
+      throw new DOMException('The operation was aborted', 'AbortError');
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      store.read('0000000000000001', controller.signal),
+      (error) => error === reason,
+    );
+    assert.equal(read.mock.callCount(), 1);
+  } finally {
+    read.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test('认领只匹配同一会话和模型，且过期捕获不能认领', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));

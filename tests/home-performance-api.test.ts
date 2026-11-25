@@ -1,26 +1,41 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay, setImmediate as nextTurn } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { DetailService } from '../src/detail-service.ts';
+import type { EncodeOptions } from '../src/json-encode.ts';
+import { PiPayloadStore } from '../src/pi-payload.ts';
+import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
 import { createLoomServer } from '../src/server.ts';
 
-async function fixture(run: (storage: AsyncStorage, base: string) => Promise<void>) {
+async function fixture(
+  run: (storage: AsyncStorage, base: string, shutdown: () => Promise<void>) => Promise<void>,
+  options: { readTimeoutMs?: number; encode?: EncodeOptions } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-perf-api-'));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
-  const server = createLoomServer({ dataDir: dir, storage, piRoots: [] });
+  const server = createLoomServer({ dataDir: dir, storage, piRoots: [], ...options });
+  let stopped: Promise<void> | undefined;
+  const shutdown = () => {
+    server.closeAllConnections();
+    stopped ??= new Promise<void>((resolve) => server.close(() => resolve())).then(() =>
+      server.shutdown(),
+    );
+    return stopped;
+  };
   try {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
-    await run(storage, `http://127.0.0.1:${address.port}`);
+    await run(storage, `http://127.0.0.1:${address.port}`, shutdown);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await server.shutdown();
+    await shutdown();
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -41,6 +56,481 @@ async function add(storage: AsyncStorage, session: string, n: number) {
   });
   return id;
 }
+
+test('a synchronous read cannot return success after its deadline', async () => {
+  const lock = new Int32Array(new SharedArrayBuffer(4));
+  let signal: AbortSignal | undefined;
+  await assert.rejects(
+    runRead(
+      new AbortController().signal,
+      async () => {
+        signal = readScope.getStore();
+        Atomics.wait(lock, 0, 0, 40);
+        return 'late';
+      },
+      5,
+    ),
+    ReadDeadlineError,
+  );
+  assert.ok(signal?.aborted);
+});
+
+test('a read answers 503 before finishing the response body it serializes', async () => {
+  let handedOver = 0;
+  let finished = false;
+  let stall = true;
+  const records = Array.from({ length: 60_000 }, (_, index) => ({
+    id: `record-${index}`,
+    sessionId: 'deadline',
+    branchId: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    question: { goalId: 'goal', objective: 'q'.repeat(80) },
+    error: null,
+    status: 'complete',
+    summary: { blob: 'x'.repeat(200) },
+  }));
+  await fixture(
+    async (storage, base) => {
+      const list = storage.list.bind(storage);
+      const small = records.slice(0, 1);
+      let big = true;
+      storage.list = async () => (big ? records : small);
+      try {
+        const path = `${base}/api/requests?session=deadline`;
+        const expired = await fetch(path, { signal: AbortSignal.timeout(15_000) });
+        assert.equal(expired.status, 503);
+        assert.equal((await expired.json()).retry, true);
+        // 确定性证据：第二次交出控制权时故意睡过读取期限，所以 503 只能在序列化中途产生；
+        // 整页有 6 万个元素，若先序列化完再报错，这里的计数会远超 2。
+        assert.equal(handedOver, 2, 'the read waited for the whole body to be serialized');
+        assert.equal(finished, false, 'the 503 arrived only after the whole body was serialized');
+        stall = false;
+        big = false;
+        const retry = await fetch(path);
+        assert.equal(retry.status, 200);
+        const body = (await retry.json()) as Record<string, unknown>[];
+        assert.equal(body.length, 1);
+        assert.equal(body[0]?.id, 'record-0');
+      } finally {
+        storage.list = list;
+      }
+    },
+    {
+      readTimeoutMs: 3000,
+      encode: {
+        chunkBytes: 128,
+        yield: async () => {
+          handedOver++;
+          // 期限 3000ms；第二次交接处睡 3300ms，到期必然发生在编码途中：这不依赖机器快慢，
+          // 只要求编码开始前的那 3 秒对于一次本地请求足够宽裕。
+          if (stall && handedOver === 2) {
+            await new Promise((resolve) => setTimeout(resolve, 3300));
+            finished = true;
+          } else await new Promise((resolve) => setImmediate(resolve));
+        },
+      },
+    },
+  );
+});
+
+test('blocked list and streamed detail reads reach a retryable deadline', async () => {
+  await fixture(
+    async (storage, base) => {
+      const id = await add(storage, 'deadline', 1);
+      await storage.get(id);
+      const gate = Promise.withResolvers<void>();
+      const list = storage.list.bind(storage);
+      const previous = storage.previousRecordId.bind(storage);
+      storage.list = async (...args) => {
+        await gate.promise;
+        return list(...args);
+      };
+      storage.previousRecordId = async (...args) => {
+        await gate.promise;
+        return previous(...args);
+      };
+      try {
+        const settings = { signal: AbortSignal.timeout(5000) };
+        const result = await fetch(`${base}/api/requests?session=deadline`, settings);
+        assert.equal(result.status, 503);
+        assert.equal((await result.json()).retry, true);
+        const detail = await fetch(`${base}/api/requests/${id}?stream=1`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(detail.status, 200);
+        const frames = (await detail.text())
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+        assert.equal(frames[0].type, 'record');
+        assert.equal(frames[1].type, 'metrics-error');
+        assert.equal(frames[1].retry, true);
+        storage.list = list;
+        storage.previousRecordId = previous;
+        assert.equal((await fetch(`${base}/api/requests?session=deadline`)).status, 200);
+      } finally {
+        gate.resolve();
+      }
+    },
+    { readTimeoutMs: 1000 },
+  );
+});
+
+test('disconnects and repeated deadlines retire active readers and allow a fresh read', async (t) => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'reader', 1);
+      assert.equal((await fetch(`${base}/api/requests?session=reader`)).status, 200);
+      const original = Worker.prototype.postMessage;
+      let dispatched = Promise.withResolvers<Worker>();
+      let blocked = true;
+      const post = t.mock.method(
+        Worker.prototype,
+        'postMessage',
+        function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+          if (blocked && args[0]?.method === 'list') dispatched.resolve(this);
+          else original.apply(this, args);
+        },
+      );
+      const url = `${base}/api/requests?session=reader`;
+      const deadline = () => AbortSignal.timeout(4000);
+      const retired = new Set<Worker>();
+      try {
+        for (const disconnect of [true, false, false, false]) {
+          dispatched = Promise.withResolvers<Worker>();
+          const controller = new AbortController();
+          const response = fetch(url, { signal: AbortSignal.any([controller.signal, deadline()]) });
+          void response.catch(() => {});
+          const worker = await Promise.race([
+            dispatched.promise,
+            delay(4000, undefined, { ref: false }).then(() => assert.fail('read never dispatched')),
+          ]);
+          assert(!retired.has(worker), 'cancelled readers must not receive another read');
+          const exit = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
+          if (disconnect) {
+            controller.abort();
+            await assert.rejects(response, { name: 'AbortError' });
+          } else {
+            const retry = await response;
+            assert.equal(retry.status, 503);
+            assert.equal((await retry.json()).retry, true);
+          }
+          await Promise.race([
+            exit,
+            delay(4000, undefined, { ref: false }).then(() => assert.fail('reader did not exit')),
+          ]);
+          retired.add(worker);
+        }
+        blocked = false;
+        const fresh = await fetch(url, { signal: deadline() });
+        assert.equal(fresh.status, 200);
+        assert.equal((await fresh.json()).length, 1);
+      } finally {
+        post.mock.restore();
+      }
+    },
+    // Allow a replacement worker to start under full-suite concurrency before testing its deadline.
+    { readTimeoutMs: 2000 },
+  );
+});
+
+for (const target of ['listPiSources', 'listPiEntriesBatch']) {
+  test(`blocked Pi detail ${target} retires readers without holding up writes`, async (t) => {
+    await fixture(
+      async (storage, base) => {
+        await storage.putPiSource({
+          id: 'history',
+          sessionId: 'history-session',
+          path: '/fixture/history.jsonl',
+          root: '/fixture',
+          identity: 'history-fixture',
+          status: 'available',
+        });
+        await storage.commitPiBatch({
+          sourceId: 'history',
+          generation: 0,
+          expectedOffset: 0,
+          offset: 1,
+          entries: [
+            {
+              id: 'u',
+              parentId: null,
+              type: 'message',
+              timestamp: null,
+              offset: 0,
+              raw: { type: 'message', id: 'u', message: { role: 'user', content: 'old request' } },
+            },
+          ],
+        });
+        await storage.getPiSourceRef('history');
+        let withheld: { worker: Worker; args: Parameters<Worker['postMessage']> } | undefined;
+        let dispatched = Promise.withResolvers<Worker>();
+        const original = Worker.prototype.postMessage;
+        const post = t.mock.method(
+          Worker.prototype,
+          'postMessage',
+          function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+            if (args[0]?.method === target) {
+              withheld = { worker: this, args };
+              dispatched.resolve(this);
+            } else original.apply(this, args);
+          },
+        );
+        const settings = () => ({ signal: AbortSignal.timeout(5000) });
+        const url = `${base}/api/pi/sessions/history`;
+        const retired = new Set<Worker>();
+        try {
+          for (let index = 0; index < 4; index++) {
+            dispatched = Promise.withResolvers<Worker>();
+            const response = fetch(url, settings());
+            void response.catch(() => {});
+            const worker = await Promise.race([
+              dispatched.promise,
+              response.then(() => assert.fail(`${target} was never dispatched`)),
+            ]);
+            assert(!retired.has(worker));
+            const exit = new Promise<void>((resolve) => worker.once('exit', () => resolve()));
+            const retry = await response;
+            assert.equal(retry.status, 503);
+            assert.equal((await retry.json()).retry, true);
+            await Promise.race([
+              add(storage, 'after-deadline', index),
+              delay(1500, undefined, { ref: false }).then(() =>
+                assert.fail('history held up a write'),
+              ),
+            ]);
+            await Promise.race([
+              exit,
+              delay(1500, undefined, { ref: false }).then(() => assert.fail('reader did not exit')),
+            ]);
+            retired.add(worker);
+            withheld = undefined;
+          }
+        } finally {
+          post.mock.restore();
+          // The old implementation leaves a withheld writer job; release it to close the fixture.
+          if (withheld) original.apply(withheld.worker, withheld.args);
+        }
+        const fresh = await fetch(url, settings());
+        assert.equal(fresh.status, 200);
+        assert.equal((await fresh.json()).projection.path.at(-1).id, 'u');
+      },
+      { readTimeoutMs: 2000 },
+    );
+  });
+}
+
+test('a late Pi payload cannot evict a fresh payload used for thinking details', async (t) => {
+  await fixture(
+    async (storage, base) => {
+      const gate = Promise.withResolvers<void>();
+      const resumed = Promise.withResolvers<void>();
+      const keys = Array.from({ length: 5 }, (_, index) => String(index).padStart(16, '0'));
+      const reads: string[] = [];
+      const read = t.mock.method(PiPayloadStore.prototype, 'read', async (key: string) => {
+        reads.push(key);
+        if (key === keys[0]) {
+          await gate.promise;
+          resumed.resolve();
+        }
+        return JSON.stringify({ payload: { messages: [assistant('fixture thinking')] } });
+      });
+      function assistant(reasoning?: string) {
+        return {
+          role: 'assistant',
+          content: '',
+          ...(reasoning ? { reasoning } : {}),
+          tool_calls: [
+            { id: 'call', type: 'function', function: { name: 'read', arguments: '{}' } },
+          ],
+        };
+      }
+      try {
+        const urls = [];
+        for (const key of keys) {
+          const id = randomUUID();
+          await storage.create({
+            id,
+            sessionId: 'payload-deadline',
+            createdAt: new Date().toISOString(),
+            request: { messages: [assistant()] },
+            summary: { piRequest: key },
+          });
+          urls.push(`${base}/api/requests/${id}`);
+        }
+        await storage.get(urls[0]?.split('/').at(-1) ?? '');
+        const get = (url: string) => fetch(url, { signal: AbortSignal.timeout(5000) });
+        const retry = await get(urls[0] as string);
+        assert.equal(retry.status, 503);
+        for (const url of urls.slice(1)) {
+          const result = await get(url);
+          assert.equal(result.status, 200);
+          assert.equal((await result.json()).piThinkingSource, 'pi-request');
+        }
+        gate.resolve();
+        await resumed.promise;
+        await nextTurn();
+        const cached = await get(urls[1] as string);
+        assert.equal(cached.status, 200);
+        assert.deepEqual(reads, keys);
+      } finally {
+        gate.resolve();
+        read.mock.restore();
+      }
+    },
+    { readTimeoutMs: 800 },
+  );
+});
+
+test('a read deadline leaves a long proxy stream and its committed record intact', async () => {
+  const finalChunk =
+    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  const gate = Promise.withResolvers<void>();
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"index":0,"delta":{"content":"long reply"}}]}\n\n');
+    void gate.promise.then(() => res.end(finalChunk));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  assert(address && typeof address !== 'string');
+  try {
+    await fixture(
+      async (storage, base) => {
+        const list = storage.list.bind(storage);
+        const settings = { signal: AbortSignal.timeout(4000) };
+        const url = `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}/v1`)}/chat/completions`;
+        const forwarded = await fetch(url, {
+          ...settings,
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'fixture' }] }),
+        });
+        assert.equal(forwarded.status, 200);
+        const id = forwarded.headers.get('x-loom-record-id');
+        assert(id);
+        const blocked = Promise.withResolvers<Awaited<ReturnType<AsyncStorage['list']>>>();
+        try {
+          storage.list = () => blocked.promise;
+          const result = await fetch(`${base}/api/requests`, settings);
+          assert.equal(result.status, 503);
+          assert.equal((await result.json()).retry, true);
+          gate.resolve();
+          assert.match(await forwarded.text(), /long reply[\s\S]*\[DONE\]/);
+          const deadline = Date.now() + 4000;
+          for (;;) {
+            const saved = await storage.get(id);
+            if (saved?.status === 'complete') {
+              assert.match(saved.rawResponse ?? '', /long reply/);
+              break;
+            }
+            assert(Date.now() < deadline, 'the proxy response did not commit');
+            await delay(20);
+          }
+        } finally {
+          storage.list = list;
+          blocked.resolve([]);
+        }
+      },
+      { readTimeoutMs: 200 },
+    );
+  } finally {
+    gate.resolve();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test('a blocked background snapshot cannot overwrite a newer one or delay shutdown', async () => {
+  await fixture(
+    async (storage, base, shutdown) => {
+      await storage.list();
+      const started = Promise.withResolvers<void>();
+      const late =
+        Promise.withResolvers<Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>>();
+      const warming =
+        Promise.withResolvers<Awaited<ReturnType<AsyncStorage['refreshHomeCache']>>>();
+      let reads = 0;
+      storage.homeOverviewSnapshot = () => {
+        if (++reads === 1) return late.promise;
+        return Promise.resolve({ totals: null, generatedAt: 'new', stale: false });
+      };
+      storage.refreshHomeCache = () => {
+        started.resolve();
+        return warming.promise;
+      };
+      try {
+        const old = await fetch(`${base}/api/home/overview`, { signal: AbortSignal.timeout(5000) });
+        assert.equal(old.status, 503);
+        const fresh = await (await fetch(`${base}/api/home/overview`)).json();
+        assert.equal(fresh.generatedAt, 'new');
+        const summary = await fetch(`${base}/api/home/sessions?format=summary`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(summary.status, 200);
+        await Promise.race([
+          started.promise,
+          delay(2000, undefined, { ref: false }).then(() => assert.fail('warming did not start')),
+        ]);
+        late.resolve({ totals: null, generatedAt: 'late', stale: false });
+        const kept = await (await fetch(`${base}/api/home/overview`)).json();
+        assert.equal(kept.generatedAt, 'new');
+        await Promise.race([
+          shutdown(),
+          delay(2000, undefined, { ref: false }).then(() => assert.fail('shutdown timed out')),
+        ]);
+      } finally {
+        late.resolve({ totals: null, generatedAt: 'late', stale: false });
+        warming.resolve({ updated: 0, pending: 0 });
+      }
+    },
+    { readTimeoutMs: 1000 },
+  );
+});
+
+test('legacy cost totals return a retryable deadline when the shared overview expires first', async () => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'a', 1);
+      const listTotals = storage.listSessionCostTotals.bind(storage);
+      const expected = await listTotals();
+      const started = Promise.withResolvers<AbortSignal>();
+      const gate = Promise.withResolvers<typeof expected>();
+      let calls = 0;
+      storage.listSessionCostTotals = () => {
+        if (++calls !== 1) return listTotals();
+        const signal = readScope.getStore();
+        assert.ok(signal);
+        started.resolve(signal);
+        return gate.promise;
+      };
+      const get = (path: string) => fetch(`${base}${path}`, { signal: AbortSignal.timeout(5000) });
+      try {
+        const overview = await get('/api/home/overview');
+        assert.equal(overview.status, 200);
+        assert.equal((await overview.json()).refreshing, true);
+        const signal = await started.promise;
+        assert.equal(signal.aborted, false);
+        const joined = await get('/api/cost-totals');
+        assert.equal(joined.status, 503);
+        assert.deepEqual(await joined.json(), {
+          error: 'Read deadline expired. Please retry.',
+          retry: true,
+        });
+        assert.equal(signal.aborted, true);
+        assert.equal(calls, 1);
+        const retry = await get('/api/cost-totals');
+        assert.equal(retry.status, 200);
+        assert.deepEqual(await retry.json(), expected);
+        assert.equal(calls, 2);
+      } finally {
+        gate.resolve(expected);
+      }
+    },
+    { readTimeoutMs: 1000 },
+  );
+});
 
 test('compact home pages return ranked session rows without fetching every request', async () => {
   await fixture(async (storage, base) => {

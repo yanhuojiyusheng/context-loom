@@ -1,0 +1,125 @@
+import { checkReadDeadline } from './read-deadline.ts';
+
+const encoder = new TextEncoder();
+/** Bytes buffered before the serializer hands the event loop back to timers and sockets. */
+const defaultChunkBytes = 256 * 1024;
+/** Milliseconds of continuous work before the same hand-off. */
+const defaultSliceMs = 8;
+
+export interface EncodeOptions {
+  chunkBytes?: number;
+  sliceMs?: number;
+  yield?: () => Promise<void>;
+}
+
+/**
+ * Serialize a read response in slices, checking the read deadline between them.
+ *
+ * `JSON.stringify` over a full history page is synchronous work of several hundred milliseconds. A
+ * deadline can only fire from the event loop, so stringifying the whole value first would always
+ * answer after doing the work. Walking the value ourselves keeps the gap between checks to a few
+ * milliseconds at any depth, so an expiring read answers its retryable 503 long before the body is
+ * finished. A single oversized leaf (one huge string) still serializes in one call: the proxy caps
+ * every request body at 32 MiB, so that bound is finite and documented.
+ */
+export async function encodeJson(value: unknown, options: EncodeOptions = {}): Promise<Uint8Array> {
+  const writer = new Writer(options);
+  await writer.write(value, true);
+  return writer.finish();
+}
+
+class Writer {
+  private readonly parts: Uint8Array[] = [];
+  private readonly chunkBytes: number;
+  private readonly sliceMs: number;
+  private readonly yieldTo: () => Promise<void>;
+  private buffer = '';
+  private last = performance.now();
+
+  constructor(options: EncodeOptions) {
+    this.chunkBytes = options.chunkBytes ?? defaultChunkBytes;
+    this.sliceMs = options.sliceMs ?? defaultSliceMs;
+    this.yieldTo = options.yield ?? (() => new Promise((resolve) => setImmediate(resolve)));
+  }
+
+  private flush() {
+    if (!this.buffer) return;
+    this.parts.push(encoder.encode(this.buffer));
+    this.buffer = '';
+  }
+
+  private async hand() {
+    if (this.buffer.length < this.chunkBytes && performance.now() - this.last < this.sliceMs)
+      return;
+    this.flush();
+    checkReadDeadline();
+    await this.yieldTo();
+    checkReadDeadline();
+    this.last = performance.now();
+  }
+
+  async write(value: unknown, root = false): Promise<void> {
+    if (value === null) {
+      this.buffer += 'null';
+      return;
+    }
+    switch (typeof value) {
+      case 'string':
+        this.buffer += JSON.stringify(value);
+        return;
+      case 'number':
+        this.buffer += Number.isFinite(value) ? String(value) : 'null';
+        return;
+      case 'boolean':
+        this.buffer += value ? 'true' : 'false';
+        return;
+      case 'bigint':
+        throw new TypeError('Do not know how to serialize a BigInt');
+      case 'object':
+        break;
+      default:
+        // undefined, functions and symbols: null inside an array, omitted from an object.
+        if (root) this.buffer += 'null';
+        return;
+    }
+    if (Array.isArray(value)) {
+      this.buffer += '[';
+      for (let index = 0; index < value.length; index++) {
+        if (index > 0) this.buffer += ',';
+        await this.hand();
+        await this.write(value[index]);
+      }
+      this.buffer += ']';
+      return;
+    }
+    // Honour `toJSON` like JSON.stringify does (Date is the one that shows up in fixtures).
+    const custom = (value as { toJSON?: unknown }).toJSON;
+    if (typeof custom === 'function') return this.write(custom.call(value), root);
+    // Plain data only: responses are JSON payloads assembled from stored rows.
+    this.buffer += '{';
+    let written = 0;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const kind = typeof item;
+      if (item === undefined || kind === 'function' || kind === 'symbol') continue; // omitted by JSON
+      if (written++ > 0) this.buffer += ',';
+      this.buffer += `${JSON.stringify(key)}:`;
+      await this.hand();
+      await this.write(item, true);
+    }
+    this.buffer += '}';
+  }
+
+  finish(): Uint8Array {
+    this.flush();
+    let total = 0;
+    for (const part of this.parts) total += part.length;
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const part of this.parts) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+    checkReadDeadline();
+    return bytes;
+  }
+}

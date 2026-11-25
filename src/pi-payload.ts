@@ -164,13 +164,18 @@ export class PiPayloadStore {
     return match?.key;
   }
 
-  async read(key: string): Promise<string | undefined> {
+  async read(key: string, signal?: AbortSignal): Promise<string | undefined> {
     if (!KEY.test(key)) return undefined;
+    signal?.throwIfAborted();
     const stored = await this.backend?.readPiPayload(key);
+    signal?.throwIfAborted();
     if (stored !== undefined) return stored;
     try {
-      return await readFile(join(this.dir, `${key}.json`), 'utf8');
+      const text = await readFile(join(this.dir, `${key}.json`), { encoding: 'utf8', signal });
+      signal?.throwIfAborted();
+      return text;
     } catch {
+      signal?.throwIfAborted();
       return undefined;
     }
   }

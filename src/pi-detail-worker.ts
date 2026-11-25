@@ -1,5 +1,6 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { piHistoryTools, piSystemContent, projectPiBranch } from './pi-history.ts';
+import { type PiRecord, piHistoryTools, piSystemContent, projectPiBranch } from './pi-history.ts';
+import { piHistoryThinking } from './pi-thinking.ts';
 import { decodeResponse, object } from './protocol.ts';
 import type { Storage } from './storage.ts';
 import { inferPiUserTokenDeltas, inferUserTokenDelta } from './token-delta.ts';
@@ -119,6 +120,7 @@ export function buildRecordDetail(job: RecordDetailJob): RecordDetailResult {
 
 export type DetailWorkerMessage =
   | { id: number; kind: 'pi'; job: PiDetailJob }
+  | { id: number; kind: 'thinking'; rows: PiDetailJob['rows']; branchId: string | null }
   | ({ id: number; kind: 'record' } & RecordDetailJob)
   | { id: number; kind: 'current'; request: unknown; backend: string | null }
   | { id: number; kind: 'decode'; raw: string; streaming: boolean };
@@ -140,6 +142,17 @@ if (!isMainThread && parentPort) {
           id: message.id,
           current: { tokens, bytes: Buffer.byteLength(JSON.stringify(tokens)) },
         });
+        return;
+      }
+      if (message.kind === 'thinking') {
+        const entries = message.rows.map((row, index) => {
+          const raw = (row.raw ?? {}) as PiRecord;
+          return { ...row, raw, data: raw, line: index + 2 };
+        });
+        const selected = projectPiBranch(entries, message.branchId ?? undefined);
+        const projection =
+          !selected.path.length && message.branchId ? projectPiBranch(entries) : selected;
+        port.postMessage({ id: message.id, thinking: piHistoryThinking(projection.messages) });
         return;
       }
       if (message.kind === 'record') {

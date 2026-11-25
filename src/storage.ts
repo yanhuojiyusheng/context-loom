@@ -137,6 +137,17 @@ export type PiCheckpoint = {
 };
 /** One entry shape shared by the full read and the paged read: `raw` plus its cost snapshot. */
 export type PiEntryRow = PiEntry & { cost?: CostSnapshot };
+type PiCostBackfill = {
+  sourceId: string;
+  id: string;
+  hash: string;
+  snapshot: CostSnapshot;
+};
+export type PiHistoryBackfill = {
+  costs: PiCostBackfill[];
+  views: { sourceId: string; generation: number; offset: number; records: string }[];
+  totals: { scope: string; fingerprint: string; summary: string; previous: string | null }[];
+};
 /**
  * One page of active-generation entries. `maxBytes` bounds the inflated UTF-8 payload, so a batch
  * stops before a body that would overflow it; a body that overflows on its own is still returned
@@ -257,6 +268,7 @@ export class Storage {
   private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
   private writingBatch = false;
+  private piHistoryBackfill: PiHistoryBackfill | undefined;
   private readonly totalsBatches = new Map<
     string,
     {
@@ -1069,6 +1081,81 @@ export class Storage {
       // 审核请求的会话归属与目标摘要；普通请求为 null。
       question: row.question == null ? null : (JSON.parse(String(row.question)) as AuditInfo),
       summary,
+    };
+  }
+
+  /** Gather cost and cache updates while the reader holds no write transaction. */
+  preparePiHistoryRead<T>(read: () => T): { result: T; backfill: PiHistoryBackfill } {
+    const backfill: PiHistoryBackfill = { costs: [], views: [], totals: [] };
+    this.piHistoryBackfill = backfill;
+    try {
+      return { result: this.readTransaction(read), backfill };
+    } finally {
+      this.piHistoryBackfill = undefined;
+    }
+  }
+
+  commitPiHistoryBackfill(backfill: PiHistoryBackfill): void {
+    this.transaction(() => {
+      const unchanged = this.commitPiCostBackfill(backfill.costs);
+      if (!unchanged) return;
+      if (backfill.views.length) {
+        // Do not publish a view for a generation that moved while the read was running.
+        const write = this.db.prepare(`INSERT INTO pi_cost_views
+          (source_id,generation,offset,version,records)
+          SELECT s.id,g.generation,g.offset,?,? FROM pi_sources s JOIN pi_generations g
+          ON g.source_id=s.id AND g.generation=s.active_generation
+          WHERE s.id=? AND g.generation=? AND g.offset=?
+          ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,
+          offset=excluded.offset,version=excluded.version,records=excluded.records
+          WHERE pi_cost_views.generation IS NOT excluded.generation
+             OR pi_cost_views.offset IS NOT excluded.offset
+             OR pi_cost_views.version IS NOT excluded.version`);
+        for (const { sourceId, generation, offset, records } of backfill.views)
+          write.run(piCostViewVersion, records, sourceId, generation, offset);
+      }
+      if (backfill.totals.length) {
+        // Preserve a newer calculation if the cached fingerprint changed after the read.
+        const write = this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary)
+          VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,
+          summary=excluded.summary WHERE session_cost_totals.fingerprint IS ?`);
+        for (const { scope, fingerprint, summary, previous } of backfill.totals)
+          write.run(scope, fingerprint, summary, previous);
+      }
+    });
+  }
+
+  /** Keep the first frozen cost and skip entries removed by a concurrent prune. */
+  private commitPiCostBackfill(costs: PiCostBackfill[]): boolean {
+    if (!costs.length) return true;
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO pi_costs
+      (source_id, entry_id, content_hash, snapshot) SELECT ?, ?, ?, ? WHERE EXISTS (
+        SELECT 1 FROM pi_entries WHERE source_id = ? AND id = ? AND hash = ?
+      )`);
+    const get = this.db.prepare(`SELECT snapshot FROM pi_costs
+      WHERE source_id = ? AND entry_id = ? AND content_hash = ?`);
+    let unchanged = true;
+    for (const { sourceId, id, hash, snapshot } of costs) {
+      const value = JSON.stringify(snapshot);
+      if (
+        Number(insert.run(sourceId, id, hash, value, sourceId, id, hash).changes) === 0 &&
+        get.get(sourceId, id, hash)?.snapshot !== value
+      )
+        unchanged = false;
+    }
+    return unchanged;
+  }
+
+  private piCostWriter(sourceId: string) {
+    if (this.readOnly)
+      return (id: string, hash: string, snapshot: CostSnapshot) => {
+        this.piHistoryBackfill?.costs.push({ sourceId, id, hash, snapshot });
+      };
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+    );
+    return (id: string, hash: string, snapshot: CostSnapshot) => {
+      insert.run(sourceId, id, hash, JSON.stringify(snapshot));
     };
   }
 
@@ -2019,9 +2106,21 @@ export class Storage {
     const readCache = this.db.prepare(
       'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
     );
-    const writeCache =
-      this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
+    const writeCache = this.readOnly
+      ? undefined
+      : this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
+    const saveCache = (scope: string, fingerprint: string, value: unknown, previous: unknown) => {
+      const summary = JSON.stringify(value);
+      if (writeCache) writeCache.run(scope, fingerprint, summary);
+      else
+        this.piHistoryBackfill?.totals.push({
+          scope,
+          fingerprint,
+          summary,
+          previous: typeof previous === 'string' ? previous : null,
+        });
+    };
     return sources.map((source) => {
       if (source.activeOffset === null || source.status === 'cleaned') return source;
       const uniqueSession =
@@ -2053,7 +2152,7 @@ export class Storage {
           ? JSON.parse(String(cachedSession.summary))
           : sumSessionCosts(this.listPiCostRecords(String(source.id)), actual);
       if (cachedSession?.fingerprint !== sessionFingerprint)
-        writeCache.run(sessionKey, sessionFingerprint, JSON.stringify(sessionCosts));
+        saveCache(sessionKey, sessionFingerprint, sessionCosts, cachedSession?.fingerprint);
       const withCosts = { ...source, sessionCosts };
       if (source.parentAvailable !== 1) return withCosts;
       const parent = refs.find(
@@ -2101,7 +2200,7 @@ export class Storage {
         inherited: sumSessionCosts(inherited, []),
         current: sumSessionCosts(current, []),
       };
-      writeCache.run(cacheKey, fingerprint, JSON.stringify(cloneCosts));
+      saveCache(cacheKey, fingerprint, cloneCosts, cached?.fingerprint);
       return { ...withCosts, cloneCosts };
     });
   }
@@ -2650,10 +2749,8 @@ export class Storage {
       LEFT JOIN pi_costs c ON c.source_id=e.source_id AND c.entry_id=e.id AND c.content_hash=e.hash
       WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
       .all(sourceId, after, limit);
-    const insertCost = this.db.prepare(
-      'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
-    );
-    return this.transaction(() =>
+    const saveCost = this.piCostWriter(sourceId);
+    const mapRows = () =>
       rows.map((row) => {
         const contentHash = String(row.hash);
         const timestamp = row.timestamp as string | null;
@@ -2674,7 +2771,7 @@ export class Storage {
           row.cost == null ? null : (JSON.parse(String(row.cost)) as CostSnapshot);
         if (!cost && row.type === 'message' && timestamp) {
           cost = snapshotPiReply(message, timestamp);
-          if (cost) insertCost.run(sourceId, row.id as string, contentHash, JSON.stringify(cost));
+          if (cost) saveCost(String(row.id), contentHash, cost);
         }
         return {
           id: String(row.id),
@@ -2686,8 +2783,8 @@ export class Storage {
           raw: { message },
           ...(cost ? { cost } : {}),
         };
-      }),
-    );
+      });
+    return this.readOnly ? mapRows() : this.transaction(mapRows);
   }
 
   /** Full entries of the active generation, decoding each compressed body once. */
@@ -2701,10 +2798,8 @@ export class Storage {
     const getCost = this.db.prepare(
       'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
     );
-    const insertCost = this.db.prepare(
-      'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
-    );
-    return this.transaction(() =>
+    const saveCost = this.piCostWriter(sourceId);
+    const mapRows = () =>
       rows.map((row) => {
         // 缺正文的条目不能静默跳过，否则残缺的历史会被当成完整历史展示。
         if (row.body == null) throw new PiEntryBodyMissingError(String(row.id));
@@ -2717,7 +2812,7 @@ export class Storage {
             cost = JSON.parse(String(saved.snapshot)) as CostSnapshot;
           } else {
             cost = snapshotPiReply((raw as Record<string, unknown>).message, String(row.timestamp));
-            if (cost) insertCost.run(sourceId, row.id as string, hash, JSON.stringify(cost));
+            if (cost) saveCost(String(row.id), hash, cost);
           }
         }
         return {
@@ -2729,8 +2824,8 @@ export class Storage {
           raw,
           ...(cost ? { cost } : {}),
         };
-      }),
-    );
+      });
+    return this.readOnly ? mapRows() : this.transaction(mapRows);
   }
 
   /**
@@ -2756,7 +2851,7 @@ export class Storage {
     const getCost = this.db.prepare(
       'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
     );
-    const page = this.readTransaction(() => {
+    const readPage = () => {
       const revision = this.piHistoryRevision(sourceId);
       if (expectedRevision !== undefined && expectedRevision !== revision)
         throw new PiRevisionMismatchError(expectedRevision, revision);
@@ -2820,16 +2915,14 @@ export class Storage {
         nextAfter: last ? last.offset : candidates.length ? lastExamined : after,
         done: !stopped && candidates.length <= maxRows,
       };
-    });
+    };
+    const page = this.piHistoryBackfill ? readPage() : this.readTransaction(readPage);
     // 费用快照回填写库，不能留在只读快照里升级成写事务。
-    if (page.backfill.length)
-      this.transaction(() => {
-        const insertCost = this.db.prepare(
-          'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
-        );
-        for (const item of page.backfill)
-          insertCost.run(sourceId, item.id, item.hash, JSON.stringify(item.snapshot));
-      });
+    if (page.backfill.length) {
+      const costs = page.backfill.map((item) => ({ ...item, sourceId }));
+      if (this.readOnly) this.piHistoryBackfill?.costs.push(...costs);
+      else this.transaction(() => this.commitPiCostBackfill(costs));
+    }
     return { rows: page.rows, nextAfter: page.nextAfter, done: page.done, revision: page.revision };
   }
 
@@ -2900,17 +2993,27 @@ export class Storage {
         },
       ];
     });
-    this.db
-      .prepare(`INSERT INTO pi_cost_views (source_id,generation,offset,version,records) VALUES (?,?,?,?,?)
-      ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,version=excluded.version,records=excluded.records`)
-      .run(
+    const encoded = JSON.stringify(records);
+    if (this.readOnly) {
+      this.piHistoryBackfill?.views.push({
         sourceId,
-        source.generation as number,
-        source.offset as number,
-        piCostViewVersion,
-        JSON.stringify(records),
-      );
-    return JSON.parse(JSON.stringify(records)) as Array<Record<string, unknown>>;
+        generation: source.generation as number,
+        offset: source.offset as number,
+        records: encoded,
+      });
+    } else {
+      this.db
+        .prepare(`INSERT INTO pi_cost_views (source_id,generation,offset,version,records) VALUES (?,?,?,?,?)
+        ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,version=excluded.version,records=excluded.records`)
+        .run(
+          sourceId,
+          source.generation as number,
+          source.offset as number,
+          piCostViewVersion,
+          encoded,
+        );
+    }
+    return JSON.parse(encoded) as Array<Record<string, unknown>>;
   }
 
   private sessionCostSources() {

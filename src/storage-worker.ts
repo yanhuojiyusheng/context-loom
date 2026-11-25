@@ -8,274 +8,309 @@ if (!parentPort) throw new Error('Storage worker requires a parent');
 const port = parentPort;
 const options =
   typeof workerData === 'string'
-    ? { path: workerData, readOnly: false }
-    : (workerData as { path: string; readOnly: boolean });
+    ? { path: workerData, readOnly: false, home: false }
+    : (workerData as { path: string; readOnly: boolean; home?: boolean });
 let storage: Storage;
 try {
   if (!options.readOnly) mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
   storage = new Storage(options.path, { readOnly: options.readOnly });
-  if (!options.readOnly) {
+  if (!options.readOnly && !options.home) {
     storage.recover();
     storage.homeSummaryPage(0, 1);
   }
   port.postMessage({
     ready: true,
-    ...(!options.readOnly ? { maintenance: storage.maintenance() } : {}),
+    ...(!options.readOnly ? { maintenance: options.home ? undefined : storage.maintenance() } : {}),
   });
 } catch (error) {
   port.postMessage({ ready: false, error: storageErrorInfo(error) });
   port.close();
   throw error;
 }
-port.on('message', ({ id, method, args }: { id: number; method: string; args: unknown[] }) => {
-  try {
-    let result: unknown;
-    switch (method) {
-      case 'create':
-        result = storage.create(args[0] as CreateRecord, args[1] as number | undefined);
-        break;
-      case 'complete':
-        result = storage.complete(
-          args[0] as string,
-          args[1] as Completion,
-          args[2] as number | undefined,
-        );
-        break;
-      case 'writeRecordBatch':
-        result = storage.writeRecordBatch(...(args as Parameters<Storage['writeRecordBatch']>));
-        break;
-      case 'replayPiRequest':
-        result = storage.replayPiRequest(...(args as Parameters<Storage['replayPiRequest']>));
-        break;
-      case 'replayPiRequestOutcome':
-        result = storage.replayPiRequestOutcome(
-          ...(args as Parameters<Storage['replayPiRequestOutcome']>),
-        );
-        break;
-      case 'putPiPayload':
-        result = storage.putPiPayload(...(args as Parameters<Storage['putPiPayload']>));
-        break;
-      case 'readPiPayload':
-        result = storage.readPiPayload(args[0] as string);
-        break;
-      case 'listPiPayloads':
-        result = storage.listPiPayloads();
-        break;
-      case 'deletePiPayloads':
-        result = storage.deletePiPayloads(...(args as Parameters<Storage['deletePiPayloads']>));
-        break;
-      case 'idleMaintenance':
-        storage.checkpoint('truncate', 0);
-        result = storage.maintenance();
-        break;
-      case 'maintenance':
-        result = storage.maintenance();
-        break;
-      case 'checkpoint':
-        result = storage.checkpoint(
-          args[0] as 'passive' | 'truncate',
-          args[1] as number | undefined,
-        );
-        break;
-      case 'saveRequestCost':
-        result = storage.saveRequestCost(...(args as Parameters<Storage['saveRequestCost']>));
-        break;
-      case 'savePiCost':
-        result = storage.savePiCost(...(args as Parameters<Storage['savePiCost']>));
-        break;
-      case 'list':
-        result = storage.list(...(args as Parameters<Storage['list']>));
-        break;
-      case 'backfillAudit':
-        result = storage.backfillAudit();
-        break;
-      case 'auditBranchId':
-        result = storage.auditBranchId(...(args as Parameters<Storage['auditBranchId']>));
-        break;
-      case 'homeSummaryPage':
-        result = storage.homeSummaryPage(...(args as Parameters<Storage['homeSummaryPage']>));
-        break;
-      case 'requestHomeTitles':
-        result = storage.requestHomeTitles(args[0] as string[]);
-        break;
-      case 'refreshHomeCache':
-        result = storage.refreshHomeCache(args[0] as number);
-        break;
-      case 'homeOverviewSnapshot':
-        result = storage.homeOverviewSnapshot();
-        break;
-      case 'sessionRecordPage':
-        result = storage.sessionRecordPage(...(args as Parameters<Storage['sessionRecordPage']>));
-        break;
-      case 'homeSessionPage':
-        result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
-        break;
-      case 'previousRecordId':
-        result = storage.previousRecordId(args[0] as string);
-        break;
-      case 'compareRequests':
-        result = storage.compareRequests(...(args as Parameters<Storage['compareRequests']>));
-        break;
-      case 'get':
-        result = storage.get(args[0] as string);
-        break;
-      case 'getDetail':
-        result = storage.getDetail(args[0] as string);
-        break;
-      case 'recordStatus':
-        result = storage.recordStatus(args[0] as string);
-        break;
-      case 'delete':
-        result = storage.delete(args[0] as string);
-        break;
-      case 'bindPiRoot':
-        result = storage.bindPiRoot(...(args as Parameters<Storage['bindPiRoot']>));
-        break;
-      case 'putPiSource':
-        result = storage.putPiSource(...(args as Parameters<Storage['putPiSource']>));
-        break;
-      case 'capturedPiSessions':
-        result = storage.capturedPiSessions();
-        break;
-      case 'importPiRequest':
-        result = storage.importPiRequest(...(args as Parameters<Storage['importPiRequest']>));
-        break;
-      case 'importPiRequests':
-        result = storage.importPiRequests(...(args as Parameters<Storage['importPiRequests']>));
-        break;
-      case 'purgeCapturedPiHistory':
-        result = storage.purgeCapturedPiHistory(
-          ...(args as Parameters<Storage['purgeCapturedPiHistory']>),
-        );
-        break;
-      case 'listPiSourceRefs':
-        result = storage.listPiSourceRefs();
-        break;
-      case 'piHistoryRevision':
-        result = storage.piHistoryRevision(...(args as Parameters<Storage['piHistoryRevision']>));
-        break;
-      case 'listPiSources':
-        result = storage.listPiSources(...(args as Parameters<Storage['listPiSources']>));
-        break;
-      case 'beginPiGeneration':
-        result = storage.beginPiGeneration(...(args as Parameters<Storage['beginPiGeneration']>));
-        break;
-      case 'stagePiAppend':
-        result = storage.stagePiAppend(...(args as Parameters<Storage['stagePiAppend']>));
-        break;
-      case 'mergePiGeneration':
-        result = storage.mergePiGeneration(...(args as Parameters<Storage['mergePiGeneration']>));
-        break;
-      case 'getPiSourceRef':
-        result = storage.getPiSourceRef(...(args as Parameters<Storage['getPiSourceRef']>));
-        break;
-      case 'getPiProgress':
-        result = storage.getPiProgress(...(args as Parameters<Storage['getPiProgress']>));
-        break;
-      case 'getPiCheckpoint':
-        result = storage.getPiCheckpoint(...(args as Parameters<Storage['getPiCheckpoint']>));
-        break;
-      case 'savePiVerifiedFile':
-        result = storage.savePiVerifiedFile(...(args as Parameters<Storage['savePiVerifiedFile']>));
-        break;
-      case 'listPiGenerations':
-        result = storage.listPiGenerations(...(args as Parameters<Storage['listPiGenerations']>));
-        break;
-      case 'commitPiBatch':
-        result = storage.commitPiBatch(...(args as Parameters<Storage['commitPiBatch']>));
-        break;
-      case 'copyPiGenerationBatch':
-        result = storage.copyPiGenerationBatch(
-          ...(args as Parameters<Storage['copyPiGenerationBatch']>),
-        );
-        break;
-      case 'activatePiGeneration':
-        result = storage.activatePiGeneration(
-          ...(args as Parameters<Storage['activatePiGeneration']>),
-        );
-        break;
-      case 'prunePiGenerations':
-        result = storage.prunePiGenerations(...(args as Parameters<Storage['prunePiGenerations']>));
-        break;
-      case 'discardPiGeneration':
-        result = storage.discardPiGeneration(
-          ...(args as Parameters<Storage['discardPiGeneration']>),
-        );
-        break;
-      case 'lastSessionCostTotals':
-        result = storage.lastSessionCostTotals();
-        break;
-      case 'sessionCostPreparation':
-        result = storage.sessionCostPreparation();
-        break;
-      case 'prepareSessionCostBatch':
-        result = storage.prepareSessionCostBatch(
-          args[0] as string,
-          args[1] as string,
-          args[2] as boolean,
-        );
-        break;
-      case 'cancelCostBatch':
-        storage.cancelCostBatch(args[0] as string);
-        break;
-      case 'nextTotalsBatch':
-        result = storage.nextTotalsBatch(args[0] as string);
-        break;
-      case 'cancelTotalsBatch':
-        storage.cancelTotalsBatch(args[0] as string);
-        break;
-      case 'listPiEntryPreview':
-        result = storage.listPiEntryPreview(...(args as Parameters<Storage['listPiEntryPreview']>));
-        break;
-      case 'listPiEntries':
-        result = storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));
-        break;
-      case 'listPiEntriesBatch':
-        result = storage.listPiEntriesBatch(...(args as Parameters<Storage['listPiEntriesBatch']>));
-        break;
-      case 'hidePiSession':
-        result = storage.hidePiSession(...(args as Parameters<Storage['hidePiSession']>));
-        break;
-      case 'listHiddenPiSessions':
-        result = storage.listHiddenPiSessions(
-          ...(args as Parameters<Storage['listHiddenPiSessions']>),
-        );
-        break;
-      case 'restorePiSession':
-        result = storage.restorePiSession(...(args as Parameters<Storage['restorePiSession']>));
-        break;
-      case 'restorePiSessionForActivity':
-        result = storage.restorePiSessionForActivity(
-          ...(args as Parameters<Storage['restorePiSessionForActivity']>),
-        );
-        break;
-      case 'cleanupMissingPiSource':
-        result = storage.cleanupMissingPiSource(
-          ...(args as Parameters<Storage['cleanupMissingPiSource']>),
-        );
-        break;
-      case 'rebindCleanedPiSource':
-        result = storage.rebindCleanedPiSource(
-          ...(args as Parameters<Storage['rebindCleanedPiSource']>),
-        );
-        break;
-      case 'setPiSyncState':
-        result = storage.setPiSyncState(...(args as Parameters<Storage['setPiSyncState']>));
-        break;
-      case 'getPiSyncState':
-        result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
-        break;
-      case 'close':
-        storage.close();
-        port.postMessage({ id });
-        port.close();
-        return;
-      default:
-        throw new Error(`Unknown storage operation: ${method}`);
+port.on(
+  'message',
+  (message: { id?: number; method?: string; args?: unknown[]; limit?: number }) => {
+    const id = message.id;
+    const method = message.method ?? '';
+    const args = message.args ?? [];
+    // 首页索引重建走独立连接：父进程超时后可直接终止本 worker，真实写入仍在主连接排队。
+    if (options.home) {
+      try {
+        port.postMessage({ refreshed: storage.refreshHomeCache(message.limit) });
+      } catch (error) {
+        port.postMessage({ error: storageErrorInfo(error) });
+      }
+      return;
     }
-    port.postMessage({ id, result });
-  } catch (error) {
-    // Keep code/errcode so callers can tell a transient BUSY from a permanent failure.
-    port.postMessage({ id, error: storageErrorInfo(error) });
-  }
-});
+    try {
+      let result: unknown;
+      switch (method) {
+        case 'create':
+          result = storage.create(args[0] as CreateRecord, args[1] as number | undefined);
+          break;
+        case 'complete':
+          result = storage.complete(
+            args[0] as string,
+            args[1] as Completion,
+            args[2] as number | undefined,
+          );
+          break;
+        case 'writeRecordBatch':
+          result = storage.writeRecordBatch(...(args as Parameters<Storage['writeRecordBatch']>));
+          break;
+        case 'replayPiRequest':
+          result = storage.replayPiRequest(...(args as Parameters<Storage['replayPiRequest']>));
+          break;
+        case 'replayPiRequestOutcome':
+          result = storage.replayPiRequestOutcome(
+            ...(args as Parameters<Storage['replayPiRequestOutcome']>),
+          );
+          break;
+        case 'putPiPayload':
+          result = storage.putPiPayload(...(args as Parameters<Storage['putPiPayload']>));
+          break;
+        case 'readPiPayload':
+          result = storage.readPiPayload(args[0] as string);
+          break;
+        case 'listPiPayloads':
+          result = storage.listPiPayloads();
+          break;
+        case 'deletePiPayloads':
+          result = storage.deletePiPayloads(...(args as Parameters<Storage['deletePiPayloads']>));
+          break;
+        case 'idleMaintenance':
+          storage.checkpoint('truncate', 0);
+          result = storage.maintenance();
+          break;
+        case 'maintenance':
+          result = storage.maintenance();
+          break;
+        case 'checkpoint':
+          result = storage.checkpoint(
+            args[0] as 'passive' | 'truncate',
+            args[1] as number | undefined,
+          );
+          break;
+        case 'saveRequestCost':
+          result = storage.saveRequestCost(...(args as Parameters<Storage['saveRequestCost']>));
+          break;
+        case 'savePiCost':
+          result = storage.savePiCost(...(args as Parameters<Storage['savePiCost']>));
+          break;
+        case 'list':
+          result = storage.list(...(args as Parameters<Storage['list']>));
+          break;
+        case 'backfillAudit':
+          result = storage.backfillAudit();
+          break;
+        case 'auditBranchId':
+          result = storage.auditBranchId(...(args as Parameters<Storage['auditBranchId']>));
+          break;
+        case 'homeSummaryPage':
+          result = storage.homeSummaryPage(...(args as Parameters<Storage['homeSummaryPage']>));
+          break;
+        case 'requestHomeTitles':
+          result = storage.requestHomeTitles(args[0] as string[]);
+          break;
+        case 'refreshHomeCache':
+          result = storage.refreshHomeCache(args?.[0] as number);
+          break;
+        case 'homeOverviewSnapshot':
+          result = storage.homeOverviewSnapshot();
+          break;
+        case 'sessionRecordPage':
+          result = storage.sessionRecordPage(...(args as Parameters<Storage['sessionRecordPage']>));
+          break;
+        case 'homeSessionPage':
+          result = storage.homeSessionPage(...(args as Parameters<Storage['homeSessionPage']>));
+          break;
+        case 'previousRecordId':
+          result = storage.previousRecordId(args[0] as string);
+          break;
+        case 'compareRequests':
+          result = storage.compareRequests(...(args as Parameters<Storage['compareRequests']>));
+          break;
+        case 'get':
+          result = storage.get(args[0] as string);
+          break;
+        case 'getDetail':
+          result = storage.getDetail(args[0] as string);
+          break;
+        case 'recordStatus':
+          result = storage.recordStatus(args[0] as string);
+          break;
+        case 'delete':
+          result = storage.delete(args[0] as string);
+          break;
+        case 'bindPiRoot':
+          result = storage.bindPiRoot(...(args as Parameters<Storage['bindPiRoot']>));
+          break;
+        case 'putPiSource':
+          result = storage.putPiSource(...(args as Parameters<Storage['putPiSource']>));
+          break;
+        case 'capturedPiSessions':
+          result = storage.capturedPiSessions();
+          break;
+        case 'importPiRequest':
+          result = storage.importPiRequest(...(args as Parameters<Storage['importPiRequest']>));
+          break;
+        case 'importPiRequests':
+          result = storage.importPiRequests(...(args as Parameters<Storage['importPiRequests']>));
+          break;
+        case 'purgeCapturedPiHistory':
+          result = storage.purgeCapturedPiHistory(
+            ...(args as Parameters<Storage['purgeCapturedPiHistory']>),
+          );
+          break;
+        case 'listPiSourceRefs':
+          result = storage.listPiSourceRefs();
+          break;
+        case 'piHistoryRevision':
+          result = storage.piHistoryRevision(...(args as Parameters<Storage['piHistoryRevision']>));
+          break;
+        case 'commitPiHistoryBackfill':
+          result = storage.commitPiHistoryBackfill(
+            ...(args as Parameters<Storage['commitPiHistoryBackfill']>),
+          );
+          break;
+        case 'listPiSources': {
+          const read = () =>
+            storage.listPiSources(...(args as Parameters<Storage['listPiSources']>));
+          result = options.readOnly ? storage.preparePiHistoryRead(read) : read();
+          break;
+        }
+        case 'beginPiGeneration':
+          result = storage.beginPiGeneration(...(args as Parameters<Storage['beginPiGeneration']>));
+          break;
+        case 'stagePiAppend':
+          result = storage.stagePiAppend(...(args as Parameters<Storage['stagePiAppend']>));
+          break;
+        case 'mergePiGeneration':
+          result = storage.mergePiGeneration(...(args as Parameters<Storage['mergePiGeneration']>));
+          break;
+        case 'getPiSourceRef':
+          result = storage.getPiSourceRef(...(args as Parameters<Storage['getPiSourceRef']>));
+          break;
+        case 'getPiProgress':
+          result = storage.getPiProgress(...(args as Parameters<Storage['getPiProgress']>));
+          break;
+        case 'getPiCheckpoint':
+          result = storage.getPiCheckpoint(...(args as Parameters<Storage['getPiCheckpoint']>));
+          break;
+        case 'savePiVerifiedFile':
+          result = storage.savePiVerifiedFile(
+            ...(args as Parameters<Storage['savePiVerifiedFile']>),
+          );
+          break;
+        case 'listPiGenerations':
+          result = storage.listPiGenerations(...(args as Parameters<Storage['listPiGenerations']>));
+          break;
+        case 'commitPiBatch':
+          result = storage.commitPiBatch(...(args as Parameters<Storage['commitPiBatch']>));
+          break;
+        case 'copyPiGenerationBatch':
+          result = storage.copyPiGenerationBatch(
+            ...(args as Parameters<Storage['copyPiGenerationBatch']>),
+          );
+          break;
+        case 'activatePiGeneration':
+          result = storage.activatePiGeneration(
+            ...(args as Parameters<Storage['activatePiGeneration']>),
+          );
+          break;
+        case 'prunePiGenerations':
+          result = storage.prunePiGenerations(
+            ...(args as Parameters<Storage['prunePiGenerations']>),
+          );
+          break;
+        case 'discardPiGeneration':
+          result = storage.discardPiGeneration(
+            ...(args as Parameters<Storage['discardPiGeneration']>),
+          );
+          break;
+        case 'lastSessionCostTotals':
+          result = storage.lastSessionCostTotals();
+          break;
+        case 'sessionCostPreparation':
+          result = storage.sessionCostPreparation();
+          break;
+        case 'prepareSessionCostBatch':
+          result = storage.prepareSessionCostBatch(
+            args[0] as string,
+            args[1] as string,
+            args[2] as boolean,
+          );
+          break;
+        case 'cancelCostBatch':
+          storage.cancelCostBatch(args[0] as string);
+          break;
+        case 'nextTotalsBatch':
+          result = storage.nextTotalsBatch(args[0] as string);
+          break;
+        case 'cancelTotalsBatch':
+          storage.cancelTotalsBatch(args[0] as string);
+          break;
+        case 'listPiEntryPreview':
+          result = storage.listPiEntryPreview(
+            ...(args as Parameters<Storage['listPiEntryPreview']>),
+          );
+          break;
+        case 'listPiEntries': {
+          const read = () =>
+            storage.listPiEntries(...(args as Parameters<Storage['listPiEntries']>));
+          result = options.readOnly ? storage.preparePiHistoryRead(read) : read();
+          break;
+        }
+        case 'listPiEntriesBatch': {
+          const read = () =>
+            storage.listPiEntriesBatch(...(args as Parameters<Storage['listPiEntriesBatch']>));
+          result = options.readOnly ? storage.preparePiHistoryRead(read) : read();
+          break;
+        }
+        case 'hidePiSession':
+          result = storage.hidePiSession(...(args as Parameters<Storage['hidePiSession']>));
+          break;
+        case 'listHiddenPiSessions':
+          result = storage.listHiddenPiSessions(
+            ...(args as Parameters<Storage['listHiddenPiSessions']>),
+          );
+          break;
+        case 'restorePiSession':
+          result = storage.restorePiSession(...(args as Parameters<Storage['restorePiSession']>));
+          break;
+        case 'restorePiSessionForActivity':
+          result = storage.restorePiSessionForActivity(
+            ...(args as Parameters<Storage['restorePiSessionForActivity']>),
+          );
+          break;
+        case 'cleanupMissingPiSource':
+          result = storage.cleanupMissingPiSource(
+            ...(args as Parameters<Storage['cleanupMissingPiSource']>),
+          );
+          break;
+        case 'rebindCleanedPiSource':
+          result = storage.rebindCleanedPiSource(
+            ...(args as Parameters<Storage['rebindCleanedPiSource']>),
+          );
+          break;
+        case 'setPiSyncState':
+          result = storage.setPiSyncState(...(args as Parameters<Storage['setPiSyncState']>));
+          break;
+        case 'getPiSyncState':
+          result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
+          break;
+        case 'close':
+          storage.close();
+          port.postMessage({ id: id ?? 0 });
+          port.close();
+          return;
+        default:
+          throw new Error(`Unknown storage operation: ${method}`);
+      }
+      port.postMessage({ id: id ?? 0, result });
+    } catch (error) {
+      // Keep code/errcode so callers can tell a transient BUSY from a permanent failure.
+      port.postMessage({ id: id ?? 0, error: storageErrorInfo(error) });
+    }
+  },
+);
