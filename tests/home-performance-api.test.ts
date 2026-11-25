@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay, setImmediate as nextTurn } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
@@ -55,6 +56,68 @@ async function add(storage: AsyncStorage, session: string, n: number) {
     summary: { responseModel: 'test', complete: true },
   });
   return id;
+}
+
+for (const rollback of ['ABORT', 'ROLLBACK'] as const) {
+  test(`a failing home session reports its SQLite ${rollback} error and lets later sessions refresh`, async () => {
+    await fixture(async (storage, base, shutdown) => {
+      await add(storage, 'poisoned', 0);
+      await add(storage, 'healthy', 1);
+      const status = async () =>
+        (await (await fetch(`${base}/api/status`)).json()) as {
+          dataDir: string;
+          warnings: string[];
+        };
+      const db = new DatabaseSync(join((await status()).dataDir, 'loom.sqlite'));
+      const homeWorker = () => (storage as unknown as { homeWorker?: Worker }).homeWorker;
+      const refresh = () =>
+        runRead(new AbortController().signal, () => storage.refreshHomeCache(1), 2000);
+      try {
+        db.exec(`CREATE TRIGGER fail_poisoned_home BEFORE INSERT ON home_session_rows
+          WHEN NEW.session_id = 'poisoned' BEGIN SELECT RAISE(${rollback}, 'poisoned home row'); END;`);
+        const failure = assert.rejects(refresh(), {
+          message: 'poisoned home row',
+          code: 'ERR_SQLITE_ERROR',
+        });
+        const worker = homeWorker();
+        assert.ok(worker);
+        const [, queued] = await Promise.all([failure, refresh()]);
+        assert.deepEqual(queued, { updated: 1, pending: 1 });
+        assert.equal(homeWorker(), worker);
+        await add(storage, 'later', 2);
+        const page = async () => {
+          const response = await fetch(`${base}/api/home/sessions?format=summary`);
+          assert.equal(response.status, 200);
+          return (await response.json()) as { rows: { sessionId: string }[]; pending: number };
+        };
+        const readUntil = async (check: () => Promise<boolean>) => {
+          const deadline = performance.now() + 5000;
+          while (!(await check())) {
+            assert.ok(performance.now() < deadline, 'home refresh did not finish');
+            await delay(20);
+          }
+        };
+        await page();
+        await readUntil(async () =>
+          (await status()).warnings.some((warning) =>
+            warning.includes('首页索引更新失败：poisoned home row'),
+          ),
+        );
+        await readUntil(async () => (await page()).rows.some((row) => row.sessionId === 'later'));
+        assert.equal(homeWorker(), worker);
+        db.exec('DROP TRIGGER fail_poisoned_home');
+        await readUntil(async () => (await page()).pending === 0);
+        assert.deepEqual((await page()).rows.map((row) => row.sessionId).sort(), [
+          'healthy',
+          'later',
+          'poisoned',
+        ]);
+        await shutdown();
+      } finally {
+        db.close();
+      }
+    });
+  });
 }
 
 test('a synchronous read cannot return success after its deadline', async () => {

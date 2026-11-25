@@ -34,7 +34,7 @@ export class AsyncStorage {
   private reader: AsyncStorage | undefined;
   private readerRetiring: Promise<number> | undefined;
   /** Serialized background home-index rebuilds on their own connection. */
-  private homePending: Promise<unknown> | undefined;
+  private homePending: Promise<void> | undefined;
   private homeWorker: Worker | undefined;
   private readonly fail: (error: Error) => void;
   private pendingHomeTitles: Promise<void> | undefined;
@@ -364,7 +364,10 @@ export class AsyncStorage {
     limit: number,
     signal?: AbortSignal,
   ): Promise<ReturnType<Storage['refreshHomeCache']>> {
-    if (this.homePending) await (signal ? waitForRead(this.homePending, signal) : this.homePending);
+    while (this.homePending) {
+      await (signal ? waitForRead(this.homePending, signal) : this.homePending);
+    }
+    signal?.throwIfAborted();
     if (this.closing) throw new Error('Storage is closing');
     this.homeWorker ??= this.spawnHome();
     const worker = this.homeWorker;
@@ -379,10 +382,14 @@ export class AsyncStorage {
         if (this.homeWorker === worker) this.homeWorker = undefined;
         void worker.terminate();
       };
-      const message = (value: { ready?: boolean; refreshed?: unknown; error?: string }) => {
-        if (value.ready === false) {
+      const message = (value: {
+        ready?: boolean;
+        refreshed?: unknown;
+        error?: StorageErrorInfo;
+      }) => {
+        if (value.ready === false || value.error) {
           cleanup();
-          stop();
+          if (value.ready === false) stop();
           reject(storageError(value.error ?? 'Home worker failed'));
         } else if (value.refreshed !== undefined) {
           cleanup();
@@ -414,16 +421,21 @@ export class AsyncStorage {
       signal?.addEventListener('abort', abort, { once: true });
       worker.postMessage({ limit });
     });
-    const tracked = done.finally(() => {
-      if (this.homePending === tracked) this.homePending = undefined;
-    });
-    this.homePending = tracked;
-    return tracked;
+    const release = () => {
+      this.homePending = undefined;
+    };
+    this.homePending = done.then(release, release);
+    return done;
   }
   private spawnHome(): Worker {
     const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
       workerData: { path: this.path, readOnly: false, home: true },
     });
+    const forget = () => {
+      if (this.homeWorker === worker) this.homeWorker = undefined;
+    };
+    worker.on('error', forget);
+    worker.once('exit', forget);
     // 后台索引连接不能自己吊住进程。
     worker.unref();
     return worker;
@@ -725,8 +737,7 @@ export class AsyncStorage {
         if (!this.failure) await this.call('close', []);
       } finally {
         await this.reader?.close();
-        void this.homeWorker?.terminate();
-        await this.worker.terminate();
+        await Promise.all([this.homeWorker?.terminate(), this.worker.terminate()]);
       }
     })();
     return this.closed;

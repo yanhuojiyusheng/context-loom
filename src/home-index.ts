@@ -91,6 +91,7 @@ export function createHomeSchema(db: DatabaseSync): void {
 export class HomeIndex {
   private readonly db: DatabaseSync;
   private readonly load: (session: string) => HomeSessionRow[];
+  private sweep: { after: number; through: number } | undefined;
 
   constructor(db: DatabaseSync, load: (session: string) => HomeSessionRow[], initialize = true) {
     this.db = db;
@@ -130,12 +131,20 @@ export class HomeIndex {
   refresh(limit = 4, preferred: readonly string[] = []): { updated: number; pending: number } {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error('Invalid home refresh limit');
-    let dirty = this.db
-      .prepare('SELECT session_id,revision FROM home_cache_dirty ORDER BY rowid LIMIT ?')
-      .all(limit + Math.min(preferred.length, 20));
-    if (preferred.length) {
+    const through = Number(
+      this.db.prepare('SELECT MAX(rowid) AS last FROM home_cache_dirty').get()?.last ?? 0,
+    );
+    const selectDirty = this.db.prepare(
+      'SELECT rowid,session_id,revision FROM home_cache_dirty WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?',
+    );
+    let dirty = this.sweep ? selectDirty.all(this.sweep.after, this.sweep.through, limit) : [];
+    if (!dirty.length) {
+      this.sweep = undefined;
+      dirty = selectDirty.all(0, through, limit + Math.min(preferred.length, 20));
+    }
+    if (!this.sweep && preferred.length) {
       const select = this.db.prepare(
-        'SELECT session_id,revision FROM home_cache_dirty WHERE session_id=?',
+        'SELECT rowid,session_id,revision FROM home_cache_dirty WHERE session_id=?',
       );
       const selected: typeof dirty = [];
       const seen = new Set<string>();
@@ -154,36 +163,45 @@ export class HomeIndex {
     const insert = this.db.prepare(`INSERT INTO home_session_rows
       (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?)`);
-    for (const item of dirty) {
-      const rows = this.load(String(item.session_id));
-      this.db.exec('SAVEPOINT home_refresh');
-      try {
-        this.db
-          .prepare('DELETE FROM home_session_rows WHERE session_id=?')
-          .run(String(item.session_id));
-        for (const row of rows)
-          insert.run(
-            row.key,
-            row.sessionId,
-            row.sourceId,
-            row.updated,
-            row.requests,
-            row.tokens,
-            row.cost.covered ? row.cost.amount : null,
-            row.model,
-            JSON.stringify(row),
-            new Date().toISOString(),
-          );
-        // Cost backfill can dirty this session during load. Keep that newer work for the next pass.
-        this.db
-          .prepare('DELETE FROM home_cache_dirty WHERE session_id=? AND revision=?')
-          .run(String(item.session_id), Number(item.revision));
-        this.db.exec('RELEASE home_refresh');
-      } catch (error) {
-        this.db.exec('ROLLBACK TO home_refresh; RELEASE home_refresh');
-        throw error;
+    let attempted = 0;
+    try {
+      for (const item of dirty) {
+        attempted = Number(item.rowid);
+        const session = String(item.session_id);
+        const rows = this.load(session);
+        this.db.exec('SAVEPOINT home_refresh');
+        try {
+          this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);
+          for (const row of rows)
+            insert.run(
+              row.key,
+              row.sessionId,
+              row.sourceId,
+              row.updated,
+              row.requests,
+              row.tokens,
+              row.cost.covered ? row.cost.amount : null,
+              row.model,
+              JSON.stringify(row),
+              new Date().toISOString(),
+            );
+          // Cost backfill can dirty this session during load. Keep that newer work for the next pass.
+          this.db
+            .prepare('DELETE FROM home_cache_dirty WHERE session_id=? AND revision=?')
+            .run(session, Number(item.revision));
+          this.db.exec('RELEASE home_refresh');
+        } catch (error) {
+          // SQLite may already have rolled back the whole transaction, including this savepoint.
+          if (this.db.isTransaction) this.db.exec('ROLLBACK TO home_refresh; RELEASE home_refresh');
+          throw error;
+        }
       }
+    } catch (error) {
+      // Bound the sweep so new dirty sessions cannot indefinitely postpone retrying the failed row.
+      this.sweep = { after: attempted, through: this.sweep?.through ?? through };
+      throw error;
     }
+    if (this.sweep) this.sweep.after = attempted;
     return {
       updated: dirty.length,
       pending: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0),
