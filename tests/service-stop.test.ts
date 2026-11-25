@@ -16,17 +16,26 @@ import { coordinateServiceStart, releaseServiceStart } from '../src/service-star
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const runCli = promisify(execFile);
 
-async function startListener(dataDir: string, port = 0, token?: string) {
+async function startListener(dataDir: string, port = 0, token?: string, dropReply = false) {
   const child = spawn(
     process.execPath,
     [
       '-e',
       `
     const http = require('node:http');
-    const [dataDir, port, token] = process.argv.slice(1);
+    const [dataDir, port, token, dropReply] = process.argv.slice(1);
     const server = http.createServer((req, res) => {
       if (req.url === '/api/shutdown') {
-        const accepted = token && req.headers['x-loom-shutdown'] === token;
+        const accepted = token && req.headers['x-loom-shutdown'] === token &&
+          req.headers['x-loom-pid'] === String(process.pid);
+        if (accepted && dropReply === 'true') {
+          req.socket.destroy();
+          server.close(() => setTimeout(() => {
+            require('node:fs').writeFileSync(require('node:path').join(dataDir, '.shutdown-' + process.pid), 'ok');
+            process.exit(0);
+          }, 150));
+          return;
+        }
         res.writeHead(accepted ? 200 : 403);
         res.end();
         if (accepted) finish();
@@ -40,6 +49,7 @@ async function startListener(dataDir: string, port = 0, token?: string) {
       dataDir,
       String(port),
       token ?? '',
+      String(dropReply),
     ],
     { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
   );
@@ -56,6 +66,7 @@ async function startListener(dataDir: string, port = 0, token?: string) {
     pid,
     port: bound as number,
     baseUrl: `http://127.0.0.1:${bound}`,
+    exited,
     async close() {
       if (child.connected) child.send('close');
       await exited;
@@ -185,6 +196,74 @@ test('stop refuses a same-directory managed replacement before the first probe',
     signal.mock.restore();
     await replacement?.close();
     await original.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI stop reports exit and receipt when the accepted shutdown loses its HTTP response', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-lost-reply-'));
+  const listener = await startListener(dir, 0, 'fixture-token', true);
+  try {
+    await writeFile(shutdownTokenPath(dir), 'fixture-token');
+    await coordinateServiceStart(dir, listener.baseUrl, async () => ({
+      pid: listener.pid,
+      logStart: 0,
+    }));
+    const { stdout, stderr } = await runCli(process.execPath, [cli, 'stop'], {
+      env: {
+        ...process.env,
+        LOOM_URL: listener.baseUrl,
+        LOOM_DATA_DIR: dir,
+        HOME: dir,
+        USERPROFILE: dir,
+      },
+      timeout: 5000,
+    });
+    assert.deepEqual(await listener.exited, [0, null]);
+    assert.match(stdout, new RegExp(`stopped · pid ${listener.pid}`));
+    assert.doesNotMatch(stderr, /receipt unavailable/i);
+    assert.equal(startRow(dir, listener.baseUrl)?.started_at, 0);
+  } finally {
+    await listener.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a lost shutdown response can be reconciled after another listener takes the port', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-lost-reply-replacement-'));
+  const listener = await startListener(dir, 0, 'original-token', true);
+  let replacement: Awaited<ReturnType<typeof startListener>> | undefined;
+  let probes = 0;
+  const fetch = globalThis.fetch;
+  const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]) === `${listener.baseUrl}/api/status` && ++probes === 2) {
+      assert.deepEqual(await listener.exited, [0, null]);
+      releaseServiceStart(dir, listener.baseUrl, listener.pid);
+      replacement = await startListener(dir, listener.port, 'replacement-token');
+      const pid = replacement.pid;
+      await coordinateServiceStart(dir, listener.baseUrl, async () => ({ pid, logStart: 0 }));
+      await writeFile(shutdownTokenPath(dir), 'replacement-token');
+    }
+    return fetch(...args);
+  });
+  try {
+    await writeFile(shutdownTokenPath(dir), 'original-token');
+    await coordinateServiceStart(dir, listener.baseUrl, async () => ({
+      pid: listener.pid,
+      logStart: 0,
+    }));
+    const stopped = await stopService({ baseUrl: listener.baseUrl, dataDir: dir });
+    assert.equal(stopped?.pid, listener.pid);
+    assert.deepEqual(stopped.receipt, { status: 'confirmed' });
+    assert.ok(replacement);
+    assert.equal(replacement.child.exitCode, null);
+    assert.equal(replacement.child.signalCode, null);
+    assert.equal(startRow(dir, replacement.baseUrl)?.pid, replacement.pid);
+    assert.notEqual(startRow(dir, replacement.baseUrl)?.started_at, 0);
+  } finally {
+    swap.mock.restore();
+    await replacement?.close();
+    await listener.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

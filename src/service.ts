@@ -528,7 +528,11 @@ async function ensureServiceReady(
  * Ask a service to stop over HTTP. This is the only portable option on Windows, where
  * `process.kill` cannot deliver SIGTERM and the graceful path would never run.
  */
-async function requestShutdown(baseUrl: string, pid: number, token: string): Promise<boolean> {
+async function requestShutdown(
+  baseUrl: string,
+  pid: number,
+  token: string,
+): Promise<'accepted' | 'rejected' | 'unknown'> {
   try {
     const response = await fetch(`${baseUrl}/api/shutdown`, {
       method: 'POST',
@@ -537,9 +541,9 @@ async function requestShutdown(baseUrl: string, pid: number, token: string): Pro
       signal: AbortSignal.timeout(5000),
     });
     await response.arrayBuffer().catch(() => undefined);
-    return response.ok;
+    return response.ok ? 'accepted' : 'rejected';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 function errorCode(error: unknown): string | undefined {
@@ -609,15 +613,23 @@ export async function stopService(
   if (!token && !managed()) throw unverified();
   const resultPath = join(dataDir, `.shutdown-${pid}`);
   await rm(resultPath, { force: true });
-  if (!token || !(await requestShutdown(baseUrl, pid, token))) {
-    const listener = await probe(baseUrl);
-    if (!listener || listener.pid !== pid || resolve(listener.dataDir) !== dataDir) throw changed();
-    if (!managed()) throw unverified();
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch (error) {
-      if (errorCode(error) !== 'ESRCH') throw error;
+  const outcome = token ? await requestShutdown(baseUrl, pid, token) : 'rejected';
+  if (outcome !== 'accepted') {
+    const listener = await probe(baseUrl).catch((error: unknown) => {
+      if (outcome !== 'unknown') throw error;
+      return null;
+    });
+    const matches = listener?.pid === pid && resolve(listener.dataDir) === dataDir;
+    if (matches && managed()) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch (error) {
+        if (errorCode(error) !== 'ESRCH') throw error;
+      }
+    } else if (outcome === 'rejected') {
+      throw matches ? unverified() : changed();
     }
+    // A lost HTTP response may follow a valid shutdown. Track the original process and its receipt.
   }
   for (let attempt = 0; attempt < 650; attempt++) {
     const currentStart = start === undefined ? undefined : processStart(pid);

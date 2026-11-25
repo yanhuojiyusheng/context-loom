@@ -84,7 +84,7 @@ loom install pi   # 注册扩展 + 启动服务 + 立即调度一次全量扫描
 | Windows x64 / ARM64          | 支持（CI 覆盖 `windows-latest`；需 NTFS，FAT/exFAT 上 `dev:ino` 不可靠） |
 | macOS x86_64 / Apple Silicon | 支持（CI 覆盖 `macos-latest`）                                           |
 
-同步器只用只读打开、`lstat`/`realpath` 与 `dev:ino` 比对做根目录包含校验：Linux 上额外用 `/proc/self/fd` 从已打开的描述符反查真实路径，其他平台退回 `realpath` 加身份比对，因此不依赖 procfs。`loom stop` 和 `loom restart` 核对配置的数据目录，通过回环地址把该目录的 `.shutdown-token` 和目标 PID 发给服务。每个进程使用独立令牌，只有本地当前用户可读取。HTTP 停机不可用时，只有 Linux 上在读取令牌之前已确认、且发信号前再次核对一致的托管实例才能走信号回退。命令先确认目标进程退出，再报告排空存储队列的回执。回执缺失时提示无法确认排空结果；回执明确失败时命令报错，`restart` 到此停止。启动冷却记录更新失败时另行提示，仍报告已确认的退出与停机回执。
+同步器只用只读打开、`lstat`/`realpath` 与 `dev:ino` 比对做根目录包含校验：Linux 上额外用 `/proc/self/fd` 从已打开的描述符反查真实路径，其他平台退回 `realpath` 加身份比对，因此不依赖 procfs。`loom stop` 和 `loom restart` 核对配置的数据目录，通过回环地址把该目录的 `.shutdown-token` 和目标 PID 发给服务。每个进程使用独立令牌，只有本地当前用户可读取。HTTP 停机不可用时，只有 Linux 上在读取令牌之前已确认、且发信号前再次核对一致的托管实例才能走信号回退。命令先确认目标进程退出，再报告排空存储队列的回执。HTTP 停机响应丢失时，仍检查原进程是否退出以及它留下的回执。回执缺失时提示无法确认排空结果；回执明确失败时命令报错，`restart` 到此停止。启动冷却记录更新失败时另行提示，仍报告已确认的退出与停机回执。
 
 ## 开发与运行
 
