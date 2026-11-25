@@ -41,17 +41,47 @@ header span {
   margin-left: auto;
   font-size: 12px;
 }
-#pi-sync-failures .pi-sync-failure {
-  padding: 12px 0;
-  border-top: 1px solid var(--line);
-  overflow-wrap: anywhere;
+#pi-sync-failures details {
+  background: transparent;
+  border: 0;
+  margin: 0;
 }
 #pi-sync-failures summary {
-  cursor: pointer;
+  padding: 0;
+}
+#pi-sync-failures details[open] summary {
   margin-bottom: 10px;
 }
-#pi-sync-failures .pi-sync-failure p {
-  margin: 6px 0;
+#pi-sync-failures .pi-sync-failure {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--warn-line);
+  overflow-wrap: anywhere;
+}
+#pi-sync-failures .pi-sync-failure > :not(button) {
+  grid-column: 1;
+}
+#pi-sync-failures .meta {
+  font-size: 12px;
+}
+#pi-sync-failures button {
+  min-height: 30px;
+  padding: 3px 9px;
+  background: transparent;
+  border-color: var(--warn-line);
+  color: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#pi-sync-failures button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+#pi-sync-failures .pi-sync-failure button {
+  grid-area: 1 / 2;
+  align-self: start;
 }
 #home[hidden],
 #session-page[hidden] {
