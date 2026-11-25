@@ -41,7 +41,7 @@ export class DetailBusyError extends Error {
   }
 }
 
-export function isDetailBusyError(error: unknown): boolean {
+export function isDetailBusyError(error: unknown): error is DetailBusyError {
   return error instanceof DetailBusyError || (error as Error | undefined)?.message === busy;
 }
 

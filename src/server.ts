@@ -1567,7 +1567,7 @@ export function createLoomServer({
           } catch (error) {
             // The browser went away (or the estimate was dropped because nobody waits for it).
             if (res.destroyed || isDetailCancelled(error)) return;
-            if (error instanceof ReadDeadlineError) throw error;
+            if (error instanceof ReadDeadlineError || isDetailBusyError(error)) throw error;
             if (streaming) {
               await writeDetailFrame(
                 res,
@@ -1954,7 +1954,7 @@ export function createLoomServer({
       if (!req.complete && req.aborted && (error as NodeJS.ErrnoException)?.code === 'ECONNRESET')
         return;
       checkReadDeadline();
-      if (signal && error instanceof ReadDeadlineError) throw error;
+      if (signal && (error instanceof ReadDeadlineError || isDetailBusyError(error))) throw error;
       warnError('请求处理或存储读取失败', error);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
@@ -1974,7 +1974,7 @@ export function createLoomServer({
       await runRead(controller.signal, () => handle(req, res), readTimeoutMs);
     } catch (error) {
       if (res.destroyed || res.writableEnded) return;
-      if (error instanceof ReadDeadlineError) {
+      if (error instanceof ReadDeadlineError || isDetailBusyError(error)) {
         const retry = { error: error.message, retry: true };
         if (!res.headersSent) json(res, 503, retry);
         else if (String(res.getHeader('content-type')).startsWith('application/x-ndjson'))

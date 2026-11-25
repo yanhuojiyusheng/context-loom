@@ -727,6 +727,126 @@ test('session pages return a cheap unchanged response and a bounded first page',
   });
 });
 
+test('record details remain retryable when all Pi thinking slots are occupied', async (t) => {
+  await fixture(async (storage, base) => {
+    await storage.putPiSource({
+      id: 'thinking-source',
+      sessionId: 'thinking',
+      path: '/fixture/thinking.jsonl',
+      root: '/fixture',
+      identity: 'thinking-fixture',
+      status: 'available',
+    });
+    await storage.commitPiBatch({
+      sourceId: 'thinking-source',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'a',
+          parentId: null,
+          type: 'message',
+          timestamp: null,
+          offset: 0,
+          raw: {
+            type: 'message',
+            id: 'a',
+            message: {
+              role: 'assistant',
+              content: [
+                { type: 'thinking', thinking: 'stored thinking' },
+                { type: 'toolCall', id: 'call-1', name: 'read', arguments: {} },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    const ids = Array.from({ length: 8 }, () => randomUUID());
+    const retryId = randomUUID();
+    for (const id of [...ids, retryId]) {
+      await storage.create({
+        id,
+        sessionId: 'thinking',
+        branchId: 'a',
+        createdAt: '2026-11-25T00:00:00Z',
+        request: {
+          messages: [
+            { role: 'user', content: 'request body' },
+            {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                { id: 'call-1', type: 'function', function: { name: 'read', arguments: '{}' } },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    const admitted = Promise.withResolvers<void>();
+    const historyThinking = DetailService.prototype.historyThinking;
+    let submissions = 0;
+    const observe = t.mock.method(
+      DetailService.prototype,
+      'historyThinking',
+      function (this: DetailService, ...args: Parameters<typeof historyThinking>) {
+        const job = historyThinking.apply(this, args);
+        if (++submissions === 8) admitted.resolve();
+        return job;
+      },
+    );
+    const send = Worker.prototype.postMessage;
+    let held: { worker: Worker; args: Parameters<Worker['postMessage']> } | undefined;
+    const post = t.mock.method(
+      Worker.prototype,
+      'postMessage',
+      function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+        if (args[0]?.kind === 'thinking') held = { worker: this, args };
+        else send.apply(this, args);
+      },
+    );
+    const read = (id: string, stream = '') =>
+      fetch(`${base}/api/requests/${id}${stream}`, { signal: AbortSignal.timeout(5000) });
+    const waiting = Promise.all(ids.map((id) => read(id).then((response) => response.text())));
+    void waiting.catch(() => {});
+    try {
+      await Promise.race([
+        admitted.promise,
+        waiting.then(() => assert.fail('thinking slots did not fill')),
+      ]);
+      assert.ok(held);
+      const json = await read(retryId);
+      assert.equal(json.status, 503);
+      assert.equal((await json.json()).retry, true);
+      const stream = await read(retryId, '?stream=1');
+      assert.equal(stream.status, 200);
+      const frames = (await stream.text())
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        frames.map((frame) => frame.type),
+        ['record', 'metrics-error'],
+      );
+      assert.equal(frames[0].record.request.messages[0].content, 'request body');
+      assert.equal(frames[1].retry, true);
+      assert.match(frames[1].error, /busy/);
+    } finally {
+      observe.mock.restore();
+      post.mock.restore();
+      if (held) send.apply(held.worker, held.args);
+      await waiting;
+    }
+    const recovered = await read(retryId);
+    assert.equal(recovered.status, 200);
+    const detail = await recovered.json();
+    assert.equal(detail.piThinking[1], 'stored thinking');
+    assert.ok(detail.tokens);
+  });
+});
+
 test('leaving a streamed detail cancels its pending token calculation', async () => {
   await fixture(async (storage, base) => {
     const id = await add(storage, 'a', 1);

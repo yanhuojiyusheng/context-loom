@@ -1310,6 +1310,31 @@ for (const disconnect of [false, true]) {
   });
 }
 
+test('a retryable metrics error preserves request content and clears on successful retry', async () => {
+  const response = new Response(
+    [
+      JSON.stringify({ type: 'record', record: request }),
+      JSON.stringify({ type: 'metrics-error', retry: true, error: 'Pi detail worker is busy' }),
+    ].join('\n'),
+    { headers: { 'content-type': 'application/x-ndjson' } },
+  );
+  const overrides = { '/api/requests/request-1': response as Response | typeof request };
+  const app = await page('?session=session', [request], undefined, [], overrides);
+  await tick();
+  assert.match(app.el('content').text(), /代理请求/);
+  assert.match(app.el('warning').text(), /正文已加载.*可稍后重试/);
+  assert.equal(app.el('delete').disabled, false);
+
+  overrides['/api/requests/request-1'] = request;
+  const chart = app.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(dot?.listeners.click);
+  dot.listeners.click();
+  await tick();
+  assert.match(app.el('content').text(), /代理请求/);
+  assert.doesNotMatch(app.el('warning').text(), /正文已加载/);
+});
+
 test('detail paints streamed context and image count before delayed token metrics arrive', async () => {
   const encoder = new TextEncoder();
   let send!: ReadableStreamDefaultController<Uint8Array>;
