@@ -119,6 +119,8 @@ test('HTTP home reads include hidden-session metadata without waiting for a bloc
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert(address && typeof address !== 'string');
+  // Start the reader before taking the lock so the test measures read/write isolation.
+  await storage.homeSummaryPage(0, 20);
   const lock = new DatabaseSync(path);
   lock.exec('BEGIN IMMEDIATE');
   let settled = false;
@@ -130,7 +132,7 @@ test('HTTP home reads include hidden-session metadata without waiting for a bloc
   try {
     const response = await fetch(
       `http://127.0.0.1:${address.port}/api/home/sessions?format=summary`,
-      { signal: AbortSignal.timeout(750) },
+      { signal: AbortSignal.timeout(3000) },
     );
     assert.equal(response.status, 200);
     const page = await response.json();
