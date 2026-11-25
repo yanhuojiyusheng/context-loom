@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findService, stopService } from '../src/service.ts';
+import { managedServiceProcess } from '../src/service-startup.ts';
 import { Storage } from '../src/storage.ts';
 
 // Real cross-process race: several pi launches call ensureService at once.
@@ -120,15 +121,15 @@ test('concurrent starts converge on one service process', async () => {
     assert.equal(status.dataDir, dir);
   } finally {
     const baseUrl = `http://127.0.0.1:${port}`;
-    const running = await findService(baseUrl);
-    if (running) {
-      assert.equal(
-        running.dataDir,
-        dir,
-        'refusing to stop a service with a different data directory',
-      );
-      await stopService({ baseUrl, dataDir: dir, expectedPid: pid ?? running.pid });
+    try {
+      const expectedPid = pid ?? managedServiceProcess(dir, baseUrl)?.pid;
+      if (expectedPid !== undefined) {
+        const running = await findService(baseUrl);
+        if (running?.pid === expectedPid && running.dataDir === dir)
+          await stopService({ baseUrl, dataDir: dir, expectedPid });
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
-    await rm(dir, { recursive: true, force: true });
   }
 });

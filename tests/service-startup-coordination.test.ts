@@ -79,7 +79,25 @@ test('a slow bound service is awaited without launching another process', async 
   }
 });
 
-test('independent pi processes share one service startup, including its not-ready interval', async () => {
+test('independent pi processes share one service startup, including its not-ready interval', async (t) => {
+  const fetch = globalThis.fetch;
+  const expectNoPortShutdown = t.mock.method(
+    globalThis,
+    'fetch',
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      assert(!String(input).endsWith('/stop'), 'cleanup must not stop a process by port');
+      return fetch(input, init);
+    },
+  );
+  const kill = process.kill;
+  const expectNoSignal = t.mock.method(
+    process,
+    'kill',
+    (pid: number, signal?: NodeJS.Signals | number) => {
+      assert.equal(signal, 0, 'cleanup must not signal a PID recorded by the fixture');
+      return kill(pid, signal);
+    },
+  );
   const dir = await mkdtemp(join(tmpdir(), 'loom-concurrent-start-'));
   const reservation = createServer();
   const baseUrl = await listen(reservation);
@@ -88,12 +106,12 @@ test('independent pi processes share one service startup, including its not-read
   await writeFile(
     cliPath,
     `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
+setInterval(() => { if (!existsSync(${JSON.stringify(dir)})) process.exit(0); }, 50).unref();
 appendFileSync(${JSON.stringify(launches)}, JSON.stringify({pid:process.pid})+'\\n');
 let ready = false;
-const server = createServer((req,res) => {
-  if(req.url === '/stop') { res.end('ok'); server.closeAllConnections(); server.close(()=>process.exit(0)); return; }
+const server = createServer((_req,res) => {
   res.writeHead(ready ? 200 : 503, {'content-type':'application/json'});
   res.end(JSON.stringify({service:'context-loom', protocolVersion:1, pid:process.pid, dataDir:process.env.LOOM_DATA_DIR, ...(!ready && {starting:true})}));
 });
@@ -138,14 +156,10 @@ setTimeout(()=>{ready=true;},1000);
       'only the owner of the startup coordination may launch a process',
     );
   } finally {
-    await fetch(`${baseUrl}/stop`, { signal: AbortSignal.timeout(1000) }).catch(() => undefined);
-    const lines = await readFile(launches, 'utf8').catch(() => '');
-    for (const line of lines.trim().split('\n').filter(Boolean)) {
-      try {
-        process.kill((JSON.parse(line) as { pid: number }).pid, 'SIGTERM');
-      } catch {}
-    }
+    // The detached fixture watches its own temporary directory and exits when it is removed.
     await rm(dir, { recursive: true, force: true });
+    assert.equal(expectNoPortShutdown.mock.callCount(), 0);
+    assert.equal(expectNoSignal.mock.callCount(), 0);
   }
 });
 
@@ -160,6 +174,7 @@ async function gatedServerFixture(
   await writeFile(
     cliPath,
     `import { writeFileSync, existsSync } from 'node:fs';
+setInterval(() => { if (!existsSync(${JSON.stringify(cliPath)})) process.exit(0); }, 50).unref();
 writeFileSync(${JSON.stringify(spawned)}, String(process.pid));
 while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
 await import(${JSON.stringify(main)});
@@ -186,10 +201,10 @@ test('a managed child that loses the bind race reports bind, not a generic probe
   const port = await freePortPort();
   const { cliPath, spawned, go } = await gatedServerFixture(dir);
   let foreign: Server | undefined;
-  let childPid: number | undefined;
+  const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+  void pending.catch(() => undefined);
   try {
-    const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
-    childPid = Number((await waitForFile(spawned)).trim());
+    const childPid = Number((await waitForFile(spawned)).trim());
     // The child passed its own pre-checks; only now does another program take the port. Its probe
     // will therefore see a foreign identity, while the child knows the real EADDRINUSE.
     foreign = createServer((_req, res) => {
@@ -215,11 +230,9 @@ test('a managed child that loses the bind race reports bind, not a generic probe
     assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
     assert.equal(existsSync(join(dataDir, '.loom-lock.sqlite')), false);
   } finally {
-    if (childPid) {
-      try {
-        process.kill(childPid, 'SIGKILL');
-      } catch {}
-    }
+    // End the lifetime of this fixture before releasing the contested port.
+    await rm(cliPath, { force: true });
+    await pending.catch(() => undefined);
     if (foreign?.listening) await close(foreign);
     await rm(dir, { recursive: true, force: true });
   }
@@ -231,10 +244,10 @@ test('a healthy matching listener that wins the race is reused without a spawned
   const port = await freePortPort();
   const { cliPath, spawned, go } = await gatedServerFixture(dir);
   let winner: Server | undefined;
-  let childPid: number | undefined;
+  const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+  void pending.catch(() => undefined);
   try {
-    const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
-    childPid = Number((await waitForFile(spawned)).trim());
+    await waitForFile(spawned);
     winner = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 4242, dataDir }));
@@ -258,11 +271,8 @@ test('a healthy matching listener that wins the race is reused without a spawned
       JSON.stringify(events),
     );
   } finally {
-    if (childPid) {
-      try {
-        process.kill(childPid, 'SIGKILL');
-      } catch {}
-    }
+    await rm(cliPath, { force: true });
+    await pending.catch(() => undefined);
     if (winner?.listening) await close(winner);
     await rm(dir, { recursive: true, force: true });
   }
