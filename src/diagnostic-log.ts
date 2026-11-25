@@ -139,6 +139,7 @@ const eventFields: Record<DiagnosticEventName, ReadonlySet<keyof DiagnosticEvent
     'port',
     'directoryKey',
     'childPid',
+    'listenProbe',
     'outputOffset',
     'exitCode',
     'signal',
@@ -180,6 +181,7 @@ export interface DiagnosticEvent {
   port?: number;
   directoryKey?: string;
   childPid?: number;
+  listenProbe?: 'connected' | 'refused' | 'timeout' | 'error';
   outputOffset?: number;
   exitCode?: number;
   signal?: string;
@@ -215,6 +217,11 @@ function safeFields(event: DiagnosticEventName, entry: DiagnosticEvent): Record<
   if (allowed.has('stage') && stage !== undefined) fields.stage = stage;
   const port = count(entry.port, 65535);
   if (allowed.has('port') && port !== undefined && port > 0) fields.port = port;
+  if (allowed.has('listenProbe')) {
+    const probe = entry.listenProbe;
+    if (probe === 'connected' || probe === 'refused' || probe === 'timeout' || probe === 'error')
+      fields.listenProbe = probe;
+  }
   if (
     allowed.has('directoryKey') &&
     typeof entry.directoryKey === 'string' &&

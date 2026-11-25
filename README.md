@@ -121,6 +121,8 @@ pnpm start
 
 启动失败只记一条事件，原因按可核实的证据给出：`loom start` 在前置探针阶段看到不相符的身份记为 `stage=probe / reason=port_occupied`；`loom serve` 或托管子进程自己绑定失败记为 `stage=bind / reason=port_occupied`，数据目录仍被其他进程占用记为 `stage=directory_locked / reason=directory_locked`（错误码 `LOOM_DIRECTORY_LOCKED`），配置、取锁、打开输出、spawn 和等待就绪各自有自己的阶段。由 Loom 启动的子进程通过独立 IPC 通道只报告绑定和目录锁这两种已核实的失败，因此外部服务恰好占住端口时，启动方不会把通用的探针错误当作结论；确认同一数据目录下健康的 Loom 时可以复用它，且不会把赢者记成本次启动就绪。失败事件带上子进程 `pid` 和 `service.log` 偏移，记录写在该数据目录的 `startup.jsonl`。`start`、默认命令、`install pi`、`restart`、`serve` 以及存储类命令在读取 `LOOM_PORT`／`LOOM_URL` 时出错，同样写一条 `stage=configuration` 的 `invalid_port` 或 `invalid_address`；`restart` 的前置探针遇到外来监听者也记 `stage=probe / reason=port_occupied`，因此这些入口失败后都能用 `loom logs` 查到原因。
 
+回环 TCP 探测超时后，启动器会让子进程实际尝试绑定端口。若启动失败，`loom logs --source startup` 显示 TCP 探测超时，`--json` 可查看 `listenProbe`。托管子进程已启动时，可以继续用 `childPid` 和 `outputOffset` 定位其输出。
+
 Pi 扩展在服务未就绪、或本地连接被拒绝而改发上游时写一条 `request_bypassed`（`source=transport`），带 `piRequestId` 和原因；只有真正直连上游的分支才记录，代理 HTTP 错误、连接重置和配置变化都不会误报。终端提示仍在原处即时显示。
 
 代理请求上游时声明只接受未压缩响应；若上游仍发送压缩内容，响应字节照常转发，但本地记录标为残缺并提示不支持的编码。截获响应按 UTF-8 增量解码，避免额外拼接完整字节缓冲区。

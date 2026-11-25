@@ -119,17 +119,21 @@ function probeOptions(baseUrl: string) {
 export async function findService(baseUrl: string): Promise<ServiceInfo | null> {
   return probe(probeOptions(baseUrl));
 }
-async function listening(address: URL): Promise<boolean> {
+type ListenProbe = 'connected' | 'refused' | 'timeout' | 'error';
+
+async function probeListener(address: URL): Promise<ListenProbe> {
   return new Promise((resolve) => {
     const socket = createConnection({ host: address.hostname, port: Number(address.port || 80) });
-    const finish = (value: boolean) => {
+    const finish = (value: ListenProbe) => {
       socket.destroy();
       resolve(value);
     };
     socket.setTimeout(200);
-    socket.once('connect', () => finish(true));
-    socket.once('error', () => finish(false));
-    socket.once('timeout', () => finish(true)); // Unknown is not evidence that the port is free.
+    socket.once('connect', () => finish('connected'));
+    socket.once('error', (error) =>
+      finish(errorCode(error) === 'ECONNREFUSED' ? 'refused' : 'error'),
+    );
+    socket.once('timeout', () => finish('timeout'));
   });
 }
 const serviceLogRotateBytes = 2 * 1024 * 1024;
@@ -154,6 +158,7 @@ type LaunchTrace = {
   stage: string;
   port?: number;
   childPid?: number;
+  listenProbe?: ListenProbe;
   outputOffset?: number;
   exitCode?: number | null;
   signal?: NodeJS.Signals | null;
@@ -203,6 +208,7 @@ export async function writeStartupFailure(
     stage: trace.stage,
     ...(startupField(trace, 'port') === undefined ? {} : { port: trace.port as number }),
     ...(trace.childPid ? { childPid: trace.childPid } : {}),
+    ...(trace.listenProbe ? { listenProbe: trace.listenProbe } : {}),
     ...(trace.outputOffset === undefined ? {} : { outputOffset: trace.outputOffset }),
     ...(trace.exitCode === undefined || trace.exitCode === null
       ? {}
@@ -404,7 +410,9 @@ async function ensureServiceReady(
     }
     // The child already named its failure; no probe can improve on that evidence.
     if (childSignal) break;
-    if (!startup && !(await listening(address))) {
+    if (!startup) trace.listenProbe = await probeListener(address);
+    // A timed-out TCP probe is inconclusive. The child's exclusive bind safely arbitrates it.
+    if (!startup && trace.listenProbe !== 'connected') {
       // Closing the HTTP listener precedes draining storage and releasing the directory lock.
       waitingForDirectory = dataDirectoryLocked(dataDir);
       if (waitingForDirectory) {
@@ -503,10 +511,11 @@ async function ensureServiceReady(
       }
   }
   releaseChild();
+  const logHint = startup
+    ? `inspect ${logPath}`
+    : 'inspect startup diagnostics with loom logs --source startup';
   throw Object.assign(
-    new Error(
-      `Loom did not become ready; inspect ${logPath}${diagnostic ? `\n${diagnostic}` : ''}`,
-    ),
+    new Error(`Loom did not become ready; ${logHint}${diagnostic ? `\n${diagnostic}` : ''}`),
     childSignal ? { code: childSignal.code } : {},
   );
 }
@@ -593,7 +602,10 @@ export async function stopService(
     }
   }
   for (let attempt = 0; attempt < 650; attempt++) {
-    if (!alive(existing.pid) && !(await listening(new URL(baseUrl)))) {
+    if (
+      !alive(existing.pid) &&
+      !['connected', 'timeout'].includes(await probeListener(new URL(baseUrl)))
+    ) {
       releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
       const result = await shutdownResult(resultPath);
       await rm(resultPath, { force: true });

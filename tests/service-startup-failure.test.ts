@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -77,6 +79,46 @@ test('a service that exits before answering includes fresh startup diagnostics',
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an inconclusive TCP port probe still lets the child bind and report its own failure', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-port-timeout-'));
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const address = reservation.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  const cliPath = join(dir, 'bind.mjs');
+  await writeFile(
+    cliPath,
+    `import { createServer } from 'node:net';
+createServer().listen(Number(process.env.LOOM_PORT), '127.0.0.1', () => {
+  console.error('fixture successfully bound the port');
+  process.exit(1);
+});`,
+  );
+  const connect = t.mock.method(net, 'createConnection', () => {
+    const socket = new net.Socket();
+    queueMicrotask(() => socket.emit('timeout'));
+    return socket;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      ensureService({ baseUrl: `http://127.0.0.1:${address.port}`, cliPath, dataDir: dir }),
+      /fixture successfully bound the port/,
+    );
+    const log = JSON.parse((await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim());
+    assert.equal(log.stage, 'child_exited');
+    assert.equal(log.listenProbe, 'timeout');
+    assert.match(shortLine(log), /TCP 探测超时/);
+    assert(log.childPid > 0);
+    assert.equal(log.outputOffset, 0);
+  } finally {
+    connect.mock.restore();
+    syncBuiltinESMExports();
     await rm(dir, { recursive: true, force: true });
   }
 });

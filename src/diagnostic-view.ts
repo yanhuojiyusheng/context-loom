@@ -270,7 +270,9 @@ export function shortLine(event: Record<string, unknown>, order = 0): string {
   const dirless = order === 2 && !text(event.directoryKey);
   const note = dirless ? '  备用日志，数据目录未知' : '';
   const stage = diagnosticStage(event.stage);
-  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${ids}${note}`;
+  const probe =
+    event.event === 'startup_failed' && event.listenProbe === 'timeout' ? '  TCP 探测超时' : '';
+  return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${probe}${ids}${note}`;
 }
 
 export function matchesFilters(
