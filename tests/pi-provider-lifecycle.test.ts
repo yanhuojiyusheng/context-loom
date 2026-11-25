@@ -117,7 +117,7 @@ test('interleaved provider calls keep the original request, branch and terminal 
       async () => {
         if (!available) throw new Error('fixture offline');
       },
-      { journal },
+      { journal, check: async () => available },
     );
     await handlers.get('session_start')?.({}, context);
     const first = invoke('first');

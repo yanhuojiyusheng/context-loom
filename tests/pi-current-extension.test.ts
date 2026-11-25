@@ -50,40 +50,47 @@ function runtime() {
   };
 }
 
-for (const event of ['input', 'provider request'] as const) {
-  test(`context reporting starts after service recovery through ${event} and survives later outages`, async (t) => {
-    const { pi, ctx } = runtime();
-    const started = t.mock.method(PiCurrentReporter.prototype, 'start', () => {});
-    const stopped = t.mock.method(PiCurrentReporter.prototype, 'stop', () => {});
-    t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
-    let available = false;
-    const fixture = piProviderFixture({
-      context: ctx,
-      api: pi,
-      ensure: async () => {
-        if (!available) throw new Error('service unavailable');
-      },
-    });
-    try {
-      await fixture.start();
-      assert.equal(started.mock.callCount(), 0);
-      available = true;
-      if (event === 'input') await fixture.handlers.get('input')?.({}, fixture.ctx);
-      else await fixture.request();
-      assert.equal(started.mock.callCount(), 1);
-      await fixture.request();
-      assert.equal(started.mock.callCount(), 1, 'healthy requests keep the existing reporter');
-      available = false;
-      await fixture.request();
-      assert.equal(stopped.mock.callCount(), 1, 'unavailability stops stale reporting');
-      available = true;
-      await fixture.request();
-      assert.equal(started.mock.callCount(), 2);
-    } finally {
-      await fixture.shutdown();
-    }
+test('context reporting follows background service recovery and stops during outages', {
+  timeout: 5000,
+}, async (t) => {
+  const { pi, ctx } = runtime();
+  let recovered = Promise.withResolvers<void>();
+  let reported = Promise.withResolvers<void>();
+  const started = t.mock.method(PiCurrentReporter.prototype, 'start', () => reported.resolve());
+  const stopped = t.mock.method(PiCurrentReporter.prototype, 'stop', () => {});
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  let available = false;
+  const fixture = piProviderFixture({
+    context: ctx,
+    api: pi,
+    check: async () => available,
+    ensure: () => recovered.promise,
   });
-}
+  try {
+    await fixture.start();
+    await fixture.request();
+    assert.equal(started.mock.callCount(), 0, 'offline messages do not wait for the reporter');
+    available = true;
+    recovered.resolve();
+    await reported.promise;
+    await fixture.request();
+    assert.equal(started.mock.callCount(), 1, 'healthy requests keep the existing reporter');
+
+    available = false;
+    recovered = Promise.withResolvers<void>();
+    reported = Promise.withResolvers<void>();
+    await fixture.request();
+    assert.equal(stopped.mock.callCount(), 1, 'unavailability stops stale reporting');
+    assert.equal(started.mock.callCount(), 1);
+    available = true;
+    recovered.resolve();
+    await reported.promise;
+    assert.equal(started.mock.callCount(), 2);
+  } finally {
+    recovered.resolve();
+    await fixture.shutdown();
+  }
+});
 
 test('native current context uses the SDK projection and current tools, without exporting provider credentials', () => {
   const { pi, ctx, change } = runtime();
