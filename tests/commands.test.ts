@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { directoryKey } from '../src/diagnostic-log.ts';
 import { shortLine } from '../src/diagnostic-view.ts';
+import { findService, stopService } from '../src/service.ts';
 import { Storage, verifyBackup } from '../src/storage.ts';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
@@ -68,16 +69,10 @@ test('launcher forwards a signal sent only to its parent PID and waits for grace
     await assert.rejects(fetch(`${base}/api/status`));
     assert.throws(() => process.kill(servicePid as number, 0), { code: 'ESRCH' });
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     await exited;
     if (servicePid !== undefined)
-      await fetch(`${base}/api/shutdown`, {
-        method: 'POST',
-        headers: { 'x-loom-shutdown': await readFile(token, 'utf8').catch(() => '') },
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => {});
-    for (let attempt = 0; attempt < 300 && existsSync(token); attempt++)
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await stopService({ baseUrl: base, dataDir: dir, expectedPid: servicePid });
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -233,6 +228,11 @@ function pidOf(output: string): number {
   return Number(last[1]);
 }
 
+async function stopTestService(port: number, dir: string, expectedPid?: number): Promise<void> {
+  if (expectedPid !== undefined)
+    await stopService({ baseUrl: `http://127.0.0.1:${port}`, dataDir: dir, expectedPid });
+}
+
 async function responds(port: number): Promise<boolean> {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/status`, {
@@ -284,7 +284,7 @@ test('start, status, stop and restart manage one service process', async () => {
     assert.equal(stoppedLast.code, 0, stoppedLast.output);
     pid = undefined;
   } finally {
-    if (pid) await run(port, dir, 'stop');
+    await stopTestService(port, dir, pid);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -294,6 +294,7 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
   const port = await freePort();
   const path = join(dir, 'loom.sqlite');
   const base = `http://127.0.0.1:${port}`;
+  let pid: number | undefined;
   try {
     const legacy = new DatabaseSync(path);
     legacy.exec(schema10Ddl);
@@ -306,6 +307,7 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
     assert.equal(migrate.code, 0, migrate.output);
     const started = await run(port, dir, 'start');
     assert.equal(started.code, 0, started.output);
+    pid = pidOf(started.output);
     const detail = await fetch(`${base}/api/requests/00000000-0000-4000-8000-000000000002`, {
       signal: AbortSignal.timeout(3000),
     });
@@ -326,6 +328,8 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
     }
     const stopped = await run(port, dir, 'stop');
     assert.equal(stopped.code, 0, stopped.output);
+    assert.match(stopped.output, new RegExp(`stopped · pid ${pid} · port ${port}`));
+    pid = undefined;
     await assert.rejects(fetch(`${base}/api/status`, { signal: AbortSignal.timeout(500) }));
     const rollback = await run(port, dir, 'storage', 'rollback', '--confirm');
     assert.equal(rollback.code, 0, rollback.output);
@@ -346,7 +350,7 @@ test('a migrated database can be browsed and rolled back by the CLI', async () =
       restored.close();
     }
   } finally {
-    if (await responds(port)) await run(port, dir, 'stop');
+    await stopTestService(port, dir, pid);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -413,17 +417,43 @@ test('restart stops the old process before starting a new one', async () => {
     const started = await run(port, dir, 'start');
     assert.equal(started.code, 0, started.output);
     const first = pidOf(started.output);
+    pid = first;
 
     const restarted = await run(port, dir, 'restart');
     assert.equal(restarted.code, 0, restarted.output);
+    pid = pidOf(restarted.output);
     assert.match(restarted.output, new RegExp(`stopped · pid ${first} · port ${port}`));
     assert.match(restarted.output, /restarted/);
-    pid = pidOf(restarted.output);
     assert.notEqual(pid, first);
     assert.throws(() => process.kill(first, 0), /ESRCH/);
     assert.equal(await responds(port), true);
   } finally {
-    if (pid) await run(port, dir, 'stop');
+    await stopTestService(port, dir, pid);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI fixture cleanup refuses a managed replacement already on the same port and directory', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-cleanup-replaced-'));
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let expectedPid: number | undefined;
+  try {
+    const original = await run(port, dir, 'start');
+    assert.equal(original.code, 0, original.output);
+    const originalPid = pidOf(original.output);
+    expectedPid = originalPid;
+    assert.equal((await stopService({ baseUrl, dataDir: dir, expectedPid }))?.pid, originalPid);
+
+    const replacement = await run(port, dir, 'start');
+    assert.equal(replacement.code, 0, replacement.output);
+    const replacementPid = pidOf(replacement.output);
+    expectedPid = replacementPid;
+    assert.notEqual(replacementPid, originalPid);
+    await assert.rejects(stopTestService(port, dir, originalPid), /expected pid/i);
+    assert.equal((await findService(baseUrl))?.pid, replacementPid);
+  } finally {
+    if (expectedPid !== undefined) await stopService({ baseUrl, dataDir: dir, expectedPid });
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -468,10 +498,12 @@ test('CLI stop falls back to a signal only for the recorded live managed identit
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-stop-owned-'));
   const port = await freePort();
+  let expectedPid: number | undefined;
   try {
     const started = await run(port, dir, 'start');
     assert.equal(started.code, 0, started.output);
     const pid = pidOf(started.output);
+    expectedPid = pid;
     await rm(join(dir, '.shutdown-token'));
     using starts = new DatabaseSync(join(dir, '.service-start.sqlite'));
     const original = starts.prepare('SELECT process_start FROM starts WHERE pid = ?').get(pid);
@@ -495,8 +527,9 @@ test('CLI stop falls back to a signal only for the recorded live managed identit
       starts.prepare('SELECT started_at FROM starts WHERE pid = ?').get(pid)?.started_at,
       0,
     );
+    expectedPid = undefined;
   } finally {
-    await run(port, dir, 'stop');
+    await stopTestService(port, dir, expectedPid);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -865,10 +898,12 @@ test('backup writes a verifiable copy and refuses to overwrite it', async () => 
 test('offline commands refuse to touch a database owned by a running service', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-backup-live-'));
   const port = await freePort();
+  let pid: number | undefined;
   try {
     await seedOffline(dir);
     const started = await run(port, dir, 'start');
     assert.equal(started.code, 0, started.output);
+    pid = pidOf(started.output);
     const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
     assert.equal(pruned.code, 1);
     assert.match(pruned.output, /loom stop/);
@@ -876,7 +911,7 @@ test('offline commands refuse to touch a database owned by a running service', a
     assert.equal(backup.code, 1);
     assert.match(backup.output, /loom stop/);
   } finally {
-    await run(port, dir, 'stop');
+    await stopTestService(port, dir, pid);
     await rm(dir, { recursive: true, force: true });
   }
 });

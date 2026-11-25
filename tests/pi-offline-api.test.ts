@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { createLoomServer } from '../src/server.ts';
-import { shutdownTokenPath } from '../src/service.ts';
+import { stopService } from '../src/service.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 
@@ -640,12 +640,9 @@ test('a real serve reports a confirmed archive from its periodic scan and cleans
       await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual(await readdir(pending), []);
     // A graceful stop keeps the recording within one save for the same archive.
-    const token = (await readFile(shutdownTokenPath(dataDir), 'utf8')).trim();
-    const stopped = await fetch(`${base}/api/shutdown`, {
-      method: 'POST',
-      headers: { 'x-loom-shutdown': token },
-    });
-    assert.equal(stopped.ok, true);
+    assert.ok(child.pid);
+    const servicePid: number = child.pid;
+    await stopService({ baseUrl: base, dataDir, expectedPid: servicePid });
     assert.equal(await exited, 0, output);
     assert.equal((await events()).filter((entry) => entry.event === 'replay_saved').length, 1);
   } finally {

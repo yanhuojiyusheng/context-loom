@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureService, findService, stopService } from '../src/service.ts';
+import { ensureService, stopService } from '../src/service.ts';
 
 async function fixture(
   run: (options: {
@@ -67,12 +67,10 @@ process.send('locked');
     if (reservation.listening)
       await new Promise<void>((resolve) => reservation.close(() => resolve()));
     try {
+      // Only the process this fixture launched may be stopped; a replacement is refused.
       const expectedPid = Number(await readFile(launchedPid, 'utf8').catch(() => NaN));
-      if (Number.isSafeInteger(expectedPid)) {
-        const running = await findService(baseUrl).catch(() => null);
-        if (running?.pid === expectedPid && running.dataDir === dataDir)
-          await stopService({ baseUrl, dataDir, expectedPid });
-      }
+      if (Number.isSafeInteger(expectedPid))
+        await stopService({ baseUrl, dataDir, expectedPid }).catch(() => undefined);
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }

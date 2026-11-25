@@ -8,8 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findService, stopService } from '../src/service.ts';
-import { managedServiceProcess } from '../src/service-startup.ts';
+import { stopService } from '../src/service.ts';
 import { Storage } from '../src/storage.ts';
 
 // Real cross-process race: several pi launches call ensureService at once.
@@ -120,14 +119,11 @@ test('concurrent starts converge on one service process', async () => {
     assert.equal(status.pid, pid);
     assert.equal(status.dataDir, dir);
   } finally {
+    // The pid every contender reported must match the listener, or stopService refuses it.
     const baseUrl = `http://127.0.0.1:${port}`;
     try {
-      const expectedPid = pid ?? managedServiceProcess(dir, baseUrl)?.pid;
-      if (expectedPid !== undefined) {
-        const running = await findService(baseUrl);
-        if (running?.pid === expectedPid && running.dataDir === dir)
-          await stopService({ baseUrl, dataDir: dir, expectedPid });
-      }
+      if (pid !== undefined)
+        await stopService({ baseUrl, dataDir: dir, expectedPid: pid }).catch(() => undefined);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
