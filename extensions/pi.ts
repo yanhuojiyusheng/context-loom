@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DiagnosticLog, directoryKey } from '../src/diagnostic-log.ts';
 import {
   PiJournalReplayError,
   type PiReplayRecord,
   PiRequestJournal,
 } from '../src/pi-request-journal.ts';
-import { ensureService, reportStartupConfigurationError, serviceOptions } from '../src/service.ts';
+import {
+  ensureService,
+  findService,
+  reportStartupConfigurationError,
+  serviceOptions,
+} from '../src/service.ts';
 import { PiCurrentReporter } from './pi-current.ts';
-import { installPiProxyTransport } from './pi-transport.ts';
+import { type BypassReason, installPiProxyTransport } from './pi-transport.ts';
 
 export interface PiExtensionModel {
   id?: string;
@@ -110,7 +115,7 @@ export function getPiProxyBaseUrl(upstreamBaseUrl: string, base = loomUrl()): st
 export function createPiProxyExtension(
   pi: PiExtensionApi,
   ensure: () => Promise<unknown> = () => ensureService(),
-  options: { journal?: PiRequestJournal | false } = {},
+  options: { journal?: PiRequestJournal | false; check?: () => Promise<boolean> } = {},
 ): void {
   let config: ReturnType<typeof serviceOptions>;
   try {
@@ -201,6 +206,22 @@ export function createPiProxyExtension(
   const providers = new Map<string, { owned(): boolean; restore(): void }>();
   const attempts = new Map<string, { ready: boolean; bypassed: boolean }>();
   let stopped = false;
+  const reportBypass = (piRequestId: string, reason: BypassReason) => {
+    const attempt = attempts.get(piRequestId);
+    if (!attempt || attempt.bypassed) return;
+    attempt.bypassed = true;
+    diagnostics.writeDiagnostic({
+      event: 'request_bypassed',
+      reason,
+      piRequestId,
+      directoryKey: directoryKey(config.dataDir),
+    });
+    console.error(
+      reason === 'connection_refused'
+        ? '[context-loom] 本地连接被拒绝，本次请求改为直连原始上游，记录可能缺失。'
+        : '[context-loom] Loom 未就绪，本次请求改为直连原始上游，记录可能缺失。',
+    );
+  };
   const stopTransport = installPiProxyTransport({
     baseUrl: config.baseUrl,
     owns: (id) => attempts.has(id),
@@ -208,20 +229,9 @@ export function createPiProxyExtension(
     bypass: ({ piRequestId, reason }) => {
       ready = false;
       current.stop();
-      diagnostics.writeDiagnostic({
-        event: 'request_bypassed',
-        reason,
-        piRequestId,
-        directoryKey: directoryKey(config.dataDir),
-      });
       const attempt = attempts.get(piRequestId);
-      if (!attempt || attempt.bypassed) return;
-      attempt.bypassed = true;
-      console.error(
-        reason === 'connection_refused'
-          ? '[context-loom] 本地连接被拒绝，本次请求已直连原始上游，未经过 Loom，记录可能缺失。'
-          : '[context-loom] Loom 未就绪，本次请求已直连原始上游，记录可能缺失。',
-      );
+      if (attempt) attempt.ready = false;
+      reportBypass(piRequestId, reason);
     },
   });
   const setReady = (value: boolean, ctx: PiExtensionContext) => {
@@ -229,6 +239,36 @@ export function createPiProxyExtension(
     ready = value;
     if (!ready) current.stop();
     else if (ctx.sessionManager.buildSessionProjection && ctx.getSystemPrompt) current.start(ctx);
+  };
+  const probe =
+    options.check ??
+    (async () => {
+      const info = await findService(config.baseUrl, 350);
+      return !!info && resolve(info.dataDir) === config.dataDir;
+    });
+  const checkService = async (ctx: PiExtensionContext) => {
+    const available = await probe().catch(() => false);
+    setReady(available, ctx);
+    return available && !stopped;
+  };
+  let recovering = false;
+  let retryAt = 0;
+  const recoverService = (ctx: PiExtensionContext) => {
+    if (stopped || recovering || performance.now() < retryAt) return;
+    recovering = true;
+    void Promise.resolve()
+      .then(ensure)
+      .then(() => {
+        setReady(true, ctx);
+        replay();
+      })
+      .catch(() => {
+        // ensureService records the cause. Avoid a fresh startup on every offline message.
+        retryAt = performance.now() + 5_000;
+      })
+      .finally(() => {
+        recovering = false;
+      });
   };
   const prefix = `${config.baseUrl}/proxy/`;
   const routeModel = (model: PiExtensionModel | undefined, ctx: PiExtensionContext): void => {
@@ -269,6 +309,8 @@ export function createPiProxyExtension(
         sessionName: ctx.sessionManager.getSessionName?.() ?? null,
         createdAt: new Date().toISOString(),
       };
+      const direct = !ready;
+      if (direct) recoverService(ctx);
       const state = { ready: false, bypassed: false };
       attempts.set(request.id, state);
       const headers = {
@@ -290,19 +332,18 @@ export function createPiProxyExtension(
       let providerResult: ReturnType<PiProviderStream['result']>;
       try {
         stream = provider.streamSimple(
-          { ...upstream, baseUrl: getPiProxyBaseUrl(upstream.baseUrl, config.baseUrl) },
+          direct
+            ? upstream
+            : { ...upstream, baseUrl: getPiProxyBaseUrl(upstream.baseUrl, config.baseUrl) },
           context,
           {
             ...options,
-            headers,
+            ...(direct ? {} : { headers }),
             async onPayload(payload, target) {
               if (!stopped) {
-                try {
-                  await ensure();
-                  state.ready = !stopped;
-                  setReady(true, ctx);
-                } catch {
-                  setReady(false, ctx);
+                if (!direct) {
+                  state.ready = await checkService(ctx);
+                  if (!state.ready) recoverService(ctx);
                 }
                 if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
                   if (journal && !journaled) {
@@ -331,7 +372,12 @@ export function createPiProxyExtension(
                   }
                 }
               }
-              return options.onPayload?.(payload, { ...target, baseUrl: upstream.baseUrl });
+              const forwarded = await options.onPayload?.(payload, {
+                ...target,
+                baseUrl: upstream.baseUrl,
+              });
+              if (direct && !stopped) reportBypass(request.id, 'service_not_ready');
+              return forwarded;
             },
           },
         );
@@ -427,25 +473,10 @@ export function createPiProxyExtension(
     'thinking_level_select',
   ] as const)
     pi.on(event, (_event, ctx) => current.update(ctx));
-  // The provider stays usable even when Loom fails; input is never consumed here.
-  pi.on('input', async (_event, ctx) => {
-    if (ready || !supportedApi(ctx.model?.api)) return;
-    try {
-      await ensure();
-      setReady(true, ctx);
-    } catch {
-      console.error('[context-loom] Local service is unavailable; continuing without capture.');
-    }
-  });
   pi.on('session_start', async (_event, ctx) => {
     routeModel(ctx.model, ctx);
-    try {
-      setReady(false, ctx);
-      await ensure();
-      setReady(true, ctx);
-    } catch (error) {
-      console.error(`[context-loom] ${error instanceof Error ? error.message : String(error)}`);
-    }
+    if (!(await checkService(ctx))) recoverService(ctx);
+    if (stopped) return;
     if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
     replay();
   });

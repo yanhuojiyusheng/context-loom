@@ -116,8 +116,8 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
 function probeOptions(baseUrl: string) {
   return localAddress(baseUrl).origin;
 }
-export async function findService(baseUrl: string): Promise<ServiceInfo | null> {
-  return probe(probeOptions(baseUrl));
+export async function findService(baseUrl: string, timeout?: number): Promise<ServiceInfo | null> {
+  return probe(probeOptions(baseUrl), timeout);
 }
 type ListenProbe = 'connected' | 'refused' | 'timeout' | 'error';
 

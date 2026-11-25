@@ -10,6 +10,7 @@ export function piProviderFixture(
   options: {
     context?: PiExtensionContext;
     ensure?: Parameters<typeof createPiProxyExtension>[1];
+    check?: () => Promise<boolean>;
     journal?: Parameters<typeof createPiProxyExtension>[2];
     send?: (
       model: PiExtensionModel,
@@ -65,7 +66,15 @@ export function piProviderFixture(
       },
     },
     options.ensure ?? (async () => {}),
-    options.journal ?? { journal: false },
+    {
+      ...(options.journal ?? { journal: false }),
+      check:
+        options.check ??
+        (async () => {
+          await options.ensure?.();
+          return true;
+        }),
+    },
   );
   return {
     ctx,

@@ -35,7 +35,9 @@ async function listen(server: Server) {
   return address.port;
 }
 const requests: Array<{ url: string; authorization: string | undefined }> = [];
+let replyNumber = 0;
 const upstream = createServer(async (req, res) => {
+  const responseId = `fixture-${++replyNumber}`;
   requests.push({ url: req.url ?? '', authorization: req.headers.authorization });
   for await (const _ of req) {
     /* drain */
@@ -44,12 +46,12 @@ const upstream = createServer(async (req, res) => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   if (req.url === '/responses-api/responses') {
     res.end(
-      `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp-test', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.completed', response: { id: responseId, status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } } })}\n\n`,
     );
     return;
   }
   res.end(
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: 'loom-e2e-ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+    `data: ${JSON.stringify({ id: responseId, choices: [{ index: 0, delta: { role: 'assistant', content: 'loom-e2e-ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
   );
 });
 const reserve = createServer();
@@ -248,48 +250,17 @@ try {
   try {
     const first = await runPi();
     assert.match(first.output, /loom-e2e-ok/, first.errors);
-    servicePid = await ownService();
+    const startupDeadline = Date.now() + 5_000;
+    while (!servicePid) {
+      servicePid = await ownService().catch(() => undefined);
+      if (servicePid) break;
+      assert(Date.now() < startupDeadline, 'Pi background startup did not make Loom ready');
+      await new Promise((done) => setTimeout(done, 25));
+    }
     const second = await runPi();
     assert.match(second.output, /loom-e2e-ok/, second.errors);
     assert.equal(await ownService(), servicePid, 'second pi must reuse the same service');
-    let rows: Array<{ id: string; sessionId: string }> = [];
-    for (let i = 0; i < 50; i++) {
-      rows = ((await (await fetch(`${baseUrl}/api/requests`)).json()) as typeof rows).filter(
-        (row) => !fallbackIds.has(row.id),
-      );
-      if (rows.length === 2) break;
-      await new Promise((done) => setTimeout(done, 20));
-    }
-    assert.equal(rows.length, 2);
-    const recovered = (
-      (await (await fetch(`${baseUrl}/api/requests`)).json()) as typeof rows
-    ).filter((row) => fallbackIds.has(row.id));
-    assert.equal(recovered.length, 2, 'recovery must import both direct requests');
-    assert(
-      (await readdir(join(dataDir, 'pi-pending'))).every(
-        (file) => !fallbackIds.has(file.split('.')[0] ?? ''),
-      ),
-      'confirmed recovery archives must be removed',
-    );
-    for (const row of recovered) {
-      const record = await (await fetch(`${baseUrl}/api/requests/${row.id}`)).json();
-      assert.equal(record.response.complete, true, 'a recovered response must be complete');
-      assert(!JSON.stringify(record).includes(fakeKey));
-    }
-    console.log(
-      'PASS: startup failures preserve input and replay both direct requests after recovery',
-    );
-    assert.equal(new Set(rows.map((row) => row.sessionId)).size, 2);
-    for (const row of rows) {
-      assert(!row.sessionId.startsWith('unassigned-'));
-      const response = await fetch(`${baseUrl}/api/requests/${encodeURIComponent(row.id)}`);
-      assert.equal(response.status, 200);
-      const text = await response.text();
-      assert(!text.includes(fakeKey));
-      const record = JSON.parse(text);
-      assert.equal(record.response.complete, true);
-      assert.equal(record.response.messages[0].content, 'loom-e2e-ok');
-    }
+    type RequestRow = { id: string; sessionId: string };
     const rpc = spawn(
       process.execPath,
       [
@@ -363,12 +334,34 @@ try {
         ],
       );
       assert(requests.every((req) => req.authorization === `Bearer ${fakeKey}`));
-      const allRows: unknown[] = await (await fetch(`${baseUrl}/api/requests`)).json();
-      assert.equal(
-        allRows.length,
-        8,
-        'two recovered, two initial, and four switched requests must be recorded',
-      );
+      let allRows: RequestRow[] = [];
+      const replayDeadline = Date.now() + 10_000;
+      while (true) {
+        allRows = await (await fetch(`${baseUrl}/api/requests`)).json();
+        const pending = await readdir(join(dataDir, 'pi-pending'));
+        if (allRows.length >= 8 && pending.length === 0) break;
+        assert(Date.now() < replayDeadline, `Background replay pending: ${pending.length} files`);
+        await new Promise((done) => setTimeout(done, 25));
+      }
+      assert.equal(allRows.length, 8, 'each model request must be recorded exactly once');
+      const recovered = allRows.filter((row) => fallbackIds.has(row.id));
+      assert.equal(recovered.length, 2, 'recovery must import both direct requests');
+      for (const row of recovered) {
+        const record = await (await fetch(`${baseUrl}/api/requests/${row.id}`)).json();
+        assert.equal(record.response.complete, true, 'a recovered response must be complete');
+        assert(!JSON.stringify(record).includes(fakeKey));
+      }
+      const normal = allRows.filter((row) => !fallbackIds.has(row.id));
+      assert.equal(new Set(normal.map((row) => row.sessionId)).size, 3);
+      for (const row of normal) {
+        assert(!row.sessionId.startsWith('unassigned-'));
+        const response = await fetch(`${baseUrl}/api/requests/${encodeURIComponent(row.id)}`);
+        assert.equal(response.status, 200);
+        const text = await response.text();
+        assert(!text.includes(fakeKey));
+        assert.equal(JSON.parse(text).response.complete, true);
+      }
+      console.log('PASS: background replay commits and clears both original-upstream archives');
       console.log(
         'PASS: real pi RPC switches mixed APIs and per-model upstreams without double proxying',
       );
@@ -401,7 +394,7 @@ try {
     );
     assert.equal(
       (await (await fetch(`${baseUrl}/api/requests`)).json()).length,
-      6,
+      9,
       'imported history must not be counted as proxy requests',
     );
     assert.equal(hash(await readFile(sessionFile)), hash(bytes), 'sync must not write to pi files');
@@ -438,7 +431,7 @@ try {
     assert.notEqual(servicePid, previousPid);
     await waitForSync();
     assert.deepEqual((await (await fetch(historyUrl)).json()).projection, updated.projection);
-    assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 7);
+    assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 10);
     // Keep the file identity: deleting and recreating can allocate another inode, which is
     // deliberately treated as a separate source rather than recovery of this source.
     const missingSessionFile = join(root, 'temporarily missing session.jsonl');

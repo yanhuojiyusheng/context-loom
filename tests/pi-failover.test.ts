@@ -17,6 +17,82 @@ async function close(server: Server) {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
+test('a stalled service restart leaves Pi on the original provider and capture resumes after recovery', async () => {
+  let finishRecovery!: () => void;
+  const recovery = new Promise<void>((resolve) => {
+    finishRecovery = resolve;
+  });
+  let attempts = 0;
+  let healthy = false;
+  const dataDir = await mkdtemp(join(tmpdir(), 'loom-slow-recovery-'));
+  const savedDataDir = process.env.LOOM_DATA_DIR;
+  const savedUrl = process.env.LOOM_URL;
+  const loom = createServer((_req, res) => res.end('{}'));
+  process.env.LOOM_URL = await listen(loom);
+  process.env.LOOM_DATA_DIR = dataDir;
+  const sends: { url: string; headers: Record<string, string | null> }[] = [];
+  const fixture = piProviderFixture({
+    check: async () => healthy,
+    ensure: async () => {
+      attempts++;
+      await recovery;
+    },
+    send: async (target, _payload, options) => {
+      sends.push({ url: target.baseUrl, headers: options?.headers ?? {} });
+    },
+  });
+  const first = async () => {
+    await fixture.start();
+    await fixture.request({ messages: [] }, undefined, { authorization: 'Bearer fixture' });
+    await fixture.request();
+    return true;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const active = first();
+  try {
+    const completed = await Promise.race([
+      active,
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 600);
+      }),
+    ]);
+    assert.equal(completed, true, 'Pi startup and messages must not wait for Loom recovery');
+    assert.equal(attempts, 1, 'an unfinished recovery is shared by all requests');
+    const original = fixture.ctx.model!.baseUrl;
+    assert.deepEqual(sends.slice(), [
+      { url: original, headers: { authorization: 'Bearer fixture' } },
+      { url: original, headers: {} },
+    ]);
+    healthy = true;
+    finishRecovery();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await fixture.request();
+    assert.match(sends[2]?.url ?? '', /\/proxy\//);
+    assert.equal(sends[2]?.headers['x-loom-session'], 'session');
+    await fixture.shutdown();
+    const lines = (await readFile(join(dataDir, 'startup.jsonl'), 'utf8')).trim().split('\n');
+    const events = lines.map((line) => JSON.parse(line));
+    assert.equal(events.length, 2);
+    assert(
+      events.every(
+        (event) => event.event === 'request_bypassed' && event.reason === 'service_not_ready',
+      ),
+    );
+    assert.equal(new Set(events.map((event) => event.piRequestId)).size, 2);
+  } finally {
+    if (timer) clearTimeout(timer);
+    finishRecovery();
+    await active.catch(() => undefined);
+    await fixture.shutdown();
+    await close(loom);
+    if (savedDataDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = savedDataDir;
+    if (savedUrl === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = savedUrl;
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 for (const stage of ['probe failure', 'connection refused after probe'] as const)
   test(`the current resolved request goes direct on ${stage}, without Loom headers`, async () => {
     const seen: { path: string; headers: Record<string, unknown>; body: string }[] = [];
