@@ -843,7 +843,16 @@ test('previously imported pi replies are backfilled and remain frozen across res
     db.exec('DELETE FROM pi_costs');
     db.close();
     const migrated = new Storage(path);
-    const cost = migrated.listPiEntries('p')[0]?.cost;
+    const page = migrated.preparePiHistoryRead(() => migrated.listPiEntriesBatch('p'));
+    assert.deepEqual(page.backfill, { costs: [], views: [], totals: [] });
+    const cost = page.result.rows[0]?.cost;
+    using check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(check.prepare('SELECT count(*) AS n FROM pi_costs').get()?.n, 1);
+    assert.deepEqual(
+      migrated.preparePiHistoryRead(() => migrated.listPiEntriesBatch('p')),
+      page,
+    );
+    assert.equal(check.prepare('SELECT count(*) AS n FROM pi_costs').get()?.n, 1);
     assert.equal(cost?.amount, 2);
     assert.equal(cost?.model, 'gpt-6.1-terra');
     const index = migrated.listPiCostRecords('p');

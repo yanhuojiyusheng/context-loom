@@ -1084,9 +1084,10 @@ export class Storage {
     };
   }
 
-  /** Gather cost and cache updates while the reader holds no write transaction. */
+  /** Read-only workers collect backfill. Writable connections use the callback's own transactions. */
   preparePiHistoryRead<T>(read: () => T): { result: T; backfill: PiHistoryBackfill } {
     const backfill: PiHistoryBackfill = { costs: [], views: [], totals: [] };
+    if (!this.readOnly) return { result: read(), backfill };
     this.piHistoryBackfill = backfill;
     try {
       return { result: this.readTransaction(read), backfill };
