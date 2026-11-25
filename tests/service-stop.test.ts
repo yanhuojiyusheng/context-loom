@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { shutdownTokenPath, stopService } from '../src/service.ts';
-import { coordinateServiceStart } from '../src/service-startup.ts';
+import { coordinateServiceStart, releaseServiceStart } from '../src/service-startup.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const runCli = promisify(execFile);
@@ -132,6 +132,59 @@ test('a port replacement between discovery and shutdown does not receive its own
   } finally {
     await replacement?.close();
     await listener.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stop refuses a same-directory managed replacement before the first probe', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-before-probe-'));
+  const original = await startListener(dir, 0, 'original-token');
+  let replacement: Awaited<ReturnType<typeof startListener>> | undefined;
+  const kill = process.kill;
+  const signals: number[] = [];
+  const signal = t.mock.method(process, 'kill', (pid: number, name?: NodeJS.Signals | number) => {
+    if (name === 'SIGTERM') {
+      signals.push(pid);
+      throw new Error('unexpected shutdown signal');
+    }
+    return kill(pid, name);
+  });
+  const fetch = globalThis.fetch;
+  const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]) === `${original.baseUrl}/api/status` && !replacement) {
+      await original.close();
+      releaseServiceStart(dir, original.baseUrl, original.pid);
+      replacement = await startListener(dir, original.port, 'replacement-token');
+      const pid = replacement.pid;
+      await coordinateServiceStart(dir, original.baseUrl, async () => ({ pid, logStart: 0 }));
+      await writeFile(shutdownTokenPath(dir), 'replacement-token');
+    }
+    return fetch(...args);
+  });
+  try {
+    await writeFile(shutdownTokenPath(dir), 'original-token');
+    await coordinateServiceStart(dir, original.baseUrl, async () => ({
+      pid: original.pid,
+      logStart: 0,
+    }));
+    // Like CLI stop and restart, the caller has no previously discovered PID.
+    await assert.rejects(
+      stopService({ baseUrl: original.baseUrl, dataDir: dir }),
+      /listener changed/i,
+    );
+    assert.deepEqual(signals, []);
+    assert.ok(replacement);
+    const status = await fetch(`${original.baseUrl}/api/status`);
+    assert.equal((await status.json()).pid, replacement.pid);
+    assert.equal(replacement.child.exitCode, null);
+    assert.equal(replacement.child.signalCode, null);
+  } finally {
+    swap.mock.restore();
+    signal.mock.restore();
+    await replacement?.close();
+    await original.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

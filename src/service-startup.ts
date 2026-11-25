@@ -27,20 +27,21 @@ function sameProcess(pid: number, start: string | null): boolean {
   return !start || !current || start === current;
 }
 
-/** Require the recorded Linux process identity before using an unauthenticated signal. */
-export function ownsServiceProcess(
+/** Return the recorded managed identity only while that Linux process still exists. */
+export function managedServiceProcess(
   dataDir: string,
   baseUrl: string,
-  pid: number,
-  start: string,
-): boolean {
-  const path = join(dataDir, '.service-start.sqlite');
+): { pid: number; start: string } | undefined {
+  if (process.platform !== 'linux') return;
   try {
-    using db = new DatabaseSync(path, { readOnly: true });
+    using db = new DatabaseSync(join(dataDir, '.service-start.sqlite'), { readOnly: true });
     const row = db.prepare('SELECT pid, process_start FROM starts WHERE base_url = ?').get(baseUrl);
-    return row?.pid === pid && row.process_start === start && processStart(pid) === start;
+    if (!row) return;
+    const { pid, process_start: start } = row;
+    if (typeof pid === 'number' && typeof start === 'string' && processStart(pid) === start)
+      return { pid, start };
   } catch {
-    return false;
+    // An unavailable launch record cannot authorize a signal.
   }
 }
 

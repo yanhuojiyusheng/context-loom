@@ -8,7 +8,7 @@ import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
 import {
   coordinateServiceStart,
-  ownsServiceProcess,
+  managedServiceProcess,
   processStart,
   releaseServiceStart,
 } from './service-startup.ts';
@@ -582,7 +582,9 @@ export async function stopService(
 ): Promise<StoppedService | null> {
   const baseUrl = probeOptions(options.baseUrl);
   const dataDir = resolve(options.dataDir);
-  // Read the token first so that a listener replacing the probed instance cannot supply a new one.
+  // Capture the managed identity before reading the token or discovering the listener.
+  // A later launch record must never authorize sending a signal to a replacement.
+  const original = managedServiceProcess(dataDir, baseUrl);
   const token = (await readFile(shutdownTokenPath(dataDir), 'utf8').catch(() => '')).trim();
   const existing = await probe(baseUrl);
   if (!existing) return null;
@@ -595,10 +597,13 @@ export async function stopService(
     throw new Error(`Refusing to stop pid ${pid}: not a Loom service process`);
 
   const start = processStart(pid);
-  const managed = () =>
-    process.platform !== 'win32' &&
-    start !== undefined &&
-    ownsServiceProcess(dataDir, baseUrl, pid, start);
+  const changed = () => new Error('Loom listener changed before shutdown; no signal sent');
+  if (original && (original.pid !== pid || original.start !== start)) throw changed();
+  const managed = () => {
+    if (!original) return false;
+    const current = managedServiceProcess(dataDir, baseUrl);
+    return current?.pid === original.pid && current.start === original.start;
+  };
   const unverified = () =>
     new Error(`Refusing to stop Loom pid ${pid}: cannot verify shutdown identity`);
   if (!token && !managed()) throw unverified();
@@ -606,8 +611,7 @@ export async function stopService(
   await rm(resultPath, { force: true });
   if (!token || !(await requestShutdown(baseUrl, pid, token))) {
     const listener = await probe(baseUrl);
-    if (!listener || listener.pid !== pid || resolve(listener.dataDir) !== dataDir)
-      throw new Error('Loom listener changed before shutdown; no signal sent');
+    if (!listener || listener.pid !== pid || resolve(listener.dataDir) !== dataDir) throw changed();
     if (!managed()) throw unverified();
     try {
       process.kill(pid, 'SIGTERM');
