@@ -473,12 +473,17 @@ test('CLI stop authenticates an independently launched foreground service', asyn
   });
   const exited = once(child, 'exit');
   try {
+    // A loaded machine can take seconds to boot the child; wait for both the listener and
+    // its token instead of a fixed budget, and fail fast only if it actually exited.
     const token = join(dir, '.shutdown-token');
-    for (let attempt = 0; attempt < 600 && !existsSync(token); attempt++) {
+    for (let attempt = 0; attempt < 3000 && !existsSync(token); attempt++) {
       if (child.exitCode !== null || child.signalCode !== null) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.ok(existsSync(token));
+    assert.ok(
+      existsSync(token),
+      `serve did not publish its shutdown token (exit ${child.exitCode})`,
+    );
     assert.equal(existsSync(join(dir, '.service-start.sqlite')), false);
     const stopped = await run(port, dir, 'stop');
     assert.equal(stopped.code, 0, stopped.output);

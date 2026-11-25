@@ -281,7 +281,7 @@ for (const result of ['late', 'missing', 'failed', 'locked cooldown'] as const) 
       assert.ok(pid);
       const resultPath = join(dir, `.shutdown-${pid}`);
       await writeFile(shutdownTokenPath(dir), 'fixture-token');
-      server.on('request', (req, res) => {
+      server.on('request', async (req, res) => {
         if (req.url === '/api/shutdown') {
           assert.equal(req.headers['x-loom-shutdown'], 'fixture-token');
           if (result === 'late') {
@@ -289,7 +289,9 @@ for (const result of ['late', 'missing', 'failed', 'locked cooldown'] as const) 
               writeFile(resultPath, 'ok'),
             );
           } else if (result === 'failed' || result === 'locked cooldown') {
+            // The shim process is already gone, so the receipt must be complete before replying.
             writeResult = writeFile(resultPath, 'fixture flush failed');
+            await writeResult;
           }
           res.end('ok');
           server.close();
