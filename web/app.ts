@@ -4484,8 +4484,10 @@ function renderPiBar() {
 }
 function piActionButton(label: string, source: PiSource, action: string): HTMLButtonElement {
   const button = node('button', label);
+  const errorScope = `action:pi:${source.id}:${action}`;
   button.type = 'button';
   button.addEventListener('click', async () => {
+    if (pendingPiActions.has(source.id)) return;
     if (
       action === 'delete-missing' &&
       !confirm(
@@ -4493,6 +4495,7 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
       )
     )
       return;
+    pendingPiActions.add(source.id);
     try {
       await api(`/api/pi/sessions/${encodeURIComponent(source.id)}/${action}`, {
         method: 'POST',
@@ -4503,6 +4506,7 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
             }
           : {}),
       });
+      clearOperationError(errorScope);
       if (action === 'delete-missing' || action === 'hide') {
         homeSnapshotRevision++;
         homeCostTotals = null;
@@ -4517,7 +4521,9 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
       await refreshPi();
       if (sessionId === null) await refresh();
     } catch (error) {
-      showError(error);
+      showError(error, errorScope, label);
+    } finally {
+      pendingPiActions.delete(source.id);
     }
   });
   return button;
@@ -4851,6 +4857,12 @@ async function renderPiHistory() {
   const content = el('content');
   const source = currentPiSource();
   if (sessionId === null || !source || source.hidden) {
+    if (piDetailKey) {
+      piDetailKey = '';
+      piDetailSequence++;
+      cancelPiDetails();
+    }
+    clearOperationError('pi-detail-read');
     if (historyViewLeaf || !detail) el('token-map').replaceChildren();
     return;
   }
@@ -4869,6 +4881,8 @@ async function renderPiHistory() {
   if (source.requestOnly) {
     piDetailKey = key;
     piDetailSequence++;
+    cancelPiDetails();
+    clearOperationError('pi-detail-read');
     piChart = undefined;
     renderChart();
     if (mode === 'raw' || (!historyViewLeaf && (detail !== null || currentRecords().length)))
@@ -4946,6 +4960,7 @@ async function renderPiHistory() {
       abandon();
       return null;
     }
+    showError(error, 'pi-detail-read');
     piDetailKey = '';
     piChart = undefined;
     renderChart();
@@ -4970,12 +4985,19 @@ async function renderPiHistory() {
     ? await getPiDetail(
         `/api/pi/sessions/${encodeURIComponent(source.id)}?compact=1&leaf=${encodeURIComponent(jumpLeaf)}`,
         revision,
-      ).catch(() => null)
+      ).catch((error: unknown) => {
+        if (version === piDetailSequence && jumpLeaf === historyJumpLeaf) {
+          abandon();
+          if (!isAbort(error)) showError(error, 'pi-detail-read');
+        }
+        return null;
+      })
     : null;
   if (version !== piDetailSequence || jumpLeaf !== historyJumpLeaf) {
     abandon();
     return;
   }
+  if (!jumpLeaf || historical) clearOperationError('pi-detail-read');
   const replies: Summary[] = (result.projection?.path ?? []).flatMap((value) => {
     const entry = object(value);
     const data = object(entry?.data);
@@ -5463,70 +5485,62 @@ function refreshHomeCosts() {
       homeOverviewPending = false;
     });
 }
+let piRefreshSequence = 0;
 async function refreshPi() {
+  const seq = ++piRefreshSequence;
   if (!el('pi-sync').children.length) renderPiSync(null);
   let historyStarted = false;
   // 已加载的来源继续显示；后台轮询不再插入初次加载提示，避免页面每两秒跳动。
-  if (sessionId !== null && !piSourcesAvailable)
+  if (sessionId !== null && !piSourcesAvailable && !piSourcesError)
     piSourcesError = '正在加载历史来源，列表尚未完整。';
   updatePiSyncError(null);
   const sourcesRequest = (async () => {
-    const sources: PiSource[] = [];
     if (sessionId === null) return piSources;
-    if (sessionId !== null) {
-      try {
-        const selected = await api<{ sources: PiSource[] }>(
-          `/api/pi/sessions?session=${encodeURIComponent(sessionId)}`,
-        );
-        if (!Array.isArray(selected.sources)) throw new Error('Invalid session sources');
-        sources.push(...selected.sources);
-        piSources = [...sources];
-        piSourcesAvailable = true;
-        renderPiBar();
-        if (currentPiSource()) {
-          historyStarted = true;
-          void renderPiHistory();
-        }
-      } catch (error) {
-        piSourcesError = '当前会话来源读取失败。';
-        updatePiSyncError(null);
-        throw error;
-      }
+    const selected = await api<{ sources: PiSource[] }>(
+      `/api/pi/sessions?session=${encodeURIComponent(sessionId)}`,
+    );
+    if (!Array.isArray(selected.sources)) throw new Error('Invalid session sources');
+    if (seq !== piRefreshSequence) return selected.sources;
+    piSources = [...selected.sources];
+    piSourcesAvailable = true;
+    renderPiBar();
+    if (currentPiSource()) {
+      historyStarted = true;
+      void renderPiHistory();
     }
-    return sources;
+    return selected.sources;
   })();
   void sourcesRequest.then(
     () => {
+      if (seq !== piRefreshSequence) return;
       if (sessionId === null || piSourcesAvailable) piSourcesError = '';
+      clearOperationError('pi-sources-read');
       updatePiSyncError(null);
     },
-    () => {
+    (error: unknown) => {
+      if (seq !== piRefreshSequence) return;
       piSourcesError = 'pi 历史来源读取失败；现有请求仍可查看。';
+      showError(error, 'pi-sources-read');
       updatePiSyncError(null);
     },
   );
   const syncRequest = api<PiSyncStatus>('/api/pi/sync');
   if (sessionId === null) refreshHomeCosts();
-  const syncTask = syncRequest.then(
+  void syncRequest.then(
     (status) => {
+      if (seq !== piRefreshSequence) return;
+      clearOperationError('pi-sync-read');
       updatePiSyncError(status);
     },
-    () => {
+    (error: unknown) => {
+      if (seq !== piRefreshSequence) return;
       syncStatusError = '历史同步状态读取失败。';
+      showError(error, 'pi-sync-read');
       updatePiSyncError(null);
     },
   );
   const [sourcesResult, syncResult] = await Promise.allSettled([sourcesRequest, syncRequest]);
-  if (
-    [sourcesResult, syncResult].some(
-      (result) => result.status === 'rejected' && isTimeout(result.reason),
-    )
-  ) {
-    showError('Pi 历史刷新超时，将自动重试。', 'history-refresh');
-  } else {
-    clearOperationError('history-refresh');
-  }
-  void syncTask;
+  if (seq !== piRefreshSequence) return;
   const previousCosts = JSON.stringify([homeCostTotals, homeCostError]);
   const previous = `${piSourcesAvailable}:${piListKey}`;
   if (
@@ -5550,10 +5564,6 @@ async function refreshPi() {
     piSyncKey = syncKey;
     renderPiSync(status);
   }
-  piSourcesError =
-    sourcesResult.status === 'rejected' ? 'pi 历史来源读取失败；现有请求仍可查看。' : '';
-  if (syncResult.status === 'rejected') syncStatusError = '历史同步状态读取失败。';
-  updatePiSyncError(status);
   if (
     previous !== `${piSourcesAvailable}:${piListKey}` ||
     previousCosts !== JSON.stringify([homeCostTotals, homeCostError])
@@ -5978,25 +5988,34 @@ function renderList() {
   }
 }
 const operationErrors = new Map<string, string>();
+const pendingPiActions = new Set<string>();
+const pendingRequestDeletes = new Set<string>();
 let statusWarnings: string[] = [];
 let statusConnected = false;
 function renderWarnings() {
   const messages = [...operationErrors.values(), ...statusWarnings];
   el('warning').hidden = messages.length === 0;
   el('warning').textContent = messages.join('\n');
-  if (operationErrors.size) el('connection').textContent = '连接或读取失败';
+  if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:')))
+    el('connection').textContent = '连接或读取失败';
   else if (statusConnected) el('connection').textContent = '本地已连接 · 每 2 秒更新';
 }
 function clearOperationError(scope: string) {
   if (operationErrors.delete(scope)) renderWarnings();
 }
-function showError(error: unknown, scope = 'operation') {
-  const message = isTimeout(error)
-    ? '读取超时，可稍后重试。'
-    : error instanceof Error
-      ? error.message
-      : String(error);
-  operationErrors.set(scope, message);
+function showError(error: unknown, scope: string, action?: string) {
+  const message =
+    action && error instanceof ApiResponseError
+      ? `${action}失败（${error.status}）`
+      : isTimeout(error)
+        ? '读取超时，可稍后重试。'
+        : error instanceof Error
+          ? error.message
+          : String(error);
+  operationErrors.set(
+    scope,
+    action && !(error instanceof ApiResponseError) ? `${action}失败：${message}` : message,
+  );
   renderWarnings();
 }
 async function refresh() {
@@ -6197,6 +6216,7 @@ el('raw').addEventListener('click', () => {
 });
 el('pi-current').addEventListener('click', () => {
   cancelPiCurrent();
+  clearOperationError('pi-detail-read');
   mode = 'pi-current';
   waitingForLatest = false;
   sequence++;
@@ -6220,12 +6240,18 @@ el('pi-current').addEventListener('click', () => {
 deleteButton.addEventListener('click', async () => {
   if (!detail || detail.id !== selected || deleteButton.disabled) return;
   const id = detail.id;
+  if (pendingRequestDeletes.has(id)) return;
+  const errorScope = `action:delete-request:${id}`;
   if (!confirm('删除此请求记录？其他请求快照中仍可能包含相同历史内容。')) return;
+  pendingRequestDeletes.add(id);
   try {
     await api<null>(`/api/requests/${id}`, { method: 'DELETE' });
+    clearOperationError(errorScope);
     await refresh();
   } catch (error) {
-    showError(error);
+    showError(error, errorScope, '删除请求');
+  } finally {
+    pendingRequestDeletes.delete(id);
   }
 });
 let refreshPending = false;

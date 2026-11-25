@@ -337,7 +337,9 @@ async function page(
       if (options?.signal) signals.set(path, options.signal);
       if (Object.hasOwn(initialResponses, path)) {
         const override = initialResponses[path];
-        const value = await (typeof override === 'function' ? override(options?.signal) : override);
+        const value = await (typeof override === 'function'
+          ? override(options?.signal, method)
+          : override);
         return value instanceof Response ? value : Response.json(value);
       }
       if (path === '/api/home/overview') return new Response(null, { status: 404 });
@@ -1042,6 +1044,125 @@ test('timed-out list bodies and status requests release polling and recover the 
   assert.doesNotMatch(app.el('warning').text(), /读取超时/);
   assert.match(app.el('content').text(), /代理请求/);
 });
+
+test('Pi sync read failure changes the connection until a successful poll', async () => {
+  const sync = '/api/pi/sync';
+  const overrides: Record<string, unknown> = { [sync]: { phase: 'idle', failed: 0 } };
+  const app = await page('?session=session', [], undefined, [], overrides);
+  await app.poll();
+  assert.match(app.el('connection').text(), /本地已连接/);
+
+  overrides[sync] = Response.json(
+    { error: 'Read deadline expired. Please retry.', retry: true },
+    {
+      status: 503,
+    },
+  );
+  await app.poll();
+  assert.match(app.el('pi-sync-error').text(), /历史同步状态读取失败/);
+  assert.match(app.el('connection').text(), /连接或读取失败/);
+
+  overrides[sync] = { phase: 'idle', failed: 0 };
+  await app.poll();
+  assert.match(app.el('connection').text(), /本地已连接/);
+  assert.doesNotMatch(app.el('pi-sync-error').text(), /历史同步状态读取失败/);
+  assert.doesNotMatch(app.el('warning').text(), /读取失败（503）/);
+});
+
+test('failed Pi history detail reports a read failure while saved requests remain visible', async () => {
+  const path = `/api/pi/sessions/${encodeURIComponent(piSource.id)}?compact=1`;
+  const overrides: Record<string, unknown> = {
+    [path]: Response.json({ retry: true }, { status: 503 }),
+  };
+  const app = await page('?session=session', undefined, undefined, [], overrides);
+  app.setSessions([piSource]);
+  await app.poll();
+  assert.match(app.el('content').text(), /代理请求/);
+  assert.match(app.el('warning').text(), /读取失败（503）/);
+  assert.match(app.el('connection').text(), /连接或读取失败/);
+  await app.poll();
+  assert.match(app.el('connection').text(), /连接或读取失败/);
+  overrides[path] = { source: piSource, projection: { path: [], messages: [], diagnostics: [] } };
+  await app.poll();
+  assert.doesNotMatch(app.el('warning').text(), /读取失败（503）/);
+  assert.match(app.el('connection').text(), /本地已连接/);
+  assert.match(app.el('content').text(), /代理请求/);
+});
+
+for (const [path, success, message] of [
+  ['/api/pi/sync', { phase: 'idle', failed: 0 }, /历史同步状态读取失败/],
+  ['/api/pi/sessions?session=session', { sources: [] }, /pi 历史来源读取失败/],
+] as const) {
+  test(`${path} updates connection on failure and recovery while its peer is pending`, async () => {
+    const pendingPath =
+      path === '/api/pi/sync' ? '/api/pi/sessions?session=session' : '/api/pi/sync';
+    const overrides: Record<string, unknown> = { [path]: success };
+    const app = await page('?session=session', [], undefined, [], overrides);
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const pendingResult =
+      pendingPath === '/api/pi/sync' ? { phase: 'idle', failed: 0 } : { sources: [] };
+    try {
+      assert.match(app.el('connection').text(), /本地已连接/);
+      overrides[pendingPath] = first.promise;
+      overrides[path] = Response.json({ retry: true }, { status: 503 });
+      await app.poll();
+      assert.match(app.el('pi-sync-error').text(), message);
+      assert.match(app.el('connection').text(), /连接或读取失败/);
+      first.resolve(Response.json(pendingResult));
+      await tick();
+      assert.match(app.el('connection').text(), /连接或读取失败/);
+
+      overrides[pendingPath] = second.promise;
+      overrides[path] = success;
+      await app.poll();
+      assert.doesNotMatch(app.el('pi-sync-error').text(), message);
+      assert.doesNotMatch(app.el('warning').text(), /读取失败（503）/);
+      assert.match(app.el('connection').text(), /本地已连接/);
+    } finally {
+      first.resolve(Response.json(pendingResult));
+      second.resolve(Response.json(pendingResult));
+      await tick();
+    }
+  });
+}
+
+for (const staleStatus of [503, 200]) {
+  test(`late Pi polling response ${staleStatus} cannot overwrite the manual sync refresh`, async () => {
+    const path = '/api/pi/sync';
+    const idle = { phase: 'idle', failed: 0 };
+    const unavailable = () => Response.json({ retry: true }, { status: 503 });
+    const overrides: Record<string, unknown> = { [path]: idle };
+    const app = await page('?session=session', [], undefined, [], overrides);
+    const old = Promise.withResolvers<Response>();
+    const reads = () =>
+      app.calls.filter((call) => call.path === path && call.method === 'GET').length;
+    const initialReads = reads();
+    overrides[path] = old.promise;
+    await app.poll();
+    assert.equal(reads(), initialReads + 1);
+
+    const sync = descendants(app.elements.values()).find(
+      (element) => element.tagName === 'button' && /立即同步/.test(element.text()),
+    );
+    assert(sync?.listeners.click);
+    // The click first posts the sync command, then reads the updated status.
+    overrides[path] = {};
+    sync.listeners.click();
+    overrides[path] = staleStatus === 503 ? idle : unavailable;
+    await tick();
+    assert.ok(app.calls.some((call) => call.path === path && call.method === 'POST'));
+    assert.equal(reads(), initialReads + 2);
+    const expected = staleStatus === 503 ? /本地已连接/ : /连接或读取失败/;
+    assert.match(app.el('connection').text(), expected);
+    assert.equal(app.el('pi-sync-error').hidden, staleStatus === 503);
+
+    old.resolve(staleStatus === 503 ? unavailable() : Response.json(idle));
+    await tick();
+    assert.match(app.el('connection').text(), expected);
+    assert.equal(app.el('pi-sync-error').hidden, staleStatus === 503);
+  });
+}
 
 test('late list refreshes and metadata cannot overwrite a newer accepted list', async () => {
   const oldRefresh = Promise.withResolvers<Response>();
@@ -5981,6 +6102,71 @@ test('conflicting sources stay separate from uncertain proxy requests', async ()
   assert.match(view.el('content').text(), /冲突/);
   assert.match(view.el('session-overview').text(), /共 0 次请求/);
   assert.doesNotMatch(view.el('request-list').text(), /未知模型/);
+});
+
+test('request deletion submits once while pending and allows a failed operation to be retried', async () => {
+  const failures = Promise.withResolvers<Response>();
+  const path = '/api/requests/request-1';
+  const overrides = {
+    [path]: (_signal: AbortSignal | undefined, method: string) =>
+      method === 'DELETE' ? failures.promise : request,
+  };
+  const app = await page('?session=session', undefined, undefined, [], overrides);
+  const button = app.el('delete');
+  assert(button.listeners.click);
+  button.listeners.click();
+  button.listeners.click();
+  await tick();
+  const deletes = () => app.calls.filter((call) => call.path === path && call.method === 'DELETE');
+  assert.equal(deletes().length, 1);
+  failures.resolve(Response.json({}, { status: 503 }));
+  await tick();
+  assert.match(app.el('warning').text(), /删除请求失败（503）/);
+  overrides[path] = (_signal, method) =>
+    method === 'DELETE' ? Promise.resolve(new Response(null, { status: 204 })) : request;
+  app.setRecords([]);
+  button.listeners.click();
+  button.listeners.click();
+  await tick();
+  assert.equal(deletes().length, 2);
+  assert.doesNotMatch(app.el('warning').text(), /删除请求失败/);
+  assert.match(app.el('connection').text(), /本地已连接/);
+});
+
+test('Pi source actions share one pending operation across buttons and allow retry', async () => {
+  const failure = Promise.withResolvers<Response>();
+  const prefix = `/api/pi/sessions/${encodeURIComponent(piSource.id)}`;
+  const overrides: Record<string, unknown> = { [`${prefix}/hide`]: failure.promise };
+  const app = await page('?session=session', undefined, undefined, [], overrides);
+  app.setSessions([{ ...piSource, status: 'missing' }]);
+  await app.poll();
+  const find = (label: string) => {
+    const button = descendants(app.elements.values()).find(
+      (item) => item.tagName === 'button' && item.text() === label,
+    );
+    assert(button?.listeners.click);
+    return button.listeners.click;
+  };
+  const actions = () =>
+    app.calls.filter((call) => call.path.startsWith(prefix) && call.method === 'POST');
+  find('隐藏会话')();
+  find('隐藏会话')();
+  find('确认清理已消失来源')();
+  await tick();
+  assert.deepEqual(
+    actions().map((call) => call.path),
+    [`${prefix}/hide`],
+  );
+  failure.resolve(Response.json({}, { status: 503 }));
+  await tick();
+  assert.match(app.el('warning').text(), /隐藏会话失败（503）/);
+  overrides[`${prefix}/hide`] = { ok: true };
+  find('隐藏会话')();
+  find('隐藏会话')();
+  await tick();
+  assert.equal(actions().length, 2);
+  assert.doesNotMatch(app.el('warning').text(), /隐藏会话失败/);
+  assert.deepEqual(app.navigations, ['/']);
 });
 
 test('missing source deletion explains its scope and requires confirmation', async () => {
