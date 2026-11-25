@@ -281,8 +281,13 @@ export function createPiProxyExtension(
           ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
           : null,
       };
+      const finishAttempt = () => {
+        attempts.delete(request.id);
+        if (stopped && attempts.size === 0) stopTransport();
+      };
       let journaled = false;
       let stream: PiProviderStream;
+      let providerResult: ReturnType<PiProviderStream['result']>;
       try {
         stream = provider.streamSimple(
           { ...upstream, baseUrl: getPiProxyBaseUrl(upstream.baseUrl, config.baseUrl) },
@@ -330,12 +335,12 @@ export function createPiProxyExtension(
             },
           },
         );
+        providerResult = stream.result();
       } catch (error) {
-        attempts.delete(request.id);
+        finishAttempt();
         throw error;
       }
-      const result = stream
-        .result()
+      const result = providerResult
         .then(async (assistant) => {
           if (journaled && assistant?.role === 'assistant') {
             await journal
@@ -349,10 +354,7 @@ export function createPiProxyExtension(
           }
           return assistant;
         })
-        .finally(() => {
-          attempts.delete(request.id);
-          if (stopped && !attempts.size) stopTransport();
-        });
+        .finally(finishAttempt);
       // Pi observes errors through the original stream; this handler keeps early rejection safe.
       void result.catch(() => {});
       return {

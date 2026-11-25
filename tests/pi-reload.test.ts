@@ -20,6 +20,47 @@ test('shutdown preserves a provider installed later by another extension', async
   }
 });
 
+for (const throwFrom of ['streamSimple', 'result'] as const) {
+  test(`shutdown removes the transport when the last provider ${throwFrom} throws synchronously`, async () => {
+    const fetchBefore = globalThis.fetch;
+    const fixture = piProviderFixture();
+    const failure = new Error('fixture synchronous failure');
+    let stopping: Promise<unknown> | undefined;
+    const fail = () => {
+      stopping = Promise.resolve(fixture.shutdown());
+      throw failure;
+    };
+    fixture.original.streamSimple = () => {
+      if (throwFrom === 'streamSimple') return fail();
+      return {
+        *[Symbol.iterator]() {
+          yield null;
+        },
+        async *[Symbol.asyncIterator]() {
+          yield null;
+        },
+        result: fail,
+      };
+    };
+    try {
+      await fixture.start();
+      assert.notEqual(globalThis.fetch, fetchBefore);
+      assert.throws(
+        () => fixture.request(),
+        (error) => error === failure,
+      );
+      await stopping;
+      assert.equal(fixture.provider(), fixture.original);
+      assert.equal(globalThis.fetch, fetchBefore);
+      await fixture.shutdown();
+      assert.equal(globalThis.fetch, fetchBefore);
+    } finally {
+      await fixture.shutdown();
+      globalThis.fetch = fetchBefore;
+    }
+  });
+}
+
 test('reload aborts an unconfirmed replay and leaves its archive for the next instance', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-reload-abort-'));
   const savedUrl = process.env.LOOM_URL;
