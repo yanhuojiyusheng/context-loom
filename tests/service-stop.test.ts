@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,20 +8,141 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { shutdownTokenPath, stopService } from '../src/service.ts';
 import { coordinateServiceStart } from '../src/service-startup.ts';
+
+const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+const runCli = promisify(execFile);
+
+async function startListener(dataDir: string, port = 0, token?: string) {
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    const http = require('node:http');
+    const [dataDir, port, token] = process.argv.slice(1);
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/shutdown') {
+        const accepted = token && req.headers['x-loom-shutdown'] === token;
+        res.writeHead(accepted ? 200 : 403);
+        res.end();
+        if (accepted) finish();
+      } else res.end(JSON.stringify({ service: 'context-loom', protocolVersion: 1,
+        pid: process.pid, dataDir }));
+    });
+    function finish() { server.close(() => process.exit(0)); }
+    process.on('message', finish);
+    server.listen(Number(port), '127.0.0.1', () => process.send(server.address().port));
+  `,
+      dataDir,
+      String(port),
+      token ?? '',
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+  );
+  const exited = once(child, 'exit');
+  const [bound] = await Promise.race([
+    once(child, 'message'),
+    exited.then(() => assert.fail('fixture listener exited before binding')),
+  ]);
+  assert.equal(typeof bound, 'number');
+  assert.ok(child.pid);
+  const pid = child.pid;
+  return {
+    child,
+    pid,
+    port: bound as number,
+    baseUrl: `http://127.0.0.1:${bound}`,
+    async close() {
+      if (child.connected) child.send('close');
+      await exited;
+    },
+  };
+}
 
 function startRow(dir: string, baseUrl: string) {
   using db = new DatabaseSync(join(dir, '.service-start.sqlite'), { readOnly: true });
   return db.prepare('SELECT pid, started_at FROM starts WHERE base_url = ?').get(baseUrl);
 }
 
-for (const result of ['late', 'missing', 'failed'] as const) {
-  test(`stop distinguishes a ${result} shutdown result`, async () => {
+test('CLI stop and restart refuse a mismatched directory or an unauthenticated listener', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-unowned-'));
+  const listener = await startListener(dir);
+  const cliOptions = (dataDir: string) => ({
+    env: {
+      ...process.env,
+      LOOM_URL: listener.baseUrl,
+      LOOM_DATA_DIR: dataDir,
+      HOME: dir,
+      USERPROFILE: dir,
+    },
+    timeout: 5000,
+  });
+  try {
+    for (const command of ['stop', 'restart']) {
+      await assert.rejects(
+        runCli(process.execPath, [cli, command], cliOptions(join(dir, 'other'))),
+        /different data directory/,
+      );
+      assert.equal(listener.child.exitCode, null);
+    }
+    await assert.rejects(
+      runCli(process.execPath, [cli, 'stop'], cliOptions(dir)),
+      /verify.*shutdown identity/i,
+    );
+    const status = await fetch(`${listener.baseUrl}/api/status`);
+    assert.equal((await status.json()).pid, listener.pid);
+    assert.equal(listener.child.signalCode, null);
+  } finally {
+    await listener.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a port replacement between discovery and shutdown does not receive its own token or a signal', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-replacement-'));
+  const listener = await startListener(dir, 0, 'original-token');
+  let replacement: Awaited<ReturnType<typeof startListener>> | undefined;
+  try {
+    await writeFile(shutdownTokenPath(dir), 'original-token');
+    const fetch = globalThis.fetch;
+    const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+      if (String(args[0]) === `${listener.baseUrl}/api/shutdown` && !replacement) {
+        await listener.close();
+        replacement = await startListener(dir, listener.port, 'replacement-token');
+        await writeFile(shutdownTokenPath(dir), 'replacement-token');
+      }
+      return fetch(...args);
+    });
+    try {
+      await assert.rejects(
+        stopService({ baseUrl: listener.baseUrl, dataDir: dir, expectedPid: listener.pid }),
+        /listener changed/i,
+      );
+      assert.ok(replacement);
+      const response = await fetch(`${listener.baseUrl}/api/status`);
+      assert.equal((await response.json()).pid, replacement.pid);
+      assert.equal(replacement.child.signalCode, null);
+    } finally {
+      swap.mock.restore();
+    }
+  } finally {
+    await replacement?.close();
+    await listener.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const result of ['late', 'missing', 'failed', 'locked cooldown'] as const) {
+  test(`stop reports the shutdown result with ${result}`, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'loom-stop-result-'));
     const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
     const server = createServer();
     let writeResult: Promise<void> | undefined;
+    let cooldownLock: DatabaseSync | undefined;
     try {
       await once(child, 'exit');
       const pid = child.pid;
@@ -35,7 +156,7 @@ for (const result of ['late', 'missing', 'failed'] as const) {
             writeResult = new Promise<void>((resolve) => setTimeout(resolve, 125)).then(() =>
               writeFile(resultPath, 'ok'),
             );
-          } else if (result === 'failed') {
+          } else if (result === 'failed' || result === 'locked cooldown') {
             writeResult = writeFile(resultPath, 'fixture flush failed');
           }
           res.end('ok');
@@ -50,17 +171,50 @@ for (const result of ['late', 'missing', 'failed'] as const) {
       assert.ok(address && typeof address !== 'string');
       const baseUrl = `http://127.0.0.1:${address.port}`;
       await coordinateServiceStart(dir, baseUrl, async () => ({ pid, logStart: 0 }));
-      const stopping = stopService({ baseUrl });
+      if (result === 'locked cooldown') {
+        cooldownLock = new DatabaseSync(join(dir, '.service-start.sqlite'));
+        cooldownLock.exec('BEGIN IMMEDIATE');
+      }
       if (result === 'late') {
-        assert.equal((await stopping)?.pid, pid);
-      } else if (result === 'missing') {
-        await assert.rejects(stopping, (error: Error) => {
-          assert.match(error.message, /stopped.*shutdown result.*unknown/i);
-          assert.doesNotMatch(error.message, /records may be lost/i);
-          return true;
-        });
+        const stopped = await stopService({ baseUrl, dataDir: dir });
+        assert.equal(stopped?.pid, pid);
+        assert.deepEqual(stopped.receipt, { status: 'confirmed' });
       } else {
-        await assert.rejects(stopping, /Loom shutdown failed: fixture flush failed/);
+        const stopping = runCli(process.execPath, [cli, 'stop'], {
+          env: {
+            ...process.env,
+            LOOM_URL: baseUrl,
+            LOOM_DATA_DIR: dir,
+            HOME: dir,
+            USERPROFILE: dir,
+          },
+          timeout: 5000,
+        });
+        if (result === 'missing') {
+          const { stdout, stderr } = await stopping;
+          assert.match(stdout, new RegExp(`stopped · pid ${pid}`));
+          assert.match(stderr, /receipt unavailable/);
+        } else {
+          await assert.rejects(
+            stopping,
+            (error: Error & { stdout?: string; stderr?: string; code?: number }) => {
+              assert.equal(error.code, 1);
+              assert.match(error.stdout ?? '', new RegExp(`stopped · pid ${pid}`));
+              assert.match(error.stderr ?? '', /Loom shutdown failed: fixture flush failed/);
+              if (result === 'locked cooldown') {
+                assert.match(
+                  error.stderr ?? '',
+                  /Could not clear startup cooldown: database is locked/,
+                );
+              }
+              return true;
+            },
+          );
+        }
+      }
+      if (cooldownLock) {
+        assert.ok(cooldownLock.prepare('SELECT started_at FROM starts').get()?.started_at);
+        return;
       }
       const row = startRow(dir, baseUrl);
       assert.equal(row?.pid, pid);
@@ -75,19 +229,17 @@ for (const result of ['late', 'missing', 'failed'] as const) {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await writeResult;
+      cooldownLock?.close();
       await rm(dir, { recursive: true, force: true });
     }
   });
 }
 
-test('stop preserves the cooldown until the child exits and the listener releases the port', async () => {
+test('stop preserves the cooldown until the child exits even if a listener stays on the port', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-stop-busy-port-'));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   const exited = once(child, 'exit');
   const asked = Promise.withResolvers<void>();
-  const checkedPort = Promise.withResolvers<void>();
-  let portChecks = 0;
-  let childExited = false;
   const pid = child.pid;
   assert(pid);
   const server = createServer((req, res) => {
@@ -101,13 +253,9 @@ test('stop preserves the cooldown until the child exits and the listener release
           protocolVersion: 1,
           pid,
           dataDir: dir,
-          starting: childExited,
         }),
       );
     }
-  });
-  server.on('connection', () => {
-    if (childExited && ++portChecks === 2) checkedPort.resolve();
   });
   let stopping: ReturnType<typeof stopService> | undefined;
   try {
@@ -120,7 +268,7 @@ test('stop preserves the cooldown until the child exits and the listener release
     await coordinateServiceStart(dir, baseUrl, async () => ({ pid, logStart: 0 }));
     const original = startRow(dir, baseUrl);
     assert(original?.started_at);
-    stopping = stopService({ baseUrl });
+    stopping = stopService({ baseUrl, dataDir: dir });
     void stopping.catch(() => {});
     await Promise.race([
       asked.promise,
@@ -131,17 +279,15 @@ test('stop preserves the cooldown until the child exits and the listener release
     await writeFile(join(dir, `.shutdown-${pid}`), 'ok');
     child.kill();
     await exited;
-    childExited = true;
-    await Promise.race([
-      checkedPort.promise,
+    const stopped = await Promise.race([
+      stopping,
       delay(2000, undefined, { ref: false }).then(() =>
-        assert.fail('stopped before confirming the port'),
+        assert.fail('old process exit was not reported'),
       ),
     ]);
-    assert.deepEqual(startRow(dir, baseUrl), original, 'a new listener still holds the port');
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    assert.equal((await stopping)?.pid, pid);
+    assert.equal(stopped?.pid, pid);
+    assert.deepEqual(stopped?.receipt, { status: 'confirmed' });
+    assert.equal(server.listening, true);
     assert.equal(startRow(dir, baseUrl)?.started_at, 0);
   } finally {
     child.kill();

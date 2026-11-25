@@ -17,6 +17,11 @@ let tokenWritten: Promise<void> = Promise.resolve();
 async function stop() {
   if (stopping) return;
   stopping = true;
+  // Remove our token while we still hold the data-directory lock.
+  await tokenWritten.catch(() => {});
+  await rm(shutdownTokenPath(options.dataDir), { force: true }).catch((error: unknown) => {
+    console.error('Could not remove shutdown token:', error);
+  });
   let result = 'ok';
   try {
     await shutdownServer(server);
@@ -30,8 +35,6 @@ async function stop() {
     console.error('Could not report shutdown result:', error);
     result = 'Could not report shutdown result';
   }
-  await tokenWritten.catch(() => {});
-  await rm(shutdownTokenPath(options.dataDir), { force: true });
   process.exit(result === 'ok' ? 0 : 1);
 }
 

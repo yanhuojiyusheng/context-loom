@@ -6,7 +6,12 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
-import { coordinateServiceStart, releaseServiceStart } from './service-startup.ts';
+import {
+  coordinateServiceStart,
+  ownsServiceProcess,
+  processStart,
+  releaseServiceStart,
+} from './service-startup.ts';
 import { defaultWriteQueueLimits } from './write-queue.ts';
 
 export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -523,18 +528,12 @@ async function ensureServiceReady(
  * Ask a service to stop over HTTP. This is the only portable option on Windows, where
  * `process.kill` cannot deliver SIGTERM and the graceful path would never run.
  */
-async function requestShutdown(baseUrl: string, dataDir: string): Promise<boolean> {
-  let token: string;
-  try {
-    token = (await readFile(shutdownTokenPath(dataDir), 'utf8')).trim();
-  } catch {
-    return false;
-  }
-  if (!token) return false;
+async function requestShutdown(baseUrl: string, pid: number, token: string): Promise<boolean> {
   try {
     const response = await fetch(`${baseUrl}/api/shutdown`, {
       method: 'POST',
-      headers: { 'x-loom-shutdown': token },
+      headers: { 'x-loom-shutdown': token, 'x-loom-pid': String(pid) },
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
     await response.arrayBuffer().catch(() => undefined);
@@ -557,62 +556,81 @@ function alive(pid: number): boolean {
     return errorCode(error) === 'EPERM';
   }
 }
-async function shutdownResult(path: string): Promise<string> {
+type ShutdownReceipt =
+  | { status: 'confirmed' | 'unconfirmed' }
+  | { status: 'failed'; error: string };
+export type StoppedService = ServiceInfo & { receipt: ShutdownReceipt; cooldownWarning?: string };
+
+async function shutdownResult(path: string): Promise<ShutdownReceipt> {
   for (let attempt = 0; ; attempt++) {
+    let result: string;
     try {
-      return await readFile(path, 'utf8');
+      result = await readFile(path, 'utf8');
     } catch (error) {
-      if (errorCode(error) !== 'ENOENT' || attempt === 3) {
-        throw new Error('Loom stopped, but the graceful shutdown result is unknown', {
-          cause: error,
-        });
-      }
+      if (errorCode(error) !== 'ENOENT' || attempt === 3) return { status: 'unconfirmed' };
       await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
     }
+    await rm(path, { force: true }).catch(() => {});
+    return result === 'ok' ? { status: 'confirmed' } : { status: 'failed', error: result };
   }
 }
 
-/**
- * 停掉 `baseUrl` 上的 Loom 服务。没在跑时返回 null；通过 /api/status 确认身份后才发信号，
- * 因此不会误杀端口上的其他程序，也拒绝 pid 明显不属于服务的应答。
- */
+/** Stop the instance in the expected data directory and report its exit separately from its receipt. */
 export async function stopService(
-  options: { baseUrl: string } = serviceOptions(),
-): Promise<ServiceInfo | null> {
+  options: ServiceOptions & { expectedPid?: number } = serviceOptions(),
+): Promise<StoppedService | null> {
   const baseUrl = probeOptions(options.baseUrl);
+  const dataDir = resolve(options.dataDir);
+  // Read the token first so that a listener replacing the probed instance cannot supply a new one.
+  const token = (await readFile(shutdownTokenPath(dataDir), 'utf8').catch(() => '')).trim();
   const existing = await probe(baseUrl);
   if (!existing) return null;
-  if (!Number.isInteger(existing.pid) || existing.pid <= 1 || existing.pid === process.pid) {
-    throw new Error(`Refusing to stop pid ${existing.pid}: not a Loom service process`);
-  }
-  const resultPath = join(existing.dataDir, `.shutdown-${existing.pid}`);
+  const { pid } = existing;
+  if (resolve(existing.dataDir) !== dataDir)
+    throw new Error('Refusing to stop Loom with a different data directory');
+  if (options.expectedPid !== undefined && pid !== options.expectedPid)
+    throw new Error(`Refusing to stop Loom pid ${pid}: expected pid ${options.expectedPid}`);
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
+    throw new Error(`Refusing to stop pid ${pid}: not a Loom service process`);
+
+  const start = processStart(pid);
+  const managed = () =>
+    process.platform !== 'win32' &&
+    start !== undefined &&
+    ownsServiceProcess(dataDir, baseUrl, pid, start);
+  const unverified = () =>
+    new Error(`Refusing to stop Loom pid ${pid}: cannot verify shutdown identity`);
+  if (!token && !managed()) throw unverified();
+  const resultPath = join(dataDir, `.shutdown-${pid}`);
   await rm(resultPath, { force: true });
-  let asked = false;
-  try {
-    asked = await requestShutdown(baseUrl, existing.dataDir);
-  } catch {
-    // 令牌不可读或请求失败时退回信号；下面仍以进程退出和落盘结果为准。
-  }
-  if (!asked) {
+  if (!token || !(await requestShutdown(baseUrl, pid, token))) {
+    const listener = await probe(baseUrl);
+    if (!listener || listener.pid !== pid || resolve(listener.dataDir) !== dataDir)
+      throw new Error('Loom listener changed before shutdown; no signal sent');
+    if (!managed()) throw unverified();
     try {
-      process.kill(existing.pid, 'SIGTERM');
+      process.kill(pid, 'SIGTERM');
     } catch (error) {
-      // 进程已经不在了，按已停止处理；EPERM 等其它错误照常抛出。
       if (errorCode(error) !== 'ESRCH') throw error;
     }
   }
   for (let attempt = 0; attempt < 650; attempt++) {
-    if (
-      !alive(existing.pid) &&
-      !['connected', 'timeout'].includes(await probeListener(new URL(baseUrl)))
-    ) {
-      releaseServiceStart(existing.dataDir, baseUrl, existing.pid);
-      const result = await shutdownResult(resultPath);
-      await rm(resultPath, { force: true });
-      if (result !== 'ok') throw new Error(`Loom shutdown failed: ${result}`);
-      return existing;
+    const currentStart = start === undefined ? undefined : processStart(pid);
+    if (!alive(pid) || (currentStart !== undefined && currentStart !== start)) {
+      let cooldownWarning: string | undefined;
+      try {
+        releaseServiceStart(dataDir, baseUrl, pid);
+      } catch (error) {
+        cooldownWarning = error instanceof Error ? error.message : String(error);
+      }
+      return {
+        ...existing,
+        receipt: await shutdownResult(resultPath),
+        ...(cooldownWarning === undefined ? {} : { cooldownWarning }),
+      };
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Loom pid ${existing.pid} did not stop within 65s; records may be lost`);
+  throw new Error(`Loom pid ${pid} did not stop within 65s; records may be lost`);
 }

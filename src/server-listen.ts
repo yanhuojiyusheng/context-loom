@@ -36,7 +36,13 @@ export async function listen({
       const host = req.headers.host ?? '';
       const sameHost = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host);
       const sameOrigin = !req.headers.origin || req.headers.origin === `http://${host}`;
-      if (!sameHost || !sameOrigin || req.headers['x-loom-shutdown'] !== shutdownToken) {
+      const expectedPid = req.headers['x-loom-pid'];
+      if (
+        !sameHost ||
+        !sameOrigin ||
+        req.headers['x-loom-shutdown'] !== shutdownToken ||
+        (expectedPid !== undefined && expectedPid !== String(process.pid))
+      ) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('Forbidden');
         return;

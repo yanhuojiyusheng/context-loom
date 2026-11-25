@@ -192,8 +192,9 @@ try {
     if (!servicePid) return;
     assert.equal(await ownService(), servicePid);
     // The same path `loom stop` takes, so the token-based shutdown is exercised here too.
-    const stopped = await stopService({ baseUrl });
+    const stopped = await stopService({ baseUrl, dataDir, expectedPid: servicePid });
     assert.equal(stopped?.pid, servicePid);
+    assert.equal(stopped?.receipt.status, 'confirmed');
     servicePid = undefined;
   };
   const installAndSchedule = () =>

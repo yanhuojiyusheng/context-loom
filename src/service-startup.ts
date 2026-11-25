@@ -8,7 +8,7 @@ interface Launch {
   logStart: number;
 }
 
-function processStart(pid: number): string | undefined {
+export function processStart(pid: number): string | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
@@ -25,6 +25,23 @@ function sameProcess(pid: number, start: string | null): boolean {
   }
   const current = processStart(pid);
   return !start || !current || start === current;
+}
+
+/** Require the recorded Linux process identity before using an unauthenticated signal. */
+export function ownsServiceProcess(
+  dataDir: string,
+  baseUrl: string,
+  pid: number,
+  start: string,
+): boolean {
+  const path = join(dataDir, '.service-start.sqlite');
+  try {
+    using db = new DatabaseSync(path, { readOnly: true });
+    const row = db.prepare('SELECT pid, process_start FROM starts WHERE base_url = ?').get(baseUrl);
+    return row?.pid === pid && row.process_start === start && processStart(pid) === start;
+  } catch {
+    return false;
+  }
 }
 
 /** An intentional, confirmed stop must not retain a failed-start cooldown for that child. */

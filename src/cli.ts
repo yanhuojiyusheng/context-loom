@@ -17,6 +17,7 @@ import {
   reportStartupConfigurationError,
   type ServiceInfo,
   type ServiceOptions,
+  type StoppedService,
   serviceOptions,
   stopService,
 } from './service.ts';
@@ -55,6 +56,15 @@ function report(info: ServiceInfo, options: ServiceOptions, state: string): void
   );
   console.log(`panel: ${options.baseUrl}`);
   console.log(`records: ${info.dataDir}`);
+}
+function reportStopped(stopped: StoppedService, options: ServiceOptions): void {
+  console.log(`service: stopped · pid ${stopped.pid} · port ${portOf(options)}`);
+  if (stopped.cooldownWarning !== undefined)
+    console.warn(`Could not clear startup cooldown: ${stopped.cooldownWarning}`);
+  if (stopped.receipt.status === 'unconfirmed')
+    console.warn('Graceful shutdown receipt unavailable');
+  if (stopped.receipt.status === 'failed')
+    throw new Error(`Loom shutdown failed: ${stopped.receipt.error}`);
 }
 async function dataSize(dir: string): Promise<number> {
   let total = 0;
@@ -364,11 +374,8 @@ async function main(args: string[]): Promise<void> {
   if (command === 'stop') {
     noArgs('stop', args);
     const stopped = await stopService(options);
-    console.log(
-      stopped
-        ? `service: stopped · pid ${stopped.pid} · port ${portOf(options)}`
-        : `service: not running · port ${portOf(options)}`,
-    );
+    if (stopped) reportStopped(stopped, options);
+    else console.log(`service: not running · port ${portOf(options)}`);
     return;
   }
 
@@ -376,14 +383,14 @@ async function main(args: string[]): Promise<void> {
     noArgs('restart', args);
     // stopService() probes before stopping; a foreign listener there is a startup-class failure
     // rather than a reason to write nothing.
-    let stopped: ServiceInfo | null;
+    let stopped: StoppedService | null;
     try {
       stopped = await stopService(options);
     } catch (error) {
       await reportStartupClassFailure(error, options.baseUrl);
       throw error;
     }
-    if (stopped) console.log(`service: stopped · pid ${stopped.pid} · port ${portOf(options)}`);
+    if (stopped) reportStopped(stopped, options);
     report(await ensureService(options), options, stopped ? 'restarted' : 'started');
     return;
   }

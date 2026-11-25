@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureService, stopService } from '../src/service.ts';
+import { ensureService, findService, stopService } from '../src/service.ts';
 
 async function fixture(
   run: (options: {
@@ -26,11 +26,13 @@ async function fixture(
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const cliPath = join(dataDir, 'serve.mjs');
   const launches = join(dataDir, 'launches');
+  const launchedPid = join(dataDir, 'launched-pid');
   await writeFile(
     cliPath,
     `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 appendFileSync(${JSON.stringify(launches)}, 'launch\\n');
+writeFileSync(${JSON.stringify(launchedPid)}, String(process.pid));
 await import(${JSON.stringify(new URL('../src/server-main.ts', import.meta.url).href)});
 `,
   );
@@ -64,8 +66,16 @@ process.send('locked');
     await exited;
     if (reservation.listening)
       await new Promise<void>((resolve) => reservation.close(() => resolve()));
-    await stopService({ baseUrl });
-    await rm(dataDir, { recursive: true, force: true });
+    try {
+      const expectedPid = Number(await readFile(launchedPid, 'utf8').catch(() => NaN));
+      if (Number.isSafeInteger(expectedPid)) {
+        const running = await findService(baseUrl).catch(() => null);
+        if (running?.pid === expectedPid && running.dataDir === dataDir)
+          await stopService({ baseUrl, dataDir, expectedPid });
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
   }
 }
 

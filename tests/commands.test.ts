@@ -428,6 +428,79 @@ test('restart stops the old process before starting a new one', async () => {
   }
 });
 
+test('CLI stop authenticates an independently launched foreground service', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-foreground-'));
+  const port = await freePort();
+  const child = spawn(process.execPath, [CLI, 'serve'], {
+    env: {
+      ...process.env,
+      HOME: dir,
+      USERPROFILE: dir,
+      LOOM_URL: `http://127.0.0.1:${port}`,
+      LOOM_DATA_DIR: dir,
+    },
+    stdio: 'ignore',
+  });
+  const exited = once(child, 'exit');
+  try {
+    const token = join(dir, '.shutdown-token');
+    for (let attempt = 0; attempt < 600 && !existsSync(token); attempt++) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(existsSync(token));
+    assert.equal(existsSync(join(dir, '.service-start.sqlite')), false);
+    const stopped = await run(port, dir, 'stop');
+    assert.equal(stopped.code, 0, stopped.output);
+    assert.match(stopped.output, new RegExp(`stopped · pid ${child.pid} · port ${port}`));
+    assert.doesNotMatch(stopped.output, /receipt unavailable/);
+    assert.deepEqual(await exited, [0, null]);
+    assert.equal(await responds(port), false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI stop falls back to a signal only for the recorded live managed identity', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-owned-'));
+  const port = await freePort();
+  try {
+    const started = await run(port, dir, 'start');
+    assert.equal(started.code, 0, started.output);
+    const pid = pidOf(started.output);
+    await rm(join(dir, '.shutdown-token'));
+    using starts = new DatabaseSync(join(dir, '.service-start.sqlite'));
+    const original = starts.prepare('SELECT process_start FROM starts WHERE pid = ?').get(pid);
+    assert.equal(typeof original?.process_start, 'string');
+    const update = starts.prepare('UPDATE starts SET process_start = ? WHERE pid = ?');
+    update.run('wrong-start-time', pid);
+    try {
+      const refused = await run(port, dir, 'stop');
+      assert.equal(refused.code, 1, refused.output);
+      assert.match(refused.output, /cannot verify shutdown identity/);
+      assert.equal(await responds(port), true);
+    } finally {
+      update.run(original?.process_start ?? null, pid);
+    }
+    const stopped = await run(port, dir, 'stop');
+    assert.equal(stopped.code, 0, stopped.output);
+    assert.match(stopped.output, new RegExp(`stopped · pid ${pid} · port ${port}`));
+    assert.doesNotMatch(stopped.output, /receipt unavailable/);
+    assert.equal(await responds(port), false);
+    assert.equal(
+      starts.prepare('SELECT started_at FROM starts WHERE pid = ?').get(pid)?.started_at,
+      0,
+    );
+  } finally {
+    await run(port, dir, 'stop');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('status reports a stopped service without starting one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-cmd-'));
   const reserved = await reserveUnavailablePort();

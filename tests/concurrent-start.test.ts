@@ -127,7 +127,7 @@ test('concurrent starts converge on one service process', async () => {
         dir,
         'refusing to stop a service with a different data directory',
       );
-      await stopService({ baseUrl });
+      await stopService({ baseUrl, dataDir: dir, expectedPid: pid ?? running.pid });
     }
     await rm(dir, { recursive: true, force: true });
   }

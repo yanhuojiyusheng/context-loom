@@ -229,6 +229,12 @@ test('POST /api/shutdown requires the per-process token and same-origin host', a
     });
     assert.equal(crossOrigin.status, 403);
     await crossOrigin.text();
+    const stalePid = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'x-loom-shutdown': 'secret-token', 'x-loom-pid': String(process.pid + 1) },
+    });
+    assert.equal(stalePid.status, 403);
+    await stalePid.text();
     assert.equal(stopped, 0, 'an unauthorized request must not stop the service');
     const accepted = await fetch(`${baseUrl}/api/shutdown`, {
       method: 'POST',
