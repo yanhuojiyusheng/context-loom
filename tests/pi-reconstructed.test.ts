@@ -195,6 +195,13 @@ test('a deleted reconstructed request is not reimported while later requests sti
     assert.equal(storage.get(first.id), undefined);
     assert.equal(storage.importPiRequest(imports[1]!), 'imported');
     assert.equal(storage.list().length, 1);
+    assert.deepEqual(storage.pruneRecords({ keepLatest: 0 }), {
+      deleted: 1,
+      retainedInProgress: 0,
+      retainedDeletionMarkers: 2,
+    });
+    assert.deepEqual(storage.importPiRequests(imports), ['unchanged', 'unchanged']);
+    assert.deepEqual(storage.list(), []);
   } finally {
     storage.close();
   }

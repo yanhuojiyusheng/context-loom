@@ -713,10 +713,15 @@ test('prune previews the deletion count without rewriting the database and rejec
   try {
     await seedOffline(dir);
     const path = join(dir, 'loom.sqlite');
+    {
+      using db = new DatabaseSync(path);
+      db.exec('DROP TABLE deleted_requests');
+    }
     const before = await readFile(path);
     const preview = await run(port, dir, 'prune', '--keep', '1');
     assert.equal(preview.code, 0);
     assert.match(preview.output, /would delete 1 record\(s\).*1 in-progress retained.*--confirm/i);
+    assert.match(preview.output, /0 existing deletion markers retained.*prevent.*reappearing/i);
     const datePreview = await run(port, dir, 'prune', '--before', '2026-01-02');
     assert.equal(datePreview.code, 0);
     assert.match(datePreview.output, /would delete 1 record\(s\)/i);
@@ -745,6 +750,12 @@ test('prune previews the deletion count without rewriting the database and rejec
     const pruned = await run(port, dir, 'prune', '--keep', '1', '--confirm');
     assert.equal(pruned.code, 0);
     assert.match(pruned.output, /deleted 1 record\(s\).*1 in-progress retained/);
+    assert.match(pruned.output, /1 deletion marker\(s\) retained.*prevent.*reappearing/i);
+    const after = await readFile(path);
+    const next = await run(port, dir, 'prune', '--keep', '0');
+    assert.equal(next.code, 0);
+    assert.match(next.output, /1 existing deletion markers retained/i);
+    assert.deepEqual(await readFile(path), after);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

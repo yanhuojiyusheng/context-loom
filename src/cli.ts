@@ -191,9 +191,10 @@ async function pruneCommand(options: ServiceOptions, args: string[]): Promise<vo
     ? await withOfflineStorage(options, (storage) => storage.pruneRecords(policy))
     : await withOfflineDatabase(options, (path) => Storage.previewPrune(path, policy));
   const action = confirm ? 'deleted' : 'would delete';
+  const markers = confirm ? 'deletion marker(s)' : 'existing deletion markers';
   const note = confirm ? '' : ' · pass --confirm to delete';
   console.log(
-    `prune: ${action} ${result.deleted} record(s) · ${result.retainedInProgress} in-progress retained · pi history untouched${note}`,
+    `prune: ${action} ${result.deleted} record(s) · ${result.retainedInProgress} in-progress retained · pi history untouched · ${result.retainedDeletionMarkers} ${markers} retained to prevent deleted requests from reappearing${note}`,
   );
 }
 

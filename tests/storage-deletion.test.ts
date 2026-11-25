@@ -149,7 +149,11 @@ test('pruned records cannot return through replay and in-progress requests remai
     assert.deepEqual(storage.pruneRecords({ keepLatest: 0 }), {
       deleted: 1,
       retainedInProgress: 1,
+      retainedDeletionMarkers: 1,
     });
+    storage.create(old);
+    storage.complete(old.id, completion);
+    assert.equal(storage.get(old.id), undefined);
     assert.equal(storage.replayPiRequest(old), true);
     assert.equal(storage.get(old.id), undefined);
     storage.complete(active.id, completion);

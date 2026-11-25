@@ -232,7 +232,11 @@ type RecordBodies = {
   raw_response: number | null;
 };
 type PrunePolicy = { before?: string; keepLatest?: number };
-type PruneResult = { deleted: number; retainedInProgress: number };
+type PruneResult = {
+  deleted: number;
+  retainedInProgress: number;
+  retainedDeletionMarkers: number;
+};
 
 function pruneSelection(policy: PrunePolicy): { sql: string; value: string | number } {
   const { before, keepLatest } = policy;
@@ -248,9 +252,20 @@ function pruneSelection(policy: PrunePolicy): { sql: string; value: string | num
   };
 }
 
-function countUnfinished(db: DatabaseSync): number {
-  const row = db.prepare("SELECT count(*) AS n FROM records WHERE status = 'in_progress'").get();
-  return Number(row?.n ?? 0);
+function pruneResult(db: DatabaseSync, deleted: number): PruneResult {
+  const unfinished = db
+    .prepare("SELECT count(*) AS n FROM records WHERE status = 'in_progress'")
+    .get();
+  // Older databases of the same schema version may not have opened a writer since this table was added.
+  const markerTable = db
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'deleted_requests'")
+    .get();
+  const markers = markerTable && db.prepare('SELECT count(*) AS n FROM deleted_requests').get();
+  return {
+    deleted,
+    retainedInProgress: Number(unfinished?.n ?? 0),
+    retainedDeletionMarkers: Number(markers?.n ?? 0),
+  };
 }
 
 export class Storage {
@@ -1474,7 +1489,7 @@ export class Storage {
     db.exec('BEGIN');
     const { sql, value } = pruneSelection(policy);
     const row = db.prepare(`SELECT count(*) AS n FROM (${sql})`).get(value);
-    return { deleted: Number(row?.n ?? 0), retainedInProgress: countUnfinished(db) };
+    return pruneResult(db, Number(row?.n ?? 0));
   }
 
   /** Delete only finished records and invalidate the affected cost snapshots. */
@@ -1483,7 +1498,7 @@ export class Storage {
     return this.transaction(() => {
       const rows = this.db.prepare(sql).all(value);
       const deleted = this.deleteRecordIds(rows.map((row) => String(row.id)));
-      return { deleted, retainedInProgress: countUnfinished(this.db) };
+      return pruneResult(this.db, deleted);
     });
   }
 
