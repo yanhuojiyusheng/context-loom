@@ -297,6 +297,71 @@ test('disconnects and repeated deadlines retire active readers and allow a fresh
   );
 });
 
+test('a shared reader retirement gives the queued HTTP read a distinct retryable result', async (t) => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'shared-reader', 1);
+      await storage.list();
+      const reader = (storage as unknown as { reader: { worker: Worker; interactive: object[] } })
+        .reader;
+      const dispatched = Promise.withResolvers<void>();
+      const exited = new Promise<void>((resolve) => reader.worker.once('exit', () => resolve()));
+      const post = t.mock.method(reader.worker, 'postMessage', () => dispatched.resolve());
+      const controller = new AbortController();
+      const client = new AbortController();
+      const url = `${base}/api/requests?session=shared-reader`;
+      const settings = () => ({
+        signal: AbortSignal.any([client.signal, AbortSignal.timeout(8000)]),
+      });
+      try {
+        const expired = runRead(controller.signal, () => storage.list(['shared-reader']), 2000);
+        const deadline = assert.rejects(expired, ReadDeadlineError);
+        void deadline.catch(() => {});
+        await Promise.race([
+          dispatched.promise,
+          deadline.then(() => assert.fail('no active read')),
+        ]);
+        const bystander = fetch(url, settings());
+        void bystander.catch(() => {});
+        while (!reader.interactive.length) {
+          await Promise.race([
+            nextTurn(),
+            deadline.then(() => assert.fail('the bystander never queued on the same reader')),
+          ]);
+        }
+        await add(storage, 'shared-reader', 2);
+        assert.equal(
+          reader.interactive.length,
+          1,
+          'write must finish while the shared reader is busy',
+        );
+        const response = await bystander;
+        await deadline;
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), {
+          error: 'Shared read worker was retired. Please retry.',
+          retry: true,
+        });
+        const fresh = await fetch(url, settings());
+        assert.equal(fresh.status, 200);
+        assert.equal((await fresh.json()).length, 2);
+        await Promise.race([
+          exited,
+          delay(1000, undefined, { ref: false }).then(() =>
+            assert.fail('retired reader did not exit'),
+          ),
+        ]);
+        assert.notEqual((storage as unknown as { reader: unknown }).reader, reader);
+      } finally {
+        controller.abort();
+        client.abort();
+        post.mock.restore();
+      }
+    },
+    { readTimeoutMs: 6000 },
+  );
+});
+
 for (const target of ['listPiSources', 'listPiEntriesBatch']) {
   test(`blocked Pi detail ${target} retires readers without holding up writes`, async (t) => {
     await fixture(

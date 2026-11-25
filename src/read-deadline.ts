@@ -11,6 +11,14 @@ export class ReadDeadlineError extends Error {
   }
 }
 
+/** An unrelated read was interrupted when another caller's cancellation retired the worker. */
+export class ReadWorkerRetiredError extends Error {
+  constructor() {
+    super('Shared read worker was retired. Please retry.');
+    this.name = 'ReadWorkerRetiredError';
+  }
+}
+
 function expireRead(signal: AbortSignal) {
   const deadline = deadlines.get(signal);
   if (!signal.aborted && deadline && performance.now() >= deadline.time) deadline.abort();

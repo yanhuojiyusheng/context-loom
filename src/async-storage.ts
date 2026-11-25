@@ -1,5 +1,10 @@
 import { Worker } from 'node:worker_threads';
-import { ReadDeadlineError, readScope, waitForRead } from './read-deadline.ts';
+import {
+  ReadDeadlineError,
+  ReadWorkerRetiredError,
+  readScope,
+  waitForRead,
+} from './read-deadline.ts';
 import type {
   CheckpointState,
   Completion,
@@ -188,8 +193,10 @@ export class AsyncStorage {
         if (index >= 0) {
           queue.splice(index, 1);
           this.pending.delete(id);
-        } else if (this.inFlight === id) cancelActive?.();
+        }
+        // Resolve this caller's failure before retirement rejects the other queued reads.
         reject(signal?.reason);
+        if (this.inFlight === id) cancelActive?.();
       };
       this.pending.set(id, {
         resolve: (value) => {
@@ -231,7 +238,7 @@ export class AsyncStorage {
       if (this.reader !== reader) return;
       this.reader = undefined;
       clearInterval(reader.maintenanceTimer);
-      reader.fail(new ReadDeadlineError());
+      reader.fail(new ReadWorkerRetiredError());
       reader.worker.unref();
       // Keep at most one retiring reader if SQLite is inside an uninterruptible native call.
       this.readerRetiring = reader.worker.terminate().finally(() => {
