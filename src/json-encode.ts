@@ -24,8 +24,19 @@ export interface EncodeOptions {
  */
 export async function encodeJson(value: unknown, options: EncodeOptions = {}): Promise<Uint8Array> {
   const writer = new Writer(options);
-  await writer.write(value, true);
+  await writer.write(jsonValue(value, ''));
   return writer.finish();
+}
+
+function jsonValue(value: unknown, key: string): unknown {
+  if (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function' || typeof value === 'bigint')
+  ) {
+    const custom = (value as { toJSON?: unknown }).toJSON;
+    if (typeof custom === 'function') return Reflect.apply(custom, value, [key]);
+  }
+  return value;
 }
 
 class Writer {
@@ -58,7 +69,7 @@ class Writer {
     this.last = performance.now();
   }
 
-  async write(value: unknown, root = false): Promise<void> {
+  async write(value: unknown): Promise<void> {
     if (value === null) {
       this.buffer += 'null';
       return;
@@ -78,33 +89,32 @@ class Writer {
       case 'object':
         break;
       default:
-        // undefined, functions and symbols: null inside an array, omitted from an object.
-        if (root) this.buffer += 'null';
+        // Object properties with these values are skipped before reaching the writer.
+        this.buffer += 'null';
         return;
     }
     if (Array.isArray(value)) {
       this.buffer += '[';
-      for (let index = 0; index < value.length; index++) {
+      const length = value.length;
+      for (let index = 0; index < length; index++) {
         if (index > 0) this.buffer += ',';
         await this.hand();
-        await this.write(value[index]);
+        await this.write(jsonValue(value[index], String(index)));
       }
       this.buffer += ']';
       return;
     }
-    // Honour `toJSON` like JSON.stringify does (Date is the one that shows up in fixtures).
-    const custom = (value as { toJSON?: unknown }).toJSON;
-    if (typeof custom === 'function') return this.write(custom.call(value), root);
     // Plain data only: responses are JSON payloads assembled from stored rows.
     this.buffer += '{';
     let written = 0;
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      const kind = typeof item;
-      if (item === undefined || kind === 'function' || kind === 'symbol') continue; // omitted by JSON
+    const object = value as Record<string, unknown>;
+    for (const key of Object.keys(object)) {
+      await this.hand();
+      const item = jsonValue(object[key], key);
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
       if (written++ > 0) this.buffer += ',';
       this.buffer += `${JSON.stringify(key)}:`;
-      await this.hand();
-      await this.write(item, true);
+      await this.write(item);
     }
     this.buffer += '}';
   }
