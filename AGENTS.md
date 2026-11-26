@@ -3,7 +3,7 @@
 ## 项目方向
 
 - 面向 AI agent 的上下文管理工具，当前只做 pi 支持，其他 agent 留待以后。
-- 通过本地 HTTP 代理转发 pi 的模型请求，用网页查看上下文；第一版只支持 OpenAI Chat Completions，由 pi 扩展接入。
+- 通过本地 HTTP 代理转发 pi 的模型请求，用网页查看上下文。由 pi 扩展接入，当前支持 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages。
 - TypeScript 是主要语言：服务端、网页交互、扩展和测试均用 TS；HTML/CSS 负责结构与样式，浏览器 JavaScript 是编译产物。
 - 当前目标是记录与查看，后续再实现上下文编辑和压缩策略，不提前搭建通用框架。
 

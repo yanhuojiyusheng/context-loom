@@ -17,7 +17,7 @@ loom install pi      # 写入 pi 扩展入口并启动服务
 
 `loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
 
-每次启动 Pi 时，扩展在 `session_start` 短暂探测 `/api/status`，直接复用已就绪的服务。需要启动时，多个 Pi 通过数据目录里的协调锁和子进程身份记录共享同一次后台启动。服务就绪后，`openai-completions`、`openai-responses` 和 `anthropic-messages` 的普通会话请求通过本地代理。关掉一个 Pi 不影响其他会话；停止服务后，下一次模型请求会检查服务并触发后台恢复。
+每次启动 Pi 时，扩展在 `session_start` 短暂探测 `/api/status`，直接复用已就绪的服务。需要启动时，多个 Pi 通过数据目录里的协调锁和子进程身份记录共享同一次后台启动。服务就绪后，扩展通过本地代理转发 Pi provider 的 `openai-completions`、`openai-responses` 和 `anthropic-messages` 模型请求，包括缓存预热、压缩摘要和未选中模型的独立调用。其他协议以及扩展自行向外发送的 HTTP 请求需单独接入。关掉一个 Pi 不影响其他会话；停止服务后，下一次模型请求会检查服务并触发后台恢复。
 
 Loom 未就绪时，Pi 使用原 provider、原始上游地址及其认证配置，服务恢复在后台进行。已就绪的服务会在请求前做最多 350 毫秒的检查。若发现服务失效，Pi 内置的上述三种协议会在发送模型请求前切回原上游并移除 `x-loom-*` 头；探测通过后发生的本地连接拒绝也可直连。自行实现网络发送且绕过全局 fetch 的 provider，在已确认服务失效后的请求同样使用原配置。连接重置、已返回的 HTTP 错误、取消或结果不明时保留原错误，以免重复调用。后台确认 Loom 恢复后，下一次请求自动恢复代理。
 
