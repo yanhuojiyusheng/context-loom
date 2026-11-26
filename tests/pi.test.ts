@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import {
   getPiProxyBaseUrl,
   type PiExtensionApi,
 } from '../extensions/pi.ts';
-import { PiRequestJournal } from '../src/pi-request-journal.ts';
+import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
 test('builds the local route from the upstream base URL including /v1', () => {
@@ -143,6 +144,95 @@ test('captures session, branch and title at provider invocation', async (t) => {
     assert.equal(new Set(sends.map(({ headers }) => headers['x-loom-request-id'])).size, 3);
   } finally {
     await fixture.shutdown();
+  }
+});
+
+test('a rejected provider call still ends its archive instead of waiting for Pi to exit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-rejected-'));
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    sent.push(record);
+    return record.request !== undefined;
+  });
+  let id: string | null | undefined;
+  const fixture = piProviderFixture({
+    journal: { journal },
+    send: async (_model, _payload, options) => {
+      id = options?.headers?.['x-loom-request-id'];
+      throw new Error('provider exploded');
+    },
+  });
+  try {
+    await fixture.start();
+    await assert.rejects(
+      fixture.request({ messages: [{ role: 'user', content: 'Please reject me' }] }),
+      /provider exploded/,
+    );
+    assert.match(String(id), /^[0-9a-f-]{36}$/i);
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      [`${id}.request.json`, `${id}.terminal.json`],
+      'the request body is kept and the ended call is marked',
+    );
+    await journal.replay();
+    assert.equal(sent.at(-1)?.failure, 'provider exploded');
+    assert.deepEqual(await readdir(dir), [], 'the confirmed archive is removed');
+  } finally {
+    await fixture.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a settled call without an assistant message is marked as ended', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-empty-'));
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    sent.push(record);
+    return record.request !== undefined;
+  });
+  const fixture = piProviderFixture({
+    journal: { journal },
+    send: async () => {},
+  });
+  try {
+    await fixture.start();
+    await fixture.request({ messages: [{ role: 'user', content: 'Nothing comes back' }] }, {});
+    await journal.replay();
+    assert.equal(sent.at(-1)?.failure, 'no assistant message');
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await fixture.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an archive created before a failed reply write is replayable after restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-write-'));
+  const calls: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    calls.push(record);
+    return record.request !== undefined;
+  });
+  const id = randomUUID();
+  try {
+    await journal.begin({
+      id,
+      sessionId: 'restart-session',
+      branchId: null,
+      createdAt: '2026-11-26T00:00:00.000Z',
+      request: { model: 'route', messages: [{ role: 'user', content: 'Survive a restart' }] },
+    });
+    // The reply write fails before any file exists; the call is over, so the marker must land.
+    await journal.abandon(id, 'reply write failed', { replay: false });
+    const restarted = new PiRequestJournal(dir, async (record) => {
+      calls.push(record);
+      return record.request !== undefined;
+    });
+    await restarted.replay();
+    assert.equal(calls.at(-1)?.failure, 'reply write failed');
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

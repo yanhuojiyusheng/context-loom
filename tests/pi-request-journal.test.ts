@@ -313,6 +313,89 @@ test('a directory that is not readable fails the pass with the directory stage',
   }
 });
 
+test('an ended call without a reply does not wait for its still-running owner', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-terminal-'));
+  const record = input();
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (value) => {
+    sent.push(value);
+    // The small probe is not an ACK here: the reply has to travel from the archive itself.
+    return value.request !== undefined;
+  });
+  try {
+    // `begin` stamps the live owner of this test process, exactly like a live Pi session.
+    await journal.begin(record);
+    await journal.replay();
+    assert.equal(sent.length, 0, 'a running call keeps its request body out of the way');
+    await journal.abandon(record.id, 'provider rejected the call', { replay: false });
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      [`${record.id}.request.json`, `${record.id}.terminal.json`],
+      'the request body stays until persistence is confirmed',
+    );
+    await journal.replay();
+    assert.equal(sent.length, 2, 'probe followed by one archived-request replay');
+    assert.deepEqual(sent[1]?.request, record.request);
+    assert.equal(sent[1]?.failure, 'provider rejected the call');
+    assert.equal(sent[1]?.assistant, undefined);
+    assert.deepEqual(await readdir(dir), [], 'confirmed archives are removed with the marker');
+  } finally {
+    journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a reply that could not be written travels with the terminal marker', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-terminal-reply-'));
+  const record = input();
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (value) => {
+    sent.push(value);
+    return false;
+  });
+  try {
+    await journal.begin(record);
+    await journal.abandon(record.id, 'reply file was not written', { assistant, replay: false });
+    assert.deepEqual(
+      (await readdir(dir)).sort(),
+      [`${record.id}.request.json`, `${record.id}.terminal.json`],
+      'no separate reply file is required',
+    );
+    await journal.replay();
+    assert.equal(sent.length, 2, 'probe followed by one archive carrying its reply');
+    assert.deepEqual(sent[1]?.assistant, assistant);
+    assert.equal(sent[1]?.failure, 'reply file was not written');
+  } finally {
+    journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an archive from an exited owner is retried without a marker', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-terminal-old-'));
+  const record = input();
+  const sent: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (value) => {
+    sent.push(value);
+    return value.request !== undefined;
+  });
+  try {
+    await journal.begin(record);
+    // An old archive whose owner is gone has no marker: it is still offered for persistence.
+    const file = join(dir, `${record.id}.request.json`);
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    await writeFile(file, JSON.stringify({ ...envelope, owner: { pid: 2 ** 22 + 7 } }));
+    await journal.replay();
+    assert.equal(sent.length, 2, 'probe followed by one archived-request replay');
+    assert.deepEqual(sent[1]?.request, record.request);
+    assert.equal(sent[1]?.failure, undefined);
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('unacknowledged archives at the head cannot starve the ones behind them', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-fair-'));
   const records = Array.from({ length: 20 }, () => input());

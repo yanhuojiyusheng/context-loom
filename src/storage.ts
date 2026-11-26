@@ -954,7 +954,9 @@ export class Storage {
       rawResponse: '',
       response,
       error: !assistant
-        ? 'Pi exited before a final assistant message was saved'
+        ? input.failure === undefined
+          ? 'Pi exited before a final assistant message was saved'
+          : `Pi request ended without a reply: ${input.failure}`
         : status === 'complete'
           ? null
           : String(assistant.errorMessage ?? 'Pi request interrupted'),

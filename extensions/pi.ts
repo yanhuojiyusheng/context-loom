@@ -206,6 +206,14 @@ export function createPiProxyExtension(
     if (!ready) return;
     void journal?.replay().catch(reportJournalError);
   };
+  const abandon = async (id: string, reason: string) => {
+    try {
+      await journal?.abandon(id, reason, { replay: false });
+    } catch (error) {
+      reportJournalWriteError(error);
+    }
+    replay();
+  };
   let replayTimer: ReturnType<typeof setInterval> | undefined;
   const current = new PiCurrentReporter(pi, config.baseUrl);
   const providers = new Map<string, { owned(): boolean; restore(): void }>();
@@ -406,26 +414,39 @@ export function createPiProxyExtension(
           );
           providerResult = stream.result();
         } catch (error) {
+          // The call never returned a stream, so no reply file will ever appear for this archive.
+          if (journaled) void abandon(request.id, reasonOf(error));
           finishAttempt();
           throw error;
         }
-        const result = providerResult
-          .then(async (assistant) => {
-            if (journaled && assistant?.role === 'assistant') {
-              await journal
-                ?.finish(
-                  request.id,
-                  { thinkingLevel: options?.reasoning ?? 'off', ...assistant },
-                  { replay: false },
-                )
-                .catch(reportJournalWriteError);
-              replay();
+        const result = providerResult.then(
+          async (assistant) => {
+            if (journaled) {
+              if (assistant?.role === 'assistant') {
+                await journal
+                  ?.finish(
+                    request.id,
+                    { thinkingLevel: options?.reasoning ?? 'off', ...assistant },
+                    { replay: false },
+                  )
+                  .catch(reportJournalWriteError);
+                replay();
+              } else {
+                // A settled call without an assistant message is finished too: waiting for the
+                // owner to exit would keep its request body in the temp archive indefinitely.
+                await abandon(request.id, 'no assistant message');
+              }
             }
             return assistant;
-          })
-          .finally(finishAttempt);
+          },
+          async (error: unknown) => {
+            if (journaled) await abandon(request.id, reasonOf(error));
+            throw error;
+          },
+        );
+        const settled = result.finally(finishAttempt);
         // Pi observes errors through the original stream; this handler keeps early rejection safe.
-        void result.catch(() => {});
+        void settled.catch(() => {});
         return {
           async *[Symbol.asyncIterator]() {
             let terminal: unknown;
@@ -440,10 +461,10 @@ export function createPiProxyExtension(
               else yield event;
             }
             // Pi's outer stream can settle as soon as it sees the terminal event.
-            await result;
+            await settled;
             if (terminal !== undefined) yield terminal;
           },
-          result: () => result,
+          result: () => settled,
         };
       };
     const streamSimple = wrap(provider.streamSimple);

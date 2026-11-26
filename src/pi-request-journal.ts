@@ -26,6 +26,8 @@ export type PiReplayRecord = {
   createdAt?: string;
   request?: RequestBody;
   assistant?: Record<string, unknown>;
+  /** Why an ended call has no reply, carried from the archive's terminal marker. */
+  failure?: string;
 };
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function validPiRequestId(value: unknown): value is string {
@@ -88,6 +90,8 @@ export class PiRequestJournal {
   private stopped = false;
   // Last archive this journal offered, so a stable directory order cannot permanently hide the rest.
   private cursor: string | undefined;
+  // Calls this process knows have ended, so a failed marker write cannot make one look running.
+  private readonly ended = new Set<string>();
   // IDs whose files are already acknowledged but not yet gone; retried before any new send.
   private readonly cleanup = new Set<string>();
   constructor(directory: string, send: (record: PiReplayRecord) => Promise<boolean>) {
@@ -177,6 +181,7 @@ export class PiRequestJournal {
       request,
     });
     this.metadata.set(record.id, { id: record.id, sessionId: record.sessionId });
+    this.ended.delete(record.id);
   }
   async finish(
     id: string,
@@ -188,6 +193,27 @@ export class PiRequestJournal {
     const metadata = this.metadata.get(id);
     if (metadata && typeof assistant.responseId === 'string')
       metadata.responseId = assistant.responseId;
+    if (options.replay !== false) await this.replay();
+  }
+  /**
+   * Record that the call ended without an assistant reply (rejected, aborted, or no message).
+   * The request body stays on disk until persistence is confirmed, and the marker is what lets a
+   * later pass treat the archive as finished instead of a call still running in its owner.
+   */
+  async abandon(
+    id: string,
+    reason: string,
+    options: { assistant?: Record<string, unknown>; replay?: boolean } = {},
+  ): Promise<void> {
+    if (!validPiRequestId(id)) throw new Error('Invalid Pi journal request ID');
+    this.ended.add(id);
+    // The marker also survives a lost memory, so a later process stops waiting for this call. A
+    // reply that could not be written on its own travels with it rather than being dropped.
+    await this.write(`${id}.terminal.json`, {
+      reason,
+      at: new Date().toISOString(),
+      ...(options.assistant ? { assistant: options.assistant } : {}),
+    });
     if (options.replay !== false) await this.replay();
   }
   async stop(): Promise<void> {
@@ -250,6 +276,7 @@ export class PiRequestJournal {
       let stage: PiJournalStage = 'read';
       try {
         const hasResponse = names.has(`${id}.response.json`);
+        const hasTerminal = !hasResponse && names.has(`${id}.terminal.json`);
         let record: Record<string, unknown> | undefined;
         let metadata = this.metadata.get(id);
         if (!metadata || !hasResponse) {
@@ -257,7 +284,14 @@ export class PiRequestJournal {
           if (header.id !== id || typeof header.sessionId !== 'string')
             throw new Error('Invalid Pi journal identity');
           metadata = { id, sessionId: header.sessionId };
-          if (!hasResponse && ownerAlive((header.owner ?? {}) as { pid?: number; start?: string }))
+          // A missing reply file alone only means "still running" for a live owner; an ended call
+          // without a reply must not wait for that process to exit.
+          if (
+            !hasResponse &&
+            !hasTerminal &&
+            !this.ended.has(id) &&
+            ownerAlive((header.owner ?? {}) as { pid?: number; start?: string })
+          )
             continue;
         }
         processed++;
@@ -269,11 +303,17 @@ export class PiRequestJournal {
           stage = 'read';
           record ??= await this.read(name);
           const { owner: _owner, ...request } = record;
-          const assistant = hasResponse ? await this.read(`${id}.response.json`) : undefined;
+          const terminal = hasTerminal ? await this.read(`${id}.terminal.json`) : undefined;
+          const assistant = hasResponse
+            ? await this.read(`${id}.response.json`)
+            : terminal?.assistant && typeof terminal.assistant === 'object'
+              ? (terminal.assistant as Record<string, unknown>)
+              : undefined;
           stage = 'send';
           persisted = await this.send({
             ...request,
             ...(assistant ? { assistant } : {}),
+            ...(typeof terminal?.reason === 'string' ? { failure: terminal.reason } : {}),
           } as PiReplayRecord);
         }
         if (persisted) {
@@ -291,7 +331,9 @@ export class PiRequestJournal {
     if (failures.size) throw new PiJournalReplayError([...failures.values()]);
   }
   private async removeFiles(id: string): Promise<void> {
+    this.ended.delete(id);
     await rm(join(this.directory, `${id}.response.json`), { force: true });
+    await rm(join(this.directory, `${id}.terminal.json`), { force: true });
     await rm(join(this.directory, `${id}.request.json`), { force: true });
   }
 }
