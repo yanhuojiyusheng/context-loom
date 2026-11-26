@@ -1065,14 +1065,19 @@ export function createLoomServer({
           return;
         }
         if (req.method === 'POST') {
-          let body = '';
+          const chunks: Buffer[] = [];
+          let bytes = 0;
           for await (const chunk of req) {
-            body += chunk.toString();
-            if (body.length > 4096) {
+            bytes += chunk.length;
+            if (bytes > 4096) {
               json(res, 413, { error: 'Request too large' });
               return;
             }
+            chunks.push(Buffer.from(chunk));
           }
+          // Decode only after every byte arrived: chunk boundaries can fall inside a multi-byte
+          // character, and decoding chunk by chunk would corrupt the retry target's path.
+          const body = Buffer.concat(chunks).toString('utf8');
           let mode: unknown;
           let target: { root: string; path?: string } | undefined;
           try {

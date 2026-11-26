@@ -1510,6 +1510,78 @@ test('sync retry accepts only a recorded source and leaves unrelated failures pe
   });
 });
 
+test('a retry target split inside a multi-byte character still matches its recorded source', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const root = join(dir, 'agent', 'sessions');
+    const path = join(root, '中文文件夹', '失败来源.jsonl');
+    await mkdir(join(root, '中文文件夹'), { recursive: true });
+    await writeFile(path, '{bad json}\n');
+    await json(base, '/api/pi/sync', post({ mode: 'all' }));
+    const waitFor = async (
+      predicate: (value: Awaited<ReturnType<typeof storage.getPiSyncState>>) => boolean,
+    ) => {
+      for (let n = 0; n < 500; n++) {
+        const state = await storage.getPiSyncState();
+        if (predicate(state)) return state;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail('sync did not reach the expected state');
+    };
+    await waitFor((state) => state?.phase === 'failed' && state.failed === 1);
+
+    const body = Buffer.from(JSON.stringify({ mode: 'failed', root, path }), 'utf8');
+    // Split immediately after the first byte of a multi-byte character, the way a chopped TCP
+    // frame arrives: decoding each chunk on its own would replace those bytes and lose the match.
+    const cut = body.indexOf(Buffer.from('中', 'utf8')) + 1;
+    const response = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = request(
+        `${base}/api/pi/sync`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': body.length },
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            text += chunk;
+          });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+        },
+      );
+      req.on('error', reject);
+      req.write(body.subarray(0, cut));
+      setTimeout(() => req.end(body.subarray(cut)), 20);
+    });
+    assert.equal(response.status, 202, response.text);
+    await writeFile(path, `${JSON.stringify({ type: 'session', id: 'recovered', version: 3 })}\n`);
+    assert.equal(
+      (await json(base, '/api/pi/sync', post({ mode: 'failed', root, path }))).status,
+      202,
+    );
+    const state = await waitFor((value) => value?.phase === 'idle');
+    assert.equal(state?.failed, 0);
+    assert((await storage.listPiSourceRefs()).some((source) => source.sessionId === 'recovered'));
+  });
+});
+
+test('sync retry rejects a malformed body and an oversized one', async () => {
+  await fixture(async ({ base }) => {
+    const malformed = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"mode":',
+    });
+    assert.equal(malformed.status, 400);
+    const oversized = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'failed', root: '/tmp', path: 'x'.repeat(5000) }),
+    });
+    assert.equal(oversized.status, 413);
+  });
+});
+
 async function importSource(base: string, storage: AsyncStorage, dir: string) {
   const file = join(dir, 'agent', 'sessions', 'cleanup.jsonl');
   await writeFile(
