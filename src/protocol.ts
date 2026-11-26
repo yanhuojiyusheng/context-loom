@@ -87,7 +87,8 @@ export function decodeResponse(raw: string, streaming: boolean) {
     }
   };
   if (streaming) {
-    for (const event of raw.replaceAll('\r\n', '\n').split('\n\n')) {
+    // SSE allows CRLF, LF and lone CR line endings, and a stream may mix them per boundary.
+    for (const event of raw.replace(/\r\n?/g, '\n').split('\n\n')) {
       const data = event
         .split('\n')
         .filter((line) => line.startsWith('data:'))

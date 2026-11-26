@@ -44,6 +44,7 @@ type RecordDetail = {
     raw: string;
     model?: string | null;
     parseError?: boolean;
+    usage?: unknown;
     messages: Array<{ content?: string }>;
   };
 };
@@ -939,6 +940,52 @@ test('persists HTTP 200 stream errors as incomplete while preserving upstream by
   }
 });
 
+test('single CR SSE line endings are forwarded byte for byte and still decode', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-cr-stream-'));
+  const chunk = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    choices: [{ index: 0, delta }],
+    ...extra,
+  });
+  const raw = [
+    JSON.stringify(chunk({ role: 'assistant', content: '你好' }, { model: 'backend-2' })),
+    JSON.stringify(chunk({ content: '世界' })),
+    JSON.stringify(chunk({}, { usage: { prompt_tokens: 5, completion_tokens: 2 } })),
+    JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+    '[DONE]',
+  ]
+    .map((event) => `data: ${event}\r\r`)
+    .join('');
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(raw);
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [], stream: true }) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), raw, 'upstream bytes pass through unchanged');
+    const [record] = await waitForRecords(base, 1);
+    assert(record);
+    assert.equal(record.response.raw, raw, 'the capture keeps the original CR line endings');
+    assert.equal(record.response.parseError, false);
+    assert.equal(record.response.complete, true, 'lone CR still terminates the stream');
+    assert.equal(record.response.messages[0]?.content, '你好世界');
+    assert.deepEqual(record.response.usage, { prompt_tokens: 5, completion_tokens: 2 });
+    assert.equal(record.response.model, 'backend-2');
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('error finish reasons keep streaming and non-streaming partial messages incomplete', () => {
   for (const streaming of [true, false]) {
     const chunk = {
@@ -1056,6 +1103,81 @@ test('restores reasoning missing from older captures without changing stored tex
     undefined,
   );
   assert.equal(restoreReasoning(messages, 'not a stream'), undefined);
+});
+
+test('LF, CRLF, single CR and mixed SSE line endings decode identically', () => {
+  const chunk = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    choices: [{ index: 0, delta }],
+    ...extra,
+  });
+  const events = [
+    JSON.stringify(chunk({ role: 'assistant', content: 'he' }, { model: 'backend-1', id: 'r1' })),
+    JSON.stringify(
+      chunk({
+        content: 'llo',
+        tool_calls: [{ index: 0, id: 'call_1', function: { name: 'read', arguments: '{"p' } }],
+      }),
+    ),
+    JSON.stringify(
+      chunk(
+        { tool_calls: [{ index: 0, function: { arguments: 'ath":"a"}' } }] },
+        { usage: { prompt_tokens: 7, completion_tokens: 3 } },
+      ),
+    ),
+    JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+    '[DONE]',
+  ];
+  const render = (eol: string) => events.map((event) => `data: ${event}${eol}${eol}`).join('');
+  const lf = render('\n');
+  const crlf = render('\r\n');
+  const cr = render('\r');
+  // A mixed stream is legal too: each line may end with CRLF, LF or CR, and the blank line ending
+  // an event may use a different one. CR immediately followed by LF is a single CRLF, so the pairs
+  // below never place those two bytes next to each other by accident.
+  const endings: ReadonlyArray<readonly [string, string]> = [
+    ['\r', '\r'],
+    ['\n', '\n'],
+    ['\r\n', '\r\n'],
+    ['\r', '\r\n'],
+    ['\n', '\r\n'],
+    ['\r\n', '\r'],
+  ];
+  const mixed = events
+    .map((event, index) => {
+      const [line, blank] = endings[index % endings.length] ?? ['\n', '\n'];
+      return `data: ${event}${line}${blank}`;
+    })
+    .join('');
+  const expected = {
+    messages: [
+      {
+        role: 'assistant',
+        content: 'hello',
+        tool_calls: [
+          { type: 'function', function: { name: 'read', arguments: '{"path":"a"}' }, id: 'call_1' },
+        ],
+      },
+    ],
+    complete: true,
+    parseError: false,
+    upstreamError: null,
+    usage: { prompt_tokens: 7, completion_tokens: 3 },
+    model: 'backend-1',
+    responseId: 'r1',
+  };
+  for (const [name, raw] of [
+    ['LF', lf],
+    ['CRLF', crlf],
+    ['CR', cr],
+    ['mixed', mixed],
+  ] as const) {
+    const decoded = decodeResponse(raw, true);
+    assert.deepEqual(decoded, expected, `${name} line endings decode the same`);
+    // Decoding never rewrites the captured bytes; the caller stores `raw` verbatim.
+    assert.equal(raw, raw.normalize('NFC'), `${name} capture stays byte-identical`);
+  }
+  assert.equal(decodeResponse(lf, true).complete, true);
+  assert.equal(decodeResponse(crlf.replace('data: [DONE]\r\n\r\n', ''), true).complete, false);
 });
 
 test('reconstructs split tool calls and marks a stream without DONE as incomplete', () => {

@@ -114,6 +114,30 @@ test('Anthropic JSON and SSE retain ordered blocks, signatures, tool input and m
   assert.equal(object(noCache.usage).prompt_tokens, 7);
 });
 
+test('Anthropic SSE decodes CRLF, lone CR and mixed line endings like LF', () => {
+  const expected = decodeResponse(wire, true);
+  assert.equal(expected.complete, true);
+  // SSE permits CRLF, LF and lone CR; a single CR immediately followed by LF is one CRLF, so the
+  // pairs below never place those bytes next to each other by accident.
+  const endings: ReadonlyArray<readonly [string, string]> = [
+    ['\r\n', '\r\n'],
+    ['\r', '\r'],
+    ['\r', '\r\n'],
+    ['\r\n', '\r'],
+    ['\n', '\r\n'],
+  ];
+  for (const [line, blank] of endings) {
+    const raw = events
+      .map((x) => `event: ${x.type}${line}data: ${JSON.stringify(x)}${line}${blank}`)
+      .join('');
+    assert.deepEqual(
+      decodeResponse(raw, true),
+      expected,
+      `${JSON.stringify(line)}+${JSON.stringify(blank)} decodes like LF`,
+    );
+  }
+});
+
 test('Anthropic incomplete, invalid and error streams retain partial output without claiming completion', () => {
   const partial = decodeResponse(sse(events.slice(0, 11)), true);
   assert.equal(partial.complete, false);

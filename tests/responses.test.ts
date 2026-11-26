@@ -58,6 +58,25 @@ const events = [
 ];
 const wire = events.map((x) => `event: ${x.type}\ndata: ${JSON.stringify(x)}\n\n`).join('');
 
+test('Responses SSE decodes CRLF, lone CR and mixed line endings like LF', () => {
+  const expected = protocol.decodeResponse(wire, true);
+  assert.equal(expected.complete, true);
+  const endings: ReadonlyArray<readonly [string, string]> = [
+    ['\r\n', '\r\n'],
+    ['\r', '\r'],
+    ['\r', '\r\n'],
+    ['\r\n', '\r'],
+    ['\n', '\r\n'],
+  ];
+  for (const [line, blank] of endings) {
+    const raw = events
+      .map((x) => `event: ${x.type}${line}data: ${JSON.stringify(x)}${line}${blank}`)
+      .join('');
+    const decoded = protocol.decodeResponse(raw, true);
+    assert.deepEqual(decoded, expected, `${JSON.stringify(line)} decodes like LF`);
+  }
+});
+
 test('Responses JSON and SSE produce the same complete reply, real usage, model and response ID', () => {
   for (const [body, streaming] of [
     [JSON.stringify(result), false],
