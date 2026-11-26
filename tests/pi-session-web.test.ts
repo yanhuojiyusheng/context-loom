@@ -691,6 +691,43 @@ test('requests without Pi history are labelled on the home list and the request 
   assert.match(standalone.el('meta').text(), /Pi 独立调用/u);
 });
 
+test('a saved Pi history from a temporary workspace has its own label', async () => {
+  const source = { ...piSource, firstUser: '隔离测试', temporaryWorkspace: 1 };
+  const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const row = {
+    key: 'session:session',
+    sessionId: source.sessionId,
+    sourceId: source.id,
+    conflict: false,
+    sessionName: null,
+    firstUser: source.firstUser,
+    requests: 1,
+    interrupted: 0,
+    tokens: 20,
+    tokenCount: 1,
+    model: 'test',
+    updated: '2026-11-15T00:00:00Z',
+    cost: { amount: 0, covered: 0, count: 1 },
+    source,
+  };
+  const home = await page('', [], undefined, [], {
+    [homePath]: {
+      format: 'summary',
+      total: 2,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [row, { ...row, key: 'session:regular', sessionId: 'regular', source: undefined }],
+    },
+  });
+  const rows = home.el('sessions').children;
+  assert.match(rows[0]?.text() ?? '', /隔离测试.*Pi 临时目录/u);
+  assert.doesNotMatch(rows[0]?.text() ?? '', /Pi 未保存历史/u);
+  assert.doesNotMatch(rows[1]?.text() ?? '', /Pi 临时目录/u);
+  const history = await page('?session=session', [], undefined, [source]);
+  assert.match(history.el('content').text(), /Pi 临时目录/u);
+});
+
 test('home overview updates preserve loaded session rows while the request list is busy', async () => {
   const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
   const summary = {

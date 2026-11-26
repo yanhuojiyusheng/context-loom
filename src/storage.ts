@@ -59,6 +59,7 @@ import {
   storageSchemaVersion,
 } from './storage-schema.ts';
 import { type SnapshotEntry, SnapshotStore } from './storage-snapshots.ts';
+import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
@@ -2107,6 +2108,7 @@ export class Storage {
     const sources = this.db
       .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
       json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
+      json_extract(g.checkpoint, '$.header.cwd') AS workspaceCwd,
       CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NOT NULL THEN p.id IS NOT NULL
       END AS parentAvailable,
       SUM(CASE WHEN ${inherited} THEN e.total_tokens END) AS inheritedTokens,
@@ -2150,7 +2152,13 @@ export class Storage {
         AND pe.id = e.id AND pe.hash = e.hash
       ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
       GROUP BY s.id ORDER BY s.id`)
-      .all(...(ids === null ? [] : [filterArg]));
+      .all(...(ids === null ? [] : [filterArg]))
+      .map(
+        ({ workspaceCwd, ...source }): Record<string, unknown> => ({
+          ...source,
+          temporaryWorkspace: Number(isTemporaryWorkspace(workspaceCwd)),
+        }),
+      );
     const refs =
       ids === null
         ? sources

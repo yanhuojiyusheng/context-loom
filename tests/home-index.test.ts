@@ -387,6 +387,50 @@ test('a warmed ranking survives reopening and a new write marks only its session
   }
 });
 
+test('home rows identify a temporary workspace from the Pi header rather than the filename', () => {
+  fixture((store) => {
+    const sources = [
+      { id: 'temporary', path: '/sessions/arbitrary/session.jsonl', cwd: '/tmp/workspace' },
+      { id: 'regular', path: '/sessions/--tmp-other--/session.jsonl', cwd: '/tmp-other' },
+      { id: 'unknown', path: '/sessions/--tmp-legacy--/session.jsonl' },
+    ];
+    for (const { id, path, cwd } of sources) {
+      store.putPiSource({
+        id,
+        path,
+        sessionId: id,
+        root: '/sessions',
+        identity: id,
+        status: 'available',
+      });
+      const generation = store.beginPiGeneration(id);
+      store.commitPiBatch({
+        sourceId: id,
+        generation,
+        expectedOffset: 0,
+        offset: 1,
+        entries: [],
+        checkpoint: { hash: 'test', requestOnly: true, header: { type: 'session', id, cwd } },
+      });
+      store.activatePiGeneration(id, generation);
+    }
+    drain(store);
+    const rows = store.homeSummaryPage(0, 20).rows;
+    assert.equal(rows.length, 3);
+    assert.equal(rows.find((row) => row.sessionId === 'temporary')?.source?.temporaryWorkspace, 1);
+    assert.equal(rows.find((row) => row.sessionId === 'regular')?.source?.temporaryWorkspace, 0);
+    assert.equal(rows.find((row) => row.sessionId === 'unknown')?.source?.temporaryWorkspace, 0);
+    assert.deepEqual(
+      store.listPiSources().map((source) => [source.id, source.temporaryWorkspace]),
+      [
+        ['regular', 0],
+        ['temporary', 1],
+        ['unknown', 0],
+      ],
+    );
+  });
+});
+
 test('hidden sessions and conflicting Pi sources retain their original row semantics', () => {
   fixture((store) => {
     add(store, 'a', 1);

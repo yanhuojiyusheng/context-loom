@@ -158,6 +158,15 @@ header span {
   margin-left: 4px;
   color: var(--muted);
 }
+.pi-temporary-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  white-space: nowrap;
+}
 .session-pagination {
   display: flex;
   flex-wrap: wrap;

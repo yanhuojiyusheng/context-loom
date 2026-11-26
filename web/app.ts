@@ -99,6 +99,7 @@ interface PiSource {
   hiddenBaselineEstablished?: boolean;
   conflict?: boolean;
   requestOnly?: number | boolean;
+  temporaryWorkspace?: number;
   // 当前 generation 的文件偏移：追加条目时会变，用它判断历史有没有更新。
   activeGeneration?: string | number | null;
   activeOffset?: number | null;
@@ -371,6 +372,11 @@ function piCaptureLabel(kind: Summary['piCapture']): string {
   if (kind === 'memory') return 'Pi 未保存历史';
   if (kind === 'standalone') return 'Pi 独立调用';
   return '';
+}
+
+function markTemporaryPiSource(element: HTMLElement, source?: PiSource) {
+  if (source?.temporaryWorkspace === 1)
+    element.append(node('small', 'Pi 临时目录', 'pi-temporary-badge'));
 }
 
 function cancelDetailRequest() {
@@ -4436,6 +4442,7 @@ function currentRecords(): Summary[] {
 // 但历史内容本身只在没有选中请求时显示。
 function piSourceBar(source: PiSource, extra: HTMLElement[] = []): HTMLElement {
   const bar = node('div', undefined, 'pi-source-bar');
+  markTemporaryPiSource(bar, source);
   bar.append(
     node(
       'span',
@@ -5703,6 +5710,7 @@ function renderHomeSummary() {
     link.href = `/?session=${encodeURIComponent(data.sessionId)}${data.sourceId ? `&source=${encodeURIComponent(data.sourceId)}` : ''}`;
     link.title = data.sessionId;
     title.append(link);
+    markTemporaryPiSource(title, data.source);
     if (data.source)
       title.append(
         node(
@@ -5868,6 +5876,7 @@ function renderList() {
       link.title = id;
       const title = node('td');
       title.append(link);
+      markTemporaryPiSource(title, source);
       if (source)
         title.append(
           node(
