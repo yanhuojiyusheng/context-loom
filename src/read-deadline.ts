@@ -1,7 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 export const defaultReadTimeoutMs = 10_000;
-export const readScope = new AsyncLocalStorage<AbortSignal>();
+export const readScope = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/**
+ * Background work owns its own stop controller; inheriting a caller's deadline would fail a
+ * durable import after the page request that triggered it has already returned.
+ */
+export function withoutReadDeadline<T>(work: () => T): T {
+  return readScope.run(undefined, work);
+}
+
 const deadlines = new WeakMap<AbortSignal, { time: number; abort: () => void }>();
 
 export class ReadDeadlineError extends Error {

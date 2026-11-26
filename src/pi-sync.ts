@@ -24,6 +24,7 @@ import {
 } from './pi-integrity.ts';
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { ImportJob } from './pi-request-import.ts';
+import { withoutReadDeadline } from './read-deadline.ts';
 import type {
   PiCleanupDiscovery,
   PiEntry,
@@ -916,7 +917,21 @@ export class PiSync {
     }
   }
 
-  private async run(
+  private run(
+    mode: 'all' | 'failed' | 'active',
+    priorityTargets?: { root: string; path: string }[],
+    priorityResult?: PiSyncState[],
+    requestedTargets?: { root: string; path?: string }[],
+    verification?: CleanupVerification,
+  ): Promise<void> {
+    // A page request can start this scan (prioritizeSession/scan) inside its read scope. The
+    // scan outlives that request and is cancelled by this.controller in stop(), never by the
+    // request's deadline; otherwise one expiring page read persists a root sync failure.
+    return withoutReadDeadline(() =>
+      this.runScan(mode, priorityTargets, priorityResult, requestedTargets, verification),
+    );
+  }
+  private async runScan(
     mode: 'all' | 'failed' | 'active',
     priorityTargets?: { root: string; path: string }[],
     priorityResult?: PiSyncState[],

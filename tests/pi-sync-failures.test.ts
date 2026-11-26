@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiSync } from '../src/pi-sync.ts';
+import { ReadDeadlineError, readScope } from '../src/read-deadline.ts';
 
 const session = (id: string) =>
   `${JSON.stringify({ type: 'session', version: 3, id })}\n${JSON.stringify({ type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'hello' } })}\n`;
@@ -129,6 +130,76 @@ test('sync import failures keep their storage cause and recover on source retry'
     assert.equal((await storage.listPiSourceRefs())[0]?.sessionId, 'ok');
   } finally {
     storage.activatePiGeneration = original;
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a scan triggered from an expired read scope still imports its session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-detached-scan-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  await writeFile(join(root, 'ok.jsonl'), session('ok'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  try {
+    const expired = new AbortController();
+    expired.abort(new ReadDeadlineError());
+    await readScope.run(expired.signal, () => sync.scan());
+    const state = await storage.getPiSyncState();
+    assert.equal(state?.phase, 'idle');
+    assert.equal(state?.failed, 0);
+    assert.equal(state?.error, null);
+    assert.deepEqual(
+      (await storage.listPiSourceRefs()).map((source) => source.sessionId),
+      ['ok'],
+    );
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a page request abort during a priority scan does not become a sync failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-detached-priority-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  await writeFile(join(root, 'ok.jsonl'), session('ok'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  const originalSetState = storage.setPiSyncState.bind(storage);
+  const originalRefs = storage.listPiSourceRefs.bind(storage);
+  const settled = Promise.withResolvers<void>();
+  const deadline = new AbortController();
+  let armed = false;
+  try {
+    sync.start();
+    await sync.scan();
+    storage.setPiSyncState = async (state) => {
+      const result = await originalSetState(state);
+      if (state.phase === 'idle' || state.phase === 'failed') settled.resolve();
+      return result;
+    };
+    // Abort exactly when the background priority scan reaches storage, like the page's
+    // read deadline expiring after prioritizeSession() started its detached scan.
+    storage.listPiSourceRefs = () => {
+      if (!armed) {
+        armed = true;
+        deadline.abort(new ReadDeadlineError());
+      }
+      return originalRefs();
+    };
+    readScope.run(deadline.signal, () => sync.prioritizeSession('ok'));
+    await settled.promise;
+    const state = await storage.getPiSyncState();
+    assert.equal(state?.phase, 'idle');
+    assert.equal(state?.failed, 0);
+    assert.equal(state?.error, null);
+  } finally {
+    storage.setPiSyncState = originalSetState;
+    storage.listPiSourceRefs = originalRefs;
     await sync.stop();
     await storage.close();
     await rm(dir, { recursive: true, force: true });
