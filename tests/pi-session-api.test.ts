@@ -859,6 +859,23 @@ test('paged session lists report hidden and conflict state per session', async (
     await seed(storage, dir, 'dup-b', 'session-dup');
     await storage.hidePiSession('session-hid');
     await storage.hidePiSession('session-dup');
+    // 已清理来源既不出现在结果里，也不能把同一会话的隐藏来源算成冲突。
+    await seed(storage, dir, 'cleaned-sibling', 'session-hid');
+    await storage.commitPiBatch({
+      sourceId: 'cleaned-sibling',
+      generation: 0,
+      expectedOffset: 30,
+      offset: 30,
+      entries: [],
+    });
+    await storage.putPiSource({
+      id: 'cleaned-sibling',
+      sessionId: 'session-hid',
+      path: join(dir, 'cleaned-sibling.jsonl'),
+      root: dir,
+      identity: 'synthetic-cleaned-sibling',
+      status: 'cleaned',
+    });
     const paged = await json(base, '/api/pi/sessions?after=');
     assert.equal(paged.status, 200);
     const byId = new Map(

@@ -507,6 +507,11 @@ export class AsyncStorage {
   listPiSourceRefs(): Promise<ReturnType<Storage['listPiSourceRefs']>> {
     return this.scopedRead('listPiSourceRefs', []);
   }
+  piSourcePage(
+    ...args: Parameters<Storage['piSourcePage']>
+  ): Promise<ReturnType<Storage['piSourcePage']>> {
+    return this.scopedRead('piSourcePage', args);
+  }
   piHistoryRevision(
     ...args: Parameters<Storage['piHistoryRevision']>
   ): Promise<ReturnType<Storage['piHistoryRevision']>> {

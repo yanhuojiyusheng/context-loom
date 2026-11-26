@@ -219,6 +219,16 @@ export type PiSyncFailure = {
   failedAt?: string;
   lastAttemptAt?: string;
 };
+/** 来源归属标记：只带 ID，整行由页面按需再取。 */
+export type PiSourceRef = {
+  id: string;
+  sessionId: string;
+  /** 同一会话有多个来源时不推测归属。 */
+  conflict: boolean;
+  hidden: boolean;
+  hiddenBaselineEstablished: boolean;
+};
+
 export type PiSyncState = {
   phase: string;
   completed: number;
@@ -2181,6 +2191,64 @@ export class Storage {
       .prepare(`SELECT id, session_id AS sessionId, path, root, identity, status,
       active_generation AS activeGeneration FROM pi_sources ORDER BY id`)
       .all();
+  }
+
+  /**
+   * 会话详情页每两秒轮询一次：筛选、游标、冲突来源数和隐藏基线都由 SQLite 完成，
+   * 不再把全库来源引用和全部隐藏记录搬到应用层过滤。页面再按返回的 ID 取整行。
+   */
+  piSourcePage(
+    after: string | undefined,
+    sessionId?: string,
+  ): { rows: PiSourceRef[]; next: string | null } {
+    const params: Record<string, string | number> = {};
+    // 与旧实现一致：已清理的来源既不进结果，也不参与会话内来源计数。
+    const where: string[] = ["s.status <> 'cleaned'"];
+    // 单会话查询一次给出该会话的全部来源，忽略游标；游标只用于列表页。
+    if (sessionId !== undefined) {
+      where.push('s.session_id = :session');
+      params.session = sessionId;
+    } else if (after !== undefined && after !== '') {
+      where.push('s.id > :after');
+      params.after = after;
+    }
+    // 按会话查看时一次给出该会话的全部来源（与旧行为一致），列表页才受 20 行游标限制。
+    const limit = sessionId === undefined ? 'LIMIT 20' : '';
+    const rows = this.db
+      .prepare(
+        `SELECT s.id, s.session_id AS sessionId, s.status,
+        (SELECT count(*) FROM pi_sources p
+          WHERE p.session_id = s.session_id AND p.status <> 'cleaned') AS peers,
+        h.session_id IS NOT NULL AS hiddenSession,
+        h.baseline_offset IS NOT NULL AS hiddenBaselineEstablished
+        FROM pi_sources s LEFT JOIN pi_hidden h ON h.session_id = s.session_id
+        ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+        ORDER BY s.id ${limit}`,
+      )
+      .all(params)
+      .flatMap((row) => {
+        const peers = Number(row.peers);
+        const conflict = peers > 1;
+        const ref: PiSourceRef = {
+          id: String(row.id),
+          sessionId: String(row.sessionId),
+          conflict,
+          hidden: !conflict && Boolean(row.hiddenSession),
+          hiddenBaselineEstablished: Boolean(row.hiddenBaselineEstablished),
+        };
+        return String(row.status) === 'cleaned' ? [] : [ref];
+      });
+    const last = rows.at(-1);
+    let next: string | null = null;
+    // 按会话查看时不提供游标：一次给出该会话的全部来源，与旧行为一致。
+    if (last && sessionId === undefined) {
+      const more = this.db
+        .prepare(`SELECT 1 AS more FROM pi_sources s WHERE s.id > :after
+          AND s.status <> 'cleaned' LIMIT 1`)
+        .get({ after: last.id });
+      next = more ? last.id : null;
+    }
+    return { rows, next };
   }
 
   // 网页显示标题与用量：名字取最后一条 session_info，

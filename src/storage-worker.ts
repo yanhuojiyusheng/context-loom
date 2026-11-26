@@ -165,6 +165,9 @@ port.on(
         case 'listPiSourceRefs':
           result = storage.listPiSourceRefs();
           break;
+        case 'piSourcePage':
+          result = storage.piSourcePage(...(args as Parameters<Storage['piSourcePage']>));
+          break;
         case 'piHistoryRevision':
           result = storage.piHistoryRevision(...(args as Parameters<Storage['piHistoryRevision']>));
           break;

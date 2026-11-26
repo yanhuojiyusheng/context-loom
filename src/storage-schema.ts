@@ -96,6 +96,7 @@ export function createStorageSchema(db: DatabaseSync): void {
     path TEXT NOT NULL, root TEXT NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL,
     active_generation INTEGER NOT NULL DEFAULT 0);
   CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path);
+  CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id, id);
   CREATE TABLE IF NOT EXISTS pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, checkpoint TEXT,
     PRIMARY KEY(source_id, generation));

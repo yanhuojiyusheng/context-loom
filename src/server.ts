@@ -1216,50 +1216,24 @@ export function createLoomServer({
       if (path === '/api/pi/sessions' && req.method === 'GET') {
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
         if (params.has('after') || params.has('session')) {
-          const after = params.get('after') ?? '';
-          const session = params.get('session');
-          const refs = (await storage.listPiSourceRefs()).filter(
-            (source) => source.status !== 'cleaned',
+          // 筛选、游标、冲突与隐藏基线都在 SQLite 侧完成：详情页每两秒轮询一次，不能再把
+          // 全库来源引用和全部隐藏记录搬到应用层过滤。
+          const { rows, next } = await storage.piSourcePage(
+            params.get('after') ?? undefined,
+            params.has('session') ? (params.get('session') ?? '') : undefined,
           );
-          const page =
-            session === null
-              ? refs.filter((source) => String(source.id) > after).slice(0, 20)
-              : refs.filter((source) => source.sessionId === session);
-          const hidden = await storage.listHiddenPiSessions();
-          const hiddenBySession = new Map(hidden.map((item) => [String(item.sessionId), item]));
-          // 每个会话的来源数只数一次，后续按会话查表。
-          const peersBySession = new Map<string, number>();
-          for (const ref of refs) {
-            const sessionId = String(ref.sessionId);
-            peersBySession.set(sessionId, (peersBySession.get(sessionId) ?? 0) + 1);
-          }
-          const pageIds = page.map((ref) => String(ref.id));
-          const sourceById = new Map(
-            (pageIds.length ? await storage.listPiSources(pageIds) : []).map((source) => [
+          // 只把这一页的 ID 取整行，标题和用量仍由一次批量查询补上。
+          const ids = rows.map((row) => row.id);
+          const byId = new Map(
+            (ids.length ? await storage.listPiSources(ids) : []).map((source) => [
               String(source.id),
               source,
             ]),
           );
-          const sources = [];
-          for (const ref of page) {
-            const source = sourceById.get(String(ref.id));
-            if (!source || source.status === 'cleaned') continue;
-            const sessionId = String(source.sessionId);
-            const hiddenItem = hiddenBySession.get(sessionId);
-            const peers = peersBySession.get(sessionId) ?? 0;
-            sources.push({
-              ...source,
-              hidden: peers === 1 && hiddenItem !== undefined,
-              hiddenBaselineEstablished:
-                hiddenItem !== undefined && hiddenItem.baselineOffset !== null,
-              conflict: peers > 1,
-            });
-          }
-          const last = page.at(-1);
-          const next =
-            session === null && last && refs.some((source) => String(source.id) > String(last.id))
-              ? String(last.id)
-              : null;
+          const sources = rows.flatMap((row) => {
+            const source = byId.get(row.id);
+            return source && source.status !== 'cleaned' ? [{ ...source, ...row }] : [];
+          });
           await sendJson(res, 200, { sources, next });
           return;
         }
