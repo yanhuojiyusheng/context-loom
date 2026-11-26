@@ -17,12 +17,20 @@ import {
   appendSegment,
   hashSegment,
   type IntegritySegment,
+  type PiScanStamp,
+  piScanStamp,
   segmentFingerprint,
   verifySegments,
 } from './pi-integrity.ts';
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { ImportJob } from './pi-request-import.ts';
-import type { PiEntry, PiSyncState } from './storage.ts';
+import type {
+  PiCleanupDiscovery,
+  PiEntry,
+  PiSource,
+  PiSyncState,
+  VerifiedPiRoot,
+} from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
 type Snapshot = {
@@ -63,6 +71,11 @@ type Job = {
   limitBytes?: number;
 };
 type EntryBatch = { entries: PiEntry[]; offset: number };
+type CleanupVerification = {
+  source: Pick<PiSource, 'root' | 'identity' | 'sessionId'>;
+  discovery?: PiCleanupDiscovery;
+};
+type Discovery = { paths: string[]; limited: boolean; inspected: PiScanStamp[] };
 const identity = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`;
 const digestOf = (hash: ReturnType<typeof createHash>) => hash.digest('hex');
 const readChunk = 1024 * 1024;
@@ -324,14 +337,26 @@ async function snapshot(
 
 if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
   const port = parentPort;
-  const { root, maxFiles } = workerData.piSyncDiscovery as { root: string; maxFiles: number };
+  const { root, maxFiles, witness } = workerData.piSyncDiscovery as {
+    root: string;
+    maxFiles: number;
+    witness: boolean;
+  };
   void (async () => {
     const dirs = [root];
     const paths: string[] = [];
+    const inspected: PiScanStamp[] = [];
+    const inspect = async (path: string, directory: boolean) => {
+      const info = await lstat(path, { bigint: true });
+      if (!(directory ? info.isDirectory() : info.isFile()))
+        throw new Error('Source tree changed during discovery');
+      inspected.push({ path, stamp: piScanStamp(info) });
+    };
     let limited = false;
     scan: for (let index = 0; index < dirs.length; index++) {
       const dir = dirs[index];
       if (!dir) break;
+      if (witness) await inspect(dir, true);
       for await (const entry of await opendir(dir)) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) {
@@ -346,11 +371,12 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
             limited = true;
             break scan;
           }
+          if (witness) await inspect(path, false);
           paths.push(path);
         }
       }
     }
-    return { paths, limited };
+    return { paths, limited, inspected };
   })().then(
     (result) => {
       port.postMessage(result);
@@ -367,17 +393,18 @@ function discoverFiles(
   root: string,
   maxFiles: number,
   signal: AbortSignal,
-): Promise<{ paths: string[]; limited: boolean }> {
+  witness = false,
+): Promise<Discovery> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new Error('Sync stopped'));
       return;
     }
     const worker = new Worker(new URL(import.meta.url), {
-      workerData: { piSyncDiscovery: { root, maxFiles } },
+      workerData: { piSyncDiscovery: { root, maxFiles, witness } },
     });
     let settled = false;
-    const finish = (error?: Error, result?: { paths: string[]; limited: boolean }) => {
+    const finish = (error?: Error, result?: Discovery) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
@@ -388,9 +415,8 @@ function discoverFiles(
     };
     const abort = () => finish(new Error('Sync stopped'));
     signal.addEventListener('abort', abort, { once: true });
-    worker.once('message', (message: { paths?: string[]; limited?: boolean; error?: string }) => {
-      if (message.paths)
-        finish(undefined, { paths: message.paths, limited: message.limited === true });
+    worker.once('message', (message: Discovery | { error: string }) => {
+      if ('paths' in message) finish(undefined, message);
       else finish(new Error(message.error ?? 'Directory discovery failed'));
     });
     worker.once('error', (error) => finish(error));
@@ -649,10 +675,10 @@ export class PiSync {
     });
     void this.running.catch(() => {});
   }
-  start(): void {
+  start(scanImmediately = true): void {
     if (this.timer) return;
     this.stopped = false;
-    void this.scan().catch(() => {});
+    if (scanImmediately) void this.scan().catch(() => {});
     this.timer = setInterval(() => {
       void this.scan().catch(() => {});
     }, this.options.intervalMs ?? defaultSyncInterval);
@@ -672,21 +698,38 @@ export class PiSync {
     };
   }
 
-  scan(mode: 'all' | 'failed' = 'all', target?: { root: string; path?: string }): Promise<void> {
+  scan(
+    mode: 'all' | 'failed' = 'all',
+    target?: { root: string; path?: string },
+    verification?: CleanupVerification,
+  ): Promise<void> {
     if (this.running) {
-      if (!this.activeOnly && !target) return this.running;
-      return this.running.then(() => (this.stopped ? undefined : this.scan(mode, target)));
+      if (!this.activeOnly && !target && !verification) return this.running;
+      return this.running.then(() =>
+        this.stopped ? undefined : this.scan(mode, target, verification),
+      );
     }
     this.stopped = false;
     this.controller = new AbortController();
-    this.running = this.run(mode, undefined, undefined, target ? [target] : undefined).finally(
-      () => {
-        this.closeFileWorker();
-        this.running = undefined;
-        this.startPriorityScan();
-      },
-    );
+    this.running = this.run(
+      mode,
+      undefined,
+      undefined,
+      target ? [target] : undefined,
+      verification,
+    ).finally(() => {
+      this.closeFileWorker();
+      this.running = undefined;
+      this.startPriorityScan();
+    });
     return this.running;
+  }
+  async verifyMissingSource(
+    source: CleanupVerification['source'],
+  ): Promise<PiCleanupDiscovery | undefined> {
+    const verification: CleanupVerification = { source };
+    await this.scan('all', undefined, verification);
+    return verification.discovery;
   }
   async stop(timeoutMs = 5000): Promise<void> {
     this.stopped = true;
@@ -878,6 +921,7 @@ export class PiSync {
     priorityTargets?: { root: string; path: string }[],
     priorityResult?: PiSyncState[],
     requestedTargets?: { root: string; path?: string }[],
+    verification?: CleanupVerification,
   ): Promise<void> {
     const previousState = await this.storage.getPiSyncState();
     const retry =
@@ -912,7 +956,7 @@ export class PiSync {
     let lastPhase: PiSyncState['phase'] | undefined;
     let nextProgressAt = 0;
     const update = async (force = false) => {
-      if (priorityTargets) return;
+      if (priorityTargets || verification) return;
       const now = performance.now();
       if (!force && lastPhase === state.phase && now < nextProgressAt) return;
       await this.retryStorageWrite(() => this.storage.setPiSyncState({ ...state }));
@@ -969,11 +1013,14 @@ export class PiSync {
       };
     }[] = [];
     const seen = new Set<string>();
-    const completeRoots = new Set<string>();
+    const completeRoots = new Map<string, VerifiedPiRoot>();
+    const inspected: PiScanStamp[] = [];
+    const verifiedRoots: VerifiedPiRoot[] = [];
     try {
-      if (canonical) await this.promoteStoredHistory(fail, retry);
+      if (canonical && !verification) await this.promoteStoredHistory(fail, retry);
       while (
         !canonical &&
+        !verification &&
         !this.stopped &&
         (await this.storage.purgeCapturedPiHistory(Math.min(this.batchEntries, 4096)))
       )
@@ -987,7 +1034,13 @@ export class PiSync {
       let latestPriorityResult: PiSyncState | undefined;
       const runPriority = async (paths: string[]) => {
         const session = this.prioritySession;
-        if (priorityTargets || mode === 'failed' || !session || handledPriorities.has(session))
+        if (
+          verification ||
+          priorityTargets ||
+          mode === 'failed' ||
+          !session ||
+          handledPriorities.has(session)
+        )
           return;
         handledPriorities.add(session);
         const matches = previousSources.filter(
@@ -1076,13 +1129,17 @@ export class PiSync {
             retry !== undefined && !retry.some((item) => item.root === configured && !item.path);
           const rootIdentity = identity(await stat(root));
           const rootBinding = await this.storage.bindPiRoot(root, rootIdentity, false);
-          if (!rootBinding) throw new Error('Sync root identity changed');
+          if (!rootBinding || (verification && rootBinding !== true))
+            throw new Error('Sync root identity changed');
           let rootComplete = true;
-          const { paths, limited } = await discoverFiles(
+          const discovery = await discoverFiles(
             root,
             this.maxFiles,
             this.controller.signal,
+            verification !== undefined,
           );
+          const { paths, limited } = discovery;
+          inspected.push(...discovery.inspected);
           if (limited) {
             rootComplete = false;
             fail(
@@ -1311,13 +1368,34 @@ export class PiSync {
           }
           if (identity(await stat(root)) !== rootIdentity || (await realpath(configured)) !== root)
             throw new Error('Sync root changed during scan');
-          if (!this.stopped && (rootBinding === true || (rootComplete && !partial)))
+          // A scan used to authorize cleanup must never accept a replacement binding.
+          if (
+            !verification &&
+            !this.stopped &&
+            (rootBinding === true || (rootComplete && !partial))
+          )
             await this.storage.bindPiRoot(root, rootIdentity);
-          if (rootComplete && !partial && !this.stopped && rootBinding === true)
-            completeRoots.add(root);
+          if (rootComplete && !partial && !this.stopped && rootBinding === true) {
+            const binding = { path: root, identity: rootIdentity, configured };
+            completeRoots.set(root, binding);
+            if (verification) verifiedRoots.push(binding);
+          }
         } catch (error) {
           if (!this.stopped) fail(configured, undefined, error);
         }
+      }
+      if (verification) {
+        const { source } = verification;
+        const root = completeRoots.get(source.root);
+        if (
+          root &&
+          !this.stopped &&
+          failedThisScan.size === 0 &&
+          !seen.has(source.identity) &&
+          !candidates.some(({ snapshot }) => snapshot.sessionId === source.sessionId)
+        )
+          verification.discovery = { roots: verifiedRoots, inspected };
+        return;
       }
       const sources = await this.storage.listPiSourceRefs();
       if (!this.stopped) {

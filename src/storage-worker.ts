@@ -29,7 +29,7 @@ try {
 }
 port.on(
   'message',
-  (message: { id?: number; method?: string; args?: unknown[]; limit?: number }) => {
+  async (message: { id?: number; method?: string; args?: unknown[]; limit?: number }) => {
     const id = message.id;
     const method = message.method ?? '';
     const args = message.args ?? [];
@@ -283,8 +283,11 @@ port.on(
             ...(args as Parameters<Storage['restorePiSessionForActivity']>),
           );
           break;
+        case 'piCleanupRevision':
+          result = storage.piCleanupRevision(...(args as Parameters<Storage['piCleanupRevision']>));
+          break;
         case 'cleanupMissingPiSource':
-          result = storage.cleanupMissingPiSource(
+          result = await storage.cleanupMissingPiSource(
             ...(args as Parameters<Storage['cleanupMissingPiSource']>),
           );
           break;

@@ -494,7 +494,9 @@ export class AsyncStorage {
   delete(id: string): Promise<boolean> {
     return this.call('delete', [id], 'interactive');
   }
-  bindPiRoot(...args: Parameters<Storage['bindPiRoot']>): Promise<boolean> {
+  bindPiRoot(
+    ...args: Parameters<Storage['bindPiRoot']>
+  ): Promise<ReturnType<Storage['bindPiRoot']>> {
     return this.call('bindPiRoot', args);
   }
   putPiSource(
@@ -731,9 +733,10 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['restorePiSessionForActivity']>> {
     return this.call('restorePiSessionForActivity', args);
   }
-  cleanupMissingPiSource(
-    ...args: Parameters<Storage['cleanupMissingPiSource']>
-  ): Promise<ReturnType<Storage['cleanupMissingPiSource']>> {
+  piCleanupRevision(sessionId: string): Promise<string> {
+    return this.call('piCleanupRevision', [sessionId], 'interactive');
+  }
+  cleanupMissingPiSource(...args: Parameters<Storage['cleanupMissingPiSource']>): Promise<boolean> {
     return this.call('cleanupMissingPiSource', args);
   }
   rebindCleanedPiSource(

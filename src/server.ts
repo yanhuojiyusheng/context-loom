@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -263,6 +263,8 @@ export function createLoomServer({
   let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
+  // Shared with the storage worker: 0 accepts arrivals, 1 cancels cleanup, 2 seals commit.
+  let cleanupActivity: { session: string; state: Int32Array<SharedArrayBuffer> } | undefined;
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -1321,7 +1323,15 @@ export function createLoomServer({
           }
           piMutation = true;
           const session = String(source.sessionId);
+          const activity = deleting
+            ? {
+                session,
+                state: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
+              }
+            : undefined;
+          cleanupActivity = activity;
           try {
+            const revision = deleting ? await storage.piCleanupRevision(session) : undefined;
             await sync.stop();
             if (deleting) {
               const deadline = Date.now() + 500;
@@ -1330,15 +1340,31 @@ export function createLoomServer({
               if (sessionRequests.has(session)) {
                 json(res, 409, {
                   error: 'Session requests are still arriving or pending; data retained',
+                  retry: true,
                 });
                 return;
               }
             }
-            await sync.scan();
-            const state = await storage.getPiSyncState();
-            if (state?.phase !== 'idle' || Number(state.failed) !== 0) {
-              json(res, 409, { error: 'Sync incomplete or source conflict; operation refused' });
+            if (shuttingDown) {
+              json(res, 503, { error: 'Context Loom is stopping', retry: true });
               return;
+            }
+            const discovery = deleting
+              ? await sync
+                  .verifyMissingSource({
+                    root: String(source.root),
+                    identity: String(source.identity),
+                    sessionId: session,
+                  })
+                  .catch(() => undefined)
+              : undefined;
+            if (!deleting) {
+              await sync.scan();
+              const state = await storage.getPiSyncState();
+              if (state?.phase !== 'idle' || Number(state.failed) !== 0) {
+                json(res, 409, { error: 'Sync incomplete or source conflict; operation refused' });
+                return;
+              }
             }
             const current = await storage.listPiSources();
             const matching = current.filter((item) => item.sessionId === source.sessionId);
@@ -1349,38 +1375,22 @@ export function createLoomServer({
             ) {
               json(res, 409, {
                 error: 'Source changed or session IDs conflict; operation refused',
+                ...(deleting ? { retry: true } : {}),
               });
               return;
             }
             if (deleting) {
-              const currentSource = matching[0];
-              if (!currentSource) {
-                json(res, 409, { error: 'Source disappeared; operation refused' });
-                return;
-              }
-              let absent = false;
-              try {
-                await lstat(String(source.path));
-              } catch (error) {
-                absent = (error as NodeJS.ErrnoException).code === 'ENOENT';
-              }
-              const root = String(source.root);
-              const rootStat = await stat(root);
-              if (
-                !absent ||
-                currentSource.status !== 'missing' ||
-                !rootStat.isDirectory() ||
-                (await realpath(root)) !== root ||
-                !(await storage.bindPiRoot(root, `${rootStat.dev}:${rootStat.ino}`))
-              ) {
+              if (!discovery || !activity || revision === undefined) {
                 json(res, 409, {
                   error: 'Source absence or root identity cannot be verified; data retained',
+                  retry: true,
                 });
                 return;
               }
-              if (sessionRequests.has(session)) {
+              if (Atomics.load(activity.state, 0) !== 0 || sessionRequests.has(session)) {
                 json(res, 409, {
-                  error: 'Session requests are still arriving or pending; data retained',
+                  error: 'Session requests arrived or are still pending; data retained',
+                  retry: true,
                 });
                 return;
               }
@@ -1389,14 +1399,21 @@ export function createLoomServer({
                 cleaned = await storage.cleanupMissingPiSource(
                   id,
                   String(source.identity),
-                  Number(currentSource.activeGeneration),
+                  Number(source.activeGeneration),
+                  {
+                    ...discovery,
+                    sourcePath: String(source.path),
+                    revision,
+                    activity: activity.state,
+                  },
                 );
               } catch {
                 // In-progress records or changed ownership must keep all data.
               }
               if (!cleaned) {
                 json(res, 409, {
-                  error: 'Session ownership or pending writes prevent cleanup; data retained',
+                  error: 'Source, root identity, or pending writes prevent cleanup; data retained',
+                  retry: true,
                 });
                 return;
               }
@@ -1410,8 +1427,9 @@ export function createLoomServer({
               json(res, 200, { ok: true });
             }
           } finally {
+            cleanupActivity = undefined;
             piMutation = false;
-            if (syncStarted) sync.start();
+            if (syncStarted) sync.start(!deleting);
           }
           return;
         }
@@ -1673,6 +1691,8 @@ export function createLoomServer({
       if (typeof sessionHeader === 'string') {
         // A cleanup that is already running must give way to this request; the cleanup re-checks
         // activity before it removes anything and retains the data if the session is busy.
+        if (cleanupActivity?.session === sessionHeader)
+          Atomics.compareExchange(cleanupActivity.state, 0, 0, 1);
         sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;

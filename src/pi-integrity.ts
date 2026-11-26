@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
+
+export type PiScanStamp = { path: string; stamp: string };
+
+export function piScanStamp(stats: BigIntStats): string {
+  return `${stats.dev}:${stats.ino}:${stats.mode}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+}
 
 export interface IntegritySegment {
   offset: number;

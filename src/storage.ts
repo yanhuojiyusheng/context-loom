@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  type FSWatcher,
+  lstatSync,
+  openSync,
+  realpathSync,
+  statSync,
+  watch,
+} from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { setImmediate as immediate } from 'node:timers/promises';
 import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
@@ -12,7 +23,12 @@ import {
 } from './cost-summary.ts';
 import { HomeIndex, type HomeSessionRow } from './home-index.ts';
 import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
-import { type IntegritySegment, segmentFingerprint } from './pi-integrity.ts';
+import {
+  type IntegritySegment,
+  type PiScanStamp,
+  piScanStamp,
+  segmentFingerprint,
+} from './pi-integrity.ts';
 import {
   canonicalPiMessage,
   type PiRequestImport,
@@ -94,6 +110,13 @@ export type PiSource = {
   root: string;
   identity: string;
   status: string;
+};
+export type VerifiedPiRoot = { path: string; identity: string; configured: string };
+export type PiCleanupDiscovery = { roots: VerifiedPiRoot[]; inspected: PiScanStamp[] };
+export type PiCleanupProof = PiCleanupDiscovery & {
+  sourcePath: string;
+  revision: string;
+  activity: Int32Array<SharedArrayBuffer>;
 };
 export type PiEntry = {
   id: string;
@@ -1627,7 +1650,7 @@ export class Storage {
   }
 
   bindPiRoot(path: string, identity: string, commit = true): boolean | 'changed' {
-    return this.transaction(() => {
+    const bind = () => {
       const existing = this.db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(path);
       if (existing?.identity === identity) return true;
       const changed = Boolean(
@@ -1640,8 +1663,9 @@ export class Storage {
           .run(path, identity);
       // A replaced or previously unbound root may be scanned, but its first scan cannot prove
       // that sources from the previous root disappeared.
-      return changed ? 'changed' : true;
-    });
+      return changed ? ('changed' as const) : true;
+    };
+    return commit ? this.transaction(bind) : bind();
   }
 
   putPiSource(source: PiSource): void {
@@ -3648,57 +3672,160 @@ export class Storage {
     );
   }
 
-  /** Caller must revalidate the filesystem and exclude pending request creation before invoking. */
-  cleanupMissingPiSource(sourceId: string, identity: string, generation: number): boolean {
-    return this.transaction(() => {
-      const source = this.db
-        .prepare(
-          'SELECT session_id, identity, status, active_generation FROM pi_sources WHERE id = ?',
+  piCleanupRevision(sessionId: string): string {
+    // Compare lightweight record metadata and immutable content references without opening bodies.
+    const hash = createHash('sha256');
+    for (const row of this.db
+      .prepare(`SELECT rowid, id, status, branch_id, created_at, error, summary, request,
+        forwarded_request, response, raw_response, raw_shared, question FROM records
+        WHERE session_id = ? ORDER BY id`)
+      .iterate(sessionId))
+      hash.update(JSON.stringify(row));
+    return hash.digest('hex');
+  }
+
+  private matchesPiCleanupDiscovery(proof: PiCleanupProof): boolean {
+    try {
+      for (const { path, stamp } of proof.inspected)
+        if (piScanStamp(lstatSync(path, { bigint: true })) !== stamp) return false;
+      for (const root of proof.roots) {
+        if (
+          realpathSync(root.path) !== root.path ||
+          realpathSync(root.configured) !== root.path ||
+          this.db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(root.path)
+            ?.identity !== root.identity
         )
-        .get(sourceId);
-      if (
-        !source ||
-        source.identity !== identity ||
-        source.status !== 'missing' ||
-        Number(source.active_generation) !== generation
-      )
+          return false;
+        const info = statSync(root.path);
+        if (!info.isDirectory() || `${info.dev}:${info.ino}` !== root.identity) return false;
+      }
+      return !lstatSync(proof.sourcePath, { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+  }
+
+  cleanupMissingPiSource(sourceId: string, identity: string, generation: number): boolean;
+  cleanupMissingPiSource(
+    sourceId: string,
+    identity: string,
+    generation: number,
+    proof?: PiCleanupProof,
+  ): boolean | Promise<boolean>;
+  cleanupMissingPiSource(
+    sourceId: string,
+    identity: string,
+    generation: number,
+    proof?: PiCleanupProof,
+  ): boolean | Promise<boolean> {
+    if (proof) return this.cleanupVerifiedPiSource(sourceId, identity, generation, proof);
+    const cleaned = this.transaction(() => this.stagePiCleanup(sourceId, identity, generation));
+    if (cleaned) this.overviewRevision++;
+    return cleaned;
+  }
+
+  private async cleanupVerifiedPiSource(
+    sourceId: string,
+    identity: string,
+    generation: number,
+    proof: PiCleanupProof,
+  ): Promise<boolean> {
+    const watchers: FSWatcher[] = [];
+    const invalidate = () => Atomics.compareExchange(proof.activity, 0, 0, 1);
+    try {
+      // Subscribe before checking stamps so earlier observations stay covered during the sweep.
+      try {
+        for (const path of new Set(proof.inspected.map((item) => item.path))) {
+          const watcher = watch(path, { persistent: false }, invalidate);
+          watchers.push(watcher);
+          watcher.on('error', invalidate);
+        }
+      } catch {
         return false;
-      const sessionId = String(source.session_id);
-      if (
-        Number(
-          this.db
-            .prepare('SELECT COUNT(*) AS n FROM pi_sources WHERE session_id = ?')
-            .get(sessionId)?.n,
-        ) !== 1
-      )
-        return false;
-      if (
-        this.db
-          .prepare("SELECT 1 FROM records WHERE session_id = ? AND status = 'in_progress'")
-          .get(sessionId)
-      )
-        throw new Error('Pi session has requests in progress');
-      this.clearOverviewSnapshot();
-      this.db
-        .prepare(
-          'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
+      }
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (
+          !this.stagePiCleanup(sourceId, identity, generation, proof) ||
+          !this.matchesPiCleanupDiscovery(proof)
         )
-        .run(sessionId);
+          return false;
+        // AsyncStorage keeps this writer job exclusive until its reply. Cross a poll cycle
+        // while the delete is tentative so changes queued during the sweep can veto it.
+        await immediate();
+        await immediate();
+        if (Atomics.compareExchange(proof.activity, 0, 0, 2) !== 0) return false;
+        this.db.exec('COMMIT');
+        this.overviewRevision++;
+        return true;
+      } finally {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      }
+    } finally {
+      for (const watcher of watchers) watcher.close();
+    }
+  }
+
+  private stagePiCleanup(
+    sourceId: string,
+    identity: string,
+    generation: number,
+    proof?: PiCleanupProof,
+  ): boolean {
+    const source = this.db
+      .prepare(
+        'SELECT session_id, identity, status, active_generation, root, path FROM pi_sources WHERE id = ?',
+      )
+      .get(sourceId);
+    if (
+      !source ||
+      source.identity !== identity ||
+      (source.status !== 'missing' && !(proof && source.status === 'available')) ||
+      Number(source.active_generation) !== generation
+    )
+      return false;
+    const sessionId = String(source.session_id);
+    if (
+      Number(
+        this.db.prepare('SELECT COUNT(*) AS n FROM pi_sources WHERE session_id = ?').get(sessionId)
+          ?.n,
+      ) !== 1
+    )
+      return false;
+    if (
       this.db
-        .prepare(`INSERT OR IGNORE INTO deleted_requests(id)
-        SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
-        AND json_type(summary,'$.piRequestId')='text'`)
-        .run(sessionId);
-      this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
-      this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
-      this.db.exec('DELETE FROM session_cost_totals');
-      this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
-      this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
-      this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
-      this.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);
-      this.collectGarbage();
-      return true;
-    });
+        .prepare("SELECT 1 FROM records WHERE session_id = ? AND status = 'in_progress'")
+        .get(sessionId)
+    )
+      throw new Error('Pi session has requests in progress');
+    if (
+      proof &&
+      (Atomics.load(proof.activity, 0) !== 0 ||
+        source.path !== proof.sourcePath ||
+        !proof.roots.some((root) => root.path === source.root) ||
+        this.piCleanupRevision(sessionId) !== proof.revision)
+    )
+      return false;
+    this.clearOverviewSnapshot(false);
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
+      )
+      .run(sessionId);
+    this.db
+      .prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+    SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
+    AND json_type(summary,'$.piRequestId')='text'`)
+      .run(sessionId);
+    this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
+    this.db.exec('DELETE FROM session_cost_totals');
+    this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
+    this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
+    this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
+    this.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);
+    this.collectGarbage();
+    return true;
   }
 
   /** Only after a fresh discovery and draining work submitted before cleanup. */

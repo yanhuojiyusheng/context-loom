@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { createLoomServer as createProductionServer } from '../src/server.ts';
+import { Storage } from '../src/storage.ts';
 
 // These API fixtures verify entry-level legacy history. New sync defaults to canonical
 // request storage, covered separately by pi-sync-requests.test.ts.
@@ -1531,6 +1535,232 @@ test('confirmed cleanup removes only the missing session and leaves a durable to
   });
 });
 
+for (const timing of ['before scan', 'before deletion']) {
+  test(`cleanup retains the original root binding when the directory changes ${timing}`, async () => {
+    await fixture(async ({ base, storage, dir }) => {
+      const { file, source, path } = await importSource(base, storage, dir);
+      const sourceId = String(source.id);
+      const root = String(source.root);
+      await rm(file);
+      const missing = {
+        id: sourceId,
+        sessionId: String(source.sessionId),
+        path: file,
+        root,
+        identity: String(source.identity),
+        status: 'missing' as const,
+      };
+      await storage.putPiSource(missing);
+      await storage.create({
+        id: 'retained-capture',
+        sessionId: missing.sessionId,
+        createdAt: '2026-01-01',
+        request: {},
+      });
+      await storage.complete('retained-capture', {
+        status: 'complete',
+        response: {},
+        rawResponse: '',
+      });
+      const snapshot = () => {
+        const db = new DatabaseSync(join(dir, 'loom.sqlite'), { readOnly: true });
+        try {
+          return {
+            binding: db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(root),
+            markers: db.prepare('SELECT id FROM deleted_requests ORDER BY id').all(),
+          };
+        } finally {
+          db.close();
+        }
+      };
+      const before = snapshot();
+      assert.ok(before.binding);
+      const sources = await storage.listPiSources();
+      const entries = await storage.listPiEntries(sourceId);
+      assert.equal(entries.length, 1);
+      await writeFile(
+        join(root, 'unrelated.jsonl'),
+        `${JSON.stringify({ type: 'session', id: 'unrelated', version: 3 })}\n`,
+      );
+      const replaceRoot = async () => {
+        await rename(root, join(dir, 'original-sessions'));
+        await mkdir(root);
+      };
+      const cleanup = storage.cleanupMissingPiSource.bind(storage);
+      if (timing === 'before scan') await replaceRoot();
+      else {
+        storage.cleanupMissingPiSource = async (...args) => {
+          await replaceRoot();
+          return cleanup(...args);
+        };
+      }
+      const result = await json(base, path, post({ confirm: true }));
+      assert.equal(result.status, 409, result.text);
+      assert.equal(result.body.retry, true);
+      assert.deepEqual(snapshot(), before);
+      assert.deepEqual(await storage.listPiSources(), sources);
+      assert.deepEqual(await storage.listPiEntries(sourceId), entries);
+      assert.ok(await storage.get('retained-capture'));
+    });
+  });
+}
+
+for (const change of ['move into a subdirectory', 'rewrite an existing JSONL']) {
+  test(`cleanup refuses when a missing session returns after discovery: ${change}`, async () => {
+    await fixture(async ({ base, storage, dir }) => {
+      const { file, source, path } = await importSource(base, storage, dir);
+      const parked = join(dir, 'parked.jsonl');
+      const nested = join(String(source.root), 'nested');
+      await mkdir(nested);
+      const restored = join(nested, 'different.jsonl');
+      await writeFile(restored, '{"type":"session","version":3,"id":"other-session"}\n');
+      await rename(file, parked);
+      const before = await cleanupFixtureSnapshot(storage, dir, source);
+      const cleanup = storage.cleanupMissingPiSource.bind(storage);
+      storage.cleanupMissingPiSource = async (...args) => {
+        if (change === 'move into a subdirectory') await rename(parked, restored);
+        else await writeFile(restored, '{"type":"session","version":3,"id":"cleanup-session"}\n');
+        return cleanup(...args);
+      };
+      const refused = await json(base, path, post({ confirm: true }));
+      assert.equal(refused.status, 409, refused.text);
+      assert.equal(refused.body.retry, true);
+      assert.deepEqual(await readCleanupSnapshot(storage, dir, source), before);
+    });
+  });
+}
+
+test('cleanup rolls back when a source returns to a subdirectory already checked in the transaction', async (t) => {
+  await fixture(async ({ base, storage, dir }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    const parked = join(dir, 'parked.jsonl');
+    const nested = join(String(source.root), 'nested');
+    const restored = join(nested, 'restored.jsonl');
+    await mkdir(nested);
+    await rename(file, parked);
+    const before = await cleanupFixtureSnapshot(storage, dir, source);
+    const writer = new Storage(join(dir, 'loom.sqlite'));
+    // Use the real storage transaction on this thread so the filesystem mutation can be
+    // injected exactly after the original stat of the nested directory.
+    let checksLeft = 0;
+    storage.cleanupMissingPiSource = async (...args) => {
+      checksLeft = args[3]?.inspected.filter((item) => item.path === nested).length ?? 0;
+      assert.ok(checksLeft);
+      return writer.cleanupMissingPiSource(...args);
+    };
+    const lstat = fs.lstatSync;
+    let moved = false;
+    const hook = t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof lstat>) => {
+      const result = lstat(...args);
+      if (args[0] === nested && --checksLeft === 0) {
+        fs.renameSync(parked, restored);
+        moved = true;
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      const refused = await json(base, path, post({ confirm: true }));
+      assert.equal(moved, true);
+      assert.equal(refused.status, 409, refused.text);
+      assert.equal(refused.body.retry, true);
+      assert.deepEqual(await readCleanupSnapshot(storage, dir, source), before);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+      writer.close();
+    }
+  });
+});
+
+async function readCleanupSnapshot(
+  storage: AsyncStorage,
+  dir: string,
+  source: Awaited<ReturnType<typeof importSource>>['source'],
+) {
+  const db = new DatabaseSync(join(dir, 'loom.sqlite'), { readOnly: true });
+  try {
+    return {
+      roots: db.prepare('SELECT * FROM pi_roots ORDER BY path').all(),
+      markers: db.prepare('SELECT id FROM deleted_requests ORDER BY id').all(),
+      refs: await storage.listPiSourceRefs(),
+      entries: await storage.listPiEntries(String(source.id)),
+      record: await storage.get('retained-capture'),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function cleanupFixtureSnapshot(
+  storage: AsyncStorage,
+  dir: string,
+  source: Awaited<ReturnType<typeof importSource>>['source'],
+) {
+  await storage.create({
+    id: 'retained-capture',
+    sessionId: String(source.sessionId),
+    createdAt: '2026-01-01',
+    request: { messages: [] },
+  });
+  await storage.complete('retained-capture', { status: 'complete', response: {}, rawResponse: '' });
+  return readCleanupSnapshot(storage, dir, source);
+}
+
+test('cleanup retains history when a request starts uploading after worker dispatch', async () => {
+  await fixture(async ({ base, storage, dir, server }) => {
+    const { file, source, path } = await importSource(base, storage, dir);
+    await rm(file);
+    const before = await cleanupFixtureSnapshot(storage, dir, source);
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    const dispatched = Promise.withResolvers<void>();
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (value, transfer) {
+      if (value.method === 'cleanupMissingPiSource') {
+        db.exec('BEGIN IMMEDIATE');
+        dispatched.resolve();
+      }
+      return send.call(this, value, transfer);
+    };
+    const deleting = json(base, path, post({ confirm: true }));
+    try {
+      await Promise.race([
+        dispatched.promise,
+        deleting.then(() => assert.fail('Cleanup did not reach the worker')),
+      ]);
+      const arrived = new Promise<void>((resolve) => server.once('request', () => resolve()));
+      const proxy = request(
+        `${base}/proxy/${encodeURIComponent('http://127.0.0.1:1')}/chat/completions`,
+        { method: 'POST', headers: { 'x-loom-session': 'cleanup-session' } },
+      );
+      proxy.on('error', () => {});
+      proxy.write('{');
+      try {
+        await arrived;
+        assert.deepEqual(
+          db
+            .prepare('SELECT id FROM records ORDER BY id')
+            .all()
+            .map((row) => row.id),
+          ['retained-capture'],
+        );
+        db.exec('COMMIT');
+        const refused = await deleting;
+        assert.equal(refused.status, 409, refused.text);
+        assert.equal(refused.body.retry, true);
+        assert.deepEqual(await readCleanupSnapshot(storage, dir, source), before);
+      } finally {
+        proxy.destroy();
+      }
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      Worker.prototype.postMessage = send;
+      db.close();
+      await deleting.catch(() => {});
+    }
+  });
+});
+
 test('cleanup retains data while a proxy request body is still arriving', async () => {
   await fixture(async ({ base, storage, dir, server }) => {
     const { file, source, path } = await importSource(base, storage, dir);
@@ -1623,10 +1853,21 @@ test('cleanup waits for upstream completion and pending response persistence', a
   });
 });
 
-test('a starting request is forwarded while a cleanup is already running', async () => {
+test('cleanup refuses a new request that reached terminal storage after the scan', async () => {
   await fixture(async ({ base, storage, dir }) => {
-    const { file, path } = await importSource(base, storage, dir);
+    const { file, source, path } = await importSource(base, storage, dir);
     await rm(file);
+    const entries = await storage.listPiEntries(String(source.id));
+    const markers = () => {
+      const db = new DatabaseSync(join(dir, 'loom.sqlite'), { readOnly: true });
+      try {
+        return db.prepare('SELECT id FROM deleted_requests ORDER BY id').all();
+      } finally {
+        db.close();
+      }
+    };
+    const before = markers();
+    let newId: string | undefined;
     const completion = Promise.withResolvers<void>();
     const complete = storage.complete.bind(storage);
     storage.complete = (...args) => {
@@ -1670,13 +1911,39 @@ test('a starting request is forwarded while a cleanup is already running', async
       });
       await Promise.race([completion.promise, persisted]);
       const rows = await storage.list();
-      assert.equal(rows.length, 1, 'cleanup still finishes its own work');
+      assert.equal(rows.length, 1);
       assert.equal(rows[0]?.status, 'error');
+      newId = rows[0]?.id;
     } finally {
       release();
       await deleting.catch(() => {});
     }
-    assert.equal((await deleting).status, 200);
+    const refused = await deleting;
+    assert.equal(refused.status, 409, refused.text);
+    assert.equal(refused.body.retry, true);
+    assert.ok(newId);
+    assert.equal((await storage.get(newId))?.status, 'error');
+    assert.deepEqual(await storage.listPiEntries(String(source.id)), entries);
+    assert.deepEqual(await storage.listPiSourceRefs(), [
+      {
+        id: source.id,
+        sessionId: source.sessionId,
+        path: source.path,
+        root: source.root,
+        identity: source.identity,
+        status: source.status,
+        activeGeneration: source.activeGeneration,
+      },
+    ]);
+    assert.deepEqual(markers(), before);
+
+    storage.cleanupMissingPiSource = cleanup;
+    assert.equal((await json(base, path, post({ confirm: true }))).status, 200);
+    assert.equal(await storage.get(newId), undefined);
+    assert.deepEqual(
+      markers().map((marker) => marker.id),
+      [newId],
+    );
   });
 });
 
