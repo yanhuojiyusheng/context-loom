@@ -99,6 +99,41 @@ function headersWithoutHop(headers: IncomingHttpHeaders) {
     delete copy[name];
   return copy;
 }
+
+// The proxy shares an origin with the Loom UI. Only headers that describe the forwarded model
+// response itself may cross over; anything that steers the browser's document state, caching,
+// cookies or navigation is dropped and re-decided here.
+const forwardedHeaders = new Set([
+  'content-type',
+  'content-encoding',
+  'content-length',
+  'content-language',
+  'content-disposition',
+  'retry-after',
+]);
+function responseHeadersForProxy(headers: IncomingHttpHeaders): Record<string, string | string[]> {
+  const copy = headersWithoutHop(headers);
+  const forwarded: Record<string, string | string[]> = {};
+  for (const [name, value] of Object.entries(copy))
+    if (value !== undefined && forwardedHeaders.has(name)) forwarded[name] = value;
+  return {
+    ...forwarded,
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+    'content-security-policy':
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; sandbox",
+  };
+}
+// A response that the browser would render as a document is a same-origin page, so its content is
+// never handed to the client as an active type. Model media keeps its type; everything else is
+// re-labelled inert so an unknown upstream type cannot execute in the Loom tab.
+function inertMedia(contentType: string): string {
+  const media = contentType.split(';', 1)[0]?.trim().toLowerCase();
+  if (media === 'text/event-stream' || media === 'application/x-ndjson') return contentType;
+  if (media === 'text/plain' || media?.startsWith('application/json')) return contentType;
+  if (/^application\/[a-z0-9.+-]+\+json$/.test(media ?? '')) return contentType;
+  return 'text/plain; charset=utf-8';
+}
 // pi 的会话标题规则是「重命名后的名字，否则首条用户消息」，这里照同一规则取值。
 function headerText(value: string | string[] | undefined): string | null {
   const text = Array.isArray(value) ? value[0] : value;
@@ -2015,12 +2050,27 @@ export function createLoomServer({
         { method: 'POST', headers },
         (upstreamRes) => {
           incoming = upstreamRes;
-          record.status = upstreamRes.statusCode ?? 502;
+          const status = upstreamRes.statusCode ?? 502;
+          // 3xx would send the Loom tab to an upstream-chosen URL: finish the record and report
+          // it as a failed call instead of letting the browser follow it.
+          if (status >= 300 && status < 400) {
+            record.status = 502;
+            finish(`Upstream redirected with HTTP ${status}`);
+            upstreamRes.destroy();
+            json(res, 502, { error: `Upstream redirected with HTTP ${status}` });
+            return;
+          }
+          if (!upstreamRes.headers['content-type']?.trim())
+            upstreamRes.headers['content-type'] = 'application/octet-stream';
+          record.status = status;
           const encoding = upstreamRes.headers['content-encoding']?.trim().toLowerCase();
           unsupportedEncoding = !!encoding && encoding !== 'identity';
           try {
             res.writeHead(record.status, {
-              ...headersWithoutHop(upstreamRes.headers),
+              ...responseHeadersForProxy(upstreamRes.headers),
+              'content-type': inertMedia(
+                String(upstreamRes.headers['content-type'] ?? 'application/octet-stream'),
+              ),
               'x-loom-record-id': id,
             });
           } catch {

@@ -742,6 +742,121 @@ test('write failure does not interrupt successful upstream response and is visib
   }
 });
 
+test('proxy responses carry only model bytes and Loom-owned browser policy headers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-proxy-headers-'));
+  const upstream = createServer(async (req, res) => {
+    for await (const _part of req);
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-language': 'en',
+      'set-cookie': ['session=upstream', 'other=1'],
+      location: 'https://example.invalid/steal',
+      refresh: '0;url=https://example.invalid/steal',
+      'content-security-policy': "default-src * 'unsafe-inline'",
+      'access-control-allow-origin': '*',
+      'x-frame-options': 'ALLOWALL',
+      'cache-control': 'public, max-age=3600',
+      'x-upstream-header': 'opaque',
+    });
+    res.end(JSON.stringify({ choices: [] }));
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [] }) },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), '{"choices":[]}');
+    for (const name of [
+      'set-cookie',
+      'location',
+      'refresh',
+      'access-control-allow-origin',
+      'x-frame-options',
+      'x-upstream-header',
+    ])
+      assert.equal(response.headers.get(name), null, `${name} must not reach the page`);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('content-language'), 'en');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const policy = response.headers.get('content-security-policy') ?? '';
+    assert.match(policy, /default-src 'none'/);
+    assert.match(policy, /sandbox/);
+    assert.doesNotMatch(policy, /unsafe-inline/);
+    const recordId = response.headers.get('x-loom-record-id');
+    assert.ok(recordId);
+    const record = await latestRecord(base);
+    assert.ok(record);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('upstream redirects become a failed record instead of navigating the Loom page', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-proxy-redirect-'));
+  const upstream = createServer((_req, res) => {
+    res.writeHead(302, { location: 'https://example.invalid/elsewhere' });
+    res.end();
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [] }), redirect: 'manual' },
+    );
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get('location'), null);
+    assert.match(await response.text(), /redirected with HTTP 302/i);
+    const record = await latestRecord(base, 'error');
+    assert.equal(record.status, 502);
+    assert.match(record.error ?? '', /redirected with HTTP 302/i);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unknown upstream media never becomes a document under the Loom origin', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-proxy-document-'));
+  const upstream = createServer(async (req, res) => {
+    for await (const _part of req);
+    res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'page=1' });
+    setTimeout(() => res.end('<script>fetch("/api/status").then((r) => r.text())</script>'), 30);
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  try {
+    const response = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${upstreamUrl}/v1`)}/chat/completions`,
+      { method: 'POST', body: JSON.stringify({ messages: [] }) },
+    );
+    // Streaming rules out re-encoding the body, so the bytes pass through as inert text instead.
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.match(await response.text(), /<script>/);
+    assert.equal(response.headers.get('set-cookie'), null);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('preserves upstream errors and marks interrupted responses as incomplete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-interrupted-'));
   let fail = true;
