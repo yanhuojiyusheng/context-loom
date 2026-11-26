@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -42,6 +42,66 @@ test('a brief external write lock does not lose a queued record', async () => {
       /* already committed */
     }
     other.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the auxiliary home worker resolves a viewed Pi history title', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-home-history-title-'));
+  const path = join(dir, 'session.jsonl');
+  const database = join(dir, 'loom.sqlite');
+  let store = new AsyncStorage(database);
+  try {
+    const title = '这条历史会话有真实标题';
+    await writeFile(
+      path,
+      [
+        { type: 'session', id: 'history' },
+        { type: 'message', message: { role: 'user', content: title } },
+      ]
+        .map((entry) => `${JSON.stringify(entry)}\n`)
+        .join(''),
+    );
+    await store.putPiSource({
+      id: 'source',
+      sessionId: 'history',
+      path,
+      root: dir,
+      identity: 'history',
+      status: 'active',
+    });
+    await store.create({
+      id: 'named-request',
+      sessionId: 'named',
+      createdAt: '2026-01-01T00:00:00Z',
+      request: {},
+      summary: { firstUser: '已有标题' },
+    });
+    await store.refreshHomeCache(2);
+    await store.close();
+    const legacy = new DatabaseSync(database);
+    try {
+      legacy.exec(`DROP INDEX home_dirty_title_order;
+        ALTER TABLE home_cache_dirty DROP COLUMN resolve_title;
+        UPDATE home_cache_state SET version=replace(version,'home-index-v2','home-index-v1');`);
+    } finally {
+      legacy.close();
+    }
+    store = new AsyncStorage(database);
+    await store.waitUntilReady();
+    assert.deepEqual(await store.refreshHomeCache(2), { updated: 2, pending: 0 });
+    const before = await store.homeSummaryPage(1, 1);
+    assert.equal(before.rows[0]?.sessionId, 'history');
+    assert.equal(before.rows[0]?.firstUser, null);
+    assert.equal(before.rows[0]?.titleNeedsContext, true);
+    // Wait for the preceding title request on the primary worker's background queue.
+    await store.setPiSyncState({ phase: 'idle', completed: 1, failed: 0, error: null });
+    assert.deepEqual(await store.refreshHomeCache(1), { updated: 1, pending: 0 });
+    const after = await store.homeSummaryPage(1, 1);
+    assert.equal(after.rows[0]?.firstUser, title);
+    assert.equal(after.rows[0]?.titleResolved, true);
+  } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }

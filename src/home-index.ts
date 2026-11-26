@@ -39,7 +39,9 @@ export function createHomeSchema(db: DatabaseSync): void {
     id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS home_session_versions (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-  CREATE TABLE IF NOT EXISTS home_cache_dirty (session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS home_cache_dirty (
+    session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, resolve_title INTEGER NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS home_session_rows (
     key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
     updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
@@ -47,6 +49,16 @@ export function createHomeSchema(db: DatabaseSync): void {
   );
   CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
   CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id);`);
+  if (
+    !db
+      .prepare('PRAGMA table_info(home_cache_dirty)')
+      .all()
+      .some((column) => column.name === 'resolve_title')
+  )
+    db.exec('ALTER TABLE home_cache_dirty ADD COLUMN resolve_title INTEGER NOT NULL DEFAULT 0');
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS home_dirty_title_order ON home_cache_dirty(resolve_title DESC);`,
+  );
   for (const [sort, column] of Object.entries(fields)) {
     for (const direction of ['asc', 'desc'])
       db.exec(`CREATE INDEX IF NOT EXISTS home_rank_${sort}_${direction}
@@ -93,10 +105,14 @@ export function createHomeSchema(db: DatabaseSync): void {
 /** One row per ranked session; writes mark a key, and background work replaces just that key. */
 export class HomeIndex {
   private readonly db: DatabaseSync;
-  private readonly load: (session: string) => HomeSessionRow[];
+  private readonly load: (session: string, resolveTitle: boolean) => HomeSessionRow[];
   private sweep: { after: number; through: number } | undefined;
 
-  constructor(db: DatabaseSync, load: (session: string) => HomeSessionRow[], initialize = true) {
+  constructor(
+    db: DatabaseSync,
+    load: (session: string, resolveTitle: boolean) => HomeSessionRow[],
+    initialize = true,
+  ) {
     this.db = db;
     this.load = load;
     if (!initialize) return;
@@ -131,37 +147,39 @@ export class HomeIndex {
     );
   }
 
-  refresh(limit = 4, preferred: readonly string[] = []): { updated: number; pending: number } {
+  requestTitles(sessions: string[]): void {
+    if (!sessions.length) return;
+    const pending = Number(
+      this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty WHERE resolve_title=1').get()?.n,
+    );
+    const mark = this.db.prepare(`INSERT INTO home_cache_dirty(session_id,revision,resolve_title)
+      VALUES(?,1,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,resolve_title=1
+      WHERE resolve_title=0`);
+    let available = 20 - pending;
+    for (const session of sessions) {
+      if (available <= 0) break;
+      if (mark.run(session).changes) available--;
+    }
+  }
+
+  refresh(limit = 4): { updated: number; pending: number } {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error('Invalid home refresh limit');
     const through = Number(
       this.db.prepare('SELECT MAX(rowid) AS last FROM home_cache_dirty').get()?.last ?? 0,
     );
-    const selectDirty = this.db.prepare(
-      'SELECT rowid,session_id,revision FROM home_cache_dirty WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?',
-    );
-    let dirty = this.sweep ? selectDirty.all(this.sweep.after, this.sweep.through, limit) : [];
+    let dirty = this.sweep
+      ? this.db
+          .prepare(`SELECT rowid,session_id,revision,resolve_title FROM home_cache_dirty
+          WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`)
+          .all(this.sweep.after, this.sweep.through, limit)
+      : [];
     if (!dirty.length) {
       this.sweep = undefined;
-      dirty = selectDirty.all(0, through, limit + Math.min(preferred.length, 20));
-    }
-    if (!this.sweep && preferred.length) {
-      const select = this.db.prepare(
-        'SELECT rowid,session_id,revision FROM home_cache_dirty WHERE session_id=?',
-      );
-      const selected: typeof dirty = [];
-      const seen = new Set<string>();
-      for (const session of preferred.slice(0, 20)) {
-        const row = select.get(session);
-        if (row && !seen.has(session)) {
-          selected.push(row);
-          seen.add(session);
-        }
-      }
-      dirty = [...selected, ...dirty.filter((row) => !seen.has(String(row.session_id)))].slice(
-        0,
-        limit,
-      );
+      dirty = this.db
+        .prepare(`SELECT rowid,session_id,revision,resolve_title FROM home_cache_dirty
+        ORDER BY resolve_title DESC,rowid LIMIT ?`)
+        .all(limit);
     }
     const insert = this.db.prepare(`INSERT INTO home_session_rows
       (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
@@ -171,7 +189,7 @@ export class HomeIndex {
       for (const item of dirty) {
         attempted = Number(item.rowid);
         const session = String(item.session_id);
-        const rows = this.load(session);
+        const rows = this.load(session, item.resolve_title === 1);
         this.db.exec('SAVEPOINT home_refresh');
         try {
           this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);

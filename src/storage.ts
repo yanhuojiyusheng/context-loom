@@ -305,7 +305,6 @@ export class Storage {
   private homeIndex: HomeIndex | undefined;
   private readonly readOnly: boolean;
   private readonly homeWorker: boolean;
-  private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
   private writingBatch = false;
   private piHistoryBackfill: PiHistoryBackfill | undefined;
@@ -1694,26 +1693,18 @@ export class Storage {
   private home(): HomeIndex {
     this.homeIndex ??= new HomeIndex(
       this.db,
-      (session) => this.buildHomeRows(session),
+      (session, resolveTitle) => this.buildHomeRows(session, resolveTitle),
       !this.readOnly && !this.homeWorker,
     );
     return this.homeIndex;
   }
 
   refreshHomeCache(limit = 4) {
-    return this.home().refresh(limit, [...this.requestedHomeTitles]);
+    return this.home().refresh(limit);
   }
 
   requestHomeTitles(sessions: string[]): void {
-    this.home();
-    for (const session of sessions) {
-      if (this.requestedHomeTitles.size >= 20) break;
-      this.requestedHomeTitles.add(session);
-      this.db
-        .prepare(`INSERT INTO home_cache_dirty(session_id,revision)
-        VALUES(?,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1`)
-        .run(session);
-    }
+    this.home().requestTitles(sessions);
   }
 
   homeSummaryPage(
@@ -1765,7 +1756,7 @@ export class Storage {
     };
   }
 
-  private buildHomeRows(session: string): HomeSessionRow[] {
+  private buildHomeRows(session: string, resolveTitle: boolean): HomeSessionRow[] {
     // On the auxiliary connection, read costs for the index and let the overview persist them.
     const records = this.list([session], !this.homeWorker);
     const ids = this.db
@@ -1781,7 +1772,6 @@ export class Storage {
       this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
     )
       return [];
-    const resolveTitle = this.requestedHomeTitles.delete(session);
     const make = (
       items: typeof records,
       source: (typeof sources)[number] | undefined,
