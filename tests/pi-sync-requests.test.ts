@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiSync } from '../src/pi-sync.ts';
@@ -80,6 +81,44 @@ test('default Pi sync stores canonical requests only, including missing calls in
     assert.equal((await storage.list()).length, 2);
     assert.equal((await storage.getPiSyncState())?.failed, 0);
   } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pi sync retries the same import batch after a temporary SQLite write lock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-import-lock-'));
+  const database = join(dir, 'loom.sqlite');
+  const storage = new AsyncStorage(database);
+  const sync = new PiSync(storage, { roots: [dir] });
+  await storage.waitUntilReady();
+  const blocker = new DatabaseSync(database);
+  const original = storage.importPiRequests.bind(storage);
+  let attempts = 0;
+  let firstError: unknown;
+  try {
+    await writeFile(join(dir, 'session.jsonl'), jsonl());
+    storage.importPiRequests = async (inputs) => {
+      if (++attempts !== 1) return original(inputs);
+      blocker.exec('BEGIN IMMEDIATE');
+      try {
+        return await original(inputs);
+      } catch (error) {
+        firstError = error;
+        throw error;
+      } finally {
+        // Release only after the original worker has returned a real SQLite lock error.
+        blocker.exec('ROLLBACK');
+      }
+    };
+    await sync.scan();
+    assert.match(String(firstError), /database is locked/);
+    assert.equal(attempts, 2);
+    assert.equal((await storage.getPiSyncState())?.phase, 'idle');
+    assert.equal((await storage.list()).length, 2);
+  } finally {
+    blocker.close();
     await sync.stop();
     await storage.close();
     await rm(dir, { recursive: true, force: true });

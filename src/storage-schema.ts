@@ -74,6 +74,8 @@ export function createStorageSchema(db: DatabaseSync): void {
   CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS records_captured_session ON records(session_id, branch_id, created_at)
     WHERE COALESCE(json_extract(summary,'$.source'),'')<>'pi-history';
+  CREATE INDEX IF NOT EXISTS records_captured_reply ON records(session_id, json_extract(summary,'$.responseId'), branch_id)
+    WHERE COALESCE(json_extract(summary,'$.source'),'')<>'pi-history';
   CREATE INDEX IF NOT EXISTS records_request ON records(request);
   CREATE INDEX IF NOT EXISTS records_forwarded ON records(forwarded_request);
   CREATE INDEX IF NOT EXISTS records_response ON records(response);

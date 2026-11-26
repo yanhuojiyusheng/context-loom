@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   isMainThread,
   MessageChannel,
@@ -22,6 +23,7 @@ import {
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { ImportJob } from './pi-request-import.ts';
 import type { PiEntry, PiSyncState } from './storage.ts';
+import { isTransientStorageError } from './storage-errors.ts';
 
 type Snapshot = {
   sessionId: string;
@@ -656,6 +658,20 @@ export class PiSync {
     }, this.options.intervalMs ?? defaultSyncInterval);
     this.timer.unref();
   }
+  async status(): Promise<PiSyncState | undefined> {
+    const saved = await this.storage.getPiSyncState();
+    if (!saved || this.running || (saved.phase !== 'scanning' && saved.phase !== 'importing'))
+      return saved;
+    return {
+      ...saved,
+      phase: 'failed',
+      error: saved.error ?? 'Previous history sync was interrupted; please retry',
+      failures: (saved.failures ?? []).map((failure) =>
+        failure.status === 'retrying' ? { ...failure, status: 'pending' } : failure,
+      ),
+    };
+  }
+
   scan(mode: 'all' | 'failed' = 'all', target?: { root: string; path?: string }): Promise<void> {
     if (this.running) {
       if (!this.activeOnly && !target) return this.running;
@@ -738,11 +754,25 @@ export class PiSync {
       return false;
     }
   }
+  private async retryStorageWrite<T>(write: () => Promise<T>): Promise<T> {
+    const pauses = [100, 250, 500];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await write();
+      } catch (error) {
+        const pause = pauses[attempt];
+        if (this.stopped || pause === undefined || !isTransientStorageError(error)) throw error;
+        await delay(pause, undefined, { signal: this.controller.signal });
+      }
+    }
+  }
+
   private async savePiRequests(inputs: readonly PiRequestImport[]): Promise<unknown> {
-    if (this.storage.importPiRequests) return this.storage.importPiRequests(inputs);
-    if (!this.storage.importPiRequest)
-      throw new Error('Storage does not support Pi request imports');
-    for (const input of inputs) await this.storage.importPiRequest(input);
+    const saveBatch = this.storage.importPiRequests?.bind(this.storage);
+    if (saveBatch) return this.retryStorageWrite(() => saveBatch(inputs));
+    const save = this.storage.importPiRequest?.bind(this.storage);
+    if (!save) throw new Error('Storage does not support Pi request imports');
+    for (const input of inputs) await this.retryStorageWrite(() => save(input));
   }
 
   private async promoteStoredHistory(
@@ -885,7 +915,7 @@ export class PiSync {
       if (priorityTargets) return;
       const now = performance.now();
       if (!force && lastPhase === state.phase && now < nextProgressAt) return;
-      await this.storage.setPiSyncState({ ...state });
+      await this.retryStorageWrite(() => this.storage.setPiSyncState({ ...state }));
       lastPhase = state.phase;
       nextProgressAt = now + 1000;
     };

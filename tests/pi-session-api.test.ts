@@ -1406,6 +1406,39 @@ test('sync status, manual sync and failed retry reject invalid modes', async () 
   });
 });
 
+test('an interrupted import leaves its source available for retry after service startup', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const root = join(dir, 'agent', 'sessions');
+    const path = join(root, 'interrupted.jsonl');
+    await writeFile(
+      path,
+      `${JSON.stringify({ type: 'session', id: 'interrupted', version: 3 })}\n`,
+    );
+    await storage.setPiSyncState({
+      phase: 'importing',
+      completed: 1,
+      failed: 1,
+      error: 'One or more sources could not be synced',
+      failures: [{ root, path, status: 'retrying', error: 'database is locked' }],
+    });
+    const stopped = await json(base, '/api/pi/sync');
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.body.phase, 'failed');
+    assert.equal(stopped.body.failures[0].status, 'pending');
+    assert.equal(stopped.body.failures[0].error, 'database is locked');
+    assert.equal(
+      (await json(base, '/api/pi/sync', post({ mode: 'failed', root, path }))).status,
+      202,
+    );
+    for (let i = 0; i < 500; i++) {
+      if ((await storage.getPiSyncState())?.phase === 'idle') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal((await storage.getPiSyncState())?.phase, 'idle');
+    assert.equal((await json(base, '/api/pi/sync')).body.failed, 0);
+  });
+});
+
 test('sync retry accepts only a recorded source and leaves unrelated failures pending', async () => {
   await fixture(async ({ base, storage, dir }) => {
     const root = join(dir, 'agent', 'sessions');

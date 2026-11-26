@@ -918,31 +918,28 @@ export class Storage {
       .get(input.sourceId);
     if (source?.session_id !== input.sessionId)
       throw new Error('Pi request source identity mismatch');
-    const captured = this.db
-      .prepare(`SELECT response,json_extract(summary,'$.responseId') AS reply_id FROM records WHERE session_id=?
-        AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history' AND (
-          (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
-            (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL) AND branch_id IS ?
-            AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
-      .all(
-        input.sessionId,
-        input.response.responseId,
-        input.response.responseId,
-        input.response.responseId,
-        input.branchId,
-        input.createdAt,
-      );
+    const responseId = input.response.responseId;
+    // Keep the exact ID lookup separate so SQLite can seek into the reply index instead of
+    // scanning every capture in this session for each reconstructed request.
     if (
-      captured.some((row) =>
-        this.matchesPiReply(
-          row,
-          input.response.responseId,
-          input.response,
-          object(input.summary.piHistory).captureFallback !== false,
-        ),
-      )
+      responseId !== null &&
+      this.db
+        .prepare(`SELECT 1 FROM records WHERE session_id=?
+          AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
+          AND json_extract(summary,'$.responseId')=? LIMIT 1`)
+        .get(input.sessionId, responseId)
     )
-      return 'captured' as const;
+      return 'captured';
+    if (object(input.summary.piHistory).captureFallback !== false) {
+      const candidates = this.db
+        .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
+          AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
+          ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
+          AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
+        .all(input.sessionId, input.branchId, input.createdAt);
+      if (candidates.some((row) => this.matchesPiReply(row, null, input.response)))
+        return 'captured';
+    }
     if (this.requestDeleted(input.id)) return 'unchanged';
     const existing = this.db
       .prepare(

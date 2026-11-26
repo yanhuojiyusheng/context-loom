@@ -954,7 +954,7 @@ export function createLoomServer({
           json(
             res,
             200,
-            (await storage.getPiSyncState()) ?? {
+            (await sync.status()) ?? {
               phase: 'idle',
               completed: 0,
               failed: 0,
