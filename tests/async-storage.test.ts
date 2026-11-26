@@ -390,12 +390,38 @@ test('an expired worker job is never dispatched even if the database unlocks bef
   }
 });
 
+test('a cold home index worker can inspect an initialized database during a write transaction', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-open-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  await store.waitUntilReady();
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const result = await runRead(
+      new AbortController().signal,
+      () => store.refreshHomeCache(1),
+      2000,
+    );
+    assert.deepEqual(result, { updated: 0, pending: 0 });
+  } finally {
+    writer.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a background home refresh never holds the writer past its deadline', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-deadline-'));
   const path = join(dir, 'loom.sqlite');
   const store = new AsyncStorage(path);
   await store.waitUntilReady();
-  await store.create({ id: 'live', createdAt: 'now', request: { messages: [] } });
+  await store.create({
+    id: 'live',
+    sessionId: 'test',
+    createdAt: 'now',
+    request: { messages: [] },
+  });
   // 记录主连接真正派发了哪些作业：首页重建若占着这条唯一的连接，后续写入就排不上。
   const dispatched: string[] = [];
   const worker = (store as unknown as { worker: { postMessage: (message: unknown) => void } })

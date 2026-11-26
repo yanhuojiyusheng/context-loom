@@ -14,6 +14,7 @@ import type { EncodeOptions } from '../src/json-encode.ts';
 import { PiPayloadStore } from '../src/pi-payload.ts';
 import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
 import { createLoomServer } from '../src/server.ts';
+import { isTransientStorageError } from '../src/storage-errors.ts';
 
 async function fixture(
   run: (storage: AsyncStorage, base: string, shutdown: () => Promise<void>) => Promise<void>,
@@ -79,9 +80,11 @@ for (const rollback of ['ABORT', 'ROLLBACK'] as const) {
           message: 'poisoned home row',
           code: 'ERR_SQLITE_ERROR',
         });
+        const queuedRefresh = refresh();
+        await nextTurn();
         const worker = homeWorker();
+        const [, queued] = await Promise.all([failure, queuedRefresh]);
         assert.ok(worker);
-        const [, queued] = await Promise.all([failure, refresh()]);
         assert.deepEqual(queued, { updated: 1, pending: 1 });
         assert.equal(homeWorker(), worker);
         await add(storage, 'later', 2);
@@ -119,6 +122,85 @@ for (const rollback of ['ABORT', 'ROLLBACK'] as const) {
     });
   });
 }
+
+test('a session that changes during indexing lets the next dirty session refresh', async () => {
+  await fixture(async (storage, base) => {
+    await add(storage, 'hot', 0);
+    await add(storage, 'quiet', 1);
+    const { dataDir } = (await (await fetch(`${base}/api/status`)).json()) as { dataDir: string };
+    using db = new DatabaseSync(join(dataDir, 'loom.sqlite'));
+    // Force every indexed copy of the busy session to leave another revision pending.
+    db.exec(`CREATE TRIGGER change_hot_home AFTER INSERT ON home_session_rows
+      WHEN NEW.session_id = 'hot' BEGIN
+        UPDATE home_cache_dirty SET revision=revision+1 WHERE session_id='hot';
+      END;`);
+    assert.deepEqual(await storage.refreshHomeCache(1), { updated: 1, pending: 2 });
+    assert.deepEqual(await storage.refreshHomeCache(1), { updated: 1, pending: 1 });
+    assert.deepEqual(
+      db
+        .prepare('SELECT session_id FROM home_cache_dirty')
+        .all()
+        .map((row) => row.session_id),
+      ['hot'],
+    );
+    db.exec('DROP TRIGGER change_hot_home');
+    assert.deepEqual(await storage.refreshHomeCache(1), { updated: 1, pending: 0 });
+  });
+});
+
+test('a busy home index retries after the write lock clears without reporting a failure', async () => {
+  await fixture(async (storage, base) => {
+    await storage.refreshHomeCache(1);
+    await add(storage, 'busy-home', 1);
+    const status = () => fetch(`${base}/api/status`).then((response) => response.json());
+    const writer = new DatabaseSync(join((await status()).dataDir, 'loom.sqlite'));
+    const contended = Promise.withResolvers<void>();
+    const refresh = storage.refreshHomeCache.bind(storage);
+    storage.refreshHomeCache = async (limit) => {
+      try {
+        return await refresh(limit);
+      } catch (error) {
+        if (isTransientStorageError(error)) contended.resolve();
+        throw error;
+      }
+    };
+    const page = async () => {
+      const response = await fetch(`${base}/api/home/sessions?format=summary`);
+      assert.equal(response.status, 200);
+      return (await response.json()) as { pending: number; rows: { sessionId: string }[] };
+    };
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      assert.equal((await page()).pending, 1);
+      await Promise.race([
+        contended.promise,
+        delay(5000, undefined, { ref: false }).then(() =>
+          assert.fail('write lock was not observed'),
+        ),
+      ]);
+      assert.equal((await page()).pending, 1);
+      writer.exec('ROLLBACK');
+      const deadline = performance.now() + 5000;
+      for (;;) {
+        const current = await page();
+        if (current.pending === 0) {
+          assert.deepEqual(
+            current.rows.map((row) => row.sessionId),
+            ['busy-home'],
+          );
+          break;
+        }
+        assert.ok(performance.now() < deadline, 'home index did not catch up');
+        await delay(20);
+      }
+      assert(
+        !(await status()).warnings.some((warning: string) => warning.includes('首页索引更新失败')),
+      );
+    } finally {
+      writer.close();
+    }
+  });
+});
 
 test('a synchronous read cannot return success after its deadline', async () => {
   const lock = new Int32Array(new SharedArrayBuffer(4));
@@ -680,6 +762,54 @@ test('compact home pages return ranked session rows without fetching every reque
     assert.ok(page.generatedAt);
     assert.ok(JSON.stringify(page).length < 10000);
   });
+});
+
+test('home overview publishes a snapshot while live request writes keep the queue full', async () => {
+  await fixture(
+    async (storage, base) => {
+      for (let n = 0; n < 12; n++) await add(storage, `overview-${n}`, n);
+      const old = await storage.listSessionCostTotals();
+      assert.equal(old.length, 12);
+      await add(storage, 'overview-new', 12);
+      let writing = true;
+      let written = 0;
+      const stopWrites = AbortSignal.timeout(4000);
+      // Keep several real create/complete operations queued at all times until the snapshot arrives.
+      const writes = Promise.all(
+        Array.from({ length: 12 }, async () => {
+          while (writing && !stopWrites.aborted) {
+            await add(storage, 'concurrent', 13);
+            written++;
+          }
+        }),
+      );
+      const overview = () => fetch(`${base}/api/home/overview`).then((response) => response.json());
+      try {
+        let snapshot = await overview();
+        while (
+          snapshot.generatedAt &&
+          snapshot.totals.length < 14 &&
+          !snapshot.error &&
+          !stopWrites.aborted
+        ) {
+          await delay(20);
+          snapshot = await overview();
+        }
+        assert.equal(snapshot.error, null);
+        assert.equal(
+          snapshot.totals.length,
+          14,
+          'the latest snapshot must include both new sessions',
+        );
+        assert.ok(written > 12, 'live writes must continue during the calculation');
+        assert.equal(stopWrites.aborted, false, 'the refresh waited for the writer to stop');
+      } finally {
+        writing = false;
+        await writes;
+      }
+    },
+    { readTimeoutMs: 2000 },
+  );
 });
 
 test('home overview returns the persisted snapshot while a refresh is blocked', async () => {

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
+import { isTransientStorageError } from './storage-errors.ts';
 
 /** Rebuildable metadata only. No request, response, or Pi-history body is stored here. */
 export interface HomeSessionRow {
@@ -185,10 +186,15 @@ export class HomeIndex {
               JSON.stringify(row),
               new Date().toISOString(),
             );
-          // Cost backfill can dirty this session during load. Keep that newer work for the next pass.
-          this.db
+          const cleared = this.db
             .prepare('DELETE FROM home_cache_dirty WHERE session_id=? AND revision=?')
             .run(session, Number(item.revision));
+          // Keep a newer revision pending at the end of the queue so other sessions get a turn.
+          if (cleared.changes === 0)
+            this.db
+              .prepare(`UPDATE home_cache_dirty
+                SET rowid=(SELECT MAX(rowid)+1 FROM home_cache_dirty) WHERE session_id=?`)
+              .run(session);
           this.db.exec('RELEASE home_refresh');
         } catch (error) {
           // SQLite may already have rolled back the whole transaction, including this savepoint.
@@ -197,8 +203,10 @@ export class HomeIndex {
         }
       }
     } catch (error) {
-      // Bound the sweep so new dirty sessions cannot indefinitely postpone retrying the failed row.
-      this.sweep = { after: attempted, through: this.sweep?.through ?? through };
+      // A database-wide lock is not evidence of a broken session. Resume the current sweep
+      // after the lock clears, skipping rows only when their refresh genuinely failed.
+      if (!isTransientStorageError(error))
+        this.sweep = { after: attempted, through: this.sweep?.through ?? through };
       throw error;
     }
     if (this.sweep) this.sweep.after = attempted;

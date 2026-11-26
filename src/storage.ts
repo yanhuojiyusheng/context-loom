@@ -280,6 +280,7 @@ export class Storage {
   private lastCheckpoint: CheckpointState = { busy: false, log: -1, checkpointed: -1 };
   private homeIndex: HomeIndex | undefined;
   private readonly readOnly: boolean;
+  private readonly homeWorker: boolean;
   private readonly requestedHomeTitles = new Set<string>();
   private overviewRevision = 0;
   private writingBatch = false;
@@ -309,8 +310,9 @@ export class Storage {
     { generation: unknown; offset: unknown; records: { id: string; contentHash: string }[] }
   >();
 
-  constructor(path: string, options: { readOnly?: boolean } = {}) {
+  constructor(path: string, options: { readOnly?: boolean; home?: boolean } = {}) {
     this.readOnly = options.readOnly === true;
+    this.homeWorker = options.home === true;
     if (this.readOnly) {
       assertNoPendingMigration(path);
       this.path = path;
@@ -329,6 +331,7 @@ export class Storage {
     const memory = path === ':memory:';
     if (!memory) assertNoPendingMigration(path);
     const existed = !memory && existsSync(path);
+    if (this.homeWorker && !existed) throw new Error('Home index database is not initialized');
     if (!memory && !existed) {
       try {
         const fd = openSync(path, 'wx', 0o600);
@@ -341,14 +344,22 @@ export class Storage {
     this.path = path;
     try {
       this.db.exec('PRAGMA foreign_keys = ON');
-      this.db.exec(`PRAGMA busy_timeout = ${initBusyTimeoutMs}`);
+      this.db.exec(`PRAGMA busy_timeout = ${this.homeWorker ? 250 : initBusyTimeoutMs}`);
       // 旧库必须在任何持久改动（journal_mode、建表、备份）之前就拒绝：打开失败不能顺手把
       // 用户的库改成 WAL，否则迁移前的原库已经不是打开前的样子。
-      this.schemaVersion();
-      // 新建库建全表；当前版本的库靠同一段幂等语句补上缺失的索引。
-      this.transaction(() => createStorageSchema(this.db));
+      const version = this.schemaVersion();
+      if (this.homeWorker && version === 0)
+        throw new Error('Home index database is not initialized');
+      // Only the primary connection creates the schema and repairs missing indexes.
+      if (!this.homeWorker) this.transaction(() => createStorageSchema(this.db));
       this.content = new ContentStore(this.db);
       this.snapshots = new SnapshotStore(this.db, this.content);
+      if (this.homeWorker) {
+        // The primary worker has already installed the schema, seeded the index and enabled WAL.
+        this.db.exec('PRAGMA synchronous = FULL');
+        this.verifyJournaling();
+        return;
+      }
       // WAL lets a commit proceed while another connection reads; FULL keeps the durability
       // promise of the old rollback journal. In-memory databases report `memory` and are left
       // alone. The returned mode is verified instead of assumed.
@@ -1661,7 +1672,7 @@ export class Storage {
     this.homeIndex ??= new HomeIndex(
       this.db,
       (session) => this.buildHomeRows(session),
-      !this.readOnly,
+      !this.readOnly && !this.homeWorker,
     );
     return this.homeIndex;
   }
@@ -1722,7 +1733,8 @@ export class Storage {
   }
 
   private buildHomeRows(session: string): HomeSessionRow[] {
-    const records = this.list([session], true);
+    // On the auxiliary connection, read costs for the index and let the overview persist them.
+    const records = this.list([session], !this.homeWorker);
     const ids = this.db
       .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status<>'cleaned'")
       .all(session)

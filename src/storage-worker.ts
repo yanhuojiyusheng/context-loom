@@ -13,7 +13,7 @@ const options =
 let storage: Storage;
 try {
   if (!options.readOnly) mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-  storage = new Storage(options.path, { readOnly: options.readOnly });
+  storage = new Storage(options.path, { readOnly: options.readOnly, home: options.home === true });
   if (!options.readOnly && !options.home) {
     storage.recover();
     storage.homeSummaryPage(0, 1);

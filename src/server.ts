@@ -63,6 +63,7 @@ import {
   isPiEntryBodyMissingError,
   isPiRevisionMismatch,
   isSessionCostHistoryChanged,
+  isTransientStorageError,
   PiRevisionMismatchError,
 } from './storage-errors.ts';
 import { WriteQueue, type WriteQueueOptions, type WriteResult } from './write-queue.ts';
@@ -291,6 +292,7 @@ export function createLoomServer({
   let homeStopped = false;
   let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
   let homeCachePending: Promise<void> | undefined;
+  let homeCacheRetryMs = 0;
   let overviewTimer: ReturnType<typeof setTimeout> | undefined;
   let overviewNextAt = 0;
   let overviewRetryMs = 1000;
@@ -309,8 +311,7 @@ export function createLoomServer({
     return overviewSnapshot;
   };
   const warmHomeCache = () => {
-    if (homeStopped || homeCachePending) return;
-    if (homeCacheTimer) clearTimeout(homeCacheTimer);
+    if (homeStopped || homeCachePending || homeCacheTimer) return;
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
@@ -321,13 +322,25 @@ export function createLoomServer({
           overviewSnapshot = { ...overviewSnapshot, stale: true };
         if (!refreshed.pending) break;
       }
+      homeCacheRetryMs = 0;
     })
       .catch((error) => {
-        if (!homeStopped) warnError('首页索引更新失败', error);
+        if (homeStopped) return;
+        if (isTransientStorageError(error)) {
+          homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
+        } else {
+          homeCacheRetryMs = 0;
+          warnError('首页索引更新失败', error);
+        }
       })
       .finally(() => {
         homeCachePending = undefined;
-        if (!homeStopped) homeCacheTimer = setTimeout(warmHomeCache, 250).unref();
+        if (!homeStopped) {
+          homeCacheTimer = setTimeout(() => {
+            homeCacheTimer = undefined;
+            warmHomeCache();
+          }, homeCacheRetryMs || 250).unref();
+        }
       });
   };
   const scheduleHomeOverview = (delay: number) => {

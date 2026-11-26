@@ -22,7 +22,7 @@ import {
   storageError,
 } from './storage-errors.ts';
 
-export type StoragePriority = 'live' | 'payload' | 'interactive' | 'background';
+export type StoragePriority = 'live' | 'payload' | 'interactive' | 'background' | 'overview';
 type Job = {
   id: number;
   method: string;
@@ -60,6 +60,8 @@ export class AsyncStorage {
   private recordTurns = 0;
   private readonly interactive: Job[] = [];
   private readonly background: Job[] = [];
+  private readonly overview: Job[] = [];
+  private overviewWaitTurns = 0;
   private readonly pending = new Map<
     number,
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -88,6 +90,7 @@ export class AsyncStorage {
       this.payload.length = 0;
       this.interactive.length = 0;
       this.background.length = 0;
+      this.overview.length = 0;
       this.inFlight = undefined;
     };
     this.fail = fail;
@@ -133,9 +136,18 @@ export class AsyncStorage {
     const payloadTurn = this.recordTurns >= 2;
     const writes = payloadTurn ? this.payload : this.live;
     const otherWrites = payloadTurn ? this.live : this.payload;
+    // Allow one overview slice after eight other jobs even when live writes never drain.
     const job =
-      writes.shift() ?? otherWrites.shift() ?? this.interactive.shift() ?? this.background.shift();
+      (this.overviewWaitTurns >= 8 ? this.overview.shift() : undefined) ??
+      writes.shift() ??
+      otherWrites.shift() ??
+      this.interactive.shift() ??
+      (this.background[0]?.method === 'close' ? this.overview.shift() : undefined) ??
+      this.background.shift() ??
+      this.overview.shift();
     if (!job) return;
+    this.overviewWaitTurns = this.overview.length ? this.overviewWaitTurns + 1 : 0;
+    if (job.priority === 'overview') this.overviewWaitTurns = 0;
     this.inFlight = job.id;
     try {
       // 预算按派发时的剩余量追加为最后一个参数：排队越久，SQLite 锁等待越短，不会把
@@ -371,6 +383,8 @@ export class AsyncStorage {
     limit: number,
     signal?: AbortSignal,
   ): Promise<ReturnType<Storage['refreshHomeCache']>> {
+    const initialized = this.waitUntilReady();
+    await (signal ? waitForRead(initialized, signal) : initialized);
     while (this.homePending) {
       await (signal ? waitForRead(this.homePending, signal) : this.homePending);
     }
@@ -595,7 +609,7 @@ export class AsyncStorage {
       const sources = await this.call<ReturnType<Storage['sessionCostPreparation']>>(
         'sessionCostPreparation',
         [],
-        'background',
+        'overview',
         undefined,
         signal,
       );
@@ -606,13 +620,14 @@ export class AsyncStorage {
             !(await this.call<boolean>(
               'prepareSessionCostBatch',
               [token, source.id, source.identity],
-              'background',
+              'overview',
               undefined,
               signal,
             ))
           ) {}
-        } finally {
-          await this.call('cancelCostBatch', [token]);
+        } catch (error) {
+          await this.call('cancelCostBatch', [token], 'overview').catch(() => {});
+          throw error;
         }
       }
       const token = String(++this.costBatchId);
@@ -621,7 +636,7 @@ export class AsyncStorage {
           const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>(
             'nextTotalsBatch',
             [token],
-            'background',
+            'overview',
             undefined,
             signal,
           );
@@ -629,8 +644,9 @@ export class AsyncStorage {
           if (step.result != null) return step.result;
           break;
         }
-      } finally {
-        await this.call('cancelTotalsBatch', [token]);
+      } catch (error) {
+        await this.call('cancelTotalsBatch', [token], 'overview').catch(() => {});
+        throw error;
       }
     }
     throw new SessionCostHistoryChangedError();
