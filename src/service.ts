@@ -40,8 +40,10 @@ export function configuredDataDir(): string {
 export function serviceOptions() {
   const explicit = process.env.LOOM_URL;
   const port = Number(process.env.LOOM_PORT ?? 18900);
-  if (!explicit && (!Number.isInteger(port) || port < 1 || port > 65535))
-    throw Object.assign(new Error('LOOM_PORT must be 1–65535'), { code: 'LOOM_INVALID_PORT' });
+  // 0 asks the OS for a free port. Only a foreground `serve` may use it: it reports the real
+  // address once bound, and a fixed port would race any other process between probe and bind.
+  if (!explicit && (!Number.isInteger(port) || port < 0 || port > 65535))
+    throw Object.assign(new Error('LOOM_PORT must be 0–65535'), { code: 'LOOM_INVALID_PORT' });
   return {
     baseUrl: localAddress(explicit ?? `http://127.0.0.1:${port}`).origin,
     dataDir: configuredDataDir(),

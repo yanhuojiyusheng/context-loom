@@ -1239,11 +1239,34 @@ test('every CLI entrypoint reports an unstartable configuration or foreign liste
       assert.equal(lines.length, 1, `${scenario.name}: ${JSON.stringify(lines)}`);
       const [event] = lines;
       assert.equal(event?.event, 'startup_failed', scenario.name);
-      assert.equal(event?.reason, scenario.reason, scenario.name);
+      assert.equal(event?.reason, scenario.reason, `${scenario.name}: ${JSON.stringify(event)}`);
       assert.equal(event?.stage, scenario.stage, scenario.name);
       assert.equal((event?.error as { code?: string } | undefined)?.code, scenario.code);
       assert.equal(typeof event?.directoryKey, 'string', scenario.name);
       assert.match(shortLine(event as Record<string, unknown>, 1), /Loom 未启动/u, scenario.name);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Port 0 is only for the foreground command: `start` must know the address before spawning.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-startup-port-zero-'));
+    const dataDir = join(dir, 'data');
+    try {
+      const result = await runWithHome(0, dataDir, dir, 'start', {
+        LOOM_PORT: '0',
+        LOOM_URL: '',
+        HOME: dir,
+        USERPROFILE: dir,
+      });
+      assert.notEqual(result.code, 0, result.output);
+      const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+      assert.equal(lines.length, 1, JSON.stringify(lines));
+      assert.equal(lines[0]?.reason, 'invalid_port');
+      assert.equal(lines[0]?.stage, 'configuration');
+      assert.equal((lines[0]?.error as { code?: string } | undefined)?.code, 'LOOM_INVALID_PORT');
+      assert.match(shortLine(lines[0] as Record<string, unknown>, 1), /Loom 未启动/u);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

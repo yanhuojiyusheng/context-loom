@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
 import { createLoomServer } from './server.ts';
@@ -98,6 +99,9 @@ export async function listen({
     Object.assign(error as object, { startupStage: 'bind' });
     throw error;
   }
+  // Port 0 asks the OS for a free port; the bound address is what callers must use from here on.
+  const address = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${address.port}`;
   let loom: ReturnType<typeof createLoomServer> | undefined;
   let releaseLock: (() => void) | undefined;
   try {
@@ -126,9 +130,10 @@ export async function listen({
     console.error(error.message);
     process.exitCode = 1;
   });
-  console.log(`Context Loom: ${baseUrl}`);
+  console.log(`Context Loom: ${origin}`);
   console.log(`Records: ${resolve(dataDir)}`);
   return Object.assign(server, {
+    origin,
     beginShutdown: () => {
       closing = true;
       loom.beginShutdown();

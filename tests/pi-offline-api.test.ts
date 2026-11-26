@@ -640,16 +640,6 @@ test('an unreadable archive reports journal_read_failed without a storage failur
   }
 });
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const { port } = address;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 test('a real serve reports a confirmed archive from its periodic scan and cleans it once', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-offline-serve-'));
   const dataDir = join(dir, 'data');
@@ -670,15 +660,12 @@ test('a real serve reports a confirmed archive from its periodic scan and cleans
     content: [{ type: 'text', text: 'serve reply' }],
     usage: { input: 3, output: 1, cacheRead: 0, cacheWrite: 0 },
   });
-  const port = await freePort();
-  const base = `http://127.0.0.1:${port}`;
+  // The service binds its own dynamic port and reports it, so no other fixture can take the port
+  // between a probe and this bind. An inherited LOOM_URL would override LOOM_PORT, so drop it.
+  const env: NodeJS.ProcessEnv = { ...process.env, LOOM_PORT: '0', LOOM_DATA_DIR: dataDir };
+  delete env.LOOM_URL;
   const child = spawn(process.execPath, [CLI, 'serve'], {
-    env: {
-      ...process.env,
-      LOOM_PORT: String(port),
-      LOOM_DATA_DIR: dataDir,
-      LOOM_URL: base,
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -696,16 +683,24 @@ test('a real serve reports a confirmed archive from its periodic scan and cleans
       .filter(Boolean)
       .map((line) => JSON.parse(line) as Record<string, unknown>);
   };
+  let base: string | undefined;
   try {
-    let status: { service?: string; dataDir?: string } | undefined;
+    let status: { service?: string; dataDir?: string; pid?: number } | undefined;
     for (let n = 0; n < 500 && !status; n++) {
-      status = await fetch(`${base}/api/status`)
-        .then((response) => (response.ok ? response.json() : undefined))
-        .catch(() => undefined);
+      base ??= /Context Loom: (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
+      if (base) {
+        status = await fetch(`${base}/api/status`)
+          .then((response) => (response.ok ? response.json() : undefined))
+          .catch(() => undefined);
+      }
       if (!status) await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(status?.service, 'context-loom', `serve did not start: ${output}`);
+    // A port reused by another fixture would answer on another identity: check this instance.
     assert.equal(status?.dataDir, dataDir);
+    assert.equal(status?.pid, child.pid);
+    assert.ok(base);
+    const origin = base;
     // The periodic scan, not an explicit request, must save and report the archive.
     let saves: Record<string, unknown>[] = [];
     for (let n = 0; n < 700; n++) {
@@ -719,7 +714,7 @@ test('a real serve reports a confirmed archive from its periodic scan and cleans
     assert.equal(event?.reason, 'complete');
     assert.equal(event?.piRequestId, saved.id);
     assert.equal(event?.recordId, saved.id, 'the reported record is the stored row');
-    const detail = await fetch(`${base}/api/requests/${event?.recordId}`);
+    const detail = await fetch(`${origin}/api/requests/${event?.recordId}`);
     assert.equal(detail.status, 200);
     assert.equal(((await detail.json()) as { state?: string }).state, 'complete');
     for (let n = 0; n < 200 && (await readdir(pending)).length > 0; n++)

@@ -318,6 +318,18 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
+  // Only the foreground `serve` may ask the OS for a port: `start` must know the address before it
+  // spawns the child, and cannot probe port 0. Checked here so it is reported as a configuration
+  // failure instead of a raw stack.
+  if (command !== 'serve' && !process.env.LOOM_URL && process.env.LOOM_PORT === '0') {
+    const error = Object.assign(
+      new Error('LOOM_PORT=0 requires the foreground `loom serve` command'),
+      { code: 'LOOM_INVALID_PORT' },
+    );
+    await reportStartupConfigurationError(error);
+    throw error;
+  }
+
   // A bad credential-free setting (LOOM_PORT/LOOM_URL) is a startup failure even here, where
   // nothing starts a service: without this the raw stack is the only trace, so `loom logs` --
   // the command that exists to explain startup problems -- would show nothing.

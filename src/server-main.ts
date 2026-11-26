@@ -10,7 +10,11 @@ import {
 } from './service.ts';
 
 const started = performance.now();
+// `LOOM_PORT=0` lets the OS pick a free port, which avoids a probe-then-bind race. Only the
+// foreground command can use it: it prints the bound address, while `loom start` needs the address
+// before it launches the child.
 const options = serviceOptions();
+const port = Number(new URL(options.baseUrl).port || 80);
 const queueOptions = storageQueueOptions();
 let stopping = false;
 let tokenWritten: Promise<void> = Promise.resolve();
@@ -64,15 +68,9 @@ async function reportStartupFailure(error: unknown): Promise<void> {
       // Fall through: a broken channel still gets a local diagnostic.
     }
   }
-  let port: number | undefined;
-  try {
-    port = Number(new URL(options.baseUrl).port || 80);
-  } catch {
-    port = undefined;
-  }
   await writeStartupFailure(
     options.dataDir,
-    { stage, ...(port && Number.isInteger(port) ? { port } : {}) },
+    { stage, ...(Number.isInteger(port) && port > 0 ? { port } : {}) },
     error,
     started,
   );
@@ -87,7 +85,7 @@ try {
     queueOptions,
     shutdownToken,
     onShutdown: () => void stop(),
-    port: Number(new URL(options.baseUrl).port),
+    port,
   });
 } catch (error) {
   await reportStartupFailure(error);
