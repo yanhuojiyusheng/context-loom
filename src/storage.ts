@@ -63,6 +63,8 @@ import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
+/** Sessions read per lazy capture query while computing overview totals. */
+const costCaptureBatch = 32;
 export type HomeSessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
 export type HomeSortDirection = 'asc' | 'desc';
 
@@ -3085,13 +3087,22 @@ export class Storage {
       .all();
   }
 
+  /**
+   * Cloned totals depend on every capture, so any indexed table write invalidates them. The home
+   * index revision is bumped by triggers on those tables and costs one row read, where hashing the
+   * captures needed a full scan under the write lock before the cache could be consulted.
+   */
+  private cloneCostFingerprint(sources: ReturnType<Storage['sessionCostSources']>): string {
+    return createHash('sha256')
+      .update(JSON.stringify([sessionTotalsVersion, sources, this.home().revision()]))
+      .digest('hex');
+  }
+
   sessionCostPreparation() {
     const sources = this.sessionCostSources();
     if (!sources.some((source) => typeof source.parentPath === 'string'))
       return sources.map((source) => ({ id: String(source.id), identity: false }));
-    const fingerprint = createHash('sha256')
-      .update(JSON.stringify([sessionTotalsVersion, sources, this.list(undefined, true)]))
-      .digest('hex');
+    const fingerprint = this.cloneCostFingerprint(sources);
     const cached = this.db
       .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
       .get('clones:global');
@@ -3260,9 +3271,7 @@ export class Storage {
       sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
     );
     if (parents.size) {
-      const fingerprint = createHash('sha256')
-        .update(JSON.stringify([sessionTotalsVersion, sources, this.list(undefined, true)]))
-        .digest('hex');
+      const fingerprint = this.cloneCostFingerprint(sources);
       const cached = this.db
         .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
         .get('clones:global');
@@ -3349,14 +3358,7 @@ export class Storage {
 
   private *sessionCostTotalsSteps(preparedOnly = false): Generator<void, SessionCostTotal[], void> {
     const sources = this.sessionCostSources();
-    const captures = this.list(undefined, true);
-    const grouped = new Map<string, typeof captures>();
-    for (const record of captures) {
-      const id = record.sessionId ?? `request:${record.id}`;
-      const bucket = grouped.get(id) ?? [];
-      bucket.push(record);
-      grouped.set(id, bucket);
-    }
+    type Captures = ReturnType<Storage['list']>;
     const sourcesBySession = new Map<string, typeof sources>();
     for (const source of sources) {
       const session = String(source.sessionId);
@@ -3367,22 +3369,67 @@ export class Storage {
     const scopes: {
       scope: string;
       source: (typeof sources)[number] | undefined;
-      captures: typeof captures;
+      /** Session whose home revision keys this scope's cache; null for request-only captures. */
+      session: string | null;
+      /** Undefined means the captures are loaded only after the scope cache misses. */
+      captures: Captures | undefined;
     }[] = [];
-    for (const [session, records] of grouped) {
-      const matching = sourcesBySession.get(session) ?? [];
-      if (matching.length === 1 && matching[0]?.hidden) continue;
-      scopes.push({
-        scope: `session:${session}`,
-        source: matching.length === 1 ? matching[0] : undefined,
-        captures: records,
-      });
+    const recordSessions = new Set<string>();
+    // Captures without a session have no per-session index to resume from, and current databases
+    // no longer produce them; keep the original materialization only for those legacy rows.
+    const unscoped = this.db
+      .prepare('SELECT 1 AS present FROM records WHERE session_id IS NULL LIMIT 1')
+      .get();
+    if (unscoped) {
+      const captures = this.list(undefined, true);
+      const grouped = new Map<string, Captures>();
+      for (const record of captures) {
+        const id = record.sessionId ?? `request:${record.id}`;
+        const bucket = grouped.get(id) ?? [];
+        bucket.push(record);
+        grouped.set(id, bucket);
+      }
+      for (const [session, records] of grouped) {
+        recordSessions.add(session);
+        const matching = sourcesBySession.get(session) ?? [];
+        if (matching.length === 1 && matching[0]?.hidden) continue;
+        scopes.push({
+          scope: `session:${session}`,
+          source: matching.length === 1 ? matching[0] : undefined,
+          session: null,
+          captures: records,
+        });
+      }
+    } else {
+      // Narrow index-only enumeration: one row per session instead of every capture row, so the
+      // scope list is known before any transaction is opened.
+      const rows = this.db
+        .prepare(`SELECT session_id AS session, MAX(created_at) AS latest FROM records
+        WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY latest DESC, session_id`)
+        .all();
+      for (const row of rows) {
+        const session = String(row.session);
+        recordSessions.add(session);
+        const matching = sourcesBySession.get(session) ?? [];
+        if (matching.length === 1 && matching[0]?.hidden) continue;
+        scopes.push({
+          scope: `session:${session}`,
+          source: matching.length === 1 ? matching[0] : undefined,
+          session,
+          captures: undefined,
+        });
+      }
     }
     for (const source of sources) {
       const session = String(source.sessionId);
       if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
-      if (sourcesBySession.get(session)?.length === 1 && grouped.has(session)) continue;
-      scopes.push({ scope: `source:${String(source.id)}`, source, captures: [] });
+      if (sourcesBySession.get(session)?.length === 1 && recordSessions.has(session)) continue;
+      scopes.push({
+        scope: `source:${String(source.id)}`,
+        source,
+        session: null,
+        captures: [],
+      });
     }
     const readCache = this.db.prepare(
       'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
@@ -3392,10 +3439,13 @@ export class Storage {
       VALUES (?,?,?,?)
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,
       revision=excluded.revision`);
+    const toActual = (record: Captures[number]) => ({
+      ...record.summary,
+      branchId: record.branchId,
+      createdAt: record.createdAt,
+    });
     if (sources.some((source) => typeof source.parentPath === 'string')) {
-      const globalFingerprint = createHash('sha256')
-        .update(JSON.stringify([sessionTotalsVersion, sources, captures]))
-        .digest('hex');
+      const globalFingerprint = this.cloneCostFingerprint(sources);
       const cached = readCache.get('clones:global');
       if (cached?.fingerprint === globalFingerprint)
         return JSON.parse(String(cached.summary)) as SessionCostTotal[];
@@ -3436,7 +3486,40 @@ export class Storage {
       const indexById = new Map(sources.map((source, index) => [String(source.id), index]));
       const seen = new Set<string>();
       const totals: SessionCostTotal[] = [];
-      for (const { source, captures: records } of scopes) {
+      const pendingCaptures = new Map<string, Captures>();
+      for (let at = 0; at < scopes.length; at++) {
+        const item = scopes[at];
+        if (!item) break;
+        const { source } = item;
+        let records = item.captures;
+        if (records === undefined) {
+          const session = item.session as string;
+          if (!pendingCaptures.has(session)) {
+            // One bounded read for a group of sessions: a per-session read costs a transaction
+            // each, and a clone pass reads every captured session on the database.
+            const sessions: string[] = [];
+            for (
+              let next = at;
+              next < scopes.length && sessions.length < costCaptureBatch;
+              next++
+            ) {
+              const candidate = scopes[next];
+              if (!candidate || candidate.captures !== undefined || candidate.session === null)
+                break;
+              sessions.push(candidate.session);
+            }
+            const grouped = new Map<string, Captures>();
+            for (const record of this.list(sessions, true)) {
+              const id = record.sessionId as string;
+              const bucket = grouped.get(id) ?? [];
+              bucket.push(record);
+              grouped.set(id, bucket);
+            }
+            for (const id of sessions) pendingCaptures.set(id, grouped.get(id) ?? []);
+          }
+          records = pendingCaptures.get(session) ?? [];
+          pendingCaptures.delete(session);
+        }
         const index = source ? indexById.get(String(source.id)) : undefined;
         const history = index === undefined ? [] : (historyBySource[index] ?? []);
         const keys = new Map(
@@ -3445,11 +3528,7 @@ export class Storage {
             item.globalKey,
           ]),
         );
-        const actual = records.map((record) => ({
-          ...record.summary,
-          branchId: record.branchId,
-          createdAt: record.createdAt,
-        }));
+        const actual = records.map(toActual);
         const matched = reconcileSessionRecords(history, actual);
         const unique = matched.filter((record) => {
           const raw = record as Record<string, unknown>;
@@ -3537,13 +3616,34 @@ export class Storage {
       return totals;
     }
     const totals: SessionCostTotal[] = [];
-    for (const { scope, source, captures: records } of scopes) {
-      const actual = records.map((record) => ({
-        ...record.summary,
-        branchId: record.branchId,
-        createdAt: record.createdAt,
-      }));
-      const fingerprint = createHash('sha256')
+    for (const item of scopes) {
+      const { scope, source } = item;
+      let records = item.captures;
+      let fingerprint: string | undefined;
+      if (records === undefined) {
+        // Session captures are read only when this scope's cache is stale. The revision is bumped
+        // by triggers on records, sources, hidden flags and cost rows for this session.
+        fingerprint = createHash('sha256')
+          .update(
+            JSON.stringify([
+              sessionTotalsVersion,
+              source?.id,
+              source?.generation,
+              source?.offset,
+              this.home().revision(item.session as string),
+            ]),
+          )
+          .digest('hex');
+        const cached = readCache.get(scope);
+        if (cached?.fingerprint === fingerprint) {
+          totals.push(JSON.parse(String(cached.summary)) as SessionCostTotal);
+          yield;
+          continue;
+        }
+        records = this.list([item.session as string], true);
+      }
+      const actual = records.map(toActual);
+      fingerprint ??= createHash('sha256')
         .update(
           JSON.stringify([
             sessionTotalsVersion,

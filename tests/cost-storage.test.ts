@@ -9,6 +9,34 @@ import { AsyncStorage } from '../src/async-storage.ts';
 import { costCacheVersion } from '../src/cost.ts';
 import { Storage } from '../src/storage.ts';
 
+/** Counts capture reads (the joined records query) without changing what the query returns. */
+function countCaptureReads(storage: Storage): { count: () => number; reset: () => void } {
+  const internal = storage as unknown as { db: DatabaseSync };
+  const original = internal.db.prepare.bind(internal.db);
+  let reads = 0;
+  internal.db.prepare = ((sql: string) => {
+    const statement = original(sql);
+    if (!sql.includes('FROM records r LEFT JOIN request_costs')) return statement;
+    return new Proxy(statement, {
+      get(target, key) {
+        if (key === 'all')
+          return (...args: Parameters<typeof statement.all>) => {
+            reads++;
+            return statement.all(...args);
+          };
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }) as typeof internal.db.prepare;
+  return {
+    count: () => reads,
+    reset: () => {
+      reads = 0;
+    },
+  };
+}
+
 test('a previously unavailable 2027 DeepSeek cost is recomputed after the calendar update', () => {
   const storage = new Storage(':memory:');
   try {
@@ -557,6 +585,108 @@ test('clone history is counted once in overall cost', () => {
       storage.listSessionCostTotals().reduce((sum, item) => sum + item.count, 0),
       2,
     );
+  } finally {
+    storage.close();
+  }
+});
+
+test('clone overview reuses its global fingerprint without rereading captures', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const message = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    for (const [id, path, parent] of [
+      ['p', '/a', undefined],
+      ['c', '/b', '/a'],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: {
+          hash: id,
+          header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+        },
+        entries: [
+          { id: 'shared', parentId: null, type: 'message', timestamp, offset: 0, raw: message },
+        ],
+      });
+    }
+    storage.create({ id: 'r', sessionId: 'c', createdAt: '2026-11-02T00:00:00Z', request: {} });
+    storage.complete('r', {
+      status: 'complete',
+      response: {
+        model: 'deepseek-flash',
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      },
+      rawResponse: '',
+    });
+    // Settle cost backfills so the measured passes are read-only.
+    storage.list(undefined, true);
+    const reads = countCaptureReads(storage);
+    const preparation = storage.sessionCostPreparation();
+    assert.deepEqual(new Set(preparation.map((source) => source.id)), new Set(['c', 'p']));
+    assert.equal(reads.count(), 0, 'preparation derives the clone fingerprint without captures');
+    for (const source of preparation) {
+      while (
+        !storage.prepareSessionCostBatch(`measured-${source.id}`, source.id, source.identity)
+      ) {}
+    }
+    reads.reset();
+    const totals = storage.listSessionCostTotals();
+    assert.equal(reads.count(), 1, 'a clone pass reads its captures in one bounded batch');
+    assert.deepEqual(storage.sessionCostPreparation(), []);
+    reads.reset();
+    assert.deepEqual(storage.listSessionCostTotals(), totals);
+    assert.equal(reads.count(), 0, 'unchanged clone data is served from the global cache');
+  } finally {
+    storage.close();
+  }
+});
+
+test('session totals reread only the session whose captures changed', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({ id: 'a1', sessionId: 'a', createdAt: '2026-01-01T00:00:00Z', request: {} });
+    storage.create({ id: 'b1', sessionId: 'b', createdAt: '2026-01-02T00:00:00Z', request: {} });
+    // Settle unavailable-cost rows so the measured passes are read-only.
+    storage.list(undefined, true);
+    const reads = countCaptureReads(storage);
+    const first = storage.listSessionCostTotals();
+    assert.equal(
+      first.reduce((sum, item) => sum + item.count, 0),
+      2,
+    );
+    assert.equal(reads.count(), 2);
+    reads.reset();
+    assert.deepEqual(storage.listSessionCostTotals(), first);
+    assert.equal(reads.count(), 0, 'unchanged sessions are served from their scope cache');
+    storage.create({ id: 'a2', sessionId: 'a', createdAt: '2026-01-03T00:00:00Z', request: {} });
+    assert.equal(
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.count, 0),
+      3,
+    );
+    assert.equal(reads.count(), 1, 'only the changed session is read again');
   } finally {
     storage.close();
   }
