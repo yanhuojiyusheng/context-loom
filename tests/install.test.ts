@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -103,6 +104,80 @@ test('refuses to overwrite an existing file it does not manage', async () => {
 
   await assert.rejects(installPi(extensionFile, agentDir), /refusing to overwrite/i);
   assert.equal(readFileSync(target, 'utf8'), 'export default "user written";\n');
+});
+
+test('requires an exact management marker on the first line', async () => {
+  const root = tempDir();
+  const extensionFile = makeExtension(root);
+  const target = join(root, 'extensions', 'context-loom.ts');
+  await mkdir(dirname(target));
+  const original = '// Managed by Context Loom impostor\nuser extension';
+  await writeFile(target, original);
+  await assert.rejects(installPi(extensionFile, root), /refusing to overwrite/i);
+  assert.equal(await readFile(target, 'utf8'), original);
+});
+
+test('refuses a non-regular entry', async () => {
+  const root = tempDir();
+  const target = join(root, 'extensions', 'context-loom.ts');
+  await mkdir(target, { recursive: true });
+  assert.ok(statSync(target).isDirectory());
+  await assert.rejects(installPi(makeExtension(root), root), /refusing to overwrite/i);
+  assert.ok(statSync(target).isDirectory());
+});
+
+test('refuses a symlink even when its destination has the management marker', async (t) => {
+  const root = tempDir();
+  const target = join(root, 'extensions', 'context-loom.ts');
+  const destination = join(root, 'user.ts');
+  const original = '// Managed by Context Loom\noriginal destination\n';
+  await mkdir(dirname(target));
+  await writeFile(destination, original);
+  try {
+    fs.symlinkSync(destination, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    t.skip('creating symbolic links requires privileges on this host');
+    return;
+  }
+  await assert.rejects(installPi(makeExtension(root), root), /refusing to overwrite/i);
+  assert.equal(fs.readlinkSync(target), destination);
+  assert.equal(await readFile(destination, 'utf8'), original);
+});
+
+test('refuses an entry replaced after the management marker is read', async (t) => {
+  const root = tempDir();
+  const older = makeExtension(join(root, 'older'));
+  const newer = makeExtension(join(root, 'newer'));
+  const target = await installPi(older, root);
+  const parked = join(root, 'original.ts');
+  const original = await readFile(target, 'utf8');
+  const replacement = '// Managed by Context Loom\nreplacement file\n';
+  let replaced = false;
+  const readOriginal = readFileSync;
+  const hook = t.mock.method(
+    fs,
+    'readFileSync',
+    (path: fs.PathOrFileDescriptor, options: 'utf8') => {
+      const result = readOriginal(path, options);
+      if (!replaced && result === original) {
+        replaced = true;
+        fs.renameSync(target, parked);
+        writeFileSync(target, replacement);
+      }
+      return result;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(installPi(newer, root), /refusing to overwrite/i);
+    assert.equal(replaced, true);
+    assert.equal(await readFile(target, 'utf8'), replacement);
+    assert.equal(await readFile(parked, 'utf8'), original);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('keeps other extensions and settings untouched', async () => {

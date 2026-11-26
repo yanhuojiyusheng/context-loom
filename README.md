@@ -15,7 +15,7 @@ loom install pi      # 写入 pi 扩展入口并启动服务
 
 安装完成后重启已经运行的 pi，再打开 `http://127.0.0.1:18900`。
 
-`loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。它不改 pi 的 `settings.json`，也不覆盖已有同名非受管文件。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
+`loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写一个受管入口文件（首行标记 `// Managed by Context Loom`），内容只是 re-export 本仓库的 `extensions/pi.ts`。首次安装独占创建入口。更新仅接受首行精确匹配管理标记的普通文件，拒绝符号链接和检查期间被替换的入口。安装保留 pi 的 `settings.json`。设置 `PI_CODING_AGENT_DIR` 可装到其它配置目录。
 
 每次启动 Pi 时，扩展在 `session_start` 短暂探测 `/api/status`，直接复用已就绪的服务。需要启动时，多个 Pi 通过数据目录里的协调锁和子进程身份记录共享同一次后台启动。服务就绪后，扩展通过本地代理转发 Pi provider 的 `openai-completions`、`openai-responses` 和 `anthropic-messages` 模型请求，包括缓存预热、压缩摘要和未选中模型的独立调用。其他协议以及扩展自行向外发送的 HTTP 请求需单独接入。关掉一个 Pi 不影响其他会话；停止服务后，下一次模型请求会检查服务并触发后台恢复。
 
