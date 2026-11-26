@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DiagnosticLog, directoryKey } from '../src/diagnostic-log.ts';
@@ -35,13 +35,16 @@ interface PiProviderStream extends AsyncIterable<unknown> {
   result(): Promise<Record<string, unknown>>;
 }
 
+type PiProviderCall = (
+  model: PiExtensionModel,
+  context: unknown,
+  options?: PiProviderOptions,
+) => PiProviderStream;
+
 export interface PiProvider {
   id: string;
-  streamSimple(
-    model: PiExtensionModel,
-    context: unknown,
-    options?: PiProviderOptions,
-  ): PiProviderStream;
+  streamSimple: PiProviderCall;
+  stream?: PiProviderCall;
 }
 
 type LegacyProviderConfig = {
@@ -55,6 +58,7 @@ export interface PiExtensionContext {
   getSystemPrompt?(): string;
   isIdle?(): boolean;
   modelRegistry: {
+    getAll?(): PiExtensionModel[];
     getProvider?(provider: string): PiProvider | undefined;
     getRegisteredNativeProvider?(provider: string): PiProvider | undefined;
     getRegisteredProviderConfig?(provider: string): LegacyProviderConfig | undefined;
@@ -65,6 +69,7 @@ export interface PiExtensionContext {
     getSessionId(): string;
     getLeafId(): string | null;
     getSessionName?(): string | undefined;
+    isPersisted?(): boolean;
     buildSessionProjection?(): {
       messages: unknown[];
       thinkingLevel: string;
@@ -286,143 +291,162 @@ export function createPiProxyExtension(
         (legacy.api !== undefined && legacy.api !== model.api))
     )
       return;
-    const streamSimple: PiProvider['streamSimple'] = (model, context, options) => {
-      const upstream = model.baseUrl.startsWith(prefix)
-        ? { ...model, baseUrl: decodeURIComponent(model.baseUrl.slice(prefix.length)) }
-        : model;
-      const sessionId = !stopped ? ctx.sessionManager.getSessionId() : undefined;
-      // Pi's cache warmer reuses sessionId with a new signal. Summary calls have their own
-      // signal and request session. Neither owns a normal assistant message in this session.
-      if (
-        !sessionId ||
-        !supportedApi(model.api) ||
-        !options?.signal ||
-        options.sessionId !== sessionId ||
-        options.signal !== ctx.signal
-      )
-        return provider.streamSimple(upstream, context, options);
+    const wrap =
+      (call: PiProviderCall): PiProviderCall =>
+      (model, context, options) => {
+        const upstream = model.baseUrl.startsWith(prefix)
+          ? { ...model, baseUrl: decodeURIComponent(model.baseUrl.slice(prefix.length)) }
+          : model;
+        if (stopped || !supportedApi(model.api))
+          return call.call(provider, upstream, context, options);
 
-      const request: PiReplayRecord = {
-        id: randomUUID(),
-        sessionId,
-        branchId: ctx.sessionManager.getLeafId(),
-        sessionName: ctx.sessionManager.getSessionName?.() ?? null,
-        createdAt: new Date().toISOString(),
-      };
-      const direct = !ready;
-      if (direct) recoverService(ctx);
-      const state = { ready: false, bypassed: false };
-      attempts.set(request.id, state);
-      const headers = {
-        ...options.headers,
-        'x-loom-session': sessionId,
-        'x-loom-request-id': request.id,
-        'x-loom-payload-id': request.id,
-        'x-loom-branch': request.branchId ?? null,
-        'x-loom-session-name': request.sessionName
-          ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
-          : null,
-      };
-      const finishAttempt = () => {
-        attempts.delete(request.id);
-        if (stopped && attempts.size === 0) stopTransport();
-      };
-      let journaled = false;
-      let stream: PiProviderStream;
-      let providerResult: ReturnType<PiProviderStream['result']>;
-      try {
-        stream = provider.streamSimple(
-          direct
-            ? upstream
-            : { ...upstream, baseUrl: getPiProxyBaseUrl(upstream.baseUrl, config.baseUrl) },
-          context,
-          {
-            ...options,
-            ...(direct ? {} : { headers }),
-            async onPayload(payload, target) {
-              if (!stopped) {
-                if (!direct) {
-                  state.ready = await checkService(ctx);
-                  if (!state.ready) recoverService(ctx);
-                }
-                if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-                  if (journal && !journaled) {
-                    try {
-                      await journal.begin({
-                        ...request,
-                        request: payload as Record<string, unknown>,
-                      });
-                      journaled = true;
-                    } catch (error) {
-                      reportJournalWriteError(error);
+        const currentSession = ctx.sessionManager.getSessionId();
+        // Cache warming can reuse the session ID. Require the active turn signal before assigning
+        // a request to a conversation branch or giving it the conversation's title.
+        const conversation =
+          !!currentSession &&
+          options?.sessionId === currentSession &&
+          options.signal !== undefined &&
+          options.signal === ctx.signal;
+        const id = randomUUID();
+        const independentGroup = () => {
+          const routing = JSON.stringify([
+            currentSession,
+            model.provider,
+            options?.sessionId || id,
+          ]);
+          return `pi-standalone-${createHash('sha256').update(routing).digest('hex')}`;
+        };
+        const sessionId = conversation ? currentSession : independentGroup();
+        const request: PiReplayRecord = {
+          id,
+          sessionId,
+          branchId: conversation ? ctx.sessionManager.getLeafId() : null,
+          sessionName: conversation ? (ctx.sessionManager.getSessionName?.() ?? null) : null,
+          ...(!conversation
+            ? { piCapture: 'standalone' }
+            : ctx.sessionManager.isPersisted?.() === false
+              ? { piCapture: 'memory' }
+              : {}),
+          createdAt: new Date().toISOString(),
+        };
+        const direct = !ready;
+        if (direct) recoverService(ctx);
+        const state = { ready: false, bypassed: false };
+        attempts.set(request.id, state);
+        const headers = {
+          ...options?.headers,
+          'x-loom-session': sessionId,
+          'x-loom-request-id': request.id,
+          'x-loom-payload-id': request.id,
+          'x-loom-pi-capture': request.piCapture ?? null,
+          'x-loom-branch': request.branchId ?? null,
+          'x-loom-session-name': request.sessionName
+            ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
+            : null,
+        };
+        const finishAttempt = () => {
+          attempts.delete(request.id);
+          if (stopped && attempts.size === 0) stopTransport();
+        };
+        let journaled = false;
+        let stream: PiProviderStream;
+        let providerResult: ReturnType<PiProviderStream['result']>;
+        try {
+          stream = call.call(
+            provider,
+            direct
+              ? upstream
+              : { ...upstream, baseUrl: getPiProxyBaseUrl(upstream.baseUrl, config.baseUrl) },
+            context,
+            {
+              ...options,
+              ...(direct ? {} : { headers }),
+              async onPayload(payload, target) {
+                if (!stopped) {
+                  if (!direct) {
+                    state.ready = await checkService(ctx);
+                    if (!state.ready) recoverService(ctx);
+                  }
+                  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+                    if (journal && !journaled) {
+                      try {
+                        await journal.begin({
+                          ...request,
+                          request: payload as Record<string, unknown>,
+                        });
+                        journaled = true;
+                      } catch (error) {
+                        reportJournalWriteError(error);
+                      }
+                    }
+                    if (state.ready && !stopped) {
+                      try {
+                        const response = await fetch(`${config.baseUrl}/api/pi/payload`, {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          body: JSON.stringify({ sessionId, piRequestId: request.id, payload }),
+                          signal: AbortSignal.timeout(1000),
+                        });
+                        await response.body?.cancel();
+                      } catch {
+                        // The original copy is optional and must not block the provider on failure.
+                      }
                     }
                   }
-                  if (state.ready && !stopped) {
-                    try {
-                      const response = await fetch(`${config.baseUrl}/api/pi/payload`, {
-                        method: 'POST',
-                        headers: { 'content-type': 'application/json' },
-                        body: JSON.stringify({ sessionId, piRequestId: request.id, payload }),
-                        signal: AbortSignal.timeout(1000),
-                      });
-                      await response.body?.cancel();
-                    } catch {
-                      // The original copy is optional and must not block the provider on failure.
-                    }
-                  }
                 }
-              }
-              const forwarded = await options.onPayload?.(payload, {
-                ...target,
-                baseUrl: upstream.baseUrl,
-              });
-              if (direct && !stopped) reportBypass(request.id, 'service_not_ready');
-              return forwarded;
+                const forwarded = await options?.onPayload?.(payload, {
+                  ...target,
+                  baseUrl: upstream.baseUrl,
+                });
+                if (direct && !stopped) reportBypass(request.id, 'service_not_ready');
+                return forwarded;
+              },
             },
-          },
-        );
-        providerResult = stream.result();
-      } catch (error) {
-        finishAttempt();
-        throw error;
-      }
-      const result = providerResult
-        .then(async (assistant) => {
-          if (journaled && assistant?.role === 'assistant') {
-            await journal
-              ?.finish(
-                request.id,
-                { thinkingLevel: options.reasoning ?? 'off', ...assistant },
-                { replay: false },
+          );
+          providerResult = stream.result();
+        } catch (error) {
+          finishAttempt();
+          throw error;
+        }
+        const result = providerResult
+          .then(async (assistant) => {
+            if (journaled && assistant?.role === 'assistant') {
+              await journal
+                ?.finish(
+                  request.id,
+                  { thinkingLevel: options?.reasoning ?? 'off', ...assistant },
+                  { replay: false },
+                )
+                .catch(reportJournalWriteError);
+              replay();
+            }
+            return assistant;
+          })
+          .finally(finishAttempt);
+        // Pi observes errors through the original stream; this handler keeps early rejection safe.
+        void result.catch(() => {});
+        return {
+          async *[Symbol.asyncIterator]() {
+            let terminal: unknown;
+            for await (const event of stream) {
+              if (
+                event &&
+                typeof event === 'object' &&
+                'type' in event &&
+                (event.type === 'done' || event.type === 'error')
               )
-              .catch(reportJournalWriteError);
-            replay();
-          }
-          return assistant;
-        })
-        .finally(finishAttempt);
-      // Pi observes errors through the original stream; this handler keeps early rejection safe.
-      void result.catch(() => {});
-      return {
-        async *[Symbol.asyncIterator]() {
-          let terminal: unknown;
-          for await (const event of stream) {
-            if (
-              event &&
-              typeof event === 'object' &&
-              'type' in event &&
-              (event.type === 'done' || event.type === 'error')
-            )
-              terminal = event;
-            else yield event;
-          }
-          // Pi's outer stream can settle as soon as it sees the terminal event.
-          await result;
-          if (terminal !== undefined) yield terminal;
-        },
-        result: () => result,
+                terminal = event;
+              else yield event;
+            }
+            // Pi's outer stream can settle as soon as it sees the terminal event.
+            await result;
+            if (terminal !== undefined) yield terminal;
+          },
+          result: () => result,
+        };
       };
-    };
+    const streamSimple = wrap(provider.streamSimple);
     if (legacy) {
       modelRegistry.registerProvider?.(id, { ...legacy, api: model.api, streamSimple });
       const installed = modelRegistry.getRegisteredProviderConfig?.(id);
@@ -436,7 +460,11 @@ export function createPiProxyExtension(
       return;
     }
     const original = modelRegistry.getRegisteredNativeProvider?.(id);
-    const installed = { ...provider, streamSimple };
+    const installed = {
+      ...provider,
+      streamSimple,
+      ...(provider.stream ? { stream: wrap(provider.stream) } : {}),
+    };
     pi.registerProvider(installed);
     providers.set(id, {
       owned: () =>
@@ -449,6 +477,10 @@ export function createPiProxyExtension(
         else pi.registerProvider(provider);
       },
     });
+  };
+  const routeModels = (ctx: PiExtensionContext, currentModel = ctx.model) => {
+    routeModel(currentModel, ctx);
+    for (const model of ctx.modelRegistry.getAll?.() ?? []) routeModel(model, ctx);
   };
   pi.on('session_shutdown', async (_event, ctx) => {
     if (stopped) return;
@@ -474,7 +506,7 @@ export function createPiProxyExtension(
   ] as const)
     pi.on(event, (_event, ctx) => current.update(ctx));
   pi.on('session_start', async (_event, ctx) => {
-    routeModel(ctx.model, ctx);
+    routeModels(ctx);
     if (!(await checkService(ctx))) recoverService(ctx);
     if (stopped) return;
     if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
@@ -482,7 +514,7 @@ export function createPiProxyExtension(
   });
   pi.on('model_select', (event, ctx) => {
     current.update(ctx);
-    routeModel((event as { model?: PiExtensionModel }).model ?? ctx.model, ctx);
+    routeModels(ctx, (event as { model?: PiExtensionModel }).model ?? ctx.model);
   });
 }
 

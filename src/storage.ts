@@ -35,7 +35,7 @@ import {
   recordedUsage,
   samePiRecordedReply,
 } from './pi-reconstructed.ts';
-import { type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
+import { isPiCapture, type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
 import { requestContext } from './protocol.ts';
 import {
   firstUserTitle,
@@ -866,6 +866,7 @@ export class Storage {
           : String(assistant.errorMessage ?? 'Pi request interrupted'),
       summary: {
         source: 'pi-offline',
+        ...(isPiCapture(input.piCapture) ? { piCapture: input.piCapture } : {}),
         responseModel: model,
         responseId: assistant?.responseId ?? null,
         usage,
@@ -1743,8 +1744,18 @@ export class Storage {
     const home = cached.length === 1 ? object(JSON.parse(String(cached[0]?.summary))) : {};
     const firstUser = home.conflict === true ? null : titlePreview(home.firstUser);
     const unchanged = since === revision;
+    const prioritizeHistory =
+      since === undefined &&
+      Boolean(
+        this.db
+          .prepare(`SELECT 1 FROM records WHERE session_id=?
+            AND COALESCE(json_extract(summary,'$.piCapture'), '') NOT IN ('memory', 'standalone')
+            UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
+          .get(session, session),
+      );
     return {
       firstUser,
+      prioritizeHistory,
       revision,
       total,
       unchanged,
@@ -1837,6 +1848,7 @@ export class Storage {
           ? { titleNeedsContext: true }
           : {}),
         question: items.find((item) => item.question)?.question ?? null,
+        ...(isPiCapture(actual[0]?.piCapture) ? { piCapture: actual[0].piCapture } : {}),
         requests: items.length,
         interrupted: items.filter(
           (item) => item.status === 'interrupted' || item.status === 'error',

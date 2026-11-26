@@ -33,6 +33,7 @@ import type { PiRecord } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
 import {
+  isPiCapture,
   PiJournalReplayError,
   type PiReplayRecord,
   PiRequestJournal,
@@ -1463,12 +1464,12 @@ export function createLoomServer({
             json(res, 400, { error: 'Invalid record page limit' });
             return;
           }
-          if (!params.has('since')) sync.prioritizeSession(session);
-          const result = await storage.sessionRecordPage(
+          const { prioritizeHistory, ...result } = await storage.sessionRecordPage(
             session,
             limit,
             params.get('since') ?? undefined,
           );
+          if (prioritizeHistory) sync.prioritizeSession(session);
           await sendJson(res, 200, {
             ...result,
             records: result.records.map((row) => ({
@@ -1688,12 +1689,17 @@ export function createLoomServer({
         return;
       }
       const sessionHeader = req.headers['x-loom-session'];
+      const captureHeader = req.headers['x-loom-pi-capture'];
+      const requestId = req.headers['x-loom-request-id'];
+      const piRequestId =
+        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : undefined;
+      const piCapture = piRequestId && isPiCapture(captureHeader) ? captureHeader : undefined;
       if (typeof sessionHeader === 'string') {
         // A cleanup that is already running must give way to this request; the cleanup re-checks
         // activity before it removes anything and retains the data if the session is busy.
         if (cleanupActivity?.session === sessionHeader)
           Atomics.compareExchange(cleanupActivity.state, 0, 0, 1);
-        sync.prioritizeSession(sessionHeader);
+        if (!piCapture) sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;
         releaseRequest = () => {
@@ -1747,9 +1753,6 @@ export function createLoomServer({
         });
         return;
       }
-      const requestId = req.headers['x-loom-request-id'];
-      const piRequestId =
-        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : undefined;
       // Provider retries share a Pi ID; every HTTP arrival is a separate upstream attempt.
       const id = randomUUID();
       res.setHeader('x-loom-record-id', id);
@@ -1812,6 +1815,7 @@ export function createLoomServer({
         usage: null,
         piRequest: piRequestKey ?? null,
         ...(piRequestId ? { piRequestId } : {}),
+        ...(piCapture ? { piCapture } : {}),
         ...(auditBranchMissing ? { auditBranchMissing: true } : {}),
         ...(endpoint === '/messages' ? { requestProtocol: 'anthropic' } : {}),
       };

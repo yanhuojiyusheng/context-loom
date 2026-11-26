@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
+import type { PiCapture } from './pi-request-journal.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
@@ -13,6 +14,7 @@ export interface HomeSessionRow {
   firstUser: string | null;
   titleResolved?: boolean;
   titleNeedsContext?: boolean;
+  piCapture?: PiCapture;
   question: { goalId: string; objective: string | null } | null;
   requests: number;
   interrupted: number;

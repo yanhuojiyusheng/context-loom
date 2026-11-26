@@ -10,12 +10,19 @@ const passLimit = 16;
 const cleanupRetryLimit = 8;
 const cleanupLimit = 16;
 
+export type PiCapture = 'memory' | 'standalone';
+
+export function isPiCapture(value: unknown): value is PiCapture {
+  return value === 'memory' || value === 'standalone';
+}
+
 export type PiReplayRecord = {
   id: string;
   sessionId: string;
   responseId?: string;
   branchId?: string | null;
   sessionName?: string | null;
+  piCapture?: PiCapture;
   createdAt?: string;
   request?: RequestBody;
   assistant?: Record<string, unknown>;

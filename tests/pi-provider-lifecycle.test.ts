@@ -78,15 +78,28 @@ test('interleaved provider calls keep the original request, branch and terminal 
       };
     },
   };
-  let provider = original;
+  const secondary = { ...model, provider: 'secondary' };
+  const originalSecondary = {
+    ...original,
+    id: secondary.provider,
+    stream: original.streamSimple,
+  };
+  const providers = new Map([
+    [model.provider, original],
+    [secondary.provider, originalSecondary],
+  ]);
   const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
   const context: PiExtensionContext = {
     model,
     get signal() {
       return signal;
     },
-    modelRegistry: { getProvider: () => provider },
-    sessionManager: { getSessionId: () => sessionId, getLeafId: () => `${sessionId}-leaf` },
+    modelRegistry: { getAll: () => [model, secondary], getProvider: (id) => providers.get(id) },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getLeafId: () => `${sessionId}-leaf`,
+      isPersisted: () => sessionId !== 'session-a',
+    },
   };
   const journal = new PiRequestJournal(join(dir, 'pending'), async () => false);
   const invoke = (label: string, id = sessionId, callSignal = signal) => {
@@ -94,7 +107,15 @@ test('interleaved provider calls keep the original request, branch and terminal 
     const response = deferred<Record<string, unknown>>();
     alreadySent.set(label, sent);
     replies.set(label, response);
-    const stream = provider.streamSimple(model, label, { sessionId: id, signal: callSignal });
+    const options = { sessionId: id, signal: callSignal };
+    const stream =
+      label === 'summary'
+        ? (providers.get(secondary.provider) as typeof originalSecondary).stream(
+            secondary,
+            label,
+            options,
+          )
+        : providers.get(model.provider)!.streamSimple(model, label, options);
     return {
       sent: sent.promise,
       finish: async () => {
@@ -108,7 +129,7 @@ test('interleaved provider calls keep the original request, branch and terminal 
     createPiProxyExtension(
       {
         registerProvider: (value) => {
-          provider = value;
+          providers.set(value.id, value);
         },
         on: (name, handler) => {
           handlers.set(name, handler);
@@ -137,20 +158,21 @@ test('interleaved provider calls keep the original request, branch and terminal 
     await first.finish();
     await Promise.all([warm.finish(), compact.finish()]);
     const files = await readdir(join(dir, 'pending'));
-    assert.equal(files.length, 4);
+    assert.equal(files.length, 8);
+    const records = await Promise.all(
+      files
+        .filter((file) => file.endsWith('.request.json'))
+        .map(async (file) => JSON.parse(await readFile(join(dir, 'pending', file), 'utf8'))),
+    );
     for (const [name, expectedSession] of [
       ['first', 'session-a'],
       ['second', 'session-b'],
     ]) {
-      const records = await Promise.all(
-        files
-          .filter((file) => file.endsWith('.request.json'))
-          .map(async (file) => JSON.parse(await readFile(join(dir, 'pending', file), 'utf8'))),
-      );
       const request = records.find((record) => record.request.fixture === name);
       assert(request);
       assert.equal(request.sessionId, expectedSession);
       assert.equal(request.branchId, `${expectedSession}-leaf`);
+      assert.equal(request.piCapture, name === 'first' ? 'memory' : undefined);
       const reply = JSON.parse(
         await readFile(join(dir, 'pending', `${request.id}.response.json`), 'utf8'),
       );
@@ -159,21 +181,29 @@ test('interleaved provider calls keep the original request, branch and terminal 
       if (name === 'first') {
         assert.equal(actual.headers.get('x-loom-request-id'), request.id);
         assert.equal(actual.headers.get('x-loom-payload-id'), request.id);
+        assert.equal(actual.headers.get('x-loom-pi-capture'), 'memory');
         assert.equal(payloads[0]?.piRequestId, request.id);
       } else {
         assert.equal(actual.url, 'http://example.test/v1/chat/completions');
         assert.equal(actual.headers.get('x-loom-request-id'), null);
       }
     }
-    assert.equal(payloads.length, 1);
+    assert.equal(payloads.length, 3);
     for (const name of ['warm', 'summary']) {
+      const request = records.find((record) => record.request.fixture === name);
+      assert(request);
+      assert.match(request.sessionId, /^pi-standalone-[0-9a-f]{64}$/);
+      assert.equal(request.branchId, null);
+      assert.equal(request.piCapture, 'standalone');
       const actual = wire.find((item) => (item.body as { fixture: string }).fixture === name)!;
-      assert.equal(actual.url, 'http://example.test/v1/chat/completions');
-      assert.equal(actual.headers.get('x-loom-request-id'), null);
+      assert.match(actual.url, /\/proxy\//);
+      assert.equal(actual.headers.get('x-loom-request-id'), request.id);
+      assert.equal(actual.headers.get('x-loom-pi-capture'), 'standalone');
     }
     await handlers.get('session_shutdown')?.({}, context);
-    assert.equal(provider, original);
-    assert.equal((await readdir(join(dir, 'pending'))).length, 4);
+    assert.equal(providers.get(model.provider), original);
+    assert.equal(providers.get(secondary.provider), originalSecondary);
+    assert.equal((await readdir(join(dir, 'pending'))).length, 8);
   } finally {
     await handlers.get('session_shutdown')?.({}, context);
     globalThis.fetch = originalFetch;

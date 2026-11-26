@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
+import { PiSync } from '../src/pi-sync.ts';
 import { createLoomServer } from '../src/server.ts';
 import { stopService } from '../src/service.ts';
 
@@ -281,8 +282,9 @@ test('service startup replays completed and orphaned archives, then removes only
 
 test('a live proxy capture retains the Pi correlation ID and confirmed replay never replaces raw bytes', async () => {
   let upstreamCalls = 0;
-  const upstream = createServer((_req, res) => {
+  const upstream = createServer((req, res) => {
     upstreamCalls++;
+    assert.equal(req.headers['x-loom-pi-capture'], undefined);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -309,6 +311,7 @@ test('a live proxy capture retains the Pi correlation ID and confirmed replay ne
             'content-type': 'application/json',
             'x-loom-session': 'live',
             'x-loom-request-id': id,
+            'x-loom-pi-capture': 'memory',
           },
           body: JSON.stringify({
             model: 'route',
@@ -328,6 +331,7 @@ test('a live proxy capture retains the Pi correlation ID and confirmed replay ne
       }
       assert.equal(before?.status, 'complete');
       assert.equal(before?.summary.piRequestId, id);
+      assert.equal(before?.summary.piCapture, 'memory');
       const replay = await fetch(`${base}/api/pi/replay`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -350,6 +354,85 @@ test('a live proxy capture retains the Pi correlation ID and confirmed replay ne
   }
 });
 
+test('only persisted Pi calls prioritize history while all capture types can be recorded and replayed', async (t) => {
+  const prioritized: string[] = [];
+  t.mock.method(PiSync.prototype, 'prioritizeSession', (session: string) => {
+    prioritized.push(session);
+  });
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: 'wire',
+        choices: [{ message: { role: 'assistant', content: 'wire reply' }, finish_reason: 'stop' }],
+      }),
+    );
+  });
+  await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', done));
+  const address = upstream.address();
+  assert(address && typeof address !== 'string');
+  try {
+    await fixture(async (storage, base) => {
+      for (const mode of ['memory', 'standalone', 'persisted'] as const) {
+        const sessionId = `session-${mode}`;
+        const request = { messages: [{ role: 'user', content: mode }] };
+        const response: Response = await fetch(
+          `${base}/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}`)}/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-loom-session': sessionId,
+              'x-loom-request-id': randomUUID(),
+              ...(mode === 'persisted' ? {} : { 'x-loom-pi-capture': mode }),
+            },
+            body: JSON.stringify(request),
+          },
+        );
+        assert.equal(response.status, 200);
+        await response.text();
+        const id = response.headers.get('x-loom-record-id');
+        assert(id);
+        const replayId = randomUUID();
+        const replay = await fetch(`${base}/api/pi/replay`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: replayId,
+            sessionId,
+            createdAt: new Date().toISOString(),
+            request,
+            ...(mode === 'persisted' ? {} : { piCapture: mode }),
+            assistant: {
+              role: 'assistant',
+              responseId: 'offline',
+              stopReason: 'stop',
+              content: [{ type: 'text', text: 'offline reply' }],
+            },
+          }),
+        });
+        assert.deepEqual(await replay.json(), { persisted: true });
+        const { records } = await (
+          await fetch(`${base}/api/requests?view=page&session=${sessionId}&limit=0`)
+        ).json();
+        assert.deepEqual(
+          new Set(records.map((row: { id: string }) => row.id)),
+          new Set([id, replayId]),
+        );
+        for (const recordId of [id, replayId]) {
+          const record = await storage.get(recordId);
+          assert.equal(record?.sessionId, sessionId);
+          assert.equal(record.summary.piCapture, mode === 'persisted' ? undefined : mode);
+        }
+      }
+      assert.deepEqual(prioritized, ['session-persisted', 'session-persisted']);
+    });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((done) => upstream.close(() => done()));
+  }
+});
+
 test('a scan-time replay logs the real record id, and read/cleanup failures report their own stage', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-offline-scan-'));
   const pending = join(dir, 'pi-pending');
@@ -357,6 +440,7 @@ test('a scan-time replay logs the real record id, and read/cleanup failures repo
   const saved = {
     id: randomUUID(),
     sessionId: 'scan-saved',
+    piCapture: 'standalone' as const,
     createdAt: '2026-11-15T00:00:00Z',
     request: { messages: [{ role: 'user', content: 'scan me' }] },
   };
@@ -405,7 +489,9 @@ test('a scan-time replay logs the real record id, and read/cleanup failures repo
       `http://127.0.0.1:${(server.address() as { port: number }).port}/api/requests/${event.recordId}`,
     );
     assert.equal(detail.status, 200);
-    assert.equal((await detail.json()).state, 'complete');
+    const savedDetail = await detail.json();
+    assert.equal(savedDetail.state, 'complete');
+    assert.equal(savedDetail.piCapture, 'standalone');
     assert.deepEqual(await readdir(pending), [], 'confirmed archives are removed');
   } finally {
     server.closeAllConnections();

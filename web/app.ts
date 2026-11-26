@@ -10,6 +10,7 @@ interface Summary {
   responseModel?: string | null;
   complete: boolean;
   source?: 'pi-history' | 'pi-offline';
+  piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted';
   usage?: unknown;
   cost?: { amount?: number } | null;
@@ -27,6 +28,7 @@ interface HomeSessionRow {
   sessionName: string | null;
   firstUser: string | null;
   question: Summary['question'];
+  piCapture?: Summary['piCapture'];
   requests: number;
   interrupted: number;
   tokens: number | null;
@@ -365,6 +367,12 @@ function cancelPiCurrent() {
 }
 let sequence = 0;
 let detailAbort: AbortController | undefined;
+function piCaptureLabel(kind: Summary['piCapture']): string {
+  if (kind === 'memory') return 'Pi 未保存历史';
+  if (kind === 'standalone') return 'Pi 独立调用';
+  return '';
+}
+
 function cancelDetailRequest() {
   detailAbort?.abort();
   detailAbort = undefined;
@@ -2759,8 +2767,15 @@ function render() {
     Object.keys(tokenImageUnits).length > 0 ||
     Object.keys(backfilledTokens).length > 0;
   renderTabs();
-  el('meta').textContent =
-    `${new Date(detail.createdAt).toLocaleString()} · ${request.model ?? '未知模型'} · ${reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`} · 分支 ${detail.branchId ?? '未提供'}`;
+  el('meta').textContent = [
+    new Date(detail.createdAt).toLocaleString(),
+    request.model ?? '未知模型',
+    reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`,
+    piCaptureLabel(detail.piCapture),
+    `分支 ${detail.branchId ?? '未提供'}`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
   // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
   renderPiBar();
   const content = el('content');
@@ -5696,6 +5711,8 @@ function renderHomeSummary() {
           'session-coverage',
         ),
       );
+    const capture = piCaptureLabel(data.piCapture);
+    if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
     const count = node('td', String(data.requests));
     if (data.interrupted)
       count.append(node('small', ` · ${data.interrupted} 条残缺`, 'session-coverage'));
@@ -5861,6 +5878,8 @@ function renderList() {
         );
       else if (isolated.some((item) => item.sessionId === id))
         title.append(node('small', ' · 实际请求归属不确定', 'session-coverage'));
+      const capture = piCaptureLabel(items[0]?.piCapture);
+      if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
       const totals = items.flatMap((item) => {
         const { input, output } = cacheStats(item.usage);
         return input === undefined || output === undefined ? [] : [input + output];

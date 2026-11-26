@@ -620,6 +620,77 @@ async function page(
     },
   };
 }
+test('requests without Pi history are labelled on the home list and the request detail', async () => {
+  const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const app = await page('', [], undefined, [], {
+    [homePath]: {
+      total: 2,
+      format: 'summary',
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:memory',
+          sessionId: 'memory',
+          sourceId: null,
+          conflict: false,
+          sessionName: null,
+          firstUser: '临时会话',
+          piCapture: 'memory',
+          question: null,
+          requests: 2,
+          interrupted: 0,
+          tokens: 20,
+          tokenCount: 2,
+          model: 'test',
+          updated: '2026-11-15T00:00:00Z',
+          cost: { amount: 0, covered: 0, count: 2 },
+        },
+        {
+          key: 'session:regular',
+          sessionId: 'regular',
+          sourceId: null,
+          conflict: false,
+          sessionName: '已保存会话',
+          firstUser: '常规输入',
+          question: null,
+          requests: 1,
+          interrupted: 0,
+          tokens: 10,
+          tokenCount: 1,
+          model: 'test',
+          updated: '2026-11-14T00:00:00Z',
+          cost: { amount: 0, covered: 0, count: 1 },
+        },
+      ],
+    },
+  });
+  assert.match(app.el('sessions').text(), /临时会话 · Pi 未保存历史/u);
+  assert.doesNotMatch(app.el('sessions').text(), /已保存会话 · Pi/u);
+  const detailPage = await page('?session=memory', [], undefined, [], {
+    '/api/requests?session=memory&view=page&limit=100': {
+      records: [{ ...request, sessionId: 'memory', piCapture: 'memory' }],
+      revision: 'capture-v1',
+      limited: false,
+      unchanged: false,
+    },
+    '/api/requests/request-1': { ...request, sessionId: 'memory', piCapture: 'memory' },
+  });
+  assert.match(detailPage.el('meta').text(), /Pi 未保存历史/u);
+  assert.match(detailPage.el('meta').text(), /HTTP 200/u);
+  const standalone = await page('?session=standalone', [], undefined, [], {
+    '/api/requests?session=standalone&view=page&limit=100': {
+      records: [{ ...request, sessionId: 'standalone', piCapture: 'standalone' }],
+      revision: 'capture-v1',
+      limited: false,
+      unchanged: false,
+    },
+    '/api/requests/request-1': { ...request, sessionId: 'standalone', piCapture: 'standalone' },
+  });
+  assert.match(standalone.el('meta').text(), /Pi 独立调用/u);
+});
+
 test('home overview updates preserve loaded session rows while the request list is busy', async () => {
   const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
   const summary = {
