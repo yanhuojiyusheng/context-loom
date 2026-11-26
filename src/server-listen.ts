@@ -20,6 +20,7 @@ export async function listen({
 }) {
   // Bind before opening storage: a losing contender must never run recovery.
   let readyLoom: ReturnType<typeof createLoomServer> | undefined;
+  let closing = false;
   let startupError: string | undefined;
   let settleStartup!: () => void;
   const startup = new Promise<void>((resolve) => {
@@ -50,6 +51,11 @@ export async function listen({
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('stopping');
       setImmediate(() => onShutdown?.());
+      return;
+    }
+    if (closing) {
+      res.writeHead(503, { connection: 'close' });
+      res.end('Context Loom is stopping');
       return;
     }
     // A `loom` process probing this port identifies itself. Answering right away lets it see
@@ -123,6 +129,11 @@ export async function listen({
   console.log(`Context Loom: ${baseUrl}`);
   console.log(`Records: ${resolve(dataDir)}`);
   return Object.assign(server, {
+    beginShutdown: () => {
+      closing = true;
+      loom.beginShutdown();
+    },
+    interruptResponses: loom.interruptResponses,
     shutdown: async () => {
       try {
         await loom.shutdown();
@@ -133,19 +144,40 @@ export async function listen({
   });
 }
 
-/** Stop accepting requests, drain responses, then flush the storage queue. */
+/** Bound the response drain so unfinished captures still have time to reach storage. */
 export async function shutdownServer(
-  server: Server & { shutdown?: () => Promise<void> },
+  server: Server & {
+    beginShutdown?: () => void;
+    interruptResponses?: () => void;
+    shutdown?: () => Promise<void>;
+  },
   timeoutMs = 60_000,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let responseTimer: ReturnType<typeof setTimeout> | undefined;
+  let stage = 'draining HTTP connections';
   const closeIdle = setInterval(() => server.closeIdleConnections(), 100);
   const drain = async () => {
     server.keepAliveTimeout = 1;
+    server.beginShutdown?.();
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
       server.closeIdleConnections();
+      responseTimer = setTimeout(
+        () => {
+          try {
+            server.interruptResponses?.();
+          } catch (error) {
+            reject(error);
+          } finally {
+            server.closeAllConnections();
+          }
+        },
+        Math.min(30_000, timeoutMs / 2),
+      );
     });
+    clearTimeout(responseTimer);
+    stage = 'flushing storage and stopping background work';
     await server.shutdown?.();
   };
   try {
@@ -154,12 +186,17 @@ export async function shutdownServer(
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           server.closeAllConnections();
-          reject(new Error('Graceful shutdown timed out after 60s; records may be lost'));
+          reject(
+            new Error(
+              `Graceful shutdown timed out after ${timeoutMs / 1000}s while ${stage}; records may be lost`,
+            ),
+          );
         }, timeoutMs);
       }),
     ]);
   } finally {
     clearInterval(closeIdle);
-    if (timer) clearTimeout(timer);
+    clearTimeout(responseTimer);
+    clearTimeout(timer);
   }
 }

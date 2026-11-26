@@ -289,7 +289,7 @@ export function createLoomServer({
     warn(`${message}：${errorReason(error)}`, printed);
   };
   const active = new Set<string>();
-  let homeStopped = false;
+  let shuttingDown = false;
   let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
   let homeCachePending: Promise<void> | undefined;
   let homeCacheRetryMs = 0;
@@ -311,11 +311,11 @@ export function createLoomServer({
     return overviewSnapshot;
   };
   const warmHomeCache = () => {
-    if (homeStopped || homeCachePending || homeCacheTimer) return;
+    if (shuttingDown || homeCachePending || homeCacheTimer) return;
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
-      for (let i = 0; i < 8 && !homeStopped; i++) {
+      for (let i = 0; i < 8 && !shuttingDown; i++) {
         const refreshed = await storage.refreshHomeCache(1);
         signal?.throwIfAborted();
         if (refreshed.updated && overviewSnapshot)
@@ -325,7 +325,7 @@ export function createLoomServer({
       homeCacheRetryMs = 0;
     })
       .catch((error) => {
-        if (homeStopped) return;
+        if (shuttingDown) return;
         if (isTransientStorageError(error)) {
           homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
         } else {
@@ -335,7 +335,7 @@ export function createLoomServer({
       })
       .finally(() => {
         homeCachePending = undefined;
-        if (!homeStopped) {
+        if (!shuttingDown) {
           homeCacheTimer = setTimeout(() => {
             homeCacheTimer = undefined;
             warmHomeCache();
@@ -344,7 +344,7 @@ export function createLoomServer({
       });
   };
   const scheduleHomeOverview = (delay: number) => {
-    if (homeStopped) return;
+    if (shuttingDown) return;
     if (overviewTimer) clearTimeout(overviewTimer);
     overviewTimer = setTimeout(() => {
       overviewTimer = undefined;
@@ -352,7 +352,7 @@ export function createLoomServer({
     }, delay).unref();
   };
   const refreshHomeOverview = () => {
-    if (homeStopped) return false;
+    if (shuttingDown) return false;
     if (costTotalsPending) return true;
     const wait = overviewNextAt - Date.now();
     if (wait > 0) {
@@ -373,7 +373,7 @@ export function createLoomServer({
       return totals;
     })
       .catch((error) => {
-        if (homeStopped) throw error;
+        if (shuttingDown) throw error;
         if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
         overviewHistoryChanged = isSessionCostHistoryChanged(error);
         if (overviewHistoryChanged) {
@@ -498,6 +498,7 @@ export function createLoomServer({
   const payloadMessages = new Map<string, PiRecord[]>();
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
   const pendingFinishes = new Set<Promise<void>>();
+  const activeResponses = new Set<() => void>();
   const failed = (id: string, error: unknown) => {
     missing++;
     storageError = String(error);
@@ -1010,6 +1011,10 @@ export function createLoomServer({
           }
           if (piMutation) {
             json(res, 409, { error: 'Session operation in progress' });
+            return;
+          }
+          if (shuttingDown) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
             return;
           }
           void sync.scan(mode, target).catch((error) => warnError('pi 同步失败', error));
@@ -1702,7 +1707,7 @@ export function createLoomServer({
       } finally {
         clearTimeout(bodyTimer);
       }
-      if (bodyTimedOut) return;
+      if (bodyTimedOut || res.destroyed) return;
       const body = Buffer.concat(chunks, bytes);
       chunks.length = 0;
       let payload: Record<string, unknown>;
@@ -1762,6 +1767,7 @@ export function createLoomServer({
           warnError(`审核分支归属缺失，请求继续转发（${id}）`, error);
         }
       }
+      if (res.destroyed) return;
       const record = {
         id,
         createdAt,
@@ -1847,11 +1853,11 @@ export function createLoomServer({
       let capturedBytes = 0;
       let truncated = false;
       let unsupportedEncoding = false;
-      // `clientClosed` defers the "was the stream actually complete?" decision to the decoded
-      // result so a hang-up after the terminal chunk is not recorded as an interruption.
-      const finish = (error: string | null, clientClosed = false) => {
+      // A closed connection can already have delivered the terminal chunk.
+      const finish = (error: string | null, disconnected = false) => {
         if (finished) return;
         finished = true;
+        activeResponses.delete(interrupt);
         const raw = unsupportedEncoding ? '' : captured.join('') + decoder.end();
         captured.length = 0;
         if (unsupportedEncoding) error = 'Unsupported upstream content encoding';
@@ -1859,7 +1865,7 @@ export function createLoomServer({
         const pending = details
           .decode(raw, payload.stream === true)
           .catch(() => decodeResponse(raw, payload.stream === true))
-          .then((decoded) => persist(raw, decoded, error, clientClosed));
+          .then((decoded) => persist(raw, decoded, error, disconnected));
         // Shutdown waits for this so the last response still reaches the queue before it closes.
         pendingFinishes.add(pending);
         void pending.then(
@@ -1871,15 +1877,11 @@ export function createLoomServer({
         raw: string,
         decoded: ReturnType<typeof decodeResponse>,
         error: string | null,
-        clientClosed: boolean,
+        disconnected: boolean,
       ) => {
         record.response = { raw, ...decoded };
         record.error =
-          (clientClosed && decoded.complete
-            ? null
-            : clientClosed
-              ? 'Client disconnected'
-              : error) ??
+          (disconnected && decoded.complete ? null : error) ??
           (truncated ? 'Response exceeds 32 MiB capture limit' : record.response.upstreamError);
         if (record.error || record.status >= 400) record.response.complete = false;
         if (requestTicket.accepted) {
@@ -1960,14 +1962,15 @@ export function createLoomServer({
         if (!res.headersSent) json(res, 502, { error: 'Upstream connection failed or timed out' });
         else res.destroy();
       });
+      const disconnect = (reason: string) => {
+        finish(reason, true);
+        incoming?.destroy();
+        outgoing.destroy();
+      };
+      const interrupt = () => disconnect('Server shutdown interrupted the upstream response');
+      activeResponses.add(interrupt);
       res.on('close', () => {
-        if (!res.writableFinished) {
-          // pi 收到 [DONE] 后会立刻挂断，而上游可能还开着连接：流已经完整结束就不算中断，
-          // 否则每次正常回答都会被记成「客户端断开」。
-          finish(null, true);
-          incoming?.destroy();
-          outgoing.destroy();
-        }
+        if (!res.writableFinished) disconnect('Client disconnected');
       });
       responseOwnsRequest = true;
       outgoing.end(body);
@@ -2010,32 +2013,44 @@ export function createLoomServer({
   server.once('listening', () => {
     void replayOffline();
   });
+  let backgroundStopped: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  const stopBackground = () => {
+    if (backgroundStopped) return backgroundStopped;
+    syncStarted = false;
+    clearInterval(offlineTimer);
+    shuttingDown = true;
+    homeController.abort();
+    if (homeCacheTimer) clearTimeout(homeCacheTimer);
+    if (overviewTimer) clearTimeout(overviewTimer);
+    backgroundStopped = Promise.allSettled([
+      offlineJournal.stop(),
+      offlinePending,
+      homeCachePending,
+      costTotalsPending?.catch(() => {}),
+      auditBackfill,
+      sync.stop(),
+    ]);
+    return backgroundStopped;
+  };
   return Object.assign(server, {
     ready: () => storage.waitUntilReady(),
     startSync: () => {
       syncStarted = true;
       sync.start();
     },
+    beginShutdown: () => {
+      void stopBackground();
+    },
+    interruptResponses: () => {
+      // Register the completion writes before the HTTP server closes the sockets.
+      for (const interrupt of activeResponses) interrupt();
+    },
     async shutdown(): Promise<void> {
-      syncStarted = false;
-      clearInterval(offlineTimer);
-      await offlineJournal.stop();
-      await offlinePending;
-      homeStopped = true;
-      homeController.abort();
-      if (homeCacheTimer) clearTimeout(homeCacheTimer);
-      if (overviewTimer) clearTimeout(overviewTimer);
-      await homeCachePending;
-      await costTotalsPending?.catch(() => {});
       const errors: unknown[] = [];
-      // 归属扫描和请求写入排队走同一个存储通道，关队列前先让它落地。
-      await auditBackfill;
-      try {
-        await sync.stop();
-        while (pendingFinishes.size) await Promise.allSettled([...pendingFinishes]);
-      } catch (error) {
-        errors.push(error);
+      for (const result of await stopBackground()) {
+        if (result.status === 'rejected') errors.push(result.reason);
       }
+      while (pendingFinishes.size) await Promise.allSettled([...pendingFinishes]);
       try {
         const drained = await queue?.close();
         if (drained === false) {

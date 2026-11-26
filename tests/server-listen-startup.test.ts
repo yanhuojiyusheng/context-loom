@@ -195,6 +195,70 @@ test('shutdown drains a pending proxy write, releases the lock, and permits rest
   }
 });
 
+test('shutdown saves a stalled proxy response before releasing the port for restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shutdown-stalled-'));
+  const partial = 'data: {"choices":[{"delta":{"content":"partial reply"}}]}\n\n';
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(partial);
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamAddress = upstream.address();
+  assert(upstreamAddress && typeof upstreamAddress !== 'string');
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const address = probe.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const options = { baseUrl, port: address.port, dataDir: dir };
+  let server: Awaited<ReturnType<typeof listen>> | undefined;
+  try {
+    server = await listen(options);
+    const upstreamUrl = `http://127.0.0.1:${upstreamAddress.port}`;
+    const response = await fetch(
+      `${baseUrl}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-loom-session': 'shutdown-stalled' },
+        body: JSON.stringify({
+          model: 'test',
+          messages: [{ role: 'user', content: 'hello' }],
+          stream: true,
+        }),
+      },
+    );
+    assert.equal(response.status, 200);
+    const id = response.headers.get('x-loom-record-id');
+    assert.ok(id);
+    const reader = response.body!.getReader();
+    const chunk = await reader.read();
+    assert.equal(Buffer.from(chunk.value ?? []).toString(), partial);
+    const disconnected = assert.rejects(reader.read());
+    await Promise.all([shutdownServer(server, 1_000), disconnected]);
+    server = undefined;
+    server = await listen(options);
+    const saved = await fetch(`${baseUrl}/api/requests/${id}`);
+    assert.equal(saved.status, 200);
+    const detail = (await saved.json()) as {
+      state: string;
+      error: string;
+      response: { raw: string; complete: boolean };
+    };
+    assert.match(detail.error, /shutdown interrupted/i);
+    assert.equal(detail.response.raw, partial);
+    assert.equal(detail.response.complete, false);
+  } finally {
+    if (server) {
+      if (server.listening) await shutdownServer(server);
+      else await server.shutdown();
+    }
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('POST /api/shutdown requires the per-process token and same-origin host', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-shutdown-token-'));
   const probe = createServer();
