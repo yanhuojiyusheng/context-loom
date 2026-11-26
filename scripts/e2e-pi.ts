@@ -34,16 +34,63 @@ async function listen(server: Server) {
   assert(address && typeof address !== 'string');
   return address.port;
 }
-const requests: Array<{ url: string; authorization: string | undefined }> = [];
+const requests: Array<{
+  url: string;
+  authorization: string | undefined;
+  apiKey: string | string[] | undefined;
+}> = [];
+const anthropicDeltas = ['loom-anthropic-', 'stream-ok'];
+const anthropicReply = anthropicDeltas.join('');
+let anthropicResponseId: string | undefined;
+let anthropicWire: string | undefined;
 let replyNumber = 0;
 const upstream = createServer(async (req, res) => {
   const responseId = `fixture-${++replyNumber}`;
-  requests.push({ url: req.url ?? '', authorization: req.headers.authorization });
+  const { authorization } = req.headers;
+  requests.push({ url: req.url ?? '', authorization, apiKey: req.headers['x-api-key'] });
   for await (const _ of req) {
     /* drain */
   }
   assert.equal(req.headers['x-loom-session'], undefined);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (req.url === '/anthropic-api/v1/messages') {
+    anthropicResponseId = responseId;
+    const events = [
+      {
+        type: 'message_start',
+        message: {
+          id: responseId,
+          type: 'message',
+          role: 'assistant',
+          model: 'anthropic-test',
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 11, output_tokens: 0 },
+        },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      ...anthropicDeltas.map((text) => ({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text },
+      })),
+      { type: 'content_block_stop', index: 0 },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 5 },
+      },
+      { type: 'message_stop' },
+    ];
+    const frames = events.map(
+      (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+    );
+    anthropicWire = frames.join('');
+    for (const frame of frames) res.write(frame);
+    res.end();
+    return;
+  }
   if (req.url === '/responses-api/responses') {
     res.end(
       `data: ${JSON.stringify({ type: 'response.completed', response: { id: responseId, status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } } })}\n\n`,
@@ -84,6 +131,11 @@ try {
               id: 'responses-test',
               api: 'openai-responses',
               baseUrl: `http://127.0.0.1:${stubPort}/responses-api`,
+            },
+            {
+              id: 'anthropic-test',
+              api: 'anthropic-messages',
+              baseUrl: `http://127.0.0.1:${stubPort}/anthropic-api`,
             },
             {
               id: 'second-test',
@@ -262,6 +314,7 @@ try {
     const second = await runPi();
     assert.match(second.output, /loom-e2e-ok/, second.errors);
     assert.equal(await ownService(), servicePid, 'second pi must reuse the same service');
+    const expectedModelRequests = 9;
     type RequestRow = { id: string; sessionId: string };
     const rpc = spawn(
       process.execPath,
@@ -314,13 +367,34 @@ try {
       throw new Error(`RPC event timed out: ${rpcErrors}`);
     };
     try {
-      for (const modelId of ['local-test', 'responses-test', 'second-test', 'local-test']) {
+      for (const modelId of [
+        'local-test',
+        'responses-test',
+        'anthropic-test',
+        'second-test',
+        'local-test',
+      ]) {
         rpc.stdin.write(
           `${JSON.stringify({ id: modelId, type: 'set_model', provider: 'loom-e2e', modelId })}\n`,
         );
         assert.equal((await waitEvent((event) => event.id === modelId)).success, true, rpcErrors);
+        events.length = 0;
         rpc.stdin.write(`${JSON.stringify({ type: 'prompt', message: 'say ok' })}\n`);
-        const end = await waitEvent((event) => event.type === 'agent_end');
+        const deltas: string[] = [];
+        let end: RpcEvent;
+        for (;;) {
+          const event = await waitEvent(
+            (item) => item.type === 'agent_end' || item.type === 'message_update',
+          );
+          if (event.type === 'agent_end') {
+            end = event;
+            break;
+          }
+          const update = event.assistantMessageEvent;
+          if (update?.type === 'text_delta' && typeof update.delta === 'string')
+            deltas.push(update.delta);
+        }
+        if (modelId === 'anthropic-test') assert.deepEqual(deltas, anthropicDeltas, rpcErrors);
         assert(
           !end.messages?.some((message) => message.stopReason === 'error'),
           JSON.stringify(end),
@@ -331,21 +405,29 @@ try {
         [
           '/v1/chat/completions',
           '/responses-api/responses',
+          '/anthropic-api/v1/messages',
           '/second-api/chat/completions',
           '/v1/chat/completions',
         ],
       );
-      assert(requests.every((req) => req.authorization === `Bearer ${fakeKey}`));
+      for (const { url, authorization, apiKey } of requests) {
+        if (url === '/anthropic-api/v1/messages') assert.equal(apiKey, fakeKey);
+        else assert.equal(authorization, `Bearer ${fakeKey}`);
+      }
       let allRows: RequestRow[] = [];
       const replayDeadline = Date.now() + 10_000;
       while (true) {
         allRows = await (await fetch(`${baseUrl}/api/requests`)).json();
         const pending = await readdir(join(dataDir, 'pi-pending'));
-        if (allRows.length >= 8 && pending.length === 0) break;
+        if (allRows.length >= expectedModelRequests && pending.length === 0) break;
         assert(Date.now() < replayDeadline, `Background replay pending: ${pending.length} files`);
         await new Promise((done) => setTimeout(done, 25));
       }
-      assert.equal(allRows.length, 8, 'each model request must be recorded exactly once');
+      assert.equal(
+        allRows.length,
+        expectedModelRequests,
+        'each model request must be recorded exactly once',
+      );
       const recovered = allRows.filter((row) => fallbackIds.has(row.id));
       assert.equal(recovered.length, 2, 'recovery must import both direct requests');
       for (const row of recovered) {
@@ -356,6 +438,7 @@ try {
       }
       const normal = allRows.filter((row) => !fallbackIds.has(row.id));
       assert.equal(new Set(normal.map((row) => row.sessionId)).size, 3);
+      let anthropicRecords = 0;
       for (const row of normal) {
         assert(!row.sessionId.startsWith('unassigned-'));
         const response = await fetch(`${baseUrl}/api/requests/${encodeURIComponent(row.id)}`);
@@ -365,7 +448,22 @@ try {
         const record = JSON.parse(text);
         assert.equal(record.response.complete, true);
         assert.equal(record.piCapture, 'memory');
+        if (record.request.model === 'anthropic-test') {
+          anthropicRecords++;
+          assert.equal(record.state, 'complete');
+          assert.equal(record.status, 200);
+          assert.equal(record.response.responseId, anthropicResponseId);
+          assert.equal(record.response.model, 'anthropic-test');
+          assert.equal(record.response.usage.prompt_tokens, 11);
+          assert.equal(record.response.usage.completion_tokens, 5);
+          assert.deepEqual(record.response.messages, [
+            { role: 'assistant', content: [{ type: 'text', text: anthropicReply }] },
+          ]);
+          assert.equal(record.response.raw, anthropicWire);
+        }
       }
+      assert.equal(anthropicRecords, 1);
+      console.log('PASS: real pi Anthropic Messages streams deltas and saves the complete reply');
       console.log('PASS: background replay commits and clears both original-upstream archives');
       console.log(
         'PASS: real pi RPC switches mixed APIs and per-model upstreams without double proxying',
@@ -449,7 +547,7 @@ try {
     assert.notEqual(captured.source, 'pi-history');
     assert.equal(
       (await (await fetch(`${baseUrl}/api/requests`)).json()).length,
-      9,
+      expectedModelRequests + 1,
       'imported history must not be counted as proxy requests',
     );
     assert.equal(hash(await readFile(sessionFile)), hash(bytes), 'sync must not write to pi files');
@@ -508,7 +606,10 @@ try {
     assert.deepEqual(await sessionRequests(2), updated);
     assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'available');
     assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
-    assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 10);
+    assert.equal(
+      (await (await fetch(`${baseUrl}/api/requests`)).json()).length,
+      expectedModelRequests + 2,
+    );
     // Keep the file identity: deleting and recreating can allocate another inode, which is
     // deliberately treated as a separate source rather than recovery of this source.
     const missingSessionFile = join(root, 'temporarily missing session.jsonl');

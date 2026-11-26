@@ -6,6 +6,7 @@ export interface RpcEvent {
   id?: string;
   success?: boolean;
   messages?: Array<{ stopReason?: string }>;
+  assistantMessageEvent?: { type: string; delta?: string };
 }
 
 /** Keep non-protocol output for failure diagnostics without dropping subsequent events. */
