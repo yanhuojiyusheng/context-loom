@@ -313,6 +313,62 @@ test('a directory that is not readable fails the pass with the directory stage',
   }
 });
 
+test('unacknowledged archives at the head cannot starve the ones behind them', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-fair-'));
+  const records = Array.from({ length: 20 }, () => input());
+  const attempts = new Map<string, number>();
+  const journal = new PiRequestJournal(dir, async (record) => {
+    attempts.set(record.id, (attempts.get(record.id) ?? 0) + 1);
+    return false;
+  });
+  try {
+    for (const record of records) {
+      await journal.begin(record);
+      await journal.finish(record.id, assistant, { replay: false });
+    }
+    // Each pass may touch at most 16 archives; repeating the same prefix would leave the rest
+    // untouched forever, so a few passes must cover every archive.
+    for (let pass = 0; pass < 3; pass++) await journal.replay().catch(() => undefined);
+    const untouched = records.filter((record) => !attempts.has(record.id));
+    assert.deepEqual(
+      untouched.map((record) => record.id),
+      [],
+      'every archive was offered for persistence at least once',
+    );
+    assert.equal(
+      (await readdir(dir)).length,
+      records.length * 2,
+      'nothing is deleted unacknowledged',
+    );
+  } finally {
+    journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a pass still stops at its quota and only confirmed archives are deleted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-quota-'));
+  const records = Array.from({ length: 20 }, () => input());
+  const journal = new PiRequestJournal(dir, async () => true);
+  try {
+    for (const record of records) {
+      await journal.begin(record);
+      await journal.finish(record.id, assistant, { replay: false });
+    }
+    await journal.replay();
+    assert.equal(
+      (await readdir(dir)).length,
+      (records.length - 16) * 2,
+      'one pass persists at most sixteen archives',
+    );
+    for (let pass = 0; pass < 4 && (await readdir(dir)).length; pass++) await journal.replay();
+    assert.deepEqual(await readdir(dir), [], 'the rest are persisted by later passes');
+  } finally {
+    journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('an unreadable archive is reported as read while other archives still replay', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-read-'));
   const good = input();

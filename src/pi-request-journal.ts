@@ -86,6 +86,8 @@ export class PiRequestJournal {
   >();
   private running: Promise<void> | undefined;
   private stopped = false;
+  // Last archive this journal offered, so a stable directory order cannot permanently hide the rest.
+  private cursor: string | undefined;
   // IDs whose files are already acknowledged but not yet gone; retried before any new send.
   private readonly cleanup = new Set<string>();
   constructor(directory: string, send: (record: PiReplayRecord) => Promise<boolean>) {
@@ -231,7 +233,13 @@ export class PiRequestJournal {
       }
     }
     const names = new Set(files);
-    for (const name of files) {
+    // Continue after the archive handled last round instead of restarting at `readdir` order.
+    const cursor = this.cursor;
+    const ordered =
+      cursor === undefined
+        ? files
+        : [...files.filter((name) => name > cursor), ...files.filter((name) => name <= cursor)];
+    for (const name of ordered) {
       if (this.stopped || processed >= passLimit) break;
       if (!name.endsWith('.request.json')) continue;
       const id = name.slice(0, -'.request.json'.length);
@@ -253,6 +261,7 @@ export class PiRequestJournal {
             continue;
         }
         processed++;
+        this.cursor = name;
         stage = 'send';
         // Normal successful captures need just a tiny ACK probe, not another context transfer.
         let persisted = await this.send(metadata);
