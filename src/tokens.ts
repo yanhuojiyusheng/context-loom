@@ -211,6 +211,22 @@ function contentUnits(
       return;
     }
     if (['image', 'image_url', 'input_image'].includes(String(item.type))) {
+      // The compact current-context view keeps the part path and records the exact dimensions,
+      // so image tokens stay identical without sending the base64 payload through the worker.
+      const marker = object(item.loom);
+      if (
+        typeof marker.ref === 'string' &&
+        typeof marker.width === 'number' &&
+        marker.width > 0 &&
+        typeof marker.height === 'number' &&
+        marker.height > 0
+      ) {
+        const detail = object(item.image_url).detail ?? item.detail ?? 'auto';
+        const estimateValue = imageTokenEstimate(marker.width, marker.height, String(detail));
+        if (estimateValue === undefined) unknownImages.push(partPath);
+        else imageUnits[partPath] = estimateValue;
+        return;
+      }
       const url = typeof item.image_url === 'string' ? item.image_url : object(item.image_url).url;
       const source =
         typeof url === 'string'

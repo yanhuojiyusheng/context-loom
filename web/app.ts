@@ -192,6 +192,7 @@ interface PiCurrentSnapshot {
   thinkingLevel: string | null;
   busy?: boolean;
   sessionName?: string;
+  omitted?: { images: number; bytes: number };
 }
 interface PiCurrentView {
   state: 'offline' | 'waiting' | 'conflict' | 'unsupported' | 'ready' | 'error';
@@ -1071,6 +1072,8 @@ function block(
   path?: string,
   shareTitle?: string,
 ) {
+  let shownValue = value;
+  let shownRaw = rawValue;
   const box = node('details', undefined, `content-block block-${kind}`);
   if (path !== undefined) box.dataset.tokenPath = path;
   // Collapsed by default; only the newest answered turn is opened by render().
@@ -1078,11 +1081,11 @@ function block(
   const summary = node('summary');
   // 正文、原始 JSON 和图片标记都等到第一次展开再构造：折叠时只建标题里的预览。
   let text: string | undefined;
-  const textOfValue = () => (text ??= textOf(value));
+  const textOfValue = () => (text ??= textOf(shownValue));
   let rawText: string | undefined;
-  const textOfRaw = () => (rawText ??= rawValue === value ? textOfValue() : textOf(rawValue));
+  const textOfRaw = () => (rawText ??= shownRaw === shownValue ? textOfValue() : textOf(shownRaw));
   const previewSource =
-    kind === 'image' ? undefined : kind === 'call' ? callPreview(value) : textOfValue();
+    kind === 'image' ? undefined : kind === 'call' ? callPreview(shownValue) : textOfValue();
   const preview = previewSource === undefined ? '' : previewOf(previewSource);
   const previewNode = node(
     'span',
@@ -1104,13 +1107,73 @@ function block(
   let raw = false;
   let remoteImageLoaded = false;
   let populated = false;
+  // Compact current-context images arrive as path-addressed stubs; fetch the exact part on first
+  // expansion and leave the legacy full-payload rendering untouched.
+  let compactImageLoaded = false;
+  let compactImageState: 'idle' | 'loading' | 'error' = 'idle';
+  let compactImageError = '';
+  const loadCompactImage = async (ref: string) => {
+    const expected = piCurrentSnapshotId;
+    const version = piCurrentVersion;
+    const params = new URLSearchParams({
+      session: sessionId ?? '',
+      snapshot: expected ?? '',
+      path: ref,
+    });
+    if (piCurrentInstance) params.set('instance', piCurrentInstance);
+    try {
+      const loaded = await api<{ snapshotId: string; value: unknown }>(
+        `/api/pi/current/content?${params}`,
+      );
+      if (version !== piCurrentVersion || expected !== piCurrentSnapshotId) return;
+      shownValue = loaded.value;
+      shownRaw = loaded.value;
+      text = undefined;
+      rawText = undefined;
+      compactImageLoaded = true;
+      compactImageState = 'idle';
+      renderBody();
+    } catch (error) {
+      if (version !== piCurrentVersion || expected !== piCurrentSnapshotId || isAbort(error))
+        return;
+      compactImageState = 'error';
+      compactImageError =
+        error instanceof ApiResponseError && error.status === 409
+          ? '当前上下文已更新，请刷新页面'
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      renderBody();
+    }
+  };
   const renderBody = () => {
     populated = true;
     body.dataset.view = raw ? 'raw' : 'rendered';
     box.dataset.view = body.dataset.view;
     body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
     body.setAttribute('aria-label', body.title);
-    const image = kind === 'image' ? object(value) : undefined;
+    const image = kind === 'image' ? object(shownValue) : undefined;
+    const loom = object(image?.loom);
+    const loomRef = typeof loom?.ref === 'string' ? loom.ref : undefined;
+    if (kind === 'image' && loomRef && !compactImageLoaded) {
+      if (compactImageState === 'idle') {
+        compactImageState = 'loading';
+        void loadCompactImage(loomRef);
+      }
+      if (!raw) {
+        if (compactImageState === 'error') {
+          const retry = node('button', '重新加载图片');
+          retry.type = 'button';
+          retry.addEventListener('click', () => {
+            compactImageState = 'idle';
+            compactImageError = '';
+            renderBody();
+          });
+          body.replaceChildren(node('p', `图片按需加载失败：${compactImageError}`, 'note'), retry);
+        } else body.replaceChildren(node('p', '正在加载图片…', 'muted'));
+        return;
+      }
+    }
     const source = object(image?.source);
     const url =
       typeof image?.image_url === 'string' ? image.image_url : object(image?.image_url)?.url;
@@ -1139,7 +1202,7 @@ function block(
       body.replaceChildren(preview);
     } else {
       body.replaceChildren(
-        raw || typeof value !== 'string'
+        raw || typeof shownValue !== 'string'
           ? jsonOrPre(textOfRaw(), false, jsonState)
           : kind === 'skills'
             ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
@@ -1772,6 +1835,9 @@ const tokenMapLabels: Record<TokenMapKind, string> = {
   unattributed: '未归因用量',
 };
 function tokenMapImageSummary(part: Record<string, unknown>): string {
+  const marker = object(part.loom);
+  if (typeof marker?.ref === 'string')
+    return `[图片按需加载 · ${typeof marker.mimeType === 'string' ? marker.mimeType : 'image'}]`;
   const imageUrl = object(part.image_url);
   const url =
     typeof part.image_url === 'string'
@@ -2634,6 +2700,14 @@ function drawPiCurrent(result: PiCurrentView): void {
       );
     if (snapshot.busy)
       build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
+    if (snapshot.omitted?.images)
+      build.append(
+        node(
+          'p',
+          `已省略 ${snapshot.omitted.images} 张内联图片（约 ${formatBytes(snapshot.omitted.bytes)}），展开消息时按需加载原图；文字与消息顺序保持不变。`,
+          'muted',
+        ),
+      );
     const estimate = piCurrentTokens;
     droppedThinking = {};
     backfilledTokens = {};
@@ -2715,6 +2789,8 @@ async function renderPiCurrent(force = false): Promise<void> {
   if (piCurrentInstance) query.set('instance', piCurrentInstance);
   if (piCurrentSnapshotId && piCurrentSnapshot) query.set('since', piCurrentSnapshotId);
   if (force) query.set('refresh', '1');
+  // Opt in to the bounded payload; older servers ignore the unknown parameter and stay legacy.
+  query.set('compact', '1');
   try {
     const result = await api<PiCurrentView>(`/api/pi/current?${query}`, {
       ...(controller ? { signal: controller.signal } : {}),

@@ -44,12 +44,15 @@ SQLite 删除首先释放可复用页，数据库文件不一定立即缩小。�
 ## 本地接口与资源边界
 
 ```http
-GET /api/pi/current?session=<会话ID>&instance=<可选实例ID>&since=<可选快照ID>&refresh=1
+GET /api/pi/current?session=<会话ID>&instance=<可选实例ID>&since=<可选快照ID>&refresh=1&compact=1
+GET /api/pi/current/content?session=<会话ID>&snapshot=<快照ID>&path=<消息路径>
 POST /api/pi/current/poll
 POST /api/pi/current/publish
 ```
 
 GET 优先读取文件，`ready` 返回 `snapshotId`、`snapshot` 和后台计算的 `tokens`。响应中的 `snapshot.contextFormat="request"` 表示 `messages` / `tools` 已转换为请求视图的统一格式；`systemPrompt` 是有效指令元数据，页面不会再次把它追加到消息里。文件来源为 `snapshot.source="session-file"`，包含 `sourcePath`、`recordedAt`、`partial`；`since` 命中时省略正文，返回 `unchanged: true`。`refresh=1` 重新查找和读取文件。找不到文件时可返回运行时的 `offline`、`waiting`、`conflict`、`unsupported`、`error` 或 `ready`；文件解析失败不会被旧的运行时内容覆盖。
+
+网页使用 `compact=1` 获取有界响应：消息、工具、思考、文本和图片位置保持不变，只把内联 base64 图片替换为同形状的空占位和 `loom` 标记（`ref`、字节数、MIME、能读出的宽高），并在 `snapshot.omitted` 汇总省略的张数和字节数。远端图片 URL 不省略。旧客户端不传该参数，仍收到完整内联内容。展开仍被省略的图片块时，页面按 `loom.ref` 请求 `/api/pi/current/content`，服务端从同一份文件或运行时快照重新转换并返回该路径的完整原值；快照已变化返回 HTTP 409，路径不存在返回 404。分块 token 仍在服务端按完整请求口径计算：标记携带精确宽高，worker 只收到紧凑请求，不会把省略后的空图片误记为未知或零 token；读不出宽高的图片保持未知，和完整请求的语义一致。
 
 `poll` / `publish` 供可选扩展使用，发布必须匹配查看需求、实例、会话、分支和版本。`poll` 消息最大 64 KiB，`publish` 和 `/api/pi/replay` 单次上传最大 512 MiB。三个接口共享 512 MiB 的并发请求正文预算，超出预算时返回 HTTP 503 和 `Retry-After: 1`。正文须在 120 秒内读完，超时返回 HTTP 408 并释放预算。上传仍需解析完整 JSON，解析对象和运行时快照另占内存。运行时快照合计上限为 512 MiB。接口保留 Host/Origin 限制，不导出凭据。
 

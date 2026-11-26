@@ -31,6 +31,12 @@ test('current context is requested only while viewed and a changed revision repl
   const ready = broker.view('session');
   assert.equal(ready.state, 'ready');
   assert.deepEqual(ready.snapshot, snapshot);
+  assert.deepEqual(broker.cachedSnapshot('session', 'instance-a'), {
+    snapshotId: ready.snapshotId,
+    snapshot,
+  });
+  assert.equal(broker.cachedSnapshot('session', 'instance-b'), undefined);
+  assert.equal(broker.cachedSnapshot('missing'), undefined);
   assert.equal(broker.poll(hello).wanted, false);
   assert.equal(broker.view('session', undefined, ready.snapshotId).snapshot, undefined);
   assert.equal(broker.poll({ ...hello, revision: 2 }).wanted, true);
@@ -50,6 +56,7 @@ test('current context is requested only while viewed and a changed revision repl
   );
   now = 30000;
   assert.equal(broker.view('session').state, 'offline');
+  assert.equal(broker.cachedSnapshot('session'), undefined);
 });
 
 test('multiple live Pi instances require a choice, and late or foreign replies are rejected', () => {

@@ -208,6 +208,7 @@ async function page(
     instances: [],
   };
   let currentGate: Promise<Response> | undefined;
+  let currentContent: Record<string, unknown> = {};
   let historicalProjection: typeof detail | undefined;
   // 历史投影变化只可能来自来源文件变化：改投影时同时推进 updatedAt，和真实服务一样。
   let projectionRevision = 0;
@@ -455,6 +456,14 @@ async function page(
         });
       }
       if (path === '/api/status') return Response.json({ warnings: [] });
+      if (path.startsWith('/api/pi/current/content?')) {
+        const params = new URL(path, 'http://localhost').searchParams;
+        if (params.get('snapshot') !== piCurrent.snapshotId)
+          return Response.json({ error: 'stale' }, { status: 409 });
+        const value = currentContent[params.get('path') ?? ''];
+        if (value === undefined) return Response.json({ error: 'missing' }, { status: 404 });
+        return Response.json({ snapshotId: piCurrent.snapshotId, value });
+      }
       if (path.startsWith('/api/pi/current?')) {
         if (currentGate) return currentGate;
         const since = new URL(path, 'http://localhost').searchParams.get('since');
@@ -579,6 +588,9 @@ async function page(
     setPiCurrent: (next: Record<string, unknown>) => {
       piCurrent = next;
       currentGate = undefined;
+    },
+    setPiCurrentContent: (next: Record<string, unknown>) => {
+      currentContent = next;
     },
     delayPiCurrent: () => {
       const pending = Promise.withResolvers<Response>();
@@ -6587,4 +6599,87 @@ test('home cost totals are not refetched while the data is unchanged', async () 
   await view.poll();
   await tick();
   assert.equal(costCalls(), baseline + 1);
+});
+
+test('Pi 当前 requests a compact view and loads the exact image part on demand', async () => {
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB';
+  const compactCurrent = {
+    state: 'ready',
+    sessionId: 'session',
+    instanceId: 'instance-a',
+    snapshotId: 'snapshot-compact',
+    instances: [{ instanceId: 'instance-a', branchId: 'live-leaf' }],
+    tokens: {
+      backend: null,
+      scale: { hidden: null, messages: 1, tools: 1 },
+      units: { 'messages[0].content[0]': 4 },
+      imageUnits: { 'messages[0].content[1]': 100 },
+      unknownImages: [],
+      unknownReasoning: [],
+      estimated: 104,
+    },
+    snapshot: {
+      capturedAt: '2026-01-02T00:00:00Z',
+      branchId: 'live-leaf',
+      contextFormat: 'request',
+      systemPrompt: '',
+      tools: [],
+      model: { provider: 'native', id: 'native-model', api: 'openai-completions' },
+      thinkingLevel: 'high',
+      omitted: { images: 1, bytes: 1234 },
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '紧凑问题' },
+            {
+              type: 'image_url',
+              image_url: { url: '' },
+              loom: {
+                ref: 'messages[0].content[1]',
+                bytes: 1234,
+                mimeType: 'image/png',
+                width: 1,
+                height: 1,
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const view = await page(
+    '?session=session',
+    [],
+    undefined,
+    [piSource],
+    {},
+    undefined,
+    undefined,
+    compactCurrent,
+  );
+  view.setPiCurrentContent({
+    'messages[0].content[1]': { type: 'image_url', image_url: { url: dataUrl } },
+  });
+  assert(view.el('pi-current').listeners.click);
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+  assert(
+    view.calls.some(
+      ({ path }) => path.startsWith('/api/pi/current?') && path.includes('compact=1'),
+    ),
+  );
+  assert.match(view.el('content').text(), /已省略 1 张内联图片/);
+  assert.match(view.el('content').text(), /紧凑问题/);
+  const load = view.calls.find(({ path }) => path.startsWith('/api/pi/current/content?'));
+  assert(load);
+  assert.match(load.path, /snapshot=snapshot-compact/);
+  assert.match(load.path, /path=messages%5B0%5D.content%5B1%5D/);
+  const image = descendants([view.el('content')]).find(
+    (item) => item.tagName === 'img' && item.className.includes('image-preview'),
+  );
+  assert(image, 'loaded image is rendered');
+  assert.equal(image.attributes.src, dataUrl);
+  assert.doesNotMatch(view.el('content').text(), /图片按需加载失败/);
 });

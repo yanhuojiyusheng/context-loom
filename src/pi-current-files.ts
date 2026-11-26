@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, opendir, realpath } from 'node:fs/promises';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PiCurrentView, PiNativeContext } from './pi-current.ts';
 import { piCurrentMaxBytes } from './pi-current-limits.ts';
@@ -16,6 +16,8 @@ import { isInsideSyncRoot } from './pi-sync.ts';
 
 type Source = { path: string; root: string };
 const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+/** Records opened per directory-scan batch; one at a time left the socket idle for seconds. */
+const scanBatch = 64;
 const record = (value: unknown): PiRecord | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as PiRecord) : undefined;
 
@@ -192,27 +194,37 @@ export class PiCurrentFiles {
           throw error;
         }
         const pending = [{ path: root, depth: 0 }];
+        const sources: Source[] = [];
         while (pending.length) {
           const current = pending.pop();
           if (!current) break;
           if (++directories > 10000 || current.depth > 64)
             throw new Error('Pi session directory scan exceeds its limit');
-          const directory = await opendir(current.path);
-          for await (const item of directory) {
+          // `readdir` collects one directory in a single call; the `opendir` async iterator cost
+          // roughly four times as much across 1723 records.
+          const entries = await readdir(current.path, { withFileTypes: true });
+          for (const item of entries) {
             const path = join(current.path, item.name);
             if (item.isDirectory()) pending.push({ path, depth: current.depth + 1 });
             else if (item.isFile() && item.name.endsWith('.jsonl')) {
               if (++files > 10000) throw new Error('Pi record scan exceeds its file limit');
-              const source = { path, root };
-              let id: string | undefined;
-              try {
-                id = await this.header(source);
-              } catch {
-                continue;
-              } // Partial/new files are retried on the next directory scan.
-              if (id) next.set(id, [...(next.get(id) ?? []), source]);
+              sources.push({ path, root });
             }
           }
+        }
+        // 1723 records cost one round trip each when opened in sequence, so read the identifying
+        // first line in bounded parallel batches instead.
+        for (let at = 0; at < sources.length; at += scanBatch) {
+          const batch = sources.slice(at, at + scanBatch);
+          const headers = await Promise.all(
+            batch.map(
+              (source) => this.header(source).catch(() => undefined), // New files are retried next scan.
+            ),
+          );
+          headers.forEach((id, index) => {
+            const source = batch[index];
+            if (id && source) next.set(id, [...(next.get(id) ?? []), source]);
+          });
         }
       }
       this.index.clear();

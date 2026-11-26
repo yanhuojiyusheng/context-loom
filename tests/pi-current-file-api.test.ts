@@ -255,3 +255,107 @@ test('current-context HTTP upload accepts more than 32 MiB under the explicit 51
     assert.deepEqual(await storage.listPiPayloads(), []);
   });
 });
+
+test('compact current drops inline images and loads the exact original part on demand', async () => {
+  await fixture(async ({ base, roots }) => {
+    const png =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg';
+    const image = `${png.replace(/=+$/, '')}${'A'.repeat(10_000)}`;
+    const path = join(roots, 'images.jsonl');
+    await writeFile(
+      path,
+      `${[
+        { type: 'session', version: 3, id: 'images' },
+        {
+          type: 'message',
+          id: 's',
+          parentId: null,
+          message: { role: 'system', content: 'system' },
+        },
+        {
+          type: 'message',
+          id: 'u',
+          parentId: 's',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'look' },
+              { type: 'image', data: image, mimeType: 'image/png' },
+            ],
+          },
+        },
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n')}\n`,
+    );
+    const response = await fetch(`${base}/api/pi/current?session=images&compact=1`);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.doesNotMatch(body, new RegExp(image.slice(0, 40)));
+    const view = JSON.parse(body) as {
+      state: string;
+      snapshotId: string;
+      snapshot: {
+        omitted: { images: number; bytes: number };
+        messages: Record<string, unknown>[];
+      };
+      tokens: { imageUnits: Record<string, number> };
+    };
+    assert.equal(view.state, 'ready');
+    assert.deepEqual(view.snapshot.omitted, {
+      images: 1,
+      bytes: Buffer.byteLength(image, 'base64'),
+    });
+    const content = view.snapshot.messages[1]?.content;
+    assert.ok(Array.isArray(content));
+    const stub = content[1] as Record<string, unknown>;
+    assert.deepEqual(stub.image_url, { url: '' });
+    assert.deepEqual(stub.loom, {
+      ref: 'messages[1].content[1]',
+      bytes: Buffer.byteLength(image, 'base64'),
+      mimeType: 'image/png',
+      width: 1,
+      height: 1,
+    });
+    assert((view.tokens.imageUnits['messages[1].content[1]'] ?? 0) > 0);
+
+    const query = new URLSearchParams({
+      session: 'images',
+      snapshot: view.snapshotId,
+      path: 'messages[1].content[1]',
+    });
+    const loaded = await fetch(`${base}/api/pi/current/content?${query}`);
+    assert.equal(loaded.status, 200);
+    const exact = (await loaded.json()) as {
+      snapshotId: string;
+      value: { image_url: { url: string } };
+    };
+    assert.equal(exact.snapshotId, view.snapshotId);
+    assert.equal(exact.value.image_url.url, `data:image/png;base64,${image}`);
+
+    query.set('snapshot', 'stale');
+    const conflict = await fetch(`${base}/api/pi/current/content?${query}`);
+    assert.equal(conflict.status, 409);
+    assert.equal(((await conflict.json()) as { snapshotId: string }).snapshotId, view.snapshotId);
+
+    query.set('snapshot', view.snapshotId);
+    query.set('path', 'messages[9].content[9]');
+    const missing = await fetch(`${base}/api/pi/current/content?${query}`);
+    assert.equal(missing.status, 404);
+    query.delete('path');
+    assert.equal((await fetch(`${base}/api/pi/current/content?${query}`)).status, 400);
+
+    // Legacy clients keep receiving the complete inline payload.
+    const legacy = (await (await fetch(`${base}/api/pi/current?session=images`)).json()) as {
+      snapshot: { omitted?: unknown; messages: Record<string, unknown>[] };
+    };
+    assert.equal(legacy.snapshot.omitted, undefined);
+    const legacyContent = legacy.snapshot.messages[1]?.content;
+    assert.ok(Array.isArray(legacyContent));
+    assert.equal(Object(object(legacyContent[1]).image_url).url, `data:image/png;base64,${image}`);
+  });
+});
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}

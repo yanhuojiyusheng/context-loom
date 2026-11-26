@@ -147,12 +147,20 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     };
     assert.equal(demand.wanted, true);
     assert.ok(demand.requestId);
+    const image =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const snapshot = {
       capturedAt: new Date().toISOString(),
       branchId: 'leaf',
       systemPrompt: 'system\0🙂',
       messages: [
-        { role: 'user', content: [{ type: 'text', text: 'runtime only\0🙂' }] },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'runtime only\0🙂' },
+            { type: 'image', data: image, mimeType: 'image/png' },
+          ],
+        },
         {
           role: 'custom',
           customType: 'pi-goal-live-context',
@@ -179,7 +187,16 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
       contextFormat: 'request',
       messages: [
         { role: 'system', content: snapshot.systemPrompt },
-        snapshot.messages[0],
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'runtime only\0🙂' },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/png;base64,${image}` },
+            },
+          ],
+        },
         { role: 'user', content: 'Goal context' },
       ],
       messageOrigins: { 2: { role: 'custom', customType: 'pi-goal-live-context' } },
@@ -190,6 +207,27 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     ).json()) as Record<string, unknown>;
     assert.equal(unchanged.unchanged, true);
     assert.equal(unchanged.snapshot, undefined);
+    const compact = (await (
+      await fetch(`${base}/api/pi/current?session=session&compact=1`)
+    ).json()) as {
+      snapshot: { omitted: { images: number; bytes: number }; messages: Record<string, unknown>[] };
+      tokens: { imageUnits: Record<string, number> };
+    };
+    assert.deepEqual(compact.snapshot.omitted, {
+      images: 1,
+      bytes: Buffer.byteLength(image, 'base64'),
+    });
+    const compactContent = compact.snapshot.messages[1]?.content;
+    assert.ok(Array.isArray(compactContent));
+    assert.deepEqual(object(compactContent[1]).image_url, { url: '' });
+    assert.equal(object(object(compactContent[1]).loom).ref, 'messages[1].content[1]');
+    assert((compact.tokens.imageUnits['messages[1].content[1]'] ?? 0) > 0);
+    const content = (await (
+      await fetch(
+        `${base}/api/pi/current/content?session=session&snapshot=${view.snapshotId}&path=messages[1].content[1]`,
+      )
+    ).json()) as { value: { image_url: { url: string } } };
+    assert.equal(content.value.image_url.url, `data:image/png;base64,${image}`);
     assert.deepEqual(await (await post('poll', hello)).json(), { wanted: false });
     const changed = { ...hello, revision: 2, branchId: 'compacted-leaf' };
     assert.equal(
@@ -226,3 +264,7 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}

@@ -153,6 +153,23 @@ export class PiCurrentBroker {
       ...(since === result.id ? { unchanged: true } : { snapshot: result.snapshot }),
     };
   }
+  /** Read an already received snapshot without creating a new demand or refreshing it. */
+  cachedSnapshot(
+    sessionId: string,
+    instanceId?: string,
+  ): { snapshotId: string; snapshot: PiNativeContext } | undefined {
+    identifier(sessionId);
+    this.prune();
+    const live = this.live(sessionId);
+    const client = instanceId
+      ? live.find((item) => item.instanceId === instanceId)
+      : live.length === 1
+        ? live[0]
+        : undefined;
+    const result = client?.result;
+    if (!result?.snapshot) return undefined;
+    return { snapshotId: result.id, snapshot: result.snapshot };
+  }
   publish(value: unknown): void {
     this.prune();
     const data = record(value);

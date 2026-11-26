@@ -22,6 +22,7 @@ import {
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { type EncodeOptions, encodeJson } from './json-encode.ts';
 import { PiCurrentBroker } from './pi-current.ts';
+import { compactPiCurrentRequest, piCurrentPathValue } from './pi-current-compact.ts';
 import {
   piContextRequest,
   piCurrentMessageOrigins,
@@ -735,7 +736,11 @@ export function createLoomServer({
               query.get('refresh') === '1',
             );
           if (view.snapshot) {
-            const request = piCurrentRequest(view.snapshot);
+            // The compact view drops only inline image payloads; token accounting keeps the same
+            // part paths and exact dimensions, so the worker never receives the large snapshot.
+            const compact = query.get('compact') === '1';
+            const compacted = compact ? compactPiCurrentRequest(view.snapshot) : undefined;
+            const request = compacted?.request ?? piCurrentRequest(view.snapshot);
             const origins = piCurrentMessageOrigins(view.snapshot);
             const estimate = details.currentTokens(
               `pi-current:${session}:${view.instanceId ?? 'file'}:${view.snapshotId}`,
@@ -756,6 +761,7 @@ export function createLoomServer({
                   ...(Object.keys(origins).length ? { messageOrigins: origins } : {}),
                   messages: request.messages,
                   tools: request.tools,
+                  ...(compacted ? { omitted: compacted.omitted } : {}),
                 },
               });
             } finally {
@@ -778,6 +784,58 @@ export function createLoomServer({
               instances: [],
               error: message,
             });
+        } finally {
+          res.off('close', cancel);
+        }
+        return;
+      }
+      if (path === '/api/pi/current/content' && req.method === 'GET') {
+        const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
+        try {
+          const session = query.get('session') ?? '';
+          const snapshotId = query.get('snapshot') ?? '';
+          const ref = query.get('path') ?? '';
+          if (!session || !snapshotId || !ref) {
+            json(res, 400, { error: 'Invalid Pi current content request' });
+            return;
+          }
+          const fileView = await piCurrentFiles.view(
+            session,
+            undefined,
+            false,
+            signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+          );
+          const fileSnapshot =
+            fileView?.snapshot && fileView.snapshotId
+              ? { snapshotId: fileView.snapshotId, snapshot: fileView.snapshot }
+              : undefined;
+          const cached =
+            fileSnapshot ?? piCurrent.cachedSnapshot(session, query.get('instance') ?? undefined);
+          if (!cached) {
+            json(res, 404, { error: 'Pi 当前上下文已不可用，请刷新后重试' });
+            return;
+          }
+          if (cached.snapshotId !== snapshotId) {
+            json(res, 409, {
+              error: 'Pi 当前上下文已更新，请刷新后重试',
+              snapshotId: cached.snapshotId,
+            });
+            return;
+          }
+          const value = piCurrentPathValue(piCurrentRequest(cached.snapshot), ref);
+          if (value === undefined) {
+            json(res, 404, { error: 'Pi 当前上下文没有这个内容' });
+            return;
+          }
+          await sendJson(res, 200, { snapshotId, value });
+        } catch (error) {
+          if (controller.signal.aborted || res.destroyed || isDetailCancelled(error)) return;
+          const message = errorReason(error);
+          if (message.includes('Invalid')) json(res, 400, { error: message });
+          else json(res, 404, { error: message });
         } finally {
           res.off('close', cancel);
         }
