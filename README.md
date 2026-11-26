@@ -189,7 +189,7 @@ pnpm lint
 
 测试使用本地模拟上游，不需要真实模型或密钥。
 
-真实 pi 接入验收（先 `pnpm build`）：设置 `PI_CLI` 为已安装 pi 的 JavaScript CLI 入口，运行 `node scripts/e2e-pi.ts`。脚本使用隔离配置、动态端口与模拟上游，验证安装发现、自动启动、PID 复用和落盘；结束时清理它自己的服务与临时目录。
+运行 `pnpm test:pi` 可验收真实 Pi 接入。检查会构建网页，并在临时目录安装固定的 `@earendil-works/pi-coding-agent@1.6.1`。离线复验可将 `PI_CLI` 指向同版本的 JavaScript CLI 入口，版本不符会退出。脚本使用隔离配置、动态回环端口和模拟上游，验证安装、自动启动、直连补录、协议切换、持久历史还原、隐藏后追加恢复、重启、源文件消失及恢复，并核对 JSONL 哈希。结束时只清理它自己的服务和临时目录。CI 在 Ubuntu 运行此项。本地已在 Linux x64、Node.js 24.20.0 和 Pi 1.6.1 通过。
 
 ## 许可证
 

@@ -95,7 +95,7 @@ try {
       },
     }),
   );
-  const runPi = (url = baseUrl, model = 'local-test', sessionFile?: string) =>
+  const runPi = (url = baseUrl, model = 'local-test', sessionFile?: string, capture = true) =>
     new Promise<{ output: string; errors: string; code: number | null }>((done, reject) => {
       const child = spawn(
         process.execPath,
@@ -108,6 +108,7 @@ try {
           '--no-themes',
           '--no-context-files',
           ...(sessionFile ? ['--session', sessionFile] : ['--no-session']),
+          ...(capture ? [] : ['--no-extensions']),
           '--no-tools',
           '--print',
           '--model',
@@ -350,6 +351,7 @@ try {
       for (const row of recovered) {
         const record = await (await fetch(`${baseUrl}/api/requests/${row.id}`)).json();
         assert.equal(record.response.complete, true, 'a recovered response must be complete');
+        assert.equal(record.piCapture, 'memory');
         assert(!JSON.stringify(record).includes(fakeKey));
       }
       const normal = allRows.filter((row) => !fallbackIds.has(row.id));
@@ -360,7 +362,9 @@ try {
         assert.equal(response.status, 200);
         const text = await response.text();
         assert(!text.includes(fakeKey));
-        assert.equal(JSON.parse(text).response.complete, true);
+        const record = JSON.parse(text);
+        assert.equal(record.response.complete, true);
+        assert.equal(record.piCapture, 'memory');
       }
       console.log('PASS: background replay commits and clears both original-upstream archives');
       console.log(
@@ -380,19 +384,69 @@ try {
     const hash = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
     await installAndSchedule();
     await waitForSync();
-    type Source = { id: string; sessionId: string; hidden: boolean; status: string };
+    type Source = {
+      id: string;
+      sessionId: string;
+      hidden: boolean;
+      status: string;
+      requestOnly: number;
+    };
     const sources = async (): Promise<Source[]> =>
       (await fetch(`${baseUrl}/api/pi/sessions`)).json();
     const source = (await sources()).find((item) => item.sessionId === sessionId);
     assert(source, 'installed CLI must schedule discovery of the persistent pi session');
     const historyUrl = `${baseUrl}/api/pi/sessions/${source.id}`;
-    const history = await (await fetch(historyUrl)).json();
-    assert.deepEqual(
-      history.projection.messages
-        .map((message: { role: string }) => message.role)
-        .filter((role: string) => role !== 'system'),
-      ['user', 'assistant'],
-    );
+    assert.equal(source.status, 'available');
+    assert.equal(source.requestOnly, 1);
+    const sessionRequests = async (expectedCount: number) => {
+      const pageResponse = await fetch(
+        `${baseUrl}/api/requests?view=page&session=${encodeURIComponent(sessionId)}&limit=0`,
+      );
+      assert.equal(pageResponse.status, 200);
+      const page = await pageResponse.json();
+      assert.equal(page.total, expectedCount);
+      const rows = page.records as { id: string; sessionId: string; source?: string }[];
+      assert.equal(rows.length, expectedCount);
+      return Promise.all(
+        rows.map(async (row) => {
+          assert.equal(row.sessionId, sessionId);
+          const result = await fetch(`${baseUrl}/api/requests/${encodeURIComponent(row.id)}`);
+          assert.equal(result.status, 200);
+          const detail = await result.json();
+          assert.equal(detail.id, row.id);
+          assert.equal(detail.sessionId, sessionId);
+          assert.equal(detail.state, 'complete');
+          assert.equal(detail.piCapture, undefined);
+          assert.equal(detail.response.complete, true);
+          const reply = detail.response.messages[0];
+          assert.equal(reply.role, 'assistant');
+          const text =
+            typeof reply.content === 'string'
+              ? reply.content
+              : reply.content
+                  .filter((part: { type: string }) => part.type === 'text')
+                  .map((part: { text: string }) => part.text)
+                  .join('');
+          assert.equal(text, 'loom-e2e-ok');
+          const conversation = detail.request.messages.filter(
+            (message: { role: string }) =>
+              message.role !== 'system' && message.role !== 'developer',
+          );
+          assert.equal(conversation.at(-1)?.role, 'user');
+          assert.match(JSON.stringify(conversation.at(-1)?.content), /say ok/);
+          return {
+            id: row.id,
+            source: row.source,
+            request: detail.request,
+            response: detail.response,
+            history: detail.piHistory,
+          };
+        }),
+      );
+    };
+    const [captured] = await sessionRequests(1);
+    assert(captured);
+    assert.notEqual(captured.source, 'pi-history');
     assert.equal(
       (await (await fetch(`${baseUrl}/api/requests`)).json()).length,
       9,
@@ -409,7 +463,8 @@ try {
       true,
       'unchanged history must remain hidden',
     );
-    const appended = await runPi(baseUrl, 'local-test', sessionFile);
+    // The second turn exists only in the native JSONL until the history scanner imports it.
+    const appended = await runPi(baseUrl, 'local-test', sessionFile, false);
     assert.equal(appended.code, 0, appended.errors);
     const appendedBytes = await readFile(sessionFile);
     assert(
@@ -418,11 +473,30 @@ try {
     );
     await scan();
     assert.equal((await sources()).find((item) => item.id === source.id)?.hidden, false);
-    const updated = await (await fetch(historyUrl)).json();
-    assert.equal(
-      updated.projection.messages.filter((message: { role: string }) => message.role !== 'system')
-        .length,
-      4,
+    const updated = await sessionRequests(2);
+    assert.deepEqual(
+      updated.find((row) => row.id === captured.id),
+      captured,
+    );
+    const reconstructed = updated.find((row) => row.source === 'pi-history');
+    assert(reconstructed, 'the uncaptured Pi turn must be reconstructed from its JSONL');
+    assert.equal(reconstructed.history.sourceId, source.id);
+    assert.equal(reconstructed.history.reconstructed, true);
+    const nativeAppend = appendedBytes
+      .subarray(bytes.length)
+      .toString()
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .find((entry) => entry.type === 'message' && entry.message.role === 'assistant');
+    assert(nativeAppend);
+    assert.equal(reconstructed.history.entryId, nativeAppend.id);
+    assert.equal(reconstructed.response.responseId, nativeAppend.message.responseId);
+    assert.deepEqual(
+      reconstructed.request.messages
+        .filter((message: { role: string }) => message.role !== 'system')
+        .map((message: { role: string }) => message.role),
+      ['user', 'assistant', 'user'],
     );
     assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
     const previousPid = servicePid;
@@ -431,7 +505,9 @@ try {
     servicePid = await ownService();
     assert.notEqual(servicePid, previousPid);
     await waitForSync();
-    assert.deepEqual((await (await fetch(historyUrl)).json()).projection, updated.projection);
+    assert.deepEqual(await sessionRequests(2), updated);
+    assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'available');
+    assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
     assert.equal((await (await fetch(`${baseUrl}/api/requests`)).json()).length, 10);
     // Keep the file identity: deleting and recreating can allocate another inode, which is
     // deliberately treated as a separate source rather than recovery of this source.
@@ -439,14 +515,11 @@ try {
     await rename(sessionFile, missingSessionFile);
     await scan();
     assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'missing');
-    assert.deepEqual(
-      (await (await fetch(historyUrl)).json()).projection,
-      updated.projection,
-      'source disappearance must retain history',
-    );
+    assert.deepEqual(await sessionRequests(2), updated, 'source disappearance must retain history');
     await rename(missingSessionFile, sessionFile);
     await scan();
     assert.equal((await sources()).find((item) => item.id === source.id)?.status, 'available');
+    assert.deepEqual(await sessionRequests(2), updated);
     assert.equal(hash(await readFile(sessionFile)), hash(appendedBytes));
     console.log(
       'PASS: real persistent pi session, install-triggered sync, append, hidden activity recovery, restart, read-only source, missing-source retention',
