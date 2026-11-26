@@ -172,18 +172,23 @@ test('a partially preserved capture is reported as existing but incomplete', asy
       },
       summary: { piRequestId: piId, responseId: 'reply-1', complete: false },
     });
-    // The fast path requires a complete terminal record, so an incomplete one needs the upload.
-    assert.deepEqual(
-      storage.replayPiRequestOutcome({
-        id: piId,
-        sessionId: 'replay-outcome',
-        responseId: 'reply-1',
-        createdAt: '2026-11-20T08:00:00.000Z',
-        request: { messages: [{ role: 'user', content: 'Wire capture' }] },
-        assistant: { ...assistant, responseId: 'reply-1' },
-      }),
-      { kind: 'existing', recordId: wire, complete: false },
-    );
+    // The fast path requires a complete terminal record, so an incomplete one cannot confirm the
+    // archive. The uploaded archive is saved next to the partial attempt instead of being dropped.
+    const outcome = storage.replayPiRequestOutcome({
+      id: piId,
+      sessionId: 'replay-outcome',
+      responseId: 'reply-1',
+      createdAt: '2026-11-20T08:00:01.000Z',
+      request: { messages: [{ role: 'user', content: 'Wire capture' }] },
+      assistant: { ...assistant, responseId: 'reply-1' },
+    });
+    assert.notEqual(outcome.kind, 'existing');
+    const joined = storage
+      .list()
+      .find((row) => row.summary.source === 'pi-offline' && row.status === 'complete');
+    assert.ok(joined, 'the complete archive is kept as its own record');
+    assert.notEqual(joined.id, wire);
+    assert.equal(storage.get(wire)?.summary.complete, false, 'the partial attempt is untouched');
   });
 });
 

@@ -278,6 +278,15 @@ function cloneJson(value: unknown): unknown {
   return root;
 }
 
+/**
+ * Whether a stored row holds the whole reply. A capture cut off at the 32 MiB limit still keeps a
+ * response ID, so identity alone cannot prove that two calls hold the same complete transcript.
+ */
+function completePiReply(summaryComplete: unknown, status: unknown, response: unknown): boolean {
+  if (status !== 'complete' || summaryComplete === 0 || response == null) return false;
+  return object(response).complete !== false;
+}
+
 export type QueuedRecordWrite =
   | { method: 'create'; input: CreateRecord }
   | { method: 'complete'; id: string; input: Completion };
@@ -898,20 +907,23 @@ export class Storage {
         WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
         AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND status<>'in_progress'`)
       .all(input.sessionId, input.id);
-    const matching = captures.find((capture) =>
-      this.matchesPiReply(
-        capture,
-        responseId,
-        response,
-        responseId === null || capture.reply_id == null,
-      ),
+    // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
+    // response ID is still a real attempt, so the archive must be written next to it.
+    const matching = captures.find(
+      (capture) =>
+        completePiReply(capture.complete, capture.status, capture.response) &&
+        this.matchesPiReply(
+          capture,
+          responseId,
+          response,
+          responseId === null || capture.reply_id == null,
+        ),
     );
     if (matching)
       return {
         kind: 'existing',
         recordId: String(matching.id),
-        complete:
-          matching.status === 'complete' && matching.complete !== 0 && matching.response !== null,
+        complete: true,
       };
     if (!row)
       this.create({
@@ -1027,12 +1039,15 @@ export class Storage {
     const responseId = input.response.responseId;
     // Keep the exact ID lookup separate so SQLite can seek into the reply index instead of
     // scanning every capture in this session for each reconstructed request.
+    // A truncated capture kept this response ID but cannot represent the whole reply, so the
+    // reconstructed call is still imported and both copies stay readable.
     if (
       responseId !== null &&
       this.db
         .prepare(`SELECT 1 FROM records WHERE session_id=?
           AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-          AND json_extract(summary,'$.responseId')=? LIMIT 1`)
+          AND json_extract(summary,'$.responseId')=? AND status='complete'
+          AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL LIMIT 1`)
         .get(input.sessionId, responseId)
     )
       return 'captured';
@@ -1171,9 +1186,12 @@ export class Storage {
             identity.branch_id == null ? null : String(identity.branch_id),
             String(identity.created_at),
           );
-        const matching = replaced.filter((row) =>
-          this.matchesPiReply(row, responseId, completion.response),
-        );
+        // An incomplete capture must never delete a complete reconstructed or archived copy;
+        // it only joins the history when its own reply is complete.
+        const matching =
+          completion.status === 'complete' && object(completion.response).complete !== false
+            ? replaced.filter((row) => this.matchesPiReply(row, responseId, completion.response))
+            : [];
         if (matching.length) this.deleteRecordIds(matching.map((value) => String(value.id)));
         const previous = object(JSON.parse(String(row.summary)));
         if (typeof previous.piRequestId === 'string' && previous.source !== 'pi-offline') {
