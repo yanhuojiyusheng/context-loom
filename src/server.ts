@@ -518,7 +518,11 @@ export function createLoomServer({
     const response = object(row.response);
     const restored = restoreReasoning(response.messages, response.raw);
     const derived = row.summary.source === 'pi-history';
+    const offline = row.summary.source === 'pi-offline';
     const messages = restored ?? response.messages;
+    // 转发体与收到的请求逐字节相同时只转换一份；非流式响应仍照旧下发两份供原生查看。
+    const shared = row.forwardedSame && !offline;
+    const request = derived ? piContextRequest(row.request) : requestContext(row.request);
     return {
       id: row.id,
       sessionId: row.sessionId,
@@ -526,16 +530,16 @@ export function createLoomServer({
       createdAt: row.createdAt,
       question: row.question ?? null,
       ...row.summary,
-      requestBodyBytes: Buffer.byteLength(
-        JSON.stringify(row.forwardedRequest ?? row.request),
-        'utf8',
-      ),
+      requestBodyBytes: row.requestBodyBytes,
       ...(Array.isArray(row.request.input) || typeof row.request.input === 'string'
         ? { requestProtocol: 'responses' as const }
         : {}),
-      request: derived ? piContextRequest(row.request) : requestContext(row.request),
-      forwardedRequest:
-        row.summary.source === 'pi-offline'
+      request,
+      // 转发体与收到的请求逐字节相同时复用同一份转换结果；流式读取不再重复下发它。
+      forwardedSame: shared,
+      forwardedRequest: shared
+        ? request
+        : offline
           ? null
           : derived
             ? piContextRequest(row.forwardedRequest)
@@ -1614,7 +1618,11 @@ export function createLoomServer({
           checkReadDeadline();
           if (res.destroyed) return;
           if (streaming) {
-            const frame = await sendDetailFrame({ type: 'record', record });
+            // 浏览器靠 forwardedSame 复用请求正文，逐字节相同的转发体不必再传一遍。
+            const frame = await sendDetailFrame({
+              type: 'record',
+              record: record.forwardedSame ? { ...record, forwardedRequest: undefined } : record,
+            });
             res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
             res.writeHead(200, {
               'cache-control': 'no-store',

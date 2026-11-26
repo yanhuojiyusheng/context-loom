@@ -1104,6 +1104,33 @@ test('captured request token estimates and body size use the saved forwarded ver
   });
 });
 
+test('streaming detail omits a forwarded body identical to the received one', async () => {
+  await fixture(async ({ base, storage }) => {
+    const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const request = {
+      model: 'model',
+      messages: [{ role: 'user', content: '同一份正文 中文🙂' }],
+      tools: [],
+    };
+    await storage.create({ id, sessionId: 'session', createdAt: '2026-01-02', request });
+    const plain = await json(base, `/api/requests/${id}`);
+    assert.equal(plain.status, 200);
+    assert.deepEqual(plain.body.request, request);
+    assert.deepEqual(plain.body.forwardedRequest, request);
+    assert.equal(plain.body.forwardedSame, true);
+    const streamed = await (await fetch(`${base}/api/requests/${id}?stream=1`)).text();
+    const frame = JSON.parse(streamed.split('\n')[0]!) as {
+      type: string;
+      record: Record<string, unknown>;
+    };
+    assert.equal(frame.type, 'record');
+    assert.equal(frame.record.forwardedSame, true);
+    assert.equal(Object.hasOwn(frame.record, 'forwardedRequest'), false);
+    assert.deepEqual(frame.record.request, request);
+    assert.equal(frame.record.requestBodyBytes, Buffer.byteLength(JSON.stringify(request), 'utf8'));
+  });
+});
+
 test('history-only sessions and selected branches remain distinct from captured requests', async () => {
   await fixture(async ({ base, storage, dir }) => {
     await seed(storage, dir, 'source-one', 'session-one', 'one');

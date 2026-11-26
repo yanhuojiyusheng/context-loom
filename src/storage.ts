@@ -241,9 +241,41 @@ export type StorageMaintenance = {
 };
 const defaultBusyTimeoutMs = 1000;
 const initBusyTimeoutMs = 5000;
+type JsonContainer = Record<string, unknown> | unknown[];
 // 只看得懂审核提示词需要的文本形状：字符串或 {text} 数组。
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+/**
+ * Independent copy of a restored JSON value: fresh containers, shared immutable leaves. Iterative so
+ * a deeply nested body cannot overflow the stack the way a recursive copy would.
+ */
+function cloneJson(value: unknown): unknown {
+  const container = (item: unknown): JsonContainer | undefined =>
+    item === null || typeof item !== 'object'
+      ? undefined
+      : Array.isArray(item)
+        ? new Array(item.length)
+        : {};
+  const root = container(value);
+  if (!root) return value;
+  const pending: [JsonContainer, JsonContainer][] = [[value as JsonContainer, root]];
+  while (pending.length) {
+    const [source, target] = pending.pop() as [JsonContainer, JsonContainer];
+    for (const key of Array.isArray(source) ? source.keys() : Object.keys(source)) {
+      const item = (source as Record<string, unknown>)[key];
+      const child = container(item);
+      // `__proto__` stays a plain JSON key here, exactly as `restore` defines it.
+      Object.defineProperty(target, key, {
+        value: child ?? item,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      if (child) pending.push([item as JsonContainer, child]);
+    }
+  }
+  return root;
 }
 
 export type QueuedRecordWrite =
@@ -690,6 +722,54 @@ export class Storage {
       }
     }
     return result;
+  }
+
+  /**
+   * The forwarded body is often the received one because nothing changed between proxy and
+   * upstream. That snapshot is then restored once and copied, so a large body is parsed once
+   * instead of twice while both versions stay independently mutable.
+   */
+  private restoreRequestPair(row: Row): {
+    request: RequestBody;
+    forwardedRequest: RequestBody;
+    same: boolean;
+  } {
+    const units = new Map<number, string>();
+    const request = this.restore(String(row.request), units);
+    const same = Number(row.forwarded_request) === Number(row.request);
+    const forwardedRequest = same
+      ? (cloneJson(request) as RequestBody)
+      : this.restore(String(row.forwarded_request), units);
+    return { request, forwardedRequest, same };
+  }
+
+  /**
+   * UTF-8 size of the JSON that `restore` would build, summed from the stored pieces instead of
+   * serializing the whole body again. Content objects hold the exact JSON text of each array item,
+   * so only keys, punctuation and non-array values are measured here.
+   */
+  private restoredBytes(snapshot: number): number {
+    const unitSize = this.db.prepare(
+      'SELECT c.raw_size AS size FROM units u JOIN content_objects c ON c.id = u.content WHERE u.id = ?',
+    );
+    const entries = JSON.parse(this.snapshots.read(snapshot)) as SnapshotEntry[];
+    let bytes = 2;
+    for (const [index, [key, kind, value]] of entries.entries()) {
+      if (index > 0) bytes += 1;
+      bytes += Buffer.byteLength(JSON.stringify(key)) + 1;
+      if (kind === 'value') {
+        bytes += Buffer.byteLength(JSON.stringify(value));
+        continue;
+      }
+      bytes += 2;
+      for (const [position, id] of value.entries()) {
+        if (position > 0) bytes += 1;
+        const row = unitSize.get(id);
+        if (!row) throw new Error(`Missing content unit ${id}`);
+        bytes += Number(row.size);
+      }
+    }
+    return bytes;
   }
 
   private requestDeleted(id: string): boolean {
@@ -1451,11 +1531,11 @@ export class Storage {
     return this.readTransaction(() => {
       const row = this.db.prepare('SELECT * FROM records WHERE id = ?').get(id);
       if (!row) return undefined;
-      const units = new Map<number, string>();
+      const { request, forwardedRequest } = this.restoreRequestPair(row);
       return {
         ...this.summary(row),
-        request: this.restore(String(row.request), units),
-        forwardedRequest: this.restore(String(row.forwarded_request), units),
+        request,
+        forwardedRequest,
         ...this.decodeResponse(row, true),
       };
     });
@@ -1470,11 +1550,13 @@ export class Storage {
         )
         .get(id);
       if (!row) return undefined;
-      const units = new Map<number, string>();
+      const bodies = this.restoreRequestPair(row);
       return {
         ...this.summary(row),
-        request: this.restore(String(row.request), units),
-        forwardedRequest: this.restore(String(row.forwarded_request), units),
+        request: bodies.request,
+        forwardedRequest: bodies.forwardedRequest,
+        forwardedSame: bodies.same,
+        requestBodyBytes: this.restoredBytes(Number(row.forwarded_request)),
         ...this.decodeResponse(row, false),
       };
     });

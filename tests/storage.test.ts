@@ -156,6 +156,56 @@ test('键序、不同快照和非数组字段完整往返', () =>
     assert.equal(JSON.stringify(storage.get('a')?.forwardedRequest), JSON.stringify(forwarded));
   }));
 
+test('相同快照只还原一次，两份正文仍可各自修改', () =>
+  fixture((storage) => {
+    const request = {
+      model: 'model',
+      messages: [
+        { role: 'user', content: '中文 🙂\n"quoted"' },
+        { role: 'assistant', content: '' },
+      ],
+      tools: [],
+      temperature: 0,
+      stop: null,
+    };
+    storage.create({ id: 'a', createdAt: '1', request });
+    const detail = storage.getDetail('a');
+    assert.ok(detail);
+    assert.equal(detail.forwardedSame, true);
+    assert.equal(
+      detail.requestBodyBytes,
+      Buffer.byteLength(JSON.stringify(detail.request), 'utf8'),
+    );
+    assert.deepEqual(detail.forwardedRequest, detail.request);
+    const received = detail.request.messages as { content: string }[];
+    const forwarded = detail.forwardedRequest.messages as { content: string }[];
+    assert.ok(received[0] && forwarded[0]);
+    assert.notEqual(received[0], forwarded[0]);
+    received[0].content = 'caller edit';
+    assert.equal(forwarded[0].content, '中文 🙂\n"quoted"');
+  }));
+
+test('请求体大小按存储的 JSON 字节数精确统计', () =>
+  fixture((storage) => {
+    const request = { messages: [{ role: 'user', content: 'short' }] };
+    const forwarded = {
+      messages: [
+        { role: 'user', content: 'longer 中文🙂 \u0000 "escaped\\"' },
+        { role: 'tool', content: [{ type: 'text', text: 'x' }] },
+      ],
+      temperature: 0.5,
+      nested: { list: [1, 2.5, null, true, '文本'], empty: [], object: {} },
+      tools: null,
+    };
+    storage.create({ id: 'a', createdAt: '1', request, forwardedRequest: forwarded });
+    const detail = storage.getDetail('a');
+    assert.ok(detail);
+    assert.equal(detail.forwardedSame, false);
+    assert.equal(detail.requestBodyBytes, Buffer.byteLength(JSON.stringify(forwarded), 'utf8'));
+    assert.deepEqual(detail.forwardedRequest, forwarded);
+    assert.equal(JSON.stringify(storage.get('a')?.request), JSON.stringify(request));
+  }));
+
 test('同会话共享内容，不同会话和无会话互相隔离，删除仅清理无引用内容', () =>
   fixture((storage, db) => {
     const request = { messages: [{ x: 1, y: 2 }], tools: [{ name: 'f' }] };

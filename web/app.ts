@@ -73,6 +73,8 @@ interface Detail extends Summary {
   error: string | null;
   request: { model?: string; messages: Record<string, unknown>[]; tools?: unknown };
   forwardedRequest: unknown;
+  // 流式读取时，逐字节相同的转发体不再下发；这里用它把 request 直接当作转发体。
+  forwardedSame?: boolean;
   response: { complete: boolean; messages: Record<string, unknown>[]; raw: string; usage: unknown };
   inferredUserTokens?: { index: number; tokens: number };
   tokens?: TokenEstimate;
@@ -4342,7 +4344,8 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
         clearOperationError('detail');
         clearOperationError('detail-metrics');
         const preserve = (preserveOpen || metrics) && detail !== null;
-        detail = next;
+        // 服务端在转发体与收到的请求逐字节相同时只发一份，这里补回同一引用供尾部逻辑使用。
+        detail = next.forwardedSame ? { ...next, forwardedRequest: next.request } : next;
         applySessionTitle(records);
         if (preserve) preserveContentViews(render);
         else render();

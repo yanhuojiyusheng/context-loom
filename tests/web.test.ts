@@ -680,6 +680,21 @@ test('conversation blocks show the actual forwarded request while raw mode prese
   );
 });
 
+test('a shared forwarded body reuses the received request', async () => {
+  const { element, pending } = await page();
+  const request = {
+    model: 'shared-model',
+    messages: [{ role: 'user', content: 'shared text' }],
+  };
+  pending.resolve(Response.json({ ...record('B'), request, forwardedSame: true }));
+  await settle();
+  assert.match(element('content').text(), /shared text/);
+  assert.doesNotMatch(element('content').text(), /未保存实际转发请求/);
+  assert.match(element('meta').text(), /shared-model/);
+  await element('raw').click();
+  assert.match(element('content').text(), /实际转发的请求/);
+});
+
 test('missing forwarded request is identified and an empty forwarded object is never replaced', async () => {
   const legacy = await page();
   legacy.pending.resolve(Response.json(record('B')));
