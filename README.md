@@ -97,7 +97,7 @@ pnpm install --frozen-lockfile
 pnpm start
 ```
 
-默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入用户主目录下 `~/.context-loom/`，自动启动日志为该目录的 `service.log`。`LOOM_PORT` 设置端口，`LOOM_DATA_DIR` 设置记录目录；`LOOM_URL` 优先于 `LOOM_PORT`，仅允许不带路径、凭据或查询参数的 `http://127.0.0.1:<端口>`。
+默认监听 `http://127.0.0.1:18900`，浏览器打开该地址即可查看。记录写入用户主目录下 `~/.context-loom/`，自动启动日志为该目录的 `service.log`。`LOOM_PORT` 设置端口，`LOOM_DATA_DIR` 设置记录目录；`LOOM_URL` 优先于 `LOOM_PORT`，仅允许不带路径、凭据或查询参数的 `http://127.0.0.1:<端口>`。`loom serve` 可用 `LOOM_PORT=0` 让系统分配空闲端口并由进程直接绑定，启动后打印实际地址；其他命令和托管启动需要预先知道端口，指定 0 会记为配置错误。
 
 服务信任能连接该回环端口的本机进程。Host 和 Origin 校验限制浏览器跨源访问。本机进程可调用记录和代理接口，因此多用户环境需要在系统层隔离该端口。
 
