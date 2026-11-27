@@ -436,7 +436,18 @@ export class Storage {
       if (this.homeWorker && version === 0)
         throw new Error('Home index database is not initialized');
       // Only the primary connection creates the schema and repairs missing indexes.
-      if (!this.homeWorker) this.transaction(() => createStorageSchema(this.db));
+      if (!this.homeWorker)
+        this.transaction(() => {
+          // A database indexed by an earlier release may carry a narrower `pi_sources_session`.
+          const index = this.db
+            .prepare(
+              "SELECT sql FROM sqlite_schema WHERE type='index' AND name='pi_sources_session'",
+            )
+            .get() as { sql: string | null } | undefined;
+          if (index && !String(index.sql ?? '').includes(', id)'))
+            this.db.exec('DROP INDEX pi_sources_session');
+          createStorageSchema(this.db);
+        });
       this.content = new ContentStore(this.db);
       this.snapshots = new SnapshotStore(this.db, this.content);
       if (this.homeWorker) {

@@ -47,8 +47,7 @@ export function createHomeSchema(db: DatabaseSync): void {
     updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
     summary TEXT NOT NULL, generated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
-  CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id);`);
+  CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);`);
   if (
     !db
       .prepare('PRAGMA table_info(home_cache_dirty)')

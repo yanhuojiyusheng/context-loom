@@ -93,3 +93,49 @@ test('paged source polling reads only its own page and plans on indexes', async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// 旧版本创建的窄索引必须被升级，否则现存库上的“同会话来源”仍要扫描整张表。
+test('a database with the older single-column source index is upgraded on open', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-source-index-'));
+  const path = join(dir, 'db.sqlite');
+  const storage = new Storage(path);
+  try {
+    storage.putPiSource({
+      id: 'source-a',
+      sessionId: 'session-a',
+      path: join(dir, 'a.jsonl'),
+      root: dir,
+      identity: 'device-a',
+      status: 'available',
+    });
+  } finally {
+    storage.close();
+  }
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(`DROP INDEX pi_sources_session;
+      CREATE INDEX pi_sources_session ON pi_sources(session_id);`);
+  } finally {
+    legacy.close();
+  }
+  const reopened = new Storage(path);
+  try {
+    const page = reopened.piSourcePage(undefined, 'session-a');
+    assert.deepEqual(
+      page.rows.map((row) => row.id),
+      ['source-a'],
+    );
+  } finally {
+    reopened.close();
+  }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const index = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='pi_sources_session'")
+      .get() as { sql: string } | undefined;
+    assert.match(String(index?.sql), /pi_sources_session ON pi_sources\(session_id, id\)/);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
