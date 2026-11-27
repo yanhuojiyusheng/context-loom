@@ -167,6 +167,11 @@ header span {
   color: var(--warn);
   white-space: nowrap;
 }
+/* 没有 Pi 历史文件的会话：请求仍在，只是历史不在 Pi 会话目录里。用中性色区分「临时目录」。 */
+.pi-no-history-badge {
+  background: #eef1f4;
+  color: #4b5563;
+}
 .session-pagination {
   display: flex;
   flex-wrap: wrap;

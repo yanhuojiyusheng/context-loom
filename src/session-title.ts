@@ -10,7 +10,12 @@ import {
 import { isAbsolute, relative } from 'node:path';
 
 const generated =
-  /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
+  /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|\[STEWARD (?:ACTIVE|WRAPPING UP)\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
+// 插件注入的状态块不是用户写的话。但它可能带着用户下达的目标，标题只取目标。
+function injectedObjective(text: string): string | null {
+  const objective = /<objective>\s*([\s\S]*?)\s*<\/objective>/u.exec(text)?.[1];
+  return objective ? titlePreview(objective) : null;
+}
 
 function unmarked(value: string): string {
   return value
@@ -71,6 +76,7 @@ export function firstUserTitle(messages: unknown): string | null {
   if (!Array.isArray(messages)) return null;
   let continuation: string | null = null;
   let goal: string | null = null;
+  let steward: string | null = null;
   const shorten = (text: string | null) =>
     text && (text.length > 120 ? `${text.slice(0, 120)}…` : text);
   for (const message of messages) {
@@ -95,10 +101,14 @@ export function firstUserTitle(messages: unknown): string | null {
     if (text && !isTitleContinuation(text)) return shorten(text);
     if (text) continuation ??= text;
     const stripped = unmarked(raw);
+    if (/^\[STEWARD\b/u.test(stripped)) {
+      const objective = injectedObjective(stripped);
+      if (objective) steward ??= objective;
+    }
     if (/^\[PI GOAL ACTIVE\b/u.test(stripped)) {
       const objective = stripped.match(/<untrusted_objective>\s*([^\r\n<]+)/u)?.[1];
       if (objective) goal ??= titlePreview(objective.replace(/^在\s+(?:\/|~\/)\S+\s+/u, ''));
     }
   }
-  return shorten(goal ?? continuation);
+  return shorten(goal ?? steward ?? continuation);
 }

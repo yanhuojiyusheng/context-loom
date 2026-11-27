@@ -249,7 +249,7 @@ function titleUserText(value: unknown): string {
   if (typeof value !== 'string') return '';
   const text = titleUnmarkedText(value);
   if (
-    /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u.test(
+    /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|\[STEWARD (?:ACTIVE|WRAPPING UP)\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u.test(
       text,
     )
   )
@@ -274,6 +274,14 @@ function contextTitleCandidates(messages: unknown): { questions: string[]; goals
     if (text) questions.push(text);
     else if (typeof raw === 'string') {
       const unmarked = titleUnmarkedText(raw);
+      // 插件注入的状态块不是用户输入，但它可能带着用户下达的目标，标题只取目标。
+      const steward = /^\[STEWARD\b/u.test(unmarked)
+        ? unmarked.match(/<objective>\s*([\s\S]*?)\s*<\/objective>/u)?.[1]
+        : undefined;
+      if (steward) {
+        const objective = titleUserText(steward);
+        if (objective) goals.push(objective);
+      }
       if (!/^\[PI GOAL ACTIVE\b/u.test(unmarked)) continue;
       const objective = unmarked.match(/<untrusted_objective>\s*([^\r\n<]+)/u)?.[1];
       if (objective) goals.push(titleUserText(objective.replace(/^在\s+(?:\/|~\/)\S+\s+/u, '')));
@@ -380,6 +388,23 @@ function piCaptureLabel(kind: Summary['piCapture']): string {
 function markTemporaryPiSource(element: HTMLElement, source?: PiSource) {
   if (source?.temporaryWorkspace === 1)
     element.append(node('small', 'Pi 临时目录', 'pi-temporary-badge'));
+}
+
+// 经过代理的请求都会入库，但会话文件可能不在 Pi 的会话目录里（例如插件自己的目录）。
+// 这类会话没有 Pi 来源，单独标出来，避免误以为历史丢了一部分。
+function markNoHistorySession(
+  element: HTMLElement,
+  session: {
+    source?: PiSource | undefined;
+    piCapture?: Summary['piCapture'];
+    requests: number;
+    conflict?: boolean;
+  },
+) {
+  if (session.source || session.piCapture || session.conflict || session.requests <= 0) return;
+  const badge = node('small', '非 Pi 根目录', 'pi-temporary-badge pi-no-history-badge');
+  badge.title = '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。';
+  element.append(badge);
 }
 
 function cancelDetailRequest() {
@@ -2860,6 +2885,11 @@ function render() {
   ]
     .filter(Boolean)
     .join(' · ');
+  markNoHistorySession(el('meta'), {
+    source: currentPiSource(),
+    piCapture: detail.piCapture,
+    requests: 1,
+  });
   // 选中请求时，pi 来源行仍贴在上下文区上方；没有来源或已隐藏就收起。
   renderPiBar();
   const content = el('content');
@@ -5790,6 +5820,7 @@ function renderHomeSummary() {
     link.title = data.sessionId;
     title.append(link);
     markTemporaryPiSource(title, data.source);
+    markNoHistorySession(title, data);
     if (data.source)
       title.append(
         node(
@@ -5956,6 +5987,7 @@ function renderList() {
       const title = node('td');
       title.append(link);
       markTemporaryPiSource(title, source);
+      markNoHistorySession(title, { source, piCapture: items[0]?.piCapture, requests: items.length });
       if (source)
         title.append(
           node(

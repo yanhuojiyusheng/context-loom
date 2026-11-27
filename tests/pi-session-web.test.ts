@@ -6683,3 +6683,52 @@ test('Pi 当前 requests a compact view and loads the exact image part on demand
   assert.equal(image.attributes.src, dataUrl);
   assert.doesNotMatch(view.el('content').text(), /图片按需加载失败/);
 });
+
+test('sessions without any Pi source are marked as living outside the Pi roots', async () => {
+  const homePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const row = {
+    key: 'session:outside',
+    sessionId: 'outside',
+    sourceId: null,
+    conflict: false,
+    sessionName: null,
+    firstUser: '审核：完成照片整理',
+    question: null,
+    requests: 3,
+    interrupted: 0,
+    tokens: 30,
+    tokenCount: 3,
+    model: 'test',
+    updated: '2026-11-15T00:00:00Z',
+    cost: { amount: 0, covered: 0, count: 3 },
+  };
+  const app = await page('', [], undefined, [], {
+    [homePath]: {
+      format: 'summary',
+      total: 3,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        row,
+        { ...row, key: 'session:captured', sessionId: 'captured', piCapture: 'memory' },
+        { ...row, key: 'session:saved', sessionId: 'saved', sourceId: 'saved-source', source: piSource },
+      ],
+    },
+  });
+  const rows = app.el('sessions').children;
+  assert.match(rows[0]?.text() ?? '', /非 Pi 根目录/u);
+  // 有 piCapture 标记或真实来源的会话不该再重复贴这个徽标。
+  assert.doesNotMatch(rows[1]?.text() ?? '', /非 Pi 根目录/u);
+  assert.doesNotMatch(rows[2]?.text() ?? '', /非 Pi 根目录/u);
+  const detailPage = await page('?session=outside', [], undefined, [], {
+    '/api/requests?session=outside&view=page&limit=100': {
+      records: [{ ...request, sessionId: 'outside' }],
+      revision: 'capture-v1',
+      limited: false,
+      unchanged: false,
+    },
+    '/api/requests/request-1': { ...request, sessionId: 'outside' },
+  });
+  assert.match(detailPage.el('meta').text(), /非 Pi 根目录/u);
+});

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { firstUserText } from '../src/server.ts';
-import { readSourceTitle } from '../src/session-title.ts';
+import { readSourceTitle, titlePreview } from '../src/session-title.ts';
 
 test('old Pi source titles use only a bounded validated file prefix', () => {
   const root = mkdtempSync(join(tmpdir(), 'loom-title-prefix-'));
@@ -131,4 +131,69 @@ test('session titles keep the first user text without leading markup', () => {
   const long = firstUserText([{ role: 'user', content: '字'.repeat(200) }]);
   assert.equal(long?.length, 121);
   assert(long?.endsWith('…'));
+});
+
+test('steward status blocks yield their objective and never become titles', () => {
+  const objective = '请你审查这个项目形成完整的审查报告 放在~/project 下';
+  const active = (task: string) =>
+    [
+      '[STEWARD ACTIVE team=3 running=0 planned=yes]',
+      `<objective>\n${task}\n</objective>`,
+      '[TEAM]',
+      '- 阿岩(core-review) · reviewer/core · idle',
+      '[NOW]',
+      '按已确认的计划派活。',
+    ].join('\n');
+  assert.equal(firstUserText([{ role: 'user', content: active(objective) }]), objective);
+  assert.equal(titlePreview(active(objective)), null);
+  assert.equal(
+    firstUserText([
+      { role: 'user', content: '[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。' },
+    ]),
+    null,
+  );
+  // 只有「继续」时仍用目标，而不是退回会话 ID。
+  assert.equal(
+    firstUserText([{ role: 'user', content: active(objective) }, { role: 'user', content: '继续' }]),
+    objective,
+  );
+});
+
+test('a pi source title recovers the steward objective from the file itself', () => {
+  const objective = '请你审核一下当前项目形成一份审查报告放在~/project下';
+  const root = mkdtempSync(join(tmpdir(), 'loom-steward-title-'));
+  try {
+    const path = join(root, 'session.jsonl');
+    writeFileSync(
+      path,
+      [
+        JSON.stringify({ type: 'session', id: 'steward' }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'user',
+            content: [
+              '[STEWARD ACTIVE team=0 running=0 planned=no]',
+              `<objective>\n${objective}\n</objective>`,
+              '[NOW]',
+              '草案期：hire / talk 都被拦着。',
+            ].join('\n'),
+          },
+        }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'user',
+            content: '[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。',
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    assert.equal(
+      readSourceTitle({ root, path, sessionId: 'steward' }),
+      objective,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

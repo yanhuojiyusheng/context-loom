@@ -185,7 +185,7 @@ test('old cached reminder titles are invalidated and resolved from the original 
         "UPDATE home_session_rows SET summary=json_set(summary,'$.firstUser','This is an efficiency nudge to compress early','$.titleResolved',json('true'))",
       );
       db.exec(
-        "UPDATE home_cache_state SET version=replace(version,'session-title-v3','session-title-v2')",
+        "UPDATE home_cache_state SET version=replace(version,'session-title-v4','session-title-v3')",
       );
     } finally {
       db.close();
@@ -230,7 +230,7 @@ test('old cached subagent notices are repaired without changing the original rec
         "UPDATE home_session_rows SET summary=json_set(summary,'$.firstUser',?,'$.titleResolved',json('true'))",
       ).run(notice);
       db.exec(
-        "UPDATE home_cache_state SET version=replace(version,'session-title-v3','session-title-v2')",
+        "UPDATE home_cache_state SET version=replace(version,'session-title-v4','session-title-v3')",
       );
     } finally {
       db.close();
