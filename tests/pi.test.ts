@@ -206,6 +206,62 @@ test('a settled call without an assistant message is marked as ended', async () 
   }
 });
 
+test('a reply file that cannot be written still ends the call and carries the reply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-reply-write-'));
+  const calls: PiReplayRecord[] = [];
+  const journal = new PiRequestJournal(dir, async (record) => {
+    calls.push(record);
+    return record.request !== undefined;
+  });
+  const finish = journal.finish.bind(journal);
+  // The reply write is the only failing step; the archive and terminal marker must still land.
+  journal.finish = async () => {
+    throw new Error('ENOSPC: no space left on device');
+  };
+  const fixture = piProviderFixture({
+    journal: { journal },
+    send: async () => {},
+  });
+  try {
+    await fixture.start();
+    await fixture.request(
+      { messages: [{ role: 'user', content: 'Keep my reply' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Recovered text' }],
+      },
+    );
+    const files = (await readdir(dir)).sort();
+    assert.equal(files.length, 2);
+    assert.match(files[0] ?? '', /\.request\.json$/);
+    assert.match(files[1] ?? '', /\.terminal\.json$/, 'the ended call must not wait for its owner');
+    const terminal = JSON.parse(await readFile(join(dir, files[1]!), 'utf8')) as {
+      reason?: string;
+      reason2?: string;
+      failure?: string;
+      assistant?: { content?: unknown };
+    };
+    assert.match(String(terminal.reason), /reply write failed: ENOSPC/);
+    assert.match(JSON.stringify(terminal.assistant), /Recovered text/);
+  } finally {
+    journal.finish = finish;
+    await fixture.shutdown();
+  }
+  // A fresh scan (as after a restart) must still see the reply, not "no assistant message".
+  const restarted = new PiRequestJournal(dir, async (record) => {
+    calls.push(record);
+    return record.request !== undefined;
+  });
+  try {
+    await restarted.replay();
+    assert.match(String(calls.at(-1)?.failure), /reply write failed/);
+    assert.match(JSON.stringify(calls.at(-1)?.assistant), /Recovered text/);
+    assert.deepEqual(await readdir(dir), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('an archive created before a failed reply write is replayable after restart', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-plugin-write-'));
   const calls: PiReplayRecord[] = [];

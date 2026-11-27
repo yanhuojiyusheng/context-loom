@@ -183,6 +183,12 @@ export function createPiProxyExtension(
     const reason = reasonOf(error);
     warnJournal(`write|${reason}`, `临时存档写入失败：${reason}`);
   };
+  // Used when only the terminal marker could not be written: the archive stays and the next scan
+  // still sees a live owner, so the failure must stay visible in diagnostics.
+  const reportAbandonError = (error: unknown) => {
+    const reason = reasonOf(error);
+    warnJournal(`terminal|${reason}`, `临时存档终止标记写入失败，文件已保留：${reason}`);
+  };
   const journal =
     options.journal === false
       ? undefined
@@ -206,11 +212,23 @@ export function createPiProxyExtension(
     if (!ready) return;
     void journal?.replay().catch(reportJournalError);
   };
-  const abandon = async (id: string, reason: string) => {
+  const abandon = async (id: string, reason: string, assistant?: Record<string, unknown>) => {
     try {
-      await journal?.abandon(id, reason, { replay: false });
+      await journal?.abandon(id, reason, { replay: false, ...(assistant ? { assistant } : {}) });
     } catch (error) {
-      reportJournalWriteError(error);
+      reportAbandonError(error);
+    }
+    replay();
+  };
+  // A reply that cannot be written on its own must still end the call for the scanner, and the
+  // reply travels with the terminal marker so a later replay does not lose it.
+  const finishAttempt = async (id: string, assistant: Record<string, unknown>) => {
+    try {
+      await journal?.finish(id, assistant, { replay: false });
+    } catch (error) {
+      const reason = reasonOf(error);
+      await abandon(id, `reply write failed: ${reason}`, assistant);
+      return;
     }
     replay();
   };
@@ -353,7 +371,7 @@ export function createPiProxyExtension(
             ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
             : null,
         };
-        const finishAttempt = () => {
+        const settleAttempt = () => {
           attempts.delete(request.id);
           if (stopped && attempts.size === 0) stopTransport();
         };
@@ -416,21 +434,17 @@ export function createPiProxyExtension(
         } catch (error) {
           // The call never returned a stream, so no reply file will ever appear for this archive.
           if (journaled) void abandon(request.id, reasonOf(error));
-          finishAttempt();
+          settleAttempt();
           throw error;
         }
         const result = providerResult.then(
           async (assistant) => {
             if (journaled) {
               if (assistant?.role === 'assistant') {
-                await journal
-                  ?.finish(
-                    request.id,
-                    { thinkingLevel: options?.reasoning ?? 'off', ...assistant },
-                    { replay: false },
-                  )
-                  .catch(reportJournalWriteError);
-                replay();
+                await finishAttempt(request.id, {
+                  thinkingLevel: options?.reasoning ?? 'off',
+                  ...assistant,
+                });
               } else {
                 // A settled call without an assistant message is finished too: waiting for the
                 // owner to exit would keep its request body in the temp archive indefinitely.
@@ -444,7 +458,7 @@ export function createPiProxyExtension(
             throw error;
           },
         );
-        const settled = result.finally(finishAttempt);
+        const settled = result.finally(settleAttempt);
         // Pi observes errors through the original stream; this handler keeps early rejection safe.
         void settled.catch(() => {});
         return {
