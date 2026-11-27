@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { createLoomServer } from '../src/server.ts';
 
 async function fixture(
   run: (storage: AsyncStorage, base: string, endpoint: string) => Promise<void>,
-  interruptFirst = false,
+  firstResponse?: 'interrupt' | 'truncate',
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'loom-wire-attempts-'));
   let calls = 0;
@@ -18,9 +19,18 @@ async function fixture(
     for await (const _part of req) {
     }
     calls++;
-    if (calls === 1 && interruptFirst) {
+    if (calls === 1 && firstResponse === 'interrupt') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write('data: {"id":"partial-reply","choices":[{"delta":{"content":"partial"}}]}\n\n');
+    } else if (calls === 1 && firstResponse === 'truncate') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"id":"final-reply","choices":[{"delta":{"content":"partial"}}]}\n\n');
+      const padding = Buffer.alloc(1024 * 1024, 32);
+      res.write(':');
+      for (let chunk = 0; chunk < 32; chunk++) {
+        if (!res.write(padding)) await once(res, 'drain');
+      }
+      res.end('\n\ndata: [DONE]\n\n');
     } else if (calls === 1) {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'retry-this-attempt' } }));
@@ -69,13 +79,12 @@ async function fixture(
 
 async function records(storage: AsyncStorage, count: number, expectedId?: string) {
   let rows = await storage.list();
-  for (
-    let n = 0;
-    n < 200 &&
+  const deadline = performance.now() + 10_000;
+  while (
+    performance.now() < deadline &&
     (rows.length < count ||
       rows.some((row) => row.status === 'in_progress') ||
-      (expectedId !== undefined && !rows.some((row) => row.id === expectedId)));
-    n++
+      (expectedId !== undefined && !rows.some((row) => row.id === expectedId)))
   ) {
     await new Promise((resolve) => setTimeout(resolve, 5));
     rows = await storage.list();
@@ -226,5 +235,74 @@ test('an interrupted attempt cannot ACK a later reply and replay racing the retr
     );
     assert(rows.every((row) => row.summary.piRequestId === id));
     assert.deepEqual(await replay(archive), { persisted: true });
-  }, true);
+  }, 'interrupt');
+});
+
+test('a response beyond the HTTP capture limit keeps its matching Pi archive', async () => {
+  await fixture(async (storage, base, endpoint) => {
+    const id = randomUUID();
+    const sessionId = 'large-reply-session';
+    const request = {
+      model: 'route',
+      stream: true,
+      messages: [{ role: 'user', content: 'hello' }],
+    };
+    const archive = {
+      id,
+      sessionId,
+      request,
+      createdAt: new Date().toISOString(),
+      assistant: {
+        role: 'assistant',
+        responseId: 'final-reply',
+        stopReason: 'stop',
+        model: 'actual',
+        content: [{ type: 'text', text: 'final answer' }],
+      },
+    };
+    const replay = async (input: unknown) => {
+      const response = await fetch(`${base}/api/pi/replay`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    assert.deepEqual(await replay(archive), { persisted: true });
+    const send = (stream: boolean) =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-loom-session': sessionId,
+          'x-loom-request-id': id,
+        },
+        body: JSON.stringify({ ...request, stream }),
+      });
+    const response = await send(true);
+    const captureId = response.headers.get('x-loom-record-id');
+    assert.ok(captureId);
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    let received = 0;
+    for (let part = await reader.read(); !part.done; part = await reader.read())
+      received += part.value.byteLength;
+    assert.ok(received > 32 * 1024 * 1024);
+    const partial = (await records(storage, 1, captureId)).find((row) => row.id === captureId);
+    assert.equal(partial?.error, 'Response exceeds 32 MiB capture limit');
+    assert.equal(partial.summary.responseId, 'final-reply');
+    assert.equal(partial.summary.complete, false);
+    assert.match(JSON.stringify((await storage.get(id))?.response), /final answer/);
+    assert.deepEqual(await replay(archive), { persisted: true });
+    const retry = await send(false);
+    const retryId = retry.headers.get('x-loom-record-id');
+    assert.ok(retryId);
+    await retry.text();
+    const rows = await records(storage, 2, retryId);
+    assert.equal(rows.find((row) => row.id === retryId)?.status, 'complete');
+    assert.equal(await storage.get(id), undefined);
+    assert.deepEqual(await replay(archive), { persisted: true });
+    assert.equal((await storage.list()).length, 2);
+  }, 'truncate');
 });

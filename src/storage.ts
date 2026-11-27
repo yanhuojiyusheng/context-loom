@@ -293,9 +293,18 @@ function cloneJson(value: unknown): unknown {
  * response ID, so identity alone cannot prove that two calls hold the same complete transcript.
  */
 function completePiReply(summaryComplete: unknown, status: unknown, response: unknown): boolean {
-  if (status !== 'complete' || summaryComplete === 0 || response == null) return false;
-  return object(response).complete !== false;
+  return (
+    status === 'complete' &&
+    summaryComplete !== false &&
+    summaryComplete !== 0 &&
+    response != null &&
+    object(response).complete !== false
+  );
 }
+
+// A legacy row may omit the flag. New writes also preserve an explicit false from the body.
+const completePiReplySql =
+  "status='complete' AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL";
 
 export type QueuedRecordWrite =
   | { method: 'create'; input: CreateRecord }
@@ -868,23 +877,34 @@ export class Storage {
       .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
       .get(input.id);
     if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
-    if (typeof input.responseId === 'string') {
+    const assistant = input.assistant;
+    const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
+    const probeId = responseId ?? input.responseId;
+    if (typeof probeId === 'string') {
       const confirmed = this.db
         .prepare(`SELECT id FROM records
       WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
-      AND json_extract(summary,'$.responseId')=? AND status='complete'
-      AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL`)
-        .get(input.sessionId, input.id, input.responseId);
+      AND json_extract(summary,'$.responseId')=? AND ${completePiReplySql}`)
+        .get(input.sessionId, input.id, probeId);
       // Report the row that actually holds the reply, not the Pi correlation ID.
       if (confirmed) return { kind: 'existing', recordId: String(confirmed.id), complete: true };
     }
-    const owned = row && object(JSON.parse(String(row.summary))).source === 'pi-offline';
-    if (row && row.status !== 'in_progress' && row.response !== null)
-      return {
-        kind: 'existing',
-        recordId: input.id,
-        complete: row.status === 'complete',
-      };
+    const summary = row ? object(JSON.parse(String(row.summary))) : {};
+    const owned = summary.source === 'pi-offline';
+    if (row && row.status !== 'in_progress' && row.response !== null) {
+      const complete = completePiReply(summary.complete, row.status, row.response);
+      // A probe alone cannot authorize dropping an archive based on an incomplete row.
+      const hasFinalReply =
+        assistant && assistant.stopReason !== 'error' && assistant.stopReason !== 'aborted';
+      if (
+        (!complete && (!input.request || hasFinalReply)) ||
+        (typeof probeId === 'string' &&
+          typeof summary.responseId === 'string' &&
+          probeId !== summary.responseId)
+      )
+        return { kind: 'pending' };
+      return { kind: 'existing', recordId: input.id, complete };
+    }
     if (
       !input.request ||
       !Array.isArray(requestContext(input.request).messages) ||
@@ -894,7 +914,6 @@ export class Storage {
       return { kind: 'pending' };
     if (row && !owned && !(row.status === 'interrupted' && row.response === null))
       return { kind: 'pending' };
-    const assistant = input.assistant;
     const model = assistant?.responseModel ?? assistant?.model ?? null;
     const usage = recordedUsage(assistant?.usage);
     const status =
@@ -910,24 +929,20 @@ export class Storage {
       raw: '',
       complete: status === 'complete',
     };
-    const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
     const captures = this.db
-      .prepare(`SELECT id,status,response,json_extract(summary,'$.complete') AS complete,
-        json_extract(summary,'$.responseId') AS reply_id FROM records
+      .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id FROM records
         WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
-        AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND status<>'in_progress'`)
+        AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND ${completePiReplySql}`)
       .all(input.sessionId, input.id);
     // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
     // response ID is still a real attempt, so the archive must be written next to it.
-    const matching = captures.find(
-      (capture) =>
-        completePiReply(capture.complete, capture.status, capture.response) &&
-        this.matchesPiReply(
-          capture,
-          responseId,
-          response,
-          responseId === null || capture.reply_id == null,
-        ),
+    const matching = captures.find((capture) =>
+      this.matchesPiReply(
+        capture,
+        responseId,
+        response,
+        responseId === null || capture.reply_id == null,
+      ),
     );
     if (matching)
       return {
@@ -1058,8 +1073,8 @@ export class Storage {
       this.db
         .prepare(`SELECT 1 FROM records WHERE session_id=?
           AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-          AND json_extract(summary,'$.responseId')=? AND status='complete'
-          AND json_extract(summary,'$.complete') IS NOT 0 AND response IS NOT NULL LIMIT 1`)
+          AND json_extract(summary,'$.source') IS NOT 'pi-offline'
+          AND json_extract(summary,'$.responseId')=? AND ${completePiReplySql} LIMIT 1`)
         .get(input.sessionId, responseId)
     )
       return 'captured';
@@ -1067,7 +1082,9 @@ export class Storage {
       const candidates = this.db
         .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
           AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
+          AND json_extract(summary,'$.source') IS NOT 'pi-offline'
           ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
+          AND ${completePiReplySql}
           AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
         .all(input.sessionId, input.branchId, input.createdAt);
       if (candidates.some((row) => this.matchesPiReply(row, null, input.response)))
@@ -1152,6 +1169,8 @@ export class Storage {
         .get(id);
       if (!row && this.requestDeleted(id)) return;
       if (row?.status !== 'in_progress') throw new Error(`Request ${id} is not in progress`);
+      const summary = { ...object(JSON.parse(String(row.summary))), ...completion.summary };
+      if (object(completion.response).complete === false) summary.complete = false;
       this.db
         .prepare(
           `UPDATE records SET status = ?, error = ?, summary = ?, response = ?, raw_response = ?,
@@ -1160,7 +1179,7 @@ export class Storage {
         .run(
           completion.status,
           completion.error ?? null,
-          JSON.stringify({ ...JSON.parse(String(row.summary)), ...completion.summary }),
+          JSON.stringify(summary),
           this.content.put(responseText),
           rawShared ? null : this.content.put(completion.rawResponse),
           rawShared ? 1 : 0,
@@ -1177,6 +1196,11 @@ export class Storage {
         this.db
           .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
           .run(id, JSON.stringify(cost));
+      if (
+        summary.source === 'pi-offline' ||
+        !completePiReply(summary.complete, completion.status, completion.response)
+      )
+        return;
       const identity = this.db
         .prepare('SELECT session_id,branch_id,created_at FROM records WHERE id=?')
         .get(id);
@@ -1198,19 +1222,21 @@ export class Storage {
             identity.branch_id == null ? null : String(identity.branch_id),
             String(identity.created_at),
           );
-        // An incomplete capture must never delete a complete reconstructed or archived copy;
-        // it only joins the history when its own reply is complete.
-        const matching =
-          completion.status === 'complete' && object(completion.response).complete !== false
-            ? replaced.filter((row) => this.matchesPiReply(row, responseId, completion.response))
-            : [];
-        if (matching.length) this.deleteRecordIds(matching.map((value) => String(value.id)));
-        const previous = object(JSON.parse(String(row.summary)));
-        if (typeof previous.piRequestId === 'string' && previous.source !== 'pi-offline') {
+        const matching = replaced.filter((row) =>
+          this.matchesPiReply(row, responseId, completion.response),
+        );
+        const redundant = matching.map((value) => String(value.id));
+        if (redundant.length)
+          this.db
+            .prepare(
+              "UPDATE records SET summary=json_set(summary,'$.piMergedHistoryIds',json(?)) WHERE id=?",
+            )
+            .run(JSON.stringify(redundant), id);
+        if (typeof summary.piRequestId === 'string') {
           const archived = this.db
             .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id
               FROM records WHERE id=? AND session_id=? AND json_extract(summary,'$.source')='pi-offline'`)
-            .get(previous.piRequestId, String(identity.session_id));
+            .get(summary.piRequestId, String(identity.session_id));
           if (
             archived &&
             this.matchesPiReply(
@@ -1220,8 +1246,9 @@ export class Storage {
               responseId === null || archived.reply_id == null,
             )
           )
-            this.deleteRecordIds([String(archived.id)]);
+            redundant.push(String(archived.id));
         }
+        this.deleteRecordIds(redundant, false);
       }
     }, budgetMs);
     this.overviewRevision++;
@@ -1648,7 +1675,7 @@ export class Storage {
     });
   }
 
-  private deleteRecordIds(ids: readonly string[]): number {
+  private deleteRecordIds(ids: readonly string[], suppressReplay = true): number {
     if (!ids.length) return 0;
     const mark = this.db.prepare(
       'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE id=?',
@@ -1657,13 +1684,19 @@ export class Storage {
     const markPi = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
       SELECT json_extract(summary,'$.piRequestId') FROM records WHERE id=?
       AND json_type(summary,'$.piRequestId')='text'`);
+    const markHistory = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+      SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+      WHERE records.id=? AND merged.type='text'`);
     const remove = this.db.prepare(
       'DELETE FROM records WHERE id=? RETURNING request,forwarded_request,response,raw_response',
     );
     const deleted: RecordBodies[] = [];
     for (const id of ids) {
-      mark.run(id);
-      markPi.run(id);
+      if (suppressReplay) {
+        mark.run(id);
+        markPi.run(id);
+        markHistory.run(id);
+      }
       const row = remove.get(id) as RecordBodies | undefined;
       if (row) deleted.push(row);
     }

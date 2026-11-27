@@ -150,7 +150,7 @@ test('an existing wire capture is ACKed by its own record id and completeness', 
   });
 });
 
-test('a partially preserved capture is reported as existing but incomplete', async () => {
+test('a partially preserved capture cannot confirm a complete offline reply', async () => {
   await withStorage((storage) => {
     const wire = randomUUID();
     const piId = randomUUID();
@@ -210,7 +210,7 @@ test('a deleted request is suppressed and stays deleted', async () => {
   });
 });
 
-test('the merged archive tombstone from a matching capture ACKs without restoring a row', async () => {
+test('a merged archive is confirmed by its surviving complete wire reply', async () => {
   await withStorage((storage) => {
     const record = input();
     // Archive first with the same final reply, then the wire reply arrives and merges it away.
@@ -246,13 +246,21 @@ test('the merged archive tombstone from a matching capture ACKs without restorin
       },
     });
     assert.equal(storage.get(record.id) == null, true, 'the archive copy was merged, not kept');
-    // The shared tombstone suppresses the archive without restoring it or deleting the wire row.
     assert.deepEqual(
       storage.replayPiRequestOutcome({
         ...record,
         assistant: { ...assistant, responseId: 'reply-1' },
       }),
-      { kind: 'suppressed' },
+      { kind: 'existing', recordId: wire, complete: true },
+    );
+    assert.deepEqual(
+      storage.replayPiRequestOutcome({
+        id: record.id,
+        sessionId: record.sessionId,
+        responseId: 'another-reply',
+      }),
+      { kind: 'pending' },
+      'internal deduplication does not suppress a different archived reply',
     );
     assert.deepEqual(
       storage.list().map((row) => row.id),
