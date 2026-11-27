@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import fs, {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -396,9 +406,15 @@ test('an archive from an exited owner is retried without a marker', async () => 
   }
 });
 
-test('unacknowledged archives at the head cannot starve the ones behind them', async () => {
+test('unacknowledged archives cannot starve the rest in an unordered directory', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-fair-'));
-  const records = Array.from({ length: 20 }, () => input());
+  const records = Array.from({ length: 48 }, (_, index) => ({
+    ...input(),
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+  }));
+  // A directory may repeatedly return the middle range first, followed by lower and higher IDs.
+  const order = [...records.slice(16, 32), ...records.slice(0, 16), ...records.slice(32)];
+  const files = order.flatMap(({ id }) => [`${id}.request.json`, `${id}.response.json`]);
   const attempts = new Map<string, number>();
   const journal = new PiRequestJournal(dir, async (record) => {
     attempts.set(record.id, (attempts.get(record.id) ?? 0) + 1);
@@ -409,9 +425,14 @@ test('unacknowledged archives at the head cannot starve the ones behind them', a
       await journal.begin(record);
       await journal.finish(record.id, assistant, { replay: false });
     }
-    // Each pass may touch at most 16 archives; repeating the same prefix would leave the rest
-    // untouched forever, so a few passes must cover every archive.
-    for (let pass = 0; pass < 3; pass++) await journal.replay().catch(() => undefined);
+    const listing = t.mock.method(fs, 'readdir', async () => files);
+    syncBuiltinESMExports();
+    try {
+      for (let pass = 0; pass < 3; pass++) await journal.replay();
+    } finally {
+      listing.mock.restore();
+      syncBuiltinESMExports();
+    }
     const untouched = records.filter((record) => !attempts.has(record.id));
     assert.deepEqual(
       untouched.map((record) => record.id),

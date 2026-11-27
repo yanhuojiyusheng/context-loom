@@ -259,15 +259,13 @@ export class PiRequestJournal {
       }
     }
     const names = new Set(files);
-    // Continue after the archive handled last round instead of restarting at `readdir` order.
+    // The cursor and the scan must use the same order, independent of readdir's ordering.
+    const requests = files.filter((name) => name.endsWith('.request.json')).sort();
     const cursor = this.cursor;
-    const ordered =
-      cursor === undefined
-        ? files
-        : [...files.filter((name) => name > cursor), ...files.filter((name) => name <= cursor)];
+    const next = cursor === undefined ? 0 : requests.findIndex((name) => name > cursor);
+    const ordered = next > 0 ? [...requests.slice(next), ...requests.slice(0, next)] : requests;
     for (const name of ordered) {
       if (this.stopped || processed >= passLimit) break;
-      if (!name.endsWith('.request.json')) continue;
       const id = name.slice(0, -'.request.json'.length);
       if (!validPiRequestId(id)) continue;
       if (this.cleanup.has(id)) continue;
