@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -79,7 +79,7 @@ export function officialPrice(model: string): CatalogEntry | null {
       ? (GOOGLE_MODEL_ALIASES[strippedGoogle] ?? `google/${strippedGoogle}`)
       : GOOGLE_MODEL_ALIASES[name];
   const canonical =
-    /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek-v4\.1-flash(?:-1017)?(?:-cm)?$/.test(
+    /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek(?:-v4\.1|-4\.1)-flash(?:-1017)?(?:-cm)?(?:-eco)?$/.test(
       name,
     )
       ? 'deepseek/deepseek-flash'

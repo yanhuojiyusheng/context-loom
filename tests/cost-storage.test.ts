@@ -1323,3 +1323,51 @@ test('newer OpenAI costCacheVersion recalculates unavailable gpt-6.2-sol records
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('newer DeepSeek Eco costCacheVersion recalculates previously unpriced flash-eco replies', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-cost-eco-'));
+  const storage = new Storage(join(dir, 'db.sqlite'));
+  try {
+    storage.create({
+      id: 'e-complete',
+      sessionId: 's',
+      createdAt: '2026-11-26T03:05:32.783Z',
+      request: {
+        model: 'opendesign/deepseek-v4.1-flash-eco',
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    storage.complete('e-complete', {
+      status: 'complete',
+      response: {
+        model: 'opendesign/deepseek-v4.1-flash-eco',
+        usage: {
+          prompt_tokens: 10_000,
+          completion_tokens: 1_000,
+          prompt_tokens_details: { cached_tokens: 4_000, cache_write_tokens: 0 },
+        },
+      },
+      rawResponse: 'original eco response',
+    });
+    const before = storage.get('e-complete');
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const oldVersion = costCacheVersion.replace(':deepseek-flash-eco-v1', '');
+    assert.notEqual(oldVersion, costCacheVersion);
+    db.prepare('DELETE FROM request_costs').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO request_cost_unavailable(record_id,version) VALUES (?,?)',
+    ).run('e-complete', oldVersion);
+    const rows = storage.list(['s']);
+    const row = rows.find((item) => item.id === 'e-complete');
+    // 2026-11-26 03:05Z 为北京时间工作日高峰，按 Flash 高峰价计。
+    const expected = (6_000 * 0.3 + 4_000 * 0.006 + 1_000 * 1.2) / 1_000_000;
+    assert.ok(
+      Math.abs(((row?.summary.cost as { amount?: number } | undefined)?.amount ?? 0) - expected) <
+        1e-12,
+    );
+    assert.deepEqual(storage.get('e-complete'), before);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

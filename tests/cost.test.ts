@@ -80,6 +80,9 @@ test('DeepSeek V4.1 Flash variants use DeepSeek official Flash pricing', () => {
     'workbuddy/deepseek-v4.1-flash',
     'opendesign/deepseek-v4.1-flash',
     'deepseek-v4.1-flash',
+    // 同一模型的 Eco 变体与 Flash 同价；无前缀写法取自误配的模型名。
+    'opendesign/deepseek-v4.1-flash-eco',
+    'deepseek-4.1-flash',
   ];
   const canonical = officialPrice('deepseek/deepseek-flash');
   assert.ok(canonical);
