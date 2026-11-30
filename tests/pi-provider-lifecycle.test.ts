@@ -9,6 +9,7 @@ import {
   type PiExtensionContext,
 } from '../extensions/pi.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
+import { piProviderFixture } from './pi-provider-fixture.ts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -206,6 +207,114 @@ test('interleaved provider calls keep the original request, branch and terminal 
     assert.equal((await readdir(join(dir, 'pending'))).length, 8);
   } finally {
     await handlers.get('session_shutdown')?.({}, context);
+    globalThis.fetch = originalFetch;
+    if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = previousDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone calls group by target session across callers and stay separate without a target', async () => {
+  let caller = 'caller-a';
+  const groups: string[] = [];
+  const fixture = piProviderFixture({
+    context: {
+      modelRegistry: {},
+      sessionManager: { getSessionId: () => caller, getLeafId: () => null },
+    },
+    async send(_model, _payload, options) {
+      assert.equal(options?.headers?.['x-loom-pi-capture'], 'standalone');
+      const group = options?.headers?.['x-loom-session'];
+      assert.ok(group);
+      groups.push(group);
+    },
+  });
+  const invoke = (sessionId?: string) =>
+    fixture
+      .provider()
+      .streamSimple(
+        fixture.ctx.model!,
+        { payload: null, assistant: { role: 'assistant', content: [] } },
+        sessionId === undefined ? undefined : { sessionId },
+      )
+      .result();
+  try {
+    await fixture.start();
+    await invoke('target');
+    caller = 'caller-b';
+    await invoke('target');
+    await invoke();
+    await invoke();
+    assert.equal(groups.length, 4);
+    assert.equal(groups[0], groups[1]);
+    assert.equal(new Set(groups.slice(1)).size, 3);
+  } finally {
+    await fixture.shutdown();
+  }
+});
+
+test('an inherited provider captures the child call once with the child session and branch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-provider-inherit-'));
+  const pending = join(dir, 'pending');
+  const previousDir = process.env.LOOM_DATA_DIR;
+  const originalFetch = globalThis.fetch;
+  process.env.LOOM_DATA_DIR = dir;
+  const wire: Request[] = [];
+  const payloads: unknown[] = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith('/api/pi/payload')) payloads.push(await request.json());
+    else wire.push(request);
+    return new Response('{}');
+  };
+  const parent = piProviderFixture({
+    journal: { journal: new PiRequestJournal(pending, async () => false) },
+    async send(model, payload, options) {
+      await fetch(`${model.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: options?.headers as HeadersInit,
+        body: JSON.stringify(payload),
+      });
+    },
+  });
+  const child = piProviderFixture({
+    journal: { journal: new PiRequestJournal(pending, async () => false) },
+    context: {
+      ...parent.ctx,
+      sessionManager: { getSessionId: () => 'child', getLeafId: () => 'child-leaf' },
+    },
+  });
+  const assistant = { role: 'assistant', content: [], responseId: 'child-reply' };
+  try {
+    await parent.start();
+    // Pi can compose the inherited native provider behind another stream function.
+    const inherited = parent.provider();
+    child.replace({
+      ...inherited,
+      streamSimple: (model, context, options) => inherited.streamSimple(model, context, options),
+    });
+    await child.start();
+    assert.equal(await child.request({ messages: [] }, assistant), assistant);
+    assert.equal(wire.length, 1);
+    const [sent] = wire;
+    assert.ok(sent);
+    assert.deepEqual(await sent.json(), { messages: [] });
+    const files = await readdir(pending);
+    assert.equal(files.length, 2);
+    const id = sent.headers.get('x-loom-request-id');
+    assert.ok(id);
+    assert.deepEqual(files.sort(), [`${id}.request.json`, `${id}.response.json`]);
+    assert.equal(sent.headers.get('x-loom-session'), 'child');
+    assert.equal(sent.headers.get('x-loom-branch'), 'child-leaf');
+    const archived = JSON.parse(await readFile(join(pending, `${id}.request.json`), 'utf8'));
+    assert.equal(archived.sessionId, 'child');
+    assert.equal(archived.branchId, 'child-leaf');
+    assert.deepEqual(payloads, [
+      { sessionId: 'child', piRequestId: id, payload: { messages: [] } },
+    ]);
+  } finally {
+    await child.shutdown();
+    await parent.shutdown();
     globalThis.fetch = originalFetch;
     if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = previousDir;

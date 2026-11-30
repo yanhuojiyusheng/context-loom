@@ -19,14 +19,19 @@ export function installPiProxyTransport(options: {
   const wrapped: typeof fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (!active || !url.startsWith(prefix)) return previous(input, init);
-    const request = new Request(input, init);
-    if (!options.owns(request.headers.get('x-loom-request-id') ?? '')) return previous(input, init);
+    // Constructing a Request can consume its body. Leave requests owned by another layer intact.
+    const headers =
+      init?.headers === undefined && input instanceof Request
+        ? input.headers
+        : new Headers(init?.headers);
+    const id = headers.get('x-loom-request-id') ?? '';
+    if (!options.owns(id)) return previous(input, init);
     const target = new URL(url);
     const path = target.pathname.slice('/proxy/'.length);
     const slash = path.indexOf('/');
     if (slash < 0) return previous(input, init);
     const upstream = decodeURIComponent(path.slice(0, slash)).replace(/\/$/, '');
-    const id = request.headers.get('x-loom-request-id') ?? '';
+    const request = new Request(input, init);
     const direct = async (body: Request, reason: BypassReason) => {
       const forwarded = new Request(`${upstream}${path.slice(slash)}${target.search}`, body);
       for (const name of [...forwarded.headers.keys()])

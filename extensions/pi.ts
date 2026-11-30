@@ -23,7 +23,10 @@ export interface PiExtensionModel {
   baseUrl: string;
 }
 
+const capturedCall = Symbol.for('context-loom.pi.captured-call');
+
 type PiProviderOptions = {
+  [capturedCall]?: true;
   sessionId?: string;
   signal?: AbortSignal;
   reasoning?: string;
@@ -320,6 +323,9 @@ export function createPiProxyExtension(
     const wrap =
       (call: PiProviderCall): PiProviderCall =>
       (model, context, options) => {
+        // Child sessions can inherit a provider that Loom already wrapped. Keep the capture
+        // and routing of the outer call intact all the way to the original provider.
+        if (options?.[capturedCall]) return call.call(provider, model, context, options);
         const upstream = model.baseUrl.startsWith(prefix)
           ? { ...model, baseUrl: decodeURIComponent(model.baseUrl.slice(prefix.length)) }
           : model;
@@ -336,11 +342,7 @@ export function createPiProxyExtension(
           options.signal === ctx.signal;
         const id = randomUUID();
         const independentGroup = () => {
-          const routing = JSON.stringify([
-            currentSession,
-            model.provider,
-            options?.sessionId || id,
-          ]);
+          const routing = JSON.stringify([model.provider, options?.sessionId || id]);
           return `pi-standalone-${createHash('sha256').update(routing).digest('hex')}`;
         };
         const sessionId = conversation ? currentSession : independentGroup();
@@ -387,6 +389,7 @@ export function createPiProxyExtension(
             context,
             {
               ...options,
+              [capturedCall]: true,
               ...(direct ? {} : { headers }),
               async onPayload(payload, target) {
                 if (!stopped) {
