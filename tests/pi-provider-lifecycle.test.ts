@@ -7,6 +7,7 @@ import {
   createPiProxyExtension,
   type PiExtensionApi,
   type PiExtensionContext,
+  type PiProvider,
 } from '../extensions/pi.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
@@ -250,6 +251,75 @@ test('standalone calls group by target session across callers and stay separate 
     assert.equal(new Set(groups.slice(1)).size, 3);
   } finally {
     await fixture.shutdown();
+  }
+});
+
+test('sessions sharing a provider use the active turn even after the latest session is disposed', async () => {
+  const providerState: { current?: PiProvider } = {};
+  const sent: (Record<string, string | null> | undefined)[] = [];
+  const session = (id: string): PiExtensionContext => ({
+    sessionManager: {
+      getSessionId: () => id,
+      getLeafId: () => `${id}-leaf`,
+      getSessionName: () => id,
+      isPersisted: () => id !== 'earlier',
+    },
+    modelRegistry: {},
+  });
+  const earlier = piProviderFixture({
+    providerState,
+    context: session('earlier'),
+    async send(_model, _payload, options) {
+      sent.push(options?.headers);
+    },
+  });
+  const latest = piProviderFixture({ providerState, context: session('latest') });
+  const latestSession = latest.ctx.sessionManager;
+  let disposed = false;
+  Object.defineProperty(latest.ctx, 'sessionManager', {
+    get() {
+      if (disposed) throw new Error('Pi extension context is stale');
+      return latestSession;
+    },
+  });
+  const invoke = (fixture: typeof earlier, signal = fixture.ctx.signal) => {
+    assert.ok(signal);
+    return fixture
+      .provider()
+      .streamSimple(
+        fixture.ctx.model!,
+        { payload: null, assistant: { role: 'assistant', content: [] } },
+        { sessionId: fixture.ctx.sessionManager.getSessionId(), signal },
+      )
+      .result();
+  };
+  const identity = (headers: (typeof sent)[number]) => [
+    headers?.['x-loom-session'],
+    headers?.['x-loom-branch'],
+    headers?.['x-loom-session-name'],
+    headers?.['x-loom-pi-capture'],
+  ];
+  try {
+    await earlier.start();
+    await latest.start();
+    await earlier.handlers.get('context')?.({}, earlier.ctx);
+    await latest.handlers.get('context')?.({}, latest.ctx);
+    await invoke(earlier);
+    await invoke(latest);
+    await invoke(earlier, new AbortController().signal);
+    assert.deepEqual(identity(sent[0]), ['earlier', 'earlier-leaf', 'earlier', 'memory']);
+    assert.deepEqual(identity(sent[1]), ['latest', 'latest-leaf', 'latest', null]);
+    assert.match(sent[2]?.['x-loom-session'] ?? '', /^pi-standalone-[0-9a-f]{64}$/);
+    assert.deepEqual(identity(sent[2]).slice(1), [null, null, 'standalone']);
+
+    // Pi's SDK can dispose a session without emitting session_shutdown.
+    disposed = true;
+    await invoke(earlier);
+    assert.deepEqual(identity(sent[3]), identity(sent[0]));
+    assert.equal(new Set(sent.map((headers) => headers?.['x-loom-request-id'])).size, 4);
+  } finally {
+    await latest.shutdown();
+    await earlier.shutdown();
   }
 });
 

@@ -9,6 +9,7 @@ import {
 export function piProviderFixture(
   options: {
     context?: PiExtensionContext;
+    providerState?: { current?: PiProvider };
     ensure?: Parameters<typeof createPiProxyExtension>[1];
     check?: () => Promise<boolean>;
     journal?: Parameters<typeof createPiProxyExtension>[2];
@@ -32,7 +33,7 @@ export function piProviderFixture(
     ...options.context,
     model,
     signal,
-    modelRegistry: { getProvider: () => provider },
+    modelRegistry: { getProvider: () => getProvider() },
   };
   const original: PiProvider = {
     id: model.provider,
@@ -54,13 +55,15 @@ export function piProviderFixture(
       };
     },
   };
-  let provider = original;
+  const providerState = options.providerState ?? {};
+  const getProvider = () => providerState.current ?? original;
+  const replace = (value: PiProvider) => {
+    providerState.current = value;
+  };
   createPiProxyExtension(
     {
       ...options.api,
-      registerProvider: (value) => {
-        provider = value;
-      },
+      registerProvider: replace,
       on: (event, handler) => {
         handlers.set(event, handler);
       },
@@ -80,10 +83,8 @@ export function piProviderFixture(
     ctx,
     handlers,
     original,
-    provider: () => provider,
-    replace: (value: PiProvider) => {
-      provider = value;
-    },
+    provider: getProvider,
+    replace,
     start: () => handlers.get('session_start')?.({}, ctx),
     shutdown: () => handlers.get('session_shutdown')?.({}, ctx),
     request(
@@ -91,7 +92,7 @@ export function piProviderFixture(
       assistant: Record<string, unknown> = { role: 'assistant', content: [] },
       headers?: Record<string, string>,
     ) {
-      return provider
+      return getProvider()
         .streamSimple(
           ctx.model!,
           { payload, assistant },
