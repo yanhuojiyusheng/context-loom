@@ -403,7 +403,8 @@ function markNoHistorySession(
 ) {
   if (session.source || session.piCapture || session.conflict || session.requests <= 0) return;
   const badge = node('small', '非 Pi 根目录', 'pi-temporary-badge pi-no-history-badge');
-  badge.title = '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。';
+  badge.title =
+    '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。';
   element.append(badge);
 }
 
@@ -1089,6 +1090,370 @@ function skillsContent(text: string, path?: string): HTMLElement | null {
   if (offset < text.length) list.append(node('pre', text.slice(offset)));
   return list;
 }
+function addClass(element: HTMLElement, name: string) {
+  const names = element.className ? element.className.split(' ') : [];
+  if (!names.includes(name)) element.className = [...names, name].join(' ');
+}
+function removeClass(element: HTMLElement, name: string) {
+  if (!element.className) return;
+  element.className = element.className
+    .split(' ')
+    .filter((item) => item && item !== name)
+    .join(' ');
+}
+function findElement(
+  root: HTMLElement,
+  predicate: (item: HTMLElement) => boolean,
+): HTMLElement | undefined {
+  if (predicate(root)) return root;
+  for (const child of Array.from(root.children)) {
+    const found = findElement(child as HTMLElement, predicate);
+    if (found) return found;
+  }
+  return undefined;
+}
+function collectElements(
+  root: HTMLElement,
+  predicate: (item: HTMLElement) => boolean,
+  out: HTMLElement[] = [],
+): HTMLElement[] {
+  if (predicate(root)) out.push(root);
+  for (const child of Array.from(root.children)) {
+    collectElements(child as HTMLElement, predicate, out);
+  }
+  return out;
+}
+const blockPopulate = new WeakMap<HTMLElement, () => void>();
+
+type RequestTextChange = {
+  path: string;
+  kind: 'edit' | 'append';
+  before?: string;
+  after?: string;
+  prefix?: string;
+  suffix?: string;
+  range?: { start: number; end: number };
+};
+type RequestComparison =
+  | {
+      status: 'compared';
+      previousId?: string;
+      previousCreatedAt: string;
+      changes: RequestTextChange[];
+      contextChanges?: RequestTextChange[];
+    }
+  | { status: 'no-previous' | 'not-captured' | 'previous-not-captured' };
+
+type ContextDiffIndex = {
+  status: RequestComparison['status'] | 'loading';
+  toolsHasEdit: boolean;
+  toolsWholeChanges: RequestTextChange[];
+  toolEdits: Map<number, RequestTextChange[]>;
+  appendedMessages: Set<number>;
+  messageAppends: Set<number>;
+  editedMessages: Set<number>;
+  messageEdits: Map<number, RequestTextChange[]>;
+  deletedMessages: { index: number; change: RequestTextChange }[];
+  pathChanges: Map<string, RequestTextChange[]>;
+  allChanges: RequestTextChange[];
+};
+
+function buildContextDiff(result?: RequestComparison): ContextDiffIndex {
+  const index: ContextDiffIndex = {
+    status: result ? result.status : 'loading',
+    toolsHasEdit: false,
+    toolsWholeChanges: [],
+    toolEdits: new Map(),
+    appendedMessages: new Set(),
+    messageAppends: new Set(),
+    editedMessages: new Set(),
+    messageEdits: new Map(),
+    deletedMessages: [],
+    pathChanges: new Map(),
+    allChanges: [],
+  };
+  if (result?.status !== 'compared') return index;
+  const changes = result.contextChanges ?? result.changes;
+  index.allChanges = changes;
+  for (const change of changes) {
+    const existing = index.pathChanges.get(change.path) ?? [];
+    existing.push(change);
+    index.pathChanges.set(change.path, existing);
+
+    if (change.path === 'tools') {
+      index.toolsHasEdit = true;
+      index.toolsWholeChanges.push(change);
+      continue;
+    }
+    const toolMatch = /^tools\[(\d+)\]/.exec(change.path);
+    if (toolMatch) {
+      const toolIdx = Number(toolMatch[1]);
+      index.toolsHasEdit = true;
+      const list = index.toolEdits.get(toolIdx) ?? [];
+      list.push(change);
+      index.toolEdits.set(toolIdx, list);
+      continue;
+    }
+    const msgMatch = /^messages\[(\d+)\](.*)$/.exec(change.path);
+    if (msgMatch) {
+      const msgIdx = Number(msgMatch[1]);
+      const subPath = msgMatch[2] ?? '';
+      if (change.kind === 'append') {
+        if (subPath === '') index.appendedMessages.add(msgIdx);
+        else index.messageAppends.add(msgIdx);
+      } else if (subPath === '' && change.before !== undefined && change.after === undefined) {
+        index.deletedMessages.push({ index: msgIdx, change });
+      } else {
+        index.editedMessages.add(msgIdx);
+        const list = index.messageEdits.get(msgIdx) ?? [];
+        list.push(change);
+        index.messageEdits.set(msgIdx, list);
+      }
+    }
+  }
+  index.deletedMessages.sort((a, b) => a.index - b.index);
+  return index;
+}
+
+type BlockDiffInfo = {
+  textChanges: RequestTextChange[];
+  extraChanges: RequestTextChange[];
+  addedWhole?: boolean;
+};
+
+function matchingPathChanges(
+  diff: ContextDiffIndex | undefined,
+  path: string | undefined,
+  sectionRange?: { start: number; end: number },
+  claimed?: Set<RequestTextChange>,
+): BlockDiffInfo {
+  if (!diff || !path) return { textChanges: [], extraChanges: [] };
+  const textChanges: RequestTextChange[] = [];
+  const extraChanges: RequestTextChange[] = [];
+  let addedWhole = false;
+  if (sectionRange) {
+    // Leading system/developer string split by <skills>/<mcp> tags: project parent content ranges into this slice.
+    const basePath = path.replace(/\.sections\[\d+\]$/, '');
+    const parentChanges = diff.pathChanges.get(basePath) ?? [];
+    for (const change of parentChanges) {
+      if (!change.range) continue;
+      const { start, end } = change.range;
+      if (end < sectionRange.start || start > sectionRange.end) continue;
+      if (start === end && (start < sectionRange.start || start > sectionRange.end)) continue;
+      claimed?.add(change);
+      const localStart = Math.max(0, start - sectionRange.start);
+      const localEnd = Math.min(sectionRange.end - sectionRange.start, end - sectionRange.start);
+      textChanges.push({
+        ...change,
+        range: { start: localStart, end: localEnd },
+      });
+    }
+    return { textChanges, extraChanges };
+  }
+  const directPaths = [path, `${path}.text`, `${path}.thinking`];
+  const seen = new Set<RequestTextChange>();
+  for (const candidate of directPaths) {
+    for (const change of diff.pathChanges.get(candidate) ?? []) {
+      seen.add(change);
+      claimed?.add(change);
+      if (change.range) textChanges.push(change);
+      else if (change.before === undefined && change.after !== undefined) {
+        // 整块新增的内容已经由当前 block 正常渲染，不再在上方重复打印一遍原始 JSON。
+        addedWhole = true;
+      } else {
+        extraChanges.push(change);
+      }
+    }
+  }
+  const arrayParent = path.replace(/\[\d+\]$/, '');
+  if (arrayParent !== path) {
+    for (const change of diff.pathChanges.get(arrayParent) ?? []) {
+      if (change.before === undefined && change.after !== undefined) {
+        seen.add(change);
+        claimed?.add(change);
+        addedWhole = true;
+      }
+    }
+  }
+  const dotPrefix = `${path}.`;
+  const bracketPrefix = `${path}[`;
+  for (const change of diff.allChanges) {
+    if (seen.has(change)) continue;
+    if (change.path.startsWith(dotPrefix) || change.path.startsWith(bracketPrefix)) {
+      claimed?.add(change);
+      extraChanges.push(change);
+    }
+  }
+  return { textChanges, extraChanges, ...(addedWhole ? { addedWhole: true } : {}) };
+}
+
+function renderDiffText(text: string, changes: RequestTextChange[]): HTMLElement {
+  const pre = node('pre', undefined, 'context-diff-text');
+  const valid = changes
+    .filter(
+      (c) =>
+        c.range && c.range.start >= 0 && c.range.end >= c.range.start && c.range.end <= text.length,
+    )
+    .sort((a, b) => (a.range?.start ?? 0) - (b.range?.start ?? 0));
+  let cursor = 0;
+  for (const change of valid) {
+    const start = change.range?.start ?? 0;
+    const end = change.range?.end ?? start;
+    if (start < cursor) continue;
+    if (start > cursor) pre.append(text.slice(cursor, start));
+    if (change.before !== undefined && change.before.length > 0) {
+      const del = node('del', change.before, 'context-diff-del');
+      del.title = '较上次请求删除或替换的旧内容';
+      pre.append(del);
+    }
+    if (end > start) {
+      const mark = node(
+        'mark',
+        text.slice(start, end),
+        change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
+      );
+      mark.title = change.kind === 'append' ? '本次末尾追加内容' : '较上次请求改动的新内容';
+      pre.append(mark);
+    }
+    cursor = end;
+  }
+  if (cursor < text.length) pre.append(text.slice(cursor));
+  return pre;
+}
+
+function renderUnclaimedMessageDiff(changes: RequestTextChange[], base: string): HTMLElement {
+  const wrap = node('div', undefined, 'context-diff-inline-list context-diff-unclaimed');
+  const insertedWhole = changes.some(
+    (c) => c.path === base && c.before === undefined && c.after !== undefined,
+  );
+  if (insertedWhole) {
+    wrap.append(
+      node('p', '较上次请求在前文位置新增了此条消息（非末尾追加）。', 'context-diff-note'),
+    );
+  }
+  for (const change of changes) {
+    if (change.path === base && change.before === undefined && change.after !== undefined) continue;
+    const row = node('div', undefined, 'context-diff-inline-row');
+    const rel = change.path.startsWith(`${base}.`)
+      ? change.path.slice(base.length + 1)
+      : change.path === base
+        ? '消息整体'
+        : change.path;
+    const label =
+      change.before !== undefined && change.after === undefined
+        ? `已删除字段：${rel}`
+        : change.before === undefined && change.after !== undefined
+          ? `新增字段：${rel}`
+          : `字段变动：${rel}`;
+    row.append(node('code', label, 'request-diff-path'));
+    if (change.before !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node('del', change.before || '“”', 'context-diff-del'),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    if (change.after !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node(
+          'mark',
+          change.after || '“”',
+          change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
+        ),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function renderInlineDiffList(changes: RequestTextChange[]): HTMLElement {
+  const wrap = node('div', undefined, 'context-diff-inline-list');
+  for (const change of changes) {
+    const row = node('div', undefined, 'context-diff-inline-row');
+    row.append(node('code', change.path, 'request-diff-path'));
+    if (change.before !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node('del', change.before || '“”', 'context-diff-del'),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    if (change.after !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node(
+          'mark',
+          change.after || '“”',
+          change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
+        ),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function parseDeletedMessage(before?: string): Record<string, unknown> | undefined {
+  if (!before) return undefined;
+  try {
+    const parsed = JSON.parse(before) as unknown;
+    const obj = object(parsed);
+    if (obj && ('role' in obj || 'content' in obj || 'tool_calls' in obj)) return obj;
+  } catch {
+    // 非 JSON 消息对象时走纯文本兜底。
+  }
+  return undefined;
+}
+
+function deletedMessageCard(
+  change: RequestTextChange,
+  originalIndex: number,
+  calls: Map<string, string>,
+): HTMLElement {
+  const parsed = parseDeletedMessage(change.before);
+  if (parsed) {
+    // 复用正常消息的渲染管线（Markdown、分段、工具调用、双击切原文），仅标记为已删除且不计入本次 token。
+    const item = renderMessage(parsed, originalIndex, calls, true, true);
+    delete item.dataset.messageIndex;
+    item.dataset.deletedIndex = String(originalIndex);
+    addClass(item, 'message-diff-edit');
+    addClass(item, 'message-diff-deleted');
+    const heading = findElement(item, (el) => el.tagName.toLowerCase() === 'h3');
+    if (heading) {
+      heading.textContent = `已删除 · ${heading.textContent}`;
+      heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
+    }
+    for (const blockEl of collectElements(
+      item,
+      (el) => el.tagName.toLowerCase() === 'details' && el.className.includes('content-block'),
+    )) {
+      addClass(blockEl, 'diff-has-edit');
+    }
+    return item;
+  }
+  const item = node('article', undefined, 'message message-diff-edit message-diff-deleted');
+  item.dataset.deletedIndex = String(originalIndex);
+  const heading = node('h3', `已删除的历史消息（原位置 #${originalIndex + 1}）`);
+  heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
+  item.append(heading);
+  const pre = node('pre', undefined, 'context-diff-text');
+  pre.append(node('del', change.before ?? '', 'context-diff-del'));
+  item.append(pre);
+  return item;
+}
+
 function block(
   kind: string,
   value: unknown,
@@ -1098,6 +1463,7 @@ function block(
   tokens?: number,
   path?: string,
   shareTitle?: string,
+  diffInfo?: BlockDiffInfo,
 ) {
   let shownValue = value;
   let shownRaw = rawValue;
@@ -1121,9 +1487,20 @@ function block(
   );
   // 命令可能很长，标题只显示截断后的预览，悬停仍能拿到完整命令。
   if (kind === 'call' && previewSource) previewNode.title = previewSource;
+  const blockChanges = diffInfo ? [...diffInfo.textChanges, ...diffInfo.extraChanges] : [];
+  const hasBlockEdit = blockChanges.some((c) => c.kind === 'edit');
+  const hasBlockAppend =
+    Boolean(diffInfo?.addedWhole) || blockChanges.some((c) => c.kind === 'append');
+  if (hasBlockEdit) addClass(box, 'diff-has-edit');
+  else if (hasBlockAppend) addClass(box, 'diff-has-new');
   summary.append(
     blockShare(tokens, shareTitle),
     node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
+    ...(hasBlockEdit
+      ? [node('span', '前文差异', 'diff-tag diff-tag-edit')]
+      : hasBlockAppend
+        ? [node('span', diffInfo?.addedWhole ? '新增' : '末尾追加', 'diff-tag diff-tag-new')]
+        : []),
     node('span', description, 'block-description'),
     previewNode,
     node('span', blockTokenLabel(tokens), 'block-tokens'),
@@ -1228,15 +1605,24 @@ function block(
       preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));
       body.replaceChildren(preview);
     } else {
-      body.replaceChildren(
-        raw || typeof shownValue !== 'string'
-          ? jsonOrPre(textOfRaw(), false, jsonState)
-          : kind === 'skills'
-            ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
-            : renderedContent(textOfValue(), jsonState),
-      );
+      const textChanges =
+        !raw && typeof shownValue === 'string' ? (diffInfo?.textChanges ?? []) : [];
+      const extraChanges = !raw ? (diffInfo?.extraChanges ?? []) : [];
+      const main =
+        textChanges.length > 0
+          ? renderDiffText(textOfValue(), textChanges)
+          : raw || typeof shownValue !== 'string'
+            ? jsonOrPre(textOfRaw(), false, jsonState)
+            : kind === 'skills'
+              ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
+              : renderedContent(textOfValue(), jsonState);
+      if (extraChanges.length > 0) body.replaceChildren(renderInlineDiffList(extraChanges), main);
+      else body.replaceChildren(main);
     }
   };
+  blockPopulate.set(box, () => {
+    if (!populated) renderBody();
+  });
   const toggle = () => {
     raw = !raw;
     renderBody();
@@ -1311,19 +1697,22 @@ function requestMeta(request: object) {
   row.append(node('span', '请求参数（不进入上下文）', 'request-meta-label'), ...chips);
   return row;
 }
-function toolEntry(tool: unknown, index: number, tokens?: number) {
+function toolEntry(tool: unknown, index: number, tokens?: number, edits?: RequestTextChange[]) {
   const call = object(tool);
   const fn = object(call?.function) ?? call;
   const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
   const description = typeof fn?.description === 'string' ? fn.description : '';
   const item = node('details', undefined, 'tool-item');
   item.dataset.tokenPath = `tools[${index}]`;
+  const hasEdit = Boolean(edits?.length);
+  if (hasEdit) addClass(item, 'diff-has-edit');
   // Collapsed by default: 18 expanded tools make the page ~14k px tall.
   item.open = false;
   const summary = node('summary');
   summary.append(
     blockShare(tokens),
     node('strong', name, 'tool-name'),
+    ...(hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-body');
@@ -1331,6 +1720,12 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   const jsonState: JsonWrapState = { wrapped: false };
   let raw = false;
   let populated = false;
+  const descPathA = `tools[${index}].function.description`;
+  const descPathB = `tools[${index}].description`;
+  const descChanges = (edits ?? []).filter(
+    (c) => (c.path === descPathA || c.path === descPathB) && c.range !== undefined,
+  );
+  const otherEdits = (edits ?? []).filter((c) => !descChanges.includes(c));
   const renderBody = () => {
     populated = true;
     body.dataset.view = raw ? 'raw' : 'rendered';
@@ -1341,10 +1736,21 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
       body.replaceChildren(jsonOrPre(textOf(tool), false, jsonState));
       return;
     }
-    const parts: HTMLElement[] = [node('p', description || '无描述', 'tool-description')];
+    const parts: HTMLElement[] = [];
+    if (otherEdits.length > 0) parts.push(renderInlineDiffList(otherEdits));
+    if (descChanges.length > 0 && description) {
+      const descWrap = node('div', undefined, 'tool-description');
+      descWrap.append(renderDiffText(description, descChanges));
+      parts.push(descWrap);
+    } else {
+      parts.push(node('p', description || '无描述', 'tool-description'));
+    }
     parts.push(jsonOrPre(textOf(fn?.parameters ?? {}), false, jsonState));
     body.replaceChildren(...parts);
   };
+  blockPopulate.set(item, () => {
+    if (!populated) renderBody();
+  });
   const toggle = () => {
     raw = !raw;
     renderBody();
@@ -1393,23 +1799,28 @@ function toolEntry(tool: unknown, index: number, tokens?: number) {
   return item;
 }
 // Tool definitions are context too: one block in their request position, one entry per tool.
-function toolsBlock(value: unknown) {
+function toolsBlock(value: unknown, diff?: ContextDiffIndex) {
   const tools = Array.isArray(value) ? value : [];
   const total = unitTokens('tools');
   const counts = blockTokenLabel(total);
   const box = node('details', undefined, 'content-block block-tools');
   box.dataset.tokenPath = 'tools';
+  if (diff?.toolsHasEdit) addClass(box, 'diff-has-edit');
   box.open = false;
   const summary = node('summary');
   summary.append(
     blockShare(total),
     node('span', blockLabels.tools, 'badge badge-tools'),
+    ...(diff?.toolsHasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
     node('span', `${tools.length} 个工具，按请求顺序`, 'block-description'),
     node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-list');
+  if (diff?.toolsWholeChanges.length) {
+    body.append(renderInlineDiffList(diff.toolsWholeChanges));
+  }
   tools.forEach((tool, index) => {
-    body.append(toolEntry(tool, index, unitTokens(`tools[${index}]`)));
+    body.append(toolEntry(tool, index, unitTokens(`tools[${index}]`), diff?.toolEdits.get(index)));
   });
   box.append(summary, body);
   return box;
@@ -1437,6 +1848,7 @@ function groupBlock(
   fill: (body: HTMLElement) => void,
   tokens?: number,
   covers?: (key: string) => boolean,
+  tags: HTMLElement[] = [],
 ) {
   const box = node('details', undefined, `content-block ${boxClass}`);
   box.open = opened;
@@ -1446,6 +1858,7 @@ function groupBlock(
     blockShare(tokens),
     node('span', label, `badge ${badgeClass}`),
     descriptionSpan(description),
+    ...tags,
     node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'fold-list');
@@ -1494,9 +1907,11 @@ function groupKeyOf(box: HTMLElement): string | undefined {
 }
 function revealGroups(key: string | undefined): void {
   if (key === undefined) return;
-  const boxes = el('content').querySelectorAll<HTMLElement>('details');
+  const boxes = collectElements(
+    el('content'),
+    (item) => item.tagName.toLowerCase() === 'details' && item.className.includes('content-block'),
+  );
   for (const box of boxes) {
-    if (!box.className.includes('content-block')) continue;
     if (!groupCovers.get(box)?.(key)) continue;
     (box as HTMLDetailsElement).open = true;
     groupPopulate.get(box)?.();
@@ -1510,9 +1925,14 @@ function instructionsBlock(
   calls: Map<string, string>,
   lastUser: number,
   tokens?: number,
+  diff?: ContextDiffIndex,
+  deleted: { index: number; change: RequestTextChange }[] = [],
 ) {
   const chars = messages.reduce((total, message) => total + messageChars(message), 0);
-  return groupBlock(
+  const hasEdit =
+    deleted.length > 0 || messages.some((_, index) => diff?.editedMessages.has(index));
+  const tags = hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : [];
+  const box = groupBlock(
     'block-instructions',
     'badge-system',
     '系统指令',
@@ -1520,12 +1940,20 @@ function instructionsBlock(
     false,
     (body) => {
       messages.forEach((message, index) => {
-        body.append(renderMessage(message, index, calls, index === lastUser));
+        body.append(renderMessage(message, index, calls, index === lastUser, false, diff));
       });
+      for (const item of deleted) {
+        body.append(deletedMessageCard(item.change, item.index, calls));
+      }
     },
     tokens,
-    (key) => messages.some((_, index) => String(index) === key),
+    (key) =>
+      messages.some((_, index) => String(index) === key) ||
+      deleted.some((item) => `del:${item.index}` === key),
+    tags,
   );
+  if (hasEdit) addClass(box, 'diff-has-edit');
+  return box;
 }
 function userPreview(message: Record<string, unknown>): string {
   // The heading should show what the user said, not the raw JSON envelope of a segmented message.
@@ -1553,36 +1981,88 @@ function roundBlock(
   opened: boolean,
   reply: Record<string, unknown>[] = [],
   tokens?: number,
+  diff?: ContextDiffIndex,
+  deleted: { index: number; change: RequestTextChange }[] = [],
 ) {
   const first = messages[indexes[0] ?? 0] ?? {};
   const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
   const images = indexes.reduce((total, index) => total + messageImages(messages[index] ?? {}), 0);
+  const hasEdit = deleted.length > 0 || indexes.some((index) => diff?.editedMessages.has(index));
+  const hasNew =
+    reply.length > 0 ||
+    indexes.some(
+      (index) =>
+        diff?.appendedMessages.has(index) ||
+        diff?.messageAppends.has(index) ||
+        (diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser),
+    );
   // 图片张数单独上色，一眼能看出这一轮带了图片；没有图片时仍是纯文本。
   const counts = `${userPreview(first)} · ${indexes.length} 条消息`;
   const description = images
     ? [counts, node('span', ` · ${images} 张图片`, 'round-images'), ` · ${chars} 字符`]
     : `${counts} · ${chars} 字符`;
-  return groupBlock(
+  const tags: HTMLElement[] = [];
+  if (hasEdit) tags.push(node('span', '前文差异', 'diff-tag diff-tag-edit'));
+  if (hasNew) tags.push(node('span', '最新收发', 'diff-tag diff-tag-new'));
+  const box = groupBlock(
     'block-round',
     'badge-round',
     `第 ${number} 轮`,
     description,
     opened,
     (body) => {
+      const deletedByPos = new Map<number, { index: number; change: RequestTextChange }[]>();
+      const trailingDeleted: { index: number; change: RequestTextChange }[] = [];
+      for (const item of deleted) {
+        const anchor = indexes.find((idx) => idx >= item.index);
+        if (anchor === undefined) trailingDeleted.push(item);
+        else {
+          const list = deletedByPos.get(anchor) ?? [];
+          list.push(item);
+          deletedByPos.set(anchor, list);
+        }
+      }
       for (const index of indexes) {
-        body.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+        for (const item of deletedByPos.get(index) ?? []) {
+          body.append(deletedMessageCard(item.change, item.index, calls));
+        }
+        const initialNew = diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
+        body.append(
+          renderMessage(
+            messages[index] ?? {},
+            index,
+            calls,
+            index === lastUser || Boolean(diff?.appendedMessages.has(index)),
+            false,
+            diff,
+            false,
+            initialNew,
+          ),
+        );
+      }
+      for (const item of trailingDeleted) {
+        body.append(deletedMessageCard(item.change, item.index, calls));
       }
       if (!reply.length) return;
       body.append(
         node('div', `本次响应 · ${reply.length} 条消息（下一次请求才进入上下文）`, 'turn-response'),
       );
       reply.forEach((message, position) => {
-        body.append(renderMessage(message, messages.length + position, calls, true));
+        body.append(
+          renderMessage(message, messages.length + position, calls, true, false, diff, true),
+        );
       });
     },
     tokens,
-    (key) => indexes.some((index) => String(index) === key),
+    (key) =>
+      indexes.some((index) => String(index) === key) ||
+      deleted.some((item) => `del:${item.index}` === key) ||
+      reply.some((_, position) => String(messages.length + position) === key),
+    tags,
   );
+  if (hasEdit) addClass(box, 'diff-has-edit');
+  if (hasNew) addClass(box, 'diff-has-new');
+  return box;
 }
 // pi 原始请求（bili 改写前）只在展开时去取：它能直接说明模型到底收到了什么。
 function piOriginalRequestBlock(key: string) {
@@ -1635,6 +2115,9 @@ function renderMessage(
   calls: Map<string, string>,
   expanded = false,
   excluded = false,
+  diff?: ContextDiffIndex,
+  isReply = false,
+  initialNew = false,
 ) {
   const role = String(message.role ?? 'unknown');
   // Raw role names only: pi sends OpenAI-style roles, and a developer message is shown as system.
@@ -1642,23 +2125,43 @@ function renderMessage(
   const item = node('article', undefined, 'message');
   item.dataset.role = role;
   item.dataset.messageIndex = String(index);
+  const hasEdit = !isReply && Boolean(diff?.editedMessages.has(index));
+  const isAppended = !isReply && Boolean(diff?.appendedMessages.has(index));
+  const hasAppend = !isReply && Boolean(diff?.messageAppends.has(index));
+  const isNew = isReply || isAppended || hasAppend || initialNew;
+  if (hasEdit) addClass(item, 'message-diff-edit');
+  if (isNew) addClass(item, 'message-diff-new');
   const result = role === 'tool' || role === 'function';
   const toolName = message.name ?? calls.get(String(message.tool_call_id));
   const tool = typeof toolName === 'string' ? toolName : '未知工具';
   const association = result ? tool : '';
-  item.append(
-    node(
-      'h3',
-      `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
-    ),
+  const heading = node(
+    'h3',
+    `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
   );
+  const base = `messages[${index}]`;
+  const messageEdits = !isReply ? (diff?.messageEdits.get(index) ?? []) : [];
+  const insertedEarlier = messageEdits.some(
+    (c) => c.path === base && c.before === undefined && c.after !== undefined,
+  );
+  if (hasEdit)
+    heading.append(
+      node('span', insertedEarlier ? '前文新增' : '前文差异', 'diff-tag diff-tag-edit'),
+    );
+  if (isReply) heading.append(node('span', '本次回复', 'diff-tag diff-tag-new'));
+  else if (isAppended) heading.append(node('span', '本次新增', 'diff-tag diff-tag-new'));
+  else if (hasAppend) heading.append(node('span', '末尾追加', 'diff-tag diff-tag-new'));
+  else if (initialNew) heading.append(node('span', '本次发送', 'diff-tag diff-tag-new'));
+  item.append(heading);
+  const bodyNodes: HTMLElement[] = [];
+  const claimed = new Set<RequestTextChange>();
   // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样，
   // token 与占比用服务端为这段思考单独估的值（它不在请求的 units 里）。
-  const dropped = droppedThinking[String(index)];
-  const droppedTokens = backfilledTokens[index];
+  const dropped = excluded ? undefined : droppedThinking[String(index)];
+  const droppedTokens = excluded ? undefined : backfilledTokens[index];
   // 这一段没进请求，占比是「按实测输入估算」的对照值：悬停时说清，免得块加起来超过 100% 让人困惑。
   if (dropped)
-    item.append(
+    bodyNodes.push(
       block(
         'thinking',
         dropped,
@@ -1670,8 +2173,13 @@ function renderMessage(
         '这段思考没随本次请求发送；占比按估算对照，模型并没收到',
       ),
     );
-  if (role === 'user' && detail?.inferredUserTokens?.index === index && !historyViewLeaf) {
-    item.append(
+  if (
+    !excluded &&
+    role === 'user' &&
+    detail?.inferredUserTokens?.index === index &&
+    !historyViewLeaf
+  ) {
+    bodyNodes.push(
       node(
         'p',
         `基于相邻请求差值反推 ≈${formatTokens(detail.inferredUserTokens.tokens)} token`,
@@ -1679,15 +2187,15 @@ function renderMessage(
       ),
     );
   }
-  const base = `messages[${index}]`;
   const add = (
     kind: string,
     value: unknown,
     description = '',
     rawValue: unknown = value,
     path?: string,
+    sectionRange?: { start: number; end: number },
   ) =>
-    item.append(
+    bodyNodes.push(
       block(
         kind,
         value,
@@ -1696,6 +2204,8 @@ function renderMessage(
         expanded,
         excluded ? undefined : unitTokens(path),
         path,
+        undefined,
+        !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
       ),
     );
   const addReasoning = (value: unknown, description: string, path: string | undefined) => {
@@ -1750,7 +2260,10 @@ function renderMessage(
           path === undefined ? undefined : `${path}.sections[${section++}]`;
         for (const match of value.matchAll(markers)) {
           if (match.index > offset)
-            add('system', value.slice(offset, match.index), '', undefined, sectionPath());
+            add('system', value.slice(offset, match.index), '', undefined, sectionPath(), {
+              start: offset,
+              end: match.index,
+            });
           const tag = match[1] ?? '';
           const kind = ['skills', 'available_skills'].includes(tag)
             ? 'skills'
@@ -1759,11 +2272,17 @@ function renderMessage(
               : tag.startsWith('plugin')
                 ? 'plugin'
                 : 'memory';
-          add(kind, match[0], tag, undefined, sectionPath());
+          add(kind, match[0], tag, undefined, sectionPath(), {
+            start: match.index,
+            end: match.index + match[0].length,
+          });
           offset = match.index + match[0].length;
         }
         if (offset < value.length || !value.length)
-          add('system', value.slice(offset), '', undefined, sectionPath());
+          add('system', value.slice(offset), '', undefined, sectionPath(), {
+            start: offset,
+            end: value.length,
+          });
       } else add(result ? 'result' : 'text', value, association, undefined, path);
       return;
     }
@@ -1827,6 +2346,11 @@ function renderMessage(
       add('unknown', value, key);
     }
   }
+  const unclaimed = messageEdits.filter((change) => !claimed.has(change));
+  if (unclaimed.length > 0) {
+    item.append(renderUnclaimedMessageDiff(unclaimed, base));
+  }
+  for (const child of bodyNodes) item.append(child);
   return item;
 }
 type TokenMapKind =
@@ -2855,6 +3379,258 @@ async function renderPiCurrent(force = false): Promise<void> {
     }
   }
 }
+type RequestComparisonState = {
+  id: string;
+  block: HTMLDetailsElement;
+  body: HTMLElement;
+  state: 'idle' | 'loading' | 'loaded' | 'error';
+  result?: RequestComparison;
+  diff?: ContextDiffIndex;
+};
+let requestComparison: RequestComparisonState | undefined;
+
+function renderComparison(body: HTMLElement, result: RequestComparison) {
+  if (result.status !== 'compared') {
+    const messages = {
+      'no-previous': '此会话没有更早的请求记录。',
+      'not-captured': '本次请求没有实际转发记录。',
+      'previous-not-captured': '上一条记录缺少实际转发请求，无法比较。',
+    };
+    body.replaceChildren(node('p', messages[result.status], 'muted'));
+    return;
+  }
+  const previous = new Date(result.previousCreatedAt).toLocaleString();
+  body.replaceChildren(node('p', `对比同会话上一条请求 · ${previous}`, 'muted'));
+  if (!result.changes.length) {
+    body.append(node('p', '两次实际转发请求的内容一致。', 'muted'));
+    return;
+  }
+  const legend = node('p', undefined, 'request-diff-legend');
+  legend.append(
+    node('mark', '末尾追加', 'request-diff-append'),
+    node('mark', '前文改动', 'request-diff-edit'),
+    node('del', '删除或被替换的旧内容', 'request-diff-edit'),
+  );
+  body.append(legend);
+  for (const change of result.changes) {
+    const row = node('div', undefined, 'request-diff-row');
+    row.append(node('code', change.path, 'request-diff-path'));
+    if (change.before !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node('del', change.before || '“”', 'request-diff-edit'),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    if (change.after !== undefined) {
+      const line = node('pre');
+      line.append(
+        change.prefix ?? '',
+        node('mark', change.after || '“”', `request-diff-${change.kind}`),
+        change.suffix ?? '',
+      );
+      row.append(line);
+    }
+    body.append(row);
+  }
+}
+
+async function loadRequestComparison(entry: RequestComparisonState, force = false): Promise<void> {
+  if (entry.state === 'loading') return;
+  if (entry.state === 'loaded' && !force) return;
+  entry.state = 'loading';
+  entry.body.replaceChildren(node('p', '正在读取请求差异…', 'muted'));
+  try {
+    const result = await api<RequestComparison>(
+      `/api/requests/${encodeURIComponent(entry.id)}?compare=previous`,
+    );
+    if (requestComparison !== entry) return;
+    entry.state = 'loaded';
+    entry.result = result;
+    entry.diff = buildContextDiff(result);
+    renderComparison(entry.body, result);
+    if (mode === 'conversation' && detail?.id === entry.id) {
+      preserveContentViews(render);
+    }
+  } catch {
+    if (requestComparison !== entry) return;
+    entry.state = 'error';
+    entry.diff = buildContextDiff({ status: 'not-captured' });
+    entry.body.replaceChildren(node('p', '请求差异读取失败。收起后重新展开可重试。', 'muted'));
+  }
+}
+
+function ensureRequestComparison(id: string, canCompare: boolean): RequestComparisonState {
+  if (requestComparison?.id === id) {
+    if (canCompare && requestComparison.state === 'idle') {
+      void loadRequestComparison(requestComparison);
+    }
+    return requestComparison;
+  }
+  const block = node('details', undefined, 'request-comparison');
+  const body = node('div', undefined, 'request-diff-body');
+  block.append(node('summary', '与上一次发送对比'), body);
+  const entry: RequestComparisonState = {
+    id,
+    block,
+    body,
+    state: canCompare ? 'idle' : 'loaded',
+    ...(canCompare
+      ? { diff: buildContextDiff(undefined) }
+      : {
+          result: { status: 'not-captured' },
+          diff: buildContextDiff({ status: 'not-captured' }),
+        }),
+  };
+  if (!canCompare && entry.result) renderComparison(body, entry.result);
+  block.addEventListener('toggle', () => {
+    if (!block.open) return;
+    if (entry.state === 'idle' || entry.state === 'error') {
+      void loadRequestComparison(entry, true);
+    }
+  });
+  requestComparison = entry;
+  if (canCompare) void loadRequestComparison(entry);
+  return entry;
+}
+
+type DiffJumpTarget =
+  | { kind: 'tools' }
+  | { kind: 'tool'; toolIndex: number }
+  | { kind: 'message'; messageIndex: number; groupKey?: string }
+  | { kind: 'deleted'; deletedIndex: number; groupKey?: string };
+
+let lastDiffJumpFocus: HTMLElement | undefined;
+
+function highlightJumpFocus(target: HTMLElement) {
+  if (lastDiffJumpFocus) removeClass(lastDiffJumpFocus, 'diff-jump-focus');
+  addClass(target, 'diff-jump-focus');
+  lastDiffJumpFocus = target;
+  target.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+}
+
+function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
+  const content = el('content');
+  if (target.kind === 'tools' || target.kind === 'tool') {
+    const toolsBox = findElement(content, (item) =>
+      item.className.split(' ').includes('block-tools'),
+    ) as HTMLDetailsElement | undefined;
+    if (!toolsBox) return;
+    toolsBox.open = true;
+    if (target.kind === 'tools') {
+      highlightJumpFocus(toolsBox);
+      return;
+    }
+    const toolPath = `tools[${target.toolIndex}]`;
+    const toolItem = findElement(toolsBox, (item) => item.dataset.tokenPath === toolPath) as
+      | HTMLDetailsElement
+      | undefined;
+    if (!toolItem) {
+      highlightJumpFocus(toolsBox);
+      return;
+    }
+    toolItem.open = true;
+    blockPopulate.get(toolItem)?.();
+    const mark = findElement(toolItem, (item) => {
+      const cls = item.className.split(' ');
+      return cls.includes('context-diff-edit') || cls.includes('context-diff-del');
+    });
+    highlightJumpFocus(mark ?? toolItem);
+    return;
+  }
+  if (target.groupKey !== undefined) revealGroups(target.groupKey);
+  const card =
+    target.kind === 'deleted'
+      ? findElement(content, (item) => item.dataset.deletedIndex === String(target.deletedIndex))
+      : findElement(content, (item) => item.dataset.messageIndex === String(target.messageIndex));
+  if (!card) return;
+  const blocks = collectElements(
+    card,
+    (item) =>
+      item.tagName.toLowerCase() === 'details' &&
+      item.className.split(' ').includes(modeKind === 'edit' ? 'diff-has-edit' : 'diff-has-new'),
+  );
+  for (const details of blocks) {
+    (details as HTMLDetailsElement).open = true;
+    blockPopulate.get(details)?.();
+  }
+  if (modeKind === 'new' && !blocks.length) {
+    // 新增消息展开其内部第一个折叠块，方便直接看到最新文本。
+    const firstBlock = findElement(
+      card,
+      (item) =>
+        item.tagName.toLowerCase() === 'details' && item.className.includes('content-block'),
+    );
+    if (firstBlock) {
+      (firstBlock as HTMLDetailsElement).open = true;
+      blockPopulate.get(firstBlock)?.();
+    }
+  }
+  const preferred = findElement(card, (item) => {
+    const cls = item.className.split(' ');
+    return modeKind === 'edit'
+      ? cls.includes('context-diff-edit') || cls.includes('context-diff-del')
+      : cls.includes('context-diff-append');
+  });
+  highlightJumpFocus(preferred ?? card);
+}
+
+function renderDiffJumpBar(
+  newTargets: DiffJumpTarget[],
+  editTargets: DiffJumpTarget[],
+  loading: boolean,
+): HTMLElement {
+  const bar = node('div', undefined, 'diff-jump-bar');
+  bar.setAttribute('role', 'region');
+  bar.setAttribute('aria-label', '快速跳转到高亮区域');
+
+  let newCursor = -1;
+  let editCursor = -1;
+
+  const newBtn = node('button', undefined, 'diff-jump-btn diff-jump-new') as HTMLButtonElement;
+  newBtn.type = 'button';
+  const newLabel = node('span', `最新收发 (${newTargets.length})`, 'diff-jump-label');
+  newBtn.append(node('span', undefined, 'diff-swatch diff-swatch-new'), newLabel);
+  newBtn.disabled = newTargets.length === 0;
+  newBtn.title = newTargets.length
+    ? '点击依次跳转到本次最新发送和收到的消息'
+    : '当前请求没有可跳转的最新收发消息';
+  newBtn.addEventListener('click', () => {
+    if (!newTargets.length) return;
+    newCursor = (newCursor + 1) % newTargets.length;
+    newLabel.textContent = `最新收发 ${newCursor + 1}/${newTargets.length}`;
+    const target = newTargets[newCursor];
+    if (target) jumpToDiffTarget(target, 'new');
+  });
+
+  const editBtn = node('button', undefined, 'diff-jump-btn diff-jump-edit') as HTMLButtonElement;
+  editBtn.type = 'button';
+  const editLabel = node(
+    'span',
+    loading ? '前文差异 …' : `前文差异 (${editTargets.length})`,
+    'diff-jump-label',
+  );
+  editBtn.append(node('span', undefined, 'diff-swatch diff-swatch-edit'), editLabel);
+  editBtn.disabled = loading || editTargets.length === 0;
+  editBtn.title = loading
+    ? '正在与上一次请求对比…'
+    : editTargets.length
+      ? '点击依次跳转到与上一次请求不同的前文区域'
+      : '前文与上一次请求无差异';
+  editBtn.addEventListener('click', () => {
+    if (!editTargets.length) return;
+    editCursor = (editCursor + 1) % editTargets.length;
+    editLabel.textContent = `前文差异 ${editCursor + 1}/${editTargets.length}`;
+    const target = editTargets[editCursor];
+    if (target) jumpToDiffTarget(target, 'edit');
+  });
+
+  bar.append(newBtn, editBtn);
+  return bar;
+}
+
 function render() {
   if (mode === 'pi-current' || !detail) return;
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
@@ -3047,16 +3823,30 @@ function render() {
       'note',
     ),
   );
+  const comparison = ensureRequestComparison(
+    detail.id,
+    !reconstructed && !offline && !missingForwarded,
+  );
+  content.append(comparison.block);
   if (detail.piRequest) content.append(piOriginalRequestBlock(detail.piRequest));
-  renderContext(content, request, detail.response.messages, { input, contextTotal });
+  renderContext(content, request, detail.response.messages, {
+    input,
+    contextTotal,
+    diff: comparison.diff,
+  });
 }
 function renderContext(
   content: HTMLElement,
   request: Record<string, unknown>,
   replyMessages: Record<string, unknown>[] = [],
-  options: { title?: string; input?: number | undefined; contextTotal?: number | undefined } = {},
+  options: {
+    title?: string;
+    input?: number | undefined;
+    contextTotal?: number | undefined;
+    diff?: ContextDiffIndex | undefined;
+  } = {},
 ) {
-  const { title = '请求上下文', input, contextTotal } = options;
+  const { title = '请求上下文', input, contextTotal, diff } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -3096,6 +3886,114 @@ function renderContext(
     if (roleAt(cursor) === 'user' || last === undefined) rounds.push([cursor]);
     else last.push(cursor);
   }
+  // Only the newest user turn opens by default; earlier context stays collapsed.
+  const lastUser = messages.reduce(
+    (last, message, index) => (message.role === 'user' ? index : last),
+    -1,
+  );
+
+  // 将被删除的历史消息归属到最接近的区块，方便在上下文中展示并跳转。
+  const instructionsDeleted: { index: number; change: RequestTextChange }[] = [];
+  const leadingDeleted: { index: number; change: RequestTextChange }[] = [];
+  const roundDeleted: { index: number; change: RequestTextChange }[][] = rounds.map(() => []);
+  const orphanDeleted: { index: number; change: RequestTextChange }[] = [];
+  for (const item of diff?.deletedMessages ?? []) {
+    if (split > 0 && item.index < split) {
+      instructionsDeleted.push(item);
+      continue;
+    }
+    const leadingEnd = leading.length ? (leading[leading.length - 1] ?? split) + 1 : split;
+    if (leading.length > 0 && item.index < leadingEnd) {
+      leadingDeleted.push(item);
+      continue;
+    }
+    if (rounds.length > 0) {
+      let placed = false;
+      for (let i = 0; i < rounds.length; i++) {
+        const round = rounds[i] ?? [];
+        const nextStart = rounds[i + 1]?.[0];
+        if (nextStart === undefined || item.index < nextStart) {
+          roundDeleted[i]?.push(item);
+          placed = true;
+          break;
+        }
+        if (round.length && item.index <= (round[round.length - 1] ?? 0)) {
+          roundDeleted[i]?.push(item);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) roundDeleted[rounds.length - 1]?.push(item);
+    } else {
+      orphanDeleted.push(item);
+    }
+  }
+
+  // 收集红/绿快速跳转目标（按页面从上到下顺序）。
+  const newTargets: DiffJumpTarget[] = [];
+  const editTargets: DiffJumpTarget[] = [];
+  if (diff) {
+    if (diff.toolsWholeChanges.length) editTargets.push({ kind: 'tools' });
+    for (const toolIndex of [...diff.toolEdits.keys()].sort((a, b) => a - b)) {
+      editTargets.push({ kind: 'tool', toolIndex });
+    }
+    for (let index = 0; index < split; index++) {
+      if (diff.editedMessages.has(index)) {
+        editTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
+      }
+    }
+    for (const item of instructionsDeleted) {
+      editTargets.push({
+        kind: 'deleted',
+        deletedIndex: item.index,
+        groupKey: `del:${item.index}`,
+      });
+    }
+    for (const index of leading) {
+      if (diff.editedMessages.has(index))
+        editTargets.push({ kind: 'message', messageIndex: index });
+      if (diff.appendedMessages.has(index) || diff.messageAppends.has(index)) {
+        newTargets.push({ kind: 'message', messageIndex: index });
+      }
+    }
+    for (const item of leadingDeleted) {
+      editTargets.push({ kind: 'deleted', deletedIndex: item.index });
+    }
+    rounds.forEach((indexes, position) => {
+      const deletedHere = roundDeleted[position] ?? [];
+      for (const index of indexes) {
+        if (diff.editedMessages.has(index)) {
+          editTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
+        }
+        const initialNew = diff.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
+        if (diff.appendedMessages.has(index) || diff.messageAppends.has(index) || initialNew) {
+          newTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
+        }
+      }
+      for (const item of deletedHere) {
+        editTargets.push({
+          kind: 'deleted',
+          deletedIndex: item.index,
+          groupKey: `del:${item.index}`,
+        });
+      }
+      if (position === rounds.length - 1) {
+        replyMessages.forEach((_, replyPos) => {
+          const idx = messages.length + replyPos;
+          newTargets.push({ kind: 'message', messageIndex: idx, groupKey: String(idx) });
+        });
+      }
+    });
+    for (const item of orphanDeleted) {
+      editTargets.push({ kind: 'deleted', deletedIndex: item.index });
+    }
+    if (!rounds.length) {
+      replyMessages.forEach((_, replyPos) => {
+        newTargets.push({ kind: 'message', messageIndex: messages.length + replyPos });
+      });
+    }
+  }
+
   received.append(
     node(
       'h2',
@@ -3104,19 +4002,38 @@ function renderContext(
       }`,
     ),
   );
-  // Only the newest user turn opens by default; earlier context stays collapsed.
-  const lastUser = messages.reduce(
-    (last, message, index) => (message.role === 'user' ? index : last),
-    -1,
-  );
-  if (request.tools !== undefined) received.append(toolsBlock(request.tools));
+  if (diff) {
+    content.append(renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading'));
+  }
+  if (request.tools !== undefined) received.append(toolsBlock(request.tools, diff));
   // The leading instruction run is one foldable block; a system message further down stays in place.
   if (split > 0) {
     const tokens = messageTokens(Array.from({ length: split }, (_, index) => index));
-    received.append(instructionsBlock(messages.slice(0, split), calls, lastUser, tokens));
+    received.append(
+      instructionsBlock(
+        messages.slice(0, split),
+        calls,
+        lastUser,
+        tokens,
+        diff,
+        instructionsDeleted,
+      ),
+    );
   }
   for (const index of leading) {
-    received.append(renderMessage(messages[index] ?? {}, index, calls, index === lastUser));
+    received.append(
+      renderMessage(
+        messages[index] ?? {},
+        index,
+        calls,
+        index === lastUser || Boolean(diff?.appendedMessages.has(index)),
+        false,
+        diff,
+      ),
+    );
+  }
+  for (const item of leadingDeleted) {
+    received.append(deletedMessageCard(item.change, item.index, calls));
   }
   rounds.forEach((indexes, position) => {
     const newest = position === rounds.length - 1;
@@ -3131,9 +4048,14 @@ function renderContext(
         newest,
         newest ? replyMessages : [],
         tokens,
+        diff,
+        roundDeleted[position] ?? [],
       ),
     );
   });
+  for (const item of orphanDeleted) {
+    received.append(deletedMessageCard(item.change, item.index, calls));
+  }
   const remainder = contextRemainder(contextTotal, input);
   if (remainder) received.append(remainder);
   // 一轮长会话可能有几百个块：先插首屏，再按帧补齐，点击和输入不用排队等整棵 DOM。
@@ -3147,7 +4069,7 @@ function renderContext(
     const reply = node('section', undefined, 'message-section');
     reply.append(node('h2', `本次响应 · ${replyMessages.length} 条消息`));
     for (const [index, message] of replyMessages.entries())
-      reply.append(renderMessage(message, messages.length + index, calls, true));
+      reply.append(renderMessage(message, messages.length + index, calls, true, false, diff, true));
     content.append(reply);
   }
 }
@@ -4402,6 +5324,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 }
 // 摘要里已有时间、模型和用量：先显示这些，完整上下文到达后再替换。
 function renderPending(id: string) {
+  if (requestComparison?.id !== id) requestComparison = undefined;
   appendGeneration++;
   el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty'));
   const summary = records.find((item) => item.id === id);
@@ -5987,7 +6910,11 @@ function renderList() {
       const title = node('td');
       title.append(link);
       markTemporaryPiSource(title, source);
-      markNoHistorySession(title, { source, piCapture: items[0]?.piCapture, requests: items.length });
+      markNoHistorySession(title, {
+        source,
+        piCapture: items[0]?.piCapture,
+        requests: items.length,
+      });
       if (source)
         title.append(
           node(

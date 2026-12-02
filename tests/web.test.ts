@@ -100,7 +100,12 @@ const source = stripTypeScriptTypes(
 );
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-async function page(target = 'B', status?: Promise<Response>, readFirstUser?: () => string | null) {
+async function page(
+  target = 'B',
+  status?: Promise<Response>,
+  readFirstUser?: () => string | null,
+  comparison?: () => Response,
+) {
   let refresh: (() => void) | undefined;
   let listLoaded = false;
   const elements = new Map<string, Element>();
@@ -155,6 +160,7 @@ async function page(target = 'B', status?: Promise<Response>, readFirstUser?: ()
         loadedA = true;
         return Response.json(record('A'));
       }
+      if (path === `/api/requests/${target}?compare=previous` && comparison) return comparison();
       if (path === `/api/requests/${target}`) return pending.promise;
       throw new Error(`Unexpected request: ${path}`);
     },
@@ -242,6 +248,307 @@ test('Anthropic blocks reuse the context view and raw view links to native evide
   assert.equal(native?.textContent, '查看收到和转发的 Anthropic Messages 原生 JSON');
   assert.equal(native?.attributes.href, '/api/requests/B?native=1');
   assert.match(element('content').text(), /收到的请求（显示转换）/);
+});
+
+test('opening the context comparison highlights edits, deletions and appends in the forwarded request', async () => {
+  let comparisons = 0;
+  const { element, pending } = await page('B', undefined, undefined, () => {
+    comparisons++;
+    return Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [
+        { path: 'messages[0].content', kind: 'edit', before: 'old text', after: 'edited text' },
+        { path: 'messages[1]', kind: 'edit', before: 'deleted text' },
+        { path: 'messages[3]', kind: 'append', after: 'appended text' },
+      ],
+    });
+  });
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      response: { ...value.response, messages: [{ role: 'assistant', content: 'current reply' }] },
+    }),
+  );
+  await settle();
+  // 进入上下文视图后自动加载对比，展开折叠块直接复用缓存不重复请求。
+  assert.equal(comparisons, 1);
+  const content = element('content');
+  const comparison = findClass(content, 'request-comparison');
+  assert(comparison);
+  comparison.open = true;
+  for (const toggle of comparison.listeners.get('toggle') ?? []) await toggle();
+  assert.equal(comparisons, 1);
+  const descendants = (item: Element): Element[] => [item, ...item.children.flatMap(descendants)];
+  const highlights = descendants(comparison)
+    .filter((item) => item.tagName === 'pre')
+    .flatMap((item) => item.children);
+  assert.deepEqual(
+    highlights.filter((item) => item.className === 'request-diff-edit').map((item) => item.text()),
+    ['old text', 'edited text', 'deleted text'],
+  );
+  assert.equal(
+    highlights.find((item) => item.className === 'request-diff-append')?.text(),
+    'appended text',
+  );
+  assert.doesNotMatch(comparison.text(), /current reply/);
+});
+
+test('context view highlights new sent/received messages in green, earlier edits in red, and jumps via swatches', async () => {
+  const { element, pending } = await page('B', undefined, undefined, () =>
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [
+        {
+          path: 'messages[0].content',
+          kind: 'edit',
+          before: 'fast',
+          after: 'slow',
+          range: { start: 3, end: 7 },
+        },
+        {
+          path: 'messages[2]',
+          kind: 'append',
+          after: '{"role":"user","content":"latest question"}',
+        },
+      ],
+      contextChanges: [
+        {
+          path: 'messages[0].content',
+          kind: 'edit',
+          before: 'fast',
+          after: 'slow',
+          range: { start: 3, end: 7 },
+        },
+        {
+          path: 'messages[2]',
+          kind: 'append',
+          after: '{"role":"user","content":"latest question"}',
+        },
+      ],
+    }),
+  );
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'user', content: 'be slow please' },
+          { role: 'assistant', content: 'earlier reply' },
+          { role: 'user', content: 'latest question' },
+        ],
+      },
+      response: {
+        ...value.response,
+        messages: [{ role: 'assistant', content: 'latest reply' }],
+      },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  const descendants = (item: Element): Element[] => [item, ...item.children.flatMap(descendants)];
+  const jumpBar = findClass(content, 'diff-jump-bar');
+  assert(jumpBar);
+  const newBtn = findClass(jumpBar, 'diff-jump-new');
+  const editBtn = findClass(jumpBar, 'diff-jump-edit');
+  assert(newBtn && editBtn);
+  assert.match(newBtn.text(), /最新收发 \(2\)/);
+  assert.match(editBtn.text(), /前文差异 \(1\)/);
+
+  // 第 1 轮默认折叠但带有前文差异红标；点击红色色块应自动展开并精准标红文本片段。
+  const rounds = descendants(content).filter((item) => item.className.includes('block-round'));
+  assert.equal(rounds.length, 2);
+  assert.equal(rounds[0]?.open, false);
+  assert(rounds[0]?.className.includes('diff-has-edit'));
+  assert(rounds[1]?.className.includes('diff-has-new'));
+
+  await editBtn.click();
+  assert.equal(rounds[0]?.open, true);
+  assert.match(editBtn.text(), /前文差异 1\/1/);
+  const delNode = findClass(rounds[0]!, 'context-diff-del');
+  const editMark = findClass(rounds[0]!, 'context-diff-edit');
+  assert.equal(delNode?.text(), 'fast');
+  assert.equal(editMark?.text(), 'slow');
+  assert(
+    delNode?.className.includes('diff-jump-focus') ||
+      editMark?.className.includes('diff-jump-focus'),
+  );
+
+  // 点击绿色色块依次在「最新发送」和「最新回复」之间循环跳转。
+  const greenMessages = descendants(rounds[1]!).filter((item) =>
+    item.className.includes('message-diff-new'),
+  );
+  assert.equal(greenMessages.length, 2);
+  await newBtn.click();
+  assert.match(newBtn.text(), /最新收发 1\/2/);
+  assert(greenMessages[0]?.className.includes('diff-jump-focus'));
+  await newBtn.click();
+  assert.match(newBtn.text(), /最新收发 2\/2/);
+  assert(greenMessages[1]?.className.includes('diff-jump-focus'));
+});
+
+test('deleted history messages render as formatted message blocks instead of raw JSON', async () => {
+  const deletedJson = JSON.stringify(
+    {
+      role: 'user',
+      content: '[TEAM]\n- 陈宁(manager)\n[NOW]\n继续处理',
+    },
+    null,
+    2,
+  );
+  const { element, pending } = await page('B', undefined, undefined, () =>
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [{ path: 'messages[1]', kind: 'edit', before: deletedJson }],
+      contextChanges: [{ path: 'messages[1]', kind: 'edit', before: deletedJson }],
+    }),
+  );
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'user', content: 'first' },
+          { role: 'user', content: 'second' },
+        ],
+      },
+      response: { ...value.response, messages: [] },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  const jumpBar = findClass(content, 'diff-jump-bar');
+  const editBtn = findClass(jumpBar!, 'diff-jump-edit');
+  assert(editBtn);
+  await editBtn.click();
+  const deletedCard = findClass(content, 'message-diff-deleted');
+  assert(deletedCard);
+  assert.match(deletedCard.text(), /已删除 · 02\s+user/);
+  assert.match(deletedCard.text(), /陈宁\(manager\)/);
+  assert.doesNotMatch(deletedCard.text(), /"role":\s*"user"/);
+  assert(findClass(deletedCard, 'content-block'));
+});
+
+test('assistant tool-call message with removed hidden field shows exact unclaimed diff in card', async () => {
+  const { element, pending } = await page('B', undefined, undefined, () =>
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [
+        {
+          path: 'messages[1].reasoning_content',
+          kind: 'edit',
+          before: 'let me wait 60 seconds',
+        },
+      ],
+      contextChanges: [
+        {
+          path: 'messages[1].reasoning_content',
+          kind: 'edit',
+          before: 'let me wait 60 seconds',
+        },
+      ],
+    }),
+  );
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'user', content: 'start' },
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'wait', arguments: '{"seconds":60}' },
+              },
+            ],
+          },
+        ],
+      },
+      response: { ...value.response, messages: [] },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  const unclaimed = findClass(content, 'context-diff-unclaimed');
+  assert(unclaimed);
+  assert.match(unclaimed.text(), /已删除字段：reasoning_content/);
+  assert.match(unclaimed.text(), /let me wait 60 seconds/);
+  assert(findClass(unclaimed, 'context-diff-del'));
+});
+
+test('added tool_calls field highlights the tool-call block in green without duplicating raw JSON', async () => {
+  const { element, pending } = await page('B', undefined, undefined, () =>
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [
+        {
+          path: 'messages[1].tool_calls',
+          kind: 'edit',
+          after:
+            '[{"id":"call_1","type":"function","function":{"name":"wait","arguments":"{\\"seconds\\":300}"}}]',
+        },
+      ],
+      contextChanges: [
+        {
+          path: 'messages[1].tool_calls',
+          kind: 'edit',
+          after:
+            '[{"id":"call_1","type":"function","function":{"name":"wait","arguments":"{\\"seconds\\":300}"}}]',
+        },
+      ],
+    }),
+  );
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'user', content: 'start' },
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'wait', arguments: '{"seconds":300}' },
+              },
+            ],
+          },
+        ],
+      },
+      response: { ...value.response, messages: [] },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  assert.equal(findClass(content, 'context-diff-unclaimed'), undefined);
+  const callBlock = findClass(content, 'block-call');
+  assert(callBlock);
+  assert(callBlock.className.includes('diff-has-new'));
+  assert(!callBlock.className.includes('diff-has-edit'));
+  assert.match(callBlock.text(), /新增/);
 });
 
 test('a successful status poll does not erase a detail loading error', async () => {
