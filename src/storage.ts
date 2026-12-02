@@ -37,6 +37,7 @@ import {
 } from './pi-reconstructed.ts';
 import { isPiCapture, type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
 import { requestContext } from './protocol.ts';
+import { compareContextText, compareRequestText, type RequestTextChange } from './request-diff.ts';
 import {
   firstUserTitle,
   isTitleContinuation,
@@ -1546,6 +1547,61 @@ export class Storage {
       ORDER BY p.created_at DESC, p.id DESC LIMIT 1`)
       .get(id);
     return row ? String(row.id) : undefined;
+  }
+
+  comparePreviousRequest(id: string) {
+    return this.readTransaction(() => {
+      const select = this.db.prepare(`SELECT id, session_id, created_at, forwarded_request,
+        json_extract(summary, '$.source') AS source FROM records WHERE id = ?`);
+      const captured = (row: Row) =>
+        row.forwarded_request != null && row.source !== 'pi-history' && row.source !== 'pi-offline';
+      const current = select.get(id);
+      if (!current) return undefined;
+      if (!captured(current)) return { status: 'not-captured' as const };
+      const previousId = current.session_id == null ? undefined : this.previousRecordId(id);
+      const previous = previousId ? select.get(previousId) : undefined;
+      if (!previous) return { status: 'no-previous' as const };
+      const previousCreatedAt = String(previous.created_at);
+      if (!captured(previous))
+        return { status: 'previous-not-captured' as const, previousCreatedAt };
+
+      let changes: RequestTextChange[] = [];
+      let contextChanges: RequestTextChange[] = [];
+      if (previous.forwarded_request !== current.forwarded_request) {
+        const entries = (row: Row) =>
+          JSON.parse(this.snapshots.read(Number(row.forwarded_request))) as SnapshotEntry[];
+        const unit = this.db.prepare('SELECT content FROM units WHERE id=?');
+        const readUnit = (unitId: number) => {
+          const row = unit.get(unitId);
+          if (!row) throw new Error(`Missing content unit ${unitId}`);
+          return JSON.parse(this.content.read(Number(row.content))) as unknown;
+        };
+        changes = compareRequestText(entries(previous), entries(current), readUnit);
+        const unitCache = new Map<number, string>();
+        const prevBody = this.restore(Number(previous.forwarded_request), unitCache);
+        const currBody = this.restore(Number(current.forwarded_request), unitCache);
+        if (
+          prevBody &&
+          currBody &&
+          typeof prevBody === 'object' &&
+          typeof currBody === 'object' &&
+          !Array.isArray(prevBody) &&
+          !Array.isArray(currBody)
+        ) {
+          contextChanges = compareContextText(
+            requestContext(prevBody as Record<string, unknown>),
+            requestContext(currBody as Record<string, unknown>),
+          );
+        }
+      }
+      return {
+        status: 'compared' as const,
+        previousId,
+        previousCreatedAt,
+        changes,
+        contextChanges,
+      };
+    });
   }
 
   compareRequests(

@@ -477,6 +477,9 @@ export class AsyncStorage {
   previousRecordId(id: string): Promise<string | undefined> {
     return this.read('previousRecordId', [id]);
   }
+  comparePreviousRequest(id: string): Promise<ReturnType<Storage['comparePreviousRequest']>> {
+    return this.scopedRead('comparePreviousRequest', [id]);
+  }
   compareRequests(
     ...args: Parameters<Storage['compareRequests']>
   ): Promise<ReturnType<Storage['compareRequests']>> {

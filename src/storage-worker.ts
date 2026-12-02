@@ -127,6 +127,9 @@ port.on(
         case 'previousRecordId':
           result = storage.previousRecordId(args[0] as string);
           break;
+        case 'comparePreviousRequest':
+          result = storage.comparePreviousRequest(args[0] as string);
+          break;
         case 'compareRequests':
           result = storage.compareRequests(...(args as Parameters<Storage['compareRequests']>));
           break;

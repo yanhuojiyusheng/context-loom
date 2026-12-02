@@ -1606,6 +1606,15 @@ export function createLoomServer({
         }
         if (req.method === 'GET') {
           const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+          if (params.get('compare') === 'previous') {
+            const comparison = await storage.comparePreviousRequest(id);
+            await sendJson(
+              res,
+              comparison ? 200 : 404,
+              comparison ?? { error: 'Record not found' },
+            );
+            return;
+          }
           if (params.get('native') === '1') {
             const row = await storage.getDetail(id);
             await sendJson(
