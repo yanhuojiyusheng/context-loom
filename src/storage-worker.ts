@@ -245,13 +245,14 @@ port.on(
             args[0] as string,
             args[1] as string,
             args[2] as boolean,
+            args[3] as number | undefined,
           );
           break;
         case 'cancelCostBatch':
           storage.cancelCostBatch(args[0] as string);
           break;
         case 'nextTotalsBatch':
-          result = storage.nextTotalsBatch(args[0] as string);
+          result = storage.nextTotalsBatch(args[0] as string, args[1] as number | undefined);
           break;
         case 'cancelTotalsBatch':
           storage.cancelTotalsBatch(args[0] as string);

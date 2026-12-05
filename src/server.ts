@@ -260,6 +260,8 @@ function writeFailureReason(result: Extract<WriteResult, { ok: false }>): string
   }
 }
 
+const defaultOverviewTimeoutMs = 120_000;
+
 export function createLoomServer({
   dataDir,
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
@@ -268,6 +270,7 @@ export function createLoomServer({
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
   readTimeoutMs = defaultReadTimeoutMs,
+  overviewTimeoutMs = defaultOverviewTimeoutMs,
   piUploadMaxBytes = Math.max(piCurrentMaxBytes, piRequestJournalMaxBytes),
   webRoot = projectRoot,
   encode,
@@ -280,6 +283,8 @@ export function createLoomServer({
   piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
   readTimeoutMs?: number;
+  /** Independent deadline for background full-database overview refreshes. */
+  overviewTimeoutMs?: number;
   piUploadMaxBytes?: number;
   webRoot?: string;
   /** Slice sizes for read-response encoding; tests inject a yield to observe hand-offs. */
@@ -335,12 +340,16 @@ export function createLoomServer({
   let overviewTimer: ReturnType<typeof setTimeout> | undefined;
   let overviewNextAt = 0;
   let overviewRetryMs = 1000;
+  let overviewErrorRetryMs = 30_000;
   let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
   const homeController = new AbortController();
   const backgroundRead = <T>(work: () => Promise<T>) =>
     runRead(homeController.signal, work, readTimeoutMs);
+  // 首页全量汇总跨越全库会话，不应被单次前台读的 10 秒预算掐断重来。
+  const overviewRead = <T>(work: () => Promise<T>) =>
+    runRead(homeController.signal, work, overviewTimeoutMs);
   const readHomeOverview = async () => {
     if (overviewSnapshot) return overviewSnapshot;
     const signal = readScope.getStore();
@@ -398,7 +407,7 @@ export function createLoomServer({
       if (!overviewTimer) scheduleHomeOverview(wait);
       return false;
     }
-    costTotalsPending = backgroundRead(async () => {
+    costTotalsPending = overviewRead(async () => {
       const signal = readScope.getStore();
       const totals = await storage.listSessionCostTotals();
       signal?.throwIfAborted();
@@ -407,6 +416,7 @@ export function createLoomServer({
       overviewSnapshot = snapshot;
       overviewError = null;
       overviewRetryMs = 1000;
+      overviewErrorRetryMs = 30_000;
       overviewHistoryChanged = false;
       overviewNextAt = Date.now() + 30_000;
       return totals;
@@ -420,14 +430,17 @@ export function createLoomServer({
           overviewRetryMs = Math.min(30_000, overviewRetryMs * 2);
         } else {
           overviewError = errorReason(error);
-          overviewNextAt = Date.now() + 30_000;
+          overviewNextAt = Date.now() + overviewErrorRetryMs;
+          overviewErrorRetryMs = Math.min(300_000, overviewErrorRetryMs * 2);
           warnError('首页汇总更新失败', error);
         }
         throw error;
       })
       .finally(() => {
         costTotalsPending = undefined;
-        scheduleHomeOverview(Math.max(0, overviewNextAt - Date.now()));
+        if (overviewHistoryChanged || overviewError !== null || overviewSnapshot?.stale) {
+          scheduleHomeOverview(Math.max(0, overviewNextAt - Date.now()));
+        }
       });
     void costTotalsPending.catch(() => {});
     return true;
@@ -438,7 +451,9 @@ export function createLoomServer({
     if (force && !costTotalsPending && !overviewHistoryChanged) overviewNextAt = 0;
     refreshHomeOverview();
     try {
-      if (costTotalsPending) return await costTotalsPending;
+      const signal = readScope.getStore();
+      if (costTotalsPending)
+        return await (signal ? waitForRead(costTotalsPending, signal) : costTotalsPending);
     } catch (error) {
       if (!isSessionCostHistoryChanged(error)) throw error;
     }

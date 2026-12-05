@@ -1371,3 +1371,158 @@ test('newer DeepSeek Eco costCacheVersion recalculates previously unpriced flash
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('regular session writes keep the clone overview cache valid and skip prepared sources', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const message = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    for (const [id, path, parent] of [
+      ['p', '/a', undefined],
+      ['c', '/b', '/a'],
+      ['plain', '/plain', undefined],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: {
+          hash: id,
+          header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+        },
+        entries: [
+          {
+            id: id === 'plain' ? 'plain-m1' : 'shared',
+            parentId: null,
+            type: 'message',
+            timestamp,
+            offset: 0,
+            raw: message,
+          },
+        ],
+      });
+    }
+    storage.create({
+      id: 'r1',
+      sessionId: 'reg-1',
+      createdAt: '2026-11-02T00:00:00Z',
+      request: {},
+    });
+    storage.create({
+      id: 'r2',
+      sessionId: 'reg-2',
+      createdAt: '2026-11-02T00:01:00Z',
+      request: {},
+    });
+    storage.list(undefined, true);
+    for (const source of storage.sessionCostPreparation()) {
+      while (!storage.prepareSessionCostBatch(`prep-${source.id}`, source.id, source.identity)) {}
+    }
+    const first = storage.listSessionCostTotals();
+    assert.equal(
+      first.reduce((sum, item) => sum + item.count, 0),
+      4,
+    );
+    // 已准备的普通来源与已缓存的克隆组都无需再次准备。
+    assert.deepEqual(storage.sessionCostPreparation(), []);
+
+    // 新增一条普通会话写入，只应重读该会话本身，不触发克隆组和无关会话重算。
+    storage.create({
+      id: 'r3',
+      sessionId: 'reg-1',
+      createdAt: '2026-11-02T00:02:00Z',
+      request: {},
+    });
+    assert.deepEqual(storage.sessionCostPreparation(), []);
+    const reads = countCaptureReads(storage);
+    const updated = storage.listSessionCostTotals();
+    assert.equal(reads.count(), 1);
+    assert.equal(
+      updated.reduce((sum, item) => sum + item.count, 0),
+      5,
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('time-sliced totals batches advance multiple scopes per worker call', () => {
+  const storage = new Storage(':memory:');
+  try {
+    for (let index = 0; index < 40; index++) {
+      storage.create({
+        id: `slice-${index}`,
+        sessionId: `session-${index}`,
+        createdAt: `2026-11-01T00:00:${String(index).padStart(2, '0')}Z`,
+        request: {},
+      });
+    }
+    storage.listSessionCostTotals();
+    let calls = 0;
+    let step = storage.nextTotalsBatch('sliced', 50);
+    calls++;
+    while (!step.done) {
+      step = storage.nextTotalsBatch('sliced', 50);
+      calls++;
+    }
+    assert.equal(step.result?.length, 40);
+    assert.ok(calls < 10, `expected batched slicing to finish in few calls, got ${calls}`);
+  } finally {
+    storage.close();
+  }
+});
+
+test('savePiCost preserves overview snapshot and unrelated session caches', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's-pi',
+      path: '/p',
+      root: '/',
+      identity: 'p',
+      status: 'available',
+    });
+    storage.create({
+      id: 'other',
+      sessionId: 's-other',
+      createdAt: '2026-11-01T00:00:00Z',
+      request: {},
+    });
+    storage.listSessionCostTotals();
+    const { db } = storage as unknown as { db: DatabaseSync };
+    storage.savePiCost('p', 'e1', 'h1', {
+      model: 'deepseek-flash',
+      provider: 'deepseek',
+      timestamp: '2026-11-01T00:00:00Z',
+      priceVersion: 'v1',
+      rates: { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0 },
+      amount: 0.5,
+      period: 'off-peak',
+    });
+    assert.ok(
+      db.prepare("SELECT 1 FROM session_cost_totals WHERE scope = 'overview:snapshot'").get(),
+    );
+    assert.ok(
+      db.prepare("SELECT 1 FROM session_cost_totals WHERE scope = 'session:s-other'").get(),
+    );
+  } finally {
+    storage.close();
+  }
+});

@@ -16,6 +16,7 @@ import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './a
 import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
 import {
+  type CostRecord,
   modelUsageByDay,
   reconcileSessionRecords,
   sumSessionCosts,
@@ -1385,8 +1386,21 @@ export class Storage {
           'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
         )
         .run(sourceId, entryId, contentHash, JSON.stringify(snapshot));
+      const source = this.db
+        .prepare('SELECT session_id FROM pi_sources WHERE id = ?')
+        .get(sourceId);
       this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
-      this.db.exec('DELETE FROM session_cost_totals');
+      this.db
+        .prepare(
+          `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+        )
+        .run(
+          `source:${sourceId}`,
+          `row:source:${sourceId}`,
+          source ? `session:${String(source.session_id)}` : '',
+          'clones:global',
+          'clones:group',
+        );
       const row = this.db
         .prepare(
           'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
@@ -1532,7 +1546,7 @@ export class Storage {
       }
       if (changed > 0) {
         this.clearOverviewSnapshot();
-        this.db.exec('DELETE FROM session_cost_totals');
+        this.db.exec("DELETE FROM session_cost_totals WHERE scope <> 'overview:snapshot'");
       }
       return changed;
     });
@@ -3357,42 +3371,92 @@ export class Storage {
       .all();
   }
 
+  private cloneParticipantSources(sources: ReturnType<Storage['sessionCostSources']>) {
+    const parents = new Set(
+      sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
+    );
+    if (!parents.size) return [];
+    return sources.filter(
+      (source) =>
+        typeof source.parentPath === 'string' ||
+        (typeof source.path === 'string' && parents.has(source.path)),
+    );
+  }
+
   /**
-   * Cloned totals depend on every capture, so any indexed table write invalidates them. The home
-   * index revision is bumped by triggers on those tables and costs one row read, where hashing the
-   * captures needed a full scan under the write lock before the cache could be consulted.
+   * Only sources participating in a parent/child clone link share deduplication state; regular
+   * sessions keep their own per-session cache entries and do not invalidate the clone group.
    */
-  private cloneCostFingerprint(sources: ReturnType<Storage['sessionCostSources']>): string {
+  private cloneGroupFingerprint(
+    sources: ReturnType<Storage['sessionCostSources']>,
+    cloneSources: ReturnType<Storage['sessionCostSources']>,
+  ): string {
+    const counts = new Map<string, number>();
+    for (const source of sources) {
+      const session = String(source.sessionId);
+      counts.set(session, (counts.get(session) ?? 0) + 1);
+    }
+    const sessionRevisions = [...new Set(cloneSources.map((source) => String(source.sessionId)))]
+      .sort()
+      .map((session) => [session, counts.get(session) ?? 0, this.home().revision(session)]);
     return createHash('sha256')
-      .update(JSON.stringify([sessionTotalsVersion, sources, this.home().revision()]))
+      .update(JSON.stringify([sessionTotalsVersion, cloneSources, sessionRevisions]))
       .digest('hex');
   }
 
   sessionCostPreparation() {
     const sources = this.sessionCostSources();
-    if (!sources.some((source) => typeof source.parentPath === 'string'))
-      return sources.map((source) => ({ id: String(source.id), identity: false }));
-    const fingerprint = this.cloneCostFingerprint(sources);
-    const cached = this.db
-      .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
-      .get('clones:global');
-    if (cached?.fingerprint === fingerprint) return [];
-    const parents = new Set(
-      sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
+    if (!sources.length) return [];
+    const cloneSources = this.cloneParticipantSources(sources);
+    const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
+    let clonesCached = false;
+    if (cloneSources.length) {
+      const fingerprint = this.cloneGroupFingerprint(sources, cloneSources);
+      const cached = this.db
+        .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
+        .get('clones:group');
+      clonesCached = cached?.fingerprint === fingerprint;
+    }
+    const prepared = new Map(
+      this.db
+        .prepare('SELECT source_id, generation, offset, version FROM pi_cost_views')
+        .all()
+        .map((row) => [String(row.source_id), row]),
     );
-    return sources.map((source) => ({
-      id: String(source.id),
-      identity:
-        typeof source.parentPath === 'string' ||
-        (typeof source.path === 'string' && parents.has(source.path)),
-    }));
+    const needed: Array<{ id: string; identity: boolean }> = [];
+    for (const source of sources) {
+      const id = String(source.id);
+      const identity = cloneIds.has(id);
+      if (identity && clonesCached) continue;
+      const cost = prepared.get(id);
+      const costReady =
+        cost !== undefined &&
+        cost.generation === source.generation &&
+        cost.offset === source.offset &&
+        cost.version === piCostViewVersion;
+      let identityReady = !identity;
+      if (identity) {
+        const cached = this.cloneIdentities.get(id);
+        identityReady =
+          cached !== undefined &&
+          cached.generation === source.generation &&
+          cached.offset === source.offset;
+      }
+      if (!costReady || !identityReady) needed.push({ id, identity });
+    }
+    return needed;
   }
 
   cancelCostBatch(token: string): void {
     this.costBatches.delete(token);
   }
 
-  prepareSessionCostBatch(token: string, sourceId: string, identity: boolean): boolean {
+  prepareSessionCostBatch(
+    token: string,
+    sourceId: string,
+    identity: boolean,
+    sliceMs = 0,
+  ): boolean {
     const source = this.db
       .prepare(`SELECT s.active_generation AS generation, g.offset
       FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
@@ -3437,19 +3501,24 @@ export class Storage {
       this.costBatches.delete(token);
       return true;
     }
-    const rows = this.listPiCostEntries(sourceId, batch.after, 32);
-    batch.rows.push(...rows);
-    if (rows.length === 32) {
+    const deadline = sliceMs > 0 ? performance.now() + sliceMs : 0;
+    const maxPages = sliceMs > 0 ? 16 : 1;
+    for (let pages = 0; pages < maxPages; pages++) {
+      const rows = this.listPiCostEntries(sourceId, batch.after, 32);
+      batch.rows.push(...rows);
+      if (rows.length < 32) {
+        try {
+          this.prepareSessionCostSource(sourceId, identity, batch.rows);
+        } finally {
+          this.costBatches.delete(token);
+        }
+        return true;
+      }
       const last = rows.at(-1);
       if (last) batch.after = last.offset;
-      return false;
+      if (deadline === 0 || performance.now() >= deadline) return false;
     }
-    try {
-      this.prepareSessionCostSource(sourceId, identity, batch.rows);
-    } finally {
-      this.costBatches.delete(token);
-    }
-    return true;
+    return false;
   }
 
   prepareSessionCostSource(
@@ -3482,7 +3551,9 @@ export class Storage {
 
   private clearOverviewSnapshot(invalidate = true): void {
     if (invalidate) this.overviewRevision++;
-    this.db.prepare("DELETE FROM session_cost_totals WHERE scope = 'clones:global'").run();
+    this.db
+      .prepare("DELETE FROM session_cost_totals WHERE scope IN ('clones:global', 'clones:group')")
+      .run();
   }
 
   lastSessionCostTotals(): SessionCostTotal[] | null {
@@ -3534,46 +3605,9 @@ export class Storage {
       );
   }
 
-  /** Return null if any source changed while its cost data was being prepared. */
+  /** Return false if any source changed while its cost data was being prepared. */
   private sessionCostsPrepared(): boolean {
-    const sources = this.sessionCostSources();
-    const parents = new Set(
-      sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
-    );
-    if (parents.size) {
-      const fingerprint = this.cloneCostFingerprint(sources);
-      const cached = this.db
-        .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
-        .get('clones:global');
-      if (cached?.fingerprint === fingerprint) return true;
-    }
-    const prepared = this.db.prepare(
-      'SELECT generation, offset, version FROM pi_cost_views WHERE source_id = ?',
-    );
-    for (const source of sources) {
-      const id = String(source.id);
-      const cost = prepared.get(id);
-      if (
-        !cost ||
-        cost.generation !== source.generation ||
-        cost.offset !== source.offset ||
-        cost.version !== piCostViewVersion
-      )
-        return false;
-      if (
-        typeof source.parentPath === 'string' ||
-        (typeof source.path === 'string' && parents.has(source.path))
-      ) {
-        const identity = this.cloneIdentities.get(id);
-        if (
-          !identity ||
-          identity.generation !== source.generation ||
-          identity.offset !== source.offset
-        )
-          return false;
-      }
-    }
-    return true;
+    return this.sessionCostPreparation().length === 0;
   }
 
   listPreparedSessionCostTotals(): SessionCostTotal[] | null {
@@ -3584,7 +3618,10 @@ export class Storage {
     this.totalsBatches.delete(token);
   }
 
-  nextTotalsBatch(token: string): { done: boolean; result?: SessionCostTotal[] | null } {
+  nextTotalsBatch(
+    token: string,
+    sliceMs = 0,
+  ): { done: boolean; result?: SessionCostTotal[] | null } {
     let batch = this.totalsBatches.get(token);
     if (!batch) {
       if (!this.sessionCostsPrepared()) return { done: true, result: null };
@@ -3596,16 +3633,23 @@ export class Storage {
       };
       this.totalsBatches.set(token, batch);
     }
+    const deadline = sliceMs > 0 ? performance.now() + sliceMs : 0;
+    const maxSteps = sliceMs > 0 ? 256 : 1;
     try {
-      const step = batch.iterator.next();
-      if (!step.done) return { done: false };
-      this.totalsBatches.delete(token);
-      const result =
-        batch.sources === JSON.stringify(this.sessionCostSources()) ? step.value : null;
-      // Captures are the immutable metadata array read at iterator start. Concurrent request
-      // writes make this a stale snapshot, but must not discard every completed calculation.
-      if (result) this.saveOverviewSnapshot(result, batch.homeRevision);
-      return { done: true, result };
+      for (let steps = 0; steps < maxSteps; steps++) {
+        const step = batch.iterator.next();
+        if (step.done) {
+          this.totalsBatches.delete(token);
+          const result =
+            batch.sources === JSON.stringify(this.sessionCostSources()) ? step.value : null;
+          // Captures are the immutable metadata array read at iterator start. Concurrent request
+          // writes make this a stale snapshot, but must not discard every completed calculation.
+          if (result) this.saveOverviewSnapshot(result, batch.homeRevision);
+          return { done: true, result };
+        }
+        if (deadline === 0 || performance.now() >= deadline) return { done: false };
+      }
+      return { done: false };
     } catch (error) {
       this.totalsBatches.delete(token);
       if (error instanceof Error && error.message === 'Pi cost preparation expired')
@@ -3714,179 +3758,127 @@ export class Storage {
       branchId: record.branchId,
       createdAt: record.createdAt,
     });
-    if (sources.some((source) => typeof source.parentPath === 'string')) {
-      const globalFingerprint = this.cloneCostFingerprint(sources);
-      const cached = readCache.get('clones:global');
-      if (cached?.fingerprint === globalFingerprint)
-        return JSON.parse(String(cached.summary)) as SessionCostTotal[];
-      const historyBySource: ReturnType<Storage['listPiCostRecords']>[] = [];
-      for (const source of sources) {
-        historyBySource.push(this.listPiCostRecords(String(source.id), undefined, preparedOnly));
-        yield;
+    const summarizeRecords = (records: readonly CostRecord[]): SessionCostTotal => {
+      let amount = 0,
+        covered = 0;
+      for (const record of records) {
+        const cost = record.cost as { amount?: unknown } | null | undefined;
+        if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0) {
+          amount += cost.amount;
+          covered++;
+        }
       }
-      // Clone files contain all branches, including replies no longer on the parent's current branch.
-      const parentPaths = new Set(
-        sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
-      );
-      const identityBySource = sources.map((source) => {
-        if (
-          typeof source.parentPath !== 'string' &&
-          !(typeof source.path === 'string' && parentPaths.has(source.path))
-        )
-          return [];
-        const id = String(source.id);
-        const cachedIdentity = this.cloneIdentities.get(id);
-        if (
-          !cachedIdentity ||
-          cachedIdentity.generation !== source.generation ||
-          cachedIdentity.offset !== source.offset
-        ) {
-          if (preparedOnly) throw new Error('Pi cost preparation expired');
-          this.prepareSessionCostSource(id, true);
-        }
-        return this.cloneIdentities.get(id)?.records ?? [];
-      });
-      const cloned = yield* reconcileClonedHistorySteps(
-        sources.map((source, index) => ({
-          path: String(source.path),
-          ...(typeof source.parentPath === 'string' ? { parentPath: source.parentPath } : {}),
-          records: identityBySource[index] ?? [],
-        })),
-      );
-      const indexById = new Map(sources.map((source, index) => [String(source.id), index]));
-      const seen = new Set<string>();
-      const totals: SessionCostTotal[] = [];
-      const pendingCaptures = new Map<string, Captures>();
-      for (let at = 0; at < scopes.length; at++) {
-        const item = scopes[at];
-        if (!item) break;
-        const { source } = item;
-        let records = item.captures;
-        if (records === undefined) {
-          const session = item.session as string;
-          if (!pendingCaptures.has(session)) {
-            // One bounded read for a group of sessions: a per-session read costs a transaction
-            // each, and a clone pass reads every captured session on the database.
-            const sessions: string[] = [];
-            for (
-              let next = at;
-              next < scopes.length && sessions.length < costCaptureBatch;
-              next++
-            ) {
-              const candidate = scopes[next];
-              if (!candidate || candidate.captures !== undefined || candidate.session === null)
-                break;
-              sessions.push(candidate.session);
-            }
-            const grouped = new Map<string, Captures>();
-            for (const record of this.list(sessions, true)) {
-              const id = record.sessionId as string;
-              const bucket = grouped.get(id) ?? [];
-              bucket.push(record);
-              grouped.set(id, bucket);
-            }
-            for (const id of sessions) pendingCaptures.set(id, grouped.get(id) ?? []);
-          }
-          records = pendingCaptures.get(session) ?? [];
-          pendingCaptures.delete(session);
-        }
-        const index = source ? indexById.get(String(source.id)) : undefined;
-        const history = index === undefined ? [] : (historyBySource[index] ?? []);
-        const keys = new Map(
-          (index === undefined ? [] : (cloned[index] ?? [])).map((item) => [
-            JSON.stringify([item.id, item.contentHash]),
-            item.globalKey,
-          ]),
-        );
-        const actual = records.map(toActual);
-        const matched = reconcileSessionRecords(history, actual);
-        const unique = matched.filter((record) => {
-          const raw = record as Record<string, unknown>;
-          const key = keys.get(JSON.stringify([raw.id, raw.contentHash]));
-          if (!key) return true;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-        let amount = 0,
-          covered = 0;
-        let inputTokens = 0,
-          outputTokens = 0,
-          cachedTokens = 0,
-          pairedInputTokens = 0;
-        let inputCount = 0,
-          outputCount = 0,
-          cachedCount = 0,
-          totalCount = 0,
-          totalTokens = 0;
-        for (const record of unique) {
-          const usage =
-            record.usage && typeof record.usage === 'object'
-              ? (record.usage as Record<string, unknown>)
-              : {};
-          const details =
-            usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
-              ? (usage.prompt_tokens_details as Record<string, unknown>)
-              : {};
-          const valid = (value: unknown): value is number =>
-            typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-          const input = usage.prompt_tokens,
-            output = usage.completion_tokens;
-          const cached = [
-            details.cached_tokens,
-            usage.prompt_cache_hit_tokens,
-            usage.cached_read_tokens,
-            usage.cached_tokens,
-          ].find(valid);
-          if (valid(input)) {
-            inputTokens += input;
-            inputCount++;
-          }
-          if (valid(output)) {
-            outputTokens += output;
-            outputCount++;
-          }
-          if (valid(input) && valid(output)) {
-            totalTokens += input + output;
-            totalCount++;
-          }
-          if (valid(input) && valid(cached) && cached <= input) {
-            cachedTokens += cached;
-            pairedInputTokens += input;
-            cachedCount++;
-          }
-          const cost = record.cost as { amount?: unknown } | null | undefined;
-          if (
-            typeof cost?.amount === 'number' &&
-            Number.isFinite(cost.amount) &&
-            cost.amount >= 0
-          ) {
-            amount += cost.amount;
-            covered++;
-          }
-        }
-        totals.push({
-          modelUsage: modelUsageByDay(unique),
-          amount,
-          covered,
-          count: unique.length,
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          cachedTokens,
-          pairedInputTokens,
-          inputCount,
-          outputCount,
-          totalCount,
-          cachedCount,
-        });
-        yield;
-      }
-      writeCache.run('clones:global', globalFingerprint, JSON.stringify(totals), '');
-      return totals;
+      return {
+        amount,
+        covered,
+        count: records.length,
+        ...sumUsage(records),
+        modelUsage: modelUsageByDay(records),
+      };
+    };
+    const cloneSources = this.cloneParticipantSources(sources);
+    const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
+    const cloneScopes: typeof scopes = [];
+    const regularScopes: typeof scopes = [];
+    for (const item of scopes) {
+      if (item.source && cloneIds.has(String(item.source.id))) cloneScopes.push(item);
+      else regularScopes.push(item);
     }
     const totals: SessionCostTotal[] = [];
-    for (const item of scopes) {
+    if (cloneSources.length) {
+      const groupFingerprint = this.cloneGroupFingerprint(sources, cloneSources);
+      const cached = readCache.get('clones:group');
+      if (cached?.fingerprint === groupFingerprint) {
+        totals.push(...(JSON.parse(String(cached.summary)) as SessionCostTotal[]));
+        yield;
+      } else {
+        const historyBySource: ReturnType<Storage['listPiCostRecords']>[] = [];
+        for (const source of cloneSources) {
+          historyBySource.push(this.listPiCostRecords(String(source.id), undefined, preparedOnly));
+          yield;
+        }
+        // Clone files contain all branches, including replies no longer on the parent's current branch.
+        const identityBySource = cloneSources.map((source) => {
+          const id = String(source.id);
+          const cachedIdentity = this.cloneIdentities.get(id);
+          if (
+            !cachedIdentity ||
+            cachedIdentity.generation !== source.generation ||
+            cachedIdentity.offset !== source.offset
+          ) {
+            if (preparedOnly) throw new Error('Pi cost preparation expired');
+            this.prepareSessionCostSource(id, true);
+          }
+          return this.cloneIdentities.get(id)?.records ?? [];
+        });
+        const cloned = yield* reconcileClonedHistorySteps(
+          cloneSources.map((source, index) => ({
+            path: String(source.path),
+            ...(typeof source.parentPath === 'string' ? { parentPath: source.parentPath } : {}),
+            records: identityBySource[index] ?? [],
+          })),
+        );
+        const indexById = new Map(cloneSources.map((source, index) => [String(source.id), index]));
+        const seen = new Set<string>();
+        const cloneTotals: SessionCostTotal[] = [];
+        const pendingCaptures = new Map<string, Captures>();
+        for (let at = 0; at < cloneScopes.length; at++) {
+          const item = cloneScopes[at];
+          if (!item) break;
+          const { source } = item;
+          let records = item.captures;
+          if (records === undefined) {
+            const session = item.session as string;
+            if (!pendingCaptures.has(session)) {
+              const sessions: string[] = [];
+              for (
+                let next = at;
+                next < cloneScopes.length && sessions.length < costCaptureBatch;
+                next++
+              ) {
+                const candidate = cloneScopes[next];
+                if (!candidate || candidate.captures !== undefined || candidate.session === null)
+                  break;
+                sessions.push(candidate.session);
+              }
+              const grouped = new Map<string, Captures>();
+              for (const record of this.list(sessions, true)) {
+                const id = record.sessionId as string;
+                const bucket = grouped.get(id) ?? [];
+                bucket.push(record);
+                grouped.set(id, bucket);
+              }
+              for (const id of sessions) pendingCaptures.set(id, grouped.get(id) ?? []);
+            }
+            records = pendingCaptures.get(session) ?? [];
+            pendingCaptures.delete(session);
+          }
+          const index = source ? indexById.get(String(source.id)) : undefined;
+          const history = index === undefined ? [] : (historyBySource[index] ?? []);
+          const keys = new Map(
+            (index === undefined ? [] : (cloned[index] ?? [])).map((entry) => [
+              JSON.stringify([entry.id, entry.contentHash]),
+              entry.globalKey,
+            ]),
+          );
+          const actual = records.map(toActual);
+          const matched = reconcileSessionRecords(history, actual);
+          const unique = matched.filter((record) => {
+            const raw = record as Record<string, unknown>;
+            const key = keys.get(JSON.stringify([raw.id, raw.contentHash]));
+            if (!key) return true;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          cloneTotals.push(summarizeRecords(unique));
+          yield;
+        }
+        writeCache.run('clones:group', groupFingerprint, JSON.stringify(cloneTotals), '');
+        totals.push(...cloneTotals);
+      }
+    }
+    for (const item of regularScopes) {
       const { scope, source } = item;
       let records = item.captures;
       let fingerprint: string | undefined;
@@ -3934,11 +3926,7 @@ export class Storage {
         ? this.listPiCostRecords(String(source.id), undefined, preparedOnly)
         : [];
       const matched = reconcileSessionRecords(history, actual);
-      const total = {
-        ...sumSessionCosts(history, actual),
-        ...sumUsage(matched),
-        modelUsage: modelUsageByDay(matched),
-      };
+      const total = summarizeRecords(matched);
       // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
       // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
       const requests = records.length;
@@ -4199,7 +4187,17 @@ export class Storage {
       .run(sessionId);
     this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
-    this.db.exec('DELETE FROM session_cost_totals');
+    this.db
+      .prepare(
+        `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+      )
+      .run(
+        `source:${sourceId}`,
+        `row:source:${sourceId}`,
+        `session:${sessionId}`,
+        'clones:global',
+        'clones:group',
+      );
     this.db.prepare('DELETE FROM pi_costs WHERE source_id = ?').run(sourceId);
     this.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
     this.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);

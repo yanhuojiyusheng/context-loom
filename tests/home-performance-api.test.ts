@@ -18,7 +18,7 @@ import { isTransientStorageError } from '../src/storage-errors.ts';
 
 async function fixture(
   run: (storage: AsyncStorage, base: string, shutdown: () => Promise<void>) => Promise<void>,
-  options: { readTimeoutMs?: number; encode?: EncodeOptions } = {},
+  options: { readTimeoutMs?: number; overviewTimeoutMs?: number; encode?: EncodeOptions } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-perf-api-'));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
@@ -738,7 +738,61 @@ test('legacy cost totals return a retryable deadline when the shared overview ex
         gate.resolve(expected);
       }
     },
-    { readTimeoutMs: 1000 },
+    { readTimeoutMs: 1000, overviewTimeoutMs: 1000 },
+  );
+});
+
+test('background overview finishes past the HTTP read deadline while legacy reads stay bounded', async () => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'a', 1);
+      const old = await storage.listSessionCostTotals();
+      await add(storage, 'a', 2);
+      const original = storage.listSessionCostTotals.bind(storage);
+      const started = Promise.withResolvers<AbortSignal>();
+      const gate = Promise.withResolvers<void>();
+      let calls = 0;
+      storage.listSessionCostTotals = async () => {
+        calls++;
+        const signal = readScope.getStore();
+        assert.ok(signal);
+        started.resolve(signal);
+        await gate.promise;
+        return original();
+      };
+      try {
+        const initialRes = await fetch(`${base}/api/home/overview`);
+        assert.equal(initialRes.status, 200);
+        const initial = await initialRes.json();
+        assert.deepEqual(initial.totals, old);
+        assert.equal(initial.refreshing, true);
+        const signal = await started.promise;
+        const legacy = await fetch(`${base}/api/cost-totals`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(legacy.status, 503);
+        assert.deepEqual(await legacy.json(), {
+          error: 'Read deadline expired. Please retry.',
+          retry: true,
+        });
+        // 前台旧接口超时退回后，后台汇总仍应继续运行，不被 10 秒读超时掐断。
+        assert.equal(signal.aborted, false);
+        gate.resolve();
+        const deadline = Date.now() + 3000;
+        let snapshot = await (await fetch(`${base}/api/home/overview`)).json();
+        while ((snapshot.totals?.[0]?.count !== 2 || snapshot.stale) && Date.now() < deadline) {
+          await delay(20);
+          snapshot = await (await fetch(`${base}/api/home/overview`)).json();
+        }
+        assert.equal(snapshot.totals?.[0]?.count, 2);
+        assert.equal(snapshot.error, null);
+        assert.equal(snapshot.stale, false);
+        assert.equal(calls, 1);
+      } finally {
+        gate.resolve();
+      }
+    },
+    { readTimeoutMs: 800, overviewTimeoutMs: 5000 },
   );
 });
 

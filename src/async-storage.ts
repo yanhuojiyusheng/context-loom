@@ -614,6 +614,7 @@ export class AsyncStorage {
     return this.scopedRead('lastSessionCostTotals', [], 'background');
   }
   async listSessionCostTotals(): Promise<ReturnType<Storage['listSessionCostTotals']>> {
+    const overviewSliceMs = 20;
     for (let attempt = 0; attempt < 3; attempt++) {
       const signal = readScope.getStore();
       const sources = await this.call<ReturnType<Storage['sessionCostPreparation']>>(
@@ -629,7 +630,7 @@ export class AsyncStorage {
           while (
             !(await this.call<boolean>(
               'prepareSessionCostBatch',
-              [token, source.id, source.identity],
+              [token, source.id, source.identity, overviewSliceMs],
               'overview',
               undefined,
               signal,
@@ -645,7 +646,7 @@ export class AsyncStorage {
         for (;;) {
           const step = await this.call<ReturnType<Storage['nextTotalsBatch']>>(
             'nextTotalsBatch',
-            [token],
+            [token, overviewSliceMs],
             'overview',
             undefined,
             signal,
