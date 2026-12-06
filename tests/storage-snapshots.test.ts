@@ -145,3 +145,24 @@ test('快照损坏或父版本丢失明确失败', () =>
     db.prepare('DELETE FROM request_snapshots WHERE id=?').run(first);
     assert.throws(() => snapshots.read(next), /missing|corrupt|parent/i);
   }));
+
+test('相邻父子候选保存时共享单次链恢复缓存，不重复解压公共祖先', () =>
+  fixture((snapshots, db) => {
+    for (let n = 1; n <= 12; n++) snapshots.save('session:s', manifest(n));
+    const store = (snapshots as unknown as { content: ContentStore }).content;
+    const originalRead = store.read.bind(store);
+    let reads = 0;
+    store.read = (id: number) => {
+      reads += 1;
+      return originalRead(id);
+    };
+    const latest = snapshots.save('session:s', manifest(13));
+    // 候选 12 与候选 11 互为父子：若不共享缓存需读 12 + 11 = 23 次，共享缓存只读 12 次。
+    assert.equal(reads, 12);
+    assert.equal(
+      originalRead(
+        Number(db.prepare('SELECT body FROM request_snapshots WHERE id=?').get(latest)?.body),
+      ).length > 0,
+      true,
+    );
+  }));

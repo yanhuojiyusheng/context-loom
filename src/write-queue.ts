@@ -171,8 +171,28 @@ export class WriteQueue {
     return { accepted: true, done };
   }
 
+  private compactCompletion(completion: Completion): Completion {
+    // Storage falls back to `response.raw` when `rawResponse` is omitted, so an identical
+    // raw stream copy does not need to be serialized twice in the queued snapshot.
+    if (
+      completion.response !== null &&
+      typeof completion.response === 'object' &&
+      !Array.isArray(completion.response) &&
+      typeof completion.rawResponse === 'string' &&
+      (completion.response as Record<string, unknown>).raw === completion.rawResponse
+    ) {
+      const { rawResponse: _same, ...rest } = completion;
+      return rest;
+    }
+    return completion;
+  }
+
   complete(id: string, completion: Completion): WriteTicket {
-    return this.enqueue(completion, (input) => ({ method: 'complete', id, input }));
+    return this.enqueue(this.compactCompletion(completion), (input) => ({
+      method: 'complete',
+      id,
+      input,
+    }));
   }
 
   create(input: CreateRecord): RequestTicket {
@@ -194,7 +214,7 @@ export class WriteQueue {
           return { accepted: false, done: Promise.resolve({ ok: false, reason: 'dependency' }) };
         }
         return this.enqueue(
-          completion,
+          this.compactCompletion(completion),
           (input) => ({ method: 'complete', id, input }),
           ticket.done,
         );

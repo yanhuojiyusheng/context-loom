@@ -98,7 +98,7 @@ export type CostSnapshot = {
 export type Completion = {
   status: 'complete' | 'error' | 'interrupted';
   response: unknown;
-  rawResponse: string;
+  rawResponse?: string;
   error?: string | null;
   summary?: Record<string, unknown>;
 };
@@ -730,13 +730,21 @@ export class Storage {
     return this.snapshots.save(scope, JSON.stringify(entries));
   }
 
-  private restore(snapshot: string | number, units = new Map<number, string>()): RequestBody {
+  private restoreEntries(
+    entries: SnapshotEntry[],
+    units = new Map<number, string>(),
+    measureBytes = false,
+  ): { body: RequestBody; bytes: number } {
     const result: RequestBody = {};
     const lookup = this.db.prepare('SELECT content FROM units WHERE id = ?');
-    for (const [key, kind, value] of JSON.parse(
-      this.snapshots.read(Number(snapshot)),
-    ) as SnapshotEntry[]) {
+    let bytes = measureBytes ? 2 : 0;
+    for (const [index, [key, kind, value]] of entries.entries()) {
+      if (measureBytes) {
+        if (index > 0) bytes += 1;
+        bytes += Buffer.byteLength(JSON.stringify(key)) + 1;
+      }
       if (kind === 'value') {
+        if (measureBytes) bytes += Buffer.byteLength(JSON.stringify(value));
         Object.defineProperty(result, key, {
           value,
           writable: true,
@@ -744,13 +752,18 @@ export class Storage {
           configurable: true,
         });
       } else {
-        const items = value.map((id) => {
+        if (measureBytes) bytes += 2;
+        const items = value.map((id, position) => {
           let text = units.get(id);
           if (text === undefined) {
             const row = lookup.get(id);
             if (!row) throw new Error(`Missing content unit ${id}`);
             text = this.content.read(Number(row.content));
             units.set(id, text);
+          }
+          if (measureBytes) {
+            if (position > 0) bytes += 1;
+            bytes += Buffer.byteLength(text, 'utf8');
           }
           // Parse separately so original and forwarded requests never share mutable objects.
           return JSON.parse(text) as unknown;
@@ -763,7 +776,18 @@ export class Storage {
         });
       }
     }
-    return result;
+    return { body: result, bytes };
+  }
+
+  private restore(
+    snapshot: string | number,
+    units = new Map<number, string>(),
+    snapshotCache?: Map<number, { text: string; depth: number; scope: string }>,
+  ): RequestBody {
+    const entries = JSON.parse(
+      this.snapshots.read(Number(snapshot), snapshotCache),
+    ) as SnapshotEntry[];
+    return this.restoreEntries(entries, units).body;
   }
 
   /**
@@ -771,47 +795,46 @@ export class Storage {
    * upstream. That snapshot is then restored once and copied, so a large body is parsed once
    * instead of twice while both versions stay independently mutable.
    */
-  private restoreRequestPair(row: Row): {
+  private restoreRequestPair(
+    row: Row,
+    measureForwardedBytes = false,
+  ): {
     request: RequestBody;
     forwardedRequest: RequestBody;
     same: boolean;
+    forwardedBytes: number;
   } {
     const units = new Map<number, string>();
-    const request = this.restore(String(row.request), units);
-    const same = Number(row.forwarded_request) === Number(row.request);
-    const forwardedRequest = same
-      ? (cloneJson(request) as RequestBody)
-      : this.restore(String(row.forwarded_request), units);
-    return { request, forwardedRequest, same };
-  }
-
-  /**
-   * UTF-8 size of the JSON that `restore` would build, summed from the stored pieces instead of
-   * serializing the whole body again. Content objects hold the exact JSON text of each array item,
-   * so only keys, punctuation and non-array values are measured here.
-   */
-  private restoredBytes(snapshot: number): number {
-    const unitSize = this.db.prepare(
-      'SELECT c.raw_size AS size FROM units u JOIN content_objects c ON c.id = u.content WHERE u.id = ?',
+    const snapshotCache = new Map<number, { text: string; depth: number; scope: string }>();
+    const requestId = Number(row.request);
+    const forwardedId = Number(row.forwarded_request);
+    const same = forwardedId === requestId;
+    const requestEntries = JSON.parse(
+      this.snapshots.read(requestId, snapshotCache),
+    ) as SnapshotEntry[];
+    const restoredRequest = this.restoreEntries(
+      requestEntries,
+      units,
+      same && measureForwardedBytes,
     );
-    const entries = JSON.parse(this.snapshots.read(snapshot)) as SnapshotEntry[];
-    let bytes = 2;
-    for (const [index, [key, kind, value]] of entries.entries()) {
-      if (index > 0) bytes += 1;
-      bytes += Buffer.byteLength(JSON.stringify(key)) + 1;
-      if (kind === 'value') {
-        bytes += Buffer.byteLength(JSON.stringify(value));
-        continue;
-      }
-      bytes += 2;
-      for (const [position, id] of value.entries()) {
-        if (position > 0) bytes += 1;
-        const row = unitSize.get(id);
-        if (!row) throw new Error(`Missing content unit ${id}`);
-        bytes += Number(row.size);
-      }
+    if (same) {
+      return {
+        request: restoredRequest.body,
+        forwardedRequest: cloneJson(restoredRequest.body) as RequestBody,
+        same: true,
+        forwardedBytes: restoredRequest.bytes,
+      };
     }
-    return bytes;
+    const forwardedEntries = JSON.parse(
+      this.snapshots.read(forwardedId, snapshotCache),
+    ) as SnapshotEntry[];
+    const restoredForwarded = this.restoreEntries(forwardedEntries, units, measureForwardedBytes);
+    return {
+      request: restoredRequest.body,
+      forwardedRequest: restoredForwarded.body,
+      same: false,
+      forwardedBytes: restoredForwarded.bytes,
+    };
   }
 
   private requestDeleted(id: string): boolean {
@@ -1099,14 +1122,33 @@ export class Storage {
     )
       return 'captured';
     if (object(input.summary.piHistory).captureFallback !== false) {
-      const candidates = this.db
-        .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
-          AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-          AND json_extract(summary,'$.source') IS NOT 'pi-offline'
-          ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
-          AND ${completePiReplySql}
-          AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
-        .all(input.sessionId, input.branchId, input.createdAt);
+      const createdMs = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(input.createdAt)
+        ? Date.parse(input.createdAt)
+        : Number.NaN;
+      const candidates = Number.isFinite(createdMs)
+        ? this.db
+            .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
+              AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
+              AND json_extract(summary,'$.source') IS NOT 'pi-offline'
+              ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
+              AND ${completePiReplySql}
+              AND created_at BETWEEN ? AND ?
+              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
+            .all(
+              input.sessionId,
+              input.branchId,
+              new Date(createdMs - 31_000).toISOString(),
+              new Date(createdMs + 31_000).toISOString(),
+              input.createdAt,
+            )
+        : this.db
+            .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
+              AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
+              AND json_extract(summary,'$.source') IS NOT 'pi-offline'
+              ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
+              AND ${completePiReplySql}
+              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
+            .all(input.sessionId, input.branchId, input.createdAt);
       if (candidates.some((row) => this.matchesPiReply(row, null, input.response)))
         return 'captured';
     }
@@ -1181,7 +1223,9 @@ export class Storage {
       completion.response !== null &&
       typeof completion.response === 'object' &&
       !Array.isArray(completion.response) &&
-      object(completion.response).raw === completion.rawResponse;
+      (completion.rawResponse === undefined
+        ? typeof object(completion.response).raw === 'string'
+        : object(completion.response).raw === completion.rawResponse);
     const projection = projectRecordResponse(completion.response);
     this.transaction(() => {
       const row = this.db
@@ -1201,7 +1245,7 @@ export class Storage {
           completion.error ?? null,
           JSON.stringify(summary),
           this.content.put(responseText),
-          rawShared ? null : this.content.put(completion.rawResponse),
+          rawShared ? null : this.content.put(completion.rawResponse ?? ''),
           rawShared ? 1 : 0,
           projection.model,
           projection.usage,
@@ -1521,7 +1565,7 @@ export class Storage {
     return this.db
       .prepare(
         `SELECT id, created_at AS createdAt, request FROM records
-        WHERE session_id LIKE 'unassigned-%' ORDER BY created_at, id`,
+        WHERE session_id GLOB 'unassigned-*' ORDER BY created_at, id`,
       )
       .all()
       .map((row) => ({
@@ -1563,8 +1607,7 @@ export class Storage {
     const row = this.db
       .prepare(`SELECT p.id FROM records current
       JOIN records p ON p.session_id IS current.session_id
-      WHERE current.id = ? AND (p.created_at < current.created_at OR
-        (p.created_at = current.created_at AND p.id < current.id))
+      WHERE current.id = ? AND (p.created_at, p.id) < (current.created_at, current.id)
       ORDER BY p.created_at DESC, p.id DESC LIMIT 1`)
       .get(id);
     return row ? String(row.id) : undefined;
@@ -1589,18 +1632,28 @@ export class Storage {
       let changes: RequestTextChange[] = [];
       let contextChanges: RequestTextChange[] = [];
       if (previous.forwarded_request !== current.forwarded_request) {
-        const entries = (row: Row) =>
-          JSON.parse(this.snapshots.read(Number(row.forwarded_request))) as SnapshotEntry[];
+        const snapshotCache = new Map<number, { text: string; depth: number; scope: string }>();
+        const prevEntries = JSON.parse(
+          this.snapshots.read(Number(previous.forwarded_request), snapshotCache),
+        ) as SnapshotEntry[];
+        const currEntries = JSON.parse(
+          this.snapshots.read(Number(current.forwarded_request), snapshotCache),
+        ) as SnapshotEntry[];
         const unit = this.db.prepare('SELECT content FROM units WHERE id=?');
-        const readUnit = (unitId: number) => {
-          const row = unit.get(unitId);
-          if (!row) throw new Error(`Missing content unit ${unitId}`);
-          return JSON.parse(this.content.read(Number(row.content))) as unknown;
-        };
-        changes = compareRequestText(entries(previous), entries(current), readUnit);
         const unitCache = new Map<number, string>();
-        const prevBody = this.restore(Number(previous.forwarded_request), unitCache);
-        const currBody = this.restore(Number(current.forwarded_request), unitCache);
+        const readUnit = (unitId: number) => {
+          let text = unitCache.get(unitId);
+          if (text === undefined) {
+            const row = unit.get(unitId);
+            if (!row) throw new Error(`Missing content unit ${unitId}`);
+            text = this.content.read(Number(row.content));
+            unitCache.set(unitId, text);
+          }
+          return JSON.parse(text) as unknown;
+        };
+        changes = compareRequestText(prevEntries, currEntries, readUnit);
+        const prevBody = this.restoreEntries(prevEntries, unitCache).body;
+        const currBody = this.restoreEntries(currEntries, unitCache).body;
         if (
           prevBody &&
           currBody &&
@@ -1695,13 +1748,13 @@ export class Storage {
         )
         .get(id);
       if (!row) return undefined;
-      const bodies = this.restoreRequestPair(row);
+      const bodies = this.restoreRequestPair(row, true);
       return {
         ...this.summary(row),
         request: bodies.request,
         forwardedRequest: bodies.forwardedRequest,
         forwardedSame: bodies.same,
-        requestBodyBytes: this.restoredBytes(Number(row.forwarded_request)),
+        requestBodyBytes: bodies.forwardedBytes,
         ...this.decodeResponse(row, false),
       };
     });

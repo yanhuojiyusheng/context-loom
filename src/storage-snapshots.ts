@@ -47,6 +47,8 @@ export class SnapshotStore {
   private readonly byId: StatementSync;
   private readonly insertSnapshot: StatementSync;
   private readonly insertRef: StatementSync;
+  private readonly removeSnapshot: StatementSync;
+  private readonly snapshotRefs: StatementSync;
   constructor(db: DatabaseSync, content: ContentStore) {
     this.db = db;
     this.content = content;
@@ -61,6 +63,12 @@ export class SnapshotStore {
       'INSERT INTO request_snapshots(scope,hash,raw_size,body,parent_id,depth) VALUES(?,?,?,?,?,?)',
     );
     this.insertRef = db.prepare('INSERT INTO refs(snapshot_id,unit_id) VALUES(?,?)');
+    this.removeSnapshot = db.prepare(`DELETE FROM request_snapshots WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM records WHERE request=request_snapshots.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=request_snapshots.id)
+      AND NOT EXISTS(SELECT 1 FROM request_snapshots AS child WHERE parent_id=request_snapshots.id)
+      RETURNING parent_id, body`);
+    this.snapshotRefs = db.prepare('SELECT unit_id FROM refs WHERE snapshot_id=?');
   }
 
   save(scope: string, text: string): number {
@@ -74,9 +82,10 @@ export class SnapshotStore {
     const units = snapshotUnits(text);
     // Received and forwarded snapshots interleave. The last two candidates cover both streams.
     const candidates = this.recent.all(scope);
+    const readCache = new Map<number, { text: string; depth: number; scope: string }>();
     let best: { id: number; depth: number; base: string; delta: string } | undefined;
     for (const candidate of candidates) {
-      const base = this.read(Number(candidate.id));
+      const base = this.readWithCache(Number(candidate.id), readCache);
       const delta = JSON.stringify(patch(base, text));
       if (!best || delta.length < best.delta.length)
         best = { id: Number(candidate.id), depth: Number(candidate.depth), base, delta };
@@ -100,7 +109,16 @@ export class SnapshotStore {
     return id;
   }
 
-  read(id: number): string {
+  read(id: number, cache?: Map<number, { text: string; depth: number; scope: string }>): string {
+    return this.readWithCache(id, cache);
+  }
+
+  private readWithCache(
+    id: number,
+    cache?: Map<number, { text: string; depth: number; scope: string }>,
+  ): string {
+    const hit = cache?.get(id);
+    if (hit) return hit.text;
     const chain: {
       id: number;
       hash: string;
@@ -111,7 +129,16 @@ export class SnapshotStore {
     }[] = [];
     let next: number | null = id;
     let scope: string | undefined;
+    let base: { text: string; depth: number; scope: string } | undefined;
     while (next !== null) {
+      const cached = cache?.get(next);
+      if (cached) {
+        if (scope !== undefined && cached.scope !== scope)
+          throw new Error(`Corrupt request snapshot scope ${next}`);
+        scope = cached.scope;
+        base = cached;
+        break;
+      }
       if (chain.length > maxDepth)
         throw new Error('Corrupt request snapshot: parent chain too deep');
       const row: Record<string, unknown> | undefined = this.byId.get(next);
@@ -129,8 +156,8 @@ export class SnapshotStore {
       });
       next = row.parent_id === null ? null : Number(row.parent_id);
     }
-    let text = '';
-    let depth = -1;
+    let text = base?.text ?? '';
+    let depth = base?.depth ?? -1;
     for (const row of chain.reverse()) {
       if (row.depth !== depth + 1) throw new Error(`Corrupt request snapshot depth ${row.id}`);
       depth = row.depth;
@@ -153,25 +180,20 @@ export class SnapshotStore {
       }
       if (Buffer.byteLength(text) !== row.size || jsonHash(text) !== row.hash)
         throw new Error(`Corrupt request snapshot ${row.id}: size or hash differs`);
+      if (cache && scope !== undefined) cache.set(row.id, { text, depth, scope });
     }
     return text;
   }
 
   release(ids: readonly number[]): { units: number[]; bodies: number[] } {
-    const remove = this.db.prepare(`DELETE FROM request_snapshots WHERE id=?
-      AND NOT EXISTS(SELECT 1 FROM records WHERE request=request_snapshots.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=request_snapshots.id)
-      AND NOT EXISTS(SELECT 1 FROM request_snapshots AS child WHERE parent_id=request_snapshots.id)
-      RETURNING parent_id, body`);
-    const refs = this.db.prepare('SELECT unit_id FROM refs WHERE snapshot_id=?');
     const units = new Set<number>();
     const bodies: number[] = [];
     const pending = new Set(ids);
     // A parent's last child may disappear later in this walk, so it can be queued again.
     for (const id of pending) {
       pending.delete(id);
-      const touched = refs.all(id);
-      const removed = remove.get(id);
+      const touched = this.snapshotRefs.all(id);
+      const removed = this.removeSnapshot.get(id);
       if (!removed) continue;
       for (const row of touched) units.add(Number(row.unit_id));
       bodies.push(Number(removed.body));

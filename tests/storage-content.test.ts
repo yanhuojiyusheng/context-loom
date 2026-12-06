@@ -108,3 +108,20 @@ test('内容清理保留被引用对象并回收最后一个引用释放的块',
     assert.equal(db.prepare('SELECT count(*) AS n FROM content_objects').get()?.n, 0);
     assert.equal(db.prepare('SELECT count(*) AS n FROM content_chunks').get()?.n, 0);
   }));
+
+test('put 去重命中与 matches 校验都不重复解压正文', () =>
+  fixture((store) => {
+    const payload = image();
+    const id = store.put(payload);
+    const hash = createHash('sha256').update(Buffer.from(payload, 'utf8')).digest('hex');
+    const originalRead = store.read.bind(store);
+    let reads = 0;
+    store.read = (objectId: number) => {
+      reads += 1;
+      return originalRead(objectId);
+    };
+    assert.equal(store.put(payload), id);
+    assert.equal(store.matches(id, hash), true);
+    assert.equal(store.matches(id, '0'.repeat(64)), false);
+    assert.equal(reads, 0, 'dedup put and matches must not inflate content');
+  }));

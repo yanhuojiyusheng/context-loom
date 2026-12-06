@@ -72,6 +72,9 @@ export function createStorageSchema(db: DatabaseSync): void {
   -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
   CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
   CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS records_session_order ON records(session_id, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS records_in_progress ON records(id) WHERE status = 'in_progress';
+  CREATE INDEX IF NOT EXISTS records_question ON records(created_at DESC) WHERE question IS NOT NULL;
   CREATE INDEX IF NOT EXISTS records_captured_session ON records(session_id, branch_id, created_at)
     WHERE COALESCE(json_extract(summary,'$.source'),'')<>'pi-history';
   CREATE INDEX IF NOT EXISTS records_captured_reply ON records(session_id, json_extract(summary,'$.responseId'), branch_id)
@@ -96,6 +99,7 @@ export function createStorageSchema(db: DatabaseSync): void {
     path TEXT NOT NULL, root TEXT NOT NULL, identity TEXT NOT NULL, status TEXT NOT NULL,
     active_generation INTEGER NOT NULL DEFAULT 0);
   CREATE INDEX IF NOT EXISTS pi_sources_path ON pi_sources(path);
+  CREATE INDEX IF NOT EXISTS pi_sources_root ON pi_sources(root);
   CREATE INDEX IF NOT EXISTS pi_sources_session ON pi_sources(session_id, id);
   CREATE TABLE IF NOT EXISTS pi_generations (source_id TEXT NOT NULL REFERENCES pi_sources(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, checkpoint TEXT,
@@ -119,6 +123,7 @@ export function createStorageSchema(db: DatabaseSync): void {
     FOREIGN KEY(source_id, generation, id) REFERENCES pi_entries(source_id, generation, id)
       ON DELETE CASCADE ON UPDATE CASCADE);
   CREATE INDEX IF NOT EXISTS pi_entry_bodies_content ON pi_entry_bodies(body);
+  CREATE INDEX IF NOT EXISTS pi_entries_source_id ON pi_entries(source_id, id);
   CREATE INDEX IF NOT EXISTS pi_entries_source_timestamp ON pi_entries(source_id, generation, timestamp DESC);
   CREATE INDEX IF NOT EXISTS pi_entries_assistant_timestamp
     ON pi_entries(source_id, generation, timestamp DESC)

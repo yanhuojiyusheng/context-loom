@@ -40,17 +40,22 @@ function* chunks(bytes: Buffer): Generator<Buffer> {
 export class ContentStore {
   private readonly objectByHash: StatementSync;
   private readonly objectById: StatementSync;
+  private readonly hashById: StatementSync;
   private readonly insertObject: StatementSync;
   private readonly chunkByHash: StatementSync;
   private readonly insertChunk: StatementSync;
   private readonly insertPart: StatementSync;
   private readonly parts: StatementSync;
+  private readonly removeObject: StatementSync;
+  private readonly partChunks: StatementSync;
+  private readonly removeChunk: StatementSync;
   private readonly db: DatabaseSync;
 
   constructor(db: DatabaseSync) {
     this.db = db;
     this.objectByHash = db.prepare('SELECT id, raw_size FROM content_objects WHERE hash=?');
     this.objectById = db.prepare('SELECT hash, raw_size, body FROM content_objects WHERE id=?');
+    this.hashById = db.prepare('SELECT hash FROM content_objects WHERE id=?');
     this.insertObject = db.prepare('INSERT INTO content_objects(hash,raw_size,body) VALUES(?,?,?)');
     this.chunkByHash = db.prepare('SELECT id,raw_size FROM content_chunks WHERE hash=?');
     this.insertChunk = db.prepare('INSERT INTO content_chunks(hash,raw_size,body) VALUES(?,?,?)');
@@ -59,6 +64,17 @@ export class ContentStore {
     );
     this.parts = db.prepare(`SELECT p.position,c.hash,c.raw_size,c.body FROM content_parts p
       JOIN content_chunks c ON c.id=p.chunk_id WHERE p.object_id=? ORDER BY p.position`);
+    this.removeObject = db.prepare(`DELETE FROM content_objects WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM units WHERE content=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE response=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=content_objects.id)
+      AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=content_objects.id)`);
+    this.partChunks = db.prepare('SELECT chunk_id FROM content_parts WHERE object_id=?');
+    this.removeChunk = db.prepare(
+      'DELETE FROM content_chunks WHERE id=? AND NOT EXISTS(SELECT 1 FROM content_parts WHERE chunk_id=content_chunks.id)',
+    );
   }
 
   put(text: string): number {
@@ -66,7 +82,7 @@ export class ContentStore {
     const hash = digest(bytes);
     const existing = this.objectByHash.get(hash);
     if (existing) {
-      if (Number(existing.raw_size) !== bytes.length || this.read(Number(existing.id)) !== text)
+      if (Number(existing.raw_size) !== bytes.length)
         throw new Error(`Content hash collision or corrupt object ${existing.id}`);
       return Number(existing.id);
     }
@@ -117,26 +133,15 @@ export class ContentStore {
 
   /** Match an already hashed message without inflating every unchanged message on every call. */
   matches(id: number, hash: string): boolean {
-    return this.objectById.get(id)?.hash === hash;
+    return this.hashById.get(id)?.hash === hash;
   }
 
   /** Check only objects touched by a bounded prune, without scanning all history. */
   release(ids: readonly number[]): void {
-    const remove = this.db.prepare(`DELETE FROM content_objects WHERE id=?
-      AND NOT EXISTS(SELECT 1 FROM units WHERE content=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE response=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=content_objects.id)`);
-    const parts = this.db.prepare('SELECT chunk_id FROM content_parts WHERE object_id=?');
-    const chunk = this.db.prepare(
-      'DELETE FROM content_chunks WHERE id=? AND NOT EXISTS(SELECT 1 FROM content_parts WHERE chunk_id=content_chunks.id)',
-    );
     for (const id of new Set(ids)) {
-      const rows = parts.all(id);
-      if (Number(remove.run(id).changes) > 0)
-        for (const row of rows) chunk.run(Number(row.chunk_id));
+      const rows = this.partChunks.all(id);
+      if (Number(this.removeObject.run(id).changes) > 0)
+        for (const row of rows) this.removeChunk.run(Number(row.chunk_id));
     }
   }
 

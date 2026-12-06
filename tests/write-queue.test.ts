@@ -131,6 +131,39 @@ test('a request repeated as forwardedRequest is serialized once', async () => {
   assert.equal(await queue.close(), true);
 });
 
+test('a completion whose rawResponse matches response.raw is serialized once', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const raw = 'data: {"delta":"重复"}\n\n'.repeat(500);
+  const input = {
+    status: 'complete' as const,
+    response: { raw, messages: [{ role: 'assistant', content: 'ok' }] },
+    rawResponse: raw,
+  };
+  const once = Buffer.byteLength(JSON.stringify({ ...input, rawResponse: undefined }));
+  let seen: unknown;
+  const queue = new WriteQueue(
+    {
+      create() {},
+      complete(_id, value) {
+        seen = value;
+        return gate;
+      },
+    },
+    { maxBytes: once },
+  );
+  const ticket = queue.complete('same', input);
+  assert.equal(ticket.accepted, true, 'identical rawResponse must not double queued bytes');
+  assert.deepEqual(queue.pending, { items: 1, bytes: once });
+  release();
+  assert.equal((await ticket.done).ok, true);
+  assert.equal((seen as { rawResponse?: unknown }).rawResponse, undefined);
+  assert.equal((seen as { response: { raw: string } }).response.raw, raw);
+  assert.equal(await queue.close(), true);
+});
+
 test('a failed creation prevents its response write', async () => {
   let attempts = 0;
   let completions = 0;
