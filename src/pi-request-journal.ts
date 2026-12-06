@@ -49,8 +49,8 @@ function ownerAlive(owner: { pid?: number; start?: string }): boolean {
   try {
     process.kill(owner.pid, 0);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    return true;
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') return true;
+    return false;
   }
   const now = processStart(owner.pid);
   return !now || !owner.start || now === owner.start;
@@ -115,20 +115,30 @@ export class PiRequestJournal {
         await file.close();
       }
       await rename(temporary, join(this.directory, name));
-      const dir = await open(this.directory, 'r');
       try {
-        await dir.sync();
-      } finally {
-        await dir.close();
+        const dir = await open(this.directory, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        try {
+          await dir.sync();
+        } finally {
+          await dir.close();
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EISDIR' && code !== 'EINVAL' && code !== 'EPERM' && code !== 'EBADF')
+          throw error;
       }
     } finally {
       await rm(temporary, { force: true });
     }
   }
   private async read(name: string, metadataOnly = false): Promise<Record<string, unknown>> {
+    const filePath = join(this.directory, name);
+    const linkInfo = await lstat(filePath);
+    if (linkInfo.isSymbolicLink() || !linkInfo.isFile())
+      throw new Error('Invalid Pi journal file: expected a regular file');
     const file = await open(
-      join(this.directory, name),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     try {
       const info = await file.stat();
@@ -150,19 +160,29 @@ export class PiRequestJournal {
         // parsing a large payload; older envelopes put owner after request, so also read its tail.
         const boundary = head.indexOf(',"request":');
         if (boundary > 0) {
-          const metadata = JSON.parse(`${head.slice(0, boundary)}}`) as Record<string, unknown>;
-          if (metadata.id && metadata.sessionId) {
-            if (metadata.owner === undefined) {
-              const tailSize = Math.min(info.size, 4096);
-              const tail = await slice(info.size - tailSize, tailSize);
-              const marker = ',"owner":';
-              const owner = tail.lastIndexOf(marker);
-              if (owner >= 0)
-                metadata.owner = JSON.parse(
-                  tail.slice(owner + marker.length, tail.lastIndexOf('}')),
-                );
+          try {
+            const metadata = JSON.parse(`${head.slice(0, boundary)}}`) as Record<string, unknown>;
+            if (metadata.id && metadata.sessionId) {
+              if (metadata.owner === undefined) {
+                const tailSize = Math.min(info.size, 4096);
+                const tail = await slice(info.size - tailSize, tailSize);
+                const marker = ',"owner":';
+                const owner = tail.lastIndexOf(marker);
+                if (owner >= 0) {
+                  try {
+                    metadata.owner = JSON.parse(
+                      tail.slice(owner + marker.length, tail.lastIndexOf('}')),
+                    );
+                  } catch {
+                    // Fall through to full JSON parse when the tail substring is inside payload data.
+                    return JSON.parse(await file.readFile('utf8')) as Record<string, unknown>;
+                  }
+                }
+              }
+              return metadata;
             }
-            return metadata;
+          } catch {
+            // Fall through to full JSON parse if the prefix envelope is not standard.
           }
         }
       }
@@ -206,14 +226,17 @@ export class PiRequestJournal {
     options: { assistant?: Record<string, unknown>; replay?: boolean } = {},
   ): Promise<void> {
     if (!validPiRequestId(id)) throw new Error('Invalid Pi journal request ID');
-    this.ended.add(id);
-    // The marker also survives a lost memory, so a later process stops waiting for this call. A
-    // reply that could not be written on its own travels with it rather than being dropped.
-    await this.write(`${id}.terminal.json`, {
-      reason,
-      at: new Date().toISOString(),
-      ...(options.assistant ? { assistant: options.assistant } : {}),
-    });
+    // Write the terminal marker before exposing `ended` to concurrent drain passes so replay
+    // never uploads the request without its terminal reason/assistant.
+    try {
+      await this.write(`${id}.terminal.json`, {
+        reason,
+        at: new Date().toISOString(),
+        ...(options.assistant ? { assistant: options.assistant } : {}),
+      });
+    } finally {
+      this.ended.add(id);
+    }
     if (options.replay !== false) await this.replay();
   }
   async stop(): Promise<void> {

@@ -24,6 +24,7 @@ export interface PiExtensionModel {
 }
 
 const capturedCall = Symbol.for('context-loom.pi.captured-call');
+const wrappedOrigin = Symbol.for('context-loom.pi.wrapped-origin');
 
 type PiProviderOptions = {
   [capturedCall]?: true;
@@ -180,7 +181,13 @@ export function createPiProxyExtension(
       state.count = count;
       return;
     }
+    journalWarnings.delete(kind);
     journalWarnings.set(kind, { count, reportedAt: now });
+    while (journalWarnings.size > 64) {
+      const oldest = journalWarnings.keys().next().value;
+      if (oldest === undefined) break;
+      journalWarnings.delete(oldest);
+    }
     console.error(`[context-loom] ${text}${count > 1 ? `（30 秒内累计 ${count} 次）` : ''}`);
   };
   const reasonOf = (error: unknown) => {
@@ -229,7 +236,7 @@ export function createPiProxyExtension(
       : (options.journal ??
         new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
           if (!ready) return false;
-          const response = await fetch(`${loomUrl()}/api/pi/replay`, {
+          const response = await fetch(`${config.baseUrl}/api/pi/replay`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(record),
@@ -238,9 +245,11 @@ export function createPiProxyExtension(
               AbortSignal.timeout(record.request === undefined ? 5_000 : 30_000),
             ]),
           });
-          return (
-            response.ok && ((await response.json()) as { persisted?: boolean }).persisted === true
-          );
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error(`HTTP ${response.status}`);
+          }
+          return ((await response.json()) as { persisted?: boolean }).persisted === true;
         }));
   const replay = () => {
     if (!ready) return;
@@ -268,7 +277,10 @@ export function createPiProxyExtension(
   };
   let replayTimer: ReturnType<typeof setInterval> | undefined;
   const current = new PiCurrentReporter(pi, config.baseUrl);
-  const providers = new Map<string, { owned(): boolean; restore(): void }>();
+  const providers = new Map<
+    string,
+    { owned(): boolean; restore(): void; deactivate?: () => void }
+  >();
   const attempts = new Map<string, { ready: boolean; bypassed: boolean }>();
   let stopped = false;
   const reportBypass = (piRequestId: string, reason: BypassReason) => {
@@ -287,6 +299,7 @@ export function createPiProxyExtension(
         : '[context-loom] Loom 未就绪，本次请求改为直连原始上游，记录可能缺失。',
     );
   };
+  let lastCtx: PiExtensionContext | undefined;
   const stopTransport = installPiProxyTransport({
     baseUrl: config.baseUrl,
     owns: (id) => attempts.has(id),
@@ -297,6 +310,7 @@ export function createPiProxyExtension(
       const attempt = attempts.get(piRequestId);
       if (attempt) attempt.ready = false;
       reportBypass(piRequestId, reason);
+      if (reason === 'connection_refused' && lastCtx) recoverService(lastCtx);
     },
   });
   const setReady = (value: boolean, ctx: PiExtensionContext) => {
@@ -392,8 +406,11 @@ export function createPiProxyExtension(
       if (stopped && attempts.size === 0) stopTransport();
     };
     let journaled = false;
+    let callSettled = false;
+    let journalBegin: Promise<void> | undefined;
     let stream: PiProviderStream;
     let providerResult: ReturnType<PiProviderStream['result']>;
+    lastCtx = ctx;
     try {
       stream = call(
         direct
@@ -405,24 +422,32 @@ export function createPiProxyExtension(
           [capturedCall]: true,
           ...(direct ? {} : { headers }),
           async onPayload(payload, target) {
-            if (!stopped) {
+            if (!stopped && !callSettled) {
               if (!direct) {
                 state.ready = await checkService(ctx);
                 if (!state.ready) recoverService(ctx);
               }
-              if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+              if (
+                !callSettled &&
+                payload &&
+                typeof payload === 'object' &&
+                !Array.isArray(payload)
+              ) {
                 if (journal && !journaled) {
-                  try {
-                    await journal.begin({
-                      ...request,
-                      request: payload as Record<string, unknown>,
-                    });
-                    journaled = true;
-                  } catch (error) {
-                    reportJournalWriteError(error);
-                  }
+                  journalBegin = (async () => {
+                    try {
+                      await journal.begin({
+                        ...request,
+                        request: payload as Record<string, unknown>,
+                      });
+                      journaled = true;
+                    } catch (error) {
+                      reportJournalWriteError(error);
+                    }
+                  })();
+                  await journalBegin;
                 }
-                if (state.ready && !stopped) {
+                if (state.ready && !stopped && !callSettled) {
                   try {
                     const response = await fetch(`${config.baseUrl}/api/pi/payload`, {
                       method: 'POST',
@@ -448,13 +473,18 @@ export function createPiProxyExtension(
       );
       providerResult = stream.result();
     } catch (error) {
+      callSettled = true;
       // The call never returned a stream, so no reply file will ever appear for this archive.
-      if (journaled) void abandon(request.id, reasonOf(error));
-      settleAttempt();
+      void Promise.resolve(journalBegin).finally(() => {
+        if (journaled) void abandon(request.id, reasonOf(error));
+        settleAttempt();
+      });
       throw error;
     }
     const result = providerResult.then(
       async (assistant) => {
+        callSettled = true;
+        await journalBegin;
         if (journaled) {
           if (assistant?.role === 'assistant') {
             await finishAttempt(request.id, {
@@ -470,6 +500,8 @@ export function createPiProxyExtension(
         return assistant;
       },
       async (error: unknown) => {
+        callSettled = true;
+        await journalBegin;
         if (journaled) await abandon(request.id, reasonOf(error));
         throw error;
       },
@@ -541,19 +573,35 @@ export function createPiProxyExtension(
       return;
     }
     const original = modelRegistry.getRegisteredNativeProvider?.(id);
-    const installed = {
-      ...provider,
-      streamSimple,
-      ...(provider.stream ? { stream: wrap(provider.stream) } : {}),
-    };
+    const wrappedMeta = { active: true, original };
+    const installed = Object.assign(
+      {
+        ...provider,
+        streamSimple,
+        ...(provider.stream ? { stream: wrap(provider.stream) } : {}),
+      },
+      { [wrappedOrigin]: wrappedMeta },
+    );
     pi.registerProvider(installed);
     providers.set(id, {
       owned: () =>
         (modelRegistry.getRegisteredNativeProvider
           ? modelRegistry.getRegisteredNativeProvider(id)
           : modelRegistry.getProvider?.(id)) === installed,
+      deactivate: () => {
+        wrappedMeta.active = false;
+      },
       restore: () => {
-        if (original) pi.registerProvider(original);
+        wrappedMeta.active = false;
+        let target = original;
+        while (target && typeof target === 'object' && wrappedOrigin in target) {
+          const meta = (
+            target as Record<symbol, { active: boolean; original: typeof original } | undefined>
+          )[wrappedOrigin];
+          if (!meta || meta.active) break;
+          target = meta.original;
+        }
+        if (target) pi.registerProvider(target);
         else if (modelRegistry.unregisterProvider) modelRegistry.unregisterProvider(id);
         else pi.registerProvider(provider);
       },
@@ -573,6 +621,7 @@ export function createPiProxyExtension(
     replayAbort.abort();
     for (const registration of providers.values()) {
       if (registration.owned()) registration.restore();
+      else registration.deactivate?.();
     }
     providers.clear();
     await Promise.all([journal?.stop().catch(reportJournalError), diagnostics.flush(500)]);
@@ -597,8 +646,11 @@ export function createPiProxyExtension(
     });
   });
   pi.on('session_start', async (_event, ctx) => {
+    lastCtx = ctx;
     routeModels(ctx);
-    if (!(await checkService(ctx))) recoverService(ctx);
+    const available = await checkService(ctx);
+    if (!available) recoverService(ctx);
+    else current.update(ctx);
     if (stopped) return;
     if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
     replay();

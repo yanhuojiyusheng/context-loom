@@ -138,3 +138,40 @@ test('transport scopes ownership and preserves wrappers installed after it on re
     globalThis.fetch = saved;
   }
 });
+
+test('multiple sessions share one dispatcher and malformed proxy URLs pass through safely', async () => {
+  const saved = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    urls.push(input instanceof Request ? input.url : String(input));
+    return new Response('ok');
+  };
+  const stopA = installPiProxyTransport({
+    baseUrl,
+    owns: (id) => id === 'a',
+    ready: () => false,
+    bypass: () => {},
+  });
+  const shared = globalThis.fetch;
+  const stopB = installPiProxyTransport({
+    baseUrl,
+    owns: (id) => id === 'b',
+    ready: () => false,
+    bypass: () => {},
+  });
+  try {
+    assert.equal(globalThis.fetch, shared, 'sibling sessions reuse one fetch dispatcher');
+    stopA();
+    assert.equal(globalThis.fetch, shared);
+    await fetch(`${baseUrl}/proxy/%E0%A4%A/responses`, {
+      headers: { 'x-loom-request-id': 'b' },
+    });
+    assert.equal(urls[0], `${baseUrl}/proxy/%E0%A4%A/responses`);
+    stopB();
+    assert.notEqual(globalThis.fetch, shared, 'unloading all sessions restores original fetch');
+  } finally {
+    stopA();
+    stopB();
+    globalThis.fetch = saved;
+  }
+});
