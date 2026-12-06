@@ -788,39 +788,81 @@ export function createLoomServer({
     maxBytes: number,
     tooLargeMessage: string,
   ): Promise<Buffer | null> => {
-    const contentLength = Number(req.headers['content-length']);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    const rejectTooLarge = () => {
+      // Drain in-flight bytes without buffering while the 413 response flushes; destroying the
+      // socket immediately triggers TCP RST (ECONNRESET) on macOS and Windows clients.
       res.setHeader('connection', 'close');
       json(res, 413, { error: tooLargeMessage });
+      if (!req.readableEnded && !req.destroyed) {
+        const drainTimer = setTimeout(() => req.destroy(), 2000).unref();
+        req.once('end', () => clearTimeout(drainTimer));
+        req.once('close', () => clearTimeout(drainTimer));
+        req.once('error', () => clearTimeout(drainTimer));
+        req.resume();
+      }
+    };
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      rejectTooLarge();
       return null;
     }
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    let bodyTimedOut = false;
-    const bodyTimer = setTimeout(() => {
-      bodyTimedOut = true;
-      res.once('finish', () => req.destroy());
-      json(res, 408, { error: 'Request body timed out' });
-    }, requestBodyTimeoutMs);
-    try {
-      for await (const chunk of req) {
+    return new Promise<Buffer | null>((resolveBody, rejectBody) => {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bodyTimer);
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('close', onClose);
+        fn();
+      };
+      const bodyTimer = setTimeout(() => {
+        finish(() => {
+          res.once('finish', () => req.destroy());
+          json(res, 408, { error: 'Request body timed out' });
+          resolveBody(null);
+        });
+      }, requestBodyTimeoutMs);
+      const onData = (chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bytes += buf.length;
         if (bytes > maxBytes) {
-          res.setHeader('connection', 'close');
-          json(res, 413, { error: tooLargeMessage });
-          return null;
+          chunks.length = 0;
+          finish(() => {
+            rejectTooLarge();
+            resolveBody(null);
+          });
+          return;
         }
         chunks.push(buf);
-      }
-    } catch (error) {
-      if (bodyTimedOut) return null;
-      throw error;
-    } finally {
-      clearTimeout(bodyTimer);
-    }
-    if (bodyTimedOut || res.destroyed) return null;
-    return Buffer.concat(chunks, bytes);
+      };
+      const onEnd = () => {
+        finish(() => {
+          resolveBody(res.destroyed ? null : Buffer.concat(chunks, bytes));
+        });
+      };
+      const onError = (error: Error) => {
+        finish(() => rejectBody(error));
+      };
+      const onClose = () => {
+        if (!req.complete) {
+          finish(() => {
+            const error = Object.assign(new Error('Client closed request body early'), {
+              code: 'ECONNRESET',
+            });
+            rejectBody(error);
+          });
+        }
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+      req.on('close', onClose);
+    });
   };
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const signal = readScope.getStore();

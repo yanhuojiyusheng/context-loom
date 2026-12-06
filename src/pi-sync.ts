@@ -696,8 +696,17 @@ export class PiSync {
   }
   async status(): Promise<PiSyncState | undefined> {
     const saved = await this.storage.getPiSyncState();
-    if (!saved || this.running || (saved.phase !== 'scanning' && saved.phase !== 'importing'))
-      return saved;
+    if (this.running) {
+      if (saved && (saved.phase === 'scanning' || saved.phase === 'importing')) return saved;
+      return {
+        phase: 'scanning',
+        completed: saved?.completed ?? 0,
+        failed: saved?.failed ?? 0,
+        error: saved?.error ?? null,
+        ...(saved?.failures ? { failures: saved.failures } : {}),
+      };
+    }
+    if (!saved || (saved.phase !== 'scanning' && saved.phase !== 'importing')) return saved;
     return {
       ...saved,
       phase: 'failed',
