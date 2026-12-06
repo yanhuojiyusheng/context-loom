@@ -752,6 +752,7 @@ test('session totals persist, deduplicate, refresh and respect hidden sources', 
         modelUsage: [
           {
             day: '2026-11-01',
+            provider: 'codex',
             model: 'gpt-6.1-terra',
             tokens: 1000000,
             tokenCount: 1,
@@ -1521,6 +1522,97 @@ test('savePiCost preserves overview snapshot and unrelated session caches', () =
     );
     assert.ok(
       db.prepare("SELECT 1 FROM session_cost_totals WHERE scope = 'session:s-other'").get(),
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('pi_entries projects provider, inherits model_change provider, and backfills NULL rows from bodies', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 'src-prov',
+      sessionId: 'sess-prov',
+      path: '/prov.jsonl',
+      root: '/',
+      identity: 'prov',
+      status: 'available',
+    });
+    const generation = storage.beginPiGeneration('src-prov');
+    storage.commitPiBatch({
+      sourceId: 'src-prov',
+      generation,
+      expectedOffset: 0,
+      offset: 300,
+      entries: [
+        {
+          id: 'mc1',
+          parentId: null,
+          type: 'model_change',
+          timestamp: '2026-11-01T00:00:00Z',
+          offset: 0,
+          raw: { type: 'model_change', provider: 'openai-codex', modelId: 'gpt-6.1-terra' },
+        },
+        {
+          id: 'm1',
+          parentId: 'mc1',
+          type: 'message',
+          timestamp: '2026-11-01T00:01:00Z',
+          offset: 100,
+          raw: {
+            type: 'message',
+            message: {
+              role: 'assistant',
+              model: 'gpt-6.1-terra',
+              usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0 },
+            },
+          },
+        },
+        {
+          id: 'm2',
+          parentId: 'm1',
+          type: 'message',
+          timestamp: '2026-11-01T00:02:00Z',
+          offset: 200,
+          raw: {
+            type: 'message',
+            message: {
+              role: 'assistant',
+              provider: 'google-antigravity',
+              model: 'gemini-3-flash',
+              usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0 },
+            },
+          },
+        },
+      ],
+    });
+    storage.activatePiGeneration('src-prov', generation);
+
+    const { db } = storage as unknown as { db: DatabaseSync };
+    // Simulate a pre-existing v12 database where provider was NULL before backfill.
+    db.exec('UPDATE pi_entries SET provider = NULL');
+    db.exec('DELETE FROM pi_cost_views; DELETE FROM session_cost_totals;');
+
+    const totals = storage.listSessionCostTotals();
+    const usage = totals.flatMap((item) => item.modelUsage);
+    assert.deepEqual(
+      usage.map((row) => [row.provider, row.model, row.tokens]),
+      [
+        ['google-antigravity', 'gemini-3-flash', 250],
+        ['openai-codex', 'gpt-6.1-terra', 600],
+      ],
+    );
+    const persisted = db
+      .prepare('SELECT id, provider FROM pi_entries WHERE source_id = ? ORDER BY offset')
+      .all('src-prov');
+    assert.deepEqual(
+      persisted.map((row) => [row.id, row.provider]),
+      [
+        ['mc1', 'openai-codex'],
+        ['m1', ''],
+        ['m2', 'google-antigravity'],
+      ],
     );
   } finally {
     storage.close();

@@ -2283,9 +2283,11 @@ export function createLoomServer({
         response: { raw: '', ...decodeResponse('', true) },
         error: null as string | null,
       };
+      const providerHeader = headerText(req.headers['x-loom-provider']);
       const summary = {
         upstream: record.upstream,
         sessionName: record.sessionName,
+        ...(providerHeader ? { provider: providerHeader } : {}),
         model: payload.model,
         firstUser: firstUserText(context.messages),
         status: 0,

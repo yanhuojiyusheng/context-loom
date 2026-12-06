@@ -1,4 +1,4 @@
-import { officialPrice } from './cost.ts';
+import { officialPrice, splitQualifiedModel } from './cost.ts';
 
 export interface CostRecord {
   responseId?: unknown;
@@ -10,9 +10,12 @@ export interface CostRecord {
   usage?: unknown;
   cost?: unknown;
   model?: unknown;
+  provider?: unknown;
+  upstream?: unknown;
 }
 export interface ModelUsage {
   day: string;
+  provider: string;
   model: string;
   tokens: number;
   tokenCount: number;
@@ -159,27 +162,117 @@ export function reconcileSessionRecords(history: CostRecord[], actual: CostRecor
       : item.cost === undefined && priced(matched.cost)
         ? matched.model
         : attributedModel(matched.model, item.model);
+    const provider = nonEmptyString(item.provider) ?? nonEmptyString(matched?.provider);
     values.push({
       ...item,
       ...(matched ?? {}),
       // 历史里不完整的 usage（例如只有 prompt_tokens）不能盖掉更完整的捕获 usage。
       ...(matched ? { usage: mergedUsage(item.usage, matched.usage) } : {}),
       ...(model === undefined ? {} : { model }),
+      ...(provider === undefined ? {} : { provider }),
       cost,
     });
   }
   return values;
 }
 
-export function modelLabel(record: CostRecord): string {
-  const candidates = [object(record.cost).model, record.responseModel, record.model]
-    .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-    .map((value) => value.trim());
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+const MODEL_PREFIX_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
+  [/^claude(?:[-_.]|$)/i, 'anthropic'],
+  [/^(?:gpt[-_.]|o[134](?:[-_.]|$)|codex(?:[-_.]|$)|chatgpt)/i, 'openai'],
+  [/^(?:gemini|gemma)(?:[-_.]|$)/i, 'google'],
+  [/^deepseek(?:[-_.]|$)/i, 'deepseek'],
+  [/^glm(?:[-_.]|$)/i, 'zai'],
+  [/^grok(?:[-_.]|$)/i, 'xai'],
+  [/^(?:kimi|moonshot)(?:[-_.]|$)/i, 'moonshotai'],
+  [/^minimax(?:[-_.]|$)/i, 'minimax'],
+  [/^(?:mistral|codestral|pixtral|ministral)(?:[-_.]|$)/i, 'mistral'],
+  [/^mimo(?:[-_.]|$)/i, 'xiaomi'],
+  [/^(?:qwen|qwq)(?:[-_.\d]|$)/i, 'qwen'],
+];
+
+const UPSTREAM_HOST_PROVIDERS: Readonly<Record<string, string>> = {
+  'api.anthropic.com': 'anthropic',
+  'api.openai.com': 'openai',
+  'generativelanguage.googleapis.com': 'google',
+  'api.deepseek.com': 'deepseek',
+  'api.x.ai': 'xai',
+  'api.mistral.ai': 'mistral',
+  'api.moonshot.cn': 'moonshotai',
+  'api.moonshot.ai': 'moonshotai',
+  'openrouter.ai': 'openrouter',
+  'open.bigmodel.cn': 'zai',
+  'api.minimax.chat': 'minimax',
+  'api.minimaxi.com': 'minimax',
+  'dashscope.aliyuncs.com': 'qwen',
+};
+
+function providerFromUpstream(upstream: unknown): string | undefined {
+  const raw = nonEmptyString(upstream);
+  if (!raw) return undefined;
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]')
+      return undefined;
+    return UPSTREAM_HOST_PROVIDERS[host] ?? host;
+  } catch {
+    return undefined;
+  }
+}
+
+export function providerLabel(record: CostRecord): string {
+  // 模型名自身带 `<provider>/<model>`（如 opendesign/deepseek-v4.1-flash-eco）时，
+  // 前缀就是实际路由供应商；`group/...` 只是路由组而非供应商，跳过继续看实际响应模型与计费归属。
+  const rawModels = [record.model, record.responseModel]
+    .map(nonEmptyString)
+    .filter((value): value is string => value !== undefined);
+  let routedByGroup = false;
+  for (const candidate of rawModels) {
+    const parsed = splitQualifiedModel(candidate);
+    if (parsed.routingGroup) routedByGroup = true;
+    if (parsed.provider) return parsed.provider;
+  }
+  const explicit = nonEmptyString(record.provider);
+  const gatewayExplicit = routedByGroup && explicit?.toLowerCase() === 'magpie';
+  if (explicit && !gatewayExplicit) return explicit;
+  const costProvider = nonEmptyString(object(record.cost).provider);
+  if (costProvider) return costProvider;
+  const candidates = [object(record.cost).model, ...rawModels]
+    .map(nonEmptyString)
+    .filter((value): value is string => value !== undefined);
   for (const candidate of candidates) {
     const price = officialPrice(candidate);
-    if (price) return price.model;
+    if (price) return price.provider;
   }
-  return candidates[0] ?? '未知模型';
+  for (const candidate of candidates) {
+    const parsed = splitQualifiedModel(candidate);
+    if (parsed.routingGroup) continue;
+    for (const [pattern, vendor] of MODEL_PREFIX_PROVIDERS) {
+      if (pattern.test(parsed.model)) return vendor;
+    }
+  }
+  return explicit ?? providerFromUpstream(record.upstream) ?? '未知供应商';
+}
+
+export function modelLabel(record: CostRecord): string {
+  const responseModel = nonEmptyString(record.responseModel);
+  const requestModel = nonEmptyString(record.model);
+  const costModel = nonEmptyString(object(record.cost).model);
+  if (responseModel) return splitQualifiedModel(responseModel).model;
+  if (requestModel) {
+    const parsed = splitQualifiedModel(requestModel);
+    // 路由组（如 group/sol）或未定价别名在费用快照已有具体模型时，使用已解析的模型名。
+    if (costModel && (parsed.routingGroup || !officialPrice(requestModel)))
+      return splitQualifiedModel(costModel).model;
+    return parsed.model;
+  }
+  if (costModel) return splitQualifiedModel(costModel).model;
+  return '未知模型';
 }
 
 export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
@@ -188,10 +281,12 @@ export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
     const time = typeof record.createdAt === 'string' ? Date.parse(record.createdAt) : NaN;
     if (!Number.isFinite(time)) continue;
     const day = new Date(time).toISOString().slice(0, 10);
+    const provider = providerLabel(record);
     const model = modelLabel(record);
-    const key = JSON.stringify([day, model]);
+    const key = JSON.stringify([day, provider, model]);
     const bucket = groups.get(key) ?? {
       day,
+      provider,
       model,
       tokens: 0,
       tokenCount: 0,
@@ -213,7 +308,10 @@ export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {
     groups.set(key, bucket);
   }
   return [...groups.values()].sort(
-    (a, b) => a.day.localeCompare(b.day) || a.model.localeCompare(b.model),
+    (a, b) =>
+      a.day.localeCompare(b.day) ||
+      a.provider.localeCompare(b.provider) ||
+      a.model.localeCompare(b.model),
   );
 }
 

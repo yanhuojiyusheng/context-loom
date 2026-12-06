@@ -410,6 +410,7 @@ export function createPiProxyExtension(
       sessionId,
       branchId: session?.getLeafId() ?? null,
       sessionName: session?.getSessionName?.() ?? null,
+      ...(model.provider?.trim() ? { provider: model.provider.trim() } : {}),
       ...(!session
         ? { piCapture: 'standalone' }
         : session.isPersisted?.() === false
@@ -428,6 +429,9 @@ export function createPiProxyExtension(
       'x-loom-payload-id': request.id,
       'x-loom-pi-capture': request.piCapture ?? null,
       'x-loom-branch': request.branchId ?? null,
+      'x-loom-provider': model.provider?.trim()
+        ? encodeURIComponent(model.provider.replace(/[\r\n\t]+/g, ' ').trim())
+        : null,
       'x-loom-session-name': request.sessionName
         ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
         : null,

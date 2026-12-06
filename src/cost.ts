@@ -32,7 +32,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -54,14 +54,13 @@ const catalogIndex = (() => {
   return { byModel, byQualified };
 })();
 
-const GOOGLE_MODEL_PREFIXES = [
-  'google-vertex/publishers/google/models/',
-  'google-vertex/models/',
-  'google/models/',
-  'google-vertex/',
-  'google-gemini-cli/',
-  'google-antigravity/',
-  'models/',
+const catalogProviders = new Set(Object.keys(catalog.providers).map((p) => p.toLowerCase()));
+
+const GOOGLE_RESOURCE_PREFIXES: ReadonlyArray<[string, string | undefined]> = [
+  ['google-vertex/publishers/google/models/', 'google-vertex'],
+  ['google-vertex/models/', 'google-vertex'],
+  ['google/models/', 'google'],
+  ['models/', undefined],
 ];
 
 const GOOGLE_MODEL_ALIASES: Record<string, string> = {
@@ -69,27 +68,94 @@ const GOOGLE_MODEL_ALIASES: Record<string, string> = {
   'gemini-3.1-pro': 'google/gemini-3.1-pro-preview',
 };
 
-// 已验证的别名映射到原厂目录，其余名称仍要求精确匹配。
-export function officialPrice(model: string): CatalogEntry | null {
-  const name = model.trim().toLowerCase();
-  const googlePrefix = GOOGLE_MODEL_PREFIXES.find((prefix) => name.startsWith(prefix));
-  const strippedGoogle = googlePrefix ? name.slice(googlePrefix.length) : undefined;
-  const googleAlias =
-    strippedGoogle !== undefined
-      ? (GOOGLE_MODEL_ALIASES[strippedGoogle] ?? `google/${strippedGoogle}`)
-      : GOOGLE_MODEL_ALIASES[name];
-  const canonical =
-    /^(?:(?:deepseek|workbuddy|opendesign|commandcode\/deepseek)\/)?deepseek(?:-v4\.1|-4\.1)-flash(?:-1017)?(?:-cm)?(?:-eco)?$/.test(
-      name,
-    )
-      ? 'deepseek/deepseek-flash'
-      : name.startsWith('z-ai/')
-        ? `zai/${name.slice(5)}`
-        : name.startsWith('codex/')
-          ? `openai/${name.slice(6)}`
-          : name.startsWith('openai-codex/')
-            ? `openai/${name.slice(13)}`
-            : (googleAlias ?? name);
+const DEEPSEEK_FLASH_PATTERN =
+  /^(?:deepseek\/)?deepseek(?:-v4\.1|-4\.1)-flash(?:-1017)?(?:-cm)?(?:-eco)?$/i;
+
+export interface QualifiedModel {
+  /** Provider prefix before `/`, when explicitly encoded in the model string. */
+  provider?: string;
+  /** Model segment after stripping provider (and nested catalog vendor / Google resource) prefixes. */
+  model: string;
+  /** Raw remainder after the provider prefix when split; preserves nested vendor when present. */
+  rest: string;
+  /** True when the input used a Google `models/...` resource path. */
+  googleResource: boolean;
+  /** Set when the input names a routing group (`group/<id>` or `magpie/group/<id>`), never a provider. */
+  routingGroup?: string;
+}
+
+/**
+ * Split `<provider>/<model>` or 3-layer `<gateway>/<provider>/<model>` names such as:
+ * - `opendesign/deepseek-v4.1-flash-eco` → provider `opendesign`, model `deepseek-v4.1-flash-eco`
+ * - `commandcode/deepseek/deepseek-v4.1-flash` → provider `commandcode`, model `deepseek-v4.1-flash`
+ * - `magpie/opendesign/deepseek-v4.1-flash-eco` → provider `opendesign`, model `deepseek-v4.1-flash-eco`
+ * - `group/sol` or `magpie/group/sol` → routingGroup `group/sol` (NOT a provider!)
+ * - `google-vertex/publishers/google/models/...` → provider `google-vertex`, model `...`
+ */
+export function splitQualifiedModel(raw: string): QualifiedModel {
+  let trimmed = raw.trim();
+  // Unwrap leading `magpie/` gateway wrapper when followed by a nested route/provider/model.
+  if (trimmed.toLowerCase().startsWith('magpie/')) {
+    const inner = trimmed.slice('magpie/'.length).trim();
+    if (inner.includes('/')) trimmed = inner;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('group/') && trimmed.length > 'group/'.length) {
+    return {
+      model: trimmed,
+      rest: trimmed,
+      googleResource: false,
+      routingGroup: trimmed,
+    };
+  }
+  for (const [prefix, provider] of GOOGLE_RESOURCE_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      const model = trimmed.slice(prefix.length).trim();
+      return {
+        ...(provider ? { provider } : {}),
+        model: model || trimmed,
+        rest: model || trimmed,
+        googleResource: true,
+      };
+    }
+  }
+  const slash = trimmed.indexOf('/');
+  if (slash > 0 && slash < trimmed.length - 1) {
+    const first = trimmed.slice(0, slash).trim();
+    const rest = trimmed.slice(slash + 1).trim();
+    if (first && rest) {
+      const innerSlash = rest.indexOf('/');
+      if (innerSlash > 0 && innerSlash < rest.length - 1) {
+        const second = rest.slice(0, innerSlash).trim();
+        const third = rest.slice(innerSlash + 1).trim();
+        const secondLower = second.toLowerCase();
+        if (second && third && secondLower !== 'models') {
+          if (catalogProviders.has(secondLower) || secondLower === 'z-ai') {
+            return { provider: first, model: third, rest, googleResource: false };
+          }
+          // Non-catalog middle segment (e.g. `org/subprovider/model`): keep compound provider and leaf model.
+          const lastSlash = rest.lastIndexOf('/');
+          const leaf = rest.slice(lastSlash + 1).trim();
+          const compound = `${first}/${rest.slice(0, lastSlash).trim()}`;
+          if (leaf && !rest.toLowerCase().includes('/models/')) {
+            return { provider: compound, model: leaf, rest: leaf, googleResource: false };
+          }
+        }
+      }
+      return { provider: first, model: rest, rest, googleResource: false };
+    }
+  }
+  return { model: trimmed, rest: trimmed, googleResource: false };
+}
+
+function lookupCatalog(candidate: string): CatalogEntry | null {
+  const name = candidate.trim().toLowerCase();
+  if (!name) return null;
+  const canonical = DEEPSEEK_FLASH_PATTERN.test(name)
+    ? 'deepseek/deepseek-flash'
+    : name.startsWith('z-ai/')
+      ? `zai/${name.slice(5)}`
+      : (GOOGLE_MODEL_ALIASES[name] ?? name);
   // 同一目录名可能同时命中未限定名和 provider/id；按对象去重后仍要求唯一候选。
   const candidates = [
     ...new Set([
@@ -99,7 +165,7 @@ export function officialPrice(model: string): CatalogEntry | null {
   ];
   if (candidates.length !== 1) return null;
   const result = candidates[0];
-  if (!result || (googlePrefix && result.provider !== 'google')) return null;
+  if (!result) return null;
   if (
     [
       result.rates.input,
@@ -110,6 +176,29 @@ export function officialPrice(model: string): CatalogEntry | null {
   )
     return null;
   return result;
+}
+
+// 先按完整限定名精确匹配，再按 `<provider>/<model>` 拆出模型部分匹配原厂价格目录。
+export function officialPrice(model: string): CatalogEntry | null {
+  const direct = lookupCatalog(model);
+  if (direct) return direct;
+  const parsed = splitQualifiedModel(model);
+  if (parsed.routingGroup) return null;
+  if (parsed.googleResource) {
+    const tail = parsed.model.toLowerCase();
+    const result = lookupCatalog(GOOGLE_MODEL_ALIASES[tail] ?? `google/${tail}`);
+    return result?.provider === 'google' ? result : null;
+  }
+  if (!parsed.provider) return null;
+  const providerLower = parsed.provider.toLowerCase();
+  const rootProvider = providerLower.split('/')[0] ?? providerLower;
+  // 已知原厂前缀（如 openai/xxx、google/xxx）未精确命中时不能跨厂借用其他原厂价格。
+  if (catalogProviders.has(providerLower) || catalogProviders.has(rootProvider)) return null;
+  // 非 Google 通道不接受 `models/...` 资源路径。
+  if (parsed.rest.toLowerCase().startsWith('models/')) return null;
+  const byRest = lookupCatalog(parsed.rest);
+  if (byRest) return byRest;
+  return parsed.model !== parsed.rest ? lookupCatalog(parsed.model) : null;
 }
 
 export type PeakStatus = 'peak' | 'off-peak' | 'unknown';

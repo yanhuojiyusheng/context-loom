@@ -24,6 +24,8 @@ export type PiEntryProjection = {
   firstText: string | null;
   /** Raw `content` (string) or `content[0].text` (string), cut to 1000 characters. */
   preview: string | null;
+  /** Pi provider ID recorded on assistant messages or model_change entries; '' when absent. */
+  provider: string;
   input: PiEntryScalar;
   output: PiEntryScalar;
   cacheRead: PiEntryScalar;
@@ -33,6 +35,18 @@ export type PiEntryProjection = {
   hasCacheWrite1h: number;
   totalTokens: PiEntryScalar;
 };
+
+export function extractPiEntryProvider(raw: unknown): string {
+  const entry = object(raw);
+  const message = object(entry?.message);
+  const candidate =
+    typeof message?.provider === 'string'
+      ? message.provider
+      : typeof entry?.provider === 'string'
+        ? entry.provider
+        : '';
+  return candidate.trim();
+}
 
 export function projectPiEntry(raw: unknown): PiEntryProjection {
   const entry = object(raw);
@@ -55,6 +69,7 @@ export function projectPiEntry(raw: unknown): PiEntryProjection {
     name: scalar(entry?.name) ?? null,
     firstText: boundedText(contentFirstText ?? (typeof content === 'string' ? content : null)),
     preview: previewOf(content),
+    provider: extractPiEntryProvider(raw),
     input: scalar(usage?.input) ?? null,
     output: scalar(usage?.output) ?? null,
     cacheRead: scalar(usage?.cacheRead) ?? null,

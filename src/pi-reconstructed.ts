@@ -336,6 +336,18 @@ export function* reconstructPiRequests(
     const messages = projection?.messages ?? [];
     const assistant = object(entry.data.message);
     const model = typeof assistant.model === 'string' ? assistant.model : null;
+    const provider =
+      typeof assistant.provider === 'string' && assistant.provider.trim()
+        ? assistant.provider.trim()
+        : (projection?.path.reduce<string | null>(
+            (current, item) =>
+              item.type === 'model_change' &&
+              typeof item.data.provider === 'string' &&
+              item.data.provider.trim()
+                ? item.data.provider.trim()
+                : current,
+            null,
+          ) ?? null);
     const responseId = typeof assistant.responseId === 'string' ? assistant.responseId : null;
     const system = piHistorySystemPrompt(messages);
     const contextMessages = messages.filter((message) => message.role !== 'system');
@@ -431,6 +443,7 @@ export function* reconstructPiRequests(
       summary: {
         source: 'pi-history',
         ...originMetadata,
+        ...(provider ? { provider } : {}),
         responseId,
         responseModel: model,
         usage,

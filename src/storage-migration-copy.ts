@@ -630,8 +630,8 @@ function copyPiEntries(
     `INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
       role, model, response_model, response_id, name, first_text, preview, input_tokens,
       output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-      has_cache_write_1h, total_tokens, text_fields)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      has_cache_write_1h, total_tokens, text_fields, provider)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertBody = target.prepare(
     'INSERT INTO pi_entry_bodies (source_id, generation, id, body) VALUES (?, ?, ?, ?)',
@@ -672,6 +672,7 @@ function copyPiEntries(
           projection.hasCacheWrite1h,
           projection.totalTokens,
           projection.textFields,
+          projection.provider,
         );
         insertBody.run(
           value(row, 'source_id'),

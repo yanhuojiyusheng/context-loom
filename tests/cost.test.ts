@@ -109,13 +109,19 @@ test('DeepSeek V4.1 Flash variants use DeepSeek official Flash pricing', () => {
   }
   for (const alias of [
     'group/sol',
+    'group/deepseek-flash',
+    'magpie/group/deepseek-flash',
     'evil-deepseek-v4.1-flash',
     'deepseek-v4.1-flash-pro',
     'deepseek-v4.1-flash-9999',
-    'other/deepseek-v4.1-flash',
     'deepseek/deepseek-v4.1-flash-1017-cm-extra',
+    'openai/deepseek-v4.1-flash',
   ])
     assert.equal(officialPrice(alias), null, alias);
+  assert.deepEqual(officialPrice('other/deepseek-v4.1-flash'), canonical);
+  assert.deepEqual(officialPrice('magpie/opendesign/deepseek-v4.1-flash-eco'), canonical);
+  assert.deepEqual(officialPrice('relay/opendesign/deepseek-v4.1-flash-eco'), canonical);
+  assert.equal(officialPrice('opendesign/gpt-6.2-sol')?.model, 'gpt-6.2-sol');
   assert.equal(officialPrice('mistral/deepseek-v4-1-flash-1017')?.provider, 'mistral');
 });
 
@@ -301,13 +307,14 @@ test('Google models resolve official channels and reject unverified prefixes', (
   assert.deepEqual(officialPrice('gemini-3.1-pro'), officialPrice('google/gemini-3.1-pro-preview'));
   for (const invalid of [
     'other/models/gemini-4-hydrogen',
-    'evil-google/gemini-4-hydrogen',
+    'openai/gemini-4-hydrogen',
     'openai/models/gpt-5',
     'google/unknown-model',
     'gemma-4-31b-it',
   ]) {
     assert.equal(officialPrice(invalid), null, invalid);
   }
+  assert.deepEqual(officialPrice('opendesign/gemini-4-hydrogen'), hydrogen);
 });
 
 test('Google scheduled price changes and auto-routing follow Pacific Time', () => {

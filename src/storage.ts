@@ -23,7 +23,11 @@ import {
   sumUsage,
 } from './cost-summary.ts';
 import { HomeIndex, type HomeSessionRow } from './home-index.ts';
-import { projectedPiMessage, projectPiEntry } from './pi-entry-projection.ts';
+import {
+  extractPiEntryProvider,
+  projectedPiMessage,
+  projectPiEntry,
+} from './pi-entry-projection.ts';
 import {
   type IntegritySegment,
   type PiScanStamp,
@@ -64,7 +68,7 @@ import {
 import { type SnapshotEntry, SnapshotStore } from './storage-snapshots.ts';
 import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
-const piCostViewVersion = `${costCacheVersion}:model-usage-v1`;
+const piCostViewVersion = `${costCacheVersion}:model-usage-v2`;
 const sessionTotalsVersion = `${piCostViewVersion}:model-v1`;
 /** Sessions read per lazy capture query while computing overview totals. */
 const costCaptureBatch = 32;
@@ -146,6 +150,8 @@ export type PiCostEntry = {
   contentHash: string;
   /** `{ message }` rebuilt from the projection, carrying only what cost parsing reads. */
   raw: { message: Record<string, unknown> };
+  /** Pi provider ID recorded on the entry (assistant message or model_change). */
+  provider?: string;
   cost?: CostSnapshot;
 };
 export type PiCheckpoint = {
@@ -174,6 +180,7 @@ type PiCostBackfill = {
 };
 export type PiHistoryBackfill = {
   costs: PiCostBackfill[];
+  providers?: { sourceId: string; generation: number; id: string; provider: string }[];
   views: { sourceId: string; generation: number; offset: number; records: string }[];
   totals: { scope: string; fingerprint: string; summary: string; previous: string | null }[];
 };
@@ -370,6 +377,7 @@ export class Storage {
   private homeIndex: HomeIndex | undefined;
   private readonly readOnly: boolean;
   private readonly homeWorker: boolean;
+  private readonly hasPiProvider: boolean;
   private overviewRevision = 0;
   private writingBatch = false;
   private piHistoryBackfill: PiHistoryBackfill | undefined;
@@ -408,6 +416,10 @@ export class Storage {
       try {
         this.db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
         this.schemaVersion();
+        this.hasPiProvider = this.db
+          .prepare('PRAGMA table_info(pi_entries)')
+          .all()
+          .some((column) => column.name === 'provider');
         this.content = new ContentStore(this.db);
         this.snapshots = new SnapshotStore(this.db, this.content);
       } catch (error) {
@@ -451,6 +463,10 @@ export class Storage {
             this.db.exec('DROP INDEX pi_sources_session');
           createStorageSchema(this.db);
         });
+      this.hasPiProvider = this.db
+        .prepare('PRAGMA table_info(pi_entries)')
+        .all()
+        .some((column) => column.name === 'provider');
       this.content = new ContentStore(this.db);
       this.snapshots = new SnapshotStore(this.db, this.content);
       if (this.homeWorker) {
@@ -897,6 +913,13 @@ export class Storage {
           recordId: String(matching.id),
           complete: true,
         };
+      const replayProvider =
+        (typeof input.provider === 'string' && input.provider.trim()
+          ? input.provider.trim()
+          : null) ??
+        (typeof assistant?.provider === 'string' && assistant.provider.trim()
+          ? assistant.provider.trim()
+          : null);
       if (!row)
         this.create({
           id: input.id,
@@ -907,6 +930,7 @@ export class Storage {
           summary: {
             source: 'pi-offline',
             piRequestId: input.id,
+            ...(replayProvider ? { provider: replayProvider } : {}),
             model: input.request.model,
             sessionName: input.sessionName,
             firstUser: firstUserTitle(requestContext(input.request).messages),
@@ -1256,6 +1280,13 @@ export class Storage {
     this.transaction(() => {
       const unchanged = this.commitPiCostBackfill(backfill.costs);
       if (!unchanged) return;
+      if (backfill.providers?.length && this.hasPiProvider) {
+        const update = this.db.prepare(
+          'UPDATE pi_entries SET provider = ? WHERE source_id = ? AND generation = ? AND id = ? AND provider IS NULL',
+        );
+        for (const { sourceId, generation, id, provider } of backfill.providers)
+          update.run(provider, sourceId, generation, id);
+      }
       if (backfill.views.length) {
         // Do not publish a view for a generation that moved while the read was running.
         const write = this.db.prepare(`INSERT INTO pi_cost_views
@@ -2614,8 +2645,8 @@ export class Storage {
         `INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
           role, model, response_model, response_id, name, first_text, preview, input_tokens,
           output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-          has_cache_write_1h, total_tokens, text_fields)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          has_cache_write_1h, total_tokens, text_fields, provider)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertBody = this.db.prepare(
         'INSERT INTO pi_entry_bodies (source_id, generation, id, body) VALUES (?, ?, ?, ?)',
@@ -2670,6 +2701,7 @@ export class Storage {
           fields.hasCacheWrite1h,
           fields.totalTokens,
           fields.textFields,
+          fields.provider,
         );
         insertBody.run(batch.sourceId, batch.generation, entry.id, this.content.put(text));
         if (
@@ -2772,11 +2804,11 @@ export class Storage {
         .prepare(`INSERT INTO pi_entries (source_id, generation, id, parent_id, type, timestamp, offset, hash,
           role, model, response_model, response_id, name, first_text, preview, input_tokens,
           output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-          has_cache_write_1h, total_tokens, text_fields)
+          has_cache_write_1h, total_tokens, text_fields, provider)
         SELECT source_id, ?, id, parent_id, type, timestamp, offset, hash,
           role, model, response_model, response_id, name, first_text, preview, input_tokens,
           output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-          has_cache_write_1h, total_tokens, text_fields FROM pi_entries
+          has_cache_write_1h, total_tokens, text_fields, provider FROM pi_entries
         WHERE source_id = ? AND generation = ? AND offset >= ? AND offset < ?`)
         .run(generation, sourceId, fromGeneration, expectedOffset, offset);
       // 正文表没有 offset，按条目表的 offset 范围挑同一批正文。
@@ -3060,8 +3092,10 @@ export class Storage {
    * opened, so a damaged body cannot break cost reporting or clone identity.
    */
   private listPiCostEntries(sourceId: string, after = -1, limit = -1): PiCostEntry[] {
+    const providerColumn = this.hasPiProvider ? 'e.provider' : 'NULL';
     const rows = this.db
       .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash,
+      s.active_generation AS generation, ${providerColumn} AS provider,
       e.role, e.model, e.response_model AS responseModel, e.response_id AS responseId,
       e.input_tokens AS input, e.output_tokens AS output, e.cache_read_tokens AS cacheRead,
       e.cache_write_tokens AS cacheWrite, e.cache_write_1h_tokens AS cacheWrite1h,
@@ -3071,6 +3105,15 @@ export class Storage {
       WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
       .all(sourceId, after, limit);
     const saveCost = this.piCostWriter(sourceId);
+    const bodyOf = this.db.prepare(
+      'SELECT body FROM pi_entry_bodies WHERE source_id = ? AND generation = ? AND id = ?',
+    );
+    const updateProvider =
+      this.hasPiProvider && !this.deferCostWrites
+        ? this.db.prepare(
+            'UPDATE pi_entries SET provider = ? WHERE source_id = ? AND generation = ? AND id = ? AND provider IS NULL',
+          )
+        : undefined;
     const mapRows = () =>
       rows.map((row) => {
         const contentHash = String(row.hash);
@@ -3088,6 +3131,27 @@ export class Storage {
           cacheWrite1h: row.cacheWrite1h,
           hasCacheWrite1h: row.hasCacheWrite1h,
         });
+        let provider = typeof row.provider === 'string' ? row.provider : undefined;
+        if (
+          provider === undefined &&
+          (row.type === 'model_change' || (row.type === 'message' && message.role === 'assistant'))
+        ) {
+          const generation = Number(row.generation);
+          const id = String(row.id);
+          try {
+            const body = bodyOf.get(sourceId, generation, id);
+            if (body && body.body != null) {
+              provider = extractPiEntryProvider(JSON.parse(this.content.read(Number(body.body))));
+              if (updateProvider) updateProvider.run(provider, sourceId, generation, id);
+              else if (this.hasPiProvider && this.piHistoryBackfill) {
+                this.piHistoryBackfill.providers ??= [];
+                this.piHistoryBackfill.providers.push({ sourceId, generation, id, provider });
+              }
+            }
+          } catch {
+            // A damaged or missing body must never break cost reporting; fall back to model catalog.
+          }
+        }
         let cost: CostSnapshot | null =
           row.cost == null ? null : (JSON.parse(String(row.cost)) as CostSnapshot);
         if (!cost && row.type === 'message' && timestamp) {
@@ -3102,6 +3166,7 @@ export class Storage {
           offset: Number(row.offset),
           contentHash,
           raw: { message },
+          ...(provider ? { provider } : {}),
           ...(cost ? { cost } : {}),
         };
       });
@@ -3290,9 +3355,16 @@ export class Storage {
       if (!parent) throw new Error('Missing pi history parent');
       entry = parent;
     }
+    let activeProvider: string | undefined;
     const records = path.reverse().flatMap((row) => {
+      if (row.type === 'model_change') {
+        if (row.provider) activeProvider = row.provider;
+        return [];
+      }
       const message = row.raw.message;
       if (row.type !== 'message' || message.role !== 'assistant') return [];
+      const provider = row.provider || activeProvider;
+      if (row.provider) activeProvider = row.provider;
       const usage = message.usage as Record<string, unknown> | undefined;
       const number = (value: unknown) =>
         typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -3308,6 +3380,7 @@ export class Storage {
           createdAt: row.timestamp ?? '',
           complete: true,
           responseId: message.responseId,
+          ...(provider ? { provider } : {}),
           model:
             typeof message.responseModel === 'string' && message.responseModel.trim()
               ? message.responseModel

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { modelUsageByDay, reconcileSessionRecords, sumSessionCosts } from '../src/cost-summary.ts';
+import {
+  modelLabel,
+  modelUsageByDay,
+  providerLabel,
+  reconcileSessionRecords,
+  sumSessionCosts,
+} from '../src/cost-summary.ts';
 
 test('model usage groups by UTC date and retains missing-data coverage', () => {
   assert.deepEqual(
@@ -27,6 +33,7 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
     [
       {
         day: '2026-01-02',
+        provider: '未知供应商',
         model: 'model-a',
         tokens: 13,
         tokenCount: 1,
@@ -36,6 +43,7 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
       },
       {
         day: '2026-01-02',
+        provider: '未知供应商',
         model: '未知模型',
         tokens: 6,
         tokenCount: 1,
@@ -47,7 +55,7 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
   );
 });
 
-test('model usage merges provider prefixes and priced aliases', () => {
+test('model usage splits provider prefixes from model names while resolving router aliases', () => {
   const rows = modelUsageByDay([
     { createdAt: '2026-01-01T01:00:00Z', model: 'codex/gpt-6.1-terra' },
     { createdAt: '2026-01-01T02:00:00Z', model: 'gpt-6.1-terra' },
@@ -64,16 +72,140 @@ test('model usage merges provider prefixes and priced aliases', () => {
     { createdAt: '2026-01-01T05:00:00Z', model: 'deepseek/deepseek-v4.1-flash-1017' },
     { createdAt: '2026-01-01T06:00:00Z', model: 'deepseek-flash' },
     { createdAt: '2026-01-01T07:00:00Z', model: 'workbuddy/deepseek-v4.1-flash' },
+    {
+      createdAt: '2026-01-01T07:30:00Z',
+      provider: 'magpie',
+      model: 'opendesign/deepseek-v4.1-flash-eco',
+      cost: { provider: 'deepseek', model: 'deepseek-flash', amount: 0.2 },
+    },
     { createdAt: '2026-01-01T08:00:00Z', model: 'codex/gpt-6.1-sol' },
     { createdAt: '2026-01-01T09:00:00Z', model: 'custom-route/foo' },
   ]);
   assert.deepEqual(
-    rows.map((row) => [row.model, row.count]),
+    rows.map((row) => [row.provider, row.model, row.count]),
     [
-      ['custom-route/foo', 1],
-      ['deepseek-flash', 3],
-      ['gpt-6.1-sol', 1],
-      ['gpt-6.1-terra', 4],
+      ['codex', 'gpt-6.1-sol', 1],
+      ['codex', 'gpt-6.1-terra', 1],
+      ['custom-route', 'foo', 1],
+      ['deepseek', 'deepseek-flash', 1],
+      ['deepseek', 'deepseek-v4.1-flash-1017', 1],
+      ['openai', 'gpt-6.1-terra', 3],
+      ['opendesign', 'deepseek-v4.1-flash-eco', 1],
+      ['workbuddy', 'deepseek-v4.1-flash', 1],
+    ],
+  );
+});
+
+test('group/* is treated as a routing group rather than a provider, and 3-layer names resolve cleanly', () => {
+  assert.equal(providerLabel({ model: 'group/sol', responseModel: 'gpt-6.1-terra' }), 'openai');
+  assert.equal(modelLabel({ model: 'group/sol', responseModel: 'gpt-6.1-terra' }), 'gpt-6.1-terra');
+  assert.equal(
+    providerLabel({
+      provider: 'magpie',
+      model: 'group/sol',
+      responseModel: 'opendesign/deepseek-v4.1-flash-eco',
+    }),
+    'opendesign',
+  );
+  assert.equal(
+    modelLabel({
+      provider: 'magpie',
+      model: 'group/sol',
+      responseModel: 'opendesign/deepseek-v4.1-flash-eco',
+    }),
+    'deepseek-v4.1-flash-eco',
+  );
+  assert.equal(
+    providerLabel({
+      provider: 'magpie',
+      model: 'group/sol',
+      responseModel: 'gpt-6.1-terra',
+      cost: { provider: 'openai', model: 'gpt-6.1-terra' },
+    }),
+    'openai',
+  );
+  assert.equal(providerLabel({ model: 'group/sol' }), '未知供应商');
+  assert.equal(modelLabel({ model: 'group/sol' }), 'group/sol');
+  assert.equal(providerLabel({ model: 'magpie/opendesign/deepseek-v4.1-flash-eco' }), 'opendesign');
+  assert.equal(
+    modelLabel({ model: 'magpie/opendesign/deepseek-v4.1-flash-eco' }),
+    'deepseek-v4.1-flash-eco',
+  );
+  assert.equal(providerLabel({ model: 'commandcode/deepseek/deepseek-v4.1-flash' }), 'commandcode');
+  assert.equal(
+    modelLabel({ model: 'commandcode/deepseek/deepseek-v4.1-flash' }),
+    'deepseek-v4.1-flash',
+  );
+  assert.equal(
+    providerLabel({ model: 'relay/opendesign/deepseek-v4.1-flash-eco' }),
+    'relay/opendesign',
+  );
+  assert.equal(
+    modelLabel({ model: 'relay/opendesign/deepseek-v4.1-flash-eco' }),
+    'deepseek-v4.1-flash-eco',
+  );
+});
+
+test('provider attribution prefers explicit pi provider, inherits on reconcile, and splits same model by provider', () => {
+  assert.equal(providerLabel({ provider: 'openai-codex', model: 'gpt-6.1-terra' }), 'openai-codex');
+  assert.equal(
+    providerLabel({
+      model: 'claude-custom-preview',
+      upstream: 'https://relay.example/v1/messages',
+    }),
+    'anthropic',
+  );
+  assert.equal(
+    providerLabel({
+      model: 'private-model',
+      upstream: 'https://relay.example/v1/chat/completions',
+    }),
+    'relay.example',
+  );
+  assert.equal(
+    providerLabel({
+      model: 'private-model',
+      upstream: 'http://127.0.0.1:8317/v1/chat/completions',
+    }),
+    '未知供应商',
+  );
+  const reconciled = reconcileSessionRecords(
+    [
+      {
+        responseId: 'r1',
+        provider: 'google-antigravity',
+        model: 'gemini-3-flash',
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      },
+    ],
+    [
+      {
+        responseId: 'r1',
+        model: 'gemini-3-flash',
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      },
+    ],
+  );
+  assert.equal(reconciled[0]?.provider, 'google-antigravity');
+  const usageRows = modelUsageByDay([
+    {
+      createdAt: '2026-01-01T01:00:00Z',
+      provider: 'openai',
+      model: 'gpt-6.1-terra',
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+    },
+    {
+      createdAt: '2026-01-01T02:00:00Z',
+      provider: 'openai-codex',
+      model: 'gpt-6.1-terra',
+      usage: { prompt_tokens: 200, completion_tokens: 40 },
+    },
+  ]);
+  assert.deepEqual(
+    usageRows.map((row) => [row.provider, row.model, row.tokens]),
+    [
+      ['openai', 'gpt-6.1-terra', 120],
+      ['openai-codex', 'gpt-6.1-terra', 240],
     ],
   );
 });

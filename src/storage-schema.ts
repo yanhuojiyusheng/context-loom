@@ -112,6 +112,7 @@ export function createStorageSchema(db: DatabaseSync): void {
     hash TEXT NOT NULL, role, model, response_model, response_id, name, first_text, preview,
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
     has_cache_write_1h INTEGER NOT NULL DEFAULT 0, total_tokens, text_fields INTEGER NOT NULL,
+    provider TEXT,
     PRIMARY KEY(source_id, generation, id), UNIQUE(source_id, generation, offset),
     FOREIGN KEY(source_id, generation) REFERENCES pi_generations(source_id, generation) ON DELETE CASCADE);
   -- 正文以完整条目键指向 pi_entries：代复制（改 generation）靠 ON UPDATE CASCADE 跟随，
@@ -155,5 +156,12 @@ export function createStorageSchema(db: DatabaseSync): void {
     -- revision 记下算这笔总额时的输入；排序时对不上就当作未知，不用过期金额。
     revision TEXT NOT NULL DEFAULT ''
   );`);
+  if (
+    !db
+      .prepare('PRAGMA table_info(pi_entries)')
+      .all()
+      .some((column) => column.name === 'provider')
+  )
+    db.exec('ALTER TABLE pi_entries ADD COLUMN provider TEXT');
   db.exec(`PRAGMA user_version = ${storageSchemaVersion}`);
 }

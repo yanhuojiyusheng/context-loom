@@ -22,6 +22,7 @@ export type PiReplayRecord = {
   responseId?: string;
   branchId?: string | null;
   sessionName?: string | null;
+  provider?: string | null;
   piCapture?: PiCapture;
   createdAt?: string;
   request?: RequestBody;
