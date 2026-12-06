@@ -3,12 +3,13 @@ import { lookup as dnsLookup } from 'node:dns';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import {
   createServer,
+  Agent as HttpAgent,
   request as httpRequest,
   type IncomingHttpHeaders,
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -643,6 +644,10 @@ export function createLoomServer({
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
   const piCurrent = new PiCurrentBroker();
   let piUploadBytes = 0;
+  let proxyBodyBytes = 0;
+  const proxyBodyMaxBytes = 256 * 1024 * 1024;
+  const upstreamHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 64 });
+  const upstreamHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 64 });
   const piCurrentFiles = new PiCurrentFiles(roots);
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
   const payloadMessages = new Map<string, PiRecord[]>();
@@ -782,112 +787,161 @@ export function createLoomServer({
     if (!index) return {};
     return { piThinking: missingThinking(index, messages), piThinkingSource: 'pi-history' };
   };
+  const destroyReqAfterRes = (req: IncomingMessage, res: ServerResponse) => {
+    if (res.destroyed || res.writableEnded) {
+      if (!req.destroyed) req.destroy();
+      return;
+    }
+    const destroyReq = () => {
+      if (!req.destroyed) req.destroy();
+    };
+    res.once('finish', destroyReq);
+    res.once('close', destroyReq);
+  };
+  const drainAndReject = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    error: string,
+  ) =>
+    new Promise<void>((resolveReject) => {
+      let responded = false;
+      const send = (destroyAfter = false) => {
+        if (responded) return;
+        responded = true;
+        clearTimeout(drainTimer);
+        req.off('end', onEnd);
+        req.off('close', onClose);
+        req.off('error', onError);
+        if (!res.writableEnded && !res.destroyed) {
+          if (destroyAfter) destroyReqAfterRes(req, res);
+          res.setHeader('connection', 'close');
+          if (status === 503) res.setHeader('retry-after', '1');
+          json(res, status, { error });
+        } else if (destroyAfter && !req.destroyed) {
+          req.destroy();
+        }
+        resolveReject();
+      };
+      const onEnd = () => send(false);
+      const onClose = () => send(false);
+      const onError = () => send(false);
+      const drainTimer = setTimeout(() => send(true), 5000).unref();
+      if (req.readableEnded || req.destroyed) {
+        send(false);
+        return;
+      }
+      // Drain in-flight bytes without buffering before sending 413/503 + Connection: close.
+      // Closing the socket while a client is still writing a large body causes Winsock
+      // on Windows (and sometimes macOS) to reset the connection before the status is read.
+      req.once('end', onEnd);
+      req.once('close', onClose);
+      req.once('error', onError);
+      req.resume();
+    });
   const readRequestBody = async (
     req: IncomingMessage,
     res: ServerResponse,
     maxBytes: number,
     tooLargeMessage: string,
+    enforceBudget = false,
   ): Promise<Buffer | null> => {
-    const rejectTooLarge = () =>
-      new Promise<void>((resolveReject) => {
-        let responded = false;
-        const send = (destroyAfter = false) => {
-          if (responded) return;
-          responded = true;
-          clearTimeout(drainTimer);
-          req.off('end', onEnd);
-          req.off('close', onClose);
-          req.off('error', onError);
-          if (!res.writableEnded && !res.destroyed) {
-            if (destroyAfter) {
-              res.once('finish', () => {
-                if (!req.destroyed) req.destroy();
-              });
-            }
-            res.setHeader('connection', 'close');
-            json(res, 413, { error: tooLargeMessage });
-          } else if (destroyAfter && !req.destroyed) {
-            req.destroy();
-          }
-          resolveReject();
-        };
-        const onEnd = () => send(false);
-        const onClose = () => send(false);
-        const onError = () => send(false);
-        const drainTimer = setTimeout(() => send(true), 5000).unref();
-        if (req.readableEnded || req.destroyed) {
-          send(false);
-          return;
-        }
-        // Drain in-flight bytes without buffering before sending 413 + Connection: close.
-        // Closing the socket while a client is still writing a large body causes Winsock
-        // on Windows (and sometimes macOS) to reset the connection before 413 is read.
-        req.once('end', onEnd);
-        req.once('close', onClose);
-        req.once('error', onError);
-        req.resume();
-      });
     const contentLength = Number(req.headers['content-length']);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      await rejectTooLarge();
+    const hasLength = Number.isFinite(contentLength) && contentLength >= 0;
+    if (hasLength && contentLength > maxBytes) {
+      await drainAndReject(req, res, 413, tooLargeMessage);
       return null;
     }
-    return new Promise<Buffer | null>((resolveBody, rejectBody) => {
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      let settled = false;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(bodyTimer);
-        req.off('data', onData);
-        req.off('end', onEnd);
-        req.off('error', onError);
-        req.off('close', onClose);
-        fn();
-      };
-      const bodyTimer = setTimeout(() => {
-        finish(() => {
-          res.once('finish', () => req.destroy());
-          json(res, 408, { error: 'Request body timed out' });
-          resolveBody(null);
-        });
-      }, requestBodyTimeoutMs);
-      const onData = (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        bytes += buf.length;
-        if (bytes > maxBytes) {
-          chunks.length = 0;
+    let reserved = 0;
+    const releaseReservation = () => {
+      if (!reserved) return;
+      proxyBodyBytes -= reserved;
+      reserved = 0;
+    };
+    if (enforceBudget && hasLength) {
+      if (contentLength > proxyBodyMaxBytes - proxyBodyBytes) {
+        await drainAndReject(req, res, 503, 'Request body budget exhausted; please retry');
+        return null;
+      }
+      proxyBodyBytes += contentLength;
+      reserved = contentLength;
+    }
+    try {
+      return await new Promise<Buffer | null>((resolveBody, rejectBody) => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(bodyTimer);
+          req.off('data', onData);
+          req.off('end', onEnd);
+          req.off('error', onError);
+          req.off('close', onClose);
+          fn();
+        };
+        const bodyTimer = setTimeout(() => {
           finish(() => {
-            void rejectTooLarge().then(() => resolveBody(null));
+            destroyReqAfterRes(req, res);
+            json(res, 408, { error: 'Request body timed out' });
+            resolveBody(null);
           });
-          return;
-        }
-        chunks.push(buf);
-      };
-      const onEnd = () => {
-        finish(() => {
-          resolveBody(res.destroyed ? null : Buffer.concat(chunks, bytes));
-        });
-      };
-      const onError = (error: Error) => {
-        finish(() => rejectBody(error));
-      };
-      const onClose = () => {
-        if (!req.complete) {
-          finish(() => {
-            const error = Object.assign(new Error('Client closed request body early'), {
-              code: 'ECONNRESET',
+        }, requestBodyTimeoutMs);
+        const onData = (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          bytes += buf.length;
+          if (bytes > maxBytes) {
+            chunks.length = 0;
+            finish(() => {
+              void drainAndReject(req, res, 413, tooLargeMessage).then(() => resolveBody(null));
             });
-            rejectBody(error);
+            return;
+          }
+          if (enforceBudget && !hasLength) {
+            if (buf.length > proxyBodyMaxBytes - proxyBodyBytes) {
+              chunks.length = 0;
+              finish(() => {
+                void drainAndReject(
+                  req,
+                  res,
+                  503,
+                  'Request body budget exhausted; please retry',
+                ).then(() => resolveBody(null));
+              });
+              return;
+            }
+            proxyBodyBytes += buf.length;
+            reserved += buf.length;
+          }
+          chunks.push(buf);
+        };
+        const onEnd = () => {
+          finish(() => {
+            resolveBody(res.destroyed ? null : Buffer.concat(chunks, bytes));
           });
-        }
-      };
-      req.on('data', onData);
-      req.on('end', onEnd);
-      req.on('error', onError);
-      req.on('close', onClose);
-    });
+        };
+        const onError = (error: Error) => {
+          finish(() => rejectBody(error));
+        };
+        const onClose = () => {
+          if (!req.complete) {
+            finish(() => {
+              const error = Object.assign(new Error('Client closed request body early'), {
+                code: 'ECONNRESET',
+              });
+              rejectBody(error);
+            });
+          }
+        };
+        req.on('data', onData);
+        req.on('end', onEnd);
+        req.on('error', onError);
+        req.on('close', onClose);
+      });
+    } finally {
+      releaseReservation();
+    }
   };
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const signal = readScope.getStore();
@@ -1129,12 +1183,12 @@ export function createLoomServer({
           json(res, status, { error });
         };
         if (declared !== undefined && declared > limit) {
-          rejectUpload(413, oversized);
+          await drainAndReject(req, res, 413, oversized);
           return;
         }
         let reserved = declared ?? 0;
         if (reserved > piUploadMaxBytes - piUploadBytes) {
-          rejectUpload(503, 'Pi upload budget exhausted; please retry');
+          await drainAndReject(req, res, 503, 'Pi upload budget exhausted; please retry');
           return;
         }
         piUploadBytes += reserved;
@@ -1145,14 +1199,16 @@ export function createLoomServer({
           let bodyTimedOut = false;
           const bodyTimer = setTimeout(() => {
             bodyTimedOut = true;
-            res.once('finish', () => req.destroy());
+            destroyReqAfterRes(req, res);
             rejectUpload(408, 'Pi upload body timed out');
           }, requestBodyTimeoutMs);
           try {
             for await (const chunk of req.iterator({ destroyOnReturn: false })) {
               if (bodyTimedOut) return;
               if (chunk.length > limit - bytes) {
-                rejectUpload(413, oversized);
+                chunks.length = 0;
+                body = undefined;
+                await drainAndReject(req, res, 413, oversized);
                 return;
               }
               if (declared !== undefined) {
@@ -1160,7 +1216,8 @@ export function createLoomServer({
                 chunk.copy(body, bytes);
               } else {
                 if (chunk.length > piUploadMaxBytes - piUploadBytes) {
-                  rejectUpload(503, 'Pi upload budget exhausted; please retry');
+                  chunks.length = 0;
+                  await drainAndReject(req, res, 503, 'Pi upload budget exhausted; please retry');
                   return;
                 }
                 piUploadBytes += chunk.length;
@@ -1222,7 +1279,7 @@ export function createLoomServer({
       }
       // 原始副本在模型请求之前上传，支持按确切调用 ID 关联。
       if (path === '/api/pi/payload' && req.method === 'POST') {
-        const rawBody = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB');
+        const rawBody = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB', true);
         if (!rawBody) return;
         const text = rawBody.toString('utf8');
         let parsed: Record<string, unknown>;
@@ -2030,9 +2087,16 @@ export function createLoomServer({
           else sessionRequests.set(sessionHeader, count);
         };
       }
-      const body = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB');
+      let body: Buffer | null | undefined = await readRequestBody(
+        req,
+        res,
+        LIMIT,
+        'Request exceeds 32 MiB',
+        true,
+      );
       if (!body) return;
-      let payload: Record<string, unknown>;
+      const requestBytes = body.length;
+      let payload: Record<string, unknown> | undefined;
       try {
         payload = object(JSON.parse(body.toString('utf8')));
         if (
@@ -2049,6 +2113,7 @@ export function createLoomServer({
         });
         return;
       }
+      const requestStream = payload.stream === true;
       // Provider retries share a Pi ID; every HTTP arrival is a separate upstream attempt.
       const id = randomUUID();
       res.setHeader('x-loom-record-id', id);
@@ -2095,8 +2160,6 @@ export function createLoomServer({
         // 审核没有分支头：同一次审核（同提示词指纹）复用同一个 branch，别的一次审核另起。
         branchId: typeof branchHeader === 'string' ? branchHeader : auditBranch,
         upstream: `${upstream.origin}${upstream.pathname}`,
-        request: payload,
-        forwardedRequest: payload,
         status: 0,
         response: { raw: '', ...decodeResponse('', true) },
         error: null as string | null,
@@ -2125,6 +2188,8 @@ export function createLoomServer({
         summary,
         question,
       });
+      // Allow the parsed request object graph (up to ~120 MiB) to be GC'd while streaming.
+      payload = undefined;
       active.add(id);
       let reported = false;
       const reportFailure = (
@@ -2141,7 +2206,7 @@ export function createLoomServer({
           reason,
           recordId: id,
           ...(piRequestId ? { piRequestId } : {}),
-          requestBytes: body.length,
+          requestBytes,
           // A rejected payload names the limit that stopped it; other failures carry no counters.
           ...(result.reason === 'full'
             ? {
@@ -2177,10 +2242,11 @@ export function createLoomServer({
           typeof hopHeader === 'string' ? `${hopHeader},${proxyLoopId}` : proxyLoopId;
       }
       headers.host = upstream.host;
-      headers['content-length'] = String(body.length);
+      headers['content-length'] = String(requestBytes);
       headers['accept-encoding'] = 'identity';
       let finished = false;
       let incoming: import('node:http').IncomingMessage | undefined;
+      let interrupt: (() => void) | undefined;
       let responseMediaType = '';
       const captured: string[] = [];
       const decoder = new StringDecoder('utf8');
@@ -2191,7 +2257,7 @@ export function createLoomServer({
       const finish = (error: string | null, disconnected = false) => {
         if (finished) return;
         finished = true;
-        activeResponses.delete(interrupt);
+        if (interrupt) activeResponses.delete(interrupt);
         const raw = unsupportedEncoding ? '' : captured.join('') + decoder.end();
         captured.length = 0;
         if (unsupportedEncoding) error = 'Unsupported upstream content encoding';
@@ -2202,12 +2268,17 @@ export function createLoomServer({
               ? false
               : record.status >= 400
                 ? raw.trimStart().startsWith('data:')
-                : payload.stream === true;
+                : requestStream;
         // Parsing up to 32 MiB of SSE belongs in the worker; only a worker failure falls back.
         const pending = details
           .decode(raw, streamingResponse)
           .catch(() => decodeResponse(raw, streamingResponse))
-          .then((decoded) => persist(raw, decoded, error, disconnected));
+          .then((decoded) => persist(raw, decoded, error, disconnected))
+          .catch((failure) => {
+            active.delete(id);
+            releaseRequest();
+            warnError('代理响应落盘失败', failure);
+          });
         // Shutdown waits for this so the last response still reaches the queue before it closes.
         pendingFinishes.add(pending);
         void pending.then(
@@ -2266,7 +2337,12 @@ export function createLoomServer({
       try {
         outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
           upstream,
-          { method: 'POST', headers, lookup: safeUpstreamLookup },
+          {
+            method: 'POST',
+            headers,
+            lookup: safeUpstreamLookup,
+            agent: upstream.protocol === 'https:' ? upstreamHttpsAgent : upstreamHttpAgent,
+          },
           (upstreamRes) => {
             incoming = upstreamRes;
             const status = upstreamRes.statusCode ?? 502;
@@ -2341,7 +2417,7 @@ export function createLoomServer({
         incoming?.destroy();
         outgoing.destroy();
       };
-      const interrupt = () => disconnect('Server shutdown interrupted the upstream response');
+      interrupt = () => disconnect('Server shutdown interrupted the upstream response');
       activeResponses.add(interrupt);
       res.on('close', () => {
         if (!res.writableFinished) disconnect('Client disconnected');
@@ -2351,6 +2427,7 @@ export function createLoomServer({
       });
       responseOwnsRequest = true;
       outgoing.end(body);
+      body = undefined;
     } catch (error) {
       // Node rejects the body iterator with ECONNRESET when the client disconnects mid-upload.
       if (!req.complete && req.aborted && (error as NodeJS.ErrnoException)?.code === 'ECONNRESET')
@@ -2387,6 +2464,8 @@ export function createLoomServer({
       res.off('close', disconnected);
     }
   });
+  server.headersTimeout = 60_000;
+  server.maxConnections = 256;
   server.once('listening', () => {
     void replayOffline();
   });
@@ -2451,6 +2530,8 @@ export function createLoomServer({
       } catch (error) {
         errors.push(error);
       }
+      upstreamHttpAgent.destroy();
+      upstreamHttpsAgent.destroy();
       await log.flush();
       if (errors.length === 1) throw errors[0];
       if (errors.length > 1) throw new AggregateError(errors, 'Loom shutdown failed');

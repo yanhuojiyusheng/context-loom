@@ -346,6 +346,7 @@ export class DiagnosticLog {
         } catch (error) {
           if (this.fallbackPath) {
             try {
+              await mkdir(dirname(this.fallbackPath), { recursive: true });
               await append(this.fallbackPath, data);
               continue;
             } catch {
@@ -366,6 +367,19 @@ export class DiagnosticLog {
   }
 
   async flush(timeoutMs = 500): Promise<void> {
+    if (!this.pending && this.dropped > 0 && Date.now() >= this.retryAt) {
+      const dropped = this.dropped;
+      this.dropped = 0;
+      this.lines.push(
+        this.line('log_dropped', {
+          version: 1,
+          level: 'warn',
+          source: 'recording',
+          count: dropped,
+        }),
+      );
+      this.pending = this.drain();
+    }
     if (!this.pending) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
