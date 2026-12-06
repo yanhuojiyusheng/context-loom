@@ -227,6 +227,7 @@ async function page(
     count: number;
     modelUsage?: {
       day: string;
+      provider?: string;
       model: string;
       tokens: number;
       tokenCount: number;
@@ -3070,15 +3071,16 @@ test('home model chart stacks deduplicated summaries and switches metrics', asyn
     },
   ]);
   await view.poll();
-  // 默认只看最近 30 天，这里的日期是固定值：先切「所有」，专门验证堆叠与指标切换。
+  // 默认只看最近 30 天且按供应商拆分：切到「所有」与「模型」维度验证堆叠与指标切换。
   clickIn(view.el('home-overview'), '所有');
+  clickIn(view.el('home-overview'), '模型');
   let nodes = descendants([view.el('home-overview')]);
-  assert.match(view.el('home-overview').text(), /模型用量/);
+  assert.match(view.el('home-overview').text(), /用量分布/);
   assert.match(view.el('home-overview').text(), /model-a/);
   assert.match(view.el('home-overview').text(), /model-b/);
   let legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
-  assert.match(legendRows[0]?.text() ?? '', /model-a15088\.2%/);
-  assert.match(legendRows[1]?.text() ?? '', /model-b2011\.8%/);
+  assert.match(legendRows[0]?.text() ?? '', /model-a150.*88\.2%/);
+  assert.match(legendRows[1]?.text() ?? '', /model-b20.*11\.8%/);
   assert(
     nodes.some((item) => item.tagName === 'title' && item.text().includes('model-a · 150 · 2/2')),
   );
@@ -3095,8 +3097,8 @@ test('home model chart stacks deduplicated summaries and switches metrics', asyn
   cost.listeners.click();
   nodes = descendants([view.el('home-overview')]);
   legendRows = nodes.filter((item) => item.className === 'model-chart-legend-item');
-  assert.match(legendRows[0]?.text() ?? '', /model-a\$1\.500085\.7%/);
-  assert.match(legendRows[1]?.text() ?? '', /model-b\$0\.250014\.3%/);
+  assert.match(legendRows[0]?.text() ?? '', /model-a\$1\.5000.*85\.7%/);
+  assert.match(legendRows[1]?.text() ?? '', /model-b\$0\.2500.*14\.3%/);
   assert(
     nodes.some(
       (item) => item.tagName === 'title' && item.text().includes('model-a · $1.5000 · 2/2'),
@@ -3224,6 +3226,7 @@ test('model chart filters UTC calendar days and keeps model selection', async ()
   assert.deepEqual(dates(), [day(6), day(0)]);
   click('30天');
   assert.deepEqual(dates(), [day(29), day(7), day(6), day(0)]);
+  click('模型');
   const choose = descendants([view.el('home-overview')]).find(
     (item) => item.className === 'model-chart-legend-item',
   );
@@ -3295,6 +3298,7 @@ test('model chart hides known zero-token groups and preserves unknown usage', as
   ]);
   await view.poll();
   clickIn(view.el('home-overview'), '所有');
+  clickIn(view.el('home-overview'), '模型');
   let nodes = descendants([view.el('home-overview')]);
   assert.doesNotMatch(view.el('home-overview').text(), /zero/);
   assert.match(view.el('home-overview').text(), /unknown/);
@@ -3422,10 +3426,125 @@ test('model chart uses M and B units for token values', async () => {
   ]);
   await view.poll();
   clickIn(view.el('home-overview'), '所有');
+  clickIn(view.el('home-overview'), '模型');
   const nodes = descendants([view.el('home-overview')]);
   const legend = nodes.find((item) => item.className === 'model-chart-legend-item');
   assert.match(legend?.text() ?? '', /big3\.000M/);
   assert(nodes.some((item) => item.tagName === 'text' && item.text() === '3.000M'));
+});
+
+test('home overview defaults to provider split, supports drilldown, model-at-provider split, hover highlight, and top-7 folding', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 3.5,
+      covered: 9,
+      count: 9,
+      inputTokens: 800,
+      outputTokens: 200,
+      totalTokens: 1000,
+      cachedTokens: 400,
+      pairedInputTokens: 800,
+      inputCount: 9,
+      outputCount: 9,
+      totalCount: 9,
+      cachedCount: 9,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          provider: 'openai-codex',
+          model: 'gpt-5.4',
+          tokens: 400,
+          tokenCount: 2,
+          amount: 1.5,
+          costCount: 2,
+          count: 2,
+        },
+        {
+          day: '2026-01-01',
+          provider: 'openai-codex',
+          model: 'gpt-5.4-mini',
+          tokens: 100,
+          tokenCount: 1,
+          amount: 0.25,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          tokens: 300,
+          tokenCount: 1,
+          amount: 1.0,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          provider: 'my-relay',
+          model: 'gpt-5.4',
+          tokens: 120,
+          tokenCount: 1,
+          amount: 0.5,
+          costCount: 1,
+          count: 1,
+        },
+        ...['p4', 'p5', 'p6', 'p7', 'p8'].map((provider, i) => ({
+          day: '2026-01-01',
+          provider,
+          model: `m-${i}`,
+          tokens: 20 - i * 2,
+          tokenCount: 1,
+          amount: 0.05,
+          costCount: 1,
+          count: 1,
+        })),
+      ],
+    },
+  ]);
+  await view.poll();
+  clickIn(view.el('home-overview'), '所有');
+  let nodes = descendants([view.el('home-overview')]);
+  // Default split is provider: KPI reports 8 providers, legend shows top 7 + "其他 (1)".
+  assert.match(view.el('home-overview').text(), /8 个供应商/);
+  assert.match(view.el('home-overview').text(), /供应商排行/);
+  let legendRows = nodes.filter((item) => item.className.startsWith('model-chart-legend-item'));
+  assert.equal(legendRows.length, 8);
+  assert.match(legendRows[0]?.text() ?? '', /OpenAI Codex500.*2 个模型.*3 次请求/);
+  assert.match(legendRows[1]?.text() ?? '', /Anthropic300/);
+  assert.match(legendRows[2]?.text() ?? '', /my-relay120/);
+  assert.match(legendRows[7]?.text() ?? '', /其他 \(1\)/);
+
+  // Hovering a legend item dims unrelated chart bars.
+  legendRows[0]?.listeners.mouseenter?.();
+  const bars = nodes.filter((item) => item.attributes.class === 'model-chart-bar');
+  assert(bars.some((bar) => bar.style.opacity === '0.22'));
+  assert(bars.some((bar) => bar.style.opacity === ''));
+  legendRows[0]?.listeners.mouseleave?.();
+  assert(bars.every((bar) => bar.style.opacity === ''));
+
+  // Clicking a provider drills down into its models and shows a back button.
+  legendRows[0]?.listeners.click?.();
+  nodes = descendants([view.el('home-overview')]);
+  assert.match(view.el('home-overview').text(), /OpenAI Codex · 模型分布/);
+  legendRows = nodes.filter((item) => item.className.startsWith('model-chart-legend-item'));
+  assert.equal(legendRows.length, 2);
+  assert.match(legendRows[0]?.text() ?? '', /gpt-5\.4400/);
+  assert.match(legendRows[1]?.text() ?? '', /gpt-5\.4-mini100/);
+  clickIn(view.el('home-overview'), '← 全部供应商');
+  assert.match(view.el('home-overview').text(), /供应商排行/);
+
+  // Switching to "模型 · 供应商" distinguishes gpt-5.4 across openai-codex and my-relay.
+  clickIn(view.el('home-overview'), '模型 · 供应商');
+  nodes = descendants([view.el('home-overview')]);
+  legendRows = nodes.filter((item) => item.className.startsWith('model-chart-legend-item'));
+  assert(legendRows.some((item) => item.text().includes('gpt-5.4 · OpenAI Codex')));
+  assert(legendRows.some((item) => item.text().includes('gpt-5.4 · my-relay')));
+
+  // Switching metric to "请求数" displays counts.
+  clickIn(view.el('home-overview'), '请求数');
+  assert.match(view.el('home-overview').text(), /2 次/);
 });
 
 test('pi history labels inferred message usage as an estimate', async () => {
@@ -3613,7 +3732,7 @@ test('home overview combines visible histories and only complete cache data', as
   assert.match(overview, /输入 token190/);
   assert.match(overview, /输出 token37/);
   assert.match(overview, /总 token220/);
-  assert.match(overview, /缓存命中 token55/);
+  assert.match(overview, /缓存命中 55/);
   assert.match(overview, /总缓存命中率28\.9%/);
   assert.match(overview, /可能重复计入/);
   assert.match(overview, /当前页 1 次请求/);

@@ -4166,21 +4166,121 @@ async function fillUsage(items: Summary[]) {
   usageLoad = undefined;
   renderChart();
 }
-let modelChartMetric: 'tokens' | 'amount' = 'tokens';
+let modelChartMetric: 'tokens' | 'amount' | 'count' = 'tokens';
+let modelChartSplit: 'provider' | 'modelAt' | 'model' = 'provider';
 // 首页默认只看最近 30 天：全量数据点太密，读不出近期趋势；需要时再手动切「所有」。
 let modelChartDays: 1 | 7 | 30 | undefined = 30;
 let selectedChartModel: string | undefined;
+let selectedChartDrillModel: string | undefined;
+
+const CHART_PALETTE = [
+  '#2f6f55',
+  '#2b6cb0',
+  '#c97a2b',
+  '#7b5ea7',
+  '#0f8b8d',
+  '#c0566b',
+  '#5b7282',
+] as const;
+const CHART_OTHER_COLOR = '#b5beb8';
+const CHART_TOP_LIMIT = CHART_PALETTE.length;
+
+const PROVIDER_NAMES: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  'openai-codex': 'OpenAI Codex',
+  google: 'Google',
+  'google-antigravity': 'Google Antigravity',
+  'google-gemini-cli': 'Google Gemini CLI',
+  'google-vertex': 'Google Vertex',
+  deepseek: 'DeepSeek',
+  zai: 'Z.AI',
+  xai: 'xAI',
+  moonshotai: 'Moonshot',
+  minimax: 'MiniMax',
+  mistral: 'Mistral',
+  xiaomi: 'Xiaomi',
+  qwen: 'Qwen',
+  openrouter: 'OpenRouter',
+};
+
+const FRONTEND_MODEL_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
+  [/^claude(?:[-_.]|$)/i, 'anthropic'],
+  [/^(?:gpt[-_.]|o[134](?:[-_.]|$)|codex(?:[-_.]|$)|chatgpt)/i, 'openai'],
+  [/^(?:gemini|gemma)(?:[-_.]|$)/i, 'google'],
+  [/^deepseek(?:[-_.]|$)/i, 'deepseek'],
+  [/^glm(?:[-_.]|$)/i, 'zai'],
+  [/^grok(?:[-_.]|$)/i, 'xai'],
+  [/^(?:kimi|moonshot)(?:[-_.]|$)/i, 'moonshotai'],
+  [/^minimax(?:[-_.]|$)/i, 'minimax'],
+  [/^(?:mistral|codestral|pixtral|ministral)(?:[-_.]|$)/i, 'mistral'],
+  [/^mimo(?:[-_.]|$)/i, 'xiaomi'],
+  [/^(?:qwen|qwq)(?:[-_.\d]|$)/i, 'qwen'],
+];
+
+function inferRowProvider(row: ModelUsage): string {
+  if (typeof row.provider === 'string' && row.provider.trim()) return row.provider.trim();
+  let model = row.model.trim();
+  if (model.toLowerCase().startsWith('magpie/') && model.slice(7).includes('/')) {
+    model = model.slice(7).trim();
+  }
+  if (model.toLowerCase().startsWith('group/')) return '未知供应商';
+  const slash = model.indexOf('/');
+  if (slash > 0) {
+    const prefix = model.slice(0, slash).trim();
+    if (prefix && prefix.toLowerCase() !== 'models') return prefix;
+  }
+  for (const [pattern, vendor] of FRONTEND_MODEL_PROVIDERS) {
+    if (pattern.test(model)) return vendor;
+  }
+  return '未知供应商';
+}
+
+function providerDisplayName(provider: string): string {
+  return PROVIDER_NAMES[provider.toLowerCase()] ?? provider;
+}
+
+/** Round Y-axis ceiling into 4 clean steps (borrowed from Magpie's ledAxis). */
+function chartAxisTop(max: number): number {
+  if (!(max > 0)) return 4;
+  const exponent = 10 ** Math.floor(Math.log10(max / 4));
+  for (const step of [1, 2, 2.5, 5, 10]) {
+    if (step * exponent * 4 >= max) return step * exponent * 4;
+  }
+  return 10 * exponent * 4;
+}
+
+/** Assign each top series a hash-stable color slot so ranks changing never swaps colors. */
+function assignSeriesColors(ids: readonly string[]): Map<string, string> {
+  const used: boolean[] = [];
+  const colors = new Map<string, string>();
+  for (const id of [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    let slot = 0;
+    for (const ch of id) slot = (slot * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
+    slot %= CHART_PALETTE.length;
+    while (used[slot]) slot = (slot + 1) % CHART_PALETTE.length;
+    used[slot] = true;
+    colors.set(id, CHART_PALETTE[slot] ?? CHART_PALETTE[0]);
+  }
+  return colors;
+}
+
 function focusChartButton(panel: HTMLElement, match: (button: HTMLButtonElement) => boolean) {
   Array.from(panel.querySelectorAll<HTMLButtonElement>('button')).find(match)?.focus();
 }
+
 function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   panel.replaceChildren();
   const header = node('div', undefined, 'model-chart-header');
-  header.append(node('h3', '模型用量'));
+  const leftControls = node('div', undefined, 'model-chart-left');
+  leftControls.append(node('h3', '用量分布'));
   const switcher = node('div', undefined, 'model-chart-switch');
+  switcher.setAttribute('role', 'group');
+  switcher.setAttribute('aria-label', '统计指标');
   for (const [metric, label] of [
     ['tokens', 'Token'],
     ['amount', '费用'],
+    ['count', '请求数'],
   ] as const) {
     const button = node('button', label);
     button.type = 'button';
@@ -4192,8 +4292,37 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     });
     switcher.append(button);
   }
+  leftControls.append(switcher);
+
   const controls = node('div', undefined, 'model-chart-controls');
+  const splitGroup = node('div', undefined, 'model-chart-split');
+  splitGroup.append(node('span', '拆分维度', 'model-chart-split-label'));
+  const splitSwitch = node('div', undefined, 'model-chart-switch');
+  splitSwitch.setAttribute('role', 'group');
+  splitSwitch.setAttribute('aria-label', '拆分维度');
+  for (const [split, label] of [
+    ['provider', '供应商'],
+    ['modelAt', '模型 · 供应商'],
+    ['model', '模型'],
+  ] as const) {
+    const button = node('button', label);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(modelChartSplit === split));
+    button.addEventListener('click', () => {
+      if (modelChartSplit !== split) {
+        modelChartSplit = split;
+        selectedChartModel = undefined;
+        selectedChartDrillModel = undefined;
+      }
+      modelUsageChart(panel);
+      focusChartButton(panel, (candidate) => candidate.textContent === label);
+    });
+    splitSwitch.append(button);
+  }
+  splitGroup.append(splitSwitch);
+
   const ranges = node('div', undefined, 'model-chart-switch');
+  ranges.setAttribute('role', 'group');
   ranges.setAttribute('aria-label', '时间范围（UTC）');
   for (const [days, label] of [
     [1, '1天'],
@@ -4211,15 +4340,27 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     });
     ranges.append(button);
   }
-  controls.append(ranges, switcher);
-  header.append(controls);
+  controls.append(splitGroup, ranges);
+  header.append(leftControls, controls);
   panel.append(header);
-  const groups = new Map<string, ModelUsage>();
+
+  type NormalizedRow = ModelUsage & { provider: string };
+  const rawGroups = new Map<string, NormalizedRow>();
   for (const item of homeCostTotals ?? []) {
     for (const row of item.modelUsage ?? []) {
-      const key = JSON.stringify([row.day, row.model]);
-      const value = groups.get(key) ?? {
+      const hasExplicitProvider = typeof row.provider === 'string' && row.provider.trim() !== '';
+      const provider = inferRowProvider(row);
+      const rawModel = row.model.trim();
+      const slash = !hasExplicitProvider ? rawModel.indexOf('/') : -1;
+      const model =
+        slash > 0 && rawModel.slice(0, slash).trim() === provider
+          ? rawModel.slice(slash + 1).trim() || rawModel
+          : row.model;
+      const key = JSON.stringify([row.day, provider, model]);
+      const value = rawGroups.get(key) ?? {
         ...row,
+        provider,
+        model,
         tokens: 0,
         tokenCount: 0,
         amount: 0,
@@ -4231,9 +4372,10 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       value.amount += row.amount;
       value.costCount += row.costCount;
       value.count += row.count;
-      groups.set(key, value);
+      rawGroups.set(key, value);
     }
   }
+
   const today = new Date().toISOString().slice(0, 10);
   const start =
     modelChartDays === undefined
@@ -4241,104 +4383,230 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       : new Date(Date.parse(`${today}T00:00:00Z`) - (modelChartDays - 1) * 86_400_000)
           .toISOString()
           .slice(0, 10);
-  // Hide model/day groups known to have consumed no tokens, while keeping unknown
-  // usage and any positive cost visible in the cost view.
-  const periodRows = [...groups.values()].filter(
+  const periodRaw = [...rawGroups.values()].filter(
     (row) => start === undefined || (row.day >= start && row.day <= today),
   );
-  const allRows = periodRows.filter(
+  // Hide zero-token groups in token/cost views while retaining unknown usage and count view.
+  const visibleRaw = periodRaw.filter(
     (row) =>
       row.tokens > 0 ||
       row.tokenCount < row.count ||
-      (modelChartMetric === 'amount' && row.amount > 0),
+      (modelChartMetric === 'amount' && row.amount > 0) ||
+      (modelChartMetric === 'count' && row.count > 0),
   );
-  if (!allRows.length) {
+
+  if (!visibleRaw.length) {
     panel.append(
       node(
         'p',
         homeCostError
-          ? '模型用量读取失败。'
+          ? '用量读取失败。'
           : homeCostTotals === null
-            ? '正在加载模型用量…'
-            : '暂无可按日期统计的模型用量。',
+            ? '正在加载用量分布…'
+            : '暂无可按日期统计的用量记录。',
         'muted',
       ),
     );
     if (selectedChartModel) {
-      const reset = node('button', '显示全部模型', 'model-chart-reset');
+      const reset = node('button', '显示全部', 'model-chart-reset');
       reset.type = 'button';
       reset.addEventListener('click', () => {
         selectedChartModel = undefined;
+        selectedChartDrillModel = undefined;
         modelUsageChart(panel);
       });
       panel.append(reset);
     }
     return panel;
   }
-  const rows = selectedChartModel
-    ? allRows.filter((row) => row.model === selectedChartModel)
-    : allRows;
-  const days = [...new Set(allRows.map((row) => row.day))].sort();
-  const models = [...new Set(allRows.map((row) => row.model))].sort();
-  const colors = [
-    '#537c65',
-    '#678c9a',
-    '#b4875e',
-    '#8d799d',
-    '#a7a568',
-    '#b66f68',
-    '#668b85',
-    '#a27d87',
-  ] as const;
-  // 模型数量不固定，颜色按顺序循环；索引越界时回到第一个色板颜色。
-  const modelColor = (model: string) => {
-    const index = models.indexOf(model);
-    return colors[index < 0 ? 0 : index % colors.length] ?? colors[0];
+
+  // Provider drilldown: clicking a provider in "provider" split inspects that provider's models.
+  const drillingProvider = modelChartSplit === 'provider' ? selectedChartModel : undefined;
+  const scopedPeriodRaw = drillingProvider
+    ? periodRaw.filter((row) => row.provider === drillingProvider)
+    : periodRaw;
+  const scopedVisibleRaw = drillingProvider
+    ? visibleRaw.filter((row) => row.provider === drillingProvider)
+    : visibleRaw;
+  const effectiveSplit: 'provider' | 'modelAt' | 'model' = drillingProvider
+    ? 'model'
+    : modelChartSplit;
+  const activeFilter = drillingProvider ? selectedChartDrillModel : selectedChartModel;
+
+  type SeriesBucket = {
+    id: string;
+    label: string;
+    at?: string;
+    tokens: number;
+    tokenCount: number;
+    amount: number;
+    costCount: number;
+    count: number;
+    models: Set<string>;
   };
-  const totals = days.map((day) =>
-    rows.filter((row) => row.day === day).reduce((sum, row) => sum + row[modelChartMetric], 0),
+  const seriesKey = (row: NormalizedRow) =>
+    effectiveSplit === 'provider'
+      ? row.provider
+      : effectiveSplit === 'modelAt'
+        ? `${row.provider}\0${row.model}`
+        : row.model;
+  const seriesDisplay = (row: NormalizedRow): { label: string; at?: string } =>
+    effectiveSplit === 'provider'
+      ? { label: providerDisplayName(row.provider) }
+      : effectiveSplit === 'modelAt'
+        ? { label: row.model, at: ` · ${providerDisplayName(row.provider)}` }
+        : { label: row.model };
+
+  const metricOf = (bucket: { tokens: number; amount: number; count: number }) =>
+    bucket[modelChartMetric];
+  const coveredOf = (bucket: { tokenCount: number; costCount: number; count: number }) =>
+    modelChartMetric === 'tokens'
+      ? bucket.tokenCount
+      : modelChartMetric === 'amount'
+        ? bucket.costCount
+        : bucket.count;
+
+  const byDaySeries = new Map<string, SeriesBucket>();
+  const seriesTotals = new Map<string, SeriesBucket>();
+  const coverageBySeries = new Map<string, { covered: number; count: number }>();
+
+  for (const row of scopedPeriodRaw) {
+    const id = seriesKey(row);
+    const cov = coverageBySeries.get(id) ?? { covered: 0, count: 0 };
+    cov.covered += coveredOf(row);
+    cov.count += row.count;
+    coverageBySeries.set(id, cov);
+  }
+
+  for (const row of scopedVisibleRaw) {
+    const id = seriesKey(row);
+    const { label, at } = seriesDisplay(row);
+    const dayKey = JSON.stringify([row.day, id]);
+    const dayBucket = byDaySeries.get(dayKey) ?? {
+      id,
+      label,
+      ...(at ? { at } : {}),
+      tokens: 0,
+      tokenCount: 0,
+      amount: 0,
+      costCount: 0,
+      count: 0,
+      models: new Set<string>(),
+    };
+    dayBucket.tokens += row.tokens;
+    dayBucket.tokenCount += row.tokenCount;
+    dayBucket.amount += row.amount;
+    dayBucket.costCount += row.costCount;
+    dayBucket.count += row.count;
+    dayBucket.models.add(row.model);
+    byDaySeries.set(dayKey, dayBucket);
+
+    const totalBucket = seriesTotals.get(id) ?? {
+      id,
+      label,
+      ...(at ? { at } : {}),
+      tokens: 0,
+      tokenCount: 0,
+      amount: 0,
+      costCount: 0,
+      count: 0,
+      models: new Set<string>(),
+    };
+    totalBucket.tokens += row.tokens;
+    totalBucket.tokenCount += row.tokenCount;
+    totalBucket.amount += row.amount;
+    totalBucket.costCount += row.costCount;
+    totalBucket.count += row.count;
+    totalBucket.models.add(row.model);
+    seriesTotals.set(id, totalBucket);
+  }
+
+  const rankedAll = [...seriesTotals.values()].sort(
+    (a, b) =>
+      metricOf(b) - metricOf(a) ||
+      b.tokens - a.tokens ||
+      b.count - a.count ||
+      a.label.localeCompare(b.label),
   );
-  const max = Math.max(...totals, 0);
-  const format = (value: number) =>
+  const topSeries = rankedAll.slice(0, CHART_TOP_LIMIT);
+  const restSeries = rankedAll.slice(CHART_TOP_LIMIT);
+  const topIds = new Set(topSeries.map((entry) => entry.id));
+  const colorMap = assignSeriesColors(topSeries.map((entry) => entry.id));
+  const seriesColor = (id: string) =>
+    id === '__other__' ? CHART_OTHER_COLOR : (colorMap.get(id) ?? CHART_OTHER_COLOR);
+
+  const days = [...new Set(visibleRaw.map((row) => row.day))].sort();
+  const plottedRows = activeFilter
+    ? scopedVisibleRaw.filter((row) => seriesKey(row) === activeFilter)
+    : scopedVisibleRaw;
+
+  const dayTotals = days.map((day) =>
+    plottedRows.filter((row) => row.day === day).reduce((sum, row) => sum + metricOf(row), 0),
+  );
+  const max = Math.max(...dayTotals, 0);
+  const axisTop = max > 0 ? chartAxisTop(max) : 0;
+
+  const formatMetric = (value: number) =>
     modelChartMetric === 'tokens'
       ? formatTokens(value)
-      : value > 0 && value < 0.0001
-        ? '<$0.0001'
-        : `$${value.toFixed(4)}`;
+      : modelChartMetric === 'amount'
+        ? value > 0 && value < 0.0001
+          ? '<$0.0001'
+          : `$${value.toFixed(4)}`
+        : `${value.toLocaleString('en-US')} 次`;
+  const formatAxis = (value: number) =>
+    modelChartMetric === 'tokens'
+      ? formatTokens(Math.round(value))
+      : modelChartMetric === 'amount'
+        ? value >= 10
+          ? `$${value.toFixed(0)}`
+          : `$${value.toFixed(2)}`
+        : Math.round(value).toLocaleString('en-US');
+  const formatCompactCost = (amount: number) =>
+    amount > 0 && amount < 0.0001 ? '<$0.0001' : `$${amount.toFixed(4)}`;
+
   const panelWidth = el('home-overview').clientWidth - 32;
   const plotWidth =
-    typeof window !== 'undefined' && window.innerWidth > 900 ? panelWidth - 320 : panelWidth;
-  const width = Math.max(640, days.length * 36 + 60, plotWidth);
-  const slot = (width - 60) / days.length;
-  const barWidth = Math.min(32, slot * 0.7);
+    typeof window !== 'undefined' && window.innerWidth > 900 ? panelWidth - 332 : panelWidth;
+  const width = Math.max(600, days.length * 36 + 64, plotWidth);
+  const slot = (width - 64) / days.length;
+  const barWidth = Math.max(4, Math.min(30, slot * 0.68));
   const chart = svg('svg');
   chart.setAttribute('viewBox', `0 0 ${width} 240`);
   chart.setAttribute('role', 'group');
   chart.setAttribute(
     'aria-label',
-    `按 UTC 日期与模型统计${modelChartMetric === 'tokens' ? ' token' : '估算费用'}`,
+    `按 UTC 日期与${effectiveSplit === 'provider' ? '供应商' : effectiveSplit === 'modelAt' ? '模型 · 供应商' : '模型'}统计${modelChartMetric === 'tokens' ? ' token' : modelChartMetric === 'amount' ? '估算费用' : '请求数'}`,
   );
   chart.style.width = `${width}px`;
+
   for (let i = 0; i <= 4; i++) {
     const y = 190 - i * 40;
     const line = svg('line');
-    line.setAttribute('x1', '52');
+    line.setAttribute('x1', '56');
     line.setAttribute('x2', String(width - 8));
     line.setAttribute('y1', String(y));
     line.setAttribute('y2', String(y));
     line.setAttribute('class', 'chart-grid');
     chart.append(line);
     const label = svg('text');
-    label.setAttribute('x', '46');
+    label.setAttribute('x', '50');
     label.setAttribute('y', String(y + 4));
     label.setAttribute('text-anchor', 'end');
     label.setAttribute('class', 'chart-axis-label');
-    label.textContent =
-      modelChartMetric === 'tokens'
-        ? formatTokens(Math.round((max * i) / 4))
-        : `$${((max * i) / 4).toFixed(2)}`;
+    label.textContent = formatAxis((axisTop * i) / 4);
     chart.append(label);
   }
+
+  const hotColumn = svg('rect');
+  hotColumn.setAttribute('class', 'model-chart-hot');
+  hotColumn.setAttribute('y', '26');
+  hotColumn.setAttribute('height', '164');
+  hotColumn.setAttribute('width', String(slot));
+  hotColumn.setAttribute('rx', '4');
+  hotColumn.style.display = 'none';
+  chart.append(hotColumn);
+
   const tooltip = node('div', undefined, 'model-chart-tooltip');
   tooltip.hidden = true;
   tooltip.setAttribute('role', 'tooltip');
@@ -4346,57 +4614,146 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
   tooltip.addEventListener('mouseenter', () => clearTimeout(tooltipTimer));
   tooltip.addEventListener('mouseleave', () => {
     tooltip.hidden = true;
+    hotColumn.style.display = 'none';
   });
   panel.append(tooltip);
+
+  const barSegments: Array<{ element: SVGElement; seriesId: string }> = [];
+  const emphasize = (seriesId: string | null) => {
+    for (const seg of barSegments) {
+      seg.element.style.opacity = seriesId !== null && seg.seriesId !== seriesId ? '0.22' : '';
+    }
+  };
+
+  const stackOrder = activeFilter
+    ? topIds.has(activeFilter)
+      ? [activeFilter]
+      : [activeFilter]
+    : [...topSeries.map((entry) => entry.id), ...(restSeries.length ? ['__other__'] : [])];
+
+  const tickEvery = Math.max(
+    1,
+    Math.ceil(days.length / Math.max(2, Math.floor((width - 64) / 56))),
+  );
+
   days.forEach((day, index) => {
     let y = 190;
-    for (const model of models) {
-      if (selectedChartModel && model !== selectedChartModel) continue;
-      const row = groups.get(JSON.stringify([day, model]));
-      if (!row?.[modelChartMetric] || !max) continue;
-      const height = (row[modelChartMetric] / max) * 160;
+    const drawSegment = (
+      id: string,
+      titleName: string,
+      value: number,
+      covered: number,
+      count: number,
+    ) => {
+      if (!(value > 0) || !(axisTop > 0)) return;
+      const height = Math.max(1, (value / axisTop) * 160);
       y -= height;
       const bar = svg('rect');
-      bar.setAttribute('x', String(52 + slot * (index + 0.5) - barWidth / 2));
+      bar.setAttribute('class', 'model-chart-bar');
+      bar.setAttribute('x', String(56 + slot * (index + 0.5) - barWidth / 2));
       bar.setAttribute('y', String(y));
       bar.setAttribute('width', String(barWidth));
       bar.setAttribute('height', String(height));
-      bar.setAttribute('fill', modelColor(model));
+      bar.setAttribute('rx', '1.5');
+      bar.setAttribute('fill', seriesColor(id));
       const title = svg('title');
-      const count = modelChartMetric === 'tokens' ? row.tokenCount : row.costCount;
-      title.textContent = `${day} UTC · ${model} · ${format(row[modelChartMetric])} · ${count}/${row.count} 条有数据`;
+      title.textContent = `${day} UTC · ${titleName} · ${formatMetric(value)} · ${covered}/${count} 条有数据`;
       bar.append(title);
       chart.append(bar);
+      barSegments.push({ element: bar, seriesId: id });
+    };
+
+    for (const id of stackOrder) {
+      if (id === '__other__') {
+        let otherValue = 0,
+          otherCovered = 0,
+          otherCount = 0;
+        for (const entry of restSeries) {
+          const cell = byDaySeries.get(JSON.stringify([day, entry.id]));
+          if (!cell) continue;
+          otherValue += metricOf(cell);
+          otherCovered += coveredOf(cell);
+          otherCount += cell.count;
+        }
+        drawSegment(
+          '__other__',
+          `其他 (${restSeries.length})`,
+          otherValue,
+          otherCovered,
+          otherCount,
+        );
+      } else {
+        const cell = byDaySeries.get(JSON.stringify([day, id]));
+        if (!cell) continue;
+        drawSegment(
+          id,
+          `${cell.label}${cell.at ?? ''}`,
+          metricOf(cell),
+          coveredOf(cell),
+          cell.count,
+        );
+      }
     }
+
     const hit = svg('rect');
     hit.setAttribute('class', 'model-chart-hit');
-    hit.setAttribute('x', String(52 + slot * index));
+    hit.setAttribute('x', String(56 + slot * index));
     hit.setAttribute('y', '26');
     hit.setAttribute('width', String(slot));
     hit.setAttribute('height', '164');
     hit.setAttribute('tabindex', '0');
-    hit.setAttribute('aria-label', `${day} UTC 模型用量明细`);
+    hit.setAttribute('aria-label', `${day} UTC 用量明细`);
     const show = () => {
       clearTimeout(tooltipTimer);
-      const daily = rows
-        .filter((row) => row.day === day)
-        .sort(
-          (a, b) => b[modelChartMetric] - a[modelChartMetric] || a.model.localeCompare(b.model),
-        );
-      // Zero-usage groups are hidden from the plot, but still count toward coverage.
-      const coverageRows = periodRows.filter(
-        (row) => row.day === day && (!selectedChartModel || row.model === selectedChartModel),
+      hotColumn.setAttribute('x', String(56 + slot * index));
+      hotColumn.style.display = '';
+      const dailyEntries: Array<{
+        id: string;
+        label: string;
+        at?: string;
+        value: number;
+        valid: number;
+      }> = [];
+      let otherVal = 0,
+        otherValid = 0;
+      for (const entry of rankedAll) {
+        if (activeFilter && entry.id !== activeFilter) continue;
+        const cell = byDaySeries.get(JSON.stringify([day, entry.id]));
+        if (!cell) continue;
+        if (!activeFilter && !topIds.has(entry.id)) {
+          otherVal += metricOf(cell);
+          otherValid += coveredOf(cell);
+        } else {
+          dailyEntries.push({
+            id: entry.id,
+            label: cell.label,
+            ...(cell.at ? { at: cell.at } : {}),
+            value: metricOf(cell),
+            valid: coveredOf(cell),
+          });
+        }
+      }
+      if (!activeFilter && restSeries.length && (otherVal > 0 || otherValid > 0)) {
+        dailyEntries.push({
+          id: '__other__',
+          label: `其他 (${restSeries.length})`,
+          value: otherVal,
+          valid: otherValid,
+        });
+      }
+      dailyEntries.sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
+
+      const coverageRows = scopedPeriodRaw.filter(
+        (row) => row.day === day && (!activeFilter || seriesKey(row) === activeFilter),
       );
       const count = coverageRows.reduce((sum, row) => sum + row.count, 0);
-      const covered = coverageRows.reduce(
-        (sum, row) => sum + (modelChartMetric === 'tokens' ? row.tokenCount : row.costCount),
-        0,
-      );
-      const total = daily.reduce((sum, row) => sum + row[modelChartMetric], 0);
+      const covered = coverageRows.reduce((sum, row) => sum + coveredOf(row), 0);
+      const total = dailyEntries.reduce((sum, entry) => sum + entry.value, 0);
+
       const heading = node('div', undefined, 'model-tooltip-heading');
       heading.append(
         node('strong', `${day} UTC`),
-        node('strong', covered ? format(total) : '未知'),
+        node('strong', covered ? formatMetric(total) : '未知'),
       );
       tooltip.replaceChildren(
         heading,
@@ -4406,16 +4763,15 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
           'model-tooltip-count',
         ),
       );
-      if (!daily.length) {
-        tooltip.append(node('p', '该模型当日没有记录。', 'model-tooltip-count'));
+      if (!dailyEntries.length) {
+        tooltip.append(node('p', '当日没有匹配记录。', 'model-tooltip-count'));
       }
-      for (const row of daily) {
+      for (const entry of dailyEntries) {
         const item = node('div', undefined, 'model-tooltip-row');
         const swatch = node('span', undefined, 'model-chart-swatch');
-        swatch.style.backgroundColor = modelColor(row.model);
-        const name = node('span', row.model, 'model-tooltip-name');
-        const valid = modelChartMetric === 'tokens' ? row.tokenCount : row.costCount;
-        item.append(swatch, name, node('strong', valid ? format(row[modelChartMetric]) : '未知'));
+        swatch.style.backgroundColor = seriesColor(entry.id);
+        const name = node('span', `${entry.label}${entry.at ?? ''}`, 'model-tooltip-name');
+        item.append(swatch, name, node('strong', entry.valid ? formatMetric(entry.value) : '未知'));
         tooltip.append(item);
       }
       tooltip.hidden = false;
@@ -4429,92 +4785,202 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     hit.addEventListener('mouseleave', () => {
       tooltipTimer = setTimeout(() => {
         tooltip.hidden = true;
+        hotColumn.style.display = 'none';
       }, 200);
     });
     hit.addEventListener('blur', () => {
       tooltip.hidden = true;
+      hotColumn.style.display = 'none';
     });
     chart.append(hit);
-    const label = svg('text');
-    label.setAttribute('x', String(52 + slot * (index + 0.5)));
-    label.setAttribute('y', '210');
-    label.setAttribute('text-anchor', 'middle');
-    label.setAttribute('class', 'chart-axis-label');
-    label.textContent = day.slice(5);
-    chart.append(label);
+
+    if (index % tickEvery === 0 || index === days.length - 1) {
+      const label = svg('text');
+      label.setAttribute('x', String(56 + slot * (index + 0.5)));
+      label.setAttribute('y', '210');
+      label.setAttribute('text-anchor', 'middle');
+      label.setAttribute('class', 'chart-axis-label');
+      label.textContent = day.slice(5);
+      chart.append(label);
+    }
   });
+
   const scroller = node('div', undefined, 'model-chart-scroll');
   scroller.append(chart);
+
   const legend = node('div', undefined, 'model-chart-legend');
   const legendHeading = node('div', undefined, 'model-chart-legend-heading');
-  legendHeading.append(node('h4', '模型统计'));
-  if (selectedChartModel) {
-    const reset = node('button', '显示全部模型', 'model-chart-reset');
+  const headingTitle = drillingProvider
+    ? `${providerDisplayName(drillingProvider)} · 模型分布`
+    : effectiveSplit === 'provider'
+      ? '供应商排行'
+      : effectiveSplit === 'modelAt'
+        ? '模型 · 供应商排行'
+        : '模型排行';
+  legendHeading.append(node('h4', headingTitle));
+  if (selectedChartModel || selectedChartDrillModel) {
+    const resetLabel =
+      drillingProvider && selectedChartDrillModel
+        ? '显示全部模型'
+        : drillingProvider
+          ? '← 全部供应商'
+          : effectiveSplit === 'model'
+            ? '显示全部模型'
+            : '显示全部';
+    const reset = node('button', resetLabel, 'model-chart-reset');
     reset.type = 'button';
     reset.addEventListener('click', () => {
-      selectedChartModel = undefined;
+      if (drillingProvider && selectedChartDrillModel) {
+        selectedChartDrillModel = undefined;
+      } else {
+        selectedChartModel = undefined;
+        selectedChartDrillModel = undefined;
+      }
       modelUsageChart(panel);
       focusChartButton(panel, (candidate) => candidate.dataset.chartModel !== undefined);
     });
     legendHeading.append(reset);
   }
   legend.append(legendHeading);
-  const modelTotals = models
-    .map((model) => {
-      const records = periodRows.filter((row) => row.model === model);
-      return {
-        model,
-        value: records.reduce((sum, row) => sum + row[modelChartMetric], 0),
-        covered: records.reduce(
-          (sum, row) => sum + (modelChartMetric === 'tokens' ? row.tokenCount : row.costCount),
-          0,
-        ),
-        count: records.reduce((sum, row) => sum + row.count, 0),
-      };
-    })
-    .sort((a, b) => b.value - a.value || a.model.localeCompare(b.model));
-  const grandTotal = modelTotals.reduce((sum, item) => sum + item.value, 0);
-  for (const { model, value, covered, count } of modelTotals) {
-    if (selectedChartModel && model !== selectedChartModel) continue;
-    const item = node('button', undefined, 'model-chart-legend-item');
+
+  const grandTotal = rankedAll.reduce((sum, entry) => sum + metricOf(entry), 0);
+  const leaderValue = Math.max(1, rankedAll[0] ? metricOf(rankedAll[0]) : 0);
+
+  const renderLegendRow = (
+    entry: SeriesBucket,
+    color: string,
+    covered: number,
+    totalCount: number,
+    interactive: boolean,
+  ) => {
+    const value = metricOf(entry);
+    const item = node(
+      'button',
+      undefined,
+      `model-chart-legend-item${interactive ? '' : ' is-plain'}`,
+    );
     item.type = 'button';
-    item.dataset.chartModel = model;
-    item.setAttribute('aria-pressed', String(selectedChartModel === model));
-    item.addEventListener('click', () => {
-      selectedChartModel = model;
-      modelUsageChart(panel);
-      focusChartButton(panel, (candidate) => candidate.dataset.chartModel === model);
-    });
-    const label = node('div', undefined, 'model-chart-legend-label');
+    item.dataset.chartModel = entry.id;
+    const pressed = activeFilter === entry.id;
+    item.setAttribute('aria-pressed', String(pressed));
+    if (interactive) {
+      item.addEventListener('click', () => {
+        if (drillingProvider) {
+          selectedChartDrillModel = selectedChartDrillModel === entry.id ? undefined : entry.id;
+        } else {
+          selectedChartModel = selectedChartModel === entry.id ? undefined : entry.id;
+          selectedChartDrillModel = undefined;
+        }
+        modelUsageChart(panel);
+        focusChartButton(
+          panel,
+          (candidate) =>
+            candidate.dataset.chartModel === entry.id || candidate.dataset.chartModel !== undefined,
+        );
+      });
+    } else {
+      item.disabled = true;
+    }
+    item.addEventListener('mouseenter', () => emphasize(entry.id));
+    item.addEventListener('focus', () => emphasize(entry.id));
+    item.addEventListener('mouseleave', () => emphasize(null));
+    item.addEventListener('blur', () => emphasize(null));
+
+    const labelRow = node('div', undefined, 'model-chart-legend-label');
     const swatch = node('span', undefined, 'model-chart-swatch');
-    swatch.style.backgroundColor = modelColor(model);
-    const name = node('span', model, 'model-chart-model');
-    name.title = model;
-    const valueLabel = node('strong', covered ? format(value) : '未知', 'model-chart-model-value');
-    label.append(swatch, name, valueLabel);
+    swatch.style.backgroundColor = color;
+    const nameWrap = node('span', undefined, 'model-chart-model');
+    nameWrap.title = `${entry.label}${entry.at ?? ''}`;
+    nameWrap.append(node('span', entry.label, 'model-chart-name-main'));
+    if (entry.at) nameWrap.append(node('span', entry.at, 'model-chart-at'));
+    const valueLabel = node(
+      'strong',
+      covered ? formatMetric(value) : '未知',
+      'model-chart-model-value',
+    );
+    labelRow.append(swatch, nameWrap, valueLabel);
+
     const track = node('div', undefined, 'model-chart-track');
     const fill = node('span', undefined, 'model-chart-track-fill');
-    fill.style.backgroundColor = modelColor(model);
-    fill.style.width = `${grandTotal > 0 ? (value / grandTotal) * 100 : 0}%`;
+    fill.style.backgroundColor = color;
+    fill.style.width = `${value > 0 ? Math.max(1.5, (value / leaderValue) * 100) : 0}%`;
     track.append(fill);
-    const details = node(
-      'small',
-      `${covered ? `${grandTotal > 0 ? ((value / grandTotal) * 100).toFixed(1) : '0.0'}%` : '占比未知'} · ${covered}/${count} 条有数据`,
-      'model-chart-model-detail',
-    );
-    item.append(label, track, details);
+
+    const sharePct =
+      covered && grandTotal > 0 ? `${((value / grandTotal) * 100).toFixed(1)}%` : '占比未知';
+    const metaParts: string[] = [];
+    if (effectiveSplit === 'provider' && entry.models.size > 0) {
+      metaParts.push(`${entry.models.size} 个模型`);
+    }
+    if (modelChartMetric !== 'count') {
+      metaParts.push(`${totalCount.toLocaleString('en-US')} 次请求`);
+    }
+    if (modelChartMetric !== 'tokens' && entry.tokenCount > 0) {
+      metaParts.push(`${formatTokens(entry.tokens)} token`);
+    }
+    if (modelChartMetric !== 'amount' && entry.costCount > 0) {
+      metaParts.push(formatCompactCost(entry.amount));
+    }
+    metaParts.push(sharePct);
+    if (covered < totalCount) {
+      metaParts.push(`${covered}/${totalCount} 条有数据`);
+    }
+    const details = node('small', metaParts.join(' · '), 'model-chart-model-detail');
+    item.append(labelRow, track, details);
     legend.append(item);
+  };
+
+  for (const entry of topSeries) {
+    if (activeFilter && entry.id !== activeFilter) continue;
+    const cov = coverageBySeries.get(entry.id) ?? {
+      covered: coveredOf(entry),
+      count: entry.count,
+    };
+    renderLegendRow(entry, seriesColor(entry.id), cov.covered, cov.count, true);
   }
+  if (!activeFilter && restSeries.length) {
+    const restCombined: SeriesBucket = {
+      id: '__other__',
+      label: `其他 (${restSeries.length})`,
+      tokens: 0,
+      tokenCount: 0,
+      amount: 0,
+      costCount: 0,
+      count: 0,
+      models: new Set<string>(),
+    };
+    let restCovered = 0,
+      restTotalCount = 0;
+    for (const entry of restSeries) {
+      restCombined.tokens += entry.tokens;
+      restCombined.tokenCount += entry.tokenCount;
+      restCombined.amount += entry.amount;
+      restCombined.costCount += entry.costCount;
+      restCombined.count += entry.count;
+      for (const m of entry.models) restCombined.models.add(m);
+      const cov = coverageBySeries.get(entry.id);
+      restCovered += cov?.covered ?? coveredOf(entry);
+      restTotalCount += cov?.count ?? entry.count;
+    }
+    renderLegendRow(restCombined, CHART_OTHER_COLOR, restCovered, restTotalCount, false);
+  } else if (activeFilter && !topIds.has(activeFilter)) {
+    const chosen = restSeries.find((entry) => entry.id === activeFilter);
+    if (chosen) {
+      const cov = coverageBySeries.get(chosen.id) ?? {
+        covered: coveredOf(chosen),
+        count: chosen.count,
+      };
+      renderLegendRow(chosen, seriesColor(chosen.id), cov.covered, cov.count, true);
+    }
+  }
+
   const layout = node('div', undefined, 'model-chart-layout');
   layout.append(scroller, legend);
-  panel.append(
-    layout,
-    node(
-      'p',
-      '按 UTC 日期统计；仅显示有记录的日期。费用为估算值，缺少用量或价格的记录不计入对应总额。',
-      'muted overview-hint',
-    ),
-  );
+  const chartHint =
+    effectiveSplit === 'provider'
+      ? '点击任意供应商可下钻查看其模型分布；按 UTC 日期统计，费用为估算值。'
+      : '点击任意排行项可单独筛选；按 UTC 日期统计，费用为估算值。';
+  panel.append(layout, node('p', chartHint, 'muted overview-hint'));
   return panel;
 }
 function renderOverview(
@@ -4525,47 +4991,171 @@ function renderOverview(
   capturedCount = items.length,
 ) {
   const section = el(home ? 'home-overview' : 'session-overview');
-  section.replaceChildren(node('h2', home ? '所有会话总览' : '会话总览'));
-  if (home && homeOverviewGeneratedAt)
-    section.append(
-      node(
-        'p',
+  const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+  if (home) {
+    const head = node('div', undefined, 'overview-head');
+    head.append(node('h2', '所有会话总览'));
+    const statusParts: string[] = [];
+    if (homeOverviewGeneratedAt) {
+      statusParts.push(
         `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString()}${homeCostStale ? ' · 待更新' : ''}`,
-        'muted overview-hint',
-      ),
-    );
-  if (home && homeCostStale && homeCostTotals !== null)
-    section.append(
-      node(
-        'p',
+      );
+    }
+    if (homeCostStale && homeCostTotals !== null) {
+      statusParts.push(
         homeCostError
           ? '显示上次汇总；更新失败，将继续重试。'
           : '显示上次汇总，待更新，将在后台重算。',
-        'muted overview-hint',
+      );
+    }
+    if (statusParts.length) {
+      head.append(node('p', statusParts.join(' · '), 'muted overview-head-meta'));
+    }
+    section.replaceChildren(head);
+
+    const totalsList = homeCostTotals ?? [];
+    const totalsUnavailable = homeCostTotals === null;
+    const unavailableLabel = homeCostError ? '汇总读取失败' : '正在加载汇总…';
+    const recordCount = sum(totalsList.map((item) => item.count));
+    const cloneMetric = (
+      valueKey: 'inputTokens' | 'outputTokens' | 'totalTokens' | 'cachedTokens',
+      countKey: 'inputCount' | 'outputCount' | 'totalCount' | 'cachedCount',
+    ) => {
+      const count = sum(totalsList.map((item) => item[countKey] ?? 0));
+      return {
+        count,
+        value: count ? formatTokens(sum(totalsList.map((item) => item[valueKey] ?? 0))) : '未知',
+      };
+    };
+    const cloneInput = cloneMetric('inputTokens', 'inputCount');
+    const cloneOutput = cloneMetric('outputTokens', 'outputCount');
+    const cloneTotal = cloneMetric('totalTokens', 'totalCount');
+    const cloneCached = cloneMetric('cachedTokens', 'cachedCount');
+    const pairedInput = sum(totalsList.map((item) => item.pairedInputTokens ?? 0));
+    const cachedTokens = sum(totalsList.map((item) => item.cachedTokens ?? 0));
+    const hitRate = pairedInput > 0 ? cachedTokens / pairedInput : null;
+    const totalCost = sum(totalsList.map((item) => item.amount));
+    const coveredCost = sum(totalsList.map((item) => item.covered));
+    const providers = new Set<string>();
+    for (const item of totalsList) {
+      for (const row of item.modelUsage ?? []) {
+        if (row.count > 0) providers.add(inferRowProvider(row));
+      }
+    }
+
+    const strip = node('div', undefined, 'overview-strip');
+
+    // Cell 1: Total tokens + input/output breakdown
+    const tokenCell = node('div', undefined, 'overview-cell');
+    const tokenSub = node('div', undefined, 'overview-sub');
+    tokenSub.append(
+      node('span', `输入 token${totalsUnavailable ? '未知' : cloneInput.value}`),
+      node('span', ' · ', 'overview-sep'),
+      node('span', `输出 token${totalsUnavailable ? '未知' : cloneOutput.value}`),
+    );
+    tokenCell.append(
+      node('span', '总 token', 'overview-label'),
+      node('strong', totalsUnavailable ? '未知' : cloneTotal.value, 'overview-value'),
+      tokenSub,
+      node(
+        'small',
+        totalsUnavailable ? unavailableLabel : `${cloneTotal.count}/${recordCount} 条记录有数据`,
+        'overview-coverage',
       ),
     );
-  const grid = node('div', undefined, 'overview-grid');
-  const cloneTotals = home ? (homeCostTotals ?? []) : null;
-  const totalsUnavailable = home && homeCostTotals === null;
-  const unavailableLabel = homeCostError ? '汇总读取失败' : '正在加载汇总…';
-  const metric = (label: string, value: string, count: number) => {
-    const card = node('div', undefined, 'overview-metric');
-    card.append(
-      node('span', label, 'overview-label'),
-      node('strong', totalsUnavailable ? '未知' : value, 'overview-value'),
+    strip.append(tokenCell);
+
+    // Cell 2: Cache hit rate + meter bar + cached tokens
+    const cacheCell = node('div', undefined, 'overview-cell');
+    const hitText =
+      totalsUnavailable || hitRate === null ? '未知' : `${(hitRate * 100).toFixed(1)}%`;
+    const meter = node('div', undefined, 'overview-meter');
+    const meterFill = node('span', undefined, 'overview-meter-fill');
+    if (meterFill.style) {
+      meterFill.style.width =
+        totalsUnavailable || hitRate === null
+          ? '0%'
+          : `${Math.min(100, hitRate * 100).toFixed(1)}%`;
+    }
+    meter.append(meterFill);
+    cacheCell.append(
+      node('span', '总缓存命中率', 'overview-label'),
+      node('strong', hitText, 'overview-value'),
+      meter,
       node(
         'small',
         totalsUnavailable
           ? unavailableLabel
-          : cloneTotals
-            ? `${count}/${cloneTotals.reduce((total, item) => total + item.count, 0)} 条记录有数据`
-            : `${count}/${items.length} 条记录有数据`,
+          : `缓存命中 ${cloneCached.value} · ${cloneCached.count}/${recordCount} 条有数据`,
         'overview-coverage',
       ),
     );
+    strip.append(cacheCell);
+
+    // Cell 3: Estimated cost
+    const costCell = node('div', undefined, 'overview-cell');
+    const costText = totalsUnavailable
+      ? '未知'
+      : coveredCost
+        ? totalCost > 0 && totalCost < 0.0001
+          ? '<$0.0001'
+          : `$${totalCost.toFixed(4)}`
+        : '未知';
+    costCell.append(
+      node('span', '估算费用（美元）', 'overview-label'),
+      node('strong', costText, 'overview-value is-cost'),
+      node(
+        'small',
+        totalsUnavailable ? unavailableLabel : `${coveredCost}/${recordCount} 条记录有费用`,
+        'overview-coverage',
+      ),
+    );
+    strip.append(costCell);
+
+    // Cell 4: Providers & request count
+    const providerCell = node('div', undefined, 'overview-cell');
+    const providerHeadline = totalsUnavailable
+      ? '未知'
+      : providers.size > 0
+        ? `${providers.size} 个供应商`
+        : `${recordCount.toLocaleString('en-US')} 条记录`;
+    providerCell.append(
+      node('span', '供应商与记录', 'overview-label'),
+      node('strong', providerHeadline, 'overview-value'),
+      node(
+        'small',
+        totalsUnavailable
+          ? unavailableLabel
+          : `${recordCount.toLocaleString('en-US')} 条累计记录 · 当前页 ${capturedCount} 次请求`,
+        'overview-coverage',
+      ),
+    );
+    strip.append(providerCell);
+
+    const histories = piSources.filter((source) => !source.hidden);
+    const note = node(
+      'p',
+      `当前页 ${capturedCount} 次请求；总量为各次请求累计，按官方价格快照估算（非实际账单）。${histories.length ? '已合并 pi 历史上报用量，无法确认的重复记录可能重复计入。' : ''}${!homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
+      'muted overview-hint',
+    );
+    note.title =
+      '历史上下文会重复计入；缓存命中率按有完整缓存数据的输入 token 加权；缺少价格、时段或用量的记录未计入对应总额。';
+
+    section.append(strip, modelUsageChart(), note);
+    return;
+  }
+
+  section.replaceChildren(node('h2', '会话总览'));
+  const grid = node('div', undefined, 'overview-grid');
+  const metric = (label: string, value: string, count: number) => {
+    const card = node('div', undefined, 'overview-metric');
+    card.append(
+      node('span', label, 'overview-label'),
+      node('strong', value, 'overview-value'),
+      node('small', `${count}/${items.length} 条记录有数据`, 'overview-coverage'),
+    );
     grid.append(card);
   };
-  const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   const format = (values: number[]) => (values.length ? formatTokens(sum(values)) : '未知');
   const input = stats.flatMap((stat) => (stat.input === undefined ? [] : [stat.input]));
   const output = stats.flatMap((stat) => (stat.output === undefined ? [] : [stat.output]));
@@ -4578,7 +5168,7 @@ function renderOverview(
   const cached = paired.map((stat) => stat.cached ?? 0);
   const pairedInput = sum(paired.map((stat) => stat.input ?? 0));
   const selectedSource = currentPiSource();
-  if (!home && selectedSource?.parentPath) {
+  if (selectedSource?.parentPath) {
     const inherited = tokenCount(selectedSource.inheritedTokens);
     const total = tokenCount(selectedSource.totalTokens);
     const complete =
@@ -4603,70 +5193,25 @@ function renderOverview(
       );
     }
   }
-  const histories = home
-    ? piSources.filter((source) => !source.hidden)
-    : selectedSource && !selectedSource.hidden
-      ? [selectedSource]
-      : [];
-  const cloneMetric = (
-    valueKey: 'inputTokens' | 'outputTokens' | 'totalTokens' | 'cachedTokens',
-    countKey: 'inputCount' | 'outputCount' | 'totalCount' | 'cachedCount',
-  ) => {
-    const count = sum((cloneTotals ?? []).map((item) => item[countKey] ?? 0));
-    return {
-      count,
-      value: count
-        ? formatTokens(sum((cloneTotals ?? []).map((item) => item[valueKey] ?? 0)))
-        : '未知',
-    };
-  };
-  const cloneInput = cloneMetric('inputTokens', 'inputCount');
-  const cloneOutput = cloneMetric('outputTokens', 'outputCount');
-  const cloneTotal = cloneMetric('totalTokens', 'totalCount');
-  const cloneCached = cloneMetric('cachedTokens', 'cachedCount');
-  metric(
-    '输入 token',
-    cloneTotals ? cloneInput.value : format(input),
-    cloneTotals ? cloneInput.count : input.length,
-  );
-  metric(
-    '输出 token',
-    cloneTotals ? cloneOutput.value : format(output),
-    cloneTotals ? cloneOutput.count : output.length,
-  );
-  metric(
-    '总 token',
-    cloneTotals ? cloneTotal.value : format(totals),
-    cloneTotals ? cloneTotal.count : totals.length,
-  );
-  const allCached = cached;
-  const allPairedInput = pairedInput;
-  const displayedPairedInput = cloneTotals
-    ? sum(cloneTotals.map((item) => item.pairedInputTokens ?? 0))
-    : allPairedInput;
-  const displayedCached = cloneTotals
-    ? sum(cloneTotals.map((item) => item.cachedTokens ?? 0))
-    : sum(allCached);
-  metric(
-    '缓存命中 token',
-    cloneTotals ? cloneCached.value : format(allCached),
-    cloneTotals ? cloneCached.count : cached.length,
-  );
+  const histories = selectedSource && !selectedSource.hidden ? [selectedSource] : [];
+  metric('输入 token', format(input), input.length);
+  metric('输出 token', format(output), output.length);
+  metric('总 token', format(totals), totals.length);
+  const displayedCached = sum(cached);
+  metric('缓存命中 token', format(cached), cached.length);
   metric(
     '总缓存命中率',
-    displayedPairedInput > 0
-      ? `${((displayedCached / displayedPairedInput) * 100).toFixed(1)}%`
-      : '未知',
-    cloneTotals ? cloneCached.count : paired.length,
+    pairedInput > 0 ? `${((displayedCached / pairedInput) * 100).toFixed(1)}%` : '未知',
+    paired.length,
   );
   {
     const values = costItems.flatMap((item) => {
       const amount = item.cost?.amount;
       return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? [amount] : [];
     });
-    const total = home ? sum((homeCostTotals ?? []).map((item) => item.amount)) : sum(values);
-    const covered = home ? sum((homeCostTotals ?? []).map((item) => item.covered)) : values.length;
-    const count = home ? sum((homeCostTotals ?? []).map((item) => item.count)) : costItems.length;
+    const total = sum(values);
+    const covered = values.length;
+    const count = costItems.length;
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', '估算费用（美元）', 'overview-label'),
@@ -4675,11 +5220,7 @@ function renderOverview(
         covered ? (total > 0 && total < 0.0001 ? '<$0.0001' : `$${total.toFixed(4)}`) : '未知',
         'overview-value',
       ),
-      node(
-        'small',
-        totalsUnavailable ? unavailableLabel : `${covered}/${count} 条记录有费用`,
-        'overview-coverage',
-      ),
+      node('small', `${covered}/${count} 条记录有费用`, 'overview-coverage'),
     );
     grid.append(card);
   }
@@ -4687,20 +5228,17 @@ function renderOverview(
     grid,
     node(
       'p',
-      `${home ? '当前页' : '共'} ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${!home && selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}${home && !homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
+      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
       'muted overview-hint',
     ),
   );
   section.append(
     node(
       'p',
-      home
-        ? '费用按官方价格快照估算，并非实际账单；包含可见会话的当前历史分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。'
-        : '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
+      '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
       'muted overview-hint',
     ),
   );
-  if (home) section.append(modelUsageChart());
 }
 function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[] {
   const matching = (item: Summary, record: Summary) => {
@@ -6440,6 +6978,7 @@ async function renderPiHistory() {
 
 interface ModelUsage {
   day: string;
+  provider?: string;
   model: string;
   tokens: number;
   tokenCount: number;

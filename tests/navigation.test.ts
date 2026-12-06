@@ -487,9 +487,8 @@ test('home overview includes all sessions across pages and reports partial usage
   );
   const overview = el('home-overview').text();
   assert.match(overview, /所有会话总览/u);
-  assert.match(overview, /输入 token2,00020\/21 条记录有数据/u);
-  assert.match(overview, /总 token2,20020\/21 条记录有数据/u);
-  assert.match(overview, /总缓存命中率50\.0%20\/21 条记录有数据/u);
+  assert.match(overview, /总 token2,200输入 token2,000 · 输出 token20020\/21 条记录有数据/u);
+  assert.match(overview, /总缓存命中率50\.0%缓存命中 1,000 · 20\/21 条有数据/u);
   el('session-pagination').children[3]?.listeners.click?.();
   assert.equal(el('home-overview').text(), overview);
 });
