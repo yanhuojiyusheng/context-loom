@@ -1303,6 +1303,9 @@ export class PiSync {
                     header: active.checkpoint.header,
                     resumeOffset: fast.offset,
                     resumeLine: fast.line,
+                    ...(typeof active.checkpoint.sessionName === 'string'
+                      ? { sessionName: active.checkpoint.sessionName }
+                      : {}),
                     fastCheckpoint: { segments: fast.segments, fingerprint: fast.fingerprint },
                     verifyCheckpoint: { segments: fast.segments, offset: fast.offset },
                   });
@@ -1324,6 +1327,9 @@ export class PiSync {
                     header: checkpoint.header,
                     resumeOffset: active.offset,
                     ...(checkpoint.line !== undefined ? { resumeLine: checkpoint.line } : {}),
+                    ...(typeof checkpoint.sessionName === 'string'
+                      ? { sessionName: checkpoint.sessionName }
+                      : {}),
                     prefixLength: active.offset,
                   });
                   if (
@@ -1369,6 +1375,7 @@ export class PiSync {
                   ...(fast ? { fast } : {}),
                   snapshot: {
                     sessionId: value.sessionId,
+                    ...(value.sessionName !== undefined ? { sessionName: value.sessionName } : {}),
                     header: value.header,
                     parsedBytes: value.parsedBytes,
                     legacy: value.legacy,
@@ -1379,6 +1386,7 @@ export class PiSync {
                     size: value.size,
                     prefixHash: value.prefixHash,
                     fullHash: value.fullHash,
+                    ...(value.segments !== undefined ? { segments: value.segments } : {}),
                   },
                 });
               }

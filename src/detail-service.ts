@@ -400,11 +400,7 @@ export class DetailService {
   /** Shared/cancellable estimates, keeping at most three sessions under the existing byte bound. */
   currentTokens(key: string, request: unknown, backend: string | null, session = key) {
     const cached = this.currentCache.get(session);
-    if (cached?.key === key) {
-      this.currentCache.delete(session);
-      this.currentCache.set(session, cached);
-      return { promise: Promise.resolve(cached.tokens), cancel() {} };
-    }
+    if (cached?.key === key) return { promise: Promise.resolve(cached.tokens), cancel() {} };
     return this.share(key, this.currentShared, () => {
       const task = this.submit<CurrentTokenResult>(
         (id) => ({ id, kind: 'current', request, backend }),
@@ -420,8 +416,8 @@ export class DetailService {
           if (abandoned) return result.tokens;
           const previous = this.currentCache.get(session);
           this.currentCacheBytes -= previous?.bytes ?? 0;
-          this.currentCache.delete(session);
-          if (result.bytes <= maxPiCacheBytes) {
+          if (result.bytes > maxPiCacheBytes) this.currentCache.delete(session);
+          else {
             this.currentCache.set(session, { key, tokens: result.tokens, bytes: result.bytes });
             this.currentCacheBytes += result.bytes;
           }
