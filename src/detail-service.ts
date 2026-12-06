@@ -66,6 +66,7 @@ export class DetailService {
   private retiring: Promise<unknown> | undefined;
   /** Dedicated worker for live proxy response decoding so UI work/cancellations never block it. */
   private decodeWorker: Worker | undefined;
+  private decodeReady = false;
   private nextId = 0;
   private tasks: Task[] = [];
   private decodeTasks: Task[] = [];
@@ -102,6 +103,7 @@ export class DetailService {
     worker.on(
       'message',
       (message: {
+        ready?: boolean;
         id?: number;
         status?: number;
         bytes?: Uint8Array;
@@ -111,6 +113,10 @@ export class DetailService {
         thinking?: ReturnType<typeof piHistoryThinking>;
         error?: string;
       }) => {
+        if (message.ready) {
+          if (lane === 'decode' && this.decodeWorker === worker) this.decodeReady = true;
+          return;
+        }
         if (message.id === undefined) return;
         const task = activeMap.get(message.id);
         if (!task) return;
@@ -130,6 +136,7 @@ export class DetailService {
       if (lane === 'decode') {
         if (this.decodeWorker !== worker) return;
         this.decodeWorker = undefined;
+        this.decodeReady = false;
       } else {
         if (this.worker !== worker) return;
         this.worker = undefined;
@@ -497,6 +504,17 @@ export class DetailService {
     return key ? this.share(key, this.thinkingShared, start) : start();
   }
 
+  /** Start the dedicated decode worker ahead of the first proxy response. */
+  warmDecode(): void {
+    if (this.closed || this.decodeWorker) return;
+    this.decodeWorker = this.spawn('decode');
+  }
+
+  /** Whether the dedicated decode worker has finished booting and is ready for messages. */
+  isDecodeReady(): boolean {
+    return !this.closed && this.decodeWorker !== undefined && this.decodeReady;
+  }
+
   /** Reconstruct a response off the HTTP thread on a dedicated decode worker. */
   decode(raw: string, streaming: boolean): Promise<DecodedResponse> {
     return this.submit<DecodedResponse>(
@@ -517,6 +535,7 @@ export class DetailService {
     const decodeWorker = this.decodeWorker;
     this.worker = undefined;
     this.decodeWorker = undefined;
+    this.decodeReady = false;
     this.decodeQueueBytes = 0;
     const tasks = [
       ...this.decodeTasks.splice(0),

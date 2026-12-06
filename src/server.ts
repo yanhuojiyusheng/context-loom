@@ -2363,6 +2363,9 @@ export function createLoomServer({
       headers.host = upstream.host;
       headers['content-length'] = String(requestBytes);
       headers['accept-encoding'] = 'identity';
+      // Warm the dedicated decode worker while upstream runs so the first response (or a tight
+      // shutdown interrupt) does not pay worker cold-boot latency.
+      details.warmDecode();
       let finished = false;
       let incoming: import('node:http').IncomingMessage | undefined;
       let interrupt: (() => void) | undefined;
@@ -2388,10 +2391,15 @@ export function createLoomServer({
               : record.status >= 400
                 ? raw.trimStart().startsWith('data:')
                 : requestStream;
-        // Parsing up to 32 MiB of SSE belongs in the worker; only a worker failure falls back.
-        const pending = details
-          .decode(raw, streamingResponse)
-          .catch(() => decodeResponse(raw, streamingResponse))
+        // Parsing up to 32 MiB of SSE belongs in the worker; fall back inline on worker failure
+        // or during shutdown if the decode worker has not finished booting yet.
+        const decodedResponse =
+          shuttingDown && !details.isDecodeReady()
+            ? Promise.resolve().then(() => decodeResponse(raw, streamingResponse))
+            : details
+                .decode(raw, streamingResponse)
+                .catch(() => decodeResponse(raw, streamingResponse));
+        const pending = decodedResponse
           .then((decoded) => persist(raw, decoded, error, disconnected))
           .catch((failure) => {
             active.delete(id);
@@ -2656,7 +2664,10 @@ export function createLoomServer({
         errors.push(error);
       }
       try {
-        const queueBudget = Math.max(0, Math.floor(deadline - teardownReserve - performance.now()));
+        const queueBudget = Math.max(
+          50,
+          Math.floor(deadline - teardownReserve - performance.now()),
+        );
         const drained = await queue?.close(queueBudget);
         if (drained === false) {
           log.writeDiagnostic({ event: 'queue_drain_failed', reason: 'write_timeout' });

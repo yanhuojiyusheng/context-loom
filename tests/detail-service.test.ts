@@ -116,3 +116,22 @@ test('recordDetail enforces a bounded concurrency limit and deduplicates keyed h
     await details.close();
   }
 });
+
+test('warmDecode reports readiness once the dedicated decode worker boots and resets on close', async () => {
+  const details = new DetailService();
+  try {
+    assert.equal(details.isDecodeReady(), false);
+    details.warmDecode();
+    const response = await details.decode(
+      JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'warm' }, finish_reason: 'stop' }],
+      }),
+      false,
+    );
+    assert.equal(response.complete, true);
+    assert.equal(details.isDecodeReady(), true);
+  } finally {
+    await details.close();
+  }
+  assert.equal(details.isDecodeReady(), false);
+});

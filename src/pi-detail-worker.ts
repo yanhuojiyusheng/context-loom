@@ -160,4 +160,5 @@ if (!isMainThread && parentPort) {
       });
     }
   });
+  port.postMessage({ ready: true });
 }
