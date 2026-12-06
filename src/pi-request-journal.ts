@@ -87,6 +87,7 @@ export class PiRequestJournal {
     Pick<PiReplayRecord, 'id' | 'sessionId' | 'responseId'>
   >();
   private running: Promise<void> | undefined;
+  private replayAgain = false;
   private stopped = false;
   // Last archive this journal offered, so a stable directory order cannot permanently hide the rest.
   private cursor: string | undefined;
@@ -191,6 +192,14 @@ export class PiRequestJournal {
       await file.close();
     }
   }
+  private async readOptional(name: string): Promise<Record<string, unknown> | undefined> {
+    try {
+      return await this.read(name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
   async begin(record: PiReplayRecord): Promise<void> {
     if (!validPiRequestId(record.id) || !record.sessionId || !record.request || !record.createdAt)
       throw new Error('Invalid Pi journal request');
@@ -245,17 +254,32 @@ export class PiRequestJournal {
   }
   replay(): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    this.running ??= this.drain().finally(() => {
+    if (this.running) {
+      this.replayAgain = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      do {
+        this.replayAgain = false;
+        await this.drain();
+      } while (this.replayAgain && !this.stopped);
+    })().finally(() => {
       this.running = undefined;
     });
     return this.running;
   }
   private async drain(): Promise<void> {
+    const trackedMetadata = [...this.metadata.keys()];
+    const trackedEnded = [...this.ended];
     let files: string[];
     try {
       files = await readdir(this.directory);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        for (const id of trackedMetadata) if (!this.cleanup.has(id)) this.metadata.delete(id);
+        for (const id of trackedEnded) if (!this.cleanup.has(id)) this.ended.delete(id);
+        return;
+      }
       throw new PiJournalReplayError([{ stage: 'directory', cause: error }]);
     }
     const failures = new Map<PiJournalStage, PiJournalFailure>();
@@ -282,6 +306,12 @@ export class PiRequestJournal {
       }
     }
     const names = new Set(files);
+    for (const id of trackedMetadata) {
+      if (!names.has(`${id}.request.json`) && !this.cleanup.has(id)) this.metadata.delete(id);
+    }
+    for (const id of trackedEnded) {
+      if (!names.has(`${id}.request.json`) && !this.cleanup.has(id)) this.ended.delete(id);
+    }
     // The cursor and the scan must use the same order, independent of readdir's ordering.
     const requests = files.filter((name) => name.endsWith('.request.json')).sort();
     const cursor = this.cursor;
@@ -324,12 +354,18 @@ export class PiRequestJournal {
           stage = 'read';
           record ??= await this.read(name);
           const { owner: _owner, ...request } = record;
-          const terminal = hasTerminal ? await this.read(`${id}.terminal.json`) : undefined;
-          const assistant = hasResponse
-            ? await this.read(`${id}.response.json`)
-            : terminal?.assistant && typeof terminal.assistant === 'object'
+          // Re-check disk directly instead of trusting the readdir snapshot from the start of
+          // drain(), so a response/terminal file written concurrently (or just before a short-
+          // lived owner exited) is never dropped and deleted as an empty interrupted capture.
+          const responseFile = await this.readOptional(`${id}.response.json`);
+          const terminal = responseFile
+            ? undefined
+            : await this.readOptional(`${id}.terminal.json`);
+          const assistant =
+            responseFile ??
+            (terminal?.assistant && typeof terminal.assistant === 'object'
               ? (terminal.assistant as Record<string, unknown>)
-              : undefined;
+              : undefined);
           stage = 'send';
           persisted = await this.send({
             ...request,

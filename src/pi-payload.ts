@@ -124,12 +124,19 @@ export class PiPayloadStore {
       }
     }
     if (requestId !== undefined) {
+      const now = Date.now();
       const identity = JSON.stringify([sessionId, requestId]);
       this.exact.delete(identity);
-      this.exact.set(identity, { key, at: Date.now() });
+      this.exact.set(identity, { key, at: now });
       if (this.exact.size > KEEP) {
-        const oldest = this.exact.keys().next().value;
-        if (oldest !== undefined) this.exact.delete(oldest);
+        for (const [id, entry] of this.exact) {
+          if (now - entry.at > CLAIM_TTL_MS) this.exact.delete(id);
+        }
+        while (this.exact.size > KEEP) {
+          const oldest = this.exact.keys().next().value;
+          if (oldest === undefined) break;
+          this.exact.delete(oldest);
+        }
       }
     } else {
       const now = Date.now();
@@ -236,18 +243,28 @@ export class PiPayloadStore {
     }
     const saved = (await this.backend?.listPiPayloads()) ?? [];
     if (names.length + saved.length <= KEEP) return;
-    const stamped = await Promise.all(
-      names.map(async (name) => {
-        try {
-          return { name, at: (await stat(join(this.dir, name))).mtimeMs };
-        } catch {
-          return undefined;
-        }
-      }),
-    );
+    const stamped: Array<{ name: string; at: number; ino: number } | undefined> = [];
+    for (let index = 0; index < names.length; index += 64) {
+      const chunk = names.slice(index, index + 64);
+      const results = await Promise.all(
+        chunk.map(async (name) => {
+          try {
+            const info = await stat(join(this.dir, name));
+            return { name, at: info.mtimeMs, ino: info.ino };
+          } catch {
+            return undefined;
+          }
+        }),
+      );
+      stamped.push(...results);
+    }
+    const stampedByKey = new Map<string, { at: number; ino: number }>();
+    for (const item of stamped) {
+      if (item) stampedByKey.set(item.name.slice(0, -5), { at: item.at, ino: item.ino });
+    }
     const ordered = [
       ...stamped
-        .filter((item): item is { name: string; at: number } => item !== undefined)
+        .filter((item): item is { name: string; at: number; ino: number } => item !== undefined)
         .map((item) => ({ ...item, key: item.name.slice(0, -5), file: true })),
       ...saved.map((item) => ({ ...item, name: `${item.key}.json`, file: false })),
     ].sort((a, b) => b.at - a.at || b.key.localeCompare(a.key));
@@ -261,8 +278,28 @@ export class PiPayloadStore {
       }
       remove.push(item.key);
     }
-    // A duplicate legacy file must not resurrect a key removed from the database.
-    for (const key of remove) await unlink(join(this.dir, `${key}.json`)).catch(() => {});
+    const now = Date.now();
+    const liveKeys = new Set<string>();
+    for (const entry of this.exact.values()) {
+      if (now - entry.at <= CLAIM_TTL_MS) liveKeys.add(entry.key);
+    }
+    for (const queued of this.pending.values()) {
+      for (const entry of queued) {
+        if (now - entry.at <= CLAIM_TTL_MS) liveKeys.add(entry.key);
+      }
+    }
+    // A duplicate legacy file must not resurrect a key removed from the database, while a
+    // concurrent put() that refreshed a file during prune must not have its new file deleted.
+    for (const key of remove) {
+      if (!this.backend && liveKeys.has(key)) continue;
+      const target = join(this.dir, `${key}.json`);
+      const original = stampedByKey.get(key);
+      if (!this.backend && original) {
+        const current = await stat(target).catch(() => undefined);
+        if (!current || current.mtimeMs !== original.at || current.ino !== original.ino) continue;
+      }
+      await unlink(target).catch(() => {});
+    }
     const removed = new Set(remove);
     const expired = saved.filter((item) => removed.has(item.key));
     if (this.backend && expired.length) await this.backend.deletePiPayloads(expired);

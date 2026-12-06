@@ -629,3 +629,62 @@ test('a full cleanup set defers new confirmations and keeps every archive', asyn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('drain reads response and terminal files written after its initial directory snapshot', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-race-'));
+  const uploaded: Array<{
+    id: string;
+    failure: string | undefined;
+    assistant: Record<string, unknown> | undefined;
+  }> = [];
+  const first = input();
+  const second = input();
+  // Ensure `first` sorts before `second` so drain processes `first` before inspecting `second`.
+  first.id = `00000000-0000-4000-8000-${first.id.slice(-12)}`;
+  second.id = `ffffffff-ffff-4fff-8fff-${second.id.slice(-12)}`;
+  let abandonedSecond = false;
+  const journal = new PiRequestJournal(dir, async (record) => {
+    if (record.id === first.id && !abandonedSecond) {
+      abandonedSecond = true;
+      // Write `second`'s terminal file and mark it ended AFTER drain()'s initial readdir().
+      await journal.abandon(second.id, 'abandoned mid-drain', { assistant, replay: false });
+      return true;
+    }
+    if (!record.request) return false;
+    uploaded.push({ id: record.id, failure: record.failure, assistant: record.assistant });
+    return true;
+  });
+  try {
+    await journal.begin(first);
+    await journal.finish(first.id, assistant, { replay: false });
+    await journal.begin(second);
+    await journal.replay();
+    assert.equal(uploaded.length, 1);
+    assert.equal(uploaded[0]?.id, second.id);
+    assert.equal(uploaded[0]?.failure, 'abandoned mid-drain');
+    assert.deepEqual(uploaded[0]?.assistant, assistant);
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('drain prunes in-memory metadata and ended markers for externally cleaned archives', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-prune-mem-'));
+  const journal = new PiRequestJournal(dir, async () => false);
+  try {
+    const saved = input();
+    await journal.begin(saved);
+    await journal.abandon(saved.id, 'done', { replay: false });
+    // Simulate another process (e.g. server offlineJournal) cleaning up the archive on disk.
+    await rm(join(dir, `${saved.id}.request.json`), { force: true });
+    await rm(join(dir, `${saved.id}.terminal.json`), { force: true });
+    await journal.replay();
+    const internal = journal as unknown as { metadata: Map<string, unknown>; ended: Set<string> };
+    assert.equal(internal.metadata.size, 0);
+    assert.equal(internal.ended.size, 0);
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
