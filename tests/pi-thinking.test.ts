@@ -306,7 +306,7 @@ test('thinking estimates follow changed and removed history at the same offset',
   };
   const id = '11111111-1111-4111-8111-111111111111';
   const readDetail = async () => {
-    const response = await fetch(base + '/api/requests/' + id);
+    const response = await fetch(`${base}/api/requests/${id}`);
     assert.equal(response.status, 200);
     return (await response.json()) as Detail;
   };

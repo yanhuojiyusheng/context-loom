@@ -6712,7 +6712,13 @@ test('sessions without any Pi source are marked as living outside the Pi roots',
       rows: [
         row,
         { ...row, key: 'session:captured', sessionId: 'captured', piCapture: 'memory' },
-        { ...row, key: 'session:saved', sessionId: 'saved', sourceId: 'saved-source', source: piSource },
+        {
+          ...row,
+          key: 'session:saved',
+          sessionId: 'saved',
+          sourceId: 'saved-source',
+          source: piSource,
+        },
       ],
     },
   });

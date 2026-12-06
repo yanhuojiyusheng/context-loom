@@ -12,7 +12,7 @@ test('old Pi source titles use only a bounded validated file prefix', () => {
     const path = join(root, 'session.jsonl');
     writeFileSync(
       path,
-      [
+      `${[
         JSON.stringify({ type: 'session', id: 'session' }),
         JSON.stringify({
           type: 'message',
@@ -22,7 +22,7 @@ test('old Pi source titles use only a bounded validated file prefix', () => {
           type: 'message',
           message: { role: 'assistant', content: 'x'.repeat(1024 * 1024) },
         }),
-      ].join('\n') + '\n',
+      ].join('\n')}\n`,
     );
     const source = { root, path, sessionId: 'session' };
     assert.equal(readSourceTitle(source), '检查首页排序与标题');
@@ -148,13 +148,19 @@ test('steward status blocks yield their objective and never become titles', () =
   assert.equal(titlePreview(active(objective)), null);
   assert.equal(
     firstUserText([
-      { role: 'user', content: '[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。' },
+      {
+        role: 'user',
+        content: '[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。',
+      },
     ]),
     null,
   );
   // 只有「继续」时仍用目标，而不是退回会话 ID。
   assert.equal(
-    firstUserText([{ role: 'user', content: active(objective) }, { role: 'user', content: '继续' }]),
+    firstUserText([
+      { role: 'user', content: active(objective) },
+      { role: 'user', content: '继续' },
+    ]),
     objective,
   );
 });
@@ -166,7 +172,7 @@ test('a pi source title recovers the steward objective from the file itself', ()
     const path = join(root, 'session.jsonl');
     writeFileSync(
       path,
-      [
+      `${[
         JSON.stringify({ type: 'session', id: 'steward' }),
         JSON.stringify({
           type: 'message',
@@ -187,12 +193,9 @@ test('a pi source title recovers the steward objective from the file itself', ()
             content: '[STEWARD WRAPPING UP]\n这件事已经收尾。只有用户提出新要求时再动。',
           },
         }),
-      ].join('\n') + '\n',
+      ].join('\n')}\n`,
     );
-    assert.equal(
-      readSourceTitle({ root, path, sessionId: 'steward' }),
-      objective,
-    );
+    assert.equal(readSourceTitle({ root, path, sessionId: 'steward' }), objective);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
