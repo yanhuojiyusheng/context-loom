@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { createLoomServer } from '../src/server.ts';
 
 type Fixture = { base: string; roots: string; storage: AsyncStorage };
 async function fixture(run: (value: Fixture) => Promise<void>) {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-current-file-api-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-current-file-api-')));
   const roots = join(dir, 'sessions');
   await mkdir(roots);
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));

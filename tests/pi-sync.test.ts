@@ -5,6 +5,7 @@ import {
   link,
   mkdir,
   mkdtemp,
+  realpath,
   rename,
   rm,
   stat,
@@ -22,7 +23,7 @@ import { canReuseVerifiedFile, isInsideSyncRoot } from '../src/pi-sync.ts';
 import { LegacyPiSync as PiSync } from './pi-sync-legacy.ts';
 
 test('ignores subagent artifacts while reporting malformed ordinary sessions', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-artifacts-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-artifacts-')));
   const artifacts = join(dir, 'subagent-artifacts');
   await mkdir(artifacts);
   await writeFile(join(artifacts, 'scout_transcript.jsonl'), '{"role":"assistant"}\n');
@@ -1144,7 +1145,7 @@ test('newly appended conversation restores a hidden session after a verified pre
 });
 
 test('retries hidden activity after an unrelated source makes discovery incomplete', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-hide-retry-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-hide-retry-')));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const file = join(root, 'session.jsonl');
@@ -1380,7 +1381,7 @@ test('marks a source missing only after a complete root scan and restores it whe
 });
 
 test('does not mark sources missing when the configured root is replaced across restart', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-root-replaced-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pi-sync-root-replaced-')));
   const root = join(dir, 'sessions');
   const original = join(dir, 'original');
   await mkdir(root);

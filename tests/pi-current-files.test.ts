@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,7 +15,7 @@ const entry = (id: string, parentId: string | null, message: unknown) => ({
 });
 
 test('current context reads Pi files without a running extension, database or history import', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-file-current-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-file-current-')));
   const path = join(dir, 'session.jsonl');
   const text = jsonl(
     header,

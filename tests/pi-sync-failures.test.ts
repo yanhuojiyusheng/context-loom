@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,7 +11,7 @@ const session = (id: string) =>
   `${JSON.stringify({ type: 'session', version: 3, id })}\n${JSON.stringify({ type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'hello' } })}\n`;
 
 test('sync failures retain parser evidence across restart and unrelated targeted retries', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-failures-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-failures-')));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const first = join(root, 'first.jsonl');
@@ -108,7 +108,7 @@ test('an unreadable sync root retains its filesystem cause until that root recov
 });
 
 test('sync import failures keep their storage cause and recover on source retry', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-sync-import-failure-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-import-failure-')));
   const root = join(dir, 'sessions');
   await mkdir(root);
   const path = join(root, 'ok.jsonl');

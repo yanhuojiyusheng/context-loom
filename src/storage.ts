@@ -4037,8 +4037,8 @@ export class Storage {
         if (piScanStamp(lstatSync(path, { bigint: true })) !== stamp) return false;
       for (const root of proof.roots) {
         if (
-          realpathSync(root.path) !== root.path ||
-          realpathSync(root.configured) !== root.path ||
+          realpathSync.native(root.path) !== root.path ||
+          realpathSync.native(root.configured) !== root.path ||
           this.db.prepare('SELECT identity FROM pi_roots WHERE path = ?').get(root.path)
             ?.identity !== root.identity
         )
@@ -4098,10 +4098,15 @@ export class Storage {
         )
           return false;
         // AsyncStorage keeps this writer job exclusive until its reply. Cross a poll cycle
-        // while the delete is tentative so changes queued during the sweep can veto it.
+        // while the delete is tentative so changes queued during the sweep can veto it, then
+        // re-check stamps directly for platforms with asynchronous watchers (e.g. macOS FSEvents).
         await immediate();
         await immediate();
-        if (Atomics.compareExchange(proof.activity, 0, 0, 2) !== 0) return false;
+        if (
+          !this.matchesPiCleanupDiscovery(proof) ||
+          Atomics.compareExchange(proof.activity, 0, 0, 2) !== 0
+        )
+          return false;
         this.db.exec('COMMIT');
         this.overviewRevision++;
         return true;

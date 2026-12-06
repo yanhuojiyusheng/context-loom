@@ -435,3 +435,33 @@ test('WAL committed records are included and companions are normalized before pu
     f.cleanup();
   }
 });
+
+test('migration marker validation accepts 64-bit NTFS inodes and rejects non-integer counts', () => {
+  const f = fixture();
+  try {
+    migrateStorage(f.dir);
+    const receiptPath = join(f.dir, '.loom-migration-last.json');
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        ...receipt,
+        next: { ...receipt.next, ino: 140737488355328000 },
+      }),
+    );
+    assert.throws(
+      () => rollbackMigration(f.dir),
+      (error: unknown) => error instanceof Error && !/Invalid migration marker/.test(error.message),
+    );
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        ...receipt,
+        next: { ...receipt.next, ino: 1.5 },
+      }),
+    );
+    assert.throws(() => rollbackMigration(f.dir), /Invalid migration marker/);
+  } finally {
+    f.cleanup();
+  }
+});

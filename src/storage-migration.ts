@@ -419,9 +419,13 @@ function readSwitch(path: string): Switch {
   const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
   const state = value as Switch;
   const name = /^loom\.sqlite\.(?:migrate|rollback|pre-rollback)-[a-f0-9-]{36}$/;
+  const validCount = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0;
   const validIdentity = (id: Identity) =>
     id &&
-    ['dev', 'ino', 'size'].every((key) => Number.isSafeInteger(id[key as keyof Identity])) &&
+    validCount(id.dev) &&
+    validCount(id.ino) &&
+    Number.isSafeInteger(id.size) &&
+    id.size >= 0 &&
     /^[a-f0-9]{64}$/.test(id.hash);
   if (
     state?.format !== 1 ||

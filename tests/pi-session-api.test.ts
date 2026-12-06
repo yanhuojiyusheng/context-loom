@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -30,7 +30,7 @@ async function fixture(
     server: ReturnType<typeof createLoomServer>;
   }) => Promise<void>,
 ) {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-api-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-api-')));
   const agentDir = join(dir, 'agent');
   await mkdir(join(agentDir, 'sessions'), { recursive: true });
   const oldAgent = process.env.PI_CODING_AGENT_DIR;
