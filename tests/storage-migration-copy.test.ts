@@ -867,12 +867,13 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
       /derived cache session_cost_totals should be empty/,
     ],
   ] as const;
-  // 只在临时目录里复制合成源库的字节，避免每个篡改用例都重建一次 schema 10 数据。
+  // 只构建并迁移一份合成源/目标库，后续篡改用例直接复制已迁移目标文件再做单点破坏。
   const base = temporary('tamper-base');
   createSchema10(base.source);
   try {
+    migrateStorageCopy(base.source, base.target);
     for (const [label, mutate, expected] of tamper)
-      verifyTamper(base.source, label, mutate, expected);
+      verifyTamper(base.source, base.target, label, mutate, expected);
   } finally {
     cleanup(base);
   }
@@ -880,21 +881,21 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
 
 function verifyTamper(
   sourcePath: string,
+  migratedTargetPath: string,
   label: string,
   mutate: (db: DatabaseSync) => void,
   expected: RegExp,
 ): void {
   const fixture = temporary('tamper');
-  copyFileSync(sourcePath, fixture.source);
+  copyFileSync(migratedTargetPath, fixture.target);
   try {
-    migrateStorageCopy(fixture.source, fixture.target);
     const db = new DatabaseSync(fixture.target);
     try {
       mutate(db);
     } finally {
       db.close();
     }
-    assert.throws(() => verifyStorageCopy(fixture.source, fixture.target), expected, label);
+    assert.throws(() => verifyStorageCopy(sourcePath, fixture.target), expected, label);
   } finally {
     cleanup(fixture);
   }
