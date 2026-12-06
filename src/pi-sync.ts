@@ -167,7 +167,9 @@ async function digestRange(
 async function snapshot(
   job: Job,
   onBatch?: (batch: EntryBatch) => Promise<void>,
+  isCancelled?: () => boolean,
 ): Promise<Snapshot> {
+  if (isCancelled?.()) throw new Error('Snapshot job disconnected');
   const before = await lstat(job.path);
   if (!before.isFile() || before.size > job.maxBytes)
     throw new Error('File exceeds limit or is not regular');
@@ -228,6 +230,7 @@ async function snapshot(
       position = resumeOffset;
     }
     while (position < size) {
+      if (isCancelled?.()) throw new Error('Snapshot job disconnected');
       const { bytesRead } = await handle.read(
         buffer,
         0,
@@ -417,7 +420,7 @@ function discoverFiles(
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
-      void worker.terminate();
+      void worker.terminate().catch(() => {});
       if (error) reject(error);
       else if (result) resolve(result);
       else reject(new Error('Directory discovery returned no paths'));
@@ -438,8 +441,16 @@ function discoverFiles(
 type FileJob = { snapshot: Job } | { import: ImportJob; batch: boolean };
 
 function runSnapshot(port: MessagePort, job: Job): void {
+  let portClosed = false;
+  port.once('close', () => {
+    portClosed = true;
+  });
   const sendBatch = (batch: EntryBatch) =>
     new Promise<void>((resolve, reject) => {
+      if (portClosed) {
+        reject(new Error('Snapshot job disconnected'));
+        return;
+      }
       const disconnected = () => reject(new Error('Snapshot job disconnected'));
       port.once('close', disconnected);
       port.once('message', () => {
@@ -448,13 +459,14 @@ function runSnapshot(port: MessagePort, job: Job): void {
       });
       port.postMessage({ batch });
     });
-  snapshot(job, sendBatch).then(
+  snapshot(job, sendBatch, () => portClosed).then(
     (value) => {
-      port.postMessage({ value });
+      if (!portClosed) port.postMessage({ value });
       port.close();
     },
     (error) => {
-      port.postMessage({ error: 'Unable to read or parse session', detail: String(error) });
+      if (!portClosed)
+        port.postMessage({ error: 'Unable to read or parse session', detail: String(error) });
       port.close();
     },
   );
@@ -482,6 +494,7 @@ function readSnapshot(
   onBatch?: (batch: EntryBatch) => Promise<void>,
   signal?: AbortSignal,
   openPort?: () => MessagePort,
+  getWorkerError?: () => Error | undefined,
 ): Promise<Snapshot> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -494,7 +507,7 @@ function readSnapshot(
         workerData: { piSyncSnapshot: true, job },
       });
     const dispose = () => {
-      if (worker instanceof Worker) void worker.terminate();
+      if (worker instanceof Worker) void worker.terminate().catch(() => {});
       else worker.close();
     };
     let settled = false;
@@ -533,6 +546,7 @@ function readSnapshot(
         }
         settled = true;
         cleanup();
+        dispose();
         if (message.value) resolve(message.value);
         else reject(new Error(message.detail ?? message.error ?? 'Snapshot failed'));
       },
@@ -547,7 +561,9 @@ function readSnapshot(
     if (worker instanceof Worker) {
       worker.once('exit', (code) => disconnected(new Error(`Snapshot worker exited (${code})`)));
     } else {
-      worker.once('close', () => disconnected(new Error('Snapshot worker disconnected')));
+      worker.once('close', () =>
+        disconnected(getWorkerError?.() ?? new Error('Snapshot worker disconnected')),
+      );
     }
   });
 }
@@ -590,25 +606,31 @@ export class PiSync {
   private running: Promise<void> | undefined;
   private activeOnly = false;
   private runningFullScan = false;
+  private queuedScans = 0;
+  private pendingFailedScan: Promise<void> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
   private prioritySession: string | undefined;
   private readonly pendingPrioritySessions = new Set<string>();
   private controller = new AbortController();
   private fileWorker: Worker | undefined;
+  private lastFileWorkerError: Error | undefined;
   private readonly fileJobs = new Set<MessagePort>();
 
   private openFileJob(job: FileJob): MessagePort {
     if (!this.fileWorker) {
+      this.lastFileWorkerError = undefined;
       const worker = new Worker(new URL(import.meta.url), {
         workerData: { piSyncFileJobs: true },
       });
       this.fileWorker = worker;
-      const forget = () => {
-        if (this.fileWorker === worker) this.closeFileWorker();
+      const forget = (reason?: Error) => {
+        if (this.fileWorker !== worker) return;
+        if (reason) this.lastFileWorkerError = reason;
+        this.closeFileWorker();
       };
-      worker.once('error', forget);
-      worker.once('exit', forget);
+      worker.once('error', (error) => forget(error));
+      worker.once('exit', (code) => forget(new Error(`Pi sync file worker exited (${code})`)));
     }
     const { port1, port2 } = new MessageChannel();
     try {
@@ -628,7 +650,7 @@ export class PiSync {
     this.fileWorker = undefined;
     for (const port of this.fileJobs) port.close();
     this.fileJobs.clear();
-    if (worker) void worker.terminate();
+    if (worker) void worker.terminate().catch(() => {});
   }
   private readonly storage: Store;
   private readonly options: PiSyncOptions;
@@ -665,12 +687,17 @@ export class PiSync {
       throw new Error('Invalid sync limits');
   }
   prioritizeSession(sessionId: string): void {
+    if (!this.pendingPrioritySessions.has(sessionId) && this.pendingPrioritySessions.size >= 64) {
+      const oldest = this.pendingPrioritySessions.values().next().value;
+      if (oldest !== undefined) this.pendingPrioritySessions.delete(oldest);
+    }
     this.pendingPrioritySessions.add(sessionId);
     if (!this.activeOnly) this.prioritySession = sessionId;
-    if (this.timer && !this.running && !this.stopped) this.startPriorityScan();
+    if (this.timer && !this.running && !this.stopped && this.queuedScans === 0)
+      this.startPriorityScan();
   }
   private startPriorityScan(): void {
-    if (this.running || this.stopped || !this.timer) return;
+    if (this.running || this.stopped || !this.timer || this.queuedScans > 0) return;
     const session = this.pendingPrioritySessions.values().next().value;
     if (!session) return;
     this.pendingPrioritySessions.delete(session);
@@ -724,9 +751,24 @@ export class PiSync {
   ): Promise<void> {
     if (this.running) {
       if (this.runningFullScan && mode === 'all' && !target && !verification) return this.running;
-      return this.running.then(() =>
-        this.stopped ? undefined : this.scan(mode, target, verification),
-      );
+      if (mode === 'failed' && !target && !verification) {
+        if (!this.pendingFailedScan) {
+          this.queuedScans++;
+          const queued = this.running
+            .then(() => (this.stopped ? undefined : this.scan(mode)))
+            .finally(() => {
+              this.queuedScans = Math.max(0, this.queuedScans - 1);
+              if (this.pendingFailedScan === queued) this.pendingFailedScan = undefined;
+            });
+          this.pendingFailedScan = queued;
+        }
+        return this.pendingFailedScan;
+      }
+      this.queuedScans++;
+      return this.running.then(() => {
+        this.queuedScans = Math.max(0, this.queuedScans - 1);
+        return this.stopped ? undefined : this.scan(mode, target, verification);
+      });
     }
     this.stopped = false;
     this.controller = new AbortController();
@@ -950,12 +992,20 @@ export class PiSync {
     priorityResult?: PiSyncState[],
     requestedTargets?: { root: string; path?: string }[],
     verification?: CleanupVerification,
+    preDiscovered?: { root: string; paths: string[] },
   ): Promise<void> {
     // A page request can start this scan (prioritizeSession/scan) inside its read scope. The
     // scan outlives that request and is cancelled by this.controller in stop(), never by the
     // request's deadline; otherwise one expiring page read persists a root sync failure.
     return withoutReadDeadline(() =>
-      this.runScan(mode, priorityTargets, priorityResult, requestedTargets, verification),
+      this.runScan(
+        mode,
+        priorityTargets,
+        priorityResult,
+        requestedTargets,
+        verification,
+        preDiscovered,
+      ),
     );
   }
   private async runScan(
@@ -964,6 +1014,7 @@ export class PiSync {
     priorityResult?: PiSyncState[],
     requestedTargets?: { root: string; path?: string }[],
     verification?: CleanupVerification,
+    preDiscovered?: { root: string; paths: string[] },
   ): Promise<void> {
     const previousState = await this.storage.getPiSyncState();
     const retry =
@@ -994,7 +1045,13 @@ export class PiSync {
     };
     const canonical = this.options.storageFormat !== 'entries';
     const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) =>
-      readSnapshot(job, onBatch, this.controller.signal, () => this.openFileJob({ snapshot: job }));
+      readSnapshot(
+        job,
+        onBatch,
+        this.controller.signal,
+        () => this.openFileJob({ snapshot: job }),
+        () => this.lastFileWorkerError,
+      );
     let lastPhase: PiSyncState['phase'] | undefined;
     let nextProgressAt = 0;
     const update = async (force = false) => {
@@ -1059,7 +1116,8 @@ export class PiSync {
     const inspected: PiScanStamp[] = [];
     const verifiedRoots: VerifiedPiRoot[] = [];
     try {
-      if (canonical && !verification) await this.promoteStoredHistory(fail, retry);
+      if (canonical && !verification && mode !== 'active')
+        await this.promoteStoredHistory(fail, retry);
       while (
         !canonical &&
         !verification &&
@@ -1085,6 +1143,7 @@ export class PiSync {
         )
           return;
         handledPriorities.add(session);
+        this.pendingPrioritySessions.delete(session);
         const matches = previousSources.filter(
           (source) => source.sessionId === session && source.status !== 'cleaned',
         );
@@ -1144,7 +1203,10 @@ export class PiSync {
         const path = matchingFiles.values().next().value;
         if (!path) return;
         const result: PiSyncState[] = [];
-        await this.run('all', [{ root, path }], result);
+        await this.run('all', [{ root, path }], result, undefined, undefined, {
+          root: resolvedRoot,
+          paths,
+        });
         latestPriorityResult = result[0];
         if (latestPriorityResult) {
           succeed(root, path);
@@ -1179,12 +1241,15 @@ export class PiSync {
           if (!rootBinding || (verification && rootBinding !== true))
             throw new Error('Sync root identity changed');
           let rootComplete = true;
-          const discovery = await discoverFiles(
-            root,
-            this.maxFiles,
-            this.controller.signal,
-            verification !== undefined,
-          );
+          const discovery =
+            !verification && preDiscovered?.root === root
+              ? { paths: preDiscovered.paths, limited: false, inspected: [] as PiScanStamp[] }
+              : await discoverFiles(
+                  root,
+                  this.maxFiles,
+                  this.controller.signal,
+                  verification !== undefined,
+                );
           const { paths, limited } = discovery;
           inspected.push(...discovery.inspected);
           if (limited) {

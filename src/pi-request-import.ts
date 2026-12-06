@@ -22,7 +22,12 @@ export type ImportJob = {
 };
 
 export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boolean): void {
+  let portClosed = false;
+  port.once('close', () => {
+    portClosed = true;
+  });
   void (async () => {
+    if (portClosed) return;
     const parsed = job.entries
       ? { entries: job.entries, header: { id: job.source.sessionId } }
       : (
@@ -34,6 +39,7 @@ export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boo
               : { expectedHash: job.hash }),
           })
         ).parsed;
+    if (portClosed) return;
     if (parsed.header?.id !== job.source.sessionId)
       throw new Error('Pi import session identity changed');
     let count = 0;
@@ -112,6 +118,7 @@ export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boo
       pendingSizes.clear();
     };
     for (const request of reconstructPiRequests(job.source, parsed.entries, job.minOffset ?? 0)) {
+      if (portClosed) return;
       if (request.entryOffset < (job.minOffset ?? 0)) continue;
       if (requests.length >= 16) await flush();
       let transfer = prepare(request);
@@ -125,10 +132,10 @@ export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boo
       if (!batch) await flush();
     }
     await flush();
-    port.postMessage({ done: count });
+    if (!portClosed) port.postMessage({ done: count });
     port.close();
   })().catch((error) => {
-    port.postMessage({ error: String(error) });
+    if (!portClosed) port.postMessage({ error: String(error) });
     port.close();
   });
 }
@@ -162,7 +169,7 @@ export function importPiFileRequests(
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
-      if (worker instanceof Worker) void worker.terminate();
+      if (worker instanceof Worker) void worker.terminate().catch(() => {});
       else worker.close();
       void pending.then(() => (error ? reject(error) : resolve(count ?? 0)), reject);
     };

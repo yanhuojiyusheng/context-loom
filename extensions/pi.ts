@@ -52,11 +52,20 @@ type CaptureTurn = (
 
 // Pi can load this extension separately for sessions using the same provider runtime.
 const turnOwnersKey = Symbol.for('context-loom.pi.turn-owners');
+const serviceCoordKey = Symbol.for('context-loom.pi.service-coord');
+type ServiceCoordState = {
+  probing: Promise<boolean> | undefined;
+  recovering: boolean;
+  retryAt: number;
+};
 const processGlobals = globalThis as typeof globalThis & {
   [turnOwnersKey]?: WeakMap<AbortSignal, CaptureTurn>;
+  [serviceCoordKey]?: Map<string, ServiceCoordState>;
 };
 processGlobals[turnOwnersKey] ??= new WeakMap();
+processGlobals[serviceCoordKey] ??= new Map();
 const turnOwners = processGlobals[turnOwnersKey];
+const serviceCoords = processGlobals[serviceCoordKey];
 
 export interface PiProvider {
   id: string;
@@ -154,9 +163,11 @@ export function getPiProxyBaseUrl(upstreamBaseUrl: string, base = loomUrl()): st
 
 export function createPiProxyExtension(
   pi: PiExtensionApi,
-  ensure: () => Promise<unknown> = () => ensureService(),
+  ensure?: () => Promise<unknown>,
   options: { journal?: PiRequestJournal | false; check?: () => Promise<boolean> } = {},
 ): void {
+  const customEnsure = ensure !== undefined;
+  const ensureFn = ensure ?? (() => ensureService());
   let config: ReturnType<typeof serviceOptions>;
   try {
     config = serviceOptions();
@@ -325,6 +336,19 @@ export function createPiProxyExtension(
       }
     }
   };
+  const coordKey = `${config.baseUrl}\0${config.dataDir}`;
+  const getSharedCoord = (): ServiceCoordState => {
+    let entry = serviceCoords.get(coordKey);
+    if (!entry) {
+      entry = { probing: undefined, recovering: false, retryAt: 0 };
+      serviceCoords.set(coordKey, entry);
+    }
+    return entry;
+  };
+  const coord: ServiceCoordState =
+    options.check || customEnsure
+      ? { probing: undefined, recovering: false, retryAt: 0 }
+      : getSharedCoord();
   const probe =
     options.check ??
     (async () => {
@@ -332,27 +356,34 @@ export function createPiProxyExtension(
       return !!info && resolve(info.dataDir) === config.dataDir;
     });
   const checkService = async (ctx: PiExtensionContext) => {
-    const available = await probe().catch(() => false);
+    let pending = coord.probing;
+    if (!pending) {
+      pending = probe()
+        .catch(() => false)
+        .finally(() => {
+          coord.probing = undefined;
+        });
+      coord.probing = pending;
+    }
+    const available = await pending;
     setReady(available, ctx);
     return available && !stopped;
   };
-  let recovering = false;
-  let retryAt = 0;
   const recoverService = (ctx: PiExtensionContext) => {
-    if (stopped || recovering || performance.now() < retryAt) return;
-    recovering = true;
+    if (stopped || coord.recovering || performance.now() < coord.retryAt) return;
+    coord.recovering = true;
     void Promise.resolve()
-      .then(ensure)
+      .then(ensureFn)
       .then(() => {
         setReady(true, ctx);
         replay();
       })
       .catch(() => {
         // ensureService records the cause. Avoid a fresh startup on every offline message.
-        retryAt = performance.now() + 5_000;
+        coord.retryAt = performance.now() + 5_000;
       })
       .finally(() => {
-        recovering = false;
+        coord.recovering = false;
       });
   };
   const prefix = `${config.baseUrl}/proxy/`;
@@ -428,6 +459,7 @@ export function createPiProxyExtension(
                 if (!state.ready) recoverService(ctx);
               }
               if (
+                !stopped &&
                 !callSettled &&
                 payload &&
                 typeof payload === 'object' &&
@@ -561,13 +593,35 @@ export function createPiProxyExtension(
     };
     const streamSimple = wrap(provider.streamSimple);
     if (legacy) {
-      modelRegistry.registerProvider?.(id, { ...legacy, api: model.api, streamSimple });
+      const wrappedMeta = { active: true, original: legacy };
+      const wrappedConfig = Object.assign(
+        { ...legacy, api: model.api, streamSimple },
+        { [wrappedOrigin]: wrappedMeta },
+      );
+      modelRegistry.registerProvider?.(id, wrappedConfig);
       const installed = modelRegistry.getRegisteredProviderConfig?.(id);
       providers.set(id, {
         owned: () => modelRegistry.getRegisteredProviderConfig?.(id) === installed,
+        deactivate: () => {
+          wrappedMeta.active = false;
+        },
         restore: () => {
+          wrappedMeta.active = false;
+          let target: LegacyProviderConfig | undefined = legacy;
+          while (target && typeof target === 'object' && wrappedOrigin in target) {
+            const meta:
+              | { active: boolean; original: LegacyProviderConfig | undefined }
+              | undefined = (
+              target as Record<
+                symbol,
+                { active: boolean; original: LegacyProviderConfig | undefined } | undefined
+              >
+            )[wrappedOrigin];
+            if (!meta || meta.active) break;
+            target = meta.original;
+          }
           modelRegistry.unregisterProvider?.(id);
-          modelRegistry.registerProvider?.(id, legacy);
+          if (target) modelRegistry.registerProvider?.(id, target);
         },
       });
       return;
