@@ -28,11 +28,12 @@ test('file databases run in WAL with full durability and checkpoint on close', a
     storage.create(record('a'));
     storage.complete('a', completion);
     assert.ok(storage.maintenance().pageCount > 0);
-    assert.equal(
-      statSync(`${path}-wal`).mode & 0o777,
-      0o600,
-      'the WAL holds the newest plaintext, so it gets the same owner-only mode as the database',
-    );
+    if (process.platform !== 'win32')
+      assert.equal(
+        statSync(`${path}-wal`).mode & 0o777,
+        0o600,
+        'the WAL holds the newest plaintext, so it gets the same owner-only mode as the database',
+      );
   } finally {
     storage.close();
   }

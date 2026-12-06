@@ -325,7 +325,8 @@ test('a hard stop before preparation leaves selectable migration artifacts', () 
          if (phase === 'verifying-every-row') process.kill(process.pid, 'SIGKILL');
        } });`,
     ]);
-    assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+    if (process.platform === 'win32') assert.notEqual(child.status, 0, child.stderr.toString());
+    else assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
     const active = readFileSync(f.path);
     recoverMigration(f.dir);
     const report = storageSpace.storageReport(f.dir);
@@ -386,7 +387,8 @@ for (const corrupt of [null, 24, 48])
         process.kill(process.pid, 'SIGKILL');
       `,
       ]);
-      assert.equal(child.signal, 'SIGKILL');
+      if (process.platform === 'win32') assert.notEqual(child.status, 0);
+      else assert.equal(child.signal, 'SIGKILL');
       const walPath = `${f.path}-wal`;
       const wal = readFileSync(walPath);
       assert.ok(wal.length > 32);

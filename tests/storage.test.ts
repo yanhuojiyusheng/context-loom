@@ -325,15 +325,19 @@ for (const version of [8, 9, 10] as const) {
       assert.deepEqual(readFileSync(path), before);
       assert.equal(readdirSync(dir).filter((name) => name.includes('.backup-')).length, 0);
       const check = new DatabaseSync(path, { readOnly: true });
-      assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, version);
-      assert.equal(
-        check
-          .prepare(
-            "SELECT count(*) AS n FROM pragma_table_info('records') WHERE name = 'raw_shared'",
-          )
-          .get()?.n,
-        0,
-      );
+      try {
+        assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, version);
+        assert.equal(
+          check
+            .prepare(
+              "SELECT count(*) AS n FROM pragma_table_info('records') WHERE name = 'raw_shared'",
+            )
+            .get()?.n,
+          0,
+        );
+      } finally {
+        check.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

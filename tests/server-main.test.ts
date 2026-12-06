@@ -38,7 +38,15 @@ test('server-main publishes its token and reports a graceful signal shutdown', a
     }
     assert.match(token, /^[0-9a-f-]{36}$/, errors);
     if (process.platform !== 'win32') assert.equal((await stat(tokenPath)).mode & 0o777, 0o600);
-    child.kill('SIGTERM');
+    if (process.platform === 'win32') {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/shutdown`, {
+        method: 'POST',
+        headers: { 'x-loom-shutdown': token, 'x-loom-pid': String(child.pid) },
+      });
+      assert.equal(response.ok, true, errors);
+    } else {
+      child.kill('SIGTERM');
+    }
     const [code, signal] = await exited;
     assert.equal(code, 0, errors);
     assert.equal(signal, null);

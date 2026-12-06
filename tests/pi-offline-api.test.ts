@@ -501,7 +501,9 @@ test('a scan-time replay logs the real record id, and read/cleanup failures repo
   }
 });
 
-test('cleanup failure after a durable save reports journal_cleanup_failed once and keeps the record', async () => {
+test('cleanup failure after a durable save reports journal_cleanup_failed once and keeps the record', {
+  skip: process.platform === 'win32',
+}, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-offline-cleanup-'));
   const pending = join(dir, 'pi-pending');
   const journal = new PiRequestJournal(pending, async () => false);

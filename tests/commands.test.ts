@@ -19,7 +19,9 @@ import { schema10Ddl } from './storage-migration-fixture.ts';
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const LAUNCHER = fileURLToPath(new URL('../bin/loom.js', import.meta.url));
 
-test('launcher propagates a child terminated by a signal', async () => {
+test('launcher propagates a child terminated by a signal', {
+  skip: process.platform === 'win32',
+}, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-launcher-'));
   try {
     const preload = join(dir, 'signal.mjs');

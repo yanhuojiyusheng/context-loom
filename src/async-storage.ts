@@ -41,6 +41,7 @@ export class AsyncStorage {
   /** Serialized background home-index rebuilds on their own connection. */
   private homePending: Promise<void> | undefined;
   private homeWorker: Worker | undefined;
+  private readonly terminatingHomeWorkers = new Set<Promise<number>>();
   private readonly fail: (error: Error) => void;
   private pendingHomeTitles: Promise<void> | undefined;
   private lastMaintenance: StorageMaintenance | null = null;
@@ -403,7 +404,11 @@ export class AsyncStorage {
       };
       const stop = () => {
         if (this.homeWorker === worker) this.homeWorker = undefined;
-        void worker.terminate();
+        const retiring = worker.terminate().finally(() => {
+          this.terminatingHomeWorkers.delete(retiring);
+        });
+        this.terminatingHomeWorkers.add(retiring);
+        void retiring.catch(() => {});
       };
       const message = (value: {
         ready?: boolean;
@@ -773,8 +778,13 @@ export class AsyncStorage {
         await this.ready.catch(() => {});
         if (!this.failure) await this.call('close', []);
       } finally {
-        await this.reader?.close();
-        await Promise.all([this.homeWorker?.terminate(), this.worker.terminate()]);
+        await Promise.all([
+          this.reader?.close(),
+          this.readerRetiring?.catch(() => {}),
+          this.homeWorker?.terminate(),
+          ...this.terminatingHomeWorkers,
+          this.worker.terminate(),
+        ]);
       }
     })();
     return this.closed;

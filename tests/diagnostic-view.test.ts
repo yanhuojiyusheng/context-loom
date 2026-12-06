@@ -289,7 +289,9 @@ test('reads the newest events once, in time order, across files', async () => {
   });
 });
 
-test('keeps reading a rotated handle, a retained .1 and the current file exactly once', async () => {
+test('keeps reading a rotated handle, a retained .1 and the current file exactly once', {
+  skip: process.platform === 'win32',
+}, async () => {
   const fixture = await directory();
   const path = join(fixture.dataDir, 'recording.jsonl');
   const ports: Record<string, number> = {};

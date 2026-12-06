@@ -45,7 +45,8 @@ test('offline journal survives a new instance, keeps unacknowledged files and de
     await first.finish(saved.id, assistant);
     const files = await readdir(dir);
     assert.equal(files.filter((name) => name.endsWith('.json')).length, 2);
-    for (const file of files) assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600);
+    if (process.platform !== 'win32')
+      for (const file of files) assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600);
     assert.ok(
       (await readFile(join(dir, `${saved.id}.request.json`), 'utf8')).includes(
         'Recover this request',
