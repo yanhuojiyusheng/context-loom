@@ -6738,3 +6738,31 @@ test('sessions without any Pi source are marked as living outside the Pi roots',
   });
   assert.match(detailPage.el('meta').text(), /非 Pi 根目录/u);
 });
+
+test('switching from a captured request with backfilled thinking to pi history does not leak thinking', async () => {
+  const capturedWithThinking = {
+    ...request,
+    request: {
+      messages: [
+        { role: 'user', content: '代理请求' },
+        { role: 'assistant', content: '代理回复' },
+      ],
+    },
+    piThinking: { 1: 'SHOULD_NOT_LEAK_INTO_HISTORY' },
+  };
+  const view = await page('?session=session', [request], undefined, undefined, {
+    '/api/requests/request-1': capturedWithThinking,
+  });
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.match(view.el('content').text(), /SHOULD_NOT_LEAK_INTO_HISTORY/);
+  const history = descendants([view.el('pi-context-bar')]).find(
+    (element) => element.text() === '查看 pi 历史',
+  );
+  assert(history?.listeners.click);
+  history.listeners.click();
+  await tick();
+  const text = view.el('content').text();
+  assert.match(text, /历史分支 B/);
+  assert.doesNotMatch(text, /SHOULD_NOT_LEAK_INTO_HISTORY/);
+});

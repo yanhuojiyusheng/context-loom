@@ -1503,6 +1503,18 @@ details pre {
   align-items: baseline;
   gap: 0 2px;
 }
+.content-block > summary::before {
+  content: "▸";
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-right: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  transition: transform 0.12s ease;
+}
+.content-block[open] > summary::before {
+  transform: rotate(90deg);
+}
 /* token 紧随内容，占比保持在行尾。 */
 .content-block summary .block-share {
   order: 5;
@@ -1777,4 +1789,26 @@ summary:focus-visible {
 }
 .pi-warning {
   color: #b45309;
+}
+.chart-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.code-block {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--soft);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.remote-image-guard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }

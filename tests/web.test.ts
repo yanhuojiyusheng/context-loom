@@ -104,7 +104,8 @@ async function page(
   target = 'B',
   status?: Promise<Response>,
   readFirstUser?: () => string | null,
-  comparison?: () => Response,
+  comparison?: () => Promise<Response> | Response,
+  extraFetch?: (path: string) => Promise<Response> | Response | undefined,
 ) {
   let refresh: (() => void) | undefined;
   let listLoaded = false;
@@ -162,6 +163,8 @@ async function page(
       }
       if (path === `/api/requests/${target}?compare=previous` && comparison) return comparison();
       if (path === `/api/requests/${target}`) return pending.promise;
+      const extra = extraFetch?.(path);
+      if (extra) return extra;
       throw new Error(`Unexpected request: ${path}`);
     },
   });
@@ -2362,4 +2365,98 @@ test('pi 侧有、请求没带的思考按普通思考块补在原位，并显�
   assert.match(findClass(thinking, 'block-share')?.title ?? '', /没随本次请求发送/);
   // 有原始请求 key 时给出折叠入口，但内容只在展开时才请求。
   assert.match(text, /pi 原始请求（bili 改写前）/);
+});
+
+test('pi 原始请求加载失败后可重新展开重试，且 key 经过 URL 编码', async () => {
+  let attempts = 0;
+  const requestedUrls: string[] = [];
+  const { element, pending } = await page('B', undefined, undefined, undefined, (url) => {
+    if (url.startsWith('/api/pi/payload/')) {
+      requestedUrls.push(url);
+      attempts += 1;
+      if (attempts === 1) return Promise.resolve(new Response('boom', { status: 500 }));
+      return Promise.resolve(Response.json({ payload: { model: 'pi-orig' } }));
+    }
+    return undefined;
+  });
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: 'hello' }] },
+      piRequest: 'key/with?special&chars',
+    }),
+  );
+  await settle();
+  const block = descendants(element('content')).find(
+    (item) => item.tagName === 'details' && item.text().includes('pi 原始请求（bili 改写前）'),
+  );
+  assert(block, 'pi original request block should exist');
+  openBlock(block);
+  await settle();
+  assert.equal(requestedUrls[0], '/api/pi/payload/key%2Fwith%3Fspecial%26chars');
+  assert.match(block.text(), /原始请求读取失败/);
+  // 收起后再展开，应当重新发起请求而不是卡在已加载状态。
+  block.open = false;
+  openBlock(block);
+  await settle();
+  assert.equal(attempts, 2);
+  assert.match(block.text(), /pi-orig/);
+});
+
+test('请求差异异步加载后新增 diff 高亮类不丢失用户已展开的轮次状态', async () => {
+  const comparison = Promise.withResolvers<Response>();
+  const { element, pending } = await page('B', undefined, undefined, () => comparison.promise);
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'user', content: 'turn-1' },
+          { role: 'assistant', content: 'reply-1' },
+          { role: 'user', content: 'turn-2' },
+        ],
+      },
+    }),
+  );
+  await settle();
+  const roundsBefore = descendants(element('content')).filter((item) =>
+    item.className.includes('block-round'),
+  );
+  assert.equal(roundsBefore.length, 2);
+  assert.equal(roundsBefore[0]?.open, false);
+  openBlock(roundsBefore[0]);
+  assert.equal(roundsBefore[0]?.open, true);
+  comparison.resolve(
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [
+        {
+          path: 'messages[0].content',
+          kind: 'edit',
+          before: 'old-turn-1',
+          after: 'turn-1',
+          range: { start: 0, end: 6 },
+        },
+      ],
+      contextChanges: [
+        {
+          path: 'messages[0].content',
+          kind: 'edit',
+          before: 'old-turn-1',
+          after: 'turn-1',
+          range: { start: 0, end: 6 },
+        },
+      ],
+    }),
+  );
+  await settle();
+  const roundsAfter = descendants(element('content')).filter((item) =>
+    item.className.includes('block-round'),
+  );
+  assert.equal(roundsAfter.length, 2);
+  assert.match(roundsAfter[0]?.className ?? '', /diff-has-edit/);
+  assert.equal(roundsAfter[0]?.open, true, 'expanded round should remain open after diff loads');
 });

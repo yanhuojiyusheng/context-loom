@@ -11,7 +11,7 @@ interface Summary {
   complete: boolean;
   source?: 'pi-history' | 'pi-offline';
   piCapture?: 'memory' | 'standalone';
-  state?: 'in_progress' | 'complete' | 'interrupted';
+  state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
   usage?: unknown;
   cost?: { amount?: number } | null;
   responseId?: string | null;
@@ -970,10 +970,12 @@ const blockLabels: Record<string, string> = {
   memory: '记忆／项目指令',
   tools: '工具定义',
 };
+const renderedContentLimit = 200_000;
 // A small safe Markdown subset: never interpret model output as HTML.
 function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
   const json = jsonText(text, true);
   if (json !== undefined) return jsonView(json, jsonState);
+  if (text.length > renderedContentLimit) return node('pre', text);
   const body = node('div', undefined, 'rendered-content');
   let code: string[] | null = null;
   function inline(parent: HTMLElement, value: string) {
@@ -1596,7 +1598,10 @@ function block(
         remoteImageLoaded = true;
         renderBody();
       });
-      body.replaceChildren(load);
+      const urlText = node('span', src, 'muted');
+      const wrap = node('div', undefined, 'remote-image-guard');
+      wrap.append(load, urlText);
+      body.replaceChildren(wrap);
     } else if (!raw && /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
       const preview = node('img', undefined, 'image-preview');
       preview.setAttribute('referrerpolicy', 'no-referrer');
@@ -1903,7 +1908,12 @@ function groupKeyOf(box: HTMLElement): string | undefined {
   const stable = groupStateKeys.get(box);
   if (stable !== undefined) return stable;
   const badge = box.children[0]?.children[1]?.textContent;
-  return badge === undefined ? undefined : `${box.className}|${badge}`;
+  if (badge === undefined) return undefined;
+  const baseClass = box.className
+    .split(/\s+/)
+    .filter((name) => name && name !== 'diff-has-edit' && name !== 'diff-has-new')
+    .join(' ');
+  return `${baseClass}|${badge}`;
 }
 function revealGroups(key: string | undefined): void {
   if (key === undefined) return;
@@ -2075,8 +2085,11 @@ function piOriginalRequestBlock(key: string) {
     loaded = true;
     body.replaceChildren(node('p', '读取中…', 'muted'));
     try {
-      body.replaceChildren(dump('请求体', await api<unknown>(`/api/pi/payload/${key}`), false));
+      body.replaceChildren(
+        dump('请求体', await api<unknown>(`/api/pi/payload/${encodeURIComponent(key)}`), false),
+      );
     } catch (error) {
+      loaded = false;
       body.replaceChildren(node('p', `原始请求读取失败：${String(error)}`, 'note'));
     }
   });
@@ -3120,12 +3133,21 @@ async function jumpToTokenPath(path: string): Promise<void> {
       }
     }
     if (target) {
-      for (const parent of details) {
-        if (
-          parent === target ||
-          Array.from(parent.querySelectorAll<HTMLElement>('details')).includes(target)
-        )
-          (parent as HTMLDetailsElement).open = true;
+      if (target.parentElement) {
+        let ancestor: HTMLElement | null = target;
+        while (ancestor && ancestor !== content) {
+          if (ancestor.tagName.toLowerCase() === 'details')
+            (ancestor as HTMLDetailsElement).open = true;
+          ancestor = ancestor.parentElement;
+        }
+      } else {
+        for (const parent of details) {
+          if (
+            parent === target ||
+            Array.from(parent.querySelectorAll<HTMLElement>('details')).includes(target)
+          )
+            (parent as HTMLDetailsElement).open = true;
+        }
       }
       target.classList.remove('chart-jump-highlight');
       void target.offsetWidth;
@@ -3384,6 +3406,7 @@ type RequestComparisonState = {
   block: HTMLDetailsElement;
   body: HTMLElement;
   state: 'idle' | 'loading' | 'loaded' | 'error';
+  abort?: AbortController | undefined;
   result?: RequestComparison;
   diff?: ContextDiffIndex;
 };
@@ -3440,13 +3463,17 @@ function renderComparison(body: HTMLElement, result: RequestComparison) {
 async function loadRequestComparison(entry: RequestComparisonState, force = false): Promise<void> {
   if (entry.state === 'loading') return;
   if (entry.state === 'loaded' && !force) return;
+  entry.abort?.abort();
+  const controller = newAbortController();
+  entry.abort = controller;
   entry.state = 'loading';
   entry.body.replaceChildren(node('p', '正在读取请求差异…', 'muted'));
   try {
     const result = await api<RequestComparison>(
       `/api/requests/${encodeURIComponent(entry.id)}?compare=previous`,
+      controller ? { signal: controller.signal } : {},
     );
-    if (requestComparison !== entry) return;
+    if (requestComparison !== entry || controller?.signal.aborted) return;
     entry.state = 'loaded';
     entry.result = result;
     entry.diff = buildContextDiff(result);
@@ -3454,11 +3481,13 @@ async function loadRequestComparison(entry: RequestComparisonState, force = fals
     if (mode === 'conversation' && detail?.id === entry.id) {
       preserveContentViews(render);
     }
-  } catch {
-    if (requestComparison !== entry) return;
+  } catch (error) {
+    if (requestComparison !== entry || isAbort(error)) return;
     entry.state = 'error';
     entry.diff = buildContextDiff({ status: 'not-captured' });
     entry.body.replaceChildren(node('p', '请求差异读取失败。收起后重新展开可重试。', 'muted'));
+  } finally {
+    if (entry.abort === controller) entry.abort = undefined;
   }
 }
 
@@ -3469,6 +3498,7 @@ function ensureRequestComparison(id: string, canCompare: boolean): RequestCompar
     }
     return requestComparison;
   }
+  requestComparison?.abort?.abort();
   const block = node('details', undefined, 'request-comparison');
   const body = node('div', undefined, 'request-diff-body');
   block.append(node('summary', '与上一次发送对比'), body);
@@ -3511,7 +3541,11 @@ function highlightJumpFocus(target: HTMLElement) {
   target.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
 }
 
-function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
+let diffJumpSequence = 0;
+
+async function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
+  const jumpId = ++diffJumpSequence;
+  const generation = appendGeneration;
   const content = el('content');
   if (target.kind === 'tools' || target.kind === 'tool') {
     const toolsBox = findElement(content, (item) =>
@@ -3540,11 +3574,18 @@ function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
     highlightJumpFocus(mark ?? toolItem);
     return;
   }
-  if (target.groupKey !== undefined) revealGroups(target.groupKey);
-  const card =
-    target.kind === 'deleted'
+  const locateCard = () => {
+    if (target.groupKey !== undefined) revealGroups(target.groupKey);
+    return target.kind === 'deleted'
       ? findElement(content, (item) => item.dataset.deletedIndex === String(target.deletedIndex))
       : findElement(content, (item) => item.dataset.messageIndex === String(target.messageIndex));
+  };
+  let card = locateCard();
+  while (!card && appendingGeneration === generation && jumpId === diffJumpSequence) {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    if (jumpId !== diffJumpSequence || generation !== appendGeneration) return;
+    card = locateCard();
+  }
   if (!card) return;
   const blocks = collectElements(
     card,
@@ -3633,6 +3674,7 @@ function renderDiffJumpBar(
 
 function render() {
   if (mode === 'pi-current' || !detail) return;
+  lastDiffJumpFocus = undefined;
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const reconstructed = detail.source === 'pi-history';
@@ -4734,28 +4776,36 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
       return record;
     const historyUsage = cacheStats(candidate.usage);
     const capturedUsage = summaryCacheStats(record);
+    const hasUsage =
+      capturedUsage.input !== undefined ||
+      capturedUsage.output !== undefined ||
+      capturedUsage.cached !== undefined ||
+      historyUsage.input !== undefined ||
+      historyUsage.output !== undefined ||
+      historyUsage.cached !== undefined;
     const combined = {
       ...record,
       historyEntryId: candidate.id,
-      ...(historyUsage.input !== undefined ||
-      historyUsage.output !== undefined ||
-      historyUsage.cached !== undefined
+      ...(hasUsage
         ? {
             usage: {
               ...object(candidate.usage),
-              ...(historyUsage.input === undefined && capturedUsage.input !== undefined
-                ? { prompt_tokens: capturedUsage.input }
+              ...object(record.usage),
+              ...(capturedUsage.input === undefined && historyUsage.input !== undefined
+                ? { prompt_tokens: historyUsage.input }
                 : {}),
-              ...(historyUsage.output === undefined && capturedUsage.output !== undefined
-                ? { completion_tokens: capturedUsage.output }
+              ...(capturedUsage.output === undefined && historyUsage.output !== undefined
+                ? { completion_tokens: historyUsage.output }
                 : {}),
-              ...(historyUsage.cached === undefined && capturedUsage.cached !== undefined
-                ? { cached_tokens: capturedUsage.cached }
+              ...(capturedUsage.cached === undefined && historyUsage.cached !== undefined
+                ? { cached_tokens: historyUsage.cached }
                 : {}),
             },
           }
         : {}),
-      ...(candidate.model ? { model: candidate.model } : {}),
+      ...(candidate.model && !record.responseModel && !record.model
+        ? { model: candidate.model }
+        : {}),
       cost: record.cost ?? candidate.cost ?? null,
     };
     if (!Object.hasOwn(combined, 'usage')) legacyUsage.set(combined, capturedUsage);
@@ -5185,15 +5235,19 @@ function renderMetricChart(
 // Keep the plot as wide as its column when the window is resized; one frame of drag = one redraw.
 if (typeof window !== 'undefined') {
   let resizeFrame: number | undefined;
+  const redrawOnResize = () => {
+    if (sessionId === null) renderHomeOverview();
+    else renderChart();
+  };
   window.addEventListener('resize', () => {
     if (typeof requestAnimationFrame !== 'function') {
-      renderChart();
+      redrawOnResize();
       return;
     }
     if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
     resizeFrame = requestAnimationFrame(() => {
       resizeFrame = undefined;
-      renderChart();
+      redrawOnResize();
     });
   });
 }
@@ -5400,11 +5454,21 @@ async function jumpToChartPoint(item: Summary) {
         : requestMessageIndex !== undefined &&
           message.dataset.messageIndex === String(requestMessageIndex),
     );
-    const containers = target
-      ? Array.from(content.querySelectorAll<HTMLDetailsElement>('details')).filter((candidate) =>
-          Array.from(candidate.querySelectorAll<HTMLElement>('.message')).includes(target),
-        )
-      : [];
+    const containers: HTMLDetailsElement[] = [];
+    if (target) {
+      if (target.parentElement) {
+        let ancestor: HTMLElement | null = target.parentElement;
+        while (ancestor && ancestor !== content) {
+          if (ancestor.tagName.toLowerCase() === 'details')
+            containers.push(ancestor as HTMLDetailsElement);
+          ancestor = ancestor.parentElement;
+        }
+      } else {
+        for (const candidate of Array.from(content.querySelectorAll<HTMLDetailsElement>('details')))
+          if (Array.from(candidate.querySelectorAll<HTMLElement>('.message')).includes(target))
+            containers.push(candidate);
+      }
+    }
     return { containers, target };
   };
   // 目标可能还在等待分帧插入；每帧查一次，找到就滚动，不必等后面的轮次全部加载。
@@ -6196,7 +6260,9 @@ async function renderPiHistory() {
   // 历史投影不对应某一次完整请求，不能用某次请求的输入量计算各块占比。
   tokenBase = undefined;
   tokenBaseMeasured = false;
+  droppedThinking = {};
   backfilledTokens = {};
+  lastDiffJumpFocus = undefined;
   if (estimate) {
     const tools = tokenUnits.tools ?? 0;
     const estimated = estimate.estimated ?? 0;
@@ -6236,9 +6302,7 @@ async function renderPiHistory() {
     current.push(index);
   }
   const context = node('section', undefined, 'message-section');
-  const roundCount = messages
-    .slice(systemCount)
-    .filter((message) => message.role === 'user').length;
+  const roundCount = rounds.length;
   context.append(
     node('h2', `上下文 · ${messages.length} 条消息 · ${roundCount} 轮`),
     node('p', '按 pi 会话文件的父链投影；系统指令、模型与工具信息都取自 pi 写入的字段。', 'muted'),
@@ -6423,8 +6487,10 @@ function updatePiSyncError(status: PiSyncStatus | null) {
   }
   const messages = [syncActionError, syncStatusError, piSourcesError].filter(Boolean);
   const warning = el('pi-sync-error');
-  warning.textContent = messages.join('\n');
-  warning.hidden = messages.length === 0;
+  const nextText = messages.join('\n');
+  const nextHidden = messages.length === 0;
+  if (warning.textContent !== nextText) warning.textContent = nextText;
+  if (warning.hidden !== nextHidden) warning.hidden = nextHidden;
 }
 function renderHomeOverview() {
   if (homeRows !== undefined || !homePageReady) renderOverview([], [], true);
@@ -6955,7 +7021,10 @@ function renderList() {
         tokenCell.append(node('small', `（${totals.length}/${items.length}）`, 'session-coverage'));
       const requestCell = node('td', String(items.length));
       const interrupted = items.filter(
-        (item) => item.state === 'interrupted' || (item.state === undefined && !item.complete),
+        (item) =>
+          item.state === 'interrupted' ||
+          item.state === 'error' ||
+          (item.state === undefined && !item.complete),
       ).length;
       if (interrupted)
         requestCell.append(node('small', ` · ${interrupted} 条残缺`, 'session-coverage'));
@@ -7060,11 +7129,18 @@ let statusWarnings: string[] = [];
 let statusConnected = false;
 function renderWarnings() {
   const messages = [...operationErrors.values(), ...statusWarnings];
-  el('warning').hidden = messages.length === 0;
-  el('warning').textContent = messages.join('\n');
-  if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:')))
-    el('connection').textContent = '连接或读取失败';
-  else if (statusConnected) el('connection').textContent = '本地已连接 · 每 2 秒更新';
+  const warning = el('warning');
+  const nextHidden = messages.length === 0;
+  const nextText = messages.join('\n');
+  if (warning.hidden !== nextHidden) warning.hidden = nextHidden;
+  if (warning.textContent !== nextText) warning.textContent = nextText;
+  const connection = el('connection');
+  if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:'))) {
+    if (connection.textContent !== '连接或读取失败') connection.textContent = '连接或读取失败';
+  } else if (statusConnected) {
+    if (connection.textContent !== '本地已连接 · 每 2 秒更新')
+      connection.textContent = '本地已连接 · 每 2 秒更新';
+  }
 }
 function clearOperationError(scope: string) {
   if (operationErrors.delete(scope)) renderWarnings();
@@ -7078,10 +7154,16 @@ function showError(error: unknown, scope: string, action?: string) {
         : error instanceof Error
           ? error.message
           : String(error);
+  operationErrors.delete(scope);
   operationErrors.set(
     scope,
     action && !(error instanceof ApiResponseError) ? `${action}失败：${message}` : message,
   );
+  while (operationErrors.size > 32) {
+    const oldest = operationErrors.keys().next().value;
+    if (oldest === undefined) break;
+    operationErrors.delete(oldest);
+  }
   renderWarnings();
 }
 async function refresh() {
@@ -7421,9 +7503,12 @@ if (typeof document.addEventListener === 'function') {
     window.scrollTo({ left: jump.left, top: jump.top, behavior: 'instant' });
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') cancelPiCurrent();
-    else {
-      void renderPiCurrent();
+    if (document.visibilityState === 'hidden') {
+      cancelPiCurrent();
+      if (pollTimer !== undefined) clearTimeout(pollTimer);
+      pollTimer = undefined;
+    } else {
+      if (sessionId !== null && (mode === 'pi-current' || !piCurrentView)) void renderPiCurrent();
       poll();
     }
   });
