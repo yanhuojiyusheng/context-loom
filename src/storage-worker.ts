@@ -79,7 +79,8 @@ port.on(
           result = storage.deletePiPayloads(...(args as Parameters<Storage['deletePiPayloads']>));
           break;
         case 'idleMaintenance':
-          storage.checkpoint('truncate', 0);
+          storage.checkpoint('passive', 0);
+          storage.checkpoint('truncate', 25);
           result = storage.maintenance();
           break;
         case 'maintenance':

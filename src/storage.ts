@@ -1303,8 +1303,12 @@ export class Storage {
     return unchanged;
   }
 
+  private get deferCostWrites(): boolean {
+    return this.readOnly || this.homeWorker;
+  }
+
   private piCostWriter(sourceId: string) {
-    if (this.readOnly)
+    if (this.deferCostWrites)
       return (id: string, hash: string, snapshot: CostSnapshot) => {
         this.piHistoryBackfill?.costs.push({ sourceId, id, hash, snapshot });
       };
@@ -1954,111 +1958,114 @@ export class Storage {
   }
 
   private buildHomeRows(session: string, resolveTitle: boolean): HomeSessionRow[] {
-    // On the auxiliary connection, read costs for the index and let the overview persist them.
-    const records = this.list([session], !this.homeWorker);
-    const ids = this.db
-      .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status<>'cleaned'")
-      .all(session)
-      .map((row) => String(row.id));
-    const sources = ids.length ? this.listPiSources(ids) : [];
-    const previousTitles = this.db
-      .prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?')
-      .all(session);
-    if (
-      sources.length === 1 &&
-      this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
-    )
-      return [];
-    const make = (
-      items: typeof records,
-      source: (typeof sources)[number] | undefined,
-      conflict: boolean,
-    ): HomeSessionRow => {
-      const actual: Record<string, unknown>[] = items.map((item) => ({
-        ...item.summary,
-        branchId: item.branchId,
-        createdAt: item.createdAt,
-      }));
-      const usage = sumUsage(actual);
-      const sourceTokens =
-        typeof source?.totalTokens === 'number' && source.totalTokens > 0
-          ? source.totalTokens
-          : null;
-      const nonblank = (value: unknown): value is string =>
-        typeof value === 'string' && value.trim().length > 0;
-      const model =
-        actual.map((item) => item.responseModel).find(nonblank) ??
-        actual.map((item) => item.model).find(nonblank) ??
-        (nonblank(source?.lastModel) ? source.lastModel : null);
-      const updated =
-        [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
-      const costs = source ? object(source.sessionCosts) : sumSessionCosts([], actual);
-      const key = conflict ? `source:${String(source?.id)}` : `session:${session}`;
-      const previousRow = previousTitles.find((row) => row.key === key);
-      const previous = object(previousRow ? JSON.parse(String(previousRow.summary)) : undefined);
-      const candidates = actual.map((item) => titlePreview(item.firstUser)).filter(nonblank);
-      const sourceTitle = titlePreview(source?.firstUser);
-      if (sourceTitle) candidates.push(sourceTitle);
-      const previousTitle = titlePreview(previous.firstUser);
-      let firstUser =
-        candidates.find((text) => !isTitleContinuation(text)) ??
-        previousTitle ??
-        candidates[0] ??
-        null;
-      let titleResolved =
-        previous.titleResolved === true && (!previous.firstUser || previousTitle !== null);
-      // Only sessions on a viewed page may open one request; a global metadata refresh must not scan bodies.
-      if (!firstUser && !titleResolved && resolveTitle) {
-        firstUser = readSourceTitle(source);
-        if (!firstUser || isTitleContinuation(firstUser)) {
-          const latest = items[0];
-          const row =
-            latest && this.db.prepare('SELECT request FROM records WHERE id=?').get(latest.id);
-          const requestTitle = row
-            ? firstUserTitle(requestContext(this.restore(String(row.request))).messages)
+    const compute = (): HomeSessionRow[] => {
+      // On the auxiliary connection, read costs for the index and let the overview persist them.
+      const records = this.list([session], !this.homeWorker);
+      const ids = this.db
+        .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status<>'cleaned'")
+        .all(session)
+        .map((row) => String(row.id));
+      const sources = ids.length ? this.listPiSources(ids) : [];
+      const previousTitles = this.db
+        .prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?')
+        .all(session);
+      if (
+        sources.length === 1 &&
+        this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
+      )
+        return [];
+      const make = (
+        items: typeof records,
+        source: (typeof sources)[number] | undefined,
+        conflict: boolean,
+      ): HomeSessionRow => {
+        const actual: Record<string, unknown>[] = items.map((item) => ({
+          ...item.summary,
+          branchId: item.branchId,
+          createdAt: item.createdAt,
+        }));
+        const usage = sumUsage(actual);
+        const sourceTokens =
+          typeof source?.totalTokens === 'number' && source.totalTokens > 0
+            ? source.totalTokens
             : null;
-          if (requestTitle && (!isTitleContinuation(requestTitle) || !firstUser))
-            firstUser = requestTitle;
+        const nonblank = (value: unknown): value is string =>
+          typeof value === 'string' && value.trim().length > 0;
+        const model =
+          actual.map((item) => item.responseModel).find(nonblank) ??
+          actual.map((item) => item.model).find(nonblank) ??
+          (nonblank(source?.lastModel) ? source.lastModel : null);
+        const updated =
+          [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
+        const costs = source ? object(source.sessionCosts) : sumSessionCosts([], actual);
+        const key = conflict ? `source:${String(source?.id)}` : `session:${session}`;
+        const previousRow = previousTitles.find((row) => row.key === key);
+        const previous = object(previousRow ? JSON.parse(String(previousRow.summary)) : undefined);
+        const candidates = actual.map((item) => titlePreview(item.firstUser)).filter(nonblank);
+        const sourceTitle = titlePreview(source?.firstUser);
+        if (sourceTitle) candidates.push(sourceTitle);
+        const previousTitle = titlePreview(previous.firstUser);
+        let firstUser =
+          candidates.find((text) => !isTitleContinuation(text)) ??
+          previousTitle ??
+          candidates[0] ??
+          null;
+        let titleResolved =
+          previous.titleResolved === true && (!previous.firstUser || previousTitle !== null);
+        // Only sessions on a viewed page may open one request; a global metadata refresh must not scan bodies.
+        if (!firstUser && !titleResolved && resolveTitle) {
+          firstUser = readSourceTitle(source);
+          if (!firstUser || isTitleContinuation(firstUser)) {
+            const latest = items[0];
+            const row =
+              latest && this.db.prepare('SELECT request FROM records WHERE id=?').get(latest.id);
+            const requestTitle = row
+              ? firstUserTitle(requestContext(this.restore(String(row.request))).messages)
+              : null;
+            if (requestTitle && (!isTitleContinuation(requestTitle) || !firstUser))
+              firstUser = requestTitle;
+          }
+          titleResolved = true;
         }
-        titleResolved = true;
-      }
-      return {
-        key,
-        sessionId: session,
-        sourceId: source ? String(source.id) : null,
-        conflict,
-        sessionName:
-          actual.map((item) => item.sessionName).find(nonblank) ??
-          (nonblank(source?.sessionName) ? source.sessionName : null),
-        firstUser,
-        ...(titleResolved ? { titleResolved: true } : {}),
-        ...(!firstUser && !titleResolved && (items.length || source)
-          ? { titleNeedsContext: true }
-          : {}),
-        question: items.find((item) => item.question)?.question ?? null,
-        ...(isPiCapture(actual[0]?.piCapture) ? { piCapture: actual[0].piCapture } : {}),
-        requests: items.length,
-        interrupted: items.filter(
-          (item) => item.status === 'interrupted' || item.status === 'error',
-        ).length,
-        tokens: usage.totalCount ? usage.totalTokens : sourceTokens,
-        tokenCount: usage.totalCount,
-        model,
-        updated,
-        cost: {
-          amount: Number(costs.amount ?? 0),
-          covered: Number(costs.covered ?? 0),
-          count: Number(costs.count ?? 0),
-        },
-        ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
+        return {
+          key,
+          sessionId: session,
+          sourceId: source ? String(source.id) : null,
+          conflict,
+          sessionName:
+            actual.map((item) => item.sessionName).find(nonblank) ??
+            (nonblank(source?.sessionName) ? source.sessionName : null),
+          firstUser,
+          ...(titleResolved ? { titleResolved: true } : {}),
+          ...(!firstUser && !titleResolved && (items.length || source)
+            ? { titleNeedsContext: true }
+            : {}),
+          question: items.find((item) => item.question)?.question ?? null,
+          ...(isPiCapture(actual[0]?.piCapture) ? { piCapture: actual[0].piCapture } : {}),
+          requests: items.length,
+          interrupted: items.filter(
+            (item) => item.status === 'interrupted' || item.status === 'error',
+          ).length,
+          tokens: usage.totalCount ? usage.totalTokens : sourceTokens,
+          tokenCount: usage.totalCount,
+          model,
+          updated,
+          cost: {
+            amount: Number(costs.amount ?? 0),
+            covered: Number(costs.covered ?? 0),
+            count: Number(costs.count ?? 0),
+          },
+          ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
+        };
       };
+      if (sources.length <= 1)
+        return records.length || sources.length ? [make(records, sources[0], false)] : [];
+      return [
+        ...(records.length ? [make(records, undefined, false)] : []),
+        ...sources.map((source) => make([], source, true)),
+      ];
     };
-    if (sources.length <= 1)
-      return records.length || sources.length ? [make(records, sources[0], false)] : [];
-    return [
-      ...(records.length ? [make(records, undefined, false)] : []),
-      ...sources.map((source) => make([], source, true)),
-    ];
+    return this.deferCostWrites ? this.readTransaction(compute) : compute();
   }
 
   homeSessionPage(
@@ -2420,7 +2427,7 @@ export class Storage {
     const readCache = this.db.prepare(
       'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
     );
-    const writeCache = this.readOnly
+    const writeCache = this.deferCostWrites
       ? undefined
       : this.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary) VALUES (?,?,?)
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary`);
@@ -3098,7 +3105,7 @@ export class Storage {
           ...(cost ? { cost } : {}),
         };
       });
-    return this.readOnly ? mapRows() : this.transaction(mapRows);
+    return this.deferCostWrites ? mapRows() : this.transaction(mapRows);
   }
 
   /** Full entries of the active generation, decoding each compressed body once. */
@@ -3318,7 +3325,7 @@ export class Storage {
       ];
     });
     const encoded = JSON.stringify(records);
-    if (this.readOnly) {
+    if (this.deferCostWrites) {
       this.piHistoryBackfill?.views.push({
         sourceId,
         generation: source.generation as number,

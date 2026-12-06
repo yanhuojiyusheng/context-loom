@@ -161,16 +161,25 @@ export class HomeIndex {
 
   requestTitles(sessions: string[]): void {
     if (!sessions.length) return;
-    const pending = Number(
-      this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty WHERE resolve_title=1').get()?.n,
-    );
-    const mark = this.db.prepare(`INSERT INTO home_cache_dirty(session_id,revision,resolve_title)
-      VALUES(?,1,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,resolve_title=1
-      WHERE resolve_title=0`);
-    let available = 20 - pending;
-    for (const session of sessions) {
-      if (available <= 0) break;
-      if (mark.run(session).changes) available--;
+    const nested = this.db.isTransaction;
+    if (!nested) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const pending = Number(
+        this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty WHERE resolve_title=1').get()
+          ?.n,
+      );
+      const mark = this.db.prepare(`INSERT INTO home_cache_dirty(session_id,revision,resolve_title)
+        VALUES(?,1,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,resolve_title=1
+        WHERE resolve_title=0`);
+      let available = 20 - pending;
+      for (const session of sessions) {
+        if (available <= 0) break;
+        if (mark.run(session).changes) available--;
+      }
+      if (!nested) this.db.exec('COMMIT');
+    } catch (error) {
+      if (!nested && this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
     }
   }
 

@@ -33,7 +33,7 @@ type Job = {
 };
 
 export class AsyncStorage {
-  private readonly worker: Worker;
+  private worker!: Worker;
   private readonly path: string;
   private readonly readOnly: boolean;
   private reader: AsyncStorage | undefined;
@@ -42,12 +42,14 @@ export class AsyncStorage {
   private homePending: Promise<void> | undefined;
   private homeWorker: Worker | undefined;
   private readonly terminatingHomeWorkers = new Set<Promise<number>>();
-  private readonly fail: (error: Error) => void;
+  private fail!: (error: Error) => void;
+  private initializedOnce = false;
+  private writerRestarts = 0;
   private pendingHomeTitles: Promise<void> | undefined;
   private lastMaintenance: StorageMaintenance | null = null;
   private lastMaintenanceError: string | null = null;
   private readonly maintenanceTimer: ReturnType<typeof setInterval> | undefined;
-  private readonly ready: Promise<void>;
+  private ready!: Promise<void>;
   private nextId = 0;
   private costBatchId = 0;
   private failure: Error | undefined;
@@ -58,6 +60,7 @@ export class AsyncStorage {
   private readonly payload: Job[] = [];
   private recordTurns = 0;
   private readonly interactive: Job[] = [];
+  private interactiveWaitTurns = 0;
   private readonly background: Job[] = [];
   private readonly overview: Job[] = [];
   private overviewWaitTurns = 0;
@@ -74,9 +77,14 @@ export class AsyncStorage {
         void this.maintainWhenIdle().catch(() => {});
       }, 30_000).unref();
     }
-    this.worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
-      workerData: readOnly ? { path, readOnly } : path,
+    this.spawnMainWorker();
+  }
+
+  private spawnMainWorker(): void {
+    const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
+      workerData: this.readOnly ? { path: this.path, readOnly: this.readOnly } : this.path,
     });
+    this.worker = worker;
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
     this.ready = new Promise<void>((resolve, reject) => {
@@ -86,8 +94,7 @@ export class AsyncStorage {
     // Initialization may fail before the first operation observes it.
     void this.ready.catch(() => {});
     const fail = (error: Error) => {
-      this.failure = error;
-      readyReject(error);
+      if (this.worker !== worker) return;
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
       this.live.length = 0;
@@ -96,9 +103,24 @@ export class AsyncStorage {
       this.background.length = 0;
       this.overview.length = 0;
       this.inFlight = undefined;
+      if (
+        !this.readOnly &&
+        !this.closing &&
+        this.initializedOnce &&
+        this.path !== ':memory:' &&
+        this.writerRestarts < 3
+      ) {
+        this.writerRestarts++;
+        this.failure = undefined;
+        readyReject(error);
+        this.spawnMainWorker();
+        return;
+      }
+      this.failure = error;
+      readyReject(error);
     };
     this.fail = fail;
-    this.worker.on(
+    worker.on(
       'message',
       (message: {
         ready?: boolean;
@@ -107,10 +129,14 @@ export class AsyncStorage {
         error?: StorageErrorInfo | string;
         maintenance?: StorageMaintenance;
       }) => {
+        if (this.worker !== worker) return;
         if (message.ready !== undefined) {
           if (message.ready) {
+            this.initializedOnce = true;
+            this.failure = undefined;
             this.lastMaintenance = message.maintenance ?? null;
             readyResolve();
+            setImmediate(() => this.pump());
           } else fail(storageError(message.error ?? 'Storage worker failed'));
         } else if (message.id !== undefined) {
           const entry = this.pending.get(message.id);
@@ -124,9 +150,10 @@ export class AsyncStorage {
         }
       },
     );
-    this.worker.on('error', fail);
-    this.worker.on('exit', (code) => {
-      if (code !== 0 || this.pending.size) fail(new Error(`Storage worker exited (${code})`));
+    worker.on('error', fail);
+    worker.on('exit', (code) => {
+      if (this.worker !== worker) return;
+      if (!this.closing || this.pending.size) fail(new Error(`Storage worker exited (${code})`));
     });
   }
   async waitUntilReady(): Promise<void> {
@@ -140,9 +167,11 @@ export class AsyncStorage {
     const payloadTurn = this.recordTurns >= 2;
     const writes = payloadTurn ? this.payload : this.live;
     const otherWrites = payloadTurn ? this.live : this.payload;
-    // Allow one overview slice after eight other jobs even when live writes never drain.
+    // Allow one overview slice after eight other jobs and one interactive op after four writes
+    // even when live/payload writes never drain.
     const job =
       (this.overviewWaitTurns >= 8 ? this.overview.shift() : undefined) ??
+      (this.interactiveWaitTurns >= 4 ? this.interactive.shift() : undefined) ??
       writes.shift() ??
       otherWrites.shift() ??
       this.interactive.shift() ??
@@ -152,6 +181,8 @@ export class AsyncStorage {
     if (!job) return;
     this.overviewWaitTurns = this.overview.length ? this.overviewWaitTurns + 1 : 0;
     if (job.priority === 'overview') this.overviewWaitTurns = 0;
+    this.interactiveWaitTurns = this.interactive.length ? this.interactiveWaitTurns + 1 : 0;
+    if (job.priority === 'interactive') this.interactiveWaitTurns = 0;
     this.inFlight = job.id;
     try {
       // 预算按派发时的剩余量追加为最后一个参数：排队越久，SQLite 锁等待越短，不会把
@@ -242,6 +273,7 @@ export class AsyncStorage {
       return this.call<T>(method, args, 'interactive', undefined, signal);
     if (signal) await waitForRead(this.ready, signal);
     else await this.ready;
+    if (this.failure) throw this.failure;
     if (this.readerRetiring) {
       if (signal) await waitForRead(this.readerRetiring, signal);
       else await this.readerRetiring;
@@ -351,7 +383,7 @@ export class AsyncStorage {
     return this.read('list', [sessionIds]);
   }
   backfillAudit(): Promise<ReturnType<Storage['backfillAudit']>> {
-    return this.call('backfillAudit', [], 'live');
+    return this.call('backfillAudit', [], 'background');
   }
   auditBranchId(
     ...args: Parameters<Storage['auditBranchId']>
@@ -390,6 +422,10 @@ export class AsyncStorage {
     await (signal ? waitForRead(initialized, signal) : initialized);
     while (this.homePending) {
       await (signal ? waitForRead(this.homePending, signal) : this.homePending);
+    }
+    if (this.terminatingHomeWorkers.size > 0) {
+      const wait = Promise.allSettled([...this.terminatingHomeWorkers]).then(() => undefined);
+      await (signal ? waitForRead(wait, signal) : wait);
     }
     signal?.throwIfAborted();
     if (this.closing) throw new Error('Storage is closing');
@@ -776,6 +812,14 @@ export class AsyncStorage {
     this.closed ??= (async () => {
       try {
         await this.ready.catch(() => {});
+        // Close read-only and home auxiliary workers before the writer's final WAL TRUNCATE
+        // checkpoint so our own child connections never block the shutdown checkpoint.
+        await Promise.all([
+          this.reader?.close(),
+          this.readerRetiring?.catch(() => {}),
+          this.homeWorker?.terminate(),
+          ...this.terminatingHomeWorkers,
+        ]);
         if (!this.failure) await this.call('close', []);
       } finally {
         await Promise.all([
