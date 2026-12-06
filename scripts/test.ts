@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { run } from 'node:test';
@@ -34,6 +42,15 @@ function parsePositiveInt(value: string | undefined, flag: string): number {
     throw new Error(`${flag} expects a positive integer, got: ${value ?? '(missing)'}`);
   }
   return parsed;
+}
+
+function canonicalFile(file: string): string {
+  const abs = resolve(root, file);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    return abs;
+  }
 }
 
 function defaultConcurrency(): number {
@@ -311,7 +328,7 @@ async function main(): Promise<void> {
     });
     stream.on('test:summary', (event) => {
       if (event.file) {
-        fileDurations.set(relative(root, event.file), event.duration_ms);
+        fileDurations.set(relative(root, canonicalFile(event.file)), event.duration_ms);
       }
       if (!event.success) failed = true;
     });
@@ -340,7 +357,7 @@ async function main(): Promise<void> {
     switch (event.type) {
       case 'test:stdout':
       case 'test:stderr': {
-        const key = event.data.file ? resolve(root, event.data.file) : '(global)';
+        const key = event.data.file ? canonicalFile(event.data.file) : '(global)';
         fileOutput.set(key, appendBounded(fileOutput.get(key) ?? '', event.data.message));
         break;
       }
@@ -353,7 +370,7 @@ async function main(): Promise<void> {
       }
       case 'test:fail': {
         if (event.data.details.type === 'suite') break;
-        const absFile = event.data.file ? resolve(root, event.data.file) : undefined;
+        const absFile = event.data.file ? canonicalFile(event.data.file) : undefined;
         if (!sawSummary) failedCount++;
         failures.push({
           file: absFile,
@@ -367,7 +384,7 @@ async function main(): Promise<void> {
       }
       case 'test:summary': {
         if (event.data.file) {
-          const absFile = resolve(root, event.data.file);
+          const absFile = canonicalFile(event.data.file);
           fileDurations.set(relative(root, absFile), event.data.duration_ms);
           if (event.data.success) fileOutput.delete(absFile);
         } else {

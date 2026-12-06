@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -90,7 +90,9 @@ test('default test runner prints failing test details and captured output only f
     ].join('\n'),
   );
   try {
-    const result = await runRunner(['-j', '2', okFile, badFile]);
+    const alias = join(dir, 'alias-bad.test.ts');
+    await symlink(badFile, alias);
+    const result = await runRunner(['-j', '2', okFile, alias]);
     assert.equal(result.code, 1);
     assert.match(result.stdout.trim(), /^FAIL 1 failed, 1 passed \(0 skipped\)/);
     assert.match(result.stderr, /broken test/);

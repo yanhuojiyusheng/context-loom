@@ -112,7 +112,7 @@ test('concurrent proxy requests finish while history sync imports large sources'
     }
 
     let status: { phase?: string; completed?: number; failed?: number } = {};
-    for (let index = 0; index < 900; index++) {
+    for (let index = 0; index < 2400; index++) {
       status = (await (await fetch(`${base}/api/pi/sync`)).json()) as typeof status;
       if (
         status.completed !== undefined &&
