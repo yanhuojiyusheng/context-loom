@@ -21,6 +21,38 @@ const scanBatch = 64;
 const record = (value: unknown): PiRecord | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as PiRecord) : undefined;
 
+async function openVerifiedPiFile(source: Source) {
+  const root = await realpath(source.root);
+  const beforePath = await lstat(source.path);
+  if (!beforePath.isFile() || beforePath.isSymbolicLink())
+    throw new Error('Pi record is not a regular file');
+  const handle = await open(source.path, flags);
+  try {
+    const before = await handle.stat();
+    let resolved: string;
+    if (process.platform === 'linux') {
+      try {
+        resolved = await realpath(`/proc/self/fd/${handle.fd}`);
+      } catch {
+        resolved = await realpath(source.path);
+      }
+    } else {
+      resolved = await realpath(source.path);
+    }
+    if (
+      !before.isFile() ||
+      before.dev !== beforePath.dev ||
+      before.ino !== beforePath.ino ||
+      !isInsideSyncRoot(root, resolved)
+    )
+      throw new Error('Pi record is outside the configured session directory');
+    return { handle, stat: before };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
 /** An immutable, validated input prefix for canonical imports. Nothing is written to disk. */
 export async function readPiRecordedSource(
   source: Source,
@@ -31,25 +63,8 @@ export async function readPiRecordedSource(
     segments?: IntegritySegment[];
   } = {},
 ) {
-  const beforePath = await lstat(source.path);
-  if (!beforePath.isFile() || beforePath.isSymbolicLink())
-    throw new Error('Pi record is not a regular file');
-  const handle = await open(source.path, flags);
+  const { handle, stat: before } = await openVerifiedPiFile(source);
   try {
-    const before = await handle.stat();
-    let resolved: string;
-    try {
-      resolved = await realpath(`/proc/self/fd/${handle.fd}`);
-    } catch {
-      resolved = await realpath(source.path);
-    }
-    if (
-      !before.isFile() ||
-      before.dev !== beforePath.dev ||
-      before.ino !== beforePath.ino ||
-      !isInsideSyncRoot(source.root, resolved)
-    )
-      throw new Error('Pi record is outside the configured session directory');
     const size = options.limitBytes ?? before.size;
     const maxBytes = options.maxBytes ?? piCurrentMaxBytes;
     if (size > maxBytes || size < 0 || size > before.size)
@@ -131,30 +146,7 @@ export class PiCurrentFiles {
     }
   }
   private async opened(source: Source) {
-    const before = await lstat(source.path);
-    if (!before.isFile() || before.isSymbolicLink())
-      throw new Error('Pi record is not a regular file');
-    const handle = await open(source.path, flags);
-    try {
-      const actual = await handle.stat();
-      let resolved: string;
-      try {
-        resolved = await realpath(`/proc/self/fd/${handle.fd}`);
-      } catch {
-        resolved = await realpath(source.path);
-      }
-      if (
-        !actual.isFile() ||
-        before.dev !== actual.dev ||
-        before.ino !== actual.ino ||
-        !isInsideSyncRoot(source.root, resolved)
-      )
-        throw new Error('Pi record is outside the configured session directory');
-      return handle;
-    } catch (error) {
-      await handle.close();
-      throw error;
-    }
+    return (await openVerifiedPiFile(source)).handle;
   }
   private async header(source: Source): Promise<string | undefined> {
     const handle = await this.opened(source);
@@ -205,8 +197,10 @@ export class PiCurrentFiles {
           const entries = await readdir(current.path, { withFileTypes: true });
           for (const item of entries) {
             const path = join(current.path, item.name);
-            if (item.isDirectory()) pending.push({ path, depth: current.depth + 1 });
-            else if (item.isFile() && item.name.endsWith('.jsonl')) {
+            if (item.isDirectory()) {
+              if (item.name !== 'subagent-artifacts')
+                pending.push({ path, depth: current.depth + 1 });
+            } else if (item.isFile() && item.name.endsWith('.jsonl')) {
               if (++files > 10000) throw new Error('Pi record scan exceeds its file limit');
               sources.push({ path, root });
             }

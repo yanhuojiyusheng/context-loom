@@ -50,11 +50,12 @@ function userTexts(messages: readonly unknown[]): Set<string> | null {
 function describe(body: string): Pick<Queued, 'model' | 'tail'> {
   try {
     const parsed = asObject(JSON.parse(body));
-    const context = requestContext(parsed ?? {});
+    const envelope = asObject(parsed?.payload) ?? parsed;
+    const context = requestContext(envelope ?? {});
     const messages = Array.isArray(context.messages) ? context.messages : [];
     const last = [...messages].reverse().find((message) => asObject(message)?.role === 'user');
     const tail = asObject(last) ? textOf(asObject(last)?.content).trim() : '';
-    return { model: parsed?.model, tail: tail || null };
+    return { model: envelope?.model, tail: tail || null };
   } catch {
     return { model: undefined, tail: null };
   }

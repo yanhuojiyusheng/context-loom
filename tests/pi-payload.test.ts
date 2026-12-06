@@ -87,3 +87,20 @@ test('较新的匹配请求不会被未到达代理的旧请求顶替', async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('外层 { sessionId, payload } 封包仍按内层模型和末条用户消息防错配', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
+  try {
+    const store = new PiPayloadStore(dir);
+    const first = { model: 'model-a', messages: [{ role: 'user', content: 'first prompt' }] };
+    const second = { model: 'model-b', messages: [{ role: 'user', content: 'second prompt' }] };
+    await store.put('s', JSON.stringify({ sessionId: 's', payload: first }));
+    await store.put('s', JSON.stringify({ sessionId: 's', payload: second }));
+    assert.equal(
+      store.take('s', { model: 'model-c', messages: [{ role: 'user', content: 'unrelated' }] }),
+      undefined,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

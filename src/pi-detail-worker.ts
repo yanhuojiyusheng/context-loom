@@ -1,5 +1,10 @@
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { type PiRecord, piHistoryTools, piSystemContent, projectPiBranch } from './pi-history.ts';
+import {
+  hydratePiEntries,
+  piHistoryTools,
+  piSystemContent,
+  projectPiBranch,
+} from './pi-history.ts';
 import { piHistoryThinking } from './pi-thinking.ts';
 import { decodeResponse, object } from './protocol.ts';
 import type { Storage } from './storage.ts';
@@ -35,18 +40,7 @@ export type RecordDetailResult = {
 
 export function buildPiDetail(job: PiDetailJob) {
   const { rows, source, header, leaf, compact } = job;
-  const legacy = header && (header.version === undefined || header.version === 1);
-  const migrateHooks = legacy || header?.version === 2;
-  const entries = rows.map((row, index) => {
-    const raw = row.raw as Record<string, unknown>;
-    const data = { ...raw };
-    const message = object(raw.message);
-    if (migrateHooks && raw.type === 'message' && message?.role === 'hookMessage')
-      data.message = { ...message, role: 'custom' };
-    if (legacy && raw.type === 'compaction' && typeof raw.firstKeptEntryIndex === 'number')
-      data.firstKeptEntryId = rows[raw.firstKeptEntryIndex - 1]?.id;
-    return { ...row, line: index + 2, raw, data };
-  });
+  const entries = hydratePiEntries(rows, header);
   if (leaf !== null && !entries.some((entry) => entry.id === leaf)) return null;
   const parents = new Set(entries.map((entry) => entry.parentId));
   const leaves = entries.filter((entry) => !parents.has(entry.id)).map((entry) => entry.id);
@@ -145,10 +139,7 @@ if (!isMainThread && parentPort) {
         return;
       }
       if (message.kind === 'thinking') {
-        const entries = message.rows.map((row, index) => {
-          const raw = (row.raw ?? {}) as PiRecord;
-          return { ...row, raw, data: raw, line: index + 2 };
-        });
+        const entries = hydratePiEntries(message.rows);
         const selected = projectPiBranch(entries, message.branchId ?? undefined);
         const projection =
           !selected.path.length && message.branchId ? projectPiBranch(entries) : selected;

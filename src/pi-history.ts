@@ -258,6 +258,46 @@ export class PiHistoryParser {
   }
 }
 
+export interface StoredPiEntryRow {
+  id: string;
+  parentId: string | null;
+  type: string;
+  offset: number;
+  raw: unknown;
+}
+
+/**
+ * Hydrate persisted Pi history rows with the same v1/v2 migration rules `PiHistoryParser` uses
+ * on raw JSONL: migrate `hookMessage` -> `custom` and resolve 1-based `firstKeptEntryIndex`.
+ */
+export function hydratePiEntries<T extends StoredPiEntryRow>(
+  rows: readonly T[],
+  header?: Record<string, unknown>,
+): Array<T & PiHistoryEntry> {
+  const legacy =
+    header !== undefined
+      ? header.version === undefined || header.version === 1
+      : rows.some((row) => row.id.startsWith('v1:'));
+  const migrateHooks = header !== undefined ? legacy || header.version === 2 : true;
+  return rows.map((row, index) => {
+    const raw = isRecord(row.raw) ? row.raw : {};
+    const data: PiRecord = { ...raw, id: row.id, parentId: row.parentId };
+    if (
+      migrateHooks &&
+      row.type === 'message' &&
+      isRecord(raw.message) &&
+      raw.message.role === 'hookMessage'
+    ) {
+      data.message = { ...raw.message, role: 'custom' };
+    }
+    if (legacy && row.type === 'compaction' && typeof raw.firstKeptEntryIndex === 'number') {
+      const keptIndex = raw.firstKeptEntryIndex - 1;
+      data.firstKeptEntryId = keptIndex === index ? row.id : rows[keptIndex]?.id;
+    }
+    return { ...row, line: index + 2, raw, data };
+  });
+}
+
 export interface PiBranchProjection {
   path: PiHistoryEntry[];
   contextEntries: PiHistoryEntry[];

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  hydratePiEntries,
   PiHistoryParser,
   parsePiHistory,
   piHistoryTools,
@@ -442,4 +443,44 @@ test('projects custom and branch summary entries and ignores unknown state entri
     },
     { role: 'branchSummary', summary: 'branch', fromId: 'old', timestamp: Date.parse(timestamp) },
   ]);
+});
+
+test('hydratePiEntries aligns v1 firstKeptEntryIndex and hookMessage migration with parser', () => {
+  const rows = [
+    {
+      id: 'v1:2',
+      parentId: null,
+      type: 'message',
+      offset: 0,
+      raw: { type: 'message', message: { role: 'user', content: 'first' } },
+    },
+    {
+      id: 'v1:3',
+      parentId: 'v1:2',
+      type: 'message',
+      offset: 10,
+      raw: { type: 'message', message: { role: 'hookMessage', content: 'hook' } },
+    },
+    {
+      id: 'v1:4',
+      parentId: 'v1:3',
+      type: 'compaction',
+      offset: 20,
+      raw: { type: 'compaction', firstKeptEntryIndex: 2, summary: 'sum' },
+    },
+    {
+      id: 'v1:5',
+      parentId: 'v1:4',
+      type: 'compaction',
+      offset: 30,
+      raw: { type: 'compaction', firstKeptEntryIndex: 4, summary: 'self' },
+    },
+  ];
+  const hydrated = hydratePiEntries(rows, { type: 'session', id: 's', version: 1 });
+  assert.equal((hydrated[1]?.data.message as { role?: string } | undefined)?.role, 'custom');
+  assert.equal(hydrated[2]?.data.firstKeptEntryId, 'v1:3');
+  assert.equal(hydrated[3]?.data.firstKeptEntryId, 'v1:5');
+  const projection = projectPiBranch(hydrated, 'v1:4');
+  assert.equal(projection.diagnostics.length, 0);
+  assert.equal(projection.messages[1]?.role, 'custom');
 });

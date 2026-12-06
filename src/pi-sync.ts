@@ -12,7 +12,12 @@ import {
   workerData,
 } from 'node:worker_threads';
 import type { AsyncStorage } from './async-storage.ts';
-import { type PiHistoryEntry, PiHistoryParser, type PiRecord } from './pi-history.ts';
+import {
+  hydratePiEntries,
+  type PiHistoryEntry,
+  PiHistoryParser,
+  type PiRecord,
+} from './pi-history.ts';
 import {
   appendSegment,
   hashSegment,
@@ -581,6 +586,7 @@ export type PiSyncOptions = {
 export class PiSync {
   private running: Promise<void> | undefined;
   private activeOnly = false;
+  private runningFullScan = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
   private prioritySession: string | undefined;
@@ -705,13 +711,14 @@ export class PiSync {
     verification?: CleanupVerification,
   ): Promise<void> {
     if (this.running) {
-      if (!this.activeOnly && !target && !verification) return this.running;
+      if (this.runningFullScan && mode === 'all' && !target && !verification) return this.running;
       return this.running.then(() =>
         this.stopped ? undefined : this.scan(mode, target, verification),
       );
     }
     this.stopped = false;
     this.controller = new AbortController();
+    this.runningFullScan = mode === 'all' && !target && !verification;
     this.running = this.run(
       mode,
       undefined,
@@ -721,6 +728,7 @@ export class PiSync {
     ).finally(() => {
       this.closeFileWorker();
       this.running = undefined;
+      this.runningFullScan = false;
       this.startPriorityScan();
     });
     return this.running;
@@ -830,12 +838,23 @@ export class PiSync {
       (await this.storage.listHiddenPiSessions()).map((value) => value.sessionId),
     );
     const { importPiFileRequests } = await import('./pi-request-import.ts');
+    const resolvedTargets = targets
+      ? await Promise.all(
+          targets.map(async (target) => ({
+            root: await realpath(target.root).catch(() => target.root),
+            configuredRoot: target.root,
+            path: target.path,
+          })),
+        )
+      : undefined;
     for (const source of await this.storage.listPiSourceRefs()) {
       if (this.stopped) return;
       if (
-        targets &&
-        !targets.some(
-          (target) => target.root === source.root && (!target.path || target.path === source.path),
+        resolvedTargets &&
+        !resolvedTargets.some(
+          (target) =>
+            (target.root === source.root || target.configuredRoot === source.root) &&
+            (!target.path || target.path === source.path),
         )
       )
         continue;
@@ -844,31 +863,27 @@ export class PiSync {
       const active = (await this.storage.listPiGenerations(id)).find((value) => value.active);
       if (!active || active.checkpoint?.requestFormat === 'requests') continue;
       try {
-        const entries: PiHistoryEntry[] = [];
+        const storedRows: Array<{
+          id: string;
+          parentId: string | null;
+          type: string;
+          offset: number;
+          raw: unknown;
+        }> = [];
         let offset = -1;
         let revision: string | undefined;
         while (!this.stopped) {
           const result = await batch(id, offset, 32, 1024 * 1024, revision);
           revision = result.revision;
-          for (const row of result.rows) {
-            const raw = row.raw as PiRecord;
-            const data: PiRecord = { ...raw, id: row.id, parentId: row.parentId };
-            if (row.type === 'compaction' && typeof data.firstKeptEntryIndex === 'number')
-              data.firstKeptEntryId = entries[data.firstKeptEntryIndex]?.id;
-            entries.push({
-              id: row.id,
-              parentId: row.parentId,
-              type: row.type,
-              line: entries.length + 2,
-              offset: row.offset,
-              raw,
-              data,
-            });
-          }
+          for (const row of result.rows) storedRows.push(row);
           if (result.done) break;
           if (result.nextAfter <= offset) throw new Error('Pi import batch made no progress');
           offset = result.nextAfter;
         }
+        const entries: PiHistoryEntry[] = hydratePiEntries(
+          storedRows,
+          active.checkpoint?.header as Record<string, unknown> | undefined,
+        );
         if (!entries.length || this.stopped) continue;
         await importPiFileRequests(
           {
@@ -1429,6 +1444,7 @@ export class PiSync {
               status: 'missing',
             });
             this.committed.delete(String(source.id));
+            this.verifiedFiles.delete(String(source.path));
           }
         }
       }
@@ -1476,6 +1492,7 @@ export class PiSync {
           )
         ) {
           this.committed.delete(id);
+          this.verifiedFiles.delete(candidate.path);
           continue;
         }
         const conflicting = (counts.get(metadata.sessionId)?.size ?? 0) > 1;
