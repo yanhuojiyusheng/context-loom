@@ -13,16 +13,18 @@ import {
 } from './pi-history.ts';
 import { type IntegritySegment, verifySegments } from './pi-integrity.ts';
 import { isInsideSyncRoot } from './pi-sync.ts';
+import { waitForRead } from './read-deadline.ts';
 
 type Source = { path: string; root: string };
 const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-/** Records opened per directory-scan batch; one at a time left the socket idle for seconds. */
-const scanBatch = 64;
+/** Records opened per directory-scan batch; kept modest so scans do not starve dns.lookup. */
+const scanBatch = 16;
+const maxConcurrentViews = 4;
 const record = (value: unknown): PiRecord | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as PiRecord) : undefined;
 
-async function openVerifiedPiFile(source: Source) {
-  const root = await realpath(source.root);
+async function openVerifiedPiFile(source: Source, rootAlreadyCanonical = false) {
+  const root = rootAlreadyCanonical ? source.root : await realpath(source.root);
   const beforePath = await lstat(source.path);
   if (!beforePath.isFile() || beforePath.isSymbolicLink())
     throw new Error('Pi record is not a regular file');
@@ -116,10 +118,14 @@ export class PiCurrentFiles {
   private readonly now: () => number;
   private indexedAt = -Infinity;
   private indexing: Promise<void> | undefined;
+  private indexingForced = false;
   private readonly index = new Map<string, Source[]>();
   private readonly cached = new Map<string, { key: string; bytes: number; view: PiCurrentView }>();
   private cachedBytes = 0;
   private readonly cacheMaxBytes: number;
+  private readonly inFlightViews = new Map<string, Promise<PiCurrentView | undefined>>();
+  private activeViews = 0;
+  private readonly viewWaiters: Array<() => void> = [];
   constructor(
     roots: readonly string[],
     options: { maxBytes?: number; cacheMaxBytes?: number; now?: () => number } = {},
@@ -145,11 +151,11 @@ export class PiCurrentFiles {
       this.cachedBytes -= oldest[1].bytes;
     }
   }
-  private async opened(source: Source) {
-    return (await openVerifiedPiFile(source)).handle;
+  private async opened(source: Source, rootAlreadyCanonical = false) {
+    return (await openVerifiedPiFile(source, rootAlreadyCanonical)).handle;
   }
   private async header(source: Source): Promise<string | undefined> {
-    const handle = await this.opened(source);
+    const handle = await this.opened(source, true);
     try {
       const chunks: Buffer[] = [];
       let offset = 0;
@@ -171,8 +177,13 @@ export class PiCurrentFiles {
     }
   }
   private async discover(force: boolean): Promise<void> {
-    if (this.indexing) return this.indexing;
+    if (this.indexing) {
+      if (!force || this.indexingForced) return this.indexing;
+      await this.indexing.catch(() => {});
+      if (this.indexing) return this.indexing;
+    }
     if (!force && this.now() - this.indexedAt < 5000) return;
+    this.indexingForced = force;
     this.indexing = (async () => {
       const next = new Map<string, Source[]>();
       let files = 0;
@@ -226,8 +237,24 @@ export class PiCurrentFiles {
       this.indexedAt = this.now();
     })().finally(() => {
       this.indexing = undefined;
+      this.indexingForced = false;
     });
     return this.indexing;
+  }
+  private async acquireViewSlot(): Promise<() => void> {
+    if (this.activeViews >= maxConcurrentViews) {
+      await new Promise<void>((resolve) => {
+        this.viewWaiters.push(resolve);
+      });
+    }
+    this.activeViews++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeViews--;
+      this.viewWaiters.shift()?.();
+    };
   }
   async view(
     sessionId: string,
@@ -237,8 +264,26 @@ export class PiCurrentFiles {
   ): Promise<PiCurrentView | undefined> {
     signal?.throwIfAborted();
     if (!sessionId || sessionId.length > 512) throw new Error('Invalid Pi current identifier');
-    await this.discover(refresh);
+    const inflightKey = `${sessionId}|${refresh ? '1' : '0'}`;
+    let shared = this.inFlightViews.get(inflightKey);
+    if (!shared) {
+      const created = this.loadView(sessionId, refresh).finally(() => {
+        if (this.inFlightViews.get(inflightKey) === created) this.inFlightViews.delete(inflightKey);
+      });
+      this.inFlightViews.set(inflightKey, created);
+      shared = created;
+    }
+    const result = await (signal ? waitForRead(shared, signal) : shared);
     signal?.throwIfAborted();
+    if (!result) return undefined;
+    if (!refresh && since !== undefined && since === result.snapshotId) {
+      const { snapshot: _snapshot, ...unchanged } = result;
+      return { ...unchanged, unchanged: true };
+    }
+    return result;
+  }
+  private async loadView(sessionId: string, refresh: boolean): Promise<PiCurrentView | undefined> {
+    await this.discover(refresh);
     const candidates = await Promise.all(
       (this.index.get(sessionId) ?? []).map(async (source) => {
         try {
@@ -254,21 +299,18 @@ export class PiCurrentFiles {
           value?.stat.isFile() === true && !value.stat.isSymbolicLink(),
       )
       .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)[0];
-    signal?.throwIfAborted();
     if (!chosen) return undefined;
     const { source } = chosen;
-    const handle = await this.opened(source);
+    const releaseSlot = await this.acquireViewSlot();
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
+      handle = await this.opened(source);
       const before = await handle.stat();
       if (before.size > this.maxBytes)
         throw new Error(`Pi 会话记录超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
       const key = `${source.path}:${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`;
       const cache = this.cached.get(sessionId);
       if (!refresh && cache?.key === key) {
-        if (since === cache.view.snapshotId) {
-          const { snapshot: _snapshot, ...unchanged } = cache.view;
-          return { ...unchanged, unchanged: true };
-        }
         return cache.view;
       }
       const parser = new PiHistoryParser();
@@ -276,7 +318,6 @@ export class PiCurrentFiles {
       const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, before.size)));
       let offset = 0;
       while (offset < before.size) {
-        signal?.throwIfAborted();
         const { bytesRead } = await handle.read(
           buffer,
           0,
@@ -289,7 +330,6 @@ export class PiCurrentFiles {
         parser.push(chunk);
         offset += bytesRead;
       }
-      signal?.throwIfAborted();
       const after = await handle.stat();
       if (
         after.size !== before.size ||
@@ -355,11 +395,11 @@ export class PiCurrentFiles {
         snapshotId: hash.digest('hex'),
         snapshot,
       };
-      signal?.throwIfAborted();
       this.remember(sessionId, key, bytes, view);
       return view;
     } finally {
-      await handle.close();
+      await handle?.close();
+      releaseSlot();
     }
   }
 }

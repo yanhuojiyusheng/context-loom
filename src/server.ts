@@ -447,13 +447,46 @@ export function createLoomServer({
   // 首页全量汇总跨越全库会话，不应被单次前台读的 10 秒预算掐断重来。
   const overviewRead = <T>(work: () => Promise<T>) =>
     runRead(homeController.signal, work, overviewTimeoutMs);
+  let overviewSnapshotPending:
+    | {
+        promise: Promise<Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>>;
+        waiters: number;
+      }
+    | undefined;
   const readHomeOverview = async () => {
     if (overviewSnapshot) return overviewSnapshot;
     const signal = readScope.getStore();
-    const snapshot = await storage.homeOverviewSnapshot();
-    signal?.throwIfAborted();
-    overviewSnapshot ??= snapshot;
-    return overviewSnapshot;
+    let entry = overviewSnapshotPending;
+    if (!entry) {
+      const created = {
+        waiters: 0,
+        promise: Promise.resolve(
+          undefined as unknown as Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>,
+        ),
+      };
+      created.promise = storage
+        .homeOverviewSnapshot()
+        .then((snapshot) => {
+          if (created.waiters > 0) overviewSnapshot ??= snapshot;
+          return overviewSnapshot ?? snapshot;
+        })
+        .finally(() => {
+          if (overviewSnapshotPending === created) overviewSnapshotPending = undefined;
+        });
+      overviewSnapshotPending = created;
+      entry = created;
+    }
+    entry.waiters++;
+    try {
+      const snapshot = await (signal ? waitForRead(entry.promise, signal) : entry.promise);
+      signal?.throwIfAborted();
+      return snapshot;
+    } finally {
+      entry.waiters--;
+      if (entry.waiters <= 0 && overviewSnapshotPending === entry) {
+        overviewSnapshotPending = undefined;
+      }
+    }
   };
   const warmHomeCache = () => {
     if (shuttingDown || homeCachePending || homeCacheTimer) return;
@@ -653,7 +686,21 @@ export function createLoomServer({
   const upstreamHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 64 });
   const piCurrentFiles = new PiCurrentFiles(roots);
   const thinkingIndex = new Map<string, { revision: string; map: Map<string, string> }>();
+  const thinkingPending = new Map<
+    string,
+    {
+      promise: Promise<Map<string, string> | undefined>;
+      waiters: number;
+      controller: AbortController;
+    }
+  >();
   const payloadMessages = new Map<string, PiRecord[]>();
+  const payloadMessagesPending = new Map<
+    string,
+    { promise: Promise<PiRecord[] | undefined>; waiters: number; controller: AbortController }
+  >();
+  let activeRecordLoads = 0;
+  const maxRecordLoads = 16;
   // Decodes still owed a completion write; shutdown drains these before closing the queue.
   const pendingFinishes = new Set<Promise<void>>();
   const activeResponses = new Set<() => void>();
@@ -717,21 +764,49 @@ export function createLoomServer({
     const cached = payloadMessages.get(key);
     if (cached) return cached;
     const signal = readScope.getStore();
-    const text = await payloads.read(key, signal);
-    checkReadDeadline();
-    if (text === undefined) return undefined;
-    let messages: Record<string, unknown>[];
-    try {
-      const captured = requestContext(object(object(JSON.parse(text)).payload)).messages;
-      if (!Array.isArray(captured)) return undefined;
-      messages = captured.map((item) => object(item) ?? {});
-    } catch {
-      return undefined;
+    let entry = payloadMessagesPending.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const created = {
+        waiters: 0,
+        controller,
+        promise: Promise.resolve<PiRecord[] | undefined>(undefined),
+      };
+      created.promise = (async () => {
+        const text = await payloads.read(key, controller.signal);
+        if (controller.signal.aborted || created.waiters <= 0) return undefined;
+        if (text === undefined) return undefined;
+        let messages: Record<string, unknown>[];
+        try {
+          const captured = requestContext(object(object(JSON.parse(text)).payload)).messages;
+          if (!Array.isArray(captured)) return undefined;
+          messages = captured.map((item) => object(item) ?? {});
+        } catch {
+          return undefined;
+        }
+        if (controller.signal.aborted || created.waiters <= 0) return undefined;
+        payloadMessages.set(key, messages);
+        if (payloadMessages.size > 4)
+          payloadMessages.delete(payloadMessages.keys().next().value ?? '');
+        return messages;
+      })().finally(() => {
+        if (payloadMessagesPending.get(key) === created) payloadMessagesPending.delete(key);
+      });
+      payloadMessagesPending.set(key, created);
+      entry = created;
     }
-    checkReadDeadline();
-    payloadMessages.set(key, messages);
-    if (payloadMessages.size > 4) payloadMessages.delete(payloadMessages.keys().next().value ?? '');
-    return messages;
+    entry.waiters++;
+    try {
+      const result = await (signal ? waitForRead(entry.promise, signal) : entry.promise);
+      checkReadDeadline();
+      return result;
+    } finally {
+      entry.waiters--;
+      if (entry.waiters <= 0) {
+        entry.controller.abort();
+        if (payloadMessagesPending.get(key) === entry) payloadMessagesPending.delete(key);
+      }
+    }
   };
   // pi 历史里的思考按 tool_call id 建索引：会话很长时投影一次要几百毫秒，缓存一段时间。
   const piThinkingOf = async (sessionId: string, branchId: string | null) => {
@@ -745,21 +820,52 @@ export function createLoomServer({
     const revision = await storage.piHistoryRevision(String(source.id));
     const cached = thinkingIndex.get(key);
     if (cached && cached.revision === revision) return cached.map;
-    const rows = await storage.listPiEntries(String(source.id));
-    checkReadDeadline();
-    const work = details.historyThinking(rows, branchId, `${key}|${revision}`);
+    const inflightKey = `${key}|${revision}`;
     const signal = readScope.getStore();
-    const map = await (signal ? waitForRead(work.promise, signal) : work.promise).finally(
-      work.cancel,
-    );
-    // A concurrent reader may already have cached the projection for a newer revision.
-    const currentRevision = await storage.piHistoryRevision(String(source.id));
-    checkReadDeadline();
-    if (currentRevision === revision && thinkingIndex.get(key) === cached) {
-      thinkingIndex.set(key, { revision, map });
-      if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
+    let entry = thinkingPending.get(inflightKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const created = {
+        waiters: 0,
+        controller,
+        promise: Promise.resolve<Map<string, string> | undefined>(undefined),
+      };
+      created.promise = runRead(controller.signal, async () => {
+        const rows = await storage.listPiEntries(String(source.id));
+        checkReadDeadline();
+        const work = details.historyThinking(rows, branchId, inflightKey);
+        const map = await waitForRead(work.promise, controller.signal).finally(work.cancel);
+        // A concurrent reader may already have cached the projection for a newer revision.
+        const currentRevision = await storage.piHistoryRevision(String(source.id));
+        checkReadDeadline();
+        if (
+          !controller.signal.aborted &&
+          created.waiters > 0 &&
+          currentRevision === revision &&
+          thinkingIndex.get(key) === cached
+        ) {
+          thinkingIndex.set(key, { revision, map });
+          if (thinkingIndex.size > 4) thinkingIndex.delete(thinkingIndex.keys().next().value ?? '');
+        }
+        return map;
+      }).finally(() => {
+        if (thinkingPending.get(inflightKey) === created) thinkingPending.delete(inflightKey);
+      });
+      thinkingPending.set(inflightKey, created);
+      entry = created;
     }
-    return map;
+    entry.waiters++;
+    try {
+      const result = await (signal ? waitForRead(entry.promise, signal) : entry.promise);
+      checkReadDeadline();
+      return result;
+    } finally {
+      entry.waiters--;
+      if (entry.waiters <= 0) {
+        entry.controller.abort();
+        if (thinkingPending.get(inflightKey) === entry) thinkingPending.delete(inflightKey);
+      }
+    }
   };
   /**
    * 「pi 侧有思考、这次请求没带」的 assistant 消息，按请求里的下标返回。
@@ -1903,7 +2009,17 @@ export function createLoomServer({
           const streaming =
             params.get('stream') === '1' ||
             req.headers.accept?.includes('application/x-ndjson') === true;
-          const record = await load(id);
+          if (activeRecordLoads >= maxRecordLoads) {
+            json(res, 503, { error: 'Historical details are busy; please retry', retry: true });
+            return;
+          }
+          activeRecordLoads++;
+          let record: Awaited<ReturnType<typeof load>>;
+          try {
+            record = await load(id);
+          } finally {
+            activeRecordLoads--;
+          }
           if (!record) {
             json(res, 404, { error: 'Record not found' });
             return;
