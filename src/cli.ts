@@ -440,4 +440,16 @@ async function main(args: string[]): Promise<void> {
   report(service, options, running ? 'already running' : 'started');
 }
 
-await main(process.argv.slice(2));
+try {
+  await main(process.argv.slice(2));
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`loom: ${message}`);
+  if (error instanceof Error && error.cause instanceof Error && error.cause.message) {
+    console.error(`  cause: ${error.cause.message}`);
+  }
+  if (process.env.LOOM_DEBUG === '1' && error instanceof Error && error.stack) {
+    console.error(error.stack);
+  }
+  process.exitCode = 1;
+}

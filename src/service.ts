@@ -80,7 +80,12 @@ export interface ServiceOptions {
   dataDir: string;
   cliPath?: string;
 }
-async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null> {
+type ProbeResult =
+  | { kind: 'ready'; info: ServiceInfo }
+  | { kind: 'starting'; pid?: number; dataDir?: string }
+  | { kind: 'none' };
+
+async function probeState(baseUrl: string, timeout = 700): Promise<ProbeResult> {
   let response: Response;
   try {
     response = await fetch(`${baseUrl}/api/status`, {
@@ -89,7 +94,7 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
       headers: { 'x-loom-probe': '1' },
     });
   } catch {
-    return null;
+    return { kind: 'none' };
   }
   let info: Partial<ServiceInfo & { starting: boolean; failed: boolean; error: string }> = {};
   try {
@@ -98,7 +103,7 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
     /* incompatible listener */
   }
   // A contender owns the port but has not finished opening storage: not ours to call yet,
-  // and not a foreign listener either — report "not ready" so the caller retries.
+  // and not a foreign listener either — report "starting" so the caller can wait patiently.
   if (info.service === 'context-loom' && info.protocolVersion === 1 && info.failed === true)
     throw Object.assign(
       new Error(`Loom failed to start: ${info.error ?? 'unknown startup error'}`),
@@ -106,7 +111,13 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
         code: 'LOOM_STARTUP_REPORTED_FAILURE',
       },
     );
-  if (info.service === 'context-loom' && info.starting === true) return null;
+  if (info.service === 'context-loom' && info.starting === true) {
+    return {
+      kind: 'starting',
+      ...(typeof info.pid === 'number' ? { pid: info.pid } : {}),
+      ...(typeof info.dataDir === 'string' ? { dataDir: info.dataDir } : {}),
+    };
+  }
   if (
     !response.ok ||
     info.service !== 'context-loom' ||
@@ -118,7 +129,12 @@ async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null
       code: 'LOOM_PORT_OCCUPIED',
     });
   }
-  return info as ServiceInfo;
+  return { kind: 'ready', info: info as ServiceInfo };
+}
+
+async function probe(baseUrl: string, timeout = 700): Promise<ServiceInfo | null> {
+  const result = await probeState(baseUrl, timeout);
+  return result.kind === 'ready' ? result.info : null;
 }
 function probeOptions(baseUrl: string) {
   return localAddress(baseUrl).origin;
@@ -386,19 +402,26 @@ async function ensureServiceReady(
     }
     spawned = undefined;
   };
-  const deadline = Date.now() + 4000;
+  const startedWall = Date.now();
+  const initialTimeoutMs = 4000;
+  // Once a live Context Loom process has bound the port and answered `starting: true`, storage
+  // recovery or index creation on a large database may legitimately take longer than 4s.
+  const startingTimeoutMs = 60_000;
+  let deadline = startedWall + initialTimeoutMs;
+  let sawStarting = false;
+  let startingPid: number | undefined;
   // A probe can fail because an external listener answered first, or because our own child lost
   // the bind race. Only a running child of ours has authority to name the real cause, so keep
   // waiting for its IPC report instead of blaming the transient foreign answer.
-  const probeOrChildEvidence = async (): Promise<ServiceInfo | null> => {
+  const probeOrChildEvidence = async (): Promise<ProbeResult> => {
     try {
-      return await probe(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
+      return await probeState(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
     } catch (error) {
       if (!startup) throw error;
-      if (childSignal) return null;
-      if (!alive(startup.pid)) return null;
+      if (childSignal) return { kind: 'none' };
+      if (!alive(startup.pid)) return { kind: 'none' };
       probeFailure = error;
-      return null;
+      return { kind: 'none' };
     }
   };
   while (Date.now() < deadline) {
@@ -407,19 +430,31 @@ async function ensureServiceReady(
       throw spawnError;
     }
     // A bound listener can be slow or still opening storage. Give it time without spawning.
-    trace.stage = startup ? 'await_ready' : 'probe';
-    const info = await probeOrChildEvidence();
-    if (info) {
-      const confirmed = checkDirectory(info);
+    trace.stage = startup || sawStarting ? 'await_ready' : 'probe';
+    const result = await probeOrChildEvidence();
+    if (result.kind === 'ready') {
+      const confirmed = checkDirectory(result.info);
       await reportStartupReady(dataDir, trace.port, startup?.pid, confirmed);
       releaseChild();
       return confirmed;
     }
+    if (result.kind === 'starting') {
+      if (options.dataDir && result.dataDir && resolve(result.dataDir) !== dataDir) {
+        trace.stage = 'directory_mismatch';
+        releaseChild();
+        throw new Error('Loom is already running with a different data directory');
+      }
+      sawStarting = true;
+      if (result.pid !== undefined) startingPid = result.pid;
+      deadline = Math.max(deadline, startedWall + startingTimeoutMs);
+    } else if (sawStarting && startingPid !== undefined && !alive(startingPid)) {
+      break;
+    }
     // The child already named its failure; no probe can improve on that evidence.
     if (childSignal) break;
-    if (!startup) trace.listenProbe = await probeListener(address);
+    if (!startup && !sawStarting) trace.listenProbe = await probeListener(address);
     // A timed-out TCP probe is inconclusive. The child's exclusive bind safely arbitrates it.
-    if (!startup && trace.listenProbe !== 'connected') {
+    if (!startup && !sawStarting && trace.listenProbe !== 'connected') {
       // Closing the HTTP listener precedes draining storage and releasing the directory lock.
       waitingForDirectory = dataDirectoryLocked(dataDir);
       if (waitingForDirectory) {
@@ -499,7 +534,9 @@ async function ensureServiceReady(
         : 'ready_timeout';
   let diagnostic = waitingForDirectory
     ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
-    : '';
+    : sawStarting
+      ? `Service is still initializing storage after ${Math.round((Date.now() - startedWall) / 1000)}s${startingPid ? ` (pid ${startingPid})` : ''}`
+      : '';
   if (!diagnostic && probeFailure && !childSignal)
     diagnostic = probeFailure instanceof Error ? probeFailure.message : String(probeFailure);
   if (startup) {

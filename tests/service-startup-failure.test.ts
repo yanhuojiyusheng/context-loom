@@ -197,3 +197,88 @@ test('Pi records a startup configuration failure before Loom can launch', async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a service actively answering starting: true past 4s still succeeds once ready', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-slow-storage-ready-'));
+  let ready = false;
+  const server = createServer((_req, res) => {
+    if (!ready) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          service: 'context-loom',
+          protocolVersion: 1,
+          starting: true,
+          failed: false,
+          pid: process.pid,
+          dataDir: dir,
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        service: 'context-loom',
+        protocolVersion: 1,
+        pid: process.pid,
+        dataDir: dir,
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const timer = setTimeout(() => {
+    ready = true;
+  }, 4300);
+  try {
+    const info = await ensureService({
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      cliPath: join(dir, 'unused.mjs'),
+      dataDir: dir,
+    });
+    assert.equal(info.pid, process.pid);
+    assert.equal(info.dataDir, dir);
+  } finally {
+    clearTimeout(timer);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI prints a readable error without a raw stack trace on startup failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-cli-clean-err-'));
+  const foreign = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ service: 'other' }));
+  });
+  await new Promise<void>((resolve) => foreign.listen(0, '127.0.0.1', resolve));
+  const address = foreign.address();
+  assert(address && typeof address !== 'string');
+  const cli = new URL('../src/cli.ts', import.meta.url).pathname;
+  try {
+    await assert.rejects(
+      promisify(execFile)(process.execPath, [cli, 'start'], {
+        env: {
+          ...process.env,
+          LOOM_DATA_DIR: dir,
+          LOOM_URL: `http://127.0.0.1:${address.port}`,
+          LOOM_DEBUG: '',
+        },
+        timeout: 5000,
+      }),
+      (error: { code?: number; stderr?: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr ?? '', /^loom: Port occupied by an incompatible service:/);
+        assert.doesNotMatch(error.stderr ?? '', /at async main|Node\.js v/);
+        return true;
+      },
+    );
+  } finally {
+    foreign.closeAllConnections();
+    await new Promise<void>((resolve) => foreign.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
