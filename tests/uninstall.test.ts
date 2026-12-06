@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -26,6 +26,13 @@ test('uninstall removes only the managed shim and succeeds again without startin
     writeFileSync(target, '// Managed by Context Loom impostor\nuser content');
     assert.notEqual(run().status, 0);
     assert.equal(readFileSync(target, 'utf8'), '// Managed by Context Loom impostor\nuser content');
+    // A symlink pointing at a managed-looking file must never be unlinked.
+    rmSync(target);
+    const outside = join(root, 'outside.ts');
+    writeFileSync(outside, '// Managed by Context Loom\nexport default {};\n');
+    symlinkSync(outside, target);
+    assert.notEqual(run().status, 0);
+    assert.equal(existsSync(outside), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

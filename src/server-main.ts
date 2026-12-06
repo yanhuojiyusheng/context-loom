@@ -34,7 +34,7 @@ async function stop() {
     console.error(result);
   }
   try {
-    await writeFile(join(options.dataDir, `.shutdown-${process.pid}`), result);
+    await writeFile(join(options.dataDir, `.shutdown-${process.pid}`), result, { mode: 0o600 });
   } catch (error) {
     console.error('Could not report shutdown result:', error);
     result = 'Could not report shutdown result';

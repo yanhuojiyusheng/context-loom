@@ -1,10 +1,18 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
-import { createLoomServer } from './server.ts';
+import { createLoomServer, isLocalhostHost } from './server.ts';
 import type { ServiceOptions } from './service.ts';
 import type { WriteQueueOptions } from './write-queue.ts';
+
+function tokensEqual(received: string | string[] | undefined, expected: string): boolean {
+  if (typeof received !== 'string') return false;
+  const a = Buffer.from(received, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export async function listen({
   baseUrl,
@@ -30,19 +38,19 @@ export async function listen({
   const server = createServer(async (req, res) => {
     // Windows has no SIGTERM, so an authenticated request is the only portable way to ask
     // the service to flush its write queue before exiting.
+    const host = req.headers.host ?? '';
+    const sameHost = isLocalhostHost(host);
+    const sameOrigin = !req.headers.origin || req.headers.origin === `http://${host}`;
     if (
       shutdownToken &&
       req.method === 'POST' &&
       (req.url ?? '').split('?')[0] === '/api/shutdown'
     ) {
-      const host = req.headers.host ?? '';
-      const sameHost = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host);
-      const sameOrigin = !req.headers.origin || req.headers.origin === `http://${host}`;
       const expectedPid = req.headers['x-loom-pid'];
       if (
         !sameHost ||
         !sameOrigin ||
-        req.headers['x-loom-shutdown'] !== shutdownToken ||
+        !tokensEqual(req.headers['x-loom-shutdown'], shutdownToken) ||
         (expectedPid !== undefined && expectedPid !== String(process.pid))
       ) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
@@ -63,6 +71,11 @@ export async function listen({
     // "still starting" and retry, instead of mistaking us for a foreign listener or hanging
     // until its timeout. Ordinary requests keep waiting for storage as before.
     if (!readyLoom && req.headers['x-loom-probe'] === '1') {
+      if (!sameHost || !sameOrigin) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
       res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({

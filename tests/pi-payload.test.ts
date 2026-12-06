@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fsPromises, { mkdtemp, rm } from 'node:fs/promises';
+import fsPromises, { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,26 +10,44 @@ test('the legacy payload file read receives and propagates cancellation', async 
   const store = new PiPayloadStore('/fixture/legacy');
   const controller = new AbortController();
   const reason = new Error('fixture deadline');
-  const read = t.mock.method(
-    fsPromises,
-    'readFile',
-    async (path: unknown, options?: { signal?: AbortSignal } | string | null) => {
-      assert.equal(path, join('/fixture/legacy', '0000000000000001.json'));
-      assert.equal(typeof options === 'object' && options?.signal, controller.signal);
-      controller.abort(reason);
-      throw new DOMException('The operation was aborted', 'AbortError');
-    },
-  );
+  let readCalls = 0;
+  const openMock = t.mock.method(fsPromises, 'open', async (path: unknown) => {
+    assert.equal(path, join('/fixture/legacy', '0000000000000001.json'));
+    return {
+      stat: async () => ({ isFile: () => true }),
+      readFile: async (options?: { signal?: AbortSignal } | string | null) => {
+        readCalls++;
+        assert.equal(typeof options === 'object' && options?.signal, controller.signal);
+        controller.abort(reason);
+        throw new DOMException('The operation was aborted', 'AbortError');
+      },
+      close: async () => {},
+    } as unknown as Awaited<ReturnType<typeof fsPromises.open>>;
+  });
   syncBuiltinESMExports();
   try {
     await assert.rejects(
       store.read('0000000000000001', controller.signal),
       (error) => error === reason,
     );
-    assert.equal(read.mock.callCount(), 1);
+    assert.equal(openMock.mock.callCount(), 1);
+    assert.equal(readCalls, 1);
   } finally {
-    read.mock.restore();
+    openMock.mock.restore();
     syncBuiltinESMExports();
+  }
+});
+
+test('legacy payload file read refuses symlinks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-symlink-'));
+  try {
+    const secret = join(dir, 'secret.txt');
+    await writeFile(secret, '{"payload":{"secret":true}}');
+    await symlink(secret, join(dir, '0000000000000002.json'));
+    const store = new PiPayloadStore(dir);
+    assert.equal(await store.read('0000000000000002'), undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

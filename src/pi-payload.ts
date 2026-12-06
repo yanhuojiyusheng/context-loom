@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, open, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { requestContext } from './protocol.ts';
 
@@ -8,8 +9,10 @@ const KEY = /^[a-f0-9]{16}$/;
 const KEEP = 200;
 const PRUNE_EVERY = 20;
 const QUEUED = 8;
+const MAX_PENDING_SESSIONS = 256;
 // 原始请求只对紧接着的那次转发有意义：留太久只会被后面的请求错认。
 const CLAIM_TTL_MS = 2 * 60_000;
+const SAFE_OPEN_FLAGS = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 type Queued = {
   key: string;
@@ -109,8 +112,16 @@ export class PiPayloadStore {
         this.pendingBytes -= bytes;
       }
     } else {
-      await mkdir(this.dir, { recursive: true });
-      await writeFile(join(this.dir, `${key}.json`), body);
+      await mkdir(this.dir, { recursive: true, mode: 0o700 });
+      const target = join(this.dir, `${key}.json`);
+      const temp = join(this.dir, `.${key}.${process.pid}.${randomUUID()}.tmp`);
+      try {
+        await writeFile(temp, body, { mode: 0o600, flag: 'wx' });
+        await rename(temp, target);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
     }
     if (requestId !== undefined) {
       const identity = JSON.stringify([sessionId, requestId]);
@@ -121,9 +132,18 @@ export class PiPayloadStore {
         if (oldest !== undefined) this.exact.delete(oldest);
       }
     } else {
-      const queued = (this.pending.get(sessionId) ?? []).filter((item) => item.key !== key);
-      queued.push({ key, at: Date.now(), ...describe(body) });
+      const now = Date.now();
+      const queued = (this.pending.get(sessionId) ?? []).filter(
+        (item) => item.key !== key && now - item.at <= CLAIM_TTL_MS,
+      );
+      queued.push({ key, at: now, ...describe(body) });
+      this.pending.delete(sessionId);
       this.pending.set(sessionId, queued.slice(-QUEUED));
+      while (this.pending.size > MAX_PENDING_SESSIONS) {
+        const oldest = this.pending.keys().next().value;
+        if (oldest === undefined) break;
+        this.pending.delete(oldest);
+      }
     }
     this.writes += 1;
     if (this.writes % PRUNE_EVERY === 0) this.requestPrune();
@@ -171,13 +191,19 @@ export class PiPayloadStore {
     const stored = await this.backend?.readPiPayload(key);
     signal?.throwIfAborted();
     if (stored !== undefined) return stored;
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      const text = await readFile(join(this.dir, `${key}.json`), { encoding: 'utf8', signal });
+      handle = await open(join(this.dir, `${key}.json`), constants.O_RDONLY | SAFE_OPEN_FLAGS);
+      const info = await handle.stat();
+      if (!info.isFile()) return undefined;
+      const text = await handle.readFile({ encoding: 'utf8', signal });
       signal?.throwIfAborted();
       return text;
     } catch {
       signal?.throwIfAborted();
       return undefined;
+    } finally {
+      await handle?.close().catch(() => {});
     }
   }
 

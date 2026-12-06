@@ -25,7 +25,11 @@ test('diagnostics rotate and bound a burst of records', async () => {
       failures.map(({ requestBytes }) => requestBytes),
       Array.from({ length: 1024 }, (_, index) => index),
     );
-    assert.equal(records.find(({ event }) => event === 'log_dropped')?.count, 176);
+    const dropped = records.find(({ event }) => event === 'log_dropped');
+    assert.equal(dropped?.count, 176);
+    assert.equal(dropped?.version, 1);
+    assert.equal(dropped?.level, 'warn');
+    assert.equal(dropped?.source, 'recording');
     assert((await stat(path)).size < previous.length);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import {
   createServer,
@@ -130,10 +131,98 @@ function responseHeadersForProxy(headers: IncomingHttpHeaders): Record<string, s
 function inertMedia(contentType: string): string {
   const media = contentType.split(';', 1)[0]?.trim().toLowerCase();
   if (media === 'text/event-stream' || media === 'application/x-ndjson') return contentType;
-  if (media === 'text/plain' || media?.startsWith('application/json')) return contentType;
+  if (media === 'text/plain' || media === 'application/json') return contentType;
   if (/^application\/[a-z0-9.+-]+\+json$/.test(media ?? '')) return contentType;
   return 'text/plain; charset=utf-8';
 }
+
+export function isLocalhostHost(host: string): boolean {
+  const match = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/.exec(host);
+  if (!match) return false;
+  if (match[1] === undefined) return true;
+  if (match[1].startsWith('0')) return false;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65535;
+}
+
+const BLOCKED_UPSTREAM_HOSTNAMES = new Set(['metadata.google.internal', 'metadata.goog']);
+
+function stripBrackets(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+}
+
+function normalizeIpv4Mapped(address: string): string {
+  const lower = address.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return lower;
+  const tail = lower.slice(7);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) return tail;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (hex) {
+    const hi = Number.parseInt(hex[1] ?? '0', 16);
+    const lo = Number.parseInt(hex[2] ?? '0', 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return lower;
+}
+
+function isBlockedUpstreamIp(raw: string): boolean {
+  const ip = normalizeIpv4Mapped(stripBrackets(raw.split('%', 1)[0] ?? raw));
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (ip === '::' || ip === '0:0:0:0:0:0:0:0') return true;
+  if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
+  if (ip === 'fd00:ec2::254' || ip === 'fd00:0ec2:0000:0000:0000:0000:0000:0254') return true;
+  return false;
+}
+
+function isBlockedUpstreamHost(hostname: string): boolean {
+  const host = stripBrackets(hostname).toLowerCase().replace(/\.$/, '');
+  if (BLOCKED_UPSTREAM_HOSTNAMES.has(host)) return true;
+  return isBlockedUpstreamIp(host);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = stripBrackets(hostname).toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host === '::1' || host.startsWith('127.');
+}
+
+const safeUpstreamLookup: NonNullable<import('node:http').RequestOptions['lookup']> = (
+  hostname,
+  options,
+  callback,
+) => {
+  const cb = typeof options === 'function' ? options : callback;
+  const opts = typeof options === 'function' ? {} : options;
+  dnsLookup(hostname, opts, (error, address, family) => {
+    if (error) {
+      cb(error, '', 0);
+      return;
+    }
+    if (Array.isArray(address)) {
+      if (address.some((entry) => isBlockedUpstreamIp(entry.address))) {
+        const blocked = new Error('Blocked upstream IP address');
+        (blocked as NodeJS.ErrnoException).code = 'ERR_BLOCKED_UPSTREAM';
+        cb(blocked, [], 0);
+        return;
+      }
+      (cb as (err: null, addresses: typeof address) => void)(null, address);
+      return;
+    }
+    if (isBlockedUpstreamIp(address)) {
+      const blocked = new Error('Blocked upstream IP address');
+      (blocked as NodeJS.ErrnoException).code = 'ERR_BLOCKED_UPSTREAM';
+      cb(blocked, '', 0);
+      return;
+    }
+    cb(null, address, family);
+  });
+};
 // pi 的会话标题规则是「重命名后的名字，否则首条用户消息」，这里照同一规则取值。
 function headerText(value: string | string[] | undefined): string | null {
   const text = Array.isArray(value) ? value[0] : value;
@@ -304,6 +393,7 @@ export function createLoomServer({
       .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
   ];
   const sync = new PiSync(storage, { roots, storageFormat: piStorageFormat });
+  const proxyLoopId = randomUUID();
   let piMutation = false;
   let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
   let syncStarted = false;
@@ -692,6 +782,46 @@ export function createLoomServer({
     if (!index) return {};
     return { piThinking: missingThinking(index, messages), piThinkingSource: 'pi-history' };
   };
+  const readRequestBody = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    maxBytes: number,
+    tooLargeMessage: string,
+  ): Promise<Buffer | null> => {
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      res.setHeader('connection', 'close');
+      json(res, 413, { error: tooLargeMessage });
+      return null;
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let bodyTimedOut = false;
+    const bodyTimer = setTimeout(() => {
+      bodyTimedOut = true;
+      res.once('finish', () => req.destroy());
+      json(res, 408, { error: 'Request body timed out' });
+    }, requestBodyTimeoutMs);
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > maxBytes) {
+          res.setHeader('connection', 'close');
+          json(res, 413, { error: tooLargeMessage });
+          return null;
+        }
+        chunks.push(buf);
+      }
+    } catch (error) {
+      if (bodyTimedOut) return null;
+      throw error;
+    } finally {
+      clearTimeout(bodyTimer);
+    }
+    if (bodyTimedOut || res.destroyed) return null;
+    return Buffer.concat(chunks, bytes);
+  };
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const signal = readScope.getStore();
     const wait = <T>(promise: Promise<T>): Promise<T> =>
@@ -701,7 +831,7 @@ export function createLoomServer({
     try {
       const host = req.headers.host ?? '';
       if (
-        !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
+        !isLocalhostHost(host) ||
         (req.headers.origin && req.headers.origin !== `http://${host}`)
       ) {
         json(res, 403, { error: 'Only same-origin localhost access is allowed' });
@@ -772,7 +902,7 @@ export function createLoomServer({
         return;
       }
       if (path === '/api/pi/current' && req.method === 'GET') {
-        const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
+        const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
         const controller = new AbortController();
         const cancel = () => controller.abort();
         res.once('close', cancel);
@@ -857,7 +987,7 @@ export function createLoomServer({
         return;
       }
       if (path === '/api/pi/current/content' && req.method === 'GET') {
-        const query = new URL(req.url ?? '/', `http://${host}`).searchParams;
+        const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
         const controller = new AbortController();
         const cancel = () => controller.abort();
         res.once('close', cancel);
@@ -1025,17 +1155,9 @@ export function createLoomServer({
       }
       // 原始副本在模型请求之前上传，支持按确切调用 ID 关联。
       if (path === '/api/pi/payload' && req.method === 'POST') {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const chunk of req) {
-          bytes += chunk.length;
-          if (bytes > LIMIT) {
-            json(res, 413, { error: 'Request exceeds 32 MiB' });
-            return;
-          }
-          chunks.push(Buffer.from(chunk));
-        }
-        const text = Buffer.concat(chunks).toString('utf8');
+        const rawBody = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB');
+        if (!rawBody) return;
+        const text = rawBody.toString('utf8');
         let parsed: Record<string, unknown>;
         try {
           parsed = object(JSON.parse(text));
@@ -1047,12 +1169,14 @@ export function createLoomServer({
           json(res, 400, { error: 'Expected { sessionId, payload, piRequestId? }' });
           return;
         }
+        const requestId = validPiRequestId(parsed.piRequestId) ? parsed.piRequestId : undefined;
+        const sanitized = JSON.stringify({
+          sessionId: parsed.sessionId,
+          payload: parsed.payload,
+          ...(requestId ? { piRequestId: requestId } : {}),
+        });
         try {
-          const key = await payloads.put(
-            parsed.sessionId,
-            text,
-            validPiRequestId(parsed.piRequestId) ? parsed.piRequestId : undefined,
-          );
+          const key = await payloads.put(parsed.sessionId, sanitized, requestId);
           json(res, 200, { key });
         } catch (error) {
           log.writeDiagnostic({
@@ -1097,19 +1221,11 @@ export function createLoomServer({
           return;
         }
         if (req.method === 'POST') {
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          for await (const chunk of req) {
-            bytes += chunk.length;
-            if (bytes > 4096) {
-              json(res, 413, { error: 'Request too large' });
-              return;
-            }
-            chunks.push(Buffer.from(chunk));
-          }
+          const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+          if (!rawBody) return;
           // Decode only after every byte arrived: chunk boundaries can fall inside a multi-byte
           // character, and decoding chunk by chunk would corrupt the retry target's path.
-          const body = Buffer.concat(chunks).toString('utf8');
+          const body = rawBody.toString('utf8');
           let mode: unknown;
           let target: { root: string; path?: string } | undefined;
           try {
@@ -1409,14 +1525,9 @@ export function createLoomServer({
           }
           const deleting = parts[1] === 'delete-missing';
           if (deleting) {
-            let body = '';
-            for await (const chunk of req) {
-              body += chunk.toString();
-              if (body.length > 4096) {
-                json(res, 413, { error: 'Request too large' });
-                return;
-              }
-            }
+            const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+            if (!rawBody) return;
+            const body = rawBody.toString('utf8');
             let confirmed = false;
             try {
               confirmed = JSON.parse(body).confirm === true;
@@ -1809,6 +1920,27 @@ export function createLoomServer({
         json(res, 400, { error: 'Invalid upstream base URL' });
         return;
       }
+      if (isBlockedUpstreamHost(upstream.hostname)) {
+        json(res, 403, { error: 'Blocked upstream host' });
+        return;
+      }
+      const reqPort = host.includes(':') ? Number(host.split(':')[1]) : 80;
+      const upstreamPort = upstream.port
+        ? Number(upstream.port)
+        : upstream.protocol === 'https:'
+          ? 443
+          : 80;
+      const hopHeader = req.headers['x-loom-hop'];
+      const looped =
+        (typeof hopHeader === 'string' && hopHeader.split(',').includes(proxyLoopId)) ||
+        (upstream.protocol === 'http:' &&
+          isLoopbackHost(upstream.hostname) &&
+          upstreamPort === reqPort &&
+          upstream.pathname.startsWith('/proxy/'));
+      if (looped) {
+        json(res, 508, { error: 'Proxy loop detected' });
+        return;
+      }
       const sessionHeader = req.headers['x-loom-session'];
       const captureHeader = req.headers['x-loom-pi-capture'];
       const requestId = req.headers['x-loom-request-id'];
@@ -1831,32 +1963,8 @@ export function createLoomServer({
           else sessionRequests.set(sessionHeader, count);
         };
       }
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      let bodyTimedOut = false;
-      const bodyTimer = setTimeout(() => {
-        bodyTimedOut = true;
-        res.once('finish', () => req.destroy());
-        json(res, 408, { error: 'Request body timed out' });
-      }, requestBodyTimeoutMs);
-      try {
-        for await (const chunk of req) {
-          bytes += chunk.length;
-          if (bytes > LIMIT) {
-            json(res, 413, { error: 'Request exceeds 32 MiB' });
-            return;
-          }
-          chunks.push(chunk);
-        }
-      } catch (error) {
-        if (bodyTimedOut) return;
-        throw error;
-      } finally {
-        clearTimeout(bodyTimer);
-      }
-      if (bodyTimedOut || res.destroyed) return;
-      const body = Buffer.concat(chunks, bytes);
-      chunks.length = 0;
+      const body = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB');
+      if (!body) return;
       let payload: Record<string, unknown>;
       try {
         payload = object(JSON.parse(body.toString('utf8')));
@@ -1987,7 +2095,20 @@ export function createLoomServer({
         if (!result.ok) reportFailure('request', result);
       });
       const headers = headersWithoutHop(req.headers);
-      for (const key of Object.keys(headers)) if (key.startsWith('x-loom-')) delete headers[key];
+      for (const key of Object.keys(headers)) {
+        if (
+          key.startsWith('x-loom-') ||
+          key.startsWith('sec-fetch-') ||
+          key === 'cookie' ||
+          key === 'origin' ||
+          key === 'referer'
+        )
+          delete headers[key];
+      }
+      if (isLoopbackHost(upstream.hostname)) {
+        headers['x-loom-hop'] =
+          typeof hopHeader === 'string' ? `${hopHeader},${proxyLoopId}` : proxyLoopId;
+      }
       headers.host = upstream.host;
       headers['content-length'] = String(body.length);
       headers['accept-encoding'] = 'identity';
@@ -2078,7 +2199,7 @@ export function createLoomServer({
       try {
         outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
           upstream,
-          { method: 'POST', headers },
+          { method: 'POST', headers, lookup: safeUpstreamLookup },
           (upstreamRes) => {
             incoming = upstreamRes;
             const status = upstreamRes.statusCode ?? 502;

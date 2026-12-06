@@ -330,7 +330,16 @@ export class DiagnosticLog {
         const batch = this.lines.splice(0, batchSize);
         const dropped = this.dropped;
         this.dropped = 0;
-        const data = batch.join('') + (dropped ? this.line('log_dropped', { count: dropped }) : '');
+        const data =
+          batch.join('') +
+          (dropped
+            ? this.line('log_dropped', {
+                version: 1,
+                level: 'warn',
+                source: 'recording',
+                count: dropped,
+              })
+            : '');
         try {
           await mkdir(dirname(this.path), { recursive: true });
           await append(this.path, data);

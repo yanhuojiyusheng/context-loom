@@ -48,14 +48,32 @@ export async function uninstallPi(agentDir?: string): Promise<boolean> {
     'extensions',
     'context-loom.ts',
   );
+  const original = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  if (!original) return false;
+  const refuse = () => new Error(`Refusing to remove unmanaged file: ${target}`);
+  if (!original.isFile()) throw refuse();
+  let reader: number;
   try {
-    const content = readFileSync(target, 'utf8');
-    if (!isManaged(content)) throw new Error(`Refusing to remove unmanaged file: ${target}`);
+    reader = openSync(target, constants.O_RDONLY | safeOpenFlags);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    if (!sameFile(original, fstatSync(reader, { bigint: true }))) throw refuse();
+    const content = readFileSync(reader, 'utf8');
+    if (
+      !isManaged(content) ||
+      !sameFile(original, lstatSync(target, { bigint: true, throwIfNoEntry: false }))
+    )
+      throw refuse();
     unlinkSync(target);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
+  } finally {
+    closeSync(reader);
   }
 }
 

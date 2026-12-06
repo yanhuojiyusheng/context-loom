@@ -1423,3 +1423,61 @@ test('failed response persistence is shown as missing rather than in progress', 
   assert.deepEqual(log.error, { code: 'ERR_SQLITE_ERROR', sqliteCode: 13 });
   assert.doesNotMatch(text, /private-message-fragment/);
 });
+
+test('proxy blocks self-loops, link-local metadata hosts, and strips ambient browser headers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-security-'));
+  let seenHeaders: Record<string, string | string[] | undefined> = {};
+  const upstream = createServer((req, res) => {
+    seenHeaders = req.headers;
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json+html' });
+    res.end('{"choices":[]}');
+  });
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const base = await listen(loom);
+  const body = JSON.stringify({ model: 'test', messages: [{ role: 'user', content: 'hi' }] });
+  try {
+    // 1. Self-proxy loop returns 508.
+    const selfLoop = await fetch(
+      `${base}/proxy/${encodeURIComponent(`${base}/proxy/${encodeURIComponent(upstreamUrl)}`)}/chat/completions`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body },
+    );
+    assert.equal(selfLoop.status, 508);
+    // 2. Cloud metadata & unspecified IPs return 403.
+    for (const blocked of [
+      'http://169.254.169.254/latest/meta-data',
+      'http://0.0.0.0:1234/v1',
+      'http://metadata.google.internal/v1',
+      'http://[fe80::1]:8080/v1',
+    ]) {
+      const res = await fetch(`${base}/proxy/${encodeURIComponent(blocked)}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(res.status, 403, `expected 403 for ${blocked}`);
+    }
+    // 3. Cookie / Referer / Sec-Fetch-* are stripped and application/json+html becomes inert.
+    const ok = await fetch(`${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: 'secret=1',
+        referer: `${base}/`,
+        'sec-fetch-site': 'same-origin',
+      },
+      body,
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(seenHeaders.cookie, undefined);
+    assert.equal(seenHeaders.referer, undefined);
+    assert.equal(seenHeaders['sec-fetch-site'], undefined);
+  } finally {
+    await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

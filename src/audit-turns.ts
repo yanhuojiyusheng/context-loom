@@ -85,7 +85,21 @@ const AUDIT_TEXT_LIMIT = 4_000_000;
 const INJECTED =
   /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[Compressed conversation section\]|\[ACP )/;
 // 用户消息开头的 ACP 引用标记（`<acp ...>m00001</acp>`）同理：同一句提示词的回填标记会变。
-const ACP_TAG = /\s*<acp [^>]*>m\d+<\/acp>/g;
+const ACP_TAG = /<acp [^>]*>m\d+<\/acp>/g;
+
+function stripAcpTags(text: string): string {
+  if (!text.includes('<acp ')) return text;
+  let result = '';
+  let last = 0;
+  for (const match of text.matchAll(ACP_TAG)) {
+    const start = match.index;
+    let trim = start;
+    while (trim > last && /\s/.test(text[trim - 1] ?? '')) trim--;
+    result += text.slice(last, trim);
+    last = start + match[0].length;
+  }
+  return result + text.slice(last);
+}
 
 /** 审核提示词的指纹：跳过注入消息与 ACP 标记后，user/developer 文本的 SHA-256。 */
 export function auditFingerprint(messages: unknown): string | null {
@@ -98,7 +112,9 @@ export function auditFingerprint(messages: unknown): string | null {
     if (role !== 'user' && role !== 'developer') continue;
     const text = textOf(content);
     if (!text || INJECTED.test(text)) continue;
-    const clean = text.replace(ACP_TAG, '');
+    const remaining = AUDIT_TEXT_LIMIT - size + 1;
+    const bounded = text.length > remaining ? text.slice(0, remaining) : text;
+    const clean = stripAcpTags(bounded);
     parts.push(clean);
     size += clean.length;
     if (size > AUDIT_TEXT_LIMIT) break;

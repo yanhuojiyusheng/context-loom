@@ -1093,10 +1093,15 @@ export class PiSync {
           if (this.stopped) return;
           let handle: Awaited<ReturnType<typeof open>> | undefined;
           try {
-            if (!isInsideSyncRoot(resolvedRoot, await realpath(path))) return;
-            handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+            const before = await lstat(path);
+            if (!before.isFile()) return;
+            handle = await open(
+              path,
+              constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+            );
             const file = await handle.stat();
-            if (!file.isFile()) return;
+            if (!file.isFile() || identity(before) !== identity(file)) return;
+            if (!isInsideSyncRoot(resolvedRoot, await openedPath(handle, path))) return;
             const bytes = Buffer.allocUnsafe(Math.min(file.size, 64 * 1024));
             const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
             const newline = bytes.indexOf(10, 0);
