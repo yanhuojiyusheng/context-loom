@@ -38,6 +38,11 @@ function patch(previous: string, next: string): Patch {
   return [prefix, previous.length - prefix - suffix, next.slice(prefix, next.length - suffix)];
 }
 
+const unreferencedLeaf = (alias: string) =>
+  `NOT EXISTS(SELECT 1 FROM records WHERE request=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM request_snapshots AS child WHERE child.parent_id=${alias}.id)`;
+
 /** A checkpoint every <=16 deltas bounds restoration independently of a session's length. */
 export class SnapshotStore {
   private readonly db: DatabaseSync;
@@ -63,11 +68,9 @@ export class SnapshotStore {
       'INSERT INTO request_snapshots(scope,hash,raw_size,body,parent_id,depth) VALUES(?,?,?,?,?,?)',
     );
     this.insertRef = db.prepare('INSERT INTO refs(snapshot_id,unit_id) VALUES(?,?)');
-    this.removeSnapshot = db.prepare(`DELETE FROM request_snapshots WHERE id=?
-      AND NOT EXISTS(SELECT 1 FROM records WHERE request=request_snapshots.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=request_snapshots.id)
-      AND NOT EXISTS(SELECT 1 FROM request_snapshots AS child WHERE parent_id=request_snapshots.id)
-      RETURNING parent_id, body`);
+    this.removeSnapshot = db.prepare(
+      `DELETE FROM request_snapshots WHERE id=? AND ${unreferencedLeaf('request_snapshots')} RETURNING parent_id, body`,
+    );
     this.snapshotRefs = db.prepare('SELECT unit_id FROM refs WHERE snapshot_id=?');
   }
 
@@ -204,10 +207,7 @@ export class SnapshotStore {
 
   collect(): number[] {
     // Only leaves can be deleted. A removed record's base remains while any child needs it.
-    const leaves = `SELECT s.id FROM request_snapshots s
-      WHERE NOT EXISTS(SELECT 1 FROM records WHERE request=s.id)
-        AND NOT EXISTS(SELECT 1 FROM records WHERE forwarded_request=s.id)
-        AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE parent_id=s.id)`;
+    const leaves = `SELECT s.id FROM request_snapshots s WHERE ${unreferencedLeaf('s')}`;
     const touched = this.db.prepare(
       `SELECT DISTINCT unit_id FROM refs WHERE snapshot_id IN (${leaves})`,
     );

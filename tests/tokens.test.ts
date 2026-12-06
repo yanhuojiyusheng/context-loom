@@ -259,3 +259,20 @@ test('backend calibration profiles match provider-prefixed backends like codex/g
   const thirdParty = requestTokens(request, 'opendesign/gpt-6.1-terra');
   assert.deepEqual(thirdParty.scale, { hidden: null, messages: 1, tools: 1 });
 });
+
+test('responseModel decodes CRLF/CR SSE streams and nested Responses/Anthropic models', () => {
+  const responsesSse =
+    'event: response.created\r\ndata: {"type":"response.created","response":{"model":"gpt-5.4"}}\r\n\r\n';
+  const anthropicSse =
+    'event: message_start\rdata: {"type":"message_start","message":{"model":"claude-sonnet-4-6"}}\r\r';
+  assert.equal(responseModel(responsesSse, true), 'gpt-5.4');
+  assert.equal(responseModel(anthropicSse, true), 'claude-sonnet-4-6');
+  assert.equal(
+    responseModel(JSON.stringify({ response: { model: 'gpt-5.4-mini' } }), false),
+    'gpt-5.4-mini',
+  );
+  assert.equal(
+    responseModel(JSON.stringify({ message: { model: 'claude-opus-4-6' } }), false),
+    'claude-opus-4-6',
+  );
+});

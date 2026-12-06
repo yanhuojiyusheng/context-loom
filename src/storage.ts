@@ -53,6 +53,7 @@ import {
   PiEntryBodyMissingError,
   PiRevisionMismatchError,
 } from './storage-errors.ts';
+import { validateLegacyVersionZero } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
 import {
   createStorageSchema,
@@ -507,106 +508,8 @@ export class Storage {
       ) === 0;
     if (empty) return version;
     // user_version = 0 但有表：是没记版本的旧库，不能当成新库在上面建新结构。
-    this.validateLegacy();
-    this.validateConstraints();
+    validateLegacyVersionZero(this.db);
     throw legacySchemaError(0);
-  }
-
-  private validateLegacy(): void {
-    const expected: Record<string, string[]> = {
-      records: [
-        'id',
-        'session_id',
-        'branch_id',
-        'created_at',
-        'status',
-        'error',
-        'summary',
-        'request',
-        'forwarded_request',
-        'response',
-        'raw_response',
-      ],
-      units: ['id', 'scope', 'kind', 'hash', 'content'],
-      refs: ['record_id', 'unit_id'],
-    };
-    const tables = this.db
-      .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-      )
-      .all();
-    if (tables.map((row) => row.name).join(',') !== 'records,refs,units')
-      throw new Error('Unrecognized version 0 database');
-    for (const [table, columns] of Object.entries(expected)) {
-      const actual = this.db
-        .prepare(`PRAGMA table_info(${table})`)
-        .all()
-        .map((row) => row.name);
-      if (actual.join(',') !== columns.join(','))
-        throw new Error('Unrecognized version 0 database');
-    }
-  }
-
-  private validateConstraints(): void {
-    const expected: Record<string, Array<[string, string, number, number]>> = {
-      records: [
-        ['id', 'TEXT', 0, 1],
-        ['session_id', 'TEXT', 0, 0],
-        ['branch_id', 'TEXT', 0, 0],
-        ['created_at', 'TEXT', 1, 0],
-        ['status', 'TEXT', 1, 0],
-        ['error', 'TEXT', 0, 0],
-        ['summary', 'TEXT', 1, 0],
-        ['request', 'TEXT', 1, 0],
-        ['forwarded_request', 'TEXT', 1, 0],
-        ['response', 'TEXT', 0, 0],
-        ['raw_response', 'BLOB', 0, 0],
-      ],
-      units: [
-        ['id', 'INTEGER', 0, 1],
-        ['scope', 'TEXT', 1, 0],
-        ['kind', 'TEXT', 1, 0],
-        ['hash', 'TEXT', 1, 0],
-        ['content', 'BLOB', 1, 0],
-      ],
-      refs: [
-        ['record_id', 'TEXT', 1, 1],
-        ['unit_id', 'INTEGER', 1, 2],
-      ],
-    };
-    for (const [table, columns] of Object.entries(expected)) {
-      const actual = this.db.prepare(`PRAGMA table_info(${table})`).all();
-      if (
-        actual.some((row, i) => {
-          const column = columns[i];
-          return (
-            !column ||
-            row.name !== column[0] ||
-            String(row.type).toUpperCase() !== column[1] ||
-            row.notnull !== column[2] ||
-            row.pk !== column[3]
-          );
-        }) ||
-        actual.length !== columns.length
-      )
-        throw new Error('Unrecognized database constraints');
-    }
-    const foreignKeys = this.db.prepare('PRAGMA foreign_key_list(refs)').all();
-    const hasForeignKey = (from: string, table: string, onDelete: string) =>
-      foreignKeys.some(
-        (row) =>
-          row.from === from &&
-          row.table === table &&
-          row.to === 'id' &&
-          row.on_delete === onDelete &&
-          row.on_update === 'NO ACTION',
-      );
-    if (
-      foreignKeys.length !== 2 ||
-      !hasForeignKey('record_id', 'records', 'CASCADE') ||
-      !hasForeignKey('unit_id', 'units', 'NO ACTION')
-    )
-      throw new Error('Unrecognized database constraints');
   }
 
   /**
@@ -681,11 +584,14 @@ export class Storage {
     const lookup = this.unitLookup;
     const insert = this.unitInsert;
     const entries: SnapshotEntry[] = Object.entries(body).map(([key, value]) => {
-      if ((key !== 'messages' && key !== 'tools') || !Array.isArray(value))
+      if (
+        (key !== 'messages' && key !== 'tools' && key !== 'input' && key !== 'system') ||
+        !Array.isArray(value)
+      )
         return [key, 'value', value];
       const ids = value.map((item: unknown, index) => {
         let json: string | undefined;
-        const hint = hashes?.[key]?.[index];
+        const hint = key === 'messages' || key === 'tools' ? hashes?.[key]?.[index] : undefined;
         const serialize = () => {
           const text = JSON.stringify(item);
           if (text === undefined && hint !== undefined) {

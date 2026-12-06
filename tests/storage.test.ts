@@ -584,3 +584,65 @@ test('WAL 模式的旧库被拒绝且已提交数据仍在', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Responses 的 input 数组与 Anthropic 的 system 数组按单元去重并完整还原', () =>
+  fixture((storage, db) => {
+    const sharedInput = {
+      role: 'user',
+      content: [{ type: 'input_text', text: '重复上下文'.repeat(200) }],
+    };
+    const sharedSystem = { type: 'text', text: '大型系统提示'.repeat(200) };
+    storage.create({
+      id: 'resp-1',
+      sessionId: 's-proto',
+      createdAt: '2026-01-01T00:00:00Z',
+      request: { model: 'gpt-5', input: [sharedInput] },
+    });
+    storage.create({
+      id: 'resp-2',
+      sessionId: 's-proto',
+      createdAt: '2026-01-01T00:00:01Z',
+      request: {
+        model: 'gpt-5',
+        input: [sharedInput, { role: 'user', content: [{ type: 'input_text', text: '追问' }] }],
+      },
+    });
+    storage.create({
+      id: 'anth-1',
+      sessionId: 's-proto',
+      createdAt: '2026-01-01T00:00:02Z',
+      request: {
+        model: 'claude-sonnet',
+        system: [sharedSystem],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    storage.create({
+      id: 'anth-2',
+      sessionId: 's-proto',
+      createdAt: '2026-01-01T00:00:03Z',
+      request: {
+        model: 'claude-sonnet',
+        system: [sharedSystem],
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'user', content: 'again' },
+        ],
+      },
+    });
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM units WHERE kind = 'input'").get()?.n,
+      2,
+      'repeated Responses input items should share one unit',
+    );
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM units WHERE kind = 'system'").get()?.n,
+      1,
+      'repeated Anthropic system blocks should share one unit',
+    );
+    assert.deepEqual(storage.getDetail('resp-2')?.request.input, [
+      sharedInput,
+      { role: 'user', content: [{ type: 'input_text', text: '追问' }] },
+    ]);
+    assert.deepEqual(storage.getDetail('anth-2')?.request.system, [sharedSystem]);
+  }));

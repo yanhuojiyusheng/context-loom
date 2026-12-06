@@ -121,6 +121,12 @@ export function upgradeLegacyCopy(sourcePath: string, targetPath: string): void 
   }
 }
 
+/** Validate the structural and constraint layout of an unversioned (user_version=0) legacy DB. */
+export function validateLegacyVersionZero(db: DatabaseSync): void {
+  validateLegacy(db);
+  validateConstraints(db);
+}
+
 function validateLegacy(db: DatabaseSync): void {
   const expected: Record<string, string[]> = {
     records: [

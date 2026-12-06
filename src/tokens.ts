@@ -360,26 +360,30 @@ export function requestTokens(
   };
 }
 
-// 真实后端只出现在响应里：SSE 每个 chunk 的顶层 model，或非流式响应体的 model。
+// 真实后端只出现在响应里：SSE 每个 chunk 的顶层/嵌套 model，或非流式响应体的 model。
 export function responseModel(raw: string, streaming: boolean): string | null {
   const counts = new Map<string, number>();
   const note = (value: unknown) => {
     if (typeof value === 'string' && value) counts.set(value, (counts.get(value) ?? 0) + 1);
   };
+  const notePayload = (parsed: unknown) => {
+    const record = object(parsed);
+    note(record.model ?? object(record.response).model ?? object(record.message).model);
+  };
   if (!streaming) {
     try {
-      note(object(JSON.parse(raw)).model);
+      notePayload(JSON.parse(raw));
     } catch {
       // 响应体不是 JSON：无法判断后端。
     }
   } else {
-    for (const line of raw.split('\n')) {
+    for (const line of raw.replace(/\r\n?/g, '\n').split('\n')) {
       const text = line.trim();
       if (!text.startsWith('data:')) continue;
       const data = text.slice(5).trim();
       if (!data || data === '[DONE]') continue;
       try {
-        note(object(JSON.parse(data)).model);
+        notePayload(JSON.parse(data));
       } catch {
         // 半截或被截断的 chunk 跳过，计数只看能解析的部分。
       }

@@ -36,6 +36,14 @@ function* chunks(bytes: Buffer): Generator<Buffer> {
   if (start < length) yield bytes.subarray(start);
 }
 
+const unreferencedObject = (alias: string) =>
+  `NOT EXISTS(SELECT 1 FROM units WHERE content=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM records WHERE response=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=${alias}.id)
+    AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=${alias}.id)`;
+
 /** Immutable, lossless UTF-8 objects. Mutations belong to the caller's SQLite transaction. */
 export class ContentStore {
   private readonly objectByHash: StatementSync;
@@ -64,13 +72,9 @@ export class ContentStore {
     );
     this.parts = db.prepare(`SELECT p.position,c.hash,c.raw_size,c.body FROM content_parts p
       JOIN content_chunks c ON c.id=p.chunk_id WHERE p.object_id=? ORDER BY p.position`);
-    this.removeObject = db.prepare(`DELETE FROM content_objects WHERE id=?
-      AND NOT EXISTS(SELECT 1 FROM units WHERE content=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE response=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=content_objects.id)
-      AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=content_objects.id)`);
+    this.removeObject = db.prepare(
+      `DELETE FROM content_objects WHERE id=? AND ${unreferencedObject('content_objects')}`,
+    );
     this.partChunks = db.prepare('SELECT chunk_id FROM content_parts WHERE object_id=?');
     this.removeChunk = db.prepare(
       'DELETE FROM content_chunks WHERE id=? AND NOT EXISTS(SELECT 1 FROM content_parts WHERE chunk_id=content_chunks.id)',
@@ -150,12 +154,7 @@ export class ContentStore {
     this.db
       .prepare(`DELETE FROM content_objects WHERE id IN (
       SELECT o.id FROM content_objects o
-      WHERE NOT EXISTS(SELECT 1 FROM units WHERE content=o.id)
-        AND NOT EXISTS(SELECT 1 FROM pi_entry_bodies WHERE body=o.id)
-        AND NOT EXISTS(SELECT 1 FROM records WHERE response=o.id)
-        AND NOT EXISTS(SELECT 1 FROM records WHERE raw_response=o.id)
-        AND NOT EXISTS(SELECT 1 FROM request_snapshots WHERE body=o.id)
-        AND NOT EXISTS(SELECT 1 FROM pi_payloads WHERE body=o.id) LIMIT ?
+      WHERE ${unreferencedObject('o')} LIMIT ?
     )`)
       .run(limit);
     this.db
