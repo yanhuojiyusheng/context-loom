@@ -2,10 +2,10 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
   realpathSync,
-  statSync,
 } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 
@@ -37,8 +37,10 @@ export function readSourceTitle(source: Record<string, unknown> | undefined): st
   if (!source || typeof source.path !== 'string' || typeof source.root !== 'string') return null;
   let fd: number | undefined;
   try {
-    const root = realpathSync(source.root);
-    const path = realpathSync(source.path);
+    const before = lstatSync(source.path);
+    if (!before.isFile()) return null;
+    const root = realpathSync.native(source.root);
+    const path = realpathSync.native(source.path);
     const inside = relative(root, path);
     if (
       !inside ||
@@ -48,14 +50,16 @@ export function readSourceTitle(source: Record<string, unknown> | undefined): st
       inside.startsWith('../')
     )
       return null;
-    const before = statSync(path);
-    fd = openSync(source.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync(
+      source.path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     const opened = fstatSync(fd);
     if (
       !opened.isFile() ||
       before.dev !== opened.dev ||
       before.ino !== opened.ino ||
-      realpathSync(source.path) !== path
+      realpathSync.native(source.path) !== path
     )
       return null;
     const buffer = Buffer.alloc(256 * 1024);

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { requestContext } from './protocol.ts';
 
@@ -193,9 +193,12 @@ export class PiPayloadStore {
     if (stored !== undefined) return stored;
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      handle = await open(join(this.dir, `${key}.json`), constants.O_RDONLY | SAFE_OPEN_FLAGS);
+      const filePath = join(this.dir, `${key}.json`);
+      const before = await lstat(filePath);
+      if (!before.isFile()) return undefined;
+      handle = await open(filePath, constants.O_RDONLY | SAFE_OPEN_FLAGS);
       const info = await handle.stat();
-      if (!info.isFile()) return undefined;
+      if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) return undefined;
       const text = await handle.readFile({ encoding: 'utf8', signal });
       signal?.throwIfAborted();
       return text;

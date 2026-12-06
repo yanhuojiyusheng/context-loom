@@ -11,10 +11,16 @@ test('the legacy payload file read receives and propagates cancellation', async 
   const controller = new AbortController();
   const reason = new Error('fixture deadline');
   let readCalls = 0;
+  const lstatMock = t.mock.method(fsPromises, 'lstat', async (path: unknown) => {
+    assert.equal(path, join('/fixture/legacy', '0000000000000001.json'));
+    return { isFile: () => true, dev: 1, ino: 1 } as unknown as Awaited<
+      ReturnType<typeof fsPromises.lstat>
+    >;
+  });
   const openMock = t.mock.method(fsPromises, 'open', async (path: unknown) => {
     assert.equal(path, join('/fixture/legacy', '0000000000000001.json'));
     return {
-      stat: async () => ({ isFile: () => true }),
+      stat: async () => ({ isFile: () => true, dev: 1, ino: 1 }),
       readFile: async (options?: { signal?: AbortSignal } | string | null) => {
         readCalls++;
         assert.equal(typeof options === 'object' && options?.signal, controller.signal);
@@ -33,6 +39,7 @@ test('the legacy payload file read receives and propagates cancellation', async 
     assert.equal(openMock.mock.callCount(), 1);
     assert.equal(readCalls, 1);
   } finally {
+    lstatMock.mock.restore();
     openMock.mock.restore();
     syncBuiltinESMExports();
   }

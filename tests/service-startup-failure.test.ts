@@ -7,6 +7,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { shortLine } from '../src/diagnostic-view.ts';
 import { ensureService, findService } from '../src/service.ts';
@@ -257,7 +258,7 @@ test('CLI prints a readable error without a raw stack trace on startup failure',
   await new Promise<void>((resolve) => foreign.listen(0, '127.0.0.1', resolve));
   const address = foreign.address();
   assert(address && typeof address !== 'string');
-  const cli = new URL('../src/cli.ts', import.meta.url).pathname;
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
   try {
     await assert.rejects(
       promisify(execFile)(process.execPath, [cli, 'start'], {

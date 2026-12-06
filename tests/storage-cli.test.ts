@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
-const cli = new URL('../src/cli.ts', import.meta.url);
+const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 function command(dir: string, args: string[]) {
-  const result = spawnSync(process.execPath, [cli.pathname, 'storage', ...args], {
+  const result = spawnSync(process.execPath, [cli, 'storage', ...args], {
     env: { ...process.env, LOOM_DATA_DIR: dir, LOOM_URL: 'http://127.0.0.1:1' },
     encoding: 'utf8',
     timeout: 10000,

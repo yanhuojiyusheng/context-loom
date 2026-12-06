@@ -62,7 +62,7 @@ test('failed port contender cannot recover an active record', async () => {
     const result = await new Promise<number | null>((resolve) => {
       const child = spawn(
         process.execPath,
-        [new URL('../src/cli.ts', import.meta.url).pathname, 'serve'],
+        [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
         {
           env: { ...process.env, LOOM_URL: `http://127.0.0.1:${address.port}`, LOOM_DATA_DIR: dir },
           stdio: 'ignore',
@@ -76,7 +76,7 @@ test('failed port contender cannot recover an active record', async () => {
     const other = await new Promise<number | null>((resolve) => {
       const child = spawn(
         process.execPath,
-        [new URL('../src/cli.ts', import.meta.url).pathname, 'serve'],
+        [fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'serve'],
         {
           env: {
             ...process.env,
