@@ -308,3 +308,25 @@ test('concurrent attempts sharing one Pi ID keep both HTTP records and confirm o
     assert.equal(storage.list().length, 2, 'both attempts stay readable');
   });
 });
+
+test('replay probe reads stored response JSON when summary.complete is missing', async () => {
+  await withStorage((storage) => {
+    const id = randomUUID();
+    storage.create({
+      id,
+      sessionId: 'replay-outcome',
+      branchId: null,
+      createdAt: '2026-11-20T08:00:00.000Z',
+      request: { messages: [{ role: 'user', content: 'Legacy incomplete' }] },
+      summary: { piRequestId: id },
+    });
+    storage.complete(id, {
+      status: 'complete',
+      rawResponse: '',
+      response: { model: 'actual-model', messages: [], complete: false },
+      summary: {},
+    });
+    const outcome = storage.replayPiRequestOutcome({ id, sessionId: 'replay-outcome' });
+    assert.deepEqual(outcome, { kind: 'pending' });
+  });
+});

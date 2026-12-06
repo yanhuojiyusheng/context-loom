@@ -631,6 +631,7 @@ export class Storage {
    * snapshot is what makes a paged read self-consistent while another connection appends.
    */
   private readTransaction<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
     this.db.exec('BEGIN');
     try {
       const result = fn();
@@ -647,7 +648,7 @@ export class Storage {
   }
 
   private transaction<T>(fn: () => T, budgetMs?: number): T {
-    if (this.writingBatch) return fn();
+    if (this.writingBatch || this.db.isTransaction) return fn();
     return this.withBusyBudget(budgetMs, () => {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -884,135 +885,141 @@ export class Storage {
   replayPiRequestOutcome(input: PiReplayRecord): PiReplayOutcome {
     if (!validPiRequestId(input.id) || typeof input.sessionId !== 'string' || !input.sessionId)
       throw new Error('Invalid Pi replay identity');
-    // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
-    if (this.requestDeleted(input.id)) return { kind: 'suppressed' };
-    const row = this.db
-      .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
-      .get(input.id);
-    if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
-    const assistant = input.assistant;
-    const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
-    const probeId = responseId ?? input.responseId;
-    if (typeof probeId === 'string') {
-      const confirmed = this.db
-        .prepare(`SELECT id FROM records
+    const canWrite =
+      !this.readOnly &&
+      input.request !== undefined &&
+      Array.isArray(requestContext(input.request).messages) &&
+      typeof input.createdAt === 'string' &&
+      Number.isFinite(Date.parse(input.createdAt));
+    const run = (): PiReplayOutcome => {
+      // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
+      if (this.requestDeleted(input.id)) return { kind: 'suppressed' };
+      const row = this.db
+        .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
+        .get(input.id);
+      if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
+      const assistant = input.assistant;
+      const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
+      const probeId = responseId ?? input.responseId;
+      if (typeof probeId === 'string') {
+        const confirmed = this.db
+          .prepare(`SELECT id FROM records
       WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
       AND json_extract(summary,'$.responseId')=? AND ${completePiReplySql}`)
-        .get(input.sessionId, input.id, probeId);
-      // Report the row that actually holds the reply, not the Pi correlation ID.
-      if (confirmed) return { kind: 'existing', recordId: String(confirmed.id), complete: true };
-    }
-    const summary = row ? object(JSON.parse(String(row.summary))) : {};
-    const owned = summary.source === 'pi-offline';
-    if (row && row.status !== 'in_progress' && row.response !== null) {
-      const complete = completePiReply(summary.complete, row.status, row.response);
-      // A probe alone cannot authorize dropping an archive based on an incomplete row.
-      const hasFinalReply =
-        assistant && assistant.stopReason !== 'error' && assistant.stopReason !== 'aborted';
-      if (
-        (!complete && (!input.request || hasFinalReply)) ||
-        (typeof probeId === 'string' &&
-          typeof summary.responseId === 'string' &&
-          probeId !== summary.responseId)
-      )
+          .get(input.sessionId, input.id, probeId);
+        // Report the row that actually holds the reply, not the Pi correlation ID.
+        if (confirmed) return { kind: 'existing', recordId: String(confirmed.id), complete: true };
+      }
+      const summary = row ? object(JSON.parse(String(row.summary))) : {};
+      const owned = summary.source === 'pi-offline';
+      if (row && row.status !== 'in_progress' && row.response !== null) {
+        const storedResponse =
+          summary.complete === undefined ? JSON.parse(this.content.read(Number(row.response))) : {};
+        const complete = completePiReply(summary.complete, row.status, storedResponse);
+        // A probe alone cannot authorize dropping an archive based on an incomplete row.
+        const hasFinalReply =
+          assistant && assistant.stopReason !== 'error' && assistant.stopReason !== 'aborted';
+        if (
+          (!complete && (!input.request || hasFinalReply)) ||
+          (typeof probeId === 'string' &&
+            typeof summary.responseId === 'string' &&
+            probeId !== summary.responseId)
+        )
+          return { kind: 'pending' };
+        return { kind: 'existing', recordId: input.id, complete };
+      }
+      if (!canWrite || !input.request || typeof input.createdAt !== 'string')
         return { kind: 'pending' };
-      return { kind: 'existing', recordId: input.id, complete };
-    }
-    if (
-      !input.request ||
-      !Array.isArray(requestContext(input.request).messages) ||
-      typeof input.createdAt !== 'string' ||
-      !Number.isFinite(Date.parse(input.createdAt))
-    )
-      return { kind: 'pending' };
-    if (row && !owned && !(row.status === 'interrupted' && row.response === null))
-      return { kind: 'pending' };
-    const model = assistant?.responseModel ?? assistant?.model ?? null;
-    const usage = recordedUsage(assistant?.usage);
-    const status =
-      !assistant || assistant.stopReason === 'aborted'
-        ? 'interrupted'
-        : assistant.stopReason === 'error'
-          ? 'error'
-          : 'complete';
-    const response = {
-      model,
-      messages: assistant ? [canonicalPiMessage(assistant)] : [],
-      usage,
-      raw: '',
-      complete: status === 'complete',
-    };
-    const captures = this.db
-      .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id FROM records
+      if (row && !owned && !(row.status === 'interrupted' && row.response === null))
+        return { kind: 'pending' };
+      const model = assistant?.responseModel ?? assistant?.model ?? null;
+      const usage = recordedUsage(assistant?.usage);
+      const status =
+        !assistant || assistant.stopReason === 'aborted'
+          ? 'interrupted'
+          : assistant.stopReason === 'error'
+            ? 'error'
+            : 'complete';
+      const response = {
+        model,
+        messages: assistant ? [canonicalPiMessage(assistant)] : [],
+        usage,
+        raw: '',
+        complete: status === 'complete',
+      };
+      const captures = this.db
+        .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id FROM records
         WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
         AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND ${completePiReplySql}`)
-      .all(input.sessionId, input.id);
-    // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
-    // response ID is still a real attempt, so the archive must be written next to it.
-    const matching = captures.find((capture) =>
-      this.matchesPiReply(
-        capture,
-        responseId,
-        response,
-        responseId === null || capture.reply_id == null,
-      ),
-    );
-    if (matching)
-      return {
-        kind: 'existing',
-        recordId: String(matching.id),
-        complete: true,
-      };
-    if (!row)
-      this.create({
-        id: input.id,
-        sessionId: input.sessionId,
-        branchId: input.branchId ?? null,
-        createdAt: input.createdAt,
-        request: input.request,
-        summary: {
-          source: 'pi-offline',
-          piRequestId: input.id,
-          model: input.request.model,
-          sessionName: input.sessionName,
-          firstUser: firstUserTitle(requestContext(input.request).messages),
-          complete: false,
-        },
-      });
-    else if (row.status !== 'in_progress')
-      this.transaction(() => {
+        .all(input.sessionId, input.id);
+      // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
+      // response ID is still a real attempt, so the archive must be written next to it.
+      const matching = captures.find((capture) =>
+        this.matchesPiReply(
+          capture,
+          responseId,
+          response,
+          responseId === null || capture.reply_id == null,
+        ),
+      );
+      if (matching)
+        return {
+          kind: 'existing',
+          recordId: String(matching.id),
+          complete: true,
+        };
+      if (!row)
+        this.create({
+          id: input.id,
+          sessionId: input.sessionId,
+          branchId: input.branchId ?? null,
+          createdAt: input.createdAt,
+          request: input.request,
+          summary: {
+            source: 'pi-offline',
+            piRequestId: input.id,
+            model: input.request.model,
+            sessionName: input.sessionName,
+            firstUser: firstUserTitle(requestContext(input.request).messages),
+            complete: false,
+          },
+        });
+      else if (row.status !== 'in_progress')
         this.db
           .prepare(
             "UPDATE records SET status='in_progress',error=NULL WHERE id=? AND response IS NULL",
           )
           .run(input.id);
+      this.complete(input.id, {
+        status,
+        rawResponse: '',
+        response,
+        error: !assistant
+          ? input.failure === undefined
+            ? 'Pi exited before a final assistant message was saved'
+            : `Pi request ended without a reply: ${input.failure}`
+          : status === 'complete'
+            ? null
+            : String(assistant.errorMessage ?? 'Pi request interrupted'),
+        summary: {
+          source: 'pi-offline',
+          ...(isPiCapture(input.piCapture) ? { piCapture: input.piCapture } : {}),
+          responseModel: model,
+          responseId: assistant?.responseId ?? null,
+          usage,
+          complete: status === 'complete',
+          piOffline: true,
+        },
       });
-    this.complete(input.id, {
-      status,
-      rawResponse: '',
-      response,
-      error: !assistant
-        ? input.failure === undefined
-          ? 'Pi exited before a final assistant message was saved'
-          : `Pi request ended without a reply: ${input.failure}`
-        : status === 'complete'
-          ? null
-          : String(assistant.errorMessage ?? 'Pi request interrupted'),
-      summary: {
-        source: 'pi-offline',
-        ...(isPiCapture(input.piCapture) ? { piCapture: input.piCapture } : {}),
-        responseModel: model,
-        responseId: assistant?.responseId ?? null,
-        usage,
-        complete: status === 'complete',
-        piOffline: true,
-      },
-    });
-    // Confirm the row and its terminal state in this same call: `saved` must name real data.
-    const written = this.db.prepare('SELECT status,response FROM records WHERE id=?').get(input.id);
-    if (!written || written.response === null)
-      throw new Error('Pi replay finished without a stored reply');
-    return { kind: 'saved', recordId: input.id, status };
+      // Confirm the row and its terminal state in this same call: `saved` must name real data.
+      const written = this.db
+        .prepare('SELECT status,response FROM records WHERE id=?')
+        .get(input.id);
+      if (!written || written.response === null)
+        throw new Error('Pi replay finished without a stored reply');
+      return { kind: 'saved', recordId: input.id, status };
+    };
+    return canWrite ? this.transaction(run) : this.readTransaction(run);
   }
 
   private matchesPiReply(
@@ -1954,34 +1961,37 @@ export class Storage {
   sessionRecordPage(session: string, limit = 100, since?: string) {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > 1000)
       throw new Error('Invalid record page limit');
-    const revision = this.home().revision(session);
-    const total = Number(
-      this.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(session)?.n ?? 0,
-    );
-    const cached = this.db
-      .prepare('SELECT summary FROM home_session_rows WHERE session_id=?')
-      .all(session);
-    const home = cached.length === 1 ? object(JSON.parse(String(cached[0]?.summary))) : {};
-    const firstUser = home.conflict === true ? null : titlePreview(home.firstUser);
-    const unchanged = since === revision;
-    const prioritizeHistory =
-      since === undefined &&
-      Boolean(
-        this.db
-          .prepare(`SELECT 1 FROM records WHERE session_id=?
+    return this.readTransaction(() => {
+      const revision = this.home().revision(session);
+      const total = Number(
+        this.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(session)?.n ??
+          0,
+      );
+      const cached = this.db
+        .prepare('SELECT summary FROM home_session_rows WHERE session_id=?')
+        .all(session);
+      const home = cached.length === 1 ? object(JSON.parse(String(cached[0]?.summary))) : {};
+      const firstUser = home.conflict === true ? null : titlePreview(home.firstUser);
+      const unchanged = since === revision;
+      const prioritizeHistory =
+        since === undefined &&
+        Boolean(
+          this.db
+            .prepare(`SELECT 1 FROM records WHERE session_id=?
             AND COALESCE(json_extract(summary,'$.piCapture'), '') NOT IN ('memory', 'standalone')
             UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
-          .get(session, session),
-      );
-    return {
-      firstUser,
-      prioritizeHistory,
-      revision,
-      total,
-      unchanged,
-      limited: limit > 0 && total > limit,
-      records: unchanged ? [] : this.list([session], false, limit || undefined),
-    };
+            .get(session, session),
+        );
+      return {
+        firstUser,
+        prioritizeHistory,
+        revision,
+        total,
+        unchanged,
+        limited: limit > 0 && total > limit,
+        records: unchanged ? [] : this.list([session], false, limit || undefined),
+      };
+    });
   }
 
   private buildHomeRows(session: string, resolveTitle: boolean): HomeSessionRow[] {
@@ -3025,7 +3035,7 @@ export class Storage {
       this.db
         .prepare('DELETE FROM pi_entries WHERE rowid IN (SELECT value FROM json_each(?))')
         .run(rowIds);
-      this.content.release(bodyIds.map((row) => Number(row.body)));
+      this.content.release(bodyIds.flatMap((row) => (row.body == null ? [] : [Number(row.body)])));
       this.db
         .prepare(`DELETE FROM pi_generations WHERE source_id = ? AND generation = ?
           AND NOT EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ?)`)
@@ -3048,7 +3058,7 @@ export class Storage {
       this.db
         .prepare('DELETE FROM pi_generations WHERE source_id = ? AND generation = ?')
         .run(sourceId, generation);
-      this.content.release(bodyIds.map((row) => Number(row.body)));
+      this.content.release(bodyIds.flatMap((row) => (row.body == null ? [] : [Number(row.body)])));
     });
   }
 
@@ -3134,18 +3144,18 @@ export class Storage {
 
   /** Full entries of the active generation, decoding each compressed body once. */
   listPiEntries(sourceId: string, after = -1, limit = -1): PiEntryRow[] {
-    const rows = this.db
-      .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash, b.body
+    const readEntries = () => {
+      const rows = this.db
+        .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash, b.body
       FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
       LEFT JOIN pi_entry_bodies b ON b.source_id=e.source_id AND b.generation=e.generation AND b.id=e.id
       WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
-      .all(sourceId, after, limit);
-    const getCost = this.db.prepare(
-      'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
-    );
-    const saveCost = this.piCostWriter(sourceId);
-    const mapRows = () =>
-      rows.map((row) => {
+        .all(sourceId, after, limit);
+      const getCost = this.db.prepare(
+        'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
+      );
+      const backfill: { id: string; hash: string; snapshot: CostSnapshot }[] = [];
+      const entries = rows.map((row) => {
         // 缺正文的条目不能静默跳过，否则残缺的历史会被当成完整历史展示。
         if (row.body == null) throw new PiEntryBodyMissingError(String(row.id));
         const raw = JSON.parse(this.content.read(Number(row.body))) as unknown;
@@ -3157,7 +3167,7 @@ export class Storage {
             cost = JSON.parse(String(saved.snapshot)) as CostSnapshot;
           } else {
             cost = snapshotPiReply((raw as Record<string, unknown>).message, String(row.timestamp));
-            if (cost) saveCost(String(row.id), hash, cost);
+            if (cost) backfill.push({ id: String(row.id), hash, snapshot: cost });
           }
         }
         return {
@@ -3170,7 +3180,17 @@ export class Storage {
           ...(cost ? { cost } : {}),
         };
       });
-    return this.readOnly ? mapRows() : this.transaction(mapRows);
+      return { entries, backfill };
+    };
+    const { entries, backfill } = this.piHistoryBackfill
+      ? readEntries()
+      : this.readTransaction(readEntries);
+    if (backfill.length) {
+      const costs = backfill.map((item) => ({ ...item, sourceId }));
+      if (this.readOnly) this.piHistoryBackfill?.costs.push(...costs);
+      else this.transaction(() => this.commitPiCostBackfill(costs));
+    }
+    return entries;
   }
 
   /**
@@ -3958,23 +3978,23 @@ export class Storage {
       hash?: string;
     },
   ): void {
-    if (baseline) {
-      const source = this.db
-        .prepare('SELECT session_id, identity, active_generation FROM pi_sources WHERE id = ?')
-        .get(baseline.sourceId);
-      const progress = this.getPiProgress(baseline.sourceId, baseline.generation);
-      if (
-        !source ||
-        source.session_id !== sessionId ||
-        source.identity !== baseline.identity ||
-        Number(source.active_generation) !== baseline.generation ||
-        progress === undefined ||
-        !Number.isSafeInteger(baseline.offset) ||
-        baseline.offset < progress
-      )
-        throw new Error('Invalid pi hide baseline');
-    }
     this.transaction(() => {
+      if (baseline) {
+        const source = this.db
+          .prepare('SELECT session_id, identity, active_generation FROM pi_sources WHERE id = ?')
+          .get(baseline.sourceId);
+        const progress = this.getPiProgress(baseline.sourceId, baseline.generation);
+        if (
+          !source ||
+          source.session_id !== sessionId ||
+          source.identity !== baseline.identity ||
+          Number(source.active_generation) !== baseline.generation ||
+          progress === undefined ||
+          !Number.isSafeInteger(baseline.offset) ||
+          baseline.offset < progress
+        )
+          throw new Error('Invalid pi hide baseline');
+      }
       this.clearOverviewSnapshot();
       this.db
         .prepare(`INSERT INTO pi_hidden (session_id, source_id, generation, baseline_offset, baseline_identity, baseline_hash) VALUES (?, ?, ?, ?, ?, ?)
@@ -4184,6 +4204,11 @@ export class Storage {
       .prepare(`INSERT OR IGNORE INTO deleted_requests(id)
     SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
     AND json_type(summary,'$.piRequestId')='text'`)
+      .run(sessionId);
+    this.db
+      .prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+    SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+    WHERE records.session_id=? AND merged.type='text'`)
       .run(sessionId);
     this.db.prepare('DELETE FROM records WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);

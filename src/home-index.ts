@@ -69,11 +69,12 @@ export function createHomeSchema(db: DatabaseSync): void {
     INSERT INTO home_cache_dirty(session_id,revision) ${select}
       ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
     UPDATE home_cache_state SET revision=revision+1 WHERE id=1;`;
-  const direct = (expression: string) => `SELECT ${expression},1 WHERE ${expression} IS NOT NULL`;
-  const source = (expression: string) =>
-    `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL`;
-  const record = (expression: string) =>
-    `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL`;
+  const direct = (expression: string, guard?: string) =>
+    `SELECT ${expression},1 WHERE ${expression} IS NOT NULL${guard ? ` AND ${guard}` : ''}`;
+  const source = (expression: string, guard?: string) =>
+    `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL${guard ? ` AND ${guard}` : ''}`;
+  const record = (expression: string, guard?: string) =>
+    `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL${guard ? ` AND ${guard}` : ''}`;
   for (const table of [
     'records',
     'pi_sources',
@@ -82,19 +83,31 @@ export function createHomeSchema(db: DatabaseSync): void {
     'request_costs',
     'pi_costs',
   ]) {
+    const keyColumn =
+      table === 'pi_generations' || table === 'pi_costs'
+        ? 'source_id'
+        : table === 'request_costs'
+          ? 'record_id'
+          : 'session_id';
     for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
-      const refs = event === 'INSERT' ? ['NEW'] : event === 'DELETE' ? ['OLD'] : ['OLD', 'NEW'];
+      const refs: Array<{ ref: string; guard?: string }> =
+        event === 'INSERT'
+          ? [{ ref: 'NEW' }]
+          : event === 'DELETE'
+            ? [{ ref: 'OLD' }]
+            : [{ ref: 'OLD', guard: `OLD.${keyColumn} IS NOT NEW.${keyColumn}` }, { ref: 'NEW' }];
       const body = refs
-        .map((ref) =>
+        .map(({ ref, guard }) =>
           mark(
             table === 'pi_generations' || table === 'pi_costs'
-              ? source(`${ref}.source_id`)
+              ? source(`${ref}.source_id`, guard)
               : table === 'request_costs'
-                ? record(`${ref}.record_id`)
-                : direct(`${ref}.session_id`),
+                ? record(`${ref}.record_id`, guard)
+                : direct(`${ref}.session_id`, guard),
           ),
         )
         .join('\n');
+      if (event === 'UPDATE') db.exec(`DROP TRIGGER IF EXISTS home_dirty_${table}_update;`);
       db.exec(`CREATE TRIGGER IF NOT EXISTS home_dirty_${table}_${event.toLowerCase()}
         AFTER ${event} ON ${table} BEGIN ${body} END;`);
     }
@@ -130,7 +143,7 @@ export class HomeIndex {
           ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;`);
         db.exec('RELEASE home_seed');
       } catch (error) {
-        db.exec('ROLLBACK TO home_seed; RELEASE home_seed');
+        if (db.isTransaction) db.exec('ROLLBACK TO home_seed; RELEASE home_seed');
         throw error;
       }
     }
@@ -247,20 +260,32 @@ export class HomeIndex {
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
-    const rows = this.db
-      .prepare(`SELECT summary,generated_at FROM home_session_rows
+    const read = () => {
+      const rows = this.db
+        .prepare(`SELECT summary,generated_at FROM home_session_rows
       ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
-      .all(limit, page * limit);
-    const pending = Number(
-      this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
-    );
-    return {
-      total: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0),
-      rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
-      generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
-      revision: this.revision(),
-      stale: pending > 0,
-      pending,
+        .all(limit, page * limit);
+      const pending = Number(
+        this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
+      );
+      return {
+        total: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0),
+        rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
+        generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
+        revision: this.revision(),
+        stale: pending > 0,
+        pending,
+      };
     };
+    if (this.db.isTransaction) return read();
+    this.db.exec('BEGIN');
+    try {
+      const result = read();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 }

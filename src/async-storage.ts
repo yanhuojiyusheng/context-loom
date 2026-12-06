@@ -45,9 +45,7 @@ export class AsyncStorage {
   private pendingHomeTitles: Promise<void> | undefined;
   private lastMaintenance: StorageMaintenance | null = null;
   private lastMaintenanceError: string | null = null;
-  private readonly maintenanceTimer = setInterval(() => {
-    void this.maintainWhenIdle().catch(() => {});
-  }, 30_000).unref();
+  private readonly maintenanceTimer: ReturnType<typeof setInterval> | undefined;
   private readonly ready: Promise<void>;
   private nextId = 0;
   private costBatchId = 0;
@@ -70,6 +68,11 @@ export class AsyncStorage {
   constructor(path: string, readOnly = false) {
     this.path = path;
     this.readOnly = readOnly;
+    if (!readOnly) {
+      this.maintenanceTimer = setInterval(() => {
+        void this.maintainWhenIdle().catch(() => {});
+      }, 30_000).unref();
+    }
     this.worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
       workerData: readOnly ? { path, readOnly } : path,
     });
@@ -261,8 +264,7 @@ export class AsyncStorage {
     try {
       return await reader.call<T>(method, args, 'interactive', undefined, signal, retire);
     } catch (error) {
-      if (reader.failure || (signal?.aborted && this.reader === reader && !reader.inFlight))
-        retire();
+      if (reader.failure) retire();
       throw error;
     }
   }

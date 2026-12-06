@@ -7,7 +7,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { isAbsolute, relative } from 'node:path';
+import { isAbsolute, relative, sep } from 'node:path';
 
 const generated =
   /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|\[STEWARD (?:ACTIVE|WRAPPING UP)\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u;
@@ -40,7 +40,14 @@ export function readSourceTitle(source: Record<string, unknown> | undefined): st
     const root = realpathSync(source.root);
     const path = realpathSync(source.path);
     const inside = relative(root, path);
-    if (!inside || isAbsolute(inside) || inside === '..' || inside.startsWith('../')) return null;
+    if (
+      !inside ||
+      isAbsolute(inside) ||
+      inside === '..' ||
+      inside.startsWith(`..${sep}`) ||
+      inside.startsWith('../')
+    )
+      return null;
     const before = statSync(path);
     fd = openSync(source.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const opened = fstatSync(fd);
