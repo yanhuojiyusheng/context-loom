@@ -44,7 +44,8 @@ export function parsePiHistory(input: Uint8Array): PiHistoryParseResult {
  * `push` may be called with arbitrary chunk boundaries; only complete lines are consumed.
  */
 export class PiHistoryParser {
-  private pending = Buffer.alloc(0);
+  private pendingChunks: Buffer[] = [];
+  private readonly decoder = new TextDecoder('utf-8', { fatal: true });
   private header: PiRecord | null = null;
   private legacy = false;
   private migrateHookMessages = false;
@@ -105,21 +106,34 @@ export class PiHistoryParser {
   push(chunk: Uint8Array): PiHistoryEntry[] {
     const before = this.entries.length;
     if (this.halted || !chunk.length) return [];
-    this.pending = this.pending.length
-      ? Buffer.concat([this.pending, Buffer.from(chunk)])
-      : Buffer.from(chunk);
+    const buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     let start = 0;
-    let end = this.pending.indexOf(10, start);
+    let end = buf.indexOf(10, start);
+    if (end < 0) {
+      // Copy so callers may reuse their read buffer without mutating pending bytes, and avoid
+      // O(L^2) concatenation across many chunks of a single very long line.
+      this.pendingChunks.push(Buffer.from(buf));
+      return [];
+    }
     while (end >= 0) {
-      const line = this.pending.subarray(start, end);
+      let line: Buffer;
+      if (this.pendingChunks.length) {
+        this.pendingChunks.push(buf.subarray(start, end));
+        line = Buffer.concat(this.pendingChunks);
+        this.pendingChunks = [];
+      } else {
+        line = buf.subarray(start, end);
+      }
       if (!this.accept(line)) {
-        this.pending = Buffer.alloc(0);
+        this.pendingChunks = [];
         return this.entries.slice(before);
       }
       start = end + 1;
-      end = this.pending.indexOf(10, start);
+      end = buf.indexOf(10, start);
     }
-    this.pending = this.pending.subarray(start);
+    if (start < buf.length) {
+      this.pendingChunks.push(Buffer.from(buf.subarray(start)));
+    }
     return this.entries.slice(before);
   }
 
@@ -142,7 +156,7 @@ export class PiHistoryParser {
     const bytes = line.length + 1;
     let content: string;
     try {
-      content = new TextDecoder('utf-8', { fatal: true }).decode(line).trim();
+      content = this.decoder.decode(line).trim();
     } catch {
       this.diagnostics.push({
         code: 'invalid-utf8',

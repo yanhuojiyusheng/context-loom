@@ -111,7 +111,7 @@ export function runPiRequestImport(port: MessagePort, job: ImportJob, batch: boo
       bytes = 0;
       pendingSizes.clear();
     };
-    for (const request of reconstructPiRequests(job.source, parsed.entries)) {
+    for (const request of reconstructPiRequests(job.source, parsed.entries, job.minOffset ?? 0)) {
       if (request.entryOffset < (job.minOffset ?? 0)) continue;
       if (requests.length >= 16) await flush();
       let transfer = prepare(request);

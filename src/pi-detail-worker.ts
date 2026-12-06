@@ -85,17 +85,15 @@ export function buildPiDetail(job: PiDetailJob) {
           : item.content;
     return { role, content };
   });
+  const tools = piHistoryTools(projection.messages);
   return {
     source,
     leaves,
     projection: wireProjection,
     ...(compact ? { compact: true } : {}),
-    tools: piHistoryTools(projection.messages),
+    tools,
     inferredUserTokens: inferPiUserTokenDeltas(projection.projectedEntries),
-    tokens: requestTokens(
-      { messages: prepared, tools: piHistoryTools(projection.messages) },
-      backend,
-    ),
+    tokens: requestTokens({ messages: prepared, tools }, backend),
   };
 }
 

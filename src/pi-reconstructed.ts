@@ -252,6 +252,7 @@ export function samePiRecordedReply(left: unknown, right: unknown): boolean {
 export function* reconstructPiRequests(
   source: Pick<PiSource, 'id' | 'sessionId'>,
   entries: readonly PiHistoryEntry[],
+  minOffset = 0,
 ): Generator<PiRequestImport> {
   const index = new Map(entries.map((entry) => [entry.id, entry]));
   type Unit = { value: PiRecord; hash: string; bytes: number };
@@ -277,11 +278,17 @@ export function* reconstructPiRequests(
   const responses = entries.filter(
     (entry) => entry.type === 'message' && object(entry.data.message).role === 'assistant',
   );
-  // Validate every selected input before exposing the first import.
+  // Validate every selected input before exposing the first import, caching each branch
+  // projection once so sibling replies and the emission pass do not project the same branch twice.
+  const projections = new Map<string, ReturnType<typeof projectPiBranch>>();
   for (const response of responses) {
-    const projection =
-      response.parentId === null ? null : projectPiBranch(entries, response.parentId, index);
-    if (projection?.diagnostics.length)
+    if (response.parentId === null) continue;
+    let projection = projections.get(response.parentId);
+    if (!projection) {
+      projection = projectPiBranch(entries, response.parentId, index);
+      projections.set(response.parentId, projection);
+    }
+    if (projection.diagnostics.length)
       throw new Error(
         `Unable to reconstruct Pi request ${response.id}: ${projection.diagnostics.map((value) => value.code).join(', ')}`,
       );
@@ -324,8 +331,8 @@ export function* reconstructPiRequests(
     }
   }
   for (const entry of responses) {
-    const projection =
-      entry.parentId === null ? null : projectPiBranch(entries, entry.parentId, index);
+    if (entry.offset < minOffset) continue;
+    const projection = entry.parentId === null ? null : (projections.get(entry.parentId) ?? null);
     const messages = projection?.messages ?? [];
     const assistant = object(entry.data.message);
     const model = typeof assistant.model === 'string' ? assistant.model : null;

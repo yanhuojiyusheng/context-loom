@@ -205,6 +205,7 @@ async function snapshot(
           job.fastCheckpoint.fingerprint)
     )
       throw new Error('Invalid fast checkpoint');
+    let resumePrefixHash: string | undefined;
     if (resumeOffset > 0 && (job.header?.version === 2 || job.header?.version === 3)) {
       const savedLine = job.resumeLine;
       if (savedLine !== undefined && (!Number.isSafeInteger(savedLine) || savedLine < 1))
@@ -213,7 +214,7 @@ async function snapshot(
       let lastByte: number | undefined;
       if (!job.fastCheckpoint) {
         // Old checkpoints lack a line count, so count while hashing their prefix.
-        await digestRange(handle, resumeOffset, (chunk) => {
+        resumePrefixHash = await digestRange(handle, resumeOffset, (chunk) => {
           readHash.update(chunk);
           if (savedLine === undefined) for (const byte of chunk) if (byte === 10) line++;
           lastByte = chunk.at(-1);
@@ -303,7 +304,9 @@ async function snapshot(
         ? undefined
         : job.prefixLength === size
           ? whole
-          : await digestRange(handle, job.prefixLength);
+          : job.prefixLength === resumeOffset && resumePrefixHash !== undefined
+            ? resumePrefixHash
+            : await digestRange(handle, job.prefixLength);
     const fullHash = job.prefixLength === undefined ? undefined : whole;
     const segmentsValid = job.verifyCheckpoint
       ? await verifySegments(handle, job.verifyCheckpoint.segments, job.verifyCheckpoint.offset)
@@ -1639,46 +1642,50 @@ export class PiSync {
             );
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
-          const value = await read(
-            {
-              path: candidate.path,
-              root: candidate.root,
-              maxBytes: this.maxFileBytes,
-              batchEntries: this.batchEntries,
-              resumeOffset: offset,
-              ...(typeof active?.checkpoint?.sessionName === 'string'
-                ? { sessionName: active.checkpoint.sessionName }
-                : {}),
-              metadataOnly: preferRequests,
-              ...(candidate.fast && offset === candidate.fast.offset
-                ? {
-                    fastCheckpoint: {
-                      segments: candidate.fast.segments,
-                      fingerprint: candidate.fast.fingerprint,
-                    },
-                  }
-                : {}),
-              ...(reusePrefix && active?.offset === offset && active.checkpoint?.line !== undefined
-                ? { resumeLine: active.checkpoint.line }
-                : {}),
-              header: metadata.header,
-              limitBytes: metadata.size,
-            },
-            async (batch) => {
-              if (this.stopped) throw new Error('Sync stopped');
-              await this.storage.commitPiBatch({
-                sourceId: id,
-                generation: currentGeneration,
-                expectedOffset: offset,
-                offset: batch.offset,
-                entries: batch.entries,
-                preferRequests: true,
-                checkpoint,
-              });
-              offset = batch.offset;
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            },
-          );
+          const value = preferRequests
+            ? metadata
+            : await read(
+                {
+                  path: candidate.path,
+                  root: candidate.root,
+                  maxBytes: this.maxFileBytes,
+                  batchEntries: this.batchEntries,
+                  resumeOffset: offset,
+                  ...(typeof active?.checkpoint?.sessionName === 'string'
+                    ? { sessionName: active.checkpoint.sessionName }
+                    : {}),
+                  metadataOnly: false,
+                  ...(candidate.fast && offset === candidate.fast.offset
+                    ? {
+                        fastCheckpoint: {
+                          segments: candidate.fast.segments,
+                          fingerprint: candidate.fast.fingerprint,
+                        },
+                      }
+                    : {}),
+                  ...(reusePrefix &&
+                  active?.offset === offset &&
+                  active.checkpoint?.line !== undefined
+                    ? { resumeLine: active.checkpoint.line }
+                    : {}),
+                  header: metadata.header,
+                  limitBytes: metadata.size,
+                },
+                async (batch) => {
+                  if (this.stopped) throw new Error('Sync stopped');
+                  await this.storage.commitPiBatch({
+                    sourceId: id,
+                    generation: currentGeneration,
+                    expectedOffset: offset,
+                    offset: batch.offset,
+                    entries: batch.entries,
+                    preferRequests: true,
+                    checkpoint,
+                  });
+                  offset = batch.offset;
+                  await new Promise<void>((resolve) => setImmediate(resolve));
+                },
+              );
           if (this.stopped) break;
           if (
             value.identity !== metadata.identity ||
@@ -1711,39 +1718,48 @@ export class PiSync {
             Number.isSafeInteger(baselineOffset) &&
             baselineOffset >= 0 &&
             baselineOffset <= value.size;
-          const check = await read({
-            path: candidate.path,
-            root: candidate.root,
-            maxBytes: this.maxFileBytes,
-            metadataOnly: true,
-            limitBytes: value.size,
-            ...(candidate.fast
-              ? {
-                  header: metadata.header,
-                  resumeOffset: candidate.fast.offset,
-                  resumeLine: candidate.fast.line,
-                  fastCheckpoint: {
-                    segments: candidate.fast.segments,
-                    fingerprint: candidate.fast.fingerprint,
-                  },
-                  verifyCheckpoint: {
-                    segments: candidate.fast.segments,
-                    offset: candidate.fast.offset,
-                  },
-                }
-              : !metadata.legacy
-                ? { header: metadata.header, resumeOffset: value.offset, resumeLine: value.line }
-                : {}),
-            ...(canVerifyBaseline ? { prefixLength: baselineOffset } : {}),
-          });
+          const needsCheck =
+            !preferRequests || !canonical || Boolean(hidden) || Boolean(candidate.fast);
+          const check = needsCheck
+            ? await read({
+                path: candidate.path,
+                root: candidate.root,
+                maxBytes: this.maxFileBytes,
+                metadataOnly: true,
+                limitBytes: value.size,
+                ...(candidate.fast
+                  ? {
+                      header: metadata.header,
+                      resumeOffset: candidate.fast.offset,
+                      resumeLine: candidate.fast.line,
+                      fastCheckpoint: {
+                        segments: candidate.fast.segments,
+                        fingerprint: candidate.fast.fingerprint,
+                      },
+                      verifyCheckpoint: {
+                        segments: candidate.fast.segments,
+                        offset: candidate.fast.offset,
+                      },
+                    }
+                  : !metadata.legacy
+                    ? {
+                        header: metadata.header,
+                        resumeOffset: value.offset,
+                        resumeLine: value.line,
+                      }
+                    : {}),
+                ...(canVerifyBaseline ? { prefixLength: baselineOffset } : {}),
+              })
+            : undefined;
           if (
-            check.identity !== value.identity ||
-            check.hash !== value.hash ||
-            (candidate.fast && !check.segmentsValid)
+            check &&
+            (check.identity !== value.identity ||
+              check.hash !== value.hash ||
+              (candidate.fast && !check.segmentsValid))
           )
             throw new Error('File changed during import');
           const proof =
-            canVerifyBaseline && check.prefixHash === hidden.baselineHash
+            canVerifyBaseline && check?.prefixHash === hidden.baselineHash
               ? {
                   sessionId: metadata.sessionId,
                   baselineGeneration: Number(hidden.generation),
@@ -1758,6 +1774,17 @@ export class PiSync {
             const save = this.storage.importPiRequest?.bind(this.storage);
             if (!save) throw new Error('Storage does not support canonical Pi request imports');
             const { importPiFileRequests } = await import('./pi-request-import.ts');
+            const verifiedAppendOffset =
+              !hidden &&
+              !metadata.legacy &&
+              active?.checkpoint?.requestFormat === 'requests' &&
+              active.offset > 0 &&
+              active.offset <= value.offset &&
+              ((candidate.fast && candidate.fast.offset === active.offset) ||
+                active.checkpoint.hash === metadata.prefixHash)
+                ? active.offset
+                : undefined;
+            const importMinOffset = hidden ? baselineOffset : verifiedAppendOffset;
             await importPiFileRequests(
               {
                 source: {
@@ -1771,7 +1798,7 @@ export class PiSync {
                 offset: value.offset,
                 hash: value.hash,
                 maxBytes: this.maxFileBytes,
-                ...(hidden ? { minOffset: baselineOffset } : {}),
+                ...(importMinOffset !== undefined ? { minOffset: importMinOffset } : {}),
                 ...(value.segments ? { segments: value.segments } : {}),
               },
               async (input) => {
