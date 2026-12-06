@@ -1976,6 +1976,7 @@ export function createLoomServer({
       headers['accept-encoding'] = 'identity';
       let finished = false;
       let incoming: import('node:http').IncomingMessage | undefined;
+      let responseMediaType = '';
       const captured: string[] = [];
       const decoder = new StringDecoder('utf8');
       let capturedBytes = 0;
@@ -1989,10 +1990,18 @@ export function createLoomServer({
         const raw = unsupportedEncoding ? '' : captured.join('') + decoder.end();
         captured.length = 0;
         if (unsupportedEncoding) error = 'Unsupported upstream content encoding';
+        const streamingResponse =
+          responseMediaType === 'text/event-stream'
+            ? true
+            : responseMediaType === 'application/json' || responseMediaType.endsWith('+json')
+              ? false
+              : record.status >= 400
+                ? raw.trimStart().startsWith('data:')
+                : payload.stream === true;
         // Parsing up to 32 MiB of SSE belongs in the worker; only a worker failure falls back.
         const pending = details
-          .decode(raw, payload.stream === true)
-          .catch(() => decodeResponse(raw, payload.stream === true))
+          .decode(raw, streamingResponse)
+          .catch(() => decodeResponse(raw, streamingResponse))
           .then((decoded) => persist(raw, decoded, error, disconnected));
         // Shutdown waits for this so the last response still reaches the queue before it closes.
         pendingFinishes.add(pending);
@@ -2063,6 +2072,8 @@ export function createLoomServer({
             json(res, 502, { error: `Upstream redirected with HTTP ${status}` });
             return;
           }
+          responseMediaType =
+            upstreamRes.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '';
           if (!upstreamRes.headers['content-type']?.trim())
             upstreamRes.headers['content-type'] = 'application/octet-stream';
           record.status = status;

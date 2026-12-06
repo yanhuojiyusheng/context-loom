@@ -24,12 +24,16 @@ export function anthropicRequest(request: RecordValue): RecordValue {
         return { type: 'function', function: { ...fn, parameters: input_schema } };
       })
     : request.tools;
+  const hasSystem =
+    system !== undefined &&
+    system !== null &&
+    system !== '' &&
+    !(Array.isArray(system) && system.length === 0);
   return {
     ...rest,
-    messages:
-      system === undefined
-        ? request.messages
-        : [{ role: 'system', content: system }, ...request.messages],
+    messages: hasSystem
+      ? [{ role: 'system', content: system }, ...request.messages]
+      : request.messages,
     ...(tools === undefined ? {} : { tools }),
   };
 }
@@ -57,9 +61,13 @@ export class AnthropicResponse {
     this.seen = true;
     const message =
       type === 'message_start' ? record(chunk.message) : type === 'message' ? chunk : {};
-    if (typeof message.id === 'string') this.id = message.id;
-    if (typeof message.model === 'string') this.model = message.model;
-    this.usage = { ...this.usage, ...record(message.usage), ...record(chunk.usage) };
+    if (typeof message.id === 'string' && message.id) this.id = message.id;
+    if (typeof message.model === 'string' && message.model) this.model = message.model;
+    for (const source of [record(message.usage), record(chunk.usage)]) {
+      for (const [key, value] of Object.entries(source)) {
+        if (value !== null && value !== undefined) this.usage[key] = value;
+      }
+    }
     if (Array.isArray(message.content))
       this.blocks = new Map(message.content.map((value, index) => [index, { ...record(value) }]));
     if (type === 'message_stop' || (type === 'message' && message.stop_reason != null))
@@ -79,12 +87,18 @@ export class AnthropicResponse {
       }
     }
     if (type === 'content_block_stop' && block && typeof block.partial_json === 'string') {
-      try {
-        block.input = JSON.parse(block.partial_json);
+      if (block.partial_json.trim() === '') {
+        // Zero-argument tools often emit an empty `input_json_delta` before stopping.
+        if (block.input === undefined) block.input = {};
         delete block.partial_json;
-      } catch {
-        // Keep interrupted/invalid tool JSON visible instead of substituting the empty input.
-        this.invalidInput = true;
+      } else {
+        try {
+          block.input = JSON.parse(block.partial_json);
+          delete block.partial_json;
+        } catch {
+          // Keep interrupted/invalid tool JSON visible instead of substituting the empty input.
+          this.invalidInput = true;
+        }
       }
     }
     return true;

@@ -421,3 +421,93 @@ test('Responses proxy preserves wire bytes, stores usage, renders context, and k
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Responses preserves streamed output on empty terminal output and separates reasoning streams', () => {
+  const raw = [
+    {
+      type: 'response.created',
+      response: { id: 'resp-sep', model: 'actual', status: 'in_progress' },
+    },
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { type: 'reasoning', summary: [], content: [] },
+    },
+    {
+      type: 'response.reasoning_summary_text.delta',
+      output_index: 0,
+      summary_index: 0,
+      delta: 'Summary part',
+    },
+    {
+      type: 'response.reasoning_text.delta',
+      output_index: 0,
+      content_index: 0,
+      delta: 'Detailed chain',
+    },
+    {
+      type: 'response.output_item.added',
+      output_index: 1,
+      item: { type: 'message', role: 'assistant', content: [] },
+    },
+    {
+      type: 'response.output_text.delta',
+      output_index: 1,
+      content_index: 0,
+      delta: 'Partial answer',
+    },
+    {
+      type: 'response.failed',
+      response: {
+        id: 'resp-sep',
+        status: 'failed',
+        output: [],
+        error: { message: 'aborted mid-stream' },
+      },
+    },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('');
+  const decoded = protocol.decodeResponse(raw, true);
+  assert.equal(decoded.complete, false);
+  assert.equal(decoded.upstreamError, 'aborted mid-stream');
+  assert.equal(decoded.messages[0]?.reasoning, 'Summary part\nDetailed chain');
+  assert.equal(decoded.messages[1]?.content, 'Partial answer');
+
+  const bomStream = `\uFEFFdata: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\ndata: [DONE]\n\n`;
+  const bomDecoded = protocol.decodeResponse(bomStream, true);
+  assert.equal(bomDecoded.complete, true);
+  assert.equal(bomDecoded.messages[0]?.content, 'ok');
+
+  const parallelNoIndex = [
+    {
+      choices: [
+        { delta: { tool_calls: [{ id: 'c1', function: { name: 'a', arguments: '{}' } }] } },
+      ],
+    },
+    {
+      choices: [
+        { delta: { tool_calls: [{ id: 'c2', function: { name: 'b', arguments: '{}' } }] } },
+      ],
+    },
+  ]
+    .map((x) => `data: ${JSON.stringify(x)}\n\n`)
+    .join('')
+    .concat('data: [DONE]\n\n');
+  const parallelDecoded = protocol.decodeResponse(parallelNoIndex, true);
+  assert.equal((parallelDecoded.messages[0]?.tool_calls as unknown[] | undefined)?.length, 2);
+
+  const nonStreamDataUri = JSON.stringify({
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', reasoning: 'think', content: 'data:image/png;base64,AA==' },
+      },
+    ],
+  });
+  const restored = protocol.restoreReasoning(
+    [{ role: 'assistant', content: 'data:image/png;base64,AA==' }],
+    nonStreamDataUri,
+  );
+  assert.equal(restored?.[0]?.reasoning, 'think');
+});

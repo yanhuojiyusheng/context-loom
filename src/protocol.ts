@@ -12,6 +12,7 @@ export function object(value: unknown): Record<string, unknown> {
 }
 
 export function decodeResponse(raw: string, streaming: boolean) {
+  const text = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
   const messages: Record<string, unknown>[] = [];
   let complete = false;
   let parseError = false;
@@ -41,17 +42,29 @@ export function decodeResponse(raw: string, streaming: boolean) {
     }
     if (chunk.usage) usage = chunk.usage;
     if (!Array.isArray(chunk.choices)) return;
+    if (!streaming) {
+      const ordered = chunk.choices
+        .map((item, position) => ({
+          choice: object(item),
+          index: typeof object(item).index === 'number' ? Number(object(item).index) : position,
+          position,
+        }))
+        .sort((a, b) => a.index - b.index || a.position - b.position);
+      for (const { choice } of ordered) {
+        if (choice.finish_reason === 'error') {
+          upstreamError ??= 'Upstream error: choice finish_reason is error';
+        }
+        if (choice.message) messages.push(object(choice.message));
+      }
+      complete = true;
+      return;
+    }
     for (const item of chunk.choices) {
       const choice = object(item);
       if (choice.finish_reason === 'error') {
         upstreamError ??= 'Upstream error: choice finish_reason is error';
       }
       const index = typeof choice.index === 'number' ? choice.index : 0;
-      if (!streaming) {
-        if (choice.message) messages.push(object(choice.message));
-        complete = true;
-        continue;
-      }
       const delta = object(choice.delta);
       const message = choices.get(index) ?? { role: 'assistant' };
       choices.set(index, message);
@@ -70,7 +83,14 @@ export function decodeResponse(raw: string, streaming: boolean) {
         tools.set(index, calls);
         for (const item of delta.tool_calls) {
           const fragment = object(item);
-          const toolIndex = typeof fragment.index === 'number' ? fragment.index : 0;
+          const toolIndex =
+            typeof fragment.index === 'number'
+              ? fragment.index
+              : fragment.id && calls.size > 0
+                ? Math.max(...calls.keys()) + 1
+                : calls.size > 0
+                  ? Math.max(...calls.keys())
+                  : 0;
           const tool = calls.get(toolIndex) ?? {
             type: 'function',
             function: { name: '', arguments: '' },
@@ -88,14 +108,14 @@ export function decodeResponse(raw: string, streaming: boolean) {
   };
   if (streaming) {
     // SSE allows CRLF, LF and lone CR line endings, and a stream may mix them per boundary.
-    for (const event of raw.replace(/\r\n?/g, '\n').split('\n\n')) {
+    for (const event of text.replace(/\r\n?/g, '\n').split('\n\n')) {
       const data = event
         .split('\n')
         .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart())
+        .map((line) => line.slice(5).replace(/^ /, ''))
         .join('\n');
       if (!data) continue;
-      if (data === '[DONE]') {
+      if (data.trim() === '[DONE]') {
         complete = true;
         continue;
       }
@@ -113,7 +133,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
     }
   } else {
     try {
-      consume(JSON.parse(raw));
+      consume(JSON.parse(text));
     } catch {
       parseError = true;
     }
@@ -146,7 +166,8 @@ export function restoreReasoning(messages: unknown, raw: unknown) {
     );
   });
   if (!missing) return undefined;
-  const decoded = decodeResponse(raw, raw.includes('data:'));
+  const trimmed = (raw.startsWith('\uFEFF') ? raw.slice(1) : raw).trimStart();
+  const decoded = decodeResponse(raw, !trimmed.startsWith('{'));
   if (decoded.messages.length !== messages.length) return undefined;
   let changed = false;
   const restored = messages.map((value, index) => {

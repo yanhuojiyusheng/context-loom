@@ -890,6 +890,7 @@ test('preserves upstream errors and marks interrupted responses as incomplete', 
     await assert.rejects(partial.text());
     const details = await waitForRecords(base, 2);
     assert(details.every((record) => record.response.complete === false));
+    assert(details.some((record) => record.error === 'Upstream error: rate limited'));
     assert(
       details.some(
         (record) =>

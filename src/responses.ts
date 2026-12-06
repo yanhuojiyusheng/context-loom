@@ -35,13 +35,19 @@ function message(value: unknown): RecordValue {
   if (item.type === 'function_call_output')
     return { role: 'tool', tool_call_id: item.call_id, content: item.output };
   if (item.type === 'reasoning') {
-    const parts = Array.isArray(item.summary) && item.summary.length ? item.summary : item.content;
-    const text = Array.isArray(parts)
-      ? parts
-          .map((x) => record(x).text)
-          .filter((x) => typeof x === 'string')
-          .join('\n')
-      : '';
+    const extract = (parts: unknown) =>
+      Array.isArray(parts)
+        ? parts
+            .map((x) => record(x).text)
+            .filter((x): x is string => typeof x === 'string' && x.length > 0)
+            .join('\n')
+        : '';
+    const summaryText = extract(item.summary);
+    const contentText = extract(item.content);
+    const text =
+      summaryText && contentText && summaryText !== contentText
+        ? `${summaryText}\n${contentText}`
+        : summaryText || contentText;
     return {
       role: 'assistant',
       ...(text ? { reasoning: text } : {}),
@@ -100,15 +106,15 @@ export class ResponsesResponse {
     const type = typeof chunk.type === 'string' ? chunk.type : '';
     if (
       !type.startsWith('response.') &&
-      type !== 'error' &&
+      !(type === 'error' && this.seen) &&
       chunk.object !== 'response' &&
       !Array.isArray(chunk.output)
     )
       return false;
     this.seen = true;
     const response = record(chunk.response ?? chunk);
-    if (typeof response.id === 'string') this.id = response.id;
-    if (typeof response.model === 'string') this.model = response.model;
+    if (typeof response.id === 'string' && response.id) this.id = response.id;
+    if (typeof response.model === 'string' && response.model) this.model = response.model;
     if (response.usage) {
       const usage = record(response.usage);
       const details = record(usage.input_tokens_details);
@@ -122,19 +128,22 @@ export class ResponsesResponse {
         cache_write_tokens: usage.cache_write_tokens ?? usage.cache_creation_input_tokens ?? 0,
       };
     }
-    if (Array.isArray(response.output))
+    if (Array.isArray(response.output) && (response.output.length > 0 || this.output.size === 0))
       this.output = new Map(response.output.map((item, i) => [i, record(item)]));
     if (type === 'response.completed' || response.status === 'completed') this.complete = true;
     if (
       type === 'response.failed' ||
       type === 'response.incomplete' ||
+      type === 'response.cancelled' ||
       type === 'error' ||
       response.status === 'failed' ||
-      response.status === 'incomplete'
+      response.status === 'incomplete' ||
+      response.status === 'cancelled'
     ) {
       this.complete = false;
       this.error = String(
-        record(response.error).message ??
+        (typeof response.error === 'string' ? response.error : record(response.error).message) ??
+          (typeof chunk.error === 'string' ? chunk.error : record(chunk.error).message) ??
           chunk.message ??
           record(response.incomplete_details).reason ??
           'Responses did not complete',
@@ -160,19 +169,24 @@ export class ResponsesResponse {
     if (
       type === 'response.content_part.added' ||
       type === 'response.content_part.done' ||
+      type === 'response.reasoning_summary_part.added' ||
+      type === 'response.reasoning_summary_part.done' ||
       type === 'response.output_text.delta' ||
       type === 'response.output_text.done' ||
       type === 'response.refusal.delta' ||
       type === 'response.refusal.done' ||
       type === 'response.reasoning_summary_text.delta' ||
-      type === 'response.reasoning_text.delta'
+      type === 'response.reasoning_summary_text.done' ||
+      type === 'response.reasoning_text.delta' ||
+      type === 'response.reasoning_text.done'
     ) {
       const reasoning = type.includes('reasoning');
+      const reasoningSummary = type.includes('reasoning_summary');
       const item = this.output.get(index) ?? {
         type: reasoning ? 'reasoning' : 'message',
         role: 'assistant',
       };
-      const key = reasoning ? 'summary' : 'content';
+      const key = reasoningSummary ? 'summary' : 'content';
       const parts = Array.isArray(item[key]) ? (item[key] as RecordValue[]) : [];
       const offset =
         typeof chunk.content_index === 'number'
@@ -181,10 +195,16 @@ export class ResponsesResponse {
             ? chunk.summary_index
             : 0;
       const part = parts[offset] ?? {
-        type: reasoning ? 'summary_text' : type.includes('refusal') ? 'refusal' : 'output_text',
+        type: reasoningSummary
+          ? 'summary_text'
+          : reasoning
+            ? 'reasoning_text'
+            : type.includes('refusal')
+              ? 'refusal'
+              : 'output_text',
         text: '',
       };
-      if (type.includes('content_part')) parts[offset] = record(chunk.part);
+      if (type.includes('_part.')) parts[offset] = record(chunk.part);
       else {
         const field = type.includes('refusal') ? 'refusal' : 'text';
         part[field] = type.endsWith('.done')

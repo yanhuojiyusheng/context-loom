@@ -304,3 +304,50 @@ for (const streaming of [true, false]) {
     }
   });
 }
+
+test('Anthropic empty input_json_delta, null delta usage and empty system stay valid', () => {
+  const zeroArgStream = sse([
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg-zero',
+        model: 'claude-actual',
+        content: [],
+        stop_reason: null,
+        usage: { input_tokens: 42, output_tokens: 0, cache_read_input_tokens: 10 },
+      },
+    },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'tool_use', id: 'call-0', name: 'ping', input: {} },
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '' },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'tool_use' },
+      usage: { input_tokens: null, output_tokens: 5 },
+    },
+    { type: 'message_stop' },
+  ]);
+  const decoded = decodeResponse(zeroArgStream, true);
+  assert.equal(decoded.complete, true);
+  assert.equal(decoded.parseError, false);
+  assert.deepEqual(decoded.messages, [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call-0', name: 'ping', input: {} }] },
+  ]);
+  assert.equal(object(decoded.usage).prompt_tokens, 52);
+  assert.equal(object(decoded.usage).completion_tokens, 5);
+
+  const emptySystem = requestContext({
+    model: 'claude-route',
+    system: '',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.deepEqual(emptySystem.messages, [{ role: 'user', content: 'hi' }]);
+});
