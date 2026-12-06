@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -195,16 +195,53 @@ async function waitForFile(path: string): Promise<string> {
   throw new Error(`timed out waiting for ${path}`);
 }
 
+async function waitForExit(pid: number | undefined): Promise<void> {
+  if (!pid || !Number.isSafeInteger(pid) || pid < 1) return;
+  const isAlive = () => {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+    if (process.platform === 'linux') {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const state = stat.slice(stat.lastIndexOf(')') + 2).trim()[0];
+        if (state === 'Z') return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && isAlive()) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (isAlive()) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already exited */
+    }
+    const killDeadline = Date.now() + 1000;
+    while (Date.now() < killDeadline && isAlive()) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
 test('a managed child that loses the bind race reports bind, not a generic probe failure', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-bind-'));
   const dataDir = join(dir, 'data');
   const port = await freePortPort();
   const { cliPath, spawned, go } = await gatedServerFixture(dir);
   let foreign: Server | undefined;
+  let childPid: number | undefined;
   const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
   void pending.catch(() => undefined);
   try {
-    const childPid = Number((await waitForFile(spawned)).trim());
+    childPid = Number((await waitForFile(spawned)).trim());
     // The child passed its own pre-checks; only now does another program take the port. Its probe
     // will therefore see a foreign identity, while the child knows the real EADDRINUSE.
     foreign = createServer((_req, res) => {
@@ -233,8 +270,9 @@ test('a managed child that loses the bind race reports bind, not a generic probe
     // End the lifetime of this fixture before releasing the contested port.
     await rm(cliPath, { force: true });
     await pending.catch(() => undefined);
+    await waitForExit(childPid);
     if (foreign?.listening) await close(foreign);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -244,10 +282,11 @@ test('a healthy matching listener that wins the race is reused without a spawned
   const port = await freePortPort();
   const { cliPath, spawned, go } = await gatedServerFixture(dir);
   let winner: Server | undefined;
+  let childPid: number | undefined;
   const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
   void pending.catch(() => undefined);
   try {
-    await waitForFile(spawned);
+    childPid = Number((await waitForFile(spawned)).trim());
     winner = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 4242, dataDir }));
@@ -273,8 +312,9 @@ test('a healthy matching listener that wins the race is reused without a spawned
   } finally {
     await rm(cliPath, { force: true });
     await pending.catch(() => undefined);
+    await waitForExit(childPid);
     if (winner?.listening) await close(winner);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
