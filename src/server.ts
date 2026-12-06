@@ -788,22 +788,48 @@ export function createLoomServer({
     maxBytes: number,
     tooLargeMessage: string,
   ): Promise<Buffer | null> => {
-    const rejectTooLarge = () => {
-      // Drain in-flight bytes without buffering while the 413 response flushes; destroying the
-      // socket immediately triggers TCP RST (ECONNRESET) on macOS and Windows clients.
-      res.setHeader('connection', 'close');
-      json(res, 413, { error: tooLargeMessage });
-      if (!req.readableEnded && !req.destroyed) {
-        const drainTimer = setTimeout(() => req.destroy(), 2000).unref();
-        req.once('end', () => clearTimeout(drainTimer));
-        req.once('close', () => clearTimeout(drainTimer));
-        req.once('error', () => clearTimeout(drainTimer));
+    const rejectTooLarge = () =>
+      new Promise<void>((resolveReject) => {
+        let responded = false;
+        const send = (destroyAfter = false) => {
+          if (responded) return;
+          responded = true;
+          clearTimeout(drainTimer);
+          req.off('end', onEnd);
+          req.off('close', onClose);
+          req.off('error', onError);
+          if (!res.writableEnded && !res.destroyed) {
+            if (destroyAfter) {
+              res.once('finish', () => {
+                if (!req.destroyed) req.destroy();
+              });
+            }
+            res.setHeader('connection', 'close');
+            json(res, 413, { error: tooLargeMessage });
+          } else if (destroyAfter && !req.destroyed) {
+            req.destroy();
+          }
+          resolveReject();
+        };
+        const onEnd = () => send(false);
+        const onClose = () => send(false);
+        const onError = () => send(false);
+        const drainTimer = setTimeout(() => send(true), 5000).unref();
+        if (req.readableEnded || req.destroyed) {
+          send(false);
+          return;
+        }
+        // Drain in-flight bytes without buffering before sending 413 + Connection: close.
+        // Closing the socket while a client is still writing a large body causes Winsock
+        // on Windows (and sometimes macOS) to reset the connection before 413 is read.
+        req.once('end', onEnd);
+        req.once('close', onClose);
+        req.once('error', onError);
         req.resume();
-      }
-    };
+      });
     const contentLength = Number(req.headers['content-length']);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      rejectTooLarge();
+      await rejectTooLarge();
       return null;
     }
     return new Promise<Buffer | null>((resolveBody, rejectBody) => {
@@ -833,8 +859,7 @@ export function createLoomServer({
         if (bytes > maxBytes) {
           chunks.length = 0;
           finish(() => {
-            rejectTooLarge();
-            resolveBody(null);
+            void rejectTooLarge().then(() => resolveBody(null));
           });
           return;
         }
