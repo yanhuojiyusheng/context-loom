@@ -17,8 +17,14 @@ const options = serviceOptions();
 const port = Number(new URL(options.baseUrl).port || 80);
 const queueOptions = storageQueueOptions();
 let stopping = false;
+let stopRequested = false;
 let tokenWritten: Promise<void> = Promise.resolve();
+let server: Awaited<ReturnType<typeof listen>> | undefined;
 async function stop() {
+  if (!server) {
+    stopRequested = true;
+    return;
+  }
   if (stopping) return;
   stopping = true;
   // Remove our token while we still hold the data-directory lock.
@@ -77,9 +83,13 @@ async function reportStartupFailure(error: unknown): Promise<void> {
   );
 }
 
+// Register handlers before listen() so a signal during slow SQLite recovery triggers clean shutdown.
+process.on('SIGTERM', () => void stop());
+process.on('SIGINT', () => void stop());
+if (process.platform !== 'win32') process.on('SIGHUP', () => void stop());
+
 // Windows has no SIGTERM, so `loom stop` asks for shutdown over HTTP with this token.
 const shutdownToken = randomUUID();
-let server: Awaited<ReturnType<typeof listen>>;
 try {
   server = await listen({
     ...options,
@@ -95,10 +105,9 @@ try {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 }
-// Register handlers before publishing the token; shutdown also waits for an in-flight write.
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
-if (process.platform !== 'win32') process.on('SIGHUP', stop);
+if (stopRequested) {
+  await stop();
+}
 tokenWritten = writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
 try {
   await tokenWritten;
@@ -107,6 +116,6 @@ try {
     'Could not write shutdown token:',
     error instanceof Error ? error.message : String(error),
   );
-  await shutdownServer(server).catch(() => {});
+  if (!stopping && server) await shutdownServer(server).catch(() => {});
   process.exit(1);
 }

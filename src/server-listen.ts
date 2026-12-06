@@ -143,6 +143,7 @@ export async function listen({
   server.on('error', (error) => {
     console.error(error.message);
     process.exitCode = 1;
+    onShutdown?.();
   });
   console.log(`Context Loom: ${origin}`);
   console.log(`Records: ${resolve(dataDir)}`);
@@ -153,9 +154,9 @@ export async function listen({
       loom.beginShutdown();
     },
     interruptResponses: loom.interruptResponses,
-    shutdown: async () => {
+    shutdown: async (timeoutMs?: number) => {
       try {
-        await loom.shutdown();
+        await loom.shutdown(timeoutMs);
       } finally {
         releaseLock?.();
       }
@@ -168,10 +169,11 @@ export async function shutdownServer(
   server: Server & {
     beginShutdown?: () => void;
     interruptResponses?: () => void;
-    shutdown?: () => Promise<void>;
+    shutdown?: (timeoutMs?: number) => Promise<void>;
   },
   timeoutMs = 60_000,
 ): Promise<void> {
+  const started = performance.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let responseTimer: ReturnType<typeof setTimeout> | undefined;
   let stage = 'draining HTTP connections';
@@ -197,7 +199,8 @@ export async function shutdownServer(
     });
     clearTimeout(responseTimer);
     stage = 'flushing storage and stopping background work';
-    await server.shutdown?.();
+    const remainingMs = Math.max(500, Math.floor(timeoutMs - (performance.now() - started)));
+    await server.shutdown?.(remainingMs);
   };
   try {
     const draining = drain();

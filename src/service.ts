@@ -424,106 +424,118 @@ async function ensureServiceReady(
       return { kind: 'none' };
     }
   };
-  while (Date.now() < deadline) {
-    if (spawnError) {
-      trace.stage = 'spawn';
-      throw spawnError;
-    }
-    // A bound listener can be slow or still opening storage. Give it time without spawning.
-    trace.stage = startup || sawStarting ? 'await_ready' : 'probe';
-    const result = await probeOrChildEvidence();
-    if (result.kind === 'ready') {
-      const confirmed = checkDirectory(result.info);
-      await reportStartupReady(dataDir, trace.port, startup?.pid, confirmed);
-      releaseChild();
-      return confirmed;
-    }
-    if (result.kind === 'starting') {
-      if (options.dataDir && result.dataDir && resolve(result.dataDir) !== dataDir) {
-        trace.stage = 'directory_mismatch';
-        releaseChild();
-        throw new Error('Loom is already running with a different data directory');
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        trace.stage = 'spawn';
+        throw spawnError;
       }
-      sawStarting = true;
-      if (result.pid !== undefined) startingPid = result.pid;
-      deadline = Math.max(deadline, startedWall + startingTimeoutMs);
-    } else if (sawStarting && startingPid !== undefined && !alive(startingPid)) {
-      break;
-    }
-    // The child already named its failure; no probe can improve on that evidence.
-    if (childSignal) break;
-    if (!startup && !sawStarting) trace.listenProbe = await probeListener(address);
-    // A timed-out TCP probe is inconclusive. The child's exclusive bind safely arbitrates it.
-    if (!startup && !sawStarting && trace.listenProbe !== 'connected') {
-      // Closing the HTTP listener precedes draining storage and releasing the directory lock.
-      waitingForDirectory = dataDirectoryLocked(dataDir);
-      if (waitingForDirectory) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        continue;
+      // A bound listener can be slow or still opening storage. Give it time without spawning.
+      trace.stage = startup || sawStarting ? 'await_ready' : 'probe';
+      const result = await probeOrChildEvidence();
+      if (result.kind === 'ready') {
+        const confirmed = checkDirectory(result.info);
+        await reportStartupReady(dataDir, trace.port, startup?.pid, confirmed);
+        return confirmed;
       }
-      trace.stage = 'data_directory';
-      await mkdir(dataDir, { recursive: true });
-      trace.stage = 'coordinate_launch';
-      startup = await coordinateServiceStart(dataDir, address.origin, async () => {
-        trace.stage = 'cli_access';
-        await access(options.cliPath);
-        trace.stage = 'open_output';
-        // Rotate within the launch coordinator so competing starts don't rotate twice.
-        const log = await openServiceOutput(logPath);
-        try {
-          const { dev, ino, size: logStart } = await log.stat();
-          launchOutput = { dev, ino };
-          trace.stage = 'spawn';
-          const child = spawn(process.execPath, [options.cliPath, 'serve'], {
-            detached: true,
-            windowsHide: true,
-            // The extra IPC fd lets the child report one fixed bind/lock failure; stdout and
-            // stderr still go to service.log so a crash keeps its original output.
-            stdio: ['ignore', log.fd, log.fd, 'ipc'],
-            env: {
-              ...process.env,
-              LOOM_URL: address.origin,
-              LOOM_PORT: address.port || '80',
-              LOOM_DATA_DIR: dataDir,
-            },
-            cwd: projectRoot,
-          });
-          child.on('error', (error) => {
-            spawnError = error;
-          });
-          child.once('exit', (code, signal) => {
-            trace.exitCode = code;
-            trace.signal = signal;
-          });
-          child.on('message', (message) => {
-            if (childSignal || !message || typeof message !== 'object') return;
-            const { stage, code } = message as { stage?: unknown; code?: unknown };
-            if (stage === 'bind' && code === 'EADDRINUSE')
-              childSignal = { stage: 'bind', code: 'EADDRINUSE' };
-            else if (stage === 'directory_locked' && code === 'LOOM_DIRECTORY_LOCKED')
-              childSignal = { stage: 'directory_locked', code: 'LOOM_DIRECTORY_LOCKED' };
-            else return;
-            signalArrived();
-          });
-          child.unref();
-          spawned = child;
-          if (!child.pid) throw new Error('Unable to launch Loom process');
-          return { pid: child.pid, logStart };
-        } finally {
-          await log.close();
+      if (result.kind === 'starting') {
+        if (options.dataDir && result.dataDir && resolve(result.dataDir) !== dataDir) {
+          trace.stage = 'directory_mismatch';
+          throw new Error('Loom is already running with a different data directory');
         }
-      });
-      if (startup) {
-        trace.childPid = startup.pid;
-        trace.outputOffset = startup.logStart;
+        sawStarting = true;
+        if (result.pid !== undefined) startingPid = result.pid;
+        deadline = Math.max(deadline, startedWall + startingTimeoutMs);
+      } else if (sawStarting && startingPid !== undefined && !alive(startingPid)) {
+        break;
       }
+      // The child already named its failure; no probe can improve on that evidence.
+      if (childSignal) break;
+      if (!startup && !sawStarting) trace.listenProbe = await probeListener(address);
+      // A timed-out TCP probe is inconclusive. The child's exclusive bind safely arbitrates it.
+      if (!startup && !sawStarting && trace.listenProbe !== 'connected') {
+        // Closing the HTTP listener precedes draining storage and releasing the directory lock.
+        waitingForDirectory = dataDirectoryLocked(dataDir);
+        if (waitingForDirectory) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+        trace.stage = 'data_directory';
+        await mkdir(dataDir, { recursive: true });
+        trace.stage = 'coordinate_launch';
+        startup = await coordinateServiceStart(dataDir, address.origin, async () => {
+          trace.stage = 'cli_access';
+          await access(options.cliPath);
+          trace.stage = 'open_output';
+          // Rotate within the launch coordinator so competing starts don't rotate twice.
+          const log = await openServiceOutput(logPath);
+          try {
+            const { dev, ino, size: logStart } = await log.stat();
+            launchOutput = { dev, ino };
+            trace.stage = 'spawn';
+            const child = spawn(process.execPath, [options.cliPath, 'serve'], {
+              detached: true,
+              windowsHide: true,
+              // The extra IPC fd lets the child report one fixed bind/lock failure; stdout and
+              // stderr still go to service.log so a crash keeps its original output.
+              stdio: ['ignore', log.fd, log.fd, 'ipc'],
+              env: {
+                ...process.env,
+                LOOM_URL: address.origin,
+                LOOM_PORT: address.port || '80',
+                LOOM_DATA_DIR: dataDir,
+              },
+              cwd: projectRoot,
+            });
+            child.on('error', (error) => {
+              spawnError = error;
+            });
+            child.once('exit', (code, signal) => {
+              trace.exitCode = code;
+              trace.signal = signal;
+            });
+            child.on('message', (message) => {
+              if (childSignal || !message || typeof message !== 'object') return;
+              const { stage, code } = message as { stage?: unknown; code?: unknown };
+              if (stage === 'bind' && code === 'EADDRINUSE')
+                childSignal = { stage: 'bind', code: 'EADDRINUSE' };
+              else if (stage === 'directory_locked' && code === 'LOOM_DIRECTORY_LOCKED')
+                childSignal = { stage: 'directory_locked', code: 'LOOM_DIRECTORY_LOCKED' };
+              else return;
+              signalArrived();
+            });
+            child.unref();
+            spawned = child;
+            if (!child.pid) throw new Error('Unable to launch Loom process');
+            return { pid: child.pid, logStart };
+          } finally {
+            await log.close();
+          }
+        });
+        if (startup) {
+          trace.childPid = startup.pid;
+          trace.outputOffset = startup.logStart;
+        }
+      }
+      if (startup && !alive(startup.pid)) {
+        // Read whatever the child managed to send before it exited.
+        let ipcTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            signalReceived,
+            new Promise((resolve) => {
+              ipcTimer = setTimeout(resolve, 300).unref();
+            }),
+          ]);
+        } finally {
+          clearTimeout(ipcTimer);
+        }
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    if (startup && !alive(startup.pid)) {
-      // Read whatever the child managed to send before it exited.
-      await Promise.race([signalReceived, new Promise((resolve) => setTimeout(resolve, 300))]);
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally {
+    releaseChild();
   }
   trace.stage = childSignal
     ? childSignal.stage
@@ -629,7 +641,18 @@ export async function stopService(
   // A later launch record must never authorize sending a signal to a replacement.
   const original = managedServiceProcess(dataDir, baseUrl);
   const token = (await readFile(shutdownTokenPath(dataDir), 'utf8').catch(() => '')).trim();
-  const existing = await probe(baseUrl);
+  const probed = await probeState(baseUrl);
+  const existing: ServiceInfo | null =
+    probed.kind === 'ready'
+      ? probed.info
+      : probed.kind === 'starting' && probed.pid !== undefined && probed.dataDir
+        ? {
+            service: 'context-loom',
+            protocolVersion: 1,
+            pid: probed.pid,
+            dataDir: probed.dataDir,
+          }
+        : null;
   if (!existing) return null;
   const { pid } = existing;
   if (resolve(existing.dataDir) !== dataDir)

@@ -2504,14 +2504,41 @@ export function createLoomServer({
       // Register the completion writes before the HTTP server closes the sockets.
       for (const interrupt of activeResponses) interrupt();
     },
-    async shutdown(): Promise<void> {
+    async shutdown(timeoutMs = 60_000): Promise<void> {
+      const deadline = performance.now() + Math.max(500, timeoutMs);
+      const teardownReserve = Math.min(3000, Math.floor(timeoutMs / 4));
+      const raceBudget = async <T>(work: Promise<T>, label: string): Promise<T | undefined> => {
+        const remaining = Math.max(50, Math.floor(deadline - teardownReserve - performance.now()));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            work,
+            new Promise<undefined>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`${label} timed out`)), remaining);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
       const errors: unknown[] = [];
-      for (const result of await stopBackground()) {
-        if (result.status === 'rejected') errors.push(result.reason);
-      }
-      while (pendingFinishes.size) await Promise.allSettled([...pendingFinishes]);
       try {
-        const drained = await queue?.close();
+        for (const result of (await raceBudget(stopBackground(), 'Background shutdown')) ?? []) {
+          if (result.status === 'rejected') errors.push(result.reason);
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        while (pendingFinishes.size) {
+          await raceBudget(Promise.allSettled([...pendingFinishes]), 'Pending response decode');
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        const queueBudget = Math.max(0, Math.floor(deadline - teardownReserve - performance.now()));
+        const drained = await queue?.close(queueBudget);
         if (drained === false) {
           log.writeDiagnostic({ event: 'queue_drain_failed', reason: 'write_timeout' });
           warn('存储队列排空超时，记录可能缺失。');

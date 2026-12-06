@@ -1,14 +1,22 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 /** Hold a process-scoped SQLite file lock until storage has shut down. */
 export function lockDataDirectory(dataDir: string): () => void {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(dataDir, '.loom-lock.sqlite'));
+  const lockPath = join(dataDir, '.loom-lock.sqlite');
+  const db = new DatabaseSync(lockPath);
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(lockPath, 0o600);
+    } catch {
+      /* best-effort permission tightening */
+    }
+  }
   try {
     // Rollback journal mode provides an exclusive OS lock, released even on SIGKILL.
-    db.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
+    db.exec('PRAGMA busy_timeout = 0; PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
   } catch (error) {
     db.close();
     if (isLockedError(error)) {
@@ -22,7 +30,17 @@ export function lockDataDirectory(dataDir: string): () => void {
     }
     throw error;
   }
-  return () => db.close();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      if (db.isTransaction) db.exec('ROLLBACK');
+    } catch {
+      /* close releases the lock regardless */
+    }
+    db.close();
+  };
 }
 
 /**
@@ -31,15 +49,17 @@ export function lockDataDirectory(dataDir: string): () => void {
  * from a waiting service; a missing lock file means nobody has ever held it.
  */
 export function dataDirectoryLocked(dataDir: string): boolean {
-  if (!existsSync(join(dataDir, '.loom-lock.sqlite'))) return false;
+  const lockPath = join(dataDir, '.loom-lock.sqlite');
+  if (!existsSync(lockPath)) return false;
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(join(dataDir, '.loom-lock.sqlite'), { readOnly: true });
+    db = new DatabaseSync(lockPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 0');
     db.prepare('SELECT count(*) FROM sqlite_master').get();
     return false;
   } catch (error) {
     if (isLockedError(error)) return true;
+    if (isMissingDatabaseError(error)) return false;
     throw error;
   } finally {
     db?.close();
@@ -53,4 +73,11 @@ function isLockedError(error: unknown): boolean {
     : /database is locked|database table is locked/i.test(
         error instanceof Error ? error.message : String(error),
       );
+}
+
+function isMissingDatabaseError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | undefined)?.errcode;
+  return typeof errcode === 'number'
+    ? (errcode & 0xff) === 14
+    : /unable to open database file/i.test(error instanceof Error ? error.message : String(error));
 }

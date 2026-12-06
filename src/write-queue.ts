@@ -47,10 +47,11 @@ export type WriteQueueStats = {
   retrying: number;
 };
 type Job = {
+  method: QueuedRecordWrite['method'];
   bytes: number;
   resolve: (result: WriteResult) => void;
   deadline: number;
-  write: QueuedRecordWrite;
+  materialize: () => QueuedRecordWrite;
   dependency: Promise<WriteResult> | undefined;
 };
 const maxBatchItems = 32;
@@ -70,7 +71,8 @@ export class WriteQueue {
   private running = false;
   private closed = false;
   private timedOut = false;
-  private idleWaiters: (() => void)[] = [];
+  private retryWake: (() => void) | undefined;
+  private idleWaiters: ((drained: boolean) => void)[] = [];
   private count = 0;
   private bytes = 0;
   private readonly counters = {
@@ -137,6 +139,7 @@ export class WriteQueue {
   }
 
   private enqueue<T>(
+    method: QueuedRecordWrite['method'],
     value: T,
     prepare: (snapshot: T) => QueuedRecordWrite,
     dependency?: Promise<WriteResult>,
@@ -148,7 +151,9 @@ export class WriteQueue {
     // Items are checked first: when both limits are hit, the count is the reported cause.
     if (this.count >= this.maxItems) return this.rejected(this.full('items', bytes));
     if (bytes > this.maxBytes - this.bytes) return this.rejected(this.full('bytes', bytes));
-    const write = prepare(JSON.parse(json) as T);
+    // Keep only the compact JSON string while queued; parse lazily on dispatch so V8 heap
+    // stays proportional to `bytes` and the proxy path skips synchronous JSON.parse().
+    const materialize = () => prepare(JSON.parse(json) as T);
     const deadline = performance.now() + this.deadlineMs;
     this.count++;
     this.bytes += bytes;
@@ -158,10 +163,11 @@ export class WriteQueue {
       resolve = r;
     });
     this.jobs.push({
+      method,
       bytes,
       resolve,
       deadline,
-      write,
+      materialize,
       dependency,
     });
     // Defer actual I/O until the caller has returned to the event loop.
@@ -188,7 +194,7 @@ export class WriteQueue {
   }
 
   complete(id: string, completion: Completion): WriteTicket {
-    return this.enqueue(this.compactCompletion(completion), (input) => ({
+    return this.enqueue('complete', this.compactCompletion(completion), (input) => ({
       method: 'complete',
       id,
       input,
@@ -204,7 +210,7 @@ export class WriteQueue {
       const { forwardedRequest: _same, ...rest } = input;
       value = rest;
     }
-    const ticket = this.enqueue(value, (input) => ({ method: 'create', input }));
+    const ticket = this.enqueue('create', value, (input) => ({ method: 'create', input }));
     return {
       ...ticket,
       complete: (completion) => {
@@ -214,6 +220,7 @@ export class WriteQueue {
           return { accepted: false, done: Promise.resolve({ ok: false, reason: 'dependency' }) };
         }
         return this.enqueue(
+          'complete',
           this.compactCompletion(completion),
           (input) => ({ method: 'complete', id, input }),
           ticket.done,
@@ -237,6 +244,7 @@ export class WriteQueue {
       return { ok: false, reason: 'dependency' };
     }
     for (let attempt = 1; ; attempt++) {
+      if (this.timedOut) return this.timedOutResult();
       const remaining = deadline - performance.now();
       if (remaining <= 0) return this.timedOutResult();
       try {
@@ -245,7 +253,8 @@ export class WriteQueue {
         this.counters.succeeded++;
         return success;
       } catch (error) {
-        if ((error as Error)?.name === 'StorageDeadlineError') return this.timedOutResult();
+        if (this.timedOut || (error as Error)?.name === 'StorageDeadlineError')
+          return this.timedOutResult();
         // Only a rolled-back BUSY/LOCKED transaction is worth repeating; anything else would
         // either fail the same way again or hide a real problem behind retry latency.
         if (!isTransientStorageError(error) || attempt >= this.maxAttempts) {
@@ -253,16 +262,32 @@ export class WriteQueue {
           return { ok: false, reason: 'failed', error };
         }
         const left = deadline - performance.now();
-        if (left <= 0) return this.timedOutResult();
+        if (left <= 0 || this.timedOut) return this.timedOutResult();
         const pause = Math.min(this.retryDelayMs * 2 ** (attempt - 1), this.maxRetryDelayMs, left);
         this.counters.retrying++;
         try {
-          if (pause > 0) await new Promise((resolve) => setTimeout(resolve, pause));
+          if (pause > 0) await this.sleepRetry(pause);
         } finally {
           this.counters.retrying--;
         }
       }
     }
+  }
+
+  private sleepRetry(ms: number): Promise<void> {
+    if (this.timedOut) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (this.retryWake === finish) this.retryWake = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      this.retryWake = finish;
+    });
   }
 
   private timedOutResult(): WriteResult {
@@ -285,12 +310,15 @@ export class WriteQueue {
       const batch = [first];
       let bytes = first.bytes;
       if (this.storage.writeRecordBatch) {
+        const now = performance.now();
+        const firstHealthy = first.deadline - now >= 250;
         // Completion dependencies belong to earlier create batches.
         for (const job of this.jobs) {
           if (
             batch.length >= maxBatchItems ||
             bytes + job.bytes > maxBatchBytes ||
-            job.write.method !== first.write.method
+            job.method !== first.method ||
+            (firstHealthy && job.deadline - now < 250)
           )
             break;
           batch.push(job);
@@ -303,7 +331,7 @@ export class WriteQueue {
         try {
           result = this.timedOut
             ? this.timedOutResult()
-            : await this.execute(job.write, job.deadline, job.dependency);
+            : await this.execute(job.materialize(), job.deadline, job.dependency);
         } catch (error) {
           this.counters.failed++;
           result = { ok: false, reason: 'failed', error };
@@ -312,7 +340,7 @@ export class WriteQueue {
       }
     }
     this.running = false;
-    for (const resolve of this.idleWaiters.splice(0)) resolve();
+    for (const resolve of this.idleWaiters.splice(0)) resolve(!this.timedOut);
   }
 
   private async runBatch(batch: Job[]): Promise<Job[]> {
@@ -329,18 +357,26 @@ export class WriteQueue {
       }
     }
     if (writes.length < 2) return writes;
-    const budget = Math.min(...writes.map((job) => job.deadline)) - performance.now();
-    if (budget > 0 && this.storage.writeRecordBatch) {
+    const materialized = writes.map((job) => job.materialize());
+    for (let attempt = 0; attempt < 2 && !this.timedOut; attempt++) {
+      const budget = Math.min(...writes.map((job) => job.deadline)) - performance.now();
+      if (budget <= 0 || !this.storage.writeRecordBatch) break;
       try {
-        await this.storage.writeRecordBatch(
-          writes.map((job) => job.write),
-          budget,
-        );
+        await this.storage.writeRecordBatch(materialized, budget);
         this.counters.succeeded += writes.length;
         for (const job of writes) this.finish(job, success);
         return [];
-      } catch {
+      } catch (error) {
+        if (attempt === 0 && isTransientStorageError(error) && !this.timedOut) {
+          const left = Math.min(...writes.map((job) => job.deadline)) - performance.now();
+          const pause = Math.min(this.retryDelayMs, Math.floor(left / 2));
+          if (pause > 0) {
+            await this.sleepRetry(pause);
+            continue;
+          }
+        }
         // Retry individually after the transaction rolls back, with each job's own deadline.
+        break;
       }
     }
     return writes;
@@ -355,7 +391,7 @@ export class WriteQueue {
     if (!this.count) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const drained = new Promise<boolean>((resolve) => {
-      this.idleWaiters.push(() => resolve(true));
+      this.idleWaiters.push(resolve);
     });
     const timeout = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(false), timeoutMs);
@@ -364,6 +400,7 @@ export class WriteQueue {
     if (timer) clearTimeout(timer);
     if (!result) {
       this.timedOut = true;
+      this.retryWake?.();
       for (const job of this.jobs.splice(0)) {
         this.finish(job, this.timedOutResult());
       }

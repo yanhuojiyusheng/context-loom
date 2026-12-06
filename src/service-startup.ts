@@ -74,13 +74,17 @@ export async function coordinateServiceStart(
       BEGIN EXCLUSIVE;
     `);
     const previous = db.prepare('SELECT * FROM starts WHERE base_url = ?').get(baseUrl);
-    if (
-      previous &&
-      (sameProcess(Number(previous.pid), previous.process_start as string | null) ||
-        Date.now() - Number(previous.started_at) < 4000)
-    ) {
-      db.exec('COMMIT');
-      return { pid: Number(previous.pid), logStart: Number(previous.log_start) };
+    if (previous) {
+      if (sameProcess(Number(previous.pid), previous.process_start as string | null)) {
+        db.exec('COMMIT');
+        return { pid: Number(previous.pid), logStart: Number(previous.log_start) };
+      }
+      if (Date.now() - Number(previous.started_at) < 4000) {
+        // Previous starter already exited during cooldown: yield without returning a dead PID
+        // so the caller retries cleanly instead of misreporting a `child_exited` failure.
+        db.exec('COMMIT');
+        return undefined;
+      }
     }
     const child = await launch();
     db.prepare('INSERT OR REPLACE INTO starts VALUES (?, ?, ?, ?, ?)').run(
