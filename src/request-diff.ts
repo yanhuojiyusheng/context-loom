@@ -84,6 +84,8 @@ function buildTextChange(
   };
 }
 
+const maxLineDiffChars = 512 * 1024;
+
 function compareText(
   before: string,
   after: string,
@@ -110,6 +112,23 @@ function compareText(
         range: { start: sharedLength, end: added ? after.length : sharedLength },
       },
     ];
+  }
+  // Guard huge non-prefix text diffs from splitting millions of lines into maps and arrays.
+  if (before.length + after.length > maxLineDiffChars) {
+    const item = buildTextChange(
+      before,
+      after,
+      path,
+      before,
+      after,
+      0,
+      0,
+      atTail,
+      true,
+      false,
+      contextLength,
+    );
+    return item ? [item] : [];
   }
   // Keep line breaks with the next line so starting a new line preserves the old tail.
   const previousLines = before.split(/(?=\r|(?<!\r)\n)/);

@@ -5,36 +5,78 @@ export type SequenceChange = {
   added: string[];
 };
 
-/** Stable hash anchors in O(n log n), without materializing an n*m LCS matrix. */
+const maxMatchSteps = 200_000;
+
+/** LCS anchors via Hunt-Szymanski with common prefix/suffix trimming and high-frequency guard. */
 export function compareSequences(
   before: readonly string[],
   after: readonly string[],
 ): SequenceChange[] {
-  const positions = new Map<string, { values: number[]; next: number }>();
-  for (const [index, value] of before.entries()) {
-    const entry = positions.get(value) ?? { values: [], next: 0 };
-    entry.values.push(index);
-    positions.set(value, entry);
+  let prefix = 0;
+  const minLength = Math.min(before.length, after.length);
+  while (prefix < minLength && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLength - prefix &&
+    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+  )
+    suffix++;
+
+  const oldStart = prefix;
+  const oldEnd = before.length - suffix;
+  const newStart = prefix;
+  const newEnd = after.length - suffix;
+  if (oldStart === oldEnd && newStart === newEnd) return [];
+  if (oldStart === oldEnd || newStart === newEnd) {
+    return [
+      {
+        beforeIndex: oldStart,
+        afterIndex: newStart,
+        removed: before.slice(oldStart, oldEnd),
+        added: after.slice(newStart, newEnd),
+      },
+    ];
   }
+
+  const positions = new Map<string, number[]>();
+  for (let index = oldStart; index < oldEnd; index++) {
+    const value = before[index] as string;
+    const list = positions.get(value);
+    if (list) list.push(index);
+    else positions.set(value, [index]);
+  }
+
+  let estimatedSteps = 0;
+  for (let afterIndex = newStart; afterIndex < newEnd; afterIndex++) {
+    const list = positions.get(after[afterIndex] as string);
+    if (list) estimatedSteps += list.length;
+  }
+  const uniqueOnly = estimatedSteps > maxMatchSteps;
+
   const pairs: { before: number; after: number; previous: number }[] = [];
   const tails: number[] = [];
   const indexes: number[] = [];
-  for (const [afterIndex, value] of after.entries()) {
-    const entry = positions.get(value);
-    if (!entry) continue;
-    const beforeIndex = entry.values[entry.next++];
-    if (beforeIndex === undefined) continue;
-    let low = 0,
-      high = tails.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if ((tails[middle] ?? 0) < beforeIndex) low = middle + 1;
-      else high = middle;
+  for (let afterIndex = newStart; afterIndex < newEnd; afterIndex++) {
+    const list = positions.get(after[afterIndex] as string);
+    if (!list) continue;
+    if (uniqueOnly && list.length > 1) continue;
+    // Traverse occurrences in reverse order so each `afterIndex` contributes at most one element
+    // to any increasing subsequence (standard Hunt-Szymanski LCS).
+    for (let k = list.length - 1; k >= 0; k--) {
+      const beforeIndex = list[k];
+      if (beforeIndex === undefined) continue;
+      let low = 0,
+        high = tails.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if ((tails[middle] ?? 0) < beforeIndex) low = middle + 1;
+        else high = middle;
+      }
+      const pair = pairs.length;
+      pairs.push({ before: beforeIndex, after: afterIndex, previous: indexes[low - 1] ?? -1 });
+      tails[low] = beforeIndex;
+      indexes[low] = pair;
     }
-    const pair = pairs.length;
-    pairs.push({ before: beforeIndex, after: afterIndex, previous: indexes[low - 1] ?? -1 });
-    tails[low] = beforeIndex;
-    indexes[low] = pair;
   }
   const anchors: { before: number; after: number }[] = [];
   let next = indexes.at(-1) ?? -1;
@@ -45,9 +87,9 @@ export function compareSequences(
     next = pair.previous;
   }
   anchors.reverse();
-  anchors.push({ before: before.length, after: after.length });
-  let beforeIndex = 0,
-    afterIndex = 0;
+  anchors.push({ before: oldEnd, after: newEnd });
+  let beforeIndex = oldStart,
+    afterIndex = newStart;
   const changes: SequenceChange[] = [];
   for (const anchor of anchors) {
     if (anchor.before > beforeIndex || anchor.after > afterIndex)

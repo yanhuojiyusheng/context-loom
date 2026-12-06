@@ -415,3 +415,40 @@ test('末尾旧消息被删且追加新角色工具调用时，不跨角色强�
     storage.close();
   }
 });
+
+test('重复元素（如空行）增删不导致后续正常元素错位', () => {
+  assert.deepEqual(compareSequences(['', 'L1', '', 'L2', '', 'L3'], ['L1', '', 'L2', '', 'L3']), [
+    { beforeIndex: 0, afterIndex: 0, removed: [''], added: [] },
+  ]);
+  assert.deepEqual(
+    compareSequences(['X', '', 'L1', '', 'L2', '', 'Y'], ['X2', 'L1', '', 'L2', '', 'Y2']),
+    [
+      { beforeIndex: 0, afterIndex: 0, removed: ['X', ''], added: ['X2'] },
+      { beforeIndex: 6, afterIndex: 5, removed: ['Y'], added: ['Y2'] },
+    ],
+  );
+  // 高频重复退化保护：即使存在大量相同元素，仍能快速给出可精确重建的 diff。
+  const repeatedBefore = ['head', ...Array.from({ length: 600 }, () => ''), 'anchor', 'tail-old'];
+  const repeatedAfter = ['head', ...Array.from({ length: 599 }, () => ''), 'anchor', 'tail-new'];
+  const changes = compareSequences(repeatedBefore, repeatedAfter);
+  const restored = [...repeatedBefore];
+  for (const change of [...changes].reverse())
+    restored.splice(change.beforeIndex, change.removed.length, ...change.added);
+  assert.deepEqual(restored, repeatedAfter);
+});
+
+test('超大非前缀文本 diff 走公共前后缀护栏并保持精确范围', () => {
+  const prefix = 'a'.repeat(300 * 1024);
+  const suffix = 'b'.repeat(300 * 1024);
+  const before = `${prefix}OLD${suffix}`;
+  const after = `${prefix}NEW${suffix}`;
+  const changes = compareRequestText(
+    [['input', 'value', before]],
+    [['input', 'value', after]],
+    () => assert.fail('text input has no content refs'),
+  );
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0]?.before, 'OLD');
+  assert.equal(changes[0]?.after, 'NEW');
+  assert.deepEqual(changes[0]?.range, { start: prefix.length, end: prefix.length + 3 });
+});
