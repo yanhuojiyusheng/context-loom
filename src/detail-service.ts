@@ -15,11 +15,12 @@ type CurrentTokenResult = { tokens: TokenEstimate; bytes: number };
 export type PiDetailResult = { status: number; bytes: Uint8Array };
 export type DecodedResponse = ReturnType<typeof decodeResponse>;
 
+type TaskKind = 'pi' | 'record' | 'current' | 'thinking' | 'decode';
+
 type Task = {
   id: number;
-  pi: boolean;
-  record: boolean;
-  live: boolean;
+  kind: TaskKind;
+  bytes: number;
   message: (id: number) => DetailWorkerMessage;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -30,7 +31,10 @@ type Shared<T> = { promise: Promise<T>; cancel: () => void; waiters: number };
 
 /** Distinct large projections waiting or running; further requests are told to retry. */
 const maxPiJobs = 8;
+const maxCurrentJobs = 8;
+const maxThinkingJobs = 8;
 const maxRecordJobs = 16;
+const maxDecodeQueueBytes = 128 * 1024 * 1024;
 const maxPiCacheEntries = 8;
 const maxPiCacheBytes = 64 * 1024 * 1024;
 const maxRecordCacheEntries = 64;
@@ -60,13 +64,16 @@ export function isDetailCancelled(error: unknown): boolean {
 export class DetailService {
   private worker: Worker | undefined;
   private retiring: Promise<unknown> | undefined;
+  /** Dedicated worker for live proxy response decoding so UI work/cancellations never block it. */
+  private decodeWorker: Worker | undefined;
   private nextId = 0;
-  // Live tasks (response decoding after a stream ends) jump ahead of queued UI projections.
   private tasks: Task[] = [];
-  private liveTasks: Task[] = [];
+  private decodeTasks: Task[] = [];
+  private decodeQueueBytes = 0;
   private piReservations = 0;
   private recordReservations = 0;
   private readonly active = new Map<number, Task>();
+  private readonly decodeActive = new Map<number, Task>();
   private readonly piCache = new Map<string, PiDetailResult>();
   private piCacheBytes = 0;
   private readonly recordCache = new Map<string, RecordDetailResult>();
@@ -83,13 +90,15 @@ export class DetailService {
   private closed = false;
 
   constructor() {
-    this.worker = this.spawn();
+    this.worker = this.spawn('ui');
   }
 
-  private spawn(): Worker {
+  private spawn(lane: 'ui' | 'decode'): Worker {
     const worker = new Worker(new URL('./pi-detail-worker.ts', import.meta.url));
     // A background helper must never keep the process alive on its own.
     worker.unref();
+    const activeMap = lane === 'decode' ? this.decodeActive : this.active;
+    const pumpLane = () => (lane === 'decode' ? this.pumpDecode() : this.pump());
     worker.on(
       'message',
       (message: {
@@ -103,43 +112,54 @@ export class DetailService {
         error?: string;
       }) => {
         if (message.id === undefined) return;
-        const task = this.active.get(message.id);
+        const task = activeMap.get(message.id);
         if (!task) return;
-        this.active.delete(message.id);
+        activeMap.delete(message.id);
+        if (lane === 'decode')
+          this.decodeQueueBytes = Math.max(0, this.decodeQueueBytes - task.bytes);
         if (message.error !== undefined) task.reject(new Error(message.error));
         else
           task.resolve(
             message.current ?? message.record ?? message.response ?? message.thinking ?? message,
           );
-        this.pump();
+        pumpLane();
       },
     );
     const fail = (error: Error) => {
       // Both error and exit can fire for one worker; a late exit must not reject its successor.
-      if (this.worker !== worker) return;
-      this.worker = undefined;
-      const tasks = [...this.active.values(), ...this.liveTasks.splice(0), ...this.tasks.splice(0)];
-      this.active.clear();
-      for (const task of tasks) task.reject(error);
+      if (lane === 'decode') {
+        if (this.decodeWorker !== worker) return;
+        this.decodeWorker = undefined;
+      } else {
+        if (this.worker !== worker) return;
+        this.worker = undefined;
+      }
+      // Reject only the task(s) actively running when the worker crashed; queued jobs recover on
+      // a fresh successor worker instead of cascading failures to unrelated requests.
+      const crashed = [...activeMap.values()];
+      activeMap.clear();
+      for (const task of crashed) {
+        if (lane === 'decode')
+          this.decodeQueueBytes = Math.max(0, this.decodeQueueBytes - task.bytes);
+        task.reject(error);
+      }
       void worker.terminate();
+      if (!this.closed) pumpLane();
     };
     worker.on('error', fail);
     worker.on('exit', (code) => {
-      if (code !== 0) fail(new Error(`Detail worker exited without a result (code ${code})`));
+      fail(new Error(`Detail worker exited without a result (code ${code})`));
     });
     return worker;
   }
 
-  private nextTask(): Task | undefined {
-    return this.liveTasks.shift() ?? this.tasks.shift();
-  }
-
   private pump(): void {
     if (this.closed || this.retiring) return;
-    if (!this.worker) this.worker = this.spawn();
+    if (!this.tasks.length) return;
+    if (!this.worker) this.worker = this.spawn('ui');
     const worker = this.worker;
     while (this.active.size === 0) {
-      const task = this.nextTask();
+      const task = this.tasks.shift();
       if (!task) return;
       if (task.cancelled) {
         task.reject(new Error(cancelled));
@@ -155,23 +175,35 @@ export class DetailService {
     }
   }
 
-  private pendingPiJobs(): number {
-    let count =
-      this.piReservations + this.tasks.filter((task) => task.pi && !task.cancelled).length;
-    for (const task of this.active.values()) if (task.pi) count++;
-    return count;
+  private pumpDecode(): void {
+    if (this.closed || !this.decodeTasks.length) return;
+    if (!this.decodeWorker) this.decodeWorker = this.spawn('decode');
+    const worker = this.decodeWorker;
+    while (this.decodeActive.size === 0) {
+      const task = this.decodeTasks.shift();
+      if (!task) return;
+      this.decodeActive.set(task.id, task);
+      try {
+        worker.postMessage(task.message(task.id));
+      } catch (error) {
+        this.decodeActive.delete(task.id);
+        this.decodeQueueBytes = Math.max(0, this.decodeQueueBytes - task.bytes);
+        task.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
   }
 
-  private pendingRecordJobs(): number {
+  private pendingJobs(kind: TaskKind): number {
     let count =
-      this.recordReservations + this.tasks.filter((task) => task.record && !task.cancelled).length;
-    for (const task of this.active.values()) if (task.record) count++;
+      (kind === 'pi' ? this.piReservations : kind === 'record' ? this.recordReservations : 0) +
+      this.tasks.filter((task) => task.kind === kind && !task.cancelled).length;
+    for (const task of this.active.values()) if (task.kind === kind) count++;
     return count;
   }
 
   /** Reserve projection capacity before reading storage, so a 503 costs nothing. */
   private reservePi(): (() => void) | undefined {
-    if (this.pendingPiJobs() >= maxPiJobs) return undefined;
+    if (this.pendingJobs('pi') >= maxPiJobs) return undefined;
     this.piReservations++;
     let held = true;
     return () => {
@@ -182,7 +214,7 @@ export class DetailService {
   }
 
   private reserveRecord(): (() => void) | undefined {
-    if (this.pendingRecordJobs() >= maxRecordJobs) return undefined;
+    if (this.pendingJobs('record') >= maxRecordJobs) return undefined;
     this.recordReservations++;
     let held = true;
     return () => {
@@ -194,42 +226,66 @@ export class DetailService {
 
   private submit<T>(
     message: (id: number) => DetailWorkerMessage,
-    pi: boolean,
+    kind: TaskKind,
     reserved = false,
-    live = false,
-    record = false,
+    bytes = 0,
   ): { promise: Promise<T>; cancel: () => void } {
     if (this.closed)
       return { promise: Promise.reject(new Error('Detail worker is closed')), cancel() {} };
-    if (pi && !reserved && this.pendingPiJobs() >= maxPiJobs)
-      return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
-    if (record && !reserved && this.pendingRecordJobs() >= maxRecordJobs)
+    if (kind === 'decode') {
+      if (this.decodeQueueBytes + bytes > maxDecodeQueueBytes && this.decodeTasks.length > 0) {
+        return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
+      }
+      let task!: Task;
+      const promise = new Promise<T>((resolve, reject) => {
+        task = {
+          id: ++this.nextId,
+          kind,
+          bytes,
+          message,
+          resolve: (value) => resolve(value as T),
+          reject,
+          cancelled: false,
+        };
+      });
+      this.decodeQueueBytes += bytes;
+      this.decodeTasks.push(task);
+      this.pumpDecode();
+      return { promise, cancel() {} };
+    }
+    const limit =
+      kind === 'pi'
+        ? maxPiJobs
+        : kind === 'record'
+          ? maxRecordJobs
+          : kind === 'current'
+            ? maxCurrentJobs
+            : maxThinkingJobs;
+    if (!reserved && this.pendingJobs(kind) >= limit)
       return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
     let task!: Task;
     const promise = new Promise<T>((resolve, reject) => {
       task = {
         id: ++this.nextId,
-        pi,
-        record,
-        live,
+        kind,
+        bytes,
         message,
         resolve: (value) => resolve(value as T),
         reject,
         cancelled: false,
       };
     });
-    (live ? this.liveTasks : this.tasks).push(task);
+    this.tasks.push(task);
     this.pump();
     return {
       promise,
       cancel: () => {
         task.cancelled = true;
-        const queue = task.live ? this.liveTasks : this.tasks;
-        const index = queue.indexOf(task);
+        const index = this.tasks.indexOf(task);
         if (index >= 0) {
-          queue.splice(index, 1);
+          this.tasks.splice(index, 1);
           task.reject(new Error(cancelled));
-        } else if (!task.live && this.active.delete(task.id)) {
+        } else if (this.active.delete(task.id)) {
           task.reject(new Error(cancelled));
           const worker = this.worker;
           this.worker = undefined;
@@ -310,7 +366,7 @@ export class DetailService {
           release();
           const submitted = this.submit<PiDetailResult>(
             (id) => ({ id, kind: 'pi', job }),
-            true,
+            'pi',
             true,
           );
           cancelJob = submitted.cancel;
@@ -368,9 +424,7 @@ export class DetailService {
           release();
           const submitted = this.submit<RecordDetailResult>(
             (id) => ({ id, kind: 'record', ...job }),
-            false,
-            true,
-            false,
+            'record',
             true,
           );
           cancelJob = submitted.cancel;
@@ -404,7 +458,7 @@ export class DetailService {
     return this.share(key, this.currentShared, () => {
       const task = this.submit<CurrentTokenResult>(
         (id) => ({ id, kind: 'current', request, backend }),
-        true,
+        'current',
       );
       let abandoned = false;
       return {
@@ -433,23 +487,23 @@ export class DetailService {
     });
   }
 
-  /** Recover readable thinking from stored history under the same projection capacity limit. */
+  /** Recover readable thinking from stored history under its own capacity limit. */
   historyThinking(rows: PiDetailJob['rows'], branchId: string | null, key?: string) {
     const start = () =>
       this.submit<ReturnType<typeof piHistoryThinking>>(
         (id) => ({ id, kind: 'thinking', rows, branchId }),
-        true,
+        'thinking',
       );
     return key ? this.share(key, this.thinkingShared, start) : start();
   }
 
-  /** Reconstruct a response off the HTTP thread; 32 MiB of SSE must not stall other requests. */
+  /** Reconstruct a response off the HTTP thread on a dedicated decode worker. */
   decode(raw: string, streaming: boolean): Promise<DecodedResponse> {
     return this.submit<DecodedResponse>(
       (id) => ({ id, kind: 'decode', raw, streaming }),
+      'decode',
       false,
-      false,
-      true,
+      Buffer.byteLength(raw, 'utf8'),
     ).promise;
   }
 
@@ -460,10 +514,19 @@ export class DetailService {
     for (const entry of this.currentShared.values()) entry.cancel();
     for (const entry of this.thinkingShared.values()) entry.cancel();
     const worker = this.worker;
+    const decodeWorker = this.decodeWorker;
     this.worker = undefined;
-    const tasks = [...this.liveTasks.splice(0), ...this.tasks.splice(0), ...this.active.values()];
+    this.decodeWorker = undefined;
+    this.decodeQueueBytes = 0;
+    const tasks = [
+      ...this.decodeTasks.splice(0),
+      ...this.decodeActive.values(),
+      ...this.tasks.splice(0),
+      ...this.active.values(),
+    ];
     this.active.clear();
+    this.decodeActive.clear();
     for (const task of tasks) task.reject(new Error('Detail worker is closed'));
-    await Promise.allSettled([this.retiring, worker?.terminate()]);
+    await Promise.allSettled([this.retiring, worker?.terminate(), decodeWorker?.terminate()]);
   }
 }

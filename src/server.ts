@@ -22,7 +22,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
-import { type EncodeOptions, encodeJson } from './json-encode.ts';
+import { type EncodeOptions, encodeJson, encodeJsonParts } from './json-encode.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import { compactPiCurrentRequest, piCurrentPathValue } from './pi-current-compact.ts';
 import {
@@ -328,16 +328,19 @@ async function jsonRead(
   encode?: EncodeOptions,
 ) {
   checkReadDeadline();
-  const bytes = await encodeJson(value, encode);
+  const { parts, total } = await encodeJsonParts(value, encode);
   checkReadDeadline();
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    'content-length': bytes.byteLength,
+    'content-length': total,
   });
-  res.end(bytes);
+  for (const part of parts) {
+    if (!(await writeDetailFrame(res, part))) return;
+  }
+  if (!res.destroyed && !res.writableEnded) res.end();
 }
 /** Stable reason codes for a failed disk write; the queue limit decides items versus bytes. */
 function writeFailureReason(result: Extract<WriteResult, { ok: false }>): string {

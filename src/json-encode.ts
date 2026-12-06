@@ -22,10 +22,26 @@ export interface EncodeOptions {
  * finished. A single oversized leaf (one huge string) still serializes in one call: the proxy caps
  * every request body at 32 MiB, so that bound is finite and documented.
  */
-export async function encodeJson(value: unknown, options: EncodeOptions = {}): Promise<Uint8Array> {
+export async function encodeJsonParts(
+  value: unknown,
+  options: EncodeOptions = {},
+): Promise<{ parts: Uint8Array[]; total: number }> {
   const writer = new Writer(options);
   await writer.write(jsonValue(value, ''));
-  return writer.finish();
+  return writer.finishParts();
+}
+
+export async function encodeJson(value: unknown, options: EncodeOptions = {}): Promise<Uint8Array> {
+  const { parts, total } = await encodeJsonParts(value, options);
+  if (parts.length === 1 && parts[0]) return parts[0];
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.length;
+  }
+  checkReadDeadline();
+  return bytes;
 }
 
 function jsonValue(value: unknown, key: string): unknown {
@@ -47,6 +63,7 @@ class Writer {
   private readonly yieldTo: () => Promise<void>;
   private buffer = '';
   private last = performance.now();
+  private steps = 0;
 
   constructor(options: EncodeOptions) {
     this.chunkBytes = options.chunkBytes ?? defaultChunkBytes;
@@ -60,9 +77,12 @@ class Writer {
     this.buffer = '';
   }
 
-  private async hand() {
-    if (this.buffer.length < this.chunkBytes && performance.now() - this.last < this.sliceMs)
-      return;
+  private shouldYield(): boolean {
+    if (this.buffer.length >= this.chunkBytes || this.sliceMs <= 0) return true;
+    return (++this.steps & 63) === 0 && performance.now() - this.last >= this.sliceMs;
+  }
+
+  private async hand(): Promise<void> {
     this.flush();
     checkReadDeadline();
     await this.yieldTo();
@@ -70,40 +90,46 @@ class Writer {
     this.last = performance.now();
   }
 
-  async write(value: unknown): Promise<void> {
+  private writePrimitive(value: unknown): boolean {
     if (value === null) {
       this.buffer += 'null';
-      return;
+      return true;
     }
     switch (typeof value) {
       case 'string':
         this.buffer += JSON.stringify(value);
-        return;
+        return true;
       case 'number':
         this.buffer += Number.isFinite(value) ? String(value) : 'null';
-        return;
+        return true;
       case 'boolean':
         this.buffer += value ? 'true' : 'false';
-        return;
+        return true;
       case 'bigint':
         throw new TypeError('Do not know how to serialize a BigInt');
       case 'object':
-        break;
+        return false;
       default:
         // Object properties with these values are skipped before reaching the writer.
         this.buffer += 'null';
-        return;
+        return true;
     }
-    if (this.seen.has(value)) throw new TypeError('Converting circular structure to JSON');
-    this.seen.add(value);
+  }
+
+  async write(value: unknown): Promise<void> {
+    if (this.writePrimitive(value)) return;
+    const obj = value as object;
+    if (this.seen.has(obj)) throw new TypeError('Converting circular structure to JSON');
+    this.seen.add(obj);
     try {
-      if (Array.isArray(value)) {
+      if (Array.isArray(obj)) {
         this.buffer += '[';
-        const length = value.length;
+        const length = obj.length;
         for (let index = 0; index < length; index++) {
           if (index > 0) this.buffer += ',';
-          await this.hand();
-          await this.write(jsonValue(value[index], String(index)));
+          if (this.shouldYield()) await this.hand();
+          const element = jsonValue(obj[index], String(index));
+          if (!this.writePrimitive(element)) await this.write(element);
         }
         this.buffer += ']';
         return;
@@ -111,32 +137,26 @@ class Writer {
       // Plain data only: responses are JSON payloads assembled from stored rows.
       this.buffer += '{';
       let written = 0;
-      const object = value as Record<string, unknown>;
+      const object = obj as Record<string, unknown>;
       for (const key of Object.keys(object)) {
-        await this.hand();
+        if (this.shouldYield()) await this.hand();
         const item = jsonValue(object[key], key);
         if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
         if (written++ > 0) this.buffer += ',';
         this.buffer += `${JSON.stringify(key)}:`;
-        await this.write(item);
+        if (!this.writePrimitive(item)) await this.write(item);
       }
       this.buffer += '}';
     } finally {
-      this.seen.delete(value);
+      this.seen.delete(obj);
     }
   }
 
-  finish(): Uint8Array {
+  finishParts(): { parts: Uint8Array[]; total: number } {
     this.flush();
     let total = 0;
     for (const part of this.parts) total += part.length;
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const part of this.parts) {
-      bytes.set(part, offset);
-      offset += part.length;
-    }
     checkReadDeadline();
-    return bytes;
+    return { parts: this.parts, total };
   }
 }

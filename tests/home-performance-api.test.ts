@@ -18,10 +18,19 @@ import { isTransientStorageError } from '../src/storage-errors.ts';
 
 async function fixture(
   run: (storage: AsyncStorage, base: string, shutdown: () => Promise<void>) => Promise<void>,
-  options: { readTimeoutMs?: number; overviewTimeoutMs?: number; encode?: EncodeOptions } = {},
+  options: {
+    readTimeoutMs?: number;
+    overviewTimeoutMs?: number;
+    encode?: EncodeOptions;
+    readWorkers?: number;
+  } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-perf-api-'));
-  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const storage = new AsyncStorage(
+    join(dir, 'loom.sqlite'),
+    false,
+    options.readWorkers ? { readWorkers: options.readWorkers } : undefined,
+  );
   const server = createLoomServer({ dataDir: dir, storage, piRoots: [], ...options });
   let stopped: Promise<void> | undefined;
   const shutdown = () => {
@@ -440,7 +449,7 @@ test('a shared reader retirement gives the queued HTTP read a distinct retryable
         post.mock.restore();
       }
     },
-    { readTimeoutMs: 6000 },
+    { readTimeoutMs: 6000, readWorkers: 1 },
   );
 });
 

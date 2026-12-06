@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import {
   ReadDeadlineError,
@@ -36,8 +37,13 @@ export class AsyncStorage {
   private worker!: Worker;
   private readonly path: string;
   private readonly readOnly: boolean;
-  private reader: AsyncStorage | undefined;
-  private readerRetiring: Promise<number> | undefined;
+  private readonly maxReaders: number;
+  private readonly readers: AsyncStorage[] = [];
+  private readonly retiringReaders = new Set<Promise<number>>();
+  /** @internal First active read-only worker slot (for diagnostics/tests). */
+  get reader(): AsyncStorage | undefined {
+    return this.readers[0];
+  }
   /** Serialized background home-index rebuilds on their own connection. */
   private homePending: Promise<void> | undefined;
   private homeWorker: Worker | undefined;
@@ -69,9 +75,18 @@ export class AsyncStorage {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >();
 
-  constructor(path: string, readOnly = false) {
+  constructor(path: string, readOnly = false, options?: { readWorkers?: number }) {
     this.path = path;
     this.readOnly = readOnly;
+    const requestedReaders = options?.readWorkers;
+    this.maxReaders = readOnly
+      ? 0
+      : Math.max(
+          1,
+          requestedReaders && Number.isSafeInteger(requestedReaders) && requestedReaders >= 1
+            ? requestedReaders
+            : Math.min(3, Math.max(2, Math.floor(availableParallelism() / 2))),
+        );
     if (!readOnly) {
       this.maintenanceTimer = setInterval(() => {
         void this.maintainWhenIdle().catch(() => {});
@@ -267,6 +282,19 @@ export class AsyncStorage {
   ): Promise<T> {
     return readScope.getStore() ? this.read(method, args) : this.call(method, args, priority);
   }
+  private retireReader(reader: AsyncStorage): void {
+    const index = this.readers.indexOf(reader);
+    if (index < 0) return;
+    this.readers.splice(index, 1);
+    clearInterval(reader.maintenanceTimer);
+    reader.fail(new ReadWorkerRetiredError());
+    reader.worker.unref();
+    const retiring = reader.worker.terminate().finally(() => {
+      this.retiringReaders.delete(retiring);
+    });
+    this.retiringReaders.add(retiring);
+    void retiring.catch(() => {});
+  }
   private async read<T>(method: string, args: unknown[]): Promise<T> {
     const signal = readScope.getStore();
     if (this.readOnly || this.path === ':memory:')
@@ -274,30 +302,45 @@ export class AsyncStorage {
     if (signal) await waitForRead(this.ready, signal);
     else await this.ready;
     if (this.failure) throw this.failure;
-    if (this.readerRetiring) {
-      if (signal) await waitForRead(this.readerRetiring, signal);
-      else await this.readerRetiring;
-    }
     signal?.throwIfAborted();
     if (this.closing) throw new Error('Storage is closing');
-    this.reader ??= new AsyncStorage(this.path, true);
-    const reader = this.reader;
-    const retire = () => {
-      if (this.reader !== reader) return;
-      this.reader = undefined;
-      clearInterval(reader.maintenanceTimer);
-      reader.fail(new ReadWorkerRetiredError());
-      reader.worker.unref();
-      // Keep at most one retiring reader if SQLite is inside an uninterruptible native call.
-      this.readerRetiring = reader.worker.terminate().finally(() => {
-        this.readerRetiring = undefined;
-      });
-      void this.readerRetiring.catch(() => {});
-    };
+    for (const candidate of [...this.readers]) {
+      if (candidate.failure) this.retireReader(candidate);
+    }
+    if (this.readers.length === 0 && this.retiringReaders.size >= this.maxReaders) {
+      const waitOne = Promise.race([...this.retiringReaders]).then(() => undefined);
+      if (signal) await waitForRead(waitOne, signal);
+      else await waitOne;
+      signal?.throwIfAborted();
+      if (this.closing) throw new Error('Storage is closing');
+    }
+    let reader = this.readers.find(
+      (candidate) => !candidate.failure && candidate.pending.size === 0,
+    );
+    if (
+      !reader &&
+      this.readers.length < this.maxReaders &&
+      this.retiringReaders.size < this.maxReaders
+    ) {
+      reader = new AsyncStorage(this.path, true);
+      this.readers.push(reader);
+    }
+    if (!reader) {
+      if (this.readers.length === 0) {
+        reader = new AsyncStorage(this.path, true);
+        this.readers.push(reader);
+      } else {
+        reader = this.readers.reduce((best, candidate) =>
+          candidate.pending.size < best.pending.size ? candidate : best,
+        );
+      }
+    }
+    const chosen = reader;
+    const retire = () => this.retireReader(chosen);
     try {
-      return await reader.call<T>(method, args, 'interactive', undefined, signal, retire);
+      return await chosen.call<T>(method, args, 'interactive', undefined, signal, retire);
     } catch (error) {
-      if (reader.failure) retire();
+      if (chosen.failure) retire();
       throw error;
     }
   }
@@ -810,25 +853,21 @@ export class AsyncStorage {
     clearInterval(this.maintenanceTimer);
     this.closing = true;
     this.closed ??= (async () => {
+      const closeAux = () =>
+        Promise.all([
+          ...this.readers.splice(0).map((reader) => reader.close()),
+          ...[...this.retiringReaders].map((p) => p.catch(() => {})),
+          this.homeWorker?.terminate(),
+          ...this.terminatingHomeWorkers,
+        ]);
       try {
         await this.ready.catch(() => {});
-        // Close read-only and home auxiliary workers before the writer's final WAL TRUNCATE
+        // Close read-only pool and home auxiliary workers before the writer's final WAL TRUNCATE
         // checkpoint so our own child connections never block the shutdown checkpoint.
-        await Promise.all([
-          this.reader?.close(),
-          this.readerRetiring?.catch(() => {}),
-          this.homeWorker?.terminate(),
-          ...this.terminatingHomeWorkers,
-        ]);
+        await closeAux();
         if (!this.failure) await this.call('close', []);
       } finally {
-        await Promise.all([
-          this.reader?.close(),
-          this.readerRetiring?.catch(() => {}),
-          this.homeWorker?.terminate(),
-          ...this.terminatingHomeWorkers,
-          this.worker.terminate(),
-        ]);
+        await Promise.all([closeAux(), this.worker.terminate()]);
       }
     })();
     return this.closed;
