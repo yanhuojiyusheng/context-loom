@@ -18,6 +18,7 @@ export type DecodedResponse = ReturnType<typeof decodeResponse>;
 type Task = {
   id: number;
   pi: boolean;
+  record: boolean;
   live: boolean;
   message: (id: number) => DetailWorkerMessage;
   resolve: (value: unknown) => void;
@@ -29,6 +30,7 @@ type Shared<T> = { promise: Promise<T>; cancel: () => void; waiters: number };
 
 /** Distinct large projections waiting or running; further requests are told to retry. */
 const maxPiJobs = 8;
+const maxRecordJobs = 16;
 const maxPiCacheEntries = 8;
 const maxPiCacheBytes = 64 * 1024 * 1024;
 const maxRecordCacheEntries = 64;
@@ -57,17 +59,20 @@ export function isDetailCancelled(error: unknown): boolean {
  */
 export class DetailService {
   private worker: Worker | undefined;
+  private retiring: Promise<unknown> | undefined;
   private nextId = 0;
   // Live tasks (response decoding after a stream ends) jump ahead of queued UI projections.
   private tasks: Task[] = [];
   private liveTasks: Task[] = [];
   private piReservations = 0;
+  private recordReservations = 0;
   private readonly active = new Map<number, Task>();
   private readonly piCache = new Map<string, PiDetailResult>();
   private piCacheBytes = 0;
   private readonly recordCache = new Map<string, RecordDetailResult>();
   private readonly piShared = new Map<string, Shared<PiDetailResult>>();
   private readonly recordShared = new Map<string, Shared<RecordDetailResult>>();
+  private readonly thinkingShared = new Map<string, Shared<ReturnType<typeof piHistoryThinking>>>();
   // FIFO by session; estimates only, never a second copy of the current request body.
   private readonly currentCache = new Map<
     string,
@@ -130,7 +135,7 @@ export class DetailService {
   }
 
   private pump(): void {
-    if (this.closed) return;
+    if (this.closed || this.retiring) return;
     if (!this.worker) this.worker = this.spawn();
     const worker = this.worker;
     while (this.active.size === 0) {
@@ -157,6 +162,13 @@ export class DetailService {
     return count;
   }
 
+  private pendingRecordJobs(): number {
+    let count =
+      this.recordReservations + this.tasks.filter((task) => task.record && !task.cancelled).length;
+    for (const task of this.active.values()) if (task.record) count++;
+    return count;
+  }
+
   /** Reserve projection capacity before reading storage, so a 503 costs nothing. */
   private reservePi(): (() => void) | undefined {
     if (this.pendingPiJobs() >= maxPiJobs) return undefined;
@@ -169,21 +181,36 @@ export class DetailService {
     };
   }
 
+  private reserveRecord(): (() => void) | undefined {
+    if (this.pendingRecordJobs() >= maxRecordJobs) return undefined;
+    this.recordReservations++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.recordReservations--;
+    };
+  }
+
   private submit<T>(
     message: (id: number) => DetailWorkerMessage,
     pi: boolean,
     reserved = false,
     live = false,
+    record = false,
   ): { promise: Promise<T>; cancel: () => void } {
     if (this.closed)
       return { promise: Promise.reject(new Error('Detail worker is closed')), cancel() {} };
     if (pi && !reserved && this.pendingPiJobs() >= maxPiJobs)
+      return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
+    if (record && !reserved && this.pendingRecordJobs() >= maxRecordJobs)
       return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
     let task!: Task;
     const promise = new Promise<T>((resolve, reject) => {
       task = {
         id: ++this.nextId,
         pi,
+        record,
         live,
         message,
         resolve: (value) => resolve(value as T),
@@ -206,8 +233,17 @@ export class DetailService {
           task.reject(new Error(cancelled));
           const worker = this.worker;
           this.worker = undefined;
-          void worker?.terminate();
-          this.pump();
+          if (worker) {
+            const previous = this.retiring;
+            const done = Promise.allSettled([previous, worker.terminate()]);
+            this.retiring = done;
+            void done.finally(() => {
+              if (this.retiring === done) this.retiring = undefined;
+              this.pump();
+            });
+          } else {
+            this.pump();
+          }
         }
       },
     };
@@ -321,29 +357,40 @@ export class DetailService {
       return { promise: Promise.resolve(cached), cancel() {} };
     }
     return this.share(key, this.recordShared, () => {
+      const release = this.reserveRecord();
+      if (!release) return { promise: Promise.reject(new DetailBusyError()), cancel() {} };
       let cancelJob = () => {};
       const controller = new AbortController();
       const promise = (async () => {
-        const job = await runRead(controller.signal, () => load(controller.signal));
-        controller.signal.throwIfAborted();
-        const submitted = this.submit<RecordDetailResult>(
-          (id) => ({ id, kind: 'record', ...job }),
-          false,
-        );
-        cancelJob = submitted.cancel;
-        const result = await submitted.promise;
-        controller.signal.throwIfAborted();
-        if (this.recordCache.size >= maxRecordCacheEntries) {
-          const oldest = this.recordCache.keys().next();
-          if (!oldest.done) this.recordCache.delete(oldest.value);
+        try {
+          const job = await runRead(controller.signal, () => load(controller.signal));
+          controller.signal.throwIfAborted();
+          release();
+          const submitted = this.submit<RecordDetailResult>(
+            (id) => ({ id, kind: 'record', ...job }),
+            false,
+            true,
+            false,
+            true,
+          );
+          cancelJob = submitted.cancel;
+          const result = await submitted.promise;
+          controller.signal.throwIfAborted();
+          if (this.recordCache.size >= maxRecordCacheEntries) {
+            const oldest = this.recordCache.keys().next();
+            if (!oldest.done) this.recordCache.delete(oldest.value);
+          }
+          this.recordCache.set(key, result);
+          return result;
+        } finally {
+          release();
         }
-        this.recordCache.set(key, result);
-        return result;
       })();
       return {
         promise,
         cancel: () => {
           controller.abort(new Error(cancelled));
+          release();
           cancelJob();
         },
       };
@@ -353,7 +400,11 @@ export class DetailService {
   /** Shared/cancellable estimates, keeping at most three sessions under the existing byte bound. */
   currentTokens(key: string, request: unknown, backend: string | null, session = key) {
     const cached = this.currentCache.get(session);
-    if (cached?.key === key) return { promise: Promise.resolve(cached.tokens), cancel() {} };
+    if (cached?.key === key) {
+      this.currentCache.delete(session);
+      this.currentCache.set(session, cached);
+      return { promise: Promise.resolve(cached.tokens), cancel() {} };
+    }
     return this.share(key, this.currentShared, () => {
       const task = this.submit<CurrentTokenResult>(
         (id) => ({ id, kind: 'current', request, backend }),
@@ -369,8 +420,8 @@ export class DetailService {
           if (abandoned) return result.tokens;
           const previous = this.currentCache.get(session);
           this.currentCacheBytes -= previous?.bytes ?? 0;
-          if (result.bytes > maxPiCacheBytes) this.currentCache.delete(session);
-          else {
+          this.currentCache.delete(session);
+          if (result.bytes <= maxPiCacheBytes) {
             this.currentCache.set(session, { key, tokens: result.tokens, bytes: result.bytes });
             this.currentCacheBytes += result.bytes;
           }
@@ -387,11 +438,13 @@ export class DetailService {
   }
 
   /** Recover readable thinking from stored history under the same projection capacity limit. */
-  historyThinking(rows: PiDetailJob['rows'], branchId: string | null) {
-    return this.submit<ReturnType<typeof piHistoryThinking>>(
-      (id) => ({ id, kind: 'thinking', rows, branchId }),
-      true,
-    );
+  historyThinking(rows: PiDetailJob['rows'], branchId: string | null, key?: string) {
+    const start = () =>
+      this.submit<ReturnType<typeof piHistoryThinking>>(
+        (id) => ({ id, kind: 'thinking', rows, branchId }),
+        true,
+      );
+    return key ? this.share(key, this.thinkingShared, start) : start();
   }
 
   /** Reconstruct a response off the HTTP thread; 32 MiB of SSE must not stall other requests. */
@@ -409,11 +462,12 @@ export class DetailService {
     for (const entry of this.piShared.values()) entry.cancel();
     for (const entry of this.recordShared.values()) entry.cancel();
     for (const entry of this.currentShared.values()) entry.cancel();
+    for (const entry of this.thinkingShared.values()) entry.cancel();
     const worker = this.worker;
     this.worker = undefined;
     const tasks = [...this.liveTasks.splice(0), ...this.tasks.splice(0), ...this.active.values()];
     this.active.clear();
     for (const task of tasks) task.reject(new Error('Detail worker is closed'));
-    await worker?.terminate();
+    await Promise.allSettled([this.retiring, worker?.terminate()]);
   }
 }

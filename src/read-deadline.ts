@@ -41,12 +41,15 @@ export function checkReadDeadline(): void {
 }
 
 export function waitForRead<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  expireRead(signal);
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
   return new Promise<T>((resolve, reject) => {
     const abort = () => reject(signal.reason);
     const cleanup = () => signal.removeEventListener('abort', abort);
     signal.addEventListener('abort', abort, { once: true });
-    expireRead(signal);
-    if (signal.aborted) abort();
     void promise.then(
       (value) => {
         cleanup();

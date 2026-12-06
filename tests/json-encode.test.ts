@@ -114,3 +114,11 @@ test('sliced encoding serializes top-level arrays element by element', async () 
   assert.equal(text, JSON.stringify(Array.from({ length: 6 }, (_, index) => ({ id: index }))));
   assert.ok(parts.length >= 6, `expected a hand-off per element, got ${parts.length}`);
 });
+
+test('sliced encoding rejects circular graphs while allowing shared non-cyclic references', async () => {
+  const shared = { ok: true };
+  assert.equal(await decode({ a: shared, b: shared }), JSON.stringify({ a: shared, b: shared }));
+  const cycle: Record<string, unknown> = { name: 'root' };
+  cycle.self = cycle;
+  await assert.rejects(encodeJson(cycle), TypeError);
+});

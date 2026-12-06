@@ -109,6 +109,7 @@ export async function listen({
     loom = createLoomServer({ dataDir, ...(queueOptions && { queueOptions }) });
     await loom.ready();
     loom.startSync();
+    loom.startOfflineReplay();
     readyLoom = loom;
     settleStartup();
   } catch (error) {
@@ -186,8 +187,10 @@ export async function shutdownServer(
     await server.shutdown?.();
   };
   try {
+    const draining = drain();
+    draining.catch(() => {});
     await Promise.race([
-      drain(),
+      draining,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           server.closeAllConnections();

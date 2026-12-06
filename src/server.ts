@@ -184,12 +184,15 @@ async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready
 }
 const missingBuildScript =
   "document.body.textContent = '网页资源尚未构建：请在项目目录运行 pnpm build 后刷新页面。';";
-async function serializeDetailFrame(value: unknown, encode?: EncodeOptions): Promise<string> {
+async function serializeDetailFrame(value: unknown, encode?: EncodeOptions): Promise<Uint8Array> {
   const bytes = await encodeJson(value, encode);
   checkReadDeadline();
-  return `${new TextDecoder().decode(bytes)}\n`;
+  const frame = new Uint8Array(bytes.byteLength + 1);
+  frame.set(bytes, 0);
+  frame[bytes.byteLength] = 0x0a;
+  return frame;
 }
-async function writeDetailFrame(res: ServerResponse, frame: string): Promise<boolean> {
+async function writeDetailFrame(res: ServerResponse, frame: Uint8Array): Promise<boolean> {
   const signal = readScope.getStore();
   checkReadDeadline();
   if (res.destroyed || res.writableEnded) return false;
@@ -360,6 +363,7 @@ export function createLoomServer({
   };
   const warmHomeCache = () => {
     if (shuttingDown || homeCachePending || homeCacheTimer) return;
+    let hasMore = false;
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
@@ -368,22 +372,24 @@ export function createLoomServer({
         signal?.throwIfAborted();
         if (refreshed.updated && overviewSnapshot)
           overviewSnapshot = { ...overviewSnapshot, stale: true };
-        if (!refreshed.pending) break;
+        hasMore = refreshed.pending > 0;
+        if (!hasMore) break;
       }
       homeCacheRetryMs = 0;
     })
       .catch((error) => {
         if (shuttingDown) return;
+        hasMore = true;
         if (isTransientStorageError(error)) {
           homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
         } else {
-          homeCacheRetryMs = 0;
+          homeCacheRetryMs = Math.min(30_000, Math.max(250, homeCacheRetryMs * 2));
           warnError('首页索引更新失败', error);
         }
       })
       .finally(() => {
         homeCachePending = undefined;
-        if (!shuttingDown) {
+        if (!shuttingDown && hasMore) {
           homeCacheTimer = setTimeout(() => {
             homeCacheTimer = undefined;
             warmHomeCache();
@@ -643,7 +649,7 @@ export function createLoomServer({
     if (cached && cached.revision === revision) return cached.map;
     const rows = await storage.listPiEntries(String(source.id));
     checkReadDeadline();
-    const work = details.historyThinking(rows, branchId);
+    const work = details.historyThinking(rows, branchId, `${key}|${revision}`);
     const signal = readScope.getStore();
     const map = await (signal ? waitForRead(work.promise, signal) : work.promise).finally(
       work.cancel,
@@ -826,7 +832,14 @@ export function createLoomServer({
         } catch (error) {
           if (controller.signal.aborted || res.destroyed || isDetailCancelled(error)) return;
           if (isDetailBusyError(error)) {
-            json(res, 503, { error: 'Current context token estimation is busy; please retry' });
+            json(res, 503, {
+              error: 'Current context token estimation is busy; please retry',
+              retry: true,
+            });
+            return;
+          }
+          if (isRetryableReadError(error)) {
+            json(res, 503, { error: errorReason(error), retry: true });
             return;
           }
           const message = errorReason(error);
@@ -887,6 +900,10 @@ export function createLoomServer({
           await sendJson(res, 200, { snapshotId, value });
         } catch (error) {
           if (controller.signal.aborted || res.destroyed || isDetailCancelled(error)) return;
+          if (isRetryableReadError(error)) {
+            json(res, 503, { error: errorReason(error), retry: true });
+            return;
+          }
           const message = errorReason(error);
           if (message.includes('Invalid')) json(res, 400, { error: message });
           else json(res, 404, { error: message });
@@ -1350,7 +1367,7 @@ export function createLoomServer({
             // nothing to answer, and not a storage failure.
             if (res.destroyed || isDetailCancelled(error)) return;
             if (isDetailBusyError(error)) {
-              json(res, 503, { error: (error as Error).message });
+              json(res, 503, { error: (error as Error).message, retry: true });
               return;
             }
             // History moved under the reader (an append or generation switch). Nothing was
@@ -2057,59 +2074,74 @@ export function createLoomServer({
           });
         }
       };
-      const outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
-        upstream,
-        { method: 'POST', headers },
-        (upstreamRes) => {
-          incoming = upstreamRes;
-          const status = upstreamRes.statusCode ?? 502;
-          // 3xx would send the Loom tab to an upstream-chosen URL: finish the record and report
-          // it as a failed call instead of letting the browser follow it.
-          if (status >= 300 && status < 400) {
-            record.status = 502;
-            finish(`Upstream redirected with HTTP ${status}`);
-            upstreamRes.destroy();
-            json(res, 502, { error: `Upstream redirected with HTTP ${status}` });
-            return;
-          }
-          responseMediaType =
-            upstreamRes.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '';
-          if (!upstreamRes.headers['content-type']?.trim())
-            upstreamRes.headers['content-type'] = 'application/octet-stream';
-          record.status = status;
-          const encoding = upstreamRes.headers['content-encoding']?.trim().toLowerCase();
-          unsupportedEncoding = !!encoding && encoding !== 'identity';
-          try {
-            res.writeHead(record.status, {
-              ...responseHeadersForProxy(upstreamRes.headers),
-              'content-type': inertMedia(
-                String(upstreamRes.headers['content-type'] ?? 'application/octet-stream'),
-              ),
-              'x-loom-record-id': id,
-            });
-          } catch {
-            finish('Invalid upstream response headers');
-            upstreamRes.destroy();
-            if (!res.headersSent) json(res, 502, { error: 'Invalid upstream response headers' });
-            else res.destroy();
-            return;
-          }
-          upstreamRes.on('data', (chunk: Buffer) => {
-            const remaining = LIMIT - capturedBytes;
-            if (remaining > 0 && !unsupportedEncoding) {
-              captured.push(decoder.write(chunk.subarray(0, remaining)));
-              capturedBytes += Math.min(remaining, chunk.length);
+      let outgoing: ReturnType<typeof httpRequest>;
+      try {
+        outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
+          upstream,
+          { method: 'POST', headers },
+          (upstreamRes) => {
+            incoming = upstreamRes;
+            const status = upstreamRes.statusCode ?? 502;
+            // 3xx would send the Loom tab to an upstream-chosen URL: finish the record and report
+            // it as a failed call instead of letting the browser follow it.
+            if (status >= 300 && status < 400) {
+              record.status = 502;
+              finish(`Upstream redirected with HTTP ${status}`);
+              upstreamRes.destroy();
+              json(res, 502, { error: `Upstream redirected with HTTP ${status}` });
+              return;
             }
-            if (chunk.length > remaining) truncated = true;
-          });
-          upstreamRes.on('end', () => finish(null));
-          upstreamRes.on('error', () => {
-            finish('Upstream response interrupted');
-            res.destroy();
-          });
-          upstreamRes.pipe(res);
-        },
-      );
+            responseMediaType =
+              upstreamRes.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '';
+            if (!upstreamRes.headers['content-type']?.trim())
+              upstreamRes.headers['content-type'] = 'application/octet-stream';
+            record.status = status;
+            const encoding = upstreamRes.headers['content-encoding']?.trim().toLowerCase();
+            unsupportedEncoding = !!encoding && encoding !== 'identity';
+            try {
+              res.writeHead(record.status, {
+                ...responseHeadersForProxy(upstreamRes.headers),
+                'content-type': inertMedia(
+                  String(upstreamRes.headers['content-type'] ?? 'application/octet-stream'),
+                ),
+                'x-loom-record-id': id,
+              });
+            } catch {
+              finish('Invalid upstream response headers');
+              upstreamRes.destroy();
+              if (!res.headersSent) json(res, 502, { error: 'Invalid upstream response headers' });
+              else res.destroy();
+              return;
+            }
+            upstreamRes.on('data', (chunk: Buffer) => {
+              const remaining = LIMIT - capturedBytes;
+              if (remaining > 0 && !unsupportedEncoding) {
+                captured.push(decoder.write(chunk.subarray(0, remaining)));
+                capturedBytes += Math.min(remaining, chunk.length);
+              }
+              if (chunk.length > remaining) truncated = true;
+            });
+            upstreamRes.on('end', () => finish(null));
+            upstreamRes.on('close', () => {
+              if (!upstreamRes.complete) {
+                finish('Upstream response interrupted');
+                if (!res.writableEnded) res.destroy();
+              }
+            });
+            upstreamRes.on('error', () => {
+              finish('Upstream response interrupted');
+              res.destroy();
+            });
+            upstreamRes.pipe(res);
+          },
+        );
+      } catch {
+        responseOwnsRequest = true;
+        finish('Upstream connection failed or timed out');
+        if (!res.headersSent) json(res, 502, { error: 'Upstream connection failed or timed out' });
+        else res.destroy();
+        return;
+      }
       outgoing.setTimeout(300_000, () => outgoing.destroy(new Error('Upstream idle timeout')));
       outgoing.on('error', () => {
         finish('Upstream connection failed or timed out');
@@ -2124,6 +2156,9 @@ export function createLoomServer({
       const interrupt = () => disconnect('Server shutdown interrupted the upstream response');
       activeResponses.add(interrupt);
       res.on('close', () => {
+        if (!res.writableFinished) disconnect('Client disconnected');
+      });
+      res.on('error', () => {
         if (!res.writableFinished) disconnect('Client disconnected');
       });
       responseOwnsRequest = true;
@@ -2191,6 +2226,9 @@ export function createLoomServer({
     startSync: () => {
       syncStarted = true;
       sync.start();
+    },
+    startOfflineReplay: () => {
+      void replayOffline();
     },
     beginShutdown: () => {
       void stopBackground();

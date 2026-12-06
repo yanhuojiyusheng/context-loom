@@ -41,6 +41,7 @@ function jsonValue(value: unknown, key: string): unknown {
 
 class Writer {
   private readonly parts: Uint8Array[] = [];
+  private readonly seen = new Set<object>();
   private readonly chunkBytes: number;
   private readonly sliceMs: number;
   private readonly yieldTo: () => Promise<void>;
@@ -93,30 +94,36 @@ class Writer {
         this.buffer += 'null';
         return;
     }
-    if (Array.isArray(value)) {
-      this.buffer += '[';
-      const length = value.length;
-      for (let index = 0; index < length; index++) {
-        if (index > 0) this.buffer += ',';
-        await this.hand();
-        await this.write(jsonValue(value[index], String(index)));
+    if (this.seen.has(value)) throw new TypeError('Converting circular structure to JSON');
+    this.seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        this.buffer += '[';
+        const length = value.length;
+        for (let index = 0; index < length; index++) {
+          if (index > 0) this.buffer += ',';
+          await this.hand();
+          await this.write(jsonValue(value[index], String(index)));
+        }
+        this.buffer += ']';
+        return;
       }
-      this.buffer += ']';
-      return;
+      // Plain data only: responses are JSON payloads assembled from stored rows.
+      this.buffer += '{';
+      let written = 0;
+      const object = value as Record<string, unknown>;
+      for (const key of Object.keys(object)) {
+        await this.hand();
+        const item = jsonValue(object[key], key);
+        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
+        if (written++ > 0) this.buffer += ',';
+        this.buffer += `${JSON.stringify(key)}:`;
+        await this.write(item);
+      }
+      this.buffer += '}';
+    } finally {
+      this.seen.delete(value);
     }
-    // Plain data only: responses are JSON payloads assembled from stored rows.
-    this.buffer += '{';
-    let written = 0;
-    const object = value as Record<string, unknown>;
-    for (const key of Object.keys(object)) {
-      await this.hand();
-      const item = jsonValue(object[key], key);
-      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
-      if (written++ > 0) this.buffer += ',';
-      this.buffer += `${JSON.stringify(key)}:`;
-      await this.write(item);
-    }
-    this.buffer += '}';
   }
 
   finish(): Uint8Array {

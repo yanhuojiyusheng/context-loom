@@ -54,7 +54,8 @@ async function reportStartupFailure(error: unknown): Promise<void> {
       : code === 'LOOM_DIRECTORY_LOCKED'
         ? 'directory_locked'
         : 'configuration';
-  const bound = stage === 'bind' ? { stage: 'bind' as const, code: 'EADDRINUSE' } : undefined;
+  const bound =
+    stage === 'bind' ? { stage: 'bind' as const, code: code ?? 'EADDRINUSE' } : undefined;
   const locked =
     stage === 'directory_locked'
       ? { stage: 'directory_locked' as const, code: 'LOOM_DIRECTORY_LOCKED' }
@@ -99,4 +100,13 @@ process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 if (process.platform !== 'win32') process.on('SIGHUP', stop);
 tokenWritten = writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
-await tokenWritten;
+try {
+  await tokenWritten;
+} catch (error) {
+  console.error(
+    'Could not write shutdown token:',
+    error instanceof Error ? error.message : String(error),
+  );
+  await shutdownServer(server).catch(() => {});
+  process.exit(1);
+}

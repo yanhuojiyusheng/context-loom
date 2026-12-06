@@ -1014,11 +1014,12 @@ test('record details remain retryable when all Pi thinking slots are occupied', 
     });
     const ids = Array.from({ length: 8 }, () => randomUUID());
     const retryId = randomUUID();
-    for (const id of [...ids, retryId]) {
+    for (const [index, id] of [...ids, retryId].entries()) {
       await storage.create({
         id,
         sessionId: 'thinking',
-        branchId: 'a',
+        // Distinct branches occupy all 8 projection slots while identical branches share one job.
+        branchId: id === retryId ? 'a' : `branch-${index}`,
         createdAt: '2026-11-25T00:00:00Z',
         request: {
           messages: [

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DetailService } from '../src/detail-service.ts';
+import { DetailBusyError, DetailService } from '../src/detail-service.ts';
 import type { PiDetailJob } from '../src/pi-detail-worker.ts';
 
 const emptyHistory = (title: string): PiDetailJob => ({
@@ -86,6 +86,33 @@ test('a failed worker message cannot prevent the next response from being decode
     assert.equal(response.complete, true);
     assert.equal(response.messages[0]?.content, 'saved');
   } finally {
+    await details.close();
+  }
+});
+
+test('recordDetail enforces a bounded concurrency limit and deduplicates keyed historyThinking', async () => {
+  const details = new DetailService();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const jobs = Array.from({ length: 16 }, (_, index) =>
+      details.recordDetail(`rec-${index}`, async () => {
+        await gate.promise;
+        return { record: { request: { messages: [] } }, previous: undefined };
+      }),
+    );
+    const overflow = details.recordDetail('rec-overflow', async () => ({
+      record: { request: { messages: [] } },
+      previous: undefined,
+    }));
+    await assert.rejects(overflow.promise, DetailBusyError);
+    for (const job of jobs) job.cancel();
+    await Promise.allSettled(jobs.map((job) => job.promise));
+    const first = details.historyThinking([], null, 'src|rev-1');
+    const second = details.historyThinking([], null, 'src|rev-1');
+    assert.equal(first.promise, second.promise);
+    assert.deepEqual(await first.promise, new Map());
+  } finally {
+    gate.resolve();
     await details.close();
   }
 });
