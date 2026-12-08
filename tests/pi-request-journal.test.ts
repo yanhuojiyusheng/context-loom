@@ -576,8 +576,9 @@ test('a response whose deletion fails is retried without another upload', async 
       return true;
     });
     assert.deepEqual(sends, ['metadata'], 'the ACK is not sent again');
-    assert.deepEqual(await readdir(dir), [
-      `${saved.id}.request.json`,
+    // The request envelope is removed first so no other scanner can see an orphan request file
+    // without its reply while response cleanup is retrying.
+    assert.deepEqual((await readdir(dir)).sort(), [
       `${saved.id}.response.json`,
       `${saved.id}.response.json.keep`,
     ]);
@@ -685,6 +686,63 @@ test('drain prunes in-memory metadata and ended markers for externally cleaned a
     assert.equal(internal.ended.size, 0);
   } finally {
     await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent cleanup between probe and full read never replays an empty interrupted record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-concurrent-cleanup-'));
+  const saved = input();
+  const fullUploads: PiReplayRecord[] = [];
+  const owner = new PiRequestJournal(dir, async () => false);
+  const scanner = new PiRequestJournal(dir, async (record) => {
+    if (record.request === undefined) {
+      // Simulate the owner finishing its fast ACK probe and deleting the archive files right
+      // after this scanner saw `.response.json` in readdir(), leaving `.request.json` briefly
+      // readable before `.response.json` vanishes (or removing all files mid-read).
+      await rm(join(dir, `${saved.id}.response.json`), { force: true });
+      return false;
+    }
+    fullUploads.push(record);
+    return true;
+  });
+  try {
+    await owner.begin(saved);
+    await owner.finish(saved.id, assistant, { replay: false });
+    await scanner.replay();
+    assert.deepEqual(
+      fullUploads,
+      [],
+      'disappearing response file must be skipped instead of uploaded as an empty crash',
+    );
+  } finally {
+    await owner.stop();
+    await scanner.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent cleanup of a terminal archive mid-drain never replays an empty interrupted record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-concurrent-terminal-'));
+  const saved = input();
+  const fullUploads: PiReplayRecord[] = [];
+  const owner = new PiRequestJournal(dir, async () => false);
+  const scanner = new PiRequestJournal(dir, async (record) => {
+    if (record.request === undefined) {
+      await rm(join(dir, `${saved.id}.terminal.json`), { force: true });
+      return false;
+    }
+    fullUploads.push(record);
+    return true;
+  });
+  try {
+    await owner.begin(saved);
+    await owner.abandon(saved.id, 'aborted', { replay: false });
+    await scanner.replay();
+    assert.deepEqual(fullUploads, []);
+  } finally {
+    await owner.stop();
+    await scanner.stop();
     await rm(dir, { recursive: true, force: true });
   }
 });

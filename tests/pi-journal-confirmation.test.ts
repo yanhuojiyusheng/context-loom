@@ -186,8 +186,8 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     if (!String(input).endsWith('/api/pi/replay')) return new Response('{}');
     replayCalls++;
     const record = JSON.parse(String(init?.body ?? '{}')) as { id: string; request?: unknown };
-    // The metadata ACK is answered, then the request file is hidden behind a directory so only
-    // its deletion fails while the reply file is removed normally.
+    // The metadata ACK is answered, then the request file is hidden behind a directory so its
+    // deletion fails first and leaves the reply file untouched until cleanup retries.
     if (record.request === undefined && confirmed === undefined) {
       confirmed = record.id;
       await rename(join(pending, `${record.id}.request.json`), stash);
@@ -207,7 +207,10 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     assert.match(warnings[0] ?? '', /补录已确认，临时文件清理失败/);
     assert.equal(replayCalls, 1, 'the archive was confirmed once');
     assert.ok(confirmed, 'the fixture must observe the ACK');
-    assert.deepEqual(await readdir(pending), [`${confirmed}.request.json`]);
+    assert.deepEqual((await readdir(pending)).sort(), [
+      `${confirmed}.request.json`,
+      `${confirmed}.response.json`,
+    ]);
     // Repair the file system; the same Pi instance rescans and finishes the cleanup.
     await rm(join(pending, `${confirmed}.request.json`), { recursive: true, force: true });
     await rename(stash, join(pending, `${confirmed}.request.json`));

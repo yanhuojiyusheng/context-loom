@@ -330,3 +330,78 @@ test('replay probe reads stored response JSON when summary.complete is missing',
     assert.deepEqual(outcome, { kind: 'pending' });
   });
 });
+
+test('a replay without an assistant reply is ACKed by an existing complete wire capture', async () => {
+  await withStorage((storage) => {
+    const wire = randomUUID();
+    const record = input();
+    storage.create({
+      id: wire,
+      sessionId: record.sessionId,
+      branchId: null,
+      createdAt: '2026-11-20T08:00:01.000Z',
+      request: record.request ?? {},
+      summary: { piRequestId: record.id },
+    });
+    storage.complete(wire, {
+      status: 'complete',
+      rawResponse: '',
+      response: {
+        model: 'actual-model',
+        messages: [{ role: 'assistant', content: 'Wire reply' }],
+        complete: true,
+      },
+      summary: { piRequestId: record.id, responseId: 'reply-1', complete: true },
+    });
+    const outcome = storage.replayPiRequestOutcome(record);
+    assert.deepEqual(outcome, { kind: 'existing', recordId: wire, complete: true });
+    assert.deepEqual(
+      storage.list().map((row) => row.id),
+      [wire],
+      'an empty replay must never duplicate a complete wire capture',
+    );
+  });
+});
+
+test('a completing wire capture merges away an earlier empty interrupted offline record', async () => {
+  await withStorage((storage) => {
+    const record = input();
+    assert.deepEqual(storage.replayPiRequestOutcome(record), {
+      kind: 'saved',
+      recordId: record.id,
+      status: 'interrupted',
+    });
+    const wire = randomUUID();
+    storage.create({
+      id: wire,
+      sessionId: record.sessionId,
+      branchId: null,
+      createdAt: '2026-11-20T08:00:01.000Z',
+      request: record.request ?? {},
+      summary: { piRequestId: record.id },
+    });
+    storage.complete(wire, {
+      status: 'complete',
+      rawResponse: '',
+      response: {
+        model: 'actual-model',
+        messages: [{ role: 'assistant', content: 'Wire reply' }],
+        complete: true,
+      },
+      summary: { piRequestId: record.id, responseId: 'reply-1', complete: true },
+    });
+    assert.equal(storage.get(record.id), undefined, 'empty interrupted offline copy was merged');
+    assert.deepEqual(
+      storage.list().map((row) => row.id),
+      [wire],
+    );
+    // Merging must not tombstone the Pi request ID in deleted_requests.
+    assert.deepEqual(
+      storage.replayPiRequestOutcome({
+        ...record,
+        assistant: { ...assistant, responseId: 'reply-1' },
+      }),
+      { kind: 'existing', recordId: wire, complete: true },
+    );
+  });
+});

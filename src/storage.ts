@@ -897,6 +897,14 @@ export class Storage {
         WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
         AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND ${completePiReplySql}`)
         .all(input.sessionId, input.id);
+      // A replay carrying no assistant reply cannot improve on an already-complete wire capture
+      // for the same Pi request ID; ACK it instead of writing a duplicate interrupted record.
+      if (!assistant && captures.length > 0)
+        return {
+          kind: 'existing',
+          recordId: String(captures[0]?.id),
+          complete: true,
+        };
       // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
       // response ID is still a real attempt, so the archive must be written next to it.
       const matching = captures.find((capture) =>
@@ -987,6 +995,20 @@ export class Storage {
       return samePiRecordedReply(JSON.parse(this.content.read(Number(row.response))), response);
     } catch {
       // Unreadable old data cannot establish that two calls are the same.
+      return false;
+    }
+  }
+
+  private isEmptyInterruptedOfflineArchive(row: Row): boolean {
+    if (row.status !== 'interrupted' || row.reply_id != null) return false;
+    if (row.response == null) return true;
+    try {
+      const parsed = object(JSON.parse(this.content.read(Number(row.response))));
+      return (
+        parsed.complete !== true &&
+        (!Array.isArray(parsed.messages) || parsed.messages.length === 0)
+      );
+    } catch {
       return false;
     }
   }
@@ -1228,17 +1250,18 @@ export class Storage {
             .run(JSON.stringify(redundant), id);
         if (typeof summary.piRequestId === 'string') {
           const archived = this.db
-            .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id
+            .prepare(`SELECT id,status,response,json_extract(summary,'$.responseId') AS reply_id
               FROM records WHERE id=? AND session_id=? AND json_extract(summary,'$.source')='pi-offline'`)
             .get(summary.piRequestId, String(identity.session_id));
           if (
             archived &&
-            this.matchesPiReply(
+            (this.matchesPiReply(
               archived,
               responseId,
               completion.response,
               responseId === null || archived.reply_id == null,
-            )
+            ) ||
+              this.isEmptyInterruptedOfflineArchive(archived))
           )
             redundant.push(String(archived.id));
         }

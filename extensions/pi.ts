@@ -53,19 +53,33 @@ type CaptureTurn = (
 // Pi can load this extension separately for sessions using the same provider runtime.
 const turnOwnersKey = Symbol.for('context-loom.pi.turn-owners');
 const serviceCoordKey = Symbol.for('context-loom.pi.service-coord');
+const sharedJournalsKey = Symbol.for('context-loom.pi.shared-journals');
 type ServiceCoordState = {
   probing: Promise<boolean> | undefined;
   recovering: boolean;
   retryAt: number;
 };
+type SharedJournalMember = {
+  ready(): boolean;
+  reportError(error: unknown): void;
+};
+type SharedJournalState = {
+  journal: PiRequestJournal;
+  abort: AbortController;
+  timer: ReturnType<typeof setInterval> | undefined;
+  members: Set<SharedJournalMember>;
+};
 const processGlobals = globalThis as typeof globalThis & {
   [turnOwnersKey]?: WeakMap<AbortSignal, CaptureTurn>;
   [serviceCoordKey]?: Map<string, ServiceCoordState>;
+  [sharedJournalsKey]?: Map<string, SharedJournalState>;
 };
 processGlobals[turnOwnersKey] ??= new WeakMap();
 processGlobals[serviceCoordKey] ??= new Map();
+processGlobals[sharedJournalsKey] ??= new Map();
 const turnOwners = processGlobals[turnOwnersKey];
 const serviceCoords = processGlobals[serviceCoordKey];
+const sharedJournals = processGlobals[sharedJournalsKey];
 
 export interface PiProvider {
   id: string;
@@ -176,13 +190,43 @@ export function createPiProxyExtension(
     throw error;
   }
   let ready = false;
+  let stopped = false;
+  const coordKey = `${config.baseUrl}\0${config.dataDir}`;
   // One long-lived writer for this Pi process: transport events share the startup diagnostic
   // stream so `loom logs` shows them together, and batching avoids a file write per request.
   const diagnostics = new DiagnosticLog(
     join(config.dataDir, 'startup.jsonl'),
     join(homedir(), '.context-loom-startup.jsonl'),
   );
-  const replayAbort = new AbortController();
+  const useSharedJournal = options.journal === undefined && !options.check && !customEnsure;
+  let sharedJournal: SharedJournalState | undefined;
+  if (useSharedJournal) {
+    sharedJournal = sharedJournals.get(coordKey);
+    if (!sharedJournal) {
+      const abort = new AbortController();
+      const members = new Set<SharedJournalMember>();
+      const instance = new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
+        if (![...members].some((member) => member.ready())) return false;
+        const response = await fetch(`${config.baseUrl}/api/pi/replay`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(record),
+          signal: AbortSignal.any([
+            abort.signal,
+            AbortSignal.timeout(record.request === undefined ? 5_000 : 30_000),
+          ]),
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return ((await response.json()) as { persisted?: boolean }).persisted === true;
+      });
+      sharedJournal = { journal: instance, abort, timer: undefined, members };
+      sharedJournals.set(coordKey, sharedJournal);
+    }
+  }
+  const replayAbort = sharedJournal ? sharedJournal.abort : new AbortController();
   const journalWarnings = new Map<string, { count: number; reportedAt: number }>();
   const warnJournal = (kind: string, text: string) => {
     const now = Date.now();
@@ -241,10 +285,15 @@ export function createPiProxyExtension(
     const reason = reasonOf(error);
     warnJournal(`terminal|${reason}`, `临时存档终止标记写入失败，文件已保留：${reason}`);
   };
+  const sharedMember: SharedJournalMember | undefined = sharedJournal
+    ? { ready: () => ready && !stopped, reportError: reportJournalError }
+    : undefined;
+  if (sharedJournal && sharedMember) sharedJournal.members.add(sharedMember);
   const journal =
     options.journal === false
       ? undefined
       : (options.journal ??
+        sharedJournal?.journal ??
         new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
           if (!ready) return false;
           const response = await fetch(`${config.baseUrl}/api/pi/replay`, {
@@ -293,7 +342,6 @@ export function createPiProxyExtension(
     { owned(): boolean; restore(): void; deactivate?: () => void }
   >();
   const attempts = new Map<string, { ready: boolean; bypassed: boolean }>();
-  let stopped = false;
   const reportBypass = (piRequestId: string, reason: BypassReason) => {
     const attempt = attempts.get(piRequestId);
     if (!attempt || attempt.bypassed) return;
@@ -336,7 +384,6 @@ export function createPiProxyExtension(
       }
     }
   };
-  const coordKey = `${config.baseUrl}\0${config.dataDir}`;
   const getSharedCoord = (): ServiceCoordState => {
     let entry = serviceCoords.get(coordKey);
     if (!entry) {
@@ -352,7 +399,7 @@ export function createPiProxyExtension(
   const probe =
     options.check ??
     (async () => {
-      const info = await findService(config.baseUrl, 350);
+      const info = await findService(config.baseUrl, 1_500);
       return !!info && resolve(info.dataDir) === config.dataDir;
     });
   const checkService = async (ctx: PiExtensionContext) => {
@@ -675,14 +722,27 @@ export function createPiProxyExtension(
     stopped = true;
     if (attempts.size === 0) stopTransport();
     for (const state of attempts.values()) state.ready = false;
-    if (replayTimer) clearInterval(replayTimer);
-    replayAbort.abort();
+    let stopJournal: Promise<void> | undefined;
+    if (sharedJournal && sharedMember) {
+      sharedJournal.members.delete(sharedMember);
+      if (sharedJournal.members.size === 0) {
+        if (sharedJournal.timer) clearInterval(sharedJournal.timer);
+        sharedJournal.timer = undefined;
+        if (sharedJournals.get(coordKey) === sharedJournal) sharedJournals.delete(coordKey);
+        sharedJournal.abort.abort();
+        stopJournal = sharedJournal.journal.stop().catch(reportJournalError);
+      }
+    } else {
+      if (replayTimer) clearInterval(replayTimer);
+      replayAbort.abort();
+      stopJournal = journal?.stop().catch(reportJournalError);
+    }
     for (const registration of providers.values()) {
       if (registration.owned()) registration.restore();
       else registration.deactivate?.();
     }
     providers.clear();
-    await Promise.all([journal?.stop().catch(reportJournalError), diagnostics.flush(500)]);
+    await Promise.all([stopJournal, diagnostics.flush(500)]);
   });
   for (const event of [
     'message_end',
@@ -710,7 +770,18 @@ export function createPiProxyExtension(
     if (!available) recoverService(ctx);
     else current.update(ctx);
     if (stopped) return;
-    if (journal && !replayTimer) replayTimer = setInterval(replay, 5_000).unref();
+    if (sharedJournal) {
+      const activeShared = sharedJournal;
+      activeShared.timer ??= setInterval(() => {
+        if (![...activeShared.members].some((member) => member.ready())) return;
+        void activeShared.journal.replay().catch((error) => {
+          const reporter = activeShared.members.values().next().value;
+          reporter?.reportError(error);
+        });
+      }, 5_000).unref();
+    } else if (journal && !replayTimer) {
+      replayTimer = setInterval(replay, 5_000).unref();
+    }
     replay();
   });
   pi.on('model_select', (event, ctx) => {

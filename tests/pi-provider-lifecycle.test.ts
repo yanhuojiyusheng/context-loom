@@ -391,3 +391,120 @@ test('an inherited provider captures the child call once with the child session 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('multiple default Pi extensions in one process share a single request journal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shared-journal-'));
+  const previousDir = process.env.LOOM_DATA_DIR;
+  const previousUrl = process.env.LOOM_URL;
+  const originalFetch = globalThis.fetch;
+  process.env.LOOM_DATA_DIR = dir;
+  process.env.LOOM_URL = 'http://127.0.0.1:19876';
+  const replayBodies: Array<{ id: string; responseId?: string; request?: unknown }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith('/api/status')) {
+      return new Response(
+        JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 1, dataDir: dir }),
+      );
+    }
+    if (url.endsWith('/api/pi/replay')) {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        id: string;
+        responseId?: string;
+        request?: unknown;
+      };
+      replayBodies.push(parsed);
+      return new Response(JSON.stringify({ persisted: parsed.responseId !== undefined }));
+    }
+    return new Response('{}');
+  };
+  const makeSession = (sessionId: string) => {
+    const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+    let currentProvider: PiProvider = {
+      id: 'shared',
+      streamSimple(target, value, callOptions) {
+        const { payload, assistant } = value as {
+          payload: Record<string, unknown>;
+          assistant: Record<string, unknown>;
+        };
+        const result = (async () => {
+          await callOptions?.onPayload?.(payload, target);
+          return assistant;
+        })();
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'done', message: await result };
+          },
+          result: () => result,
+        };
+      },
+    };
+    const signal = new AbortController().signal;
+    const ctx: PiExtensionContext = {
+      model: { provider: 'shared', api: 'openai-completions', baseUrl: 'https://example.com/v1' },
+      signal,
+      sessionManager: { getSessionId: () => sessionId, getLeafId: () => null },
+      modelRegistry: { getProvider: () => currentProvider },
+    };
+    createPiProxyExtension({
+      registerProvider: (next) => {
+        currentProvider = next;
+      },
+      on: (event, handler) => {
+        handlers.set(event, handler);
+      },
+    });
+    return {
+      start: () => handlers.get('session_start')?.({}, ctx),
+      shutdown: () => handlers.get('session_shutdown')?.({}, ctx),
+      run: (replyId: string) =>
+        currentProvider
+          .streamSimple(
+            ctx.model!,
+            {
+              payload: { messages: [{ role: 'user', content: sessionId }] },
+              assistant: {
+                role: 'assistant',
+                content: [{ type: 'text', text: replyId }],
+                stopReason: 'stop',
+                responseId: replyId,
+              },
+            },
+            { sessionId, signal },
+          )
+          .result(),
+    };
+  };
+  const first = makeSession('sess-1');
+  const second = makeSession('sess-2');
+  try {
+    await first.start();
+    await second.start();
+    await first.run('reply-1');
+    // Shutting down one session must leave the shared journal working for its active sibling.
+    await first.shutdown();
+    await second.run('reply-2');
+    for (let n = 0; n < 200 && replayBodies.length < 2; n++)
+      await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(
+      replayBodies.map((body) => ({
+        responseId: body.responseId,
+        hasRequest: body.request !== undefined,
+      })),
+      [
+        { responseId: 'reply-1', hasRequest: false },
+        { responseId: 'reply-2', hasRequest: false },
+      ],
+      'both sessions confirm via metadata probe on the shared journal without full uploads',
+    );
+  } finally {
+    await second.shutdown();
+    await first.shutdown();
+    globalThis.fetch = originalFetch;
+    if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = previousDir;
+    if (previousUrl === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = previousUrl;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -201,6 +201,15 @@ export class PiRequestJournal {
       throw error;
     }
   }
+  private async exists(name: string): Promise<boolean> {
+    try {
+      await lstat(join(this.directory, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+      throw error;
+    }
+  }
   async begin(record: PiReplayRecord): Promise<void> {
     if (!validPiRequestId(record.id) || !record.sessionId || !record.request || !record.createdAt)
       throw new Error('Invalid Pi journal request');
@@ -362,6 +371,15 @@ export class PiRequestJournal {
           const terminal = responseFile
             ? undefined
             : await this.readOptional(`${id}.terminal.json`);
+          // If a reply or terminal marker was present at readdir(), or if the request envelope
+          // itself has already vanished, another scanner concurrently confirmed and cleaned up
+          // this archive. Skip it instead of replaying an empty interrupted record.
+          if (
+            !responseFile &&
+            !terminal &&
+            (hasResponse || hasTerminal || !(await this.exists(name)))
+          )
+            continue;
           const assistant =
             responseFile ??
             (terminal?.assistant && typeof terminal.assistant === 'object'
@@ -390,8 +408,10 @@ export class PiRequestJournal {
   }
   private async removeFiles(id: string): Promise<void> {
     this.ended.delete(id);
+    // Remove the request envelope first so no concurrent scanner can discover a half-deleted
+    // archive (missing its response/terminal file) and replay it as an empty interrupted call.
+    await rm(join(this.directory, `${id}.request.json`), { force: true });
     await rm(join(this.directory, `${id}.response.json`), { force: true });
     await rm(join(this.directory, `${id}.terminal.json`), { force: true });
-    await rm(join(this.directory, `${id}.request.json`), { force: true });
   }
 }
