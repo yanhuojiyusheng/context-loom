@@ -5359,12 +5359,12 @@ function mergeCostRecords(actual: Summary[], historyItems: Summary[]): Summary[]
 let chartWindowCount: number | undefined;
 let chartWindowStart = 0;
 let cancelChartDrag: (() => void) | undefined;
-let chartDots: { element: SVGCircleElement; item: Summary; dip: boolean }[] = [];
+let chartDots: { element: SVGCircleElement; item: Summary; dip: boolean; unknown: boolean }[] = [];
 function refreshChartDots() {
-  for (const { element, item, dip } of chartDots) {
+  for (const { element, item, dip, unknown } of chartDots) {
     element.setAttribute(
       'class',
-      `chart-dot${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
+      `chart-dot${unknown ? ' unknown' : ''}${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
     );
     element.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
     if (!item.history) element.setAttribute('aria-pressed', String(item.id === selected));
@@ -5557,6 +5557,7 @@ function renderMetricChart(
     const previous = visiblePoints[index - 1];
     return !previous || x(point.index) - x(previous.index) >= 10;
   });
+  const showUnknownDots = count <= 1 || innerWidth / (count - 1) >= 10;
   if (count < items.length) {
     const defs = svg('defs');
     const clip = svg('clipPath');
@@ -5573,18 +5574,21 @@ function renderMetricChart(
   const clipLine = (line: SVGElement) => {
     if (count < items.length) line.setAttribute('clip-path', `url(#${metric}-chart-plot-clip)`);
   };
-  // Cached tokens are a measured part of the input; shade each unbroken run at the same scale.
+  // Cached tokens are a measured part of the input; shade each unbroken run at the same scale,
+  // and tint intervals whose cache count is unknown with the special unknown color.
   if (metric === 'context') {
-    let cachedRun: { index: number; value: number }[] = [];
-    const flushCached = () => {
-      const first = cachedRun[0];
-      const last = cachedRun[cachedRun.length - 1];
-      if (cachedRun.length > 1 && first !== undefined && last !== undefined) {
+    const appendBand = (
+      className: 'chart-cache-area' | 'chart-cache-unknown',
+      points: { index: number; value: number }[],
+    ) => {
+      const first = points[0];
+      const last = points[points.length - 1];
+      if (points.length > 1 && first !== undefined && last !== undefined) {
         const area = svg('path');
-        area.setAttribute('class', 'chart-cache-area');
+        area.setAttribute('class', className);
         area.setAttribute(
           'd',
-          `M${x(first.index)},${y(first.value)} ${cachedRun
+          `M${x(first.index)},${y(first.value)} ${points
             .slice(1)
             .map((point) => `L${x(point.index)},${y(point.value)}`)
             .join(' ')} L${x(last.index)},${y(0)} L${x(first.index)},${y(0)} Z`,
@@ -5592,23 +5596,48 @@ function renderMetricChart(
         clipLine(area);
         chart.append(area);
       }
+    };
+    let cachedRun: { index: number; value: number }[] = [];
+    let unknownRun: { index: number; value: number }[] = [];
+    const flushCached = () => {
+      appendBand('chart-cache-area', cachedRun);
       cachedRun = [];
+    };
+    const flushUnknown = () => {
+      appendBand('chart-cache-unknown', unknownRun);
+      unknownRun = [];
+    };
+    const validCached = (point: { index: number; value: number }) => {
+      const cached = stats[point.index]?.cached;
+      // A count above the input is inconsistent, not a full cache hit.
+      return cached !== undefined && cached <= point.value ? cached : undefined;
     };
     linePoints.forEach((point, order) => {
       const previous = linePoints[order - 1];
-      const cached = stats[point.index]?.cached;
-      // A count above the input is inconsistent, not a full cache hit.
-      const share = cached !== undefined && cached <= point.value ? cached : undefined;
+      const share = validCached(point);
+      const consecutive = previous !== undefined && point.index === previous.index + 1;
       if (share === undefined) {
         flushCached();
-        return;
+      } else {
+        if (!consecutive) flushCached();
+        cachedRun.push({ index: point.index, value: share });
       }
-      if (previous !== undefined && point.index !== previous.index + 1) flushCached();
-      cachedRun.push({ index: point.index, value: share });
+      if (!consecutive) {
+        flushUnknown();
+      } else if (
+        previous !== undefined &&
+        (share === undefined || validCached(previous) === undefined)
+      ) {
+        if (!unknownRun.length) unknownRun.push({ index: previous.index, value: previous.value });
+        unknownRun.push({ index: point.index, value: point.value });
+      } else {
+        flushUnknown();
+      }
     });
     flushCached();
+    flushUnknown();
   }
-  // Missing measurements are bridged with a dashed line, without adding estimated points.
+  // Missing measurements are bridged with a distinct-color solid line, without inventing zero.
   let run: string[] = [];
   const flush = () => {
     if (run.length > 1) {
@@ -5637,58 +5666,97 @@ function renderMetricChart(
   });
   flush();
   // A cache drop of 5 points or more is marked against the previous measured request.
+  // Requests with unknown measurements get a distinct-color marker so both charts stay aligned.
+  const plottedByIndex = new Map<number, { order: number; value: number }>();
   plotted.forEach((point, order) => {
-    if (!showDots || point.index < start || point.index > end) return;
-    const previous = plotted[order - 1];
-    const dip = metric === 'cache' && previous !== undefined && point.value <= previous.value - 5;
+    plottedByIndex.set(point.index, { order, value: point.value });
+  });
+  let nextMeasured = first;
+  let visibleUnknownCount = 0;
+  for (let index = start; index <= end; index++) {
+    const item = items[index];
+    if (!item) continue;
+    const measuredPoint = plottedByIndex.get(index);
+    const unknown = measuredPoint === undefined;
+    if (unknown) {
+      visibleUnknownCount++;
+      if (!showUnknownDots) continue;
+    } else {
+      while (nextMeasured < plotted.length && (plotted[nextMeasured]?.index ?? -1) <= index) {
+        nextMeasured++;
+      }
+      if (!showDots) continue;
+    }
+    const previousMeasured = unknown ? plotted[nextMeasured - 1] : plotted[measuredPoint.order - 1];
+    const followingMeasured = unknown ? plotted[nextMeasured] : undefined;
+    const dip =
+      !unknown &&
+      metric === 'cache' &&
+      previousMeasured !== undefined &&
+      measuredPoint.value <= previousMeasured.value - 5;
+    let cy: number;
+    if (!unknown) {
+      cy = y(measuredPoint.value);
+    } else if (previousMeasured !== undefined && followingMeasured !== undefined) {
+      const ratio =
+        (index - previousMeasured.index) / (followingMeasured.index - previousMeasured.index);
+      cy = y(previousMeasured.value + (followingMeasured.value - previousMeasured.value) * ratio);
+    } else {
+      cy = chartBox.top + innerHeight / 2;
+    }
     if (dip) {
       const drop = svg('line');
       drop.setAttribute('class', 'chart-drop');
-      drop.setAttribute('x1', String(x(point.index)));
-      drop.setAttribute('x2', String(x(point.index)));
-      drop.setAttribute('y1', String(y(point.value)));
+      drop.setAttribute('x1', String(x(index)));
+      drop.setAttribute('x2', String(x(index)));
+      drop.setAttribute('y1', String(cy));
       drop.setAttribute('y2', String(y(0)));
       chart.append(drop);
     }
     const dot = svg('circle');
     dot.setAttribute(
       'class',
-      `chart-dot${dip ? ' dip' : ''}${point.item.id === selected ? ' selected' : ''}${point.item.complete ? '' : ' incomplete'}`,
+      `chart-dot${unknown ? ' unknown' : ''}${dip ? ' dip' : ''}${item.id === selected ? ' selected' : ''}${item.complete ? '' : ' incomplete'}`,
     );
-    dot.setAttribute('cx', String(x(point.index)));
-    dot.setAttribute('cy', String(y(point.value)));
-    dot.setAttribute('r', point.item.id === selected ? '5' : dip ? '3.5' : '2.5');
-    dot.dataset.id = point.item.id;
-    if (!point.item.history) dot.setAttribute('tabindex', '0');
+    dot.setAttribute('cx', String(x(index)));
+    dot.setAttribute('cy', String(cy));
+    dot.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
+    dot.dataset.id = item.id;
+    if (!item.history) dot.setAttribute('tabindex', '0');
     const title = svg('title');
-    const pointStats = stats[point.index];
+    const pointStats = stats[index];
     const cachedShare =
       metric === 'context' && pointStats?.rate !== undefined
         ? ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`
         : '';
-    const model = point.item.responseModel || point.item.model || '未知模型';
-    title.textContent = `${point.index + 1}. ${point.item.createdAt ? new Date(point.item.createdAt).toLocaleString() : '时间未知'} · ${model}${point.item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${metric === 'cache' ? ` · 命中率 ${point.value.toFixed(1)}%` : ''} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
+    const model = item.responseModel || item.model || '未知模型';
+    const rateLabel =
+      metric === 'cache'
+        ? ` · 命中率 ${unknown ? '未知' : `${measuredPoint.value.toFixed(1)}%`}`
+        : '';
+    title.textContent = `${index + 1}. ${item.createdAt ? new Date(item.createdAt).toLocaleString() : '时间未知'} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
     dot.append(title);
-    if (!point.item.history) {
+    if (!item.history) {
       dot.setAttribute('role', 'button');
       dot.setAttribute('aria-label', title.textContent);
-      dot.setAttribute('aria-pressed', String(point.item.id === selected));
+      dot.setAttribute('aria-pressed', String(item.id === selected));
     }
-    chartDots.push({ element: dot, item: point.item, dip });
-    if (!point.item.history) {
+    chartDots.push({ element: dot, item, dip, unknown });
+    if (!item.history) {
       dot.addEventListener('click', () => {
-        void select(point.item.id, false);
+        void select(item.id, false);
         refreshChartDots();
       });
       dot.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
-        void select(point.item.id);
+        void select(item.id);
       });
     }
-    dot.addEventListener('dblclick', () => void jumpToChartPoint(point.item));
+    dot.addEventListener('dblclick', () => void jumpToChartPoint(item));
     chart.append(dot);
-  });
+  }
+  const dotsHidden = !showDots || (visibleUnknownCount > 0 && !showUnknownDots);
   // Match the chart's SVG coordinates even when CSS scales it to a different width.
   const localX = (event: MouseEvent) => {
     const bounds = chart.getBoundingClientRect();
@@ -5759,12 +5827,12 @@ function renderMetricChart(
     node(
       'p',
       metric === 'cache'
-        ? `${showDots ? '' : '数据密集，圆点和掉点标记已隐藏；继续放大可查看。'}按住鼠标拖动图表可放大选中范围。${
+        ? `${dotsHidden ? '数据密集，部分圆点和掉点标记已隐藏；继续放大可查看。' : ''}按住鼠标拖动图表可放大选中范围。${
             hasHistory
-              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。虚线表示中间缺少缓存数据；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
-              : '折线连接缓存命中率；虚线表示中间缺少缓存数据，不代表缺失处的实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
+              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
+              : '折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
           }`
-        : `${visiblePoints.length ? '' : '当前范围没有输入 token 数据。'}${showDots ? '' : '数据密集，圆点已隐藏；继续放大可查看。'}每点为该次请求的输入 token（含缓存，不含输出）；浅色填充为其中缓存命中的部分，按同一纵轴比例绘制；虚线表示中间缺少数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。`,
+        : `${visiblePoints.length ? '' : '当前范围没有输入 token 数据。'}${dotsHidden ? '数据密集，部分圆点已隐藏；继续放大可查看。' : ''}每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。`,
       'muted chart-hint',
     ),
   );

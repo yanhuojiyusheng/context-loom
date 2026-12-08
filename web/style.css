@@ -9,6 +9,8 @@
   --warn: #8a5a12;
   --warn-soft: #fff0d9;
   --warn-line: #d8b070;
+  --unknown: #6f5299;
+  --unknown-soft: #efe9f8;
   font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
   background: #f6f7f4;
   color: var(--ink);
@@ -995,8 +997,13 @@ button:disabled {
   fill-opacity: 0.18;
   pointer-events: none;
 }
+.chart-cache-unknown {
+  fill: var(--unknown);
+  fill-opacity: 0.12;
+  pointer-events: none;
+}
 .chart-line.chart-gap {
-  stroke-dasharray: 4 4;
+  stroke: var(--unknown);
 }
 .chart-drop {
   stroke: var(--warn-line);
@@ -1014,6 +1021,10 @@ button:disabled {
   stroke: #fff;
   stroke-width: 1.5;
 }
+.chart-dot.unknown {
+  fill: var(--unknown-soft);
+  stroke: var(--unknown);
+}
 .chart-dot:hover {
   stroke: var(--ink);
   stroke-width: 2;
@@ -1021,6 +1032,11 @@ button:disabled {
 .chart-dot.selected {
   fill: var(--accent);
   stroke: var(--accent);
+  stroke-width: 2;
+}
+.chart-dot.unknown.selected {
+  fill: var(--unknown);
+  stroke: var(--unknown);
   stroke-width: 2;
 }
 .chart-dot.incomplete {

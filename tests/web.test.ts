@@ -1909,13 +1909,15 @@ test('cache chart plots requests oldest first and switches the view when a dot i
     element('cache-chart').children[0]?.textContent,
     '缓存命中率走势 · 3 条记录（捕获 3 次）',
   );
-  // A carries no usage, so it has no dot; B (50%) sits left and lower than C (80%).
+  // A carries no usage, so it renders as an unknown dot; B (50%) sits left and lower than C (80%).
   assert.deepEqual(
     dots().map((dot) => dot.dataset.id),
-    ['B', 'C'],
+    ['A', 'B', 'C'],
   );
-  const [first, second] = dots();
-  assert(first && second);
+  const [unknown, first, second] = dots();
+  assert(unknown && first && second);
+  assert.equal(unknown.attributes.class, 'chart-dot unknown');
+  assert.match(unknown.text(), /命中率 未知 · 输入 未知 · 缓存 未知/);
   assert(Number(first.attributes.cx) < Number(second.attributes.cx));
   assert(Number(first.attributes.cy) > Number(second.attributes.cy));
   // The plot stretches to the measured width; the newest request sits at the right edge.
@@ -1933,6 +1935,7 @@ test('cache chart plots requests oldest first and switches the view when a dot i
   await first.click();
   await settle();
   const marks = new Map(dots().map((dot) => [dot.dataset.id, dot.attributes.class]));
+  assert.equal(marks.get('A'), 'chart-dot unknown');
   assert.equal(marks.get('B'), 'chart-dot selected');
   assert.equal(marks.get('C'), 'chart-dot incomplete');
   assert.match(element('content').text(), /message-B/);

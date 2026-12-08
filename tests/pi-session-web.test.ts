@@ -5010,12 +5010,15 @@ test('history displays per-reply usage from the complete selected branch includi
   assert.doesNotMatch(text, /历史逐次用量/);
   const chart = view.el('cache-chart');
   assert.match(chart.text(), /pi 历史/);
-  assert.equal(dots(chart), 1);
+  assert.equal(dots(chart), 2);
+  const a2Dot = descendants([chart]).find((child) => child.dataset.id === 'a2');
+  assert.equal(a2Dot?.attributes.class, 'chart-dot unknown');
+  assert.match(a2Dot?.text() ?? '', /命中率 未知/);
   assert.match(chart.text(), /命中率 31\.3%/);
   assert.match(chart.text(), /输入 160 · 缓存 50/);
 });
 
-test('chart bridges missing usage with a dashed line without inventing a point', async () => {
+test('chart marks missing usage with distinct unknown dots and bridge without inventing zero', async () => {
   const view = await page('?session=session', []);
   const message = (read: number) => ({
     role: 'assistant',
@@ -5036,11 +5039,15 @@ test('chart bridges missing usage with a dashed line without inventing a point',
   await view.poll();
   const svg = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
   assert(svg);
-  assert.equal(dots(svg), 2);
+  assert.equal(dots(svg), 3);
+  const missingDot = svg.children.find((child) => child.dataset.id === 'b');
+  assert.equal(missingDot?.attributes.class, 'chart-dot unknown');
+  assert.match(missingDot?.text() ?? '', /命中率 未知 · 输入 未知 · 缓存 未知/);
   const bridges = svg.children.filter((child) => child.attributes.class === 'chart-line chart-gap');
   assert.equal(bridges.length, 1);
   assert.equal(bridges[0]?.attributes.points?.split(' ').length, 2);
-  assert.match(view.el('cache-chart').text(), /虚线/);
+  assert.match(view.el('cache-chart').text(), /紫色实线与紫色圆点/);
+  assert.doesNotMatch(view.el('cache-chart').text(), /虚线表示/);
 });
 
 function denseChartRecords(count: number) {
@@ -5155,7 +5162,10 @@ test('interactive chart controls have accessible roles and labels', async () => 
 test('requests without measured usage remain selectable from the chart controls', async () => {
   const records = denseChartRecords(3).map((item) => ({ ...item, usage: null }));
   const view = await denseChartPage(records);
-  assert.equal(dots(chart(view)), 0);
+  const unknownDots = chart(view).children.filter((child) => child.tagName === 'circle');
+  assert.equal(unknownDots.length, 3);
+  assert(unknownDots.every((dot) => /\bunknown\b/.test(dot.attributes.class ?? '')));
+  assert(unknownDots.every((dot) => /命中率 未知/.test(dot.text())));
   const previous = descendants([view.el('cache-chart')]).find(
     (item) => item.tagName === 'button' && item.textContent === '上一条请求',
   );
@@ -5195,8 +5205,24 @@ test('context size chart plots measured input, including zero, and leaves missin
   const graph = chart(view, 'context-chart');
   assert.match(view.el('context-chart').text(), /上下文大小/);
   assert.match(view.el('context-chart').text(), /输入 token/);
-  assert.equal(dots(graph), 3);
-  assert.equal(dots(chart(view)), 1, 'input can be known even when cache data is missing');
+  const measuredDots = (svg: Element) =>
+    svg.children.filter(
+      (child) => child.tagName === 'circle' && !/\bunknown\b/.test(child.attributes.class ?? ''),
+    );
+  const unknownDots = (svg: Element) =>
+    svg.children.filter(
+      (child) => child.tagName === 'circle' && /\bunknown\b/.test(child.attributes.class ?? ''),
+    );
+  assert.equal(dots(graph), 5);
+  assert.equal(measuredDots(graph).length, 3);
+  assert.equal(unknownDots(graph).length, 2);
+  assert.equal(dots(chart(view)), 5, 'both charts align dot-for-dot with unknown markers');
+  assert.equal(
+    measuredDots(chart(view)).length,
+    1,
+    'input can be known even when cache data is missing',
+  );
+  assert.equal(unknownDots(chart(view)).length, 4);
   const points = ['zoom-0', 'zoom-1', 'zoom-3'].map((id) =>
     graph.children.find((child) => child.dataset.id === id),
   );
@@ -5209,11 +5235,11 @@ test('context size chart plots measured input, including zero, and leaves missin
   assert.match(points[2]?.text() ?? '', /输入 200/);
   assert(
     graph.children.some((child) => child.attributes.class === 'chart-line chart-gap'),
-    'a missing input is bridged by a dashed line without inventing a measurement',
+    'a missing input is bridged by an unknown-color line without inventing a measurement',
   );
 });
 
-test('both charts leave a gap for a failed Pi replay with placeholder zero usage', async () => {
+test('both charts mark a failed Pi replay with placeholder zero usage as unknown', async () => {
   const zero = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
   const measured = { prompt_tokens: 100, completion_tokens: 5, cached_tokens: 0 };
   const records = denseChartRecords(5).map((record) => {
@@ -5227,14 +5253,14 @@ test('both charts leave a gap for a failed Pi replay with placeholder zero usage
   });
   const view = await denseChartPage(records);
   for (const graph of [chart(view), chart(view, 'context-chart')]) {
-    assert.equal(
-      graph.children.some((point) => point.dataset.id === 'zoom-1'),
-      false,
-    );
-    assert.equal(
-      graph.children.some((point) => point.dataset.id === 'zoom-4'),
-      true,
-    );
+    const placeholder = graph.children.find((point) => point.dataset.id === 'zoom-1');
+    assert(placeholder, 'placeholder replay stays aligned as an unknown dot');
+    assert.match(placeholder.attributes.class ?? '', /\bunknown\b/);
+    assert.match(placeholder.attributes.class ?? '', /\bincomplete\b/);
+    assert.match(placeholder.text(), /输入 未知 · 缓存 未知/);
+    const partial = graph.children.find((point) => point.dataset.id === 'zoom-4');
+    assert(partial);
+    assert.doesNotMatch(partial.attributes.class ?? '', /\bunknown\b/);
   }
   const input = chart(view, 'context-chart');
   assert.equal(
@@ -5334,13 +5360,15 @@ test('context size chart includes pi cached input and preserves incomplete usage
   });
   await view.poll();
   const graph = chart(view, 'context-chart');
-  assert.equal(dots(graph), 2);
+  assert.equal(dots(graph), 3);
   assert.match(
     graph.children.find((child) => child.dataset.id === 'complete')?.text() ?? '',
     /输入 105/,
   );
   assert.match(graph.children.find((child) => child.dataset.id === 'zero')?.text() ?? '', /输入 0/);
-  assert(!graph.children.some((child) => child.dataset.id === 'partial'));
+  const partial = graph.children.find((child) => child.dataset.id === 'partial');
+  assert.equal(partial?.attributes.class, 'chart-dot unknown');
+  assert.match(partial?.text() ?? '', /输入 未知/);
 });
 
 test('context size chart keeps captured input when matched pi usage is incomplete', async () => {
@@ -5598,7 +5626,7 @@ test('marker density adapts when the chart column is resized', async () => {
   assert.equal(dots(section), 50);
 });
 
-test('sparse measurements stay visible and missing data remains dashed when zoomed', async () => {
+test('sparse measurements stay visible and unknown dots appear once zoomed enough', async () => {
   const records = denseChartRecords(256).map((record) => ({
     ...record,
     usage:
@@ -5609,19 +5637,79 @@ test('sparse measurements stay visible and missing data remains dashed when zoom
           : null,
   }));
   const view = await denseChartPage(records);
-  assert.equal(dots(chart(view)), 2, 'only measured points count toward marker density');
+  assert.equal(dots(chart(view)), 2, 'only measured points count toward marker density when dense');
   dragChart(view, 96, 159, 256);
-  assert.equal(dots(chart(view)), 0);
+  const zoomedDots = chart(view).children.filter((child) => child.tagName === 'circle');
+  assert.equal(zoomedDots.length, 64);
+  assert(zoomedDots.every((dot) => /\bunknown\b/.test(dot.attributes.class ?? '')));
   const gap = chart(view).children.find(
     (child) => child.attributes.class === 'chart-line chart-gap',
   );
-  assert(gap, 'the dashed connection remains visible when both measurements are outside the view');
+  assert(
+    gap,
+    'the unknown-color bridge remains visible when both measurements are outside the view',
+  );
   assert.match(gap.attributes['clip-path'] ?? '', /url\(#.+\)/);
   resetChart(view);
   dragChart(view, 200, 255, 256);
   const last = chart(view).children.find((child) => child.dataset.id === 'zoom-255');
   assert(last);
   assert.match(last.attributes.class ?? '', /dip/, 'the previous measurement may be off-screen');
+});
+
+test('missing cached_tokens keeps cache rate unknown while aligning both charts with distinct styling', async () => {
+  const usage = [
+    { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 90 } },
+    { prompt_tokens: 120 },
+    { prompt_tokens: 140, prompt_tokens_details: { cached_tokens: 112 } },
+    { prompt_tokens: 160 },
+    { prompt_tokens: 180 },
+    { prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 180 } },
+  ];
+  const records = denseChartRecords(6).map((record) => ({
+    ...record,
+    usage: usage[Number(record.id.split('-')[1])],
+  }));
+  const view = await denseChartPage(records);
+  const cacheGraph = chart(view, 'cache-chart');
+  const contextGraph = chart(view, 'context-chart');
+  const cacheCircles = cacheGraph.children.filter((child) => child.tagName === 'circle');
+  const contextCircles = contextGraph.children.filter((child) => child.tagName === 'circle');
+  assert.deepEqual(
+    cacheCircles.map((dot) => dot.dataset.id),
+    contextCircles.map((dot) => dot.dataset.id),
+    'both charts keep 1-to-1 dots across all captured requests',
+  );
+  const missing1 = cacheCircles.find((dot) => dot.dataset.id === 'zoom-1');
+  const missing3 = cacheCircles.find((dot) => dot.dataset.id === 'zoom-3');
+  assert(missing1 && missing3);
+  assert.match(missing1.attributes.class ?? '', /\bunknown\b/);
+  assert.doesNotMatch(missing1.attributes.class ?? '', /\bdip\b/);
+  assert.match(missing1.text(), /命中率 未知 · 输入 120 · 缓存 未知/);
+  assert.doesNotMatch(missing1.text(), /0\.0%|缓存 0\b/);
+  // Selecting an unknown-cache point in the context chart highlights its matching unknown dot in the cache chart.
+  const contextMissing3 = contextCircles.find((dot) => dot.dataset.id === 'zoom-3');
+  assert(contextMissing3?.listeners.click);
+  contextMissing3.listeners.click();
+  await tick();
+  assert.match(missing3.attributes.class ?? '', /\bunknown\b/);
+  assert.match(missing3.attributes.class ?? '', /\bselected\b/);
+  assert.match(contextMissing3.attributes.class ?? '', /\bselected\b/);
+  // Context chart paints unknown-cache bands in the special unknown class without inventing zero cache area.
+  const unknownBands = contextGraph.children.filter(
+    (child) => child.attributes.class === 'chart-cache-unknown',
+  );
+  assert.equal(unknownBands.length, 1, 'consecutive unknown-cache intervals merge cleanly');
+  assert.equal(chartAreas(contextGraph).length, 0);
+  // Session overview keeps unknown cache records out of the cached numerator and denominator.
+  assert.match(view.el('session-overview').text(), /3\/6 条记录有数据/);
+  // Missing-usage bridges use a special color rather than a dashed line.
+  const css = await readFile(new URL('../web/style.css', import.meta.url), 'utf8');
+  const gapRule = css.match(/\.chart-line\.chart-gap\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.match(gapRule, /stroke:\s*var\(--unknown\)/);
+  assert.doesNotMatch(gapRule, /stroke-dasharray/);
+  assert.match(css, /\.chart-dot\.unknown\s*\{[^}]*--unknown/);
+  assert.match(css, /\.chart-cache-unknown\s*\{[^}]*--unknown/);
 });
 
 test('overview counts matched responses once and uses the history cost when needed', async () => {
