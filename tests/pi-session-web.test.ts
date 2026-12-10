@@ -737,11 +737,11 @@ test('a saved Pi history from a temporary workspace has its own label', async ()
     },
   });
   const rows = home.el('sessions').children;
-  assert.match(rows[0]?.text() ?? '', /隔离测试.*Pi 临时目录/u);
+  assert.doesNotMatch(rows[0]?.text() ?? '', /Pi 临时目录/u);
   assert.doesNotMatch(rows[0]?.text() ?? '', /Pi 未保存历史/u);
   assert.doesNotMatch(rows[1]?.text() ?? '', /Pi 临时目录/u);
   const history = await page('?session=session', [], undefined, [source]);
-  assert.match(history.el('content').text(), /Pi 临时目录/u);
+  assert.doesNotMatch(history.el('content').text(), /Pi 临时目录/u);
 });
 
 test('home overview updates preserve loaded session rows while the request list is busy', async () => {
@@ -6933,10 +6933,10 @@ test('sessions without any Pi source are marked as living outside the Pi roots',
     },
   });
   const rows = app.el('sessions').children;
-  assert.match(rows[0]?.text() ?? '', /非 Pi 根目录/u);
+  assert.match(rows[0]?.text() ?? '', /无 Pi 历史/u);
   // 有 piCapture 标记或真实来源的会话不该再重复贴这个徽标。
-  assert.doesNotMatch(rows[1]?.text() ?? '', /非 Pi 根目录/u);
-  assert.doesNotMatch(rows[2]?.text() ?? '', /非 Pi 根目录/u);
+  assert.doesNotMatch(rows[1]?.text() ?? '', /无 Pi 历史/u);
+  assert.doesNotMatch(rows[2]?.text() ?? '', /无 Pi 历史/u);
   const detailPage = await page('?session=outside', [], undefined, [], {
     '/api/requests?session=outside&view=page&limit=100': {
       records: [{ ...request, sessionId: 'outside' }],
@@ -6946,7 +6946,7 @@ test('sessions without any Pi source are marked as living outside the Pi roots',
     },
     '/api/requests/request-1': { ...request, sessionId: 'outside' },
   });
-  assert.match(detailPage.el('meta').text(), /非 Pi 根目录/u);
+  assert.match(detailPage.el('meta').text(), /无 Pi 历史/u);
 });
 
 test('switching from a captured request with backfilled thinking to pi history does not leak thinking', async () => {

@@ -396,11 +396,6 @@ function piCaptureLabel(kind: Summary['piCapture']): string {
   return '';
 }
 
-function markTemporaryPiSource(element: HTMLElement, source?: PiSource) {
-  if (source?.temporaryWorkspace === 1)
-    element.append(node('small', 'Pi 临时目录', 'pi-temporary-badge'));
-}
-
 // 经过代理的请求都会入库，但会话文件可能不在 Pi 的会话目录里（例如插件自己的目录）。
 // 这类会话没有 Pi 来源，单独标出来，避免误以为历史丢了一部分。
 function markNoHistorySession(
@@ -413,7 +408,7 @@ function markNoHistorySession(
   },
 ) {
   if (session.source || session.piCapture || session.conflict || session.requests <= 0) return;
-  const badge = node('small', '非 Pi 根目录', 'pi-temporary-badge pi-no-history-badge');
+  const badge = node('small', '无 Pi 历史', 'pi-no-history-badge');
   badge.title =
     '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。';
   element.append(badge);
@@ -6733,7 +6728,6 @@ function currentRecords(): Summary[] {
 // 但历史内容本身只在没有选中请求时显示。
 function piSourceBar(source: PiSource, extra: HTMLElement[] = []): HTMLElement {
   const bar = node('div', undefined, 'pi-source-bar');
-  markTemporaryPiSource(bar, source);
   bar.append(
     node(
       'span',
@@ -7983,6 +7977,10 @@ function renderSessionPagination() {
   }
 }
 function renderHomeSummary() {
+  const scrollState =
+    typeof window !== 'undefined' && typeof window.scrollTo === 'function'
+      ? { left: window.scrollX, top: window.scrollY }
+      : null;
   renderOverview([], [], true);
   syncHomeViewControls();
   renderWorkspaceOptions();
@@ -8087,7 +8085,6 @@ function renderHomeSummary() {
       title.append(badge);
     }
     if (isDeleted) title.append(node('small', formatTrashBadge(data), 'session-coverage'));
-    markTemporaryPiSource(title, data.source);
     markNoHistorySession(title, data);
     if (data.source && data.conflict)
       title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
@@ -8149,6 +8146,9 @@ function renderHomeSummary() {
   }
   refreshSessionTimes();
   renderSessionPagination();
+  if (scrollState && (window.scrollX !== scrollState.left || window.scrollY !== scrollState.top)) {
+    window.scrollTo({ left: scrollState.left, top: scrollState.top, behavior: 'instant' });
+  }
 }
 let remainingMetadataPending: number | undefined;
 async function loadRemainingSessionMetadata(revision: string, seq: number) {
@@ -8294,7 +8294,6 @@ function renderList() {
         badge.title = `工作目录：${fallbackCwd}`;
         title.append(badge);
       }
-      markTemporaryPiSource(title, source);
       markNoHistorySession(title, {
         source,
         piCapture: items[0]?.piCapture,
