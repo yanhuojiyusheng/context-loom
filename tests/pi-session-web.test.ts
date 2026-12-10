@@ -6973,3 +6973,101 @@ test('switching from a captured request with backfilled thinking to pi history d
   assert.match(text, /历史分支 B/);
   assert.doesNotMatch(text, /SHOULD_NOT_LEAK_INTO_HISTORY/);
 });
+
+test('home search filters session titles, resets pagination, preserves sort, and clears cleanly', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const makeRow = (id: string, title: string, requests: number) => ({
+    key: `session:${id}`,
+    sessionId: id,
+    sourceId: null,
+    conflict: false,
+    sessionName: title,
+    firstUser: null,
+    question: null,
+    requests,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: requests,
+    model: 'test',
+    updated: '2026-11-15T00:00:00Z',
+    cost: { amount: 0, covered: 0, count: requests },
+  });
+  const allRows = [makeRow('s1', '阿宁#1', 3), makeRow('s2', '小满#1', 1)];
+  const matchedPath = `${basePath}&q=${encodeURIComponent('阿宁')}`;
+  const sortedMatchedPath = `/api/home/sessions?page=0&limit=20&sort=requests&dir=desc&format=summary&q=${encodeURIComponent('阿宁')}`;
+  const emptyPath = `${basePath}&q=${encodeURIComponent('不存在')}`;
+  const app = await page('', [], undefined, [], {
+    [basePath]: {
+      format: 'summary',
+      total: 2,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: allRows,
+    },
+    [matchedPath]: {
+      format: 'summary',
+      total: 1,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [allRows[0]],
+    },
+    [sortedMatchedPath]: {
+      format: 'summary',
+      total: 1,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [allRows[0]],
+    },
+    [emptyPath]: {
+      format: 'summary',
+      total: 0,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [],
+    },
+  });
+  const input = app.el('session-search');
+  const clear = app.el('session-search-clear');
+  assert.equal(clear.hidden, true);
+  assert.equal(app.el('session-count').text(), '2 个会话');
+
+  input.value = '  阿宁  ';
+  input.listeners.keydown?.({ key: 'Enter' } as unknown as TestMouseEvent);
+  await tick();
+  assert.equal(clear.hidden, false);
+  assert.equal(app.el('session-count').text(), '找到 1 个匹配会话');
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /阿宁#1/);
+
+  // Changing sort preserves the active search query.
+  app.el('sort-requests').listeners.click?.();
+  await tick();
+  assert.equal(
+    app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
+    sortedMatchedPath,
+  );
+
+  // Empty search results render a dedicated message.
+  app.el('sort-updated').listeners.click?.();
+  await tick();
+  input.value = '不存在';
+  input.listeners.keydown?.({ key: 'Enter' } as unknown as TestMouseEvent);
+  await tick();
+  assert.equal(app.el('session-count').text(), '找到 0 个匹配会话');
+  assert.match(app.el('sessions').text(), /未找到匹配该标题的会话/);
+
+  // Clicking clear restores the full list without a q parameter.
+  clear.listeners.click?.();
+  await tick();
+  assert.equal(input.value, '');
+  assert.equal(clear.hidden, true);
+  assert.equal(app.el('session-count').text(), '2 个会话');
+  assert.equal(
+    app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
+    basePath,
+  );
+});

@@ -1258,3 +1258,116 @@ test('a real overview calculation failure preserves the snapshot and its error',
     assert.match(snapshot.error, /synthetic unreadable cost data/);
   });
 });
+
+test('compact home summary filters sessions by title with sorting and pagination', async () => {
+  await fixture(async (storage, base) => {
+    const put = async (
+      session: string,
+      n: number,
+      summary: Record<string, unknown>,
+      question?: { goalId: string; objective: string | null },
+    ) => {
+      const id = randomUUID();
+      await storage.create({
+        id,
+        sessionId: session,
+        createdAt: `2026-11-14T00:00:${String(n).padStart(2, '0')}Z`,
+        request: { messages: [{ role: 'user', content: `question ${n}` }] },
+        summary,
+        ...(question ? { question } : {}),
+      });
+      await storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: {
+          model: 'test',
+          messages: [{ role: 'assistant', content: 'reply' }],
+          usage: null,
+        },
+        summary: { responseModel: 'test', complete: true },
+      });
+    };
+    await put('s-named', 1, { sessionName: '阿宁#1', firstUser: '隐藏的旧问题' });
+    await put('s-named', 2, { sessionName: '阿宁#1', firstUser: '隐藏的旧问题' });
+    await put('s-user', 3, { firstUser: '排查 Context Loom 缓存命中率问题' });
+    await put(
+      's-audit',
+      4,
+      { firstUser: 'audit prompt' },
+      { goalId: 'g-1', objective: '修复缓存统计' },
+    );
+    await put('s-subagent', 5, {
+      sessionName: 'subagent-researcher-12345678-1234-1234-1234-1234567890ab',
+      firstUser: 'Task: 分析缓存折线图',
+    });
+    await put('fallback-alpha-id', 6, {});
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+
+    // Case-insensitive + multi-term search across firstUser, audit, and subagent titles.
+    const cacheSearch = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&q=${encodeURIComponent('缓存')}`,
+      )
+    ).json();
+    assert.equal(cacheSearch.total, 3);
+    assert.deepEqual(
+      cacheSearch.rows.map((row: { sessionId: string }) => row.sessionId),
+      ['s-subagent', 's-audit', 's-user'],
+    );
+
+    // Pagination works on filtered results.
+    const page1 = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&page=1&limit=2&q=${encodeURIComponent('缓存')}`,
+      )
+    ).json();
+    assert.equal(page1.total, 3);
+    assert.deepEqual(
+      page1.rows.map((row: { sessionId: string }) => row.sessionId),
+      ['s-user'],
+    );
+
+    // Renamed sessions match their displayed sessionName and do not leak replaced firstUser.
+    const renamed = await (
+      await fetch(`${base}/api/home/sessions?format=summary&q=${encodeURIComponent('阿宁 #1')}`)
+    ).json();
+    assert.equal(renamed.total, 1);
+    assert.equal(renamed.rows[0].sessionId, 's-named');
+    const replaced = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('隐藏的旧问题')}`,
+      )
+    ).json();
+    assert.equal(replaced.total, 0);
+
+    // Case-insensitive English + subagent prefix + fallback sessionId.
+    const english = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('context loom')}`,
+      )
+    ).json();
+    assert.equal(english.total, 1);
+    assert.equal(english.rows[0].sessionId, 's-user');
+
+    const agent = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('子 agent researcher')}`,
+      )
+    ).json();
+    assert.equal(agent.total, 1);
+    assert.equal(agent.rows[0].sessionId, 's-subagent');
+
+    const fallback = await (
+      await fetch(`${base}/api/home/sessions?format=summary&q=${encodeURIComponent('ALPHA')}`)
+    ).json();
+    assert.equal(fallback.total, 1);
+    assert.equal(fallback.rows[0].sessionId, 'fallback-alpha-id');
+
+    // Overly long queries are rejected.
+    const tooLong = await fetch(
+      `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('a'.repeat(201))}`,
+    );
+    assert.equal(tooLong.status, 400);
+  });
+});

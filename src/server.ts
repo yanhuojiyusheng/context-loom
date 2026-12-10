@@ -1531,8 +1531,13 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid sort' });
           return;
         }
+        const query = (params.get('q') ?? '').trim();
+        if (query.length > 200) {
+          json(res, 400, { error: 'Invalid query' });
+          return;
+        }
         if (params.get('format') === 'summary') {
-          const result = await storage.homeSummaryPage(page, limit, sort, direction);
+          const result = await storage.homeSummaryPage(page, limit, sort, direction, query);
           warmHomeCache();
           await sendJson(res, 200, {
             ...result,

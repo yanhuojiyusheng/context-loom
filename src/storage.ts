@@ -1964,8 +1964,9 @@ export class Storage {
     limit: number,
     sort: HomeSessionSort = 'updated',
     direction: HomeSortDirection = 'desc',
+    query = '',
   ) {
-    const result = this.home().page(page, limit, sort, direction);
+    const result = this.home().page(page, limit, sort, direction, query);
     if (!this.readOnly)
       this.requestHomeTitles(
         result.rows

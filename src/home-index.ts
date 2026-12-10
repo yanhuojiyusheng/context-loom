@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
 import type { PiCapture } from './pi-request-journal.ts';
+import { homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
@@ -257,7 +258,13 @@ export class HomeIndex {
     };
   }
 
-  page(page: number, limit: number, sort: HomeSessionSort, direction: HomeSortDirection) {
+  page(
+    page: number,
+    limit: number,
+    sort: HomeSessionSort,
+    direction: HomeSortDirection,
+    query = '',
+  ) {
     if (
       !Number.isSafeInteger(page) ||
       page < 0 ||
@@ -265,22 +272,53 @@ export class HomeIndex {
       limit < 1 ||
       limit > 100 ||
       !Object.hasOwn(fields, sort) ||
-      !['asc', 'desc'].includes(direction)
+      !['asc', 'desc'].includes(direction) ||
+      typeof query !== 'string' ||
+      query.trim().length > 200
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
+    const needle = query.trim();
     const read = () => {
-      const rows = this.db
-        .prepare(`SELECT summary,generated_at FROM home_session_rows
-      ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
-        .all(limit, page * limit);
       const pending = Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
       );
+      if (!needle) {
+        const rows = this.db
+          .prepare(`SELECT summary,generated_at FROM home_session_rows
+        ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
+          .all(limit, page * limit);
+        return {
+          total: Number(
+            this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0,
+          ),
+          rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
+          generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
+          revision: this.revision(),
+          stale: pending > 0,
+          pending,
+        };
+      }
+      const offset = page * limit;
+      let total = 0;
+      const matched: HomeSessionRow[] = [];
+      let generatedAt: string | null = null;
+      const statement = this.db.prepare(`SELECT summary,generated_at FROM home_session_rows
+        ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key`);
+      for (const row of statement.iterate()) {
+        const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
+        if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (total >= offset && matched.length < limit) {
+          matched.push(parsed);
+          const at = String(row.generated_at);
+          if (generatedAt === null || at < generatedAt) generatedAt = at;
+        }
+        total++;
+      }
       return {
-        total: Number(this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0),
-        rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
-        generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
+        total,
+        rows: matched,
+        generatedAt,
         revision: this.revision(),
         stale: pending > 0,
         pending,

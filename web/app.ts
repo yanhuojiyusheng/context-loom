@@ -428,7 +428,67 @@ const sessionSortColumns: { key: SessionSort; id: string }[] = [
 ];
 let sessionSort: SessionSort = 'updated';
 let sessionDir: 'asc' | 'desc' = 'desc';
+let sessionQuery = '';
+let homeRenderedQuery = '';
+let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
+let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
+const sessionSearchInput = el('session-search') as HTMLInputElement;
+const sessionSearchClear = el('session-search-clear') as HTMLButtonElement;
+function syncSessionSearchClear() {
+  sessionSearchClear.hidden = !sessionSearchInput.value;
+}
+function applySessionSearch(raw: string) {
+  if (sessionSearchTimer !== undefined) {
+    clearTimeout(sessionSearchTimer);
+    sessionSearchTimer = undefined;
+  }
+  syncSessionSearchClear();
+  const next = raw.trim();
+  if (next === sessionQuery) return;
+  sessionQuery = next;
+  sessionPage = 0;
+  void refresh();
+}
+function scheduleSessionSearch() {
+  syncSessionSearchClear();
+  if (sessionSearchTimer !== undefined) clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = setTimeout(() => {
+    sessionSearchTimer = undefined;
+    applySessionSearch(sessionSearchInput.value);
+  }, 200);
+}
+sessionSearchInput.addEventListener('compositionstart', () => {
+  sessionSearchComposing = true;
+});
+sessionSearchInput.addEventListener('compositionend', () => {
+  sessionSearchComposing = false;
+  scheduleSessionSearch();
+});
+sessionSearchInput.addEventListener('input', () => {
+  if (sessionSearchComposing) {
+    syncSessionSearchClear();
+    return;
+  }
+  scheduleSessionSearch();
+});
+sessionSearchInput.addEventListener('search', () => {
+  applySessionSearch(sessionSearchInput.value);
+});
+sessionSearchInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    applySessionSearch(sessionSearchInput.value);
+  } else if (event.key === 'Escape' && (sessionSearchInput.value || sessionQuery)) {
+    sessionSearchInput.value = '';
+    applySessionSearch('');
+  }
+});
+sessionSearchClear.addEventListener('click', () => {
+  sessionSearchInput.value = '';
+  applySessionSearch('');
+  sessionSearchInput.focus?.();
+});
+syncSessionSearchClear();
 function renderSessionSort() {
   for (const { key, id } of sessionSortColumns) {
     const active = sessionSort === key;
@@ -7395,8 +7455,9 @@ function renderSessionPagination() {
 }
 function renderHomeSummary() {
   renderOverview([], [], true);
-  el('session-count').textContent =
-    `${homeSessionTotal} 个会话${homeRowsStale ? '（更新中）' : ''}`;
+  el('session-count').textContent = sessionQuery
+    ? `找到 ${homeSessionTotal} 个匹配会话${homeRowsStale ? '（更新中）' : ''}`
+    : `${homeSessionTotal} 个会话${homeRowsStale ? '（更新中）' : ''}`;
   const list = el('sessions');
   list.replaceChildren();
   for (const data of homeRows ?? []) {
@@ -7459,7 +7520,13 @@ function renderHomeSummary() {
     const row = node('tr');
     const cell = node(
       'td',
-      homeRowsPending ? '正在准备会话列表，稍后会自动更新。' : '暂无会话。',
+      sessionQuery
+        ? homeRowsPending
+          ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
+          : '未找到匹配该标题的会话。'
+        : homeRowsPending
+          ? '正在准备会话列表，稍后会自动更新。'
+          : '暂无会话。',
       'empty',
     );
     cell.setAttribute('colspan', '6');
@@ -7778,6 +7845,8 @@ async function refresh() {
   try {
     if (sessionId === null) {
       if (!homePageReady) renderList();
+      const requestQuery = sessionQuery;
+      const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
       const page = await api<{
         total: number;
         sources: PiSource[];
@@ -7789,7 +7858,7 @@ async function refresh() {
         stale?: boolean;
         pending?: number;
       }>(
-        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary`,
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}`,
       );
       if (seq !== listSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -7802,13 +7871,22 @@ async function refresh() {
             homeRowsStale,
             homeRowsPending,
             homeHiddenSources,
+            homeRenderedQuery,
           ]) !==
-          JSON.stringify([page.rows, page.total, page.stale, page.pending, page.hidden ?? []]);
+          JSON.stringify([
+            page.rows,
+            page.total,
+            page.stale,
+            page.pending,
+            page.hidden ?? [],
+            requestQuery,
+          ]);
         homeRows = page.rows;
         homeSessionTotal = page.total;
         homeRowsStale = page.stale ?? false;
         homeRowsPending = page.pending ?? 0;
         homeHiddenSources = page.hidden ?? [];
+        homeRenderedQuery = requestQuery;
         piSources = page.rows.flatMap((row) => (row.source ? [row.source] : []));
         piSourcesAvailable = true;
         if (sessionPage > Math.max(0, Math.ceil(page.total / sessionsPerPage) - 1)) {

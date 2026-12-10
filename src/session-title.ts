@@ -33,6 +33,37 @@ export function titlePreview(value: unknown): string | null {
 export function isTitleContinuation(text: string): boolean {
   return /^(?:继续|继续执行|继续吧|continue|go on)[。.!！]*$/iu.test(text);
 }
+export function homeRowTitle(row: {
+  sessionId: string;
+  sessionName?: string | null;
+  firstUser?: string | null;
+  question?: { goalId: string; objective: string | null } | null;
+  source?: Record<string, unknown>;
+}): string {
+  const sourceName = typeof row.source?.sessionName === 'string' ? row.source.sessionName : null;
+  const named = row.sessionName || sourceName || null;
+  const agent = named?.match(
+    /^subagent-([a-z][a-z0-9_-]*?)-[0-9a-f]{8}-[0-9a-f-]{27,}(?:-\d+)?$/iu,
+  )?.[1];
+  const candidates = [titlePreview(row.firstUser), titlePreview(row.source?.firstUser)].filter(
+    (value): value is string => Boolean(value),
+  );
+  const first = candidates.find((text) => !isTitleContinuation(text)) ?? candidates[0];
+  const auditTitle = row.question ? `审核：${row.question.objective || row.question.goalId}` : '';
+  const title =
+    (named && !agent ? unmarked(named) : '') ||
+    auditTitle ||
+    (agent ? first?.replace(/^Task:\s*/iu, '').split(/\r?\n/u)[0] : first) ||
+    row.sessionId ||
+    '未指定会话';
+  return agent ? `[子 agent · ${agent}] ${title}` : title;
+}
+export function matchesSessionTitle(title: string, query: string): boolean {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+  if (!terms.length) return true;
+  const target = title.toLocaleLowerCase();
+  return terms.every((term) => target.includes(term));
+}
 export function readSourceTitle(source: Record<string, unknown> | undefined): string | null {
   if (!source || typeof source.path !== 'string' || typeof source.root !== 'string') return null;
   let fd: number | undefined;
