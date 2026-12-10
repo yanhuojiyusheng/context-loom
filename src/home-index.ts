@@ -303,15 +303,19 @@ export class HomeIndex {
     );
     let dirty = this.sweep
       ? this.db
-          .prepare(`SELECT rowid,session_id,revision,resolve_title FROM home_cache_dirty
-          WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`)
+          .prepare(`SELECT d.rowid,d.session_id,d.revision,d.resolve_title,COALESCE(v.revision,0) AS version
+          FROM home_cache_dirty d
+          LEFT JOIN home_session_versions v ON v.session_id=d.session_id
+          WHERE d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT ?`)
           .all(this.sweep.after, this.sweep.through, limit)
       : [];
     if (!dirty.length) {
       this.sweep = undefined;
       dirty = this.db
-        .prepare(`SELECT rowid,session_id,revision,resolve_title FROM home_cache_dirty
-        ORDER BY resolve_title DESC,rowid LIMIT ?`)
+        .prepare(`SELECT d.rowid,d.session_id,d.revision,d.resolve_title,COALESCE(v.revision,0) AS version
+        FROM home_cache_dirty d
+        LEFT JOIN home_session_versions v ON v.session_id=d.session_id
+        ORDER BY d.resolve_title DESC,d.rowid LIMIT ?`)
         .all(limit);
     }
     const insert = this.db.prepare(`INSERT INTO home_session_rows
@@ -323,8 +327,31 @@ export class HomeIndex {
         attempted = Number(item.rowid);
         const session = String(item.session_id);
         const rows = this.load(session, item.resolve_title === 1);
-        this.db.exec('SAVEPOINT home_refresh');
+        const nested = this.db.isTransaction;
+        if (nested) this.db.exec('SAVEPOINT home_refresh');
+        else this.db.exec('BEGIN IMMEDIATE');
         try {
+          const currentDirty = this.db
+            .prepare('SELECT revision FROM home_cache_dirty WHERE session_id=?')
+            .get(session) as { revision?: number } | undefined;
+          const currentVersion = this.db
+            .prepare('SELECT revision FROM home_session_versions WHERE session_id=?')
+            .get(session) as { revision?: number } | undefined;
+          if (
+            !currentDirty ||
+            Number(currentDirty.revision) !== Number(item.revision) ||
+            Number(currentVersion?.revision ?? 0) !== Number(item.version)
+          ) {
+            if (currentDirty) {
+              this.db
+                .prepare(`UPDATE home_cache_dirty
+                  SET rowid=(SELECT MAX(rowid)+1 FROM home_cache_dirty) WHERE session_id=?`)
+                .run(session);
+            }
+            if (nested) this.db.exec('RELEASE home_refresh');
+            else this.db.exec('COMMIT');
+            continue;
+          }
           this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);
           for (const row of rows) {
             const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : null;
@@ -351,10 +378,14 @@ export class HomeIndex {
               .prepare(`UPDATE home_cache_dirty
                 SET rowid=(SELECT MAX(rowid)+1 FROM home_cache_dirty) WHERE session_id=?`)
               .run(session);
-          this.db.exec('RELEASE home_refresh');
+          if (nested) this.db.exec('RELEASE home_refresh');
+          else this.db.exec('COMMIT');
         } catch (error) {
           // SQLite may already have rolled back the whole transaction, including this savepoint.
-          if (this.db.isTransaction) this.db.exec('ROLLBACK TO home_refresh; RELEASE home_refresh');
+          if (this.db.isTransaction) {
+            if (nested) this.db.exec('ROLLBACK TO home_refresh; RELEASE home_refresh');
+            else this.db.exec('ROLLBACK');
+          }
           throw error;
         }
       }
@@ -378,6 +409,10 @@ export class HomeIndex {
     const insert = this.db.prepare(`INSERT INTO home_session_rows
       (key,session_id,source_id,cwd,updated,requests,tokens,amount,model,summary,generated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+    const bumpVersion = this.db.prepare(
+      `INSERT INTO home_session_versions(session_id,revision) VALUES(?,1)
+      ON CONFLICT(session_id) DO UPDATE SET revision=revision+1`,
+    );
     const run = () => {
       for (const session of unique) {
         const rows = this.load(session, false);
@@ -399,6 +434,7 @@ export class HomeIndex {
           );
         }
         this.db.prepare('DELETE FROM home_cache_dirty WHERE session_id=?').run(session);
+        bumpVersion.run(session);
       }
     };
     if (this.db.isTransaction) {

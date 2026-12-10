@@ -10,11 +10,13 @@ import { setTimeout as delay, setImmediate as nextTurn } from 'node:timers/promi
 import { Worker } from 'node:worker_threads';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { DetailService } from '../src/detail-service.ts';
+import { HomeIndex, type HomeSessionRow } from '../src/home-index.ts';
 import type { EncodeOptions } from '../src/json-encode.ts';
 import { PiPayloadStore } from '../src/pi-payload.ts';
 import { ReadDeadlineError, readScope, runRead } from '../src/read-deadline.ts';
 import { createLoomServer } from '../src/server.ts';
 import { isTransientStorageError } from '../src/storage-errors.ts';
+import { createStorageSchema } from '../src/storage-schema.ts';
 
 async function fixture(
   run: (storage: AsyncStorage, base: string, shutdown: () => Promise<void>) => Promise<void>,
@@ -2460,4 +2462,72 @@ test('GET /api/home/sessions and DELETE support filtering sessions by any used m
   } finally {
     await rm(piRoot, { recursive: true, force: true });
   }
+});
+
+test('HomeIndex.refresh does not overwrite fresher rows written concurrently by refreshSessions', () => {
+  using db = new DatabaseSync(':memory:');
+  createStorageSchema(db);
+  const makeRow = (sessionId: string, trashed: boolean): HomeSessionRow => ({
+    key: `session:${sessionId}`,
+    sessionId,
+    sourceId: null,
+    conflict: false,
+    sessionName: trashed ? '已删会话' : '活跃会话',
+    firstUser: trashed ? '已删会话' : '活跃会话',
+    question: null,
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    model: 'gpt-5',
+    updated: '2026-11-16T00:00:00Z',
+    cost: { amount: 0, covered: 1, count: 1 },
+    ...(trashed ? { loomDeleted: true, trashKind: 'pi' as const } : {}),
+  });
+
+  // Case 1: refreshSessions clears home_cache_dirty while refresh() is mid-load.
+  let state: 'active' | 'trashed' = 'active';
+  let intercepted = false;
+  const index = new HomeIndex(db, (session) => {
+    const snapshot = state;
+    if (!intercepted && session === 's1') {
+      intercepted = true;
+      state = 'trashed';
+      index.refreshSessions(['s1']);
+    }
+    return [makeRow(session, snapshot === 'trashed')];
+  });
+  db.prepare('INSERT INTO home_session_versions(session_id, revision) VALUES(?, 1)').run('s1');
+  db.prepare('INSERT INTO home_cache_dirty(session_id, revision) VALUES(?, 1)').run('s1');
+
+  index.refresh(1);
+  const afterClear = index.page(0, 10, 'updated', 'desc', '', 'trash');
+  assert.equal(afterClear.total, 1);
+  assert.equal(afterClear.rows[0]?.loomDeleted, true);
+  assert.equal(index.page(0, 10, 'updated', 'desc', '', 'active').total, 0);
+
+  // Case 2 (ABA): refreshSessions clears dirty AND a subsequent write re-inserts dirty with revision=1.
+  let state2: 'active' | 'trashed' = 'active';
+  let intercepted2 = false;
+  const index2 = new HomeIndex(
+    db,
+    (session) => {
+      const snapshot = state2;
+      if (!intercepted2 && session === 's2') {
+        intercepted2 = true;
+        state2 = 'trashed';
+        index2.refreshSessions(['s2']);
+        db.prepare('INSERT INTO home_cache_dirty(session_id, revision) VALUES(?, 1)').run('s2');
+      }
+      return [makeRow(session, snapshot === 'trashed')];
+    },
+    false,
+  );
+  db.prepare('INSERT INTO home_session_versions(session_id, revision) VALUES(?, 1)').run('s2');
+  db.prepare('INSERT INTO home_cache_dirty(session_id, revision) VALUES(?, 1)').run('s2');
+
+  index2.refresh(1);
+  const afterAba = index2.page(0, 10, 'updated', 'desc', '', 'trash');
+  assert.equal(afterAba.total, 2);
+  assert.equal(index2.page(0, 10, 'updated', 'desc', '', 'active').total, 0);
 });
