@@ -159,6 +159,11 @@ port.on(
             ...(args as Parameters<Storage['restoreTrashedSession']>),
           );
           break;
+        case 'purgeTrashedSessions':
+          result = storage.purgeTrashedSessions(
+            ...(args as Parameters<Storage['purgeTrashedSessions']>),
+          );
+          break;
         case 'purgeExpiredTrash':
           result = storage.purgeExpiredTrash(...(args as Parameters<Storage['purgeExpiredTrash']>));
           break;

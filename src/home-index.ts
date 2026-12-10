@@ -367,11 +367,16 @@ export class HomeIndex {
 
   matchingSelectableTargets(
     query = '',
+    view: HomeSessionView = 'active',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
+    const filter =
+      view === 'trash'
+        ? "json_extract(summary, '$.loomDeleted') = 1"
+        : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
     const statement = this.db.prepare(
-      "SELECT key, session_id, source_id, summary FROM home_session_rows WHERE COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1",
+      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}`,
     );
     for (const row of statement.iterate()) {
       if (needle) {
@@ -429,18 +434,25 @@ export class HomeIndex {
             `SELECT
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 THEN 1 ELSE 0 END), 0) AS active_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total
             FROM home_session_rows`,
           )
           .get() as
-          | { active_total?: number; active_pi_total?: number; trash_total?: number }
+          | {
+              active_total?: number;
+              active_pi_total?: number;
+              trash_total?: number;
+              trash_pi_total?: number;
+            }
           | undefined;
         const activeTotal = Number(counts?.active_total ?? 0);
         const activePiTotal = Number(counts?.active_pi_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
-        const selectableTotal = view === 'trash' ? 0 : activeTotal;
-        const selectablePiTotal = view === 'trash' ? 0 : activePiTotal;
-        const selectableLoomTotal = view === 'trash' ? 0 : Math.max(0, activeTotal - activePiTotal);
+        const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
+        const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
+        const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
+        const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
           activeTotal,
@@ -459,6 +471,7 @@ export class HomeIndex {
       let activeTotal = 0;
       let activePiTotal = 0;
       let trashTotal = 0;
+      let trashPiTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       let generatedAt: string | null = null;
@@ -470,6 +483,7 @@ export class HomeIndex {
         const isTrashed = parsed.loomDeleted === true;
         if (isTrashed) {
           trashTotal++;
+          if (parsed.trashKind === 'pi') trashPiTotal++;
         } else {
           activeTotal++;
           if (parsed.source?.status === 'available') activePiTotal++;
@@ -483,9 +497,9 @@ export class HomeIndex {
           viewCount++;
         }
       }
-      const selectableTotal = view === 'trash' ? 0 : activeTotal;
-      const selectablePiTotal = view === 'trash' ? 0 : activePiTotal;
-      const selectableLoomTotal = view === 'trash' ? 0 : Math.max(0, activeTotal - activePiTotal);
+      const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
+      const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
+      const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
         activeTotal,

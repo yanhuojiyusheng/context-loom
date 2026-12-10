@@ -2377,6 +2377,148 @@ export class Storage {
     return restored;
   }
 
+  private purgeTrashEntriesInTransaction(
+    items: Array<{ key: string; kind: string; sessionId: string }>,
+    nowIso: string,
+  ): { purged: string[]; blocked: string[] } {
+    const deletedBodies: RecordBodies[] = [];
+    const piBodyIds: number[] = [];
+    const touchedSessions = new Set<string>();
+    const purged: string[] = [];
+    const blocked: string[] = [];
+    const removeRecords = this.db.prepare(
+      'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
+    );
+    const readPiBodies = this.db.prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?');
+    for (const item of items) {
+      const { key, kind, sessionId } = item;
+      if (kind === 'loom') {
+        if (
+          this.db
+            .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
+            .get(sessionId)
+        ) {
+          blocked.push(sessionId);
+          continue;
+        }
+        const hasArchivedCost = Boolean(
+          this.db.prepare('SELECT 1 FROM deleted_session_costs WHERE key=?').get(key),
+        );
+        if (!hasArchivedCost) {
+          const missingForCost = this.db
+            .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
+            .all(sessionId);
+          const missingSourceId =
+            missingForCost.length === 1 ? String(missingForCost[0]?.id) : null;
+          const costSnapshot = this.snapshotSessionCostTotal(
+            key,
+            sessionId,
+            missingSourceId,
+            false,
+          );
+          if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
+            this.db
+              .prepare(
+                `INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET
+                  session_id=excluded.session_id,source_id=excluded.source_id,
+                  summary=excluded.summary,deleted_at=excluded.deleted_at`,
+              )
+              .run(key, sessionId, missingSourceId, JSON.stringify(costSnapshot), nowIso);
+          }
+        }
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
+          )
+          .run(sessionId);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+            SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
+            AND json_type(summary,'$.piRequestId')='text'`,
+          )
+          .run(sessionId);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+            SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+            WHERE records.session_id=? AND merged.type='text'`,
+          )
+          .run(sessionId);
+        for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
+          deletedBodies.push(row);
+        const missingSources = this.db
+          .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
+          .all(sessionId);
+        for (const src of missingSources) {
+          const sourceId = String(src.id);
+          for (const row of readPiBodies.all(sourceId)) {
+            if (row.body != null) piBodyIds.push(Number(row.body));
+          }
+          this.db.prepare('DELETE FROM pi_cost_views WHERE source_id=?').run(sourceId);
+          this.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
+          this.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
+          this.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+        }
+        this.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
+        this.db
+          .prepare(
+            `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?) OR scope LIKE 'clone:source:%'`,
+          )
+          .run(`session:${sessionId}`, 'clones:global', 'clones:group');
+      }
+      this.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
+      touchedSessions.add(sessionId);
+      purged.push(key);
+    }
+    if (purged.length > 0) {
+      this.clearOverviewSnapshot(false);
+      if (deletedBodies.length) this.releaseRecordBodies(deletedBodies);
+      if (piBodyIds.length) this.content.release(piBodyIds);
+      this.home().refreshSessions([...touchedSessions]);
+    }
+    return { purged, blocked };
+  }
+
+  purgeTrashedSessions(
+    input:
+      | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+      | { allMatching: true; query?: string },
+  ): { purged: string[]; blocked: string[] } {
+    this.home();
+    const nowIso = new Date().toISOString();
+    const result = this.transaction(() => {
+      const targets = Array.isArray(input)
+        ? input
+        : this.home().matchingSelectableTargets(input.query ?? '', 'trash');
+      const seen = new Set<string>();
+      const items: Array<{ key: string; kind: string; sessionId: string }> = [];
+      const byKey = this.db.prepare('SELECT key, kind, session_id FROM session_trash WHERE key=?');
+      const bySource = this.db.prepare(
+        'SELECT key, kind, session_id FROM session_trash WHERE source_id=?',
+      );
+      const bySession = this.db.prepare(
+        'SELECT key, kind, session_id FROM session_trash WHERE session_id=? LIMIT 1',
+      );
+      for (const target of targets) {
+        const row =
+          (target.key ? byKey.get(target.key) : undefined) ??
+          (target.sourceId ? bySource.get(target.sourceId) : undefined) ??
+          (target.sessionId ? bySession.get(target.sessionId) : undefined);
+        if (!row) continue;
+        const key = String(row.key);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ key, kind: String(row.kind), sessionId: String(row.session_id) });
+      }
+      return this.purgeTrashEntriesInTransaction(items, nowIso);
+    });
+    if (result.purged.length > 0) this.overviewRevision++;
+    return result;
+  }
+
   purgeExpiredTrash(
     nowIso = new Date().toISOString(),
     limit = 50,
@@ -2384,108 +2526,19 @@ export class Storage {
     this.home();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
       throw new Error('Invalid trash purge limit');
-    const deletedBodies: RecordBodies[] = [];
-    const piBodyIds: number[] = [];
-    const touchedSessions = new Set<string>();
-    const removeRecords = this.db.prepare(
-      'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
-    );
-    const readPiBodies = this.db.prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?');
     let purgedCount = 0;
     const remaining = this.transaction(() => {
       const expired = this.db
         .prepare(
           'SELECT key, kind, session_id FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
         )
-        .all(nowIso, limit);
-      for (const item of expired) {
-        const key = String(item.key);
-        const sessionId = String(item.session_id);
-        if (item.kind === 'loom') {
-          if (
-            this.db
-              .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
-              .get(sessionId)
-          )
-            continue;
-          const hasArchivedCost = Boolean(
-            this.db.prepare('SELECT 1 FROM deleted_session_costs WHERE key=?').get(key),
-          );
-          if (!hasArchivedCost) {
-            const missingForCost = this.db
-              .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
-              .all(sessionId);
-            const missingSourceId =
-              missingForCost.length === 1 ? String(missingForCost[0]?.id) : null;
-            const costSnapshot = this.snapshotSessionCostTotal(
-              key,
-              sessionId,
-              missingSourceId,
-              false,
-            );
-            if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
-              this.db
-                .prepare(
-                  `INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at)
-                  VALUES(?,?,?,?,?)
-                  ON CONFLICT(key) DO UPDATE SET
-                    session_id=excluded.session_id,source_id=excluded.source_id,
-                    summary=excluded.summary,deleted_at=excluded.deleted_at`,
-                )
-                .run(key, sessionId, missingSourceId, JSON.stringify(costSnapshot), nowIso);
-            }
-          }
-          this.db
-            .prepare(
-              'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
-            )
-            .run(sessionId);
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO deleted_requests(id)
-              SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
-              AND json_type(summary,'$.piRequestId')='text'`,
-            )
-            .run(sessionId);
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO deleted_requests(id)
-              SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
-              WHERE records.session_id=? AND merged.type='text'`,
-            )
-            .run(sessionId);
-          for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
-            deletedBodies.push(row);
-          const missingSources = this.db
-            .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
-            .all(sessionId);
-          for (const src of missingSources) {
-            const sourceId = String(src.id);
-            for (const row of readPiBodies.all(sourceId)) {
-              if (row.body != null) piBodyIds.push(Number(row.body));
-            }
-            this.db.prepare('DELETE FROM pi_cost_views WHERE source_id=?').run(sourceId);
-            this.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
-            this.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
-            this.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
-          }
-          this.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
-          this.db
-            .prepare(
-              `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?) OR scope LIKE 'clone:source:%'`,
-            )
-            .run(`session:${sessionId}`, 'clones:global', 'clones:group');
-        }
-        this.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
-        touchedSessions.add(sessionId);
-        purgedCount++;
-      }
-      if (purgedCount > 0) {
-        this.clearOverviewSnapshot(false);
-        if (deletedBodies.length) this.releaseRecordBodies(deletedBodies);
-        if (piBodyIds.length) this.content.release(piBodyIds);
-        this.home().refreshSessions([...touchedSessions]);
-      }
+        .all(nowIso, limit)
+        .map((row) => ({
+          key: String(row.key),
+          kind: String(row.kind),
+          sessionId: String(row.session_id),
+        }));
+      purgedCount = this.purgeTrashEntriesInTransaction(expired, nowIso).purged.length;
       return Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)
           ?.n ?? 0,

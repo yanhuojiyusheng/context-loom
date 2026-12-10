@@ -7119,7 +7119,7 @@ test('home checkboxes select all, delete selected sessions, and double-click res
     trashKind: 'loom' as const,
     expiresAt,
   };
-  let state: 'initial' | 'deleted' | 'restored' = 'initial';
+  let state: 'initial' | 'deleted' | 'restored' | 'purged' = 'initial';
   const deleteGate = Promise.withResolvers<void>();
   const app = await page('', [], undefined, [], {
     [basePath]: () => {
@@ -7151,6 +7151,20 @@ test('home checkboxes select all, delete selected sessions, and double-click res
           rows: [],
         };
       }
+      if (state === 'purged') {
+        return {
+          format: 'summary',
+          total: 1,
+          trashTotal: 0,
+          selectableTotal: 1,
+          selectablePiTotal: 1,
+          selectableLoomTotal: 0,
+          stale: false,
+          pending: 0,
+          hidden: [],
+          rows: [piRow],
+        };
+      }
       return {
         format: 'summary',
         total: 1,
@@ -7170,22 +7184,36 @@ test('home checkboxes select all, delete selected sessions, and double-click res
           format: 'summary',
           total: 40,
           trashTotal: 40,
-          selectableTotal: 0,
-          selectablePiTotal: 0,
-          selectableLoomTotal: 0,
+          selectableTotal: 40,
+          selectablePiTotal: 12,
+          selectableLoomTotal: 28,
           stale: false,
           pending: 0,
           hidden: [],
           rows: [deletedPiRow, deletedLoomRow],
         };
       }
+      if (state === 'purged') {
+        return {
+          format: 'summary',
+          total: 0,
+          trashTotal: 0,
+          selectableTotal: 0,
+          selectablePiTotal: 0,
+          selectableLoomTotal: 0,
+          stale: false,
+          pending: 0,
+          hidden: [],
+          rows: [],
+        };
+      }
       return {
         format: 'summary',
         total: 39,
         trashTotal: 39,
-        selectableTotal: 0,
-        selectablePiTotal: 0,
-        selectableLoomTotal: 0,
+        selectableTotal: 39,
+        selectablePiTotal: 11,
+        selectableLoomTotal: 28,
         stale: false,
         pending: 0,
         hidden: [],
@@ -7201,6 +7229,10 @@ test('home checkboxes select all, delete selected sessions, and double-click res
         purged: [{ sessionId: 'with-pi', sourceId: 'src-pi' }],
         blocked: [],
       };
+    },
+    '/api/home/sessions/purge': () => {
+      state = 'purged';
+      return { ok: true, purged: ['session:loom-only'], blocked: [] };
     },
     '/api/home/sessions/restore': () => {
       state = 'restored';
@@ -7327,14 +7359,14 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   const deletedRow = app.el('sessions').children[0];
   assert(deletedRow);
   assert.equal(deletedRow.className, 'session-row');
-  assert.equal(deletedRow.children[0]?.children[0]?.disabled, true);
+  assert.equal(deletedRow.children[0]?.children[0]?.disabled, false);
   const titleEl = deletedRow.children[1]?.children[0];
   assert.equal(titleEl?.tagName, 'span', 'trashed row title is not a clickable link');
   assert.equal(titleEl?.href, '');
   assert.match(deletedRow.text(), /含Pi历史会话/);
   assert.match(deletedRow.text(), /双击从 Pi 恢复/);
   assert.match(deletedRow.text(), /200/);
-  assert.equal(selectAll.disabled, true);
+  assert.equal(selectAll.disabled, false);
   assert.equal(deleteBtn.hidden, true);
 
   // Double-clicking and choosing Cancel does not call restore.
@@ -7359,6 +7391,29 @@ test('home checkboxes select all, delete selected sessions, and double-click res
     sourceId: 'src-pi',
   });
   assert.equal(viewTrashBtn.textContent, '回收站 (39)');
+
+  // Selecting all in Recycle Bin shows 永久清空全部 (39) and requires two confirmations.
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '永久清空所选 (1)');
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '永久清空全部 (39)');
+  const promptsBeforePurgeAll = app.prompts.length;
+  app.setConfirmation([true, true]);
+  deleteBtn.listeners.click?.();
+  assert.equal(app.prompts.length, promptsBeforePurgeAll + 2);
+  assert.match(app.prompts[promptsBeforePurgeAll] ?? '', /永久清空回收站中全部 39 个/);
+  assert.match(app.prompts[promptsBeforePurgeAll] ?? '', /含 Pi 历史 11 条，Loom 独占 28 条/);
+  assert.equal(app.el('session-count').textContent, '回收站 0 个会话');
+  assert.equal(viewTrashBtn.textContent, '回收站');
+  assert.match(app.el('sessions').text(), /回收站为空/);
+  await tick();
+  await tick();
+  await tick();
+  const purgeCall = app.calls.find((call) => call.path === '/api/home/sessions/purge');
+  assert(purgeCall);
+  assert.deepEqual(JSON.parse(purgeCall.body ?? '{}'), { allMatching: true, query: '' });
 
   // Switch back to normal Sessions view -> restored row is a clickable link again.
   viewActiveBtn.listeners.click?.();

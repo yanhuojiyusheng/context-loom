@@ -598,6 +598,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['restoreTrashedSession']>> {
     return this.call('restoreTrashedSession', args, 'interactive');
   }
+  purgeTrashedSessions(
+    ...args: Parameters<Storage['purgeTrashedSessions']>
+  ): Promise<ReturnType<Storage['purgeTrashedSessions']>> {
+    return this.call('purgeTrashedSessions', args, 'interactive');
+  }
   purgeExpiredTrash(
     ...args: Parameters<Storage['purgeExpiredTrash']>
   ): Promise<ReturnType<Storage['purgeExpiredTrash']>> {

@@ -1596,6 +1596,66 @@ export function createLoomServer({
         }
         return;
       }
+      if (path === '/api/home/sessions/purge' && req.method === 'POST') {
+        const rawBody = await readRequestBody(req, res, 64 * 1024, 'Request too large');
+        if (!rawBody) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          json(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const body = object(parsed);
+        const allMatching = body.allMatching === true;
+        let purgeInput:
+          | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+          | { allMatching: true; query?: string };
+        if (allMatching) {
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          if (query.length > 200) {
+            json(res, 400, { error: 'Invalid query' });
+            return;
+          }
+          purgeInput = { allMatching: true, query };
+        } else {
+          const list = Array.isArray(body.sessions) ? body.sessions : null;
+          if (!list || list.length === 0 || list.length > 200) {
+            json(res, 400, { error: 'Expected 1 to 200 sessions to purge' });
+            return;
+          }
+          const targets: Array<{ sessionId: string; sourceId?: string | null; key?: string }> = [];
+          for (const item of list) {
+            const entry = object(item);
+            if (typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) {
+              json(res, 400, { error: 'Each session entry requires a sessionId' });
+              return;
+            }
+            const sourceId =
+              typeof entry.sourceId === 'string' && entry.sourceId.trim()
+                ? entry.sourceId.trim()
+                : null;
+            const key =
+              typeof entry.key === 'string' && entry.key.trim() ? entry.key.trim() : undefined;
+            targets.push({ sessionId: entry.sessionId.trim(), sourceId, ...(key ? { key } : {}) });
+          }
+          purgeInput = targets;
+        }
+        if (shuttingDown) {
+          json(res, 503, { error: 'Context Loom is stopping', retry: true });
+          return;
+        }
+        const result = await storage.purgeTrashedSessions(purgeInput);
+        if (result.blocked.length > 0 && result.purged.length === 0) {
+          json(res, 409, {
+            error: '所选会话存在正在进行的请求，暂未清空。',
+            ...result,
+          });
+          return;
+        }
+        json(res, 200, { ok: true, ...result });
+        return;
+      }
       if (path === '/api/home/sessions/restore' && req.method === 'POST') {
         const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
         if (!rawBody) return;

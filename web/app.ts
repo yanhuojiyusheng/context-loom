@@ -481,6 +481,8 @@ interface HomeSelectionEntry {
 const selectedHomeSessions = new Map<string, HomeSelectionEntry>();
 const pendingHomeDeletes = new Map<string, { trashKind: 'loom' | 'pi'; expiresAt: string }>();
 const pendingDeleteAllQueries = new Map<string, string>();
+const pendingTrashPurges = new Map<string, { trashKind: 'loom' | 'pi' }>();
+const pendingPurgeAllQueries = new Set<string>();
 let selectAllMatching = false;
 let homeDeleteQueue: Promise<void> = Promise.resolve();
 let homeSelectableEntries: HomeSelectionEntry[] = [];
@@ -514,24 +516,64 @@ function applyPendingHomeDeletes(
   selectableLoomTotal: number | null;
 } {
   if (view === 'trash') {
+    const purgingAll = pendingPurgeAllQueries.has(query);
+    if (!pendingTrashPurges.size && !purgingAll) {
+      return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
+    }
+    if (purgingAll) {
+      return {
+        rows: [],
+        total: 0,
+        trashTotal: 0,
+        selectableTotal: 0,
+        selectablePiTotal: selectablePiTotal === null ? null : 0,
+        selectableLoomTotal: selectableLoomTotal === null ? null : 0,
+      };
+    }
+    const nextRows: HomeSessionRow[] = [];
+    let purgedNow = 0;
+    let purgedPiNow = 0;
+    let purgedLoomNow = 0;
+    for (const row of rows) {
+      const pending = pendingTrashPurges.get(row.key);
+      if (pending) {
+        purgedNow++;
+        if (pending.trashKind === 'pi') purgedPiNow++;
+        else purgedLoomNow++;
+        continue;
+      }
+      nextRows.push(row);
+    }
+    return {
+      rows: nextRows,
+      total: Math.max(0, total - purgedNow),
+      trashTotal: Math.max(0, trashTotal - purgedNow),
+      selectableTotal: Math.max(0, selectableTotal - purgedNow),
+      selectablePiTotal:
+        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - purgedPiNow),
+      selectableLoomTotal:
+        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - purgedLoomNow),
+    };
+  }
+  const adjustedTrashTotal = pendingPurgeAllQueries.has(query)
+    ? 0
+    : Math.max(0, trashTotal - pendingTrashPurges.size);
+  const matchingAllExpires = pendingDeleteAllQueries.get(query);
+  if (!pendingHomeDeletes.size && !matchingAllExpires) {
     return {
       rows,
       total,
-      trashTotal,
-      selectableTotal: 0,
-      selectablePiTotal: 0,
-      selectableLoomTotal: 0,
+      trashTotal: adjustedTrashTotal,
+      selectableTotal,
+      selectablePiTotal,
+      selectableLoomTotal,
     };
-  }
-  const matchingAllExpires = pendingDeleteAllQueries.get(query);
-  if (!pendingHomeDeletes.size && !matchingAllExpires) {
-    return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
   }
   if (matchingAllExpires) {
     return {
       rows: [],
       total: 0,
-      trashTotal: trashTotal + selectableTotal,
+      trashTotal: adjustedTrashTotal + selectableTotal,
       selectableTotal: 0,
       selectablePiTotal: selectablePiTotal === null ? null : 0,
       selectableLoomTotal: selectableLoomTotal === null ? null : 0,
@@ -555,7 +597,7 @@ function applyPendingHomeDeletes(
   return {
     rows: nextRows,
     total: Math.max(0, total - trashedNow),
-    trashTotal: trashTotal + trashedNow,
+    trashTotal: adjustedTrashTotal + trashedNow,
     selectableTotal: Math.max(0, selectableTotal - trashedNow),
     selectablePiTotal:
       selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - trashedPiNow),
@@ -608,11 +650,12 @@ function syncHomeSelectionControls() {
   }
   deleteSessionsButton.hidden = effectiveSelected === 0;
   deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
+  const actionVerb = homeView === 'trash' ? '永久清空' : '删除';
   deleteSessionsButton.textContent = selectAllMatching
-    ? `删除${scopeLabel} (${effectiveSelected})`
+    ? `${actionVerb}${scopeLabel} (${effectiveSelected})`
     : effectiveSelected > 0
-      ? `删除所选 (${effectiveSelected})`
-      : '删除所选';
+      ? `${actionVerb}所选 (${effectiveSelected})`
+      : `${actionVerb}所选`;
   for (const [key, checkbox] of homeRowCheckboxes) {
     checkbox.checked = selectedHomeSessions.has(key);
     checkbox.disabled = homeSessionActionPending;
@@ -644,6 +687,7 @@ selectAllSessions.addEventListener('change', () => {
 });
 function deleteSelectedHomeSessions() {
   if (homeSessionActionPending) return;
+  const isTrashPurge = homeView === 'trash';
   const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
   const isAllMatching = selectAllMatching && allTotal > 0;
   const chosen = [...selectedHomeSessions.values()];
@@ -653,47 +697,91 @@ function deleteSelectedHomeSessions() {
     isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
       ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
-  const firstPrompt = isAllMatching
-    ? (() => {
-        const heading = `确定将全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话移入回收站？`;
-        if (allBreakdown) {
+  const firstPrompt = isTrashPurge
+    ? isAllMatching
+      ? (() => {
+          const heading = `确定永久清空回收站中全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话？`;
+          if (allBreakdown) {
+            const details: string[] = [];
+            if (allBreakdown.loomOnlyCount > 0)
+              details.push(
+                `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
+              );
+            if (allBreakdown.piCount > 0)
+              details.push(
+                `- ${allBreakdown.piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
+              );
+            details.push('- 汇总页中的历史费用统计将继续永久保留。');
+            return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
+          }
+          return `${heading}\n- Loom 独占会话的数据将被永久删除，无法恢复。\n- 含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。\n- 汇总页中的历史费用统计将继续永久保留。`;
+        })()
+      : (() => {
+          const piCount = chosen.filter((item) => item.hasPiHistory).length;
+          const loomOnlyCount = chosen.length - piCount;
           const details: string[] = [];
-          if (allBreakdown.loomOnlyCount > 0)
+          if (loomOnlyCount > 0)
+            details.push(`- ${loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`);
+          if (piCount > 0)
             details.push(
-              `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+              `- ${piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
             );
-          if (allBreakdown.piCount > 0)
+          details.push('- 汇总页中的历史费用统计将继续永久保留。');
+          return `确定永久清空选中的 ${count} 个回收站会话？\n${details.join('\n')}`;
+        })()
+    : isAllMatching
+      ? (() => {
+          const heading = `确定将全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话移入回收站？`;
+          if (allBreakdown) {
+            const details: string[] = [];
+            if (allBreakdown.loomOnlyCount > 0)
+              details.push(
+                `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+              );
+            if (allBreakdown.piCount > 0)
+              details.push(
+                `- ${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+              );
+            return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
+          }
+          return `${heading}\n- Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。\n- 含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`;
+        })()
+      : (() => {
+          const piCount = chosen.filter((item) => item.hasPiHistory).length;
+          const loomOnlyCount = chosen.length - piCount;
+          const details: string[] = [];
+          if (loomOnlyCount > 0)
             details.push(
-              `- ${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+              `- ${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
             );
-          return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
-        }
-        return `${heading}\n- Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。\n- 含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`;
-      })()
-    : (() => {
-        const piCount = chosen.filter((item) => item.hasPiHistory).length;
-        const loomOnlyCount = chosen.length - piCount;
-        const details: string[] = [];
-        if (loomOnlyCount > 0)
-          details.push(
-            `- ${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
-          );
-        if (piCount > 0)
-          details.push(
-            `- ${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-          );
-        return `确定将选中的 ${count} 个会话移入回收站？\n${details.join('\n')}`;
-      })();
+          if (piCount > 0)
+            details.push(
+              `- ${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+            );
+          return `确定将选中的 ${count} 个会话移入回收站？\n${details.join('\n')}`;
+        })();
   if (!confirm(firstPrompt)) return;
-  const secondPrompt = allBreakdown
-    ? `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
-    : `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？`;
+  const breakdownSuffix = allBreakdown
+    ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
+    : '';
+  const secondPrompt = isTrashPurge
+    ? `请再次确认：此操作不可恢复，确定永久清空回收站中全部 ${count} 个会话吗？${breakdownSuffix}`
+    : `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`;
   if (isAllMatching && !confirm(secondPrompt)) return;
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
   const activeQuery = sessionQuery;
+  const actionView = homeView;
   selectAllMatching = false;
   selectedHomeSessions.clear();
-  if (isAllMatching) {
+  if (isTrashPurge) {
+    if (isAllMatching) {
+      pendingPurgeAllQueries.add(activeQuery);
+    } else {
+      for (const item of chosen) {
+        pendingTrashPurges.set(item.key, { trashKind: item.hasPiHistory ? 'pi' : 'loom' });
+      }
+    }
+  } else if (isAllMatching) {
     pendingDeleteAllQueries.set(activeQuery, expiresAt);
   } else {
     for (const item of chosen) {
@@ -712,7 +800,7 @@ function deleteSelectedHomeSessions() {
       homeSelectablePiTotal,
       homeSelectableLoomTotal,
       activeQuery,
-      homeView,
+      actionView,
     );
     homeRows = effective.rows;
     homeSessionTotal = effective.total;
@@ -735,32 +823,42 @@ function deleteSelectedHomeSessions() {
         })),
       };
   const batchKeys = isAllMatching ? [] : chosen.map((item) => item.key);
-  const errorScope = 'action:delete-sessions';
+  const errorScope = isTrashPurge ? 'action:purge-sessions' : 'action:delete-sessions';
+  const endpoint = isTrashPurge ? '/api/home/sessions/purge' : '/api/home/sessions/delete';
   homeDeleteQueue = homeDeleteQueue.then(async () => {
     try {
       const result = await api<{
         ok: boolean;
         deleted?: string[];
-        purged?: { sessionId: string; sourceId: string }[];
+        purged?: Array<string | { sessionId: string; sourceId: string }>;
         blocked?: string[];
-      }>('/api/home/sessions/delete', {
+      }>(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
       if (result.blocked?.length) {
         showError(
-          new Error(`${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`),
+          new Error(
+            isTrashPurge
+              ? `${result.blocked.length} 个会话存在正在进行的请求，暂未永久清空。`
+              : `${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`,
+          ),
           errorScope,
         );
       } else {
         clearOperationError(errorScope);
       }
     } catch (error) {
-      showError(error, errorScope, '删除会话');
+      showError(error, errorScope, isTrashPurge ? '清空回收站' : '删除会话');
     } finally {
-      if (isAllMatching) pendingDeleteAllQueries.delete(activeQuery);
-      for (const key of batchKeys) pendingHomeDeletes.delete(key);
+      if (isTrashPurge) {
+        if (isAllMatching) pendingPurgeAllQueries.delete(activeQuery);
+        for (const key of batchKeys) pendingTrashPurges.delete(key);
+      } else {
+        if (isAllMatching) pendingDeleteAllQueries.delete(activeQuery);
+        for (const key of batchKeys) pendingHomeDeletes.delete(key);
+      }
       await refresh();
       void refreshPi();
     }
@@ -7846,7 +7944,8 @@ function renderHomeSummary() {
     const selectCell = node('td', undefined, 'session-select-col');
     const checkbox = node('input');
     checkbox.type = 'checkbox';
-    if (isDeleted) {
+    const canSelect = homeView === 'trash' ? isDeleted : !isDeleted;
+    if (!canSelect) {
       checkbox.disabled = true;
       checkbox.setAttribute('aria-label', `${displayTitle}（回收站）`);
     } else {
@@ -7854,13 +7953,17 @@ function renderHomeSummary() {
         key: data.key,
         sessionId: data.sessionId,
         sourceId: data.sourceId,
-        hasPiHistory: data.source?.status === 'available',
+        hasPiHistory:
+          homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
       };
       homeSelectableEntries.push(entry);
       homeRowCheckboxes.set(data.key, checkbox);
       checkbox.checked = selectAllMatching || selectedHomeSessions.has(data.key);
       checkbox.disabled = homeSessionActionPending;
-      checkbox.setAttribute('aria-label', `选择会话 ${displayTitle}`);
+      checkbox.setAttribute(
+        'aria-label',
+        homeView === 'trash' ? `选择回收站会话 ${displayTitle}` : `选择会话 ${displayTitle}`,
+      );
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) selectedHomeSessions.set(data.key, entry);
         else {
@@ -7868,6 +7971,9 @@ function renderHomeSummary() {
           selectedHomeSessions.delete(data.key);
         }
         syncHomeSelectionControls();
+      });
+      checkbox.addEventListener('dblclick', (event) => {
+        event.stopPropagation();
       });
     }
     selectCell.append(checkbox);
@@ -7880,8 +7986,8 @@ function renderHomeSummary() {
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle, node('small', formatTrashBadge(data), 'session-coverage'));
-      row.addEventListener('dblclick', () => {
-        if (homeSessionActionPending) return;
+      row.addEventListener('dblclick', (event) => {
+        if (homeSessionActionPending || event?.target === checkbox) return;
         const prompt = isPiTrash
           ? '该会话已经被 Loom 删除（回收站中），是否要从 Pi 历史恢复？'
           : '该会话在回收站中（7 天后自动清理），是否要恢复？';
@@ -8330,25 +8436,19 @@ async function refresh() {
               ? page.total
               : 0;
         const rawSelectable =
-          requestView === 'trash'
-            ? 0
-            : typeof page.selectableTotal === 'number'
-              ? page.selectableTotal
+          typeof page.selectableTotal === 'number'
+            ? page.selectableTotal
+            : requestView === 'trash'
+              ? page.total
               : Math.max(0, page.total - page.rows.filter((row) => row.loomDeleted).length);
         const rawSelectablePi =
-          requestView === 'trash'
-            ? 0
-            : typeof page.selectablePiTotal === 'number'
-              ? page.selectablePiTotal
-              : null;
+          typeof page.selectablePiTotal === 'number' ? page.selectablePiTotal : null;
         const rawSelectableLoom =
-          requestView === 'trash'
-            ? 0
-            : typeof page.selectableLoomTotal === 'number'
-              ? page.selectableLoomTotal
-              : rawSelectablePi !== null
-                ? Math.max(0, rawSelectable - rawSelectablePi)
-                : null;
+          typeof page.selectableLoomTotal === 'number'
+            ? page.selectableLoomTotal
+            : rawSelectablePi !== null
+              ? Math.max(0, rawSelectable - rawSelectablePi)
+              : null;
         const effective = applyPendingHomeDeletes(
           page.rows,
           page.total,

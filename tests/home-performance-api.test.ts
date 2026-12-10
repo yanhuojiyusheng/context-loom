@@ -1577,6 +1577,8 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
           activeTotal: number;
           trashTotal: number;
           selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
           rows: Array<{
             key: string;
             sessionId: string;
@@ -1591,7 +1593,9 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
         assert.equal(afterDelTrash.total, 2);
         assert.equal(afterDelTrash.activeTotal, 1);
         assert.equal(afterDelTrash.trashTotal, 2);
-        assert.equal(afterDelTrash.selectableTotal, 0);
+        assert.equal(afterDelTrash.selectableTotal, 2);
+        assert.equal(afterDelTrash.selectablePiTotal, 1);
+        assert.equal(afterDelTrash.selectableLoomTotal, 1);
         const loomTrash = afterDelTrash.rows.find((row) => row.sessionId === 'loom-only-session');
         assert(loomTrash);
         assert.equal(loomTrash.loomDeleted, true);
@@ -1720,6 +1724,188 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
         );
         // Even after 7-day permanent recycle-bin purge, deleted sessions' costs remain permanently in overview.
         assert.deepEqual(await sumOverview(), beforeSecondDeleteOverview);
+      },
+      { piRoots: [piRoot] },
+    );
+  } finally {
+    await rm(piRoot, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/home/sessions/purge permanently clears selected and all-matching recycle bin sessions while preserving disk Pi files and overview costs', async () => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'loom-trash-purge-pi-'));
+  const projDir = join(piRoot, 'proj');
+  await mkdir(projDir, { recursive: true });
+  const piSessionId = 'pi-purge-session';
+  const piFile = join(projDir, `${piSessionId}.jsonl`);
+  const piContent = [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: piSessionId,
+      timestamp: '2026-11-14T00:00:00.000Z',
+      cwd: projDir,
+    }),
+    JSON.stringify({
+      type: 'session_info',
+      id: 'info-1',
+      parentId: null,
+      timestamp: '2026-11-14T00:00:01.000Z',
+      name: '待清空Pi会话',
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'u-1',
+      parentId: 'info-1',
+      timestamp: '2026-11-14T00:00:02.000Z',
+      message: { role: 'user', content: 'hi' },
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'a-1',
+      parentId: 'u-1',
+      timestamp: '2026-11-14T00:00:03.000Z',
+      message: {
+        role: 'assistant',
+        model: 'gpt-5',
+        content: [{ type: 'text', text: 'hello' }],
+        usage: { input: 1000, output: 200, cacheRead: 100, cacheWrite: 0, totalTokens: 1300 },
+      },
+    }),
+  ].join('\n');
+  await writeFile(piFile, `${piContent}\n`, 'utf8');
+  try {
+    await fixture(
+      async (storage, base) => {
+        const syncRes = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(syncRes.status, 202);
+        const deadline = Date.now() + 10_000;
+        let piSources = await storage.listPiSources();
+        while (!piSources.length && Date.now() < deadline) {
+          await delay(30);
+          piSources = await storage.listPiSources();
+        }
+        assert.equal(piSources.length, 1);
+
+        const loomId = randomUUID();
+        await storage.create({
+          id: loomId,
+          sessionId: 'loom-purge-session',
+          createdAt: '2026-11-14T00:00:11Z',
+          request: { model: 'gpt-5', messages: [{ role: 'user', content: 'loom purge' }] },
+          summary: { firstUser: '待清空Loom会话' },
+        });
+        await storage.complete(loomId, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'gpt-5',
+            messages: [{ role: 'assistant', content: 'ok' }],
+            usage: {
+              prompt_tokens: 1500,
+              completion_tokens: 300,
+              total_tokens: 1800,
+              prompt_tokens_details: { cached_tokens: 200 },
+            },
+          },
+          summary: {
+            responseModel: 'gpt-5',
+            complete: true,
+            usage: {
+              prompt_tokens: 1500,
+              completion_tokens: 300,
+              total_tokens: 1800,
+              prompt_tokens_details: { cached_tokens: 200 },
+            },
+          },
+        });
+        await storage.homeSummaryPage(0, 20);
+        while ((await storage.refreshHomeCache(10)).pending) {}
+        const sumOverview = async () => {
+          const totals = await storage.listSessionCostTotals();
+          return {
+            amount: Number(totals.reduce((acc, item) => acc + item.amount, 0).toFixed(8)),
+            covered: totals.reduce((acc, item) => acc + item.covered, 0),
+            count: totals.reduce((acc, item) => acc + item.count, 0),
+            totalTokens: totals.reduce((acc, item) => acc + (item.totalTokens ?? 0), 0),
+          };
+        };
+        const baseline = await sumOverview();
+        assert.ok(baseline.amount > 0);
+
+        // Move both sessions to the recycle bin first.
+        const toTrash = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '' }),
+        });
+        assert.equal(toTrash.status, 200);
+        assert.equal((await storage.list(['loom-purge-session'])).length, 1);
+
+        // Permanently purge the single Loom-only session from the recycle bin.
+        const purgeOne = await fetch(`${base}/api/home/sessions/purge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessions: [
+              {
+                key: 'session:loom-purge-session',
+                sessionId: 'loom-purge-session',
+                sourceId: null,
+              },
+            ],
+          }),
+        });
+        assert.equal(purgeOne.status, 200);
+        assert.deepEqual(await purgeOne.json(), {
+          ok: true,
+          purged: ['session:loom-purge-session'],
+          blocked: [],
+        });
+        assert.equal((await storage.list(['loom-purge-session'])).length, 0);
+        const trashAfterOne = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as {
+          total: number;
+          selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+          rows: Array<{ sessionId: string }>;
+        };
+        assert.equal(trashAfterOne.total, 1);
+        assert.equal(trashAfterOne.selectableTotal, 1);
+        assert.equal(trashAfterOne.selectablePiTotal, 1);
+        assert.equal(trashAfterOne.selectableLoomTotal, 0);
+        assert.deepEqual(
+          trashAfterOne.rows.map((row) => row.sessionId),
+          [piSessionId],
+        );
+        assert.deepEqual(await sumOverview(), baseline);
+
+        // Permanently purge all remaining sessions in the recycle bin.
+        const purgeAll = await fetch(`${base}/api/home/sessions/purge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '' }),
+        });
+        assert.equal(purgeAll.status, 200);
+        assert.deepEqual(await purgeAll.json(), {
+          ok: true,
+          purged: [`session:${piSessionId}`],
+          blocked: [],
+        });
+        // Disk Pi file remains untouched, recycle bin is empty, and overview costs are preserved forever.
+        assert.equal(await readFile(piFile, 'utf8'), `${piContent}\n`);
+        const trashAfterAll = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as { total: number; rows: unknown[] };
+        assert.equal(trashAfterAll.total, 0);
+        assert.equal(trashAfterAll.rows.length, 0);
+        assert.deepEqual(await sumOverview(), baseline);
       },
       { piRoots: [piRoot] },
     );
