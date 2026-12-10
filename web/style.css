@@ -97,8 +97,22 @@ header span {
   gap: 12px;
   margin-top: 20px;
 }
+.session-toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
 .session-toolbar #session-count {
   margin: 0;
+}
+.session-toolbar #delete-sessions,
+.session-view-tabs button {
+  min-height: 36px;
+  padding: 6px 12px;
+}
+.session-selection-hint {
+  font-size: 12px;
 }
 .session-search {
   display: flex;
@@ -182,6 +196,29 @@ header span {
 .session-table tr:last-child td {
   border-bottom: 0;
 }
+.session-table th.session-select-col,
+.session-table td.session-select-col {
+  width: 44px;
+  padding: 12px 8px 12px 16px;
+  text-align: center;
+}
+.session-select-col input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.session-select-col input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.session-select-col input[type="checkbox"].is-select-all-matching {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
 .session-row:hover {
   background: #edf2ee;
 }
@@ -193,6 +230,16 @@ header span {
 .session-link:hover {
   color: var(--accent);
   text-decoration: underline;
+}
+.session-link.is-deleted {
+  color: var(--ink);
+  font-weight: 600;
+  cursor: default;
+  user-select: none;
+}
+.session-link.is-deleted:hover {
+  color: var(--ink);
+  text-decoration: none;
 }
 .session-coverage {
   margin-left: 4px;

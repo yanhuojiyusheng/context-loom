@@ -37,6 +37,10 @@ interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: PiSource;
+  loomDeleted?: boolean;
+  trashKind?: 'loom' | 'pi';
+  deletedAt?: string;
+  expiresAt?: string;
 }
 let homeRows: HomeSessionRow[] | undefined;
 let homePageReady = false;
@@ -415,7 +419,14 @@ function cancelDetailRequest() {
 let listKey = '';
 const sessionsPerPage = 20;
 let sessionPage = 0;
+type HomeView = 'active' | 'trash';
+let homeView: HomeView = 'active';
+let homeRenderedView: HomeView = 'active';
 let homeSessionTotal = 0;
+let homeTrashTotal = 0;
+let homeSelectableTotal = 0;
+let homeSelectablePiTotal: number | null = null;
+let homeSelectableLoomTotal: number | null = null;
 let homeHiddenSources: PiSource[] = [];
 let listSequence = 0;
 type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
@@ -433,8 +444,356 @@ let homeRenderedQuery = '';
 let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
+const homeViewActiveButton = el('home-view-active') as HTMLButtonElement;
+const homeViewTrashButton = el('home-view-trash') as HTMLButtonElement;
 const sessionSearchInput = el('session-search') as HTMLInputElement;
 const sessionSearchClear = el('session-search-clear') as HTMLButtonElement;
+const selectAllSessions = el('select-all-sessions') as HTMLInputElement;
+const deleteSessionsButton = el('delete-sessions') as HTMLButtonElement;
+const sessionSelectionHint = el('session-selection-hint');
+function syncHomeViewControls() {
+  homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
+  homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
+  homeViewTrashButton.textContent = homeTrashTotal > 0 ? `回收站 (${homeTrashTotal})` : '回收站';
+}
+function setHomeView(next: HomeView) {
+  if (homeView === next) return;
+  homeView = next;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  sessionPage = 0;
+  syncHomeViewControls();
+  syncHomeSelectionControls();
+  void refresh();
+}
+homeViewActiveButton.addEventListener('click', () => {
+  setHomeView('active');
+});
+homeViewTrashButton.addEventListener('click', () => {
+  setHomeView('trash');
+});
+interface HomeSelectionEntry {
+  key: string;
+  sessionId: string;
+  sourceId: string | null;
+  hasPiHistory: boolean;
+}
+const selectedHomeSessions = new Map<string, HomeSelectionEntry>();
+const pendingHomeDeletes = new Map<string, { trashKind: 'loom' | 'pi'; expiresAt: string }>();
+const pendingDeleteAllQueries = new Map<string, string>();
+let selectAllMatching = false;
+let homeDeleteQueue: Promise<void> = Promise.resolve();
+let homeSelectableEntries: HomeSelectionEntry[] = [];
+let homeRowCheckboxes = new Map<string, HTMLInputElement>();
+let homeSessionActionPending = false;
+const trashRetentionDays = 7;
+function formatTrashBadge(data: HomeSessionRow): string {
+  const expiresMs = data.expiresAt ? Date.parse(data.expiresAt) : Number.NaN;
+  const daysLeft = Number.isFinite(expiresMs)
+    ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 86_400_000))
+    : trashRetentionDays;
+  const expiryText = daysLeft > 0 ? `剩余 ${daysLeft} 天` : '即将清理';
+  const action = data.trashKind === 'pi' ? '双击从 Pi 恢复' : '双击恢复';
+  return ` · ${expiryText}（${action}）`;
+}
+function applyPendingHomeDeletes(
+  rows: HomeSessionRow[],
+  total: number,
+  trashTotal: number,
+  selectableTotal: number,
+  selectablePiTotal: number | null,
+  selectableLoomTotal: number | null,
+  query: string,
+  view: HomeView,
+): {
+  rows: HomeSessionRow[];
+  total: number;
+  trashTotal: number;
+  selectableTotal: number;
+  selectablePiTotal: number | null;
+  selectableLoomTotal: number | null;
+} {
+  if (view === 'trash') {
+    return {
+      rows,
+      total,
+      trashTotal,
+      selectableTotal: 0,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 0,
+    };
+  }
+  const matchingAllExpires = pendingDeleteAllQueries.get(query);
+  if (!pendingHomeDeletes.size && !matchingAllExpires) {
+    return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
+  }
+  if (matchingAllExpires) {
+    return {
+      rows: [],
+      total: 0,
+      trashTotal: trashTotal + selectableTotal,
+      selectableTotal: 0,
+      selectablePiTotal: selectablePiTotal === null ? null : 0,
+      selectableLoomTotal: selectableLoomTotal === null ? null : 0,
+    };
+  }
+  const nextRows: HomeSessionRow[] = [];
+  let trashedNow = 0;
+  let trashedPiNow = 0;
+  let trashedLoomNow = 0;
+  for (const row of rows) {
+    if (row.loomDeleted) continue;
+    const pending = pendingHomeDeletes.get(row.key);
+    if (pending) {
+      trashedNow++;
+      if (pending.trashKind === 'pi') trashedPiNow++;
+      else trashedLoomNow++;
+      continue;
+    }
+    nextRows.push(row);
+  }
+  return {
+    rows: nextRows,
+    total: Math.max(0, total - trashedNow),
+    trashTotal: trashTotal + trashedNow,
+    selectableTotal: Math.max(0, selectableTotal - trashedNow),
+    selectablePiTotal:
+      selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - trashedPiNow),
+    selectableLoomTotal:
+      selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - trashedLoomNow),
+  };
+}
+function syncHomeSelectionControls() {
+  const selectableKeys = new Set(homeSelectableEntries.map((item) => item.key));
+  for (const key of [...selectedHomeSessions.keys()]) {
+    if (!selectableKeys.has(key)) selectedHomeSessions.delete(key);
+  }
+  const pageTotal = homeSelectableEntries.length;
+  const allTotal = Math.max(homeSelectableTotal, pageTotal);
+  const hasMorePages = allTotal > pageTotal;
+  if (selectAllMatching && allTotal === 0) selectAllMatching = false;
+  if (selectAllMatching) {
+    for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+  }
+  const pageSelected = selectedHomeSessions.size;
+  const pageAllSelected = pageTotal > 0 && pageSelected === pageTotal;
+  const effectiveSelected = selectAllMatching ? allTotal : pageSelected;
+  selectAllSessions.disabled = allTotal === 0 || homeSessionActionPending;
+  selectAllSessions.checked = selectAllMatching || pageAllSelected;
+  selectAllSessions.indeterminate =
+    !selectAllMatching && pageSelected > 0 && pageSelected < pageTotal;
+  if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
+  else removeClass(selectAllSessions, 'is-select-all-matching');
+  const scopeLabel = sessionQuery ? '全部匹配' : '全部';
+  const selectAllLabel = selectAllMatching
+    ? `已选择${scopeLabel} (${allTotal})，再次点击取消全选`
+    : pageTotal === 0 && allTotal > 0
+      ? `本页无可选项，点击选择${scopeLabel} (${allTotal})`
+      : pageAllSelected && hasMorePages
+        ? `已选当前页 (${pageTotal})，再次点击选择${scopeLabel} (${allTotal})`
+        : pageAllSelected
+          ? `已选当前页 (${pageTotal})，再次点击取消全选`
+          : '选择当前页所有项';
+  selectAllSessions.title = selectAllLabel;
+  selectAllSessions.setAttribute('aria-label', selectAllLabel);
+  if (selectAllMatching) {
+    sessionSelectionHint.hidden = false;
+    sessionSelectionHint.textContent = `已选择${scopeLabel} (${allTotal})，再次点击多选框取消`;
+  } else if (pageAllSelected && hasMorePages) {
+    sessionSelectionHint.hidden = false;
+    sessionSelectionHint.textContent = `已选当前页 (${pageTotal})，再次点击多选框选择${scopeLabel} (${allTotal})`;
+  } else {
+    sessionSelectionHint.hidden = true;
+    sessionSelectionHint.textContent = '';
+  }
+  deleteSessionsButton.hidden = effectiveSelected === 0;
+  deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
+  deleteSessionsButton.textContent = selectAllMatching
+    ? `删除${scopeLabel} (${effectiveSelected})`
+    : effectiveSelected > 0
+      ? `删除所选 (${effectiveSelected})`
+      : '删除所选';
+  for (const [key, checkbox] of homeRowCheckboxes) {
+    checkbox.checked = selectedHomeSessions.has(key);
+    checkbox.disabled = homeSessionActionPending;
+  }
+}
+selectAllSessions.addEventListener('change', () => {
+  if (homeSessionActionPending) {
+    syncHomeSelectionControls();
+    return;
+  }
+  const pageTotal = homeSelectableEntries.length;
+  const allTotal = Math.max(homeSelectableTotal, pageTotal);
+  const pageAllSelected = pageTotal > 0 && selectedHomeSessions.size === pageTotal;
+  if (selectAllMatching) {
+    selectAllMatching = false;
+    selectedHomeSessions.clear();
+  } else if (pageTotal === 0 && allTotal > 0) {
+    selectAllMatching = true;
+  } else if (pageAllSelected && allTotal > pageTotal) {
+    selectAllMatching = true;
+    for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+  } else if (pageAllSelected) {
+    selectedHomeSessions.clear();
+  } else {
+    selectAllMatching = false;
+    for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
+  }
+  syncHomeSelectionControls();
+});
+function deleteSelectedHomeSessions() {
+  if (homeSessionActionPending) return;
+  const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
+  const isAllMatching = selectAllMatching && allTotal > 0;
+  const chosen = [...selectedHomeSessions.values()];
+  const count = isAllMatching ? allTotal : chosen.length;
+  if (!count) return;
+  const allBreakdown =
+    isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
+      ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
+      : null;
+  const firstPrompt = isAllMatching
+    ? (() => {
+        const heading = `确定将全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话移入回收站？`;
+        if (allBreakdown) {
+          const details: string[] = [];
+          if (allBreakdown.loomOnlyCount > 0)
+            details.push(
+              `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+            );
+          if (allBreakdown.piCount > 0)
+            details.push(
+              `- ${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+            );
+          return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
+        }
+        return `${heading}\n- Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。\n- 含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`;
+      })()
+    : (() => {
+        const piCount = chosen.filter((item) => item.hasPiHistory).length;
+        const loomOnlyCount = chosen.length - piCount;
+        const details: string[] = [];
+        if (loomOnlyCount > 0)
+          details.push(
+            `- ${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
+          );
+        if (piCount > 0)
+          details.push(
+            `- ${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+          );
+        return `确定将选中的 ${count} 个会话移入回收站？\n${details.join('\n')}`;
+      })();
+  if (!confirm(firstPrompt)) return;
+  const secondPrompt = allBreakdown
+    ? `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
+    : `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？`;
+  if (isAllMatching && !confirm(secondPrompt)) return;
+  const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
+  const activeQuery = sessionQuery;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  if (isAllMatching) {
+    pendingDeleteAllQueries.set(activeQuery, expiresAt);
+  } else {
+    for (const item of chosen) {
+      pendingHomeDeletes.set(item.key, {
+        trashKind: item.hasPiHistory ? 'pi' : 'loom',
+        expiresAt,
+      });
+    }
+  }
+  if (homeRows !== undefined) {
+    const effective = applyPendingHomeDeletes(
+      homeRows,
+      homeSessionTotal,
+      homeTrashTotal,
+      homeSelectableTotal,
+      homeSelectablePiTotal,
+      homeSelectableLoomTotal,
+      activeQuery,
+      homeView,
+    );
+    homeRows = effective.rows;
+    homeSessionTotal = effective.total;
+    homeTrashTotal = effective.trashTotal;
+    homeSelectableTotal = effective.selectableTotal;
+    homeSelectablePiTotal = effective.selectablePiTotal;
+    homeSelectableLoomTotal = effective.selectableLoomTotal;
+    renderList();
+  } else {
+    syncHomeViewControls();
+    syncHomeSelectionControls();
+  }
+  const payload = isAllMatching
+    ? { allMatching: true, query: activeQuery }
+    : {
+        sessions: chosen.map((item) => ({
+          key: item.key,
+          sessionId: item.sessionId,
+          sourceId: item.sourceId,
+        })),
+      };
+  const batchKeys = isAllMatching ? [] : chosen.map((item) => item.key);
+  const errorScope = 'action:delete-sessions';
+  homeDeleteQueue = homeDeleteQueue.then(async () => {
+    try {
+      const result = await api<{
+        ok: boolean;
+        deleted?: string[];
+        purged?: { sessionId: string; sourceId: string }[];
+        blocked?: string[];
+      }>('/api/home/sessions/delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (result.blocked?.length) {
+        showError(
+          new Error(`${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`),
+          errorScope,
+        );
+      } else {
+        clearOperationError(errorScope);
+      }
+    } catch (error) {
+      showError(error, errorScope, '删除会话');
+    } finally {
+      if (isAllMatching) pendingDeleteAllQueries.delete(activeQuery);
+      for (const key of batchKeys) pendingHomeDeletes.delete(key);
+      await refresh();
+      void refreshPi();
+    }
+  });
+}
+deleteSessionsButton.addEventListener('click', () => {
+  deleteSelectedHomeSessions();
+});
+async function restoreTrashedSession(target: {
+  key: string;
+  sessionId: string;
+  sourceId: string | null;
+}) {
+  if (homeSessionActionPending) return;
+  const errorScope = `action:restore-session:${target.key}`;
+  homeSessionActionPending = true;
+  syncHomeSelectionControls();
+  try {
+    await api<{ ok: boolean }>('/api/home/sessions/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(target),
+    });
+    clearOperationError(errorScope);
+    await refresh();
+    void refreshPi();
+  } catch (error) {
+    showError(error, errorScope, '恢复会话');
+  } finally {
+    homeSessionActionPending = false;
+    syncHomeSelectionControls();
+  }
+}
 function syncSessionSearchClear() {
   sessionSearchClear.hidden = !sessionSearchInput.value;
 }
@@ -447,6 +806,8 @@ function applySessionSearch(raw: string) {
   const next = raw.trim();
   if (next === sessionQuery) return;
   sessionQuery = next;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
   sessionPage = 0;
   void refresh();
 }
@@ -7455,12 +7816,22 @@ function renderSessionPagination() {
 }
 function renderHomeSummary() {
   renderOverview([], [], true);
-  el('session-count').textContent = sessionQuery
-    ? `找到 ${homeSessionTotal} 个匹配会话${homeRowsStale ? '（更新中）' : ''}`
-    : `${homeSessionTotal} 个会话${homeRowsStale ? '（更新中）' : ''}`;
+  syncHomeViewControls();
+  const staleSuffix = homeRowsStale ? '（更新中）' : '';
+  el('session-count').textContent =
+    homeView === 'trash'
+      ? sessionQuery
+        ? `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
+        : `回收站 ${homeSessionTotal} 个会话${staleSuffix}`
+      : sessionQuery
+        ? `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
+        : `${homeSessionTotal} 个会话${staleSuffix}`;
   const list = el('sessions');
   list.replaceChildren();
+  homeSelectableEntries = [];
+  homeRowCheckboxes = new Map();
   for (const data of homeRows ?? []) {
+    const isDeleted = data.loomDeleted === true || homeView === 'trash';
     const row = node('tr', undefined, 'session-row');
     const summary: Summary = {
       id: data.key,
@@ -7471,11 +7842,62 @@ function renderHomeSummary() {
       firstUser: data.firstUser,
       question: data.question ?? null,
     };
+    const displayTitle = sessionTitle([summary], data.sessionId, data.source);
+    const selectCell = node('td', undefined, 'session-select-col');
+    const checkbox = node('input');
+    checkbox.type = 'checkbox';
+    if (isDeleted) {
+      checkbox.disabled = true;
+      checkbox.setAttribute('aria-label', `${displayTitle}（回收站）`);
+    } else {
+      const entry: HomeSelectionEntry = {
+        key: data.key,
+        sessionId: data.sessionId,
+        sourceId: data.sourceId,
+        hasPiHistory: data.source?.status === 'available',
+      };
+      homeSelectableEntries.push(entry);
+      homeRowCheckboxes.set(data.key, checkbox);
+      checkbox.checked = selectAllMatching || selectedHomeSessions.has(data.key);
+      checkbox.disabled = homeSessionActionPending;
+      checkbox.setAttribute('aria-label', `选择会话 ${displayTitle}`);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedHomeSessions.set(data.key, entry);
+        else {
+          selectAllMatching = false;
+          selectedHomeSessions.delete(data.key);
+        }
+        syncHomeSelectionControls();
+      });
+    }
+    selectCell.append(checkbox);
     const title = node('td');
-    const link = node('a', sessionTitle([summary], data.sessionId, data.source), 'session-link');
-    link.href = `/?session=${encodeURIComponent(data.sessionId)}${data.sourceId ? `&source=${encodeURIComponent(data.sourceId)}` : ''}`;
-    link.title = data.sessionId;
-    title.append(link);
+    if (isDeleted) {
+      const isPiTrash = data.trashKind === 'pi';
+      row.title = isPiTrash
+        ? '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复'
+        : '该会话在回收站中（7 天后自动清理），双击可恢复';
+      const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
+      deletedTitle.title = data.sessionId;
+      title.append(deletedTitle, node('small', formatTrashBadge(data), 'session-coverage'));
+      row.addEventListener('dblclick', () => {
+        if (homeSessionActionPending) return;
+        const prompt = isPiTrash
+          ? '该会话已经被 Loom 删除（回收站中），是否要从 Pi 历史恢复？'
+          : '该会话在回收站中（7 天后自动清理），是否要恢复？';
+        if (!confirm(prompt)) return;
+        void restoreTrashedSession({
+          key: data.key,
+          sessionId: data.sessionId,
+          sourceId: data.sourceId,
+        });
+      });
+    } else {
+      const link = node('a', displayTitle, 'session-link');
+      link.href = `/?session=${encodeURIComponent(data.sessionId)}${data.sourceId ? `&source=${encodeURIComponent(data.sourceId)}` : ''}`;
+      link.title = data.sessionId;
+      title.append(link);
+    }
     markTemporaryPiSource(title, data.source);
     markNoHistorySession(title, data);
     if (data.source)
@@ -7513,23 +7935,28 @@ function renderHomeSummary() {
       time.dataset.updatedAt = data.updated;
       time.title = new Date(data.updated).toLocaleString();
     }
-    row.append(title, count, tokens, cost, node('td', data.model ?? '—'), time);
+    row.append(selectCell, title, count, tokens, cost, node('td', data.model ?? '—'), time);
     list.append(row);
   }
+  syncHomeSelectionControls();
   if (!homeRows?.length) {
     const row = node('tr');
     const cell = node(
       'td',
-      sessionQuery
-        ? homeRowsPending
-          ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
-          : '未找到匹配该标题的会话。'
-        : homeRowsPending
-          ? '正在准备会话列表，稍后会自动更新。'
-          : '暂无会话。',
+      homeView === 'trash'
+        ? sessionQuery
+          ? '回收站中未找到匹配该标题的会话。'
+          : '回收站为空。'
+        : sessionQuery
+          ? homeRowsPending
+            ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
+            : '未找到匹配该标题的会话。'
+          : homeRowsPending
+            ? '正在准备会话列表，稍后会自动更新。'
+            : '暂无会话。',
       'empty',
     );
-    cell.setAttribute('colspan', '6');
+    cell.setAttribute('colspan', '7');
     row.append(cell);
     list.append(row);
   }
@@ -7640,11 +8067,35 @@ function renderList() {
     el('session-count').textContent = `${homeSessionTotal} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
+    homeSelectableEntries = [];
+    homeRowCheckboxes = new Map();
     const visible = rows;
     for (const rowData of visible) {
       const { id, items, source } = rowData;
+      const rowKey = source && isolated.includes(source) ? `source:${source.id}` : `session:${id}`;
       const row = node('tr', undefined, 'session-row');
-      const link = node('a', sessionTitle(items, id, source), 'session-link');
+      const displayTitle = sessionTitle(items, id, source);
+      const selectCell = node('td', undefined, 'session-select-col');
+      const checkbox = node('input');
+      checkbox.type = 'checkbox';
+      const entry: HomeSelectionEntry = {
+        key: rowKey,
+        sessionId: id,
+        sourceId: source?.id ?? null,
+        hasPiHistory: source?.status === 'available',
+      };
+      homeSelectableEntries.push(entry);
+      homeRowCheckboxes.set(rowKey, checkbox);
+      checkbox.checked = selectedHomeSessions.has(rowKey);
+      checkbox.disabled = homeSessionActionPending;
+      checkbox.setAttribute('aria-label', `选择会话 ${displayTitle}`);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedHomeSessions.set(rowKey, entry);
+        else selectedHomeSessions.delete(rowKey);
+        syncHomeSelectionControls();
+      });
+      selectCell.append(checkbox);
+      const link = node('a', displayTitle, 'session-link');
       link.href = `/?session=${encodeURIComponent(id)}${source ? `&source=${encodeURIComponent(source.id)}` : ''}`;
       link.title = id;
       const title = node('td');
@@ -7738,6 +8189,7 @@ function renderList() {
         if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString();
       }
       row.append(
+        selectCell,
         title,
         requestCell,
         tokenCell,
@@ -7747,6 +8199,7 @@ function renderList() {
       );
       list.append(row);
     }
+    syncHomeSelectionControls();
     refreshSessionTimes();
     if (!rows.length) {
       const row = node('tr');
@@ -7755,7 +8208,7 @@ function renderList() {
         '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。',
         'empty',
       );
-      cell.setAttribute('colspan', '6');
+      cell.setAttribute('colspan', '7');
       row.append(cell);
       list.append(row);
     }
@@ -7846,9 +8299,15 @@ async function refresh() {
     if (sessionId === null) {
       if (!homePageReady) renderList();
       const requestQuery = sessionQuery;
+      const requestView = homeView;
       const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
+      const viewParam = requestView === 'trash' ? '&view=trash' : '';
       const page = await api<{
         total: number;
+        trashTotal?: number;
+        selectableTotal?: number;
+        selectablePiTotal?: number;
+        selectableLoomTotal?: number;
         sources: PiSource[];
         records: Summary[];
         hidden: PiSource[];
@@ -7858,39 +8317,90 @@ async function refresh() {
         stale?: boolean;
         pending?: number;
       }>(
-        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}`,
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}`,
       );
       if (seq !== listSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
         clearOperationError('list');
         homePageReady = true;
+        const rawTrashTotal =
+          typeof page.trashTotal === 'number'
+            ? page.trashTotal
+            : requestView === 'trash'
+              ? page.total
+              : 0;
+        const rawSelectable =
+          requestView === 'trash'
+            ? 0
+            : typeof page.selectableTotal === 'number'
+              ? page.selectableTotal
+              : Math.max(0, page.total - page.rows.filter((row) => row.loomDeleted).length);
+        const rawSelectablePi =
+          requestView === 'trash'
+            ? 0
+            : typeof page.selectablePiTotal === 'number'
+              ? page.selectablePiTotal
+              : null;
+        const rawSelectableLoom =
+          requestView === 'trash'
+            ? 0
+            : typeof page.selectableLoomTotal === 'number'
+              ? page.selectableLoomTotal
+              : rawSelectablePi !== null
+                ? Math.max(0, rawSelectable - rawSelectablePi)
+                : null;
+        const effective = applyPendingHomeDeletes(
+          page.rows,
+          page.total,
+          rawTrashTotal,
+          rawSelectable,
+          rawSelectablePi,
+          rawSelectableLoom,
+          requestQuery,
+          requestView,
+        );
         const changed =
           JSON.stringify([
             homeRows,
             homeSessionTotal,
+            homeTrashTotal,
+            homeSelectableTotal,
+            homeSelectablePiTotal,
+            homeSelectableLoomTotal,
             homeRowsStale,
             homeRowsPending,
             homeHiddenSources,
             homeRenderedQuery,
+            homeRenderedView,
           ]) !==
           JSON.stringify([
-            page.rows,
-            page.total,
+            effective.rows,
+            effective.total,
+            effective.trashTotal,
+            effective.selectableTotal,
+            effective.selectablePiTotal,
+            effective.selectableLoomTotal,
             page.stale,
             page.pending,
             page.hidden ?? [],
             requestQuery,
+            requestView,
           ]);
-        homeRows = page.rows;
-        homeSessionTotal = page.total;
+        homeRows = effective.rows;
+        homeSessionTotal = effective.total;
+        homeTrashTotal = effective.trashTotal;
+        homeSelectableTotal = effective.selectableTotal;
+        homeSelectablePiTotal = effective.selectablePiTotal;
+        homeSelectableLoomTotal = effective.selectableLoomTotal;
         homeRowsStale = page.stale ?? false;
         homeRowsPending = page.pending ?? 0;
         homeHiddenSources = page.hidden ?? [];
         homeRenderedQuery = requestQuery;
-        piSources = page.rows.flatMap((row) => (row.source ? [row.source] : []));
+        homeRenderedView = requestView;
+        piSources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
         piSourcesAvailable = true;
-        if (sessionPage > Math.max(0, Math.ceil(page.total / sessionsPerPage) - 1)) {
-          sessionPage = Math.max(0, Math.ceil(page.total / sessionsPerPage) - 1);
+        if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {
+          sessionPage = Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1);
           void refresh();
           return;
         }

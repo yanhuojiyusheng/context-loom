@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   isMainThread,
@@ -787,6 +787,43 @@ export class PiSync {
     });
     return this.running;
   }
+  forgetSource(sourceId: string, path: string): void {
+    this.committed.delete(sourceId);
+    this.verifiedFiles.delete(path);
+  }
+
+  async verifyRestorableSource(
+    resolvedRoot: string,
+    filePath: string,
+  ): Promise<{ configuredRoot: string; identity: string } | undefined> {
+    let configuredRoot: string | undefined;
+    for (const candidate of this.options.roots) {
+      const actual = await realpath(candidate).catch(() => undefined);
+      if (actual === resolvedRoot) {
+        configuredRoot = candidate;
+        break;
+      }
+    }
+    if (!configuredRoot) return undefined;
+    try {
+      const info = await lstat(filePath);
+      if (!info.isFile()) return undefined;
+      const actualPath = await realpath(filePath);
+      const inside = relative(resolvedRoot, actualPath);
+      if (
+        !inside ||
+        isAbsolute(inside) ||
+        inside === '..' ||
+        inside.startsWith(`..${sep}`) ||
+        inside.startsWith('../')
+      )
+        return undefined;
+      return { configuredRoot, identity: identity(info) };
+    } catch {
+      return undefined;
+    }
+  }
+
   async verifyMissingSource(
     source: CleanupVerification['source'],
   ): Promise<PiCleanupDiscovery | undefined> {

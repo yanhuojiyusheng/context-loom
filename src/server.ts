@@ -22,6 +22,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import type { HomeSessionView } from './home-index.ts';
 import { type EncodeOptions, encodeJson, encodeJsonParts } from './json-encode.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import { compactPiCurrentRequest, piCurrentPathValue } from './pi-current-compact.ts';
@@ -1508,6 +1509,181 @@ export function createLoomServer({
           return;
         }
       }
+      if (path === '/api/home/sessions/delete' && req.method === 'POST') {
+        const rawBody = await readRequestBody(req, res, 64 * 1024, 'Request too large');
+        if (!rawBody) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          json(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const body = object(parsed);
+        const allMatching = body.allMatching === true;
+        let deleteInput:
+          | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+          | { allMatching: true; query?: string };
+        let touchesPi = false;
+        if (allMatching) {
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          if (query.length > 200) {
+            json(res, 400, { error: 'Invalid query' });
+            return;
+          }
+          deleteInput = { allMatching: true, query };
+          touchesPi = true;
+        } else {
+          const rawList = body.sessions;
+          if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 100) {
+            json(res, 400, { error: 'Invalid sessions list' });
+            return;
+          }
+          const targets: Array<{ sessionId: string; sourceId?: string | null; key?: string }> = [];
+          for (const item of rawList) {
+            const entry = object(item);
+            if (typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) {
+              json(res, 400, { error: 'Invalid session entry' });
+              return;
+            }
+            targets.push({
+              sessionId: entry.sessionId,
+              ...(typeof entry.sourceId === 'string'
+                ? { sourceId: entry.sourceId }
+                : entry.sourceId === null
+                  ? { sourceId: null }
+                  : {}),
+              ...(typeof entry.key === 'string' ? { key: entry.key } : {}),
+            });
+          }
+          deleteInput = targets;
+          touchesPi = targets.some(
+            (item) => typeof item.sourceId === 'string' && item.sourceId.length > 0,
+          );
+        }
+        if (touchesPi && piMutation) {
+          json(res, 409, { error: 'Session operation in progress' });
+          return;
+        }
+        if (shuttingDown) {
+          json(res, 503, { error: 'Context Loom is stopping', retry: true });
+          return;
+        }
+        if (touchesPi) piMutation = true;
+        try {
+          if (touchesPi) {
+            await sync.stop();
+            if (shuttingDown) {
+              json(res, 503, { error: 'Context Loom is stopping', retry: true });
+              return;
+            }
+          }
+          const result = await storage.deleteHomeSessions(deleteInput);
+          for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
+          if (!result.deleted.length && !result.purged.length && result.blocked.length) {
+            json(res, 409, {
+              error: '所选会话存在正在进行的请求，暂未删除。',
+              ...result,
+            });
+            return;
+          }
+          json(res, 200, { ok: true, ...result });
+        } finally {
+          if (touchesPi) {
+            piMutation = false;
+            if (syncStarted) sync.start(false);
+          }
+        }
+        return;
+      }
+      if (path === '/api/home/sessions/restore' && req.method === 'POST') {
+        const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+        if (!rawBody) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          json(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const body = object(parsed);
+        const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : undefined;
+        const sessionId =
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : undefined;
+        const sourceId =
+          typeof body.sourceId === 'string' && body.sourceId.trim()
+            ? body.sourceId.trim()
+            : undefined;
+        if (!key && !sourceId && !sessionId) {
+          json(res, 400, { error: 'Invalid restore target' });
+          return;
+        }
+        if (shuttingDown) {
+          json(res, 503, { error: 'Context Loom is stopping', retry: true });
+          return;
+        }
+        const trashed = await storage.getTrashedSession({
+          ...(key ? { key } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...(sourceId ? { sourceId } : {}),
+        });
+        if (!trashed) {
+          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          return;
+        }
+        if (trashed.kind === 'loom') {
+          const restored = await storage.restoreTrashedSession(trashed.key);
+          if (!restored) {
+            json(res, 404, { error: '未找到回收站中的会话记录。' });
+            return;
+          }
+          json(res, 200, { ok: true, kind: 'loom', sessionId: trashed.sessionId });
+          return;
+        }
+        if (piMutation) {
+          json(res, 409, { error: 'Session operation in progress' });
+          return;
+        }
+        piMutation = true;
+        try {
+          if (!trashed.root || !trashed.path || !trashed.sourceId) {
+            json(res, 409, { error: 'Pi 历史来源信息不完整，无法恢复。' });
+            return;
+          }
+          const verified = await sync.verifyRestorableSource(trashed.root, trashed.path);
+          if (!verified) {
+            json(res, 409, {
+              error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+            });
+            return;
+          }
+          await sync.stop();
+          if (shuttingDown) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return;
+          }
+          const restored = await storage.restoreTrashedSession(trashed.key, verified.identity);
+          if (!restored) {
+            json(res, 404, { error: '未找到回收站中的会话记录。' });
+            return;
+          }
+          sync.forgetSource(trashed.sourceId, trashed.path);
+          await sync.scan('all', { root: verified.configuredRoot, path: trashed.path });
+          await storage.refreshHomeSessions([trashed.sessionId]);
+          json(res, 200, {
+            ok: true,
+            kind: 'pi',
+            sessionId: trashed.sessionId,
+            sourceId: trashed.sourceId,
+          });
+        } finally {
+          piMutation = false;
+          if (syncStarted) sync.start(false);
+        }
+        return;
+      }
       if (path === '/api/home/sessions' && req.method === 'GET') {
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
         const page = Number(params.get('page') ?? '0');
@@ -1536,8 +1712,13 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid query' });
           return;
         }
+        const view = (params.get('view') ?? 'active') as HomeSessionView;
+        if (view !== 'active' && view !== 'trash') {
+          json(res, 400, { error: 'Invalid view' });
+          return;
+        }
         if (params.get('format') === 'summary') {
-          const result = await storage.homeSummaryPage(page, limit, sort, direction, query);
+          const result = await storage.homeSummaryPage(page, limit, sort, direction, query, view);
           warmHomeCache();
           await sendJson(res, 200, {
             ...result,
@@ -2600,14 +2781,34 @@ export function createLoomServer({
   });
   server.headersTimeout = 60_000;
   server.maxConnections = 256;
+  let trashCleanupPending: Promise<void> | undefined;
+  const runTrashCleanup = () => {
+    if (shuttingDown || trashCleanupPending) return;
+    trashCleanupPending = (async () => {
+      try {
+        while (!shuttingDown) {
+          const result = await storage.purgeExpiredTrash(new Date().toISOString(), 50);
+          if (!result.purged || !result.remaining) break;
+        }
+      } catch {
+        // Ignore transient cleanup failures; the next hourly sweep will retry.
+      }
+    })().finally(() => {
+      trashCleanupPending = undefined;
+    });
+  };
+  const trashCleanupTimer = setInterval(runTrashCleanup, 60 * 60 * 1000);
+  trashCleanupTimer.unref();
   server.once('listening', () => {
     void replayOffline();
+    runTrashCleanup();
   });
   let backgroundStopped: Promise<PromiseSettledResult<unknown>[]> | undefined;
   const stopBackground = () => {
     if (backgroundStopped) return backgroundStopped;
     syncStarted = false;
     clearInterval(offlineTimer);
+    clearInterval(trashCleanupTimer);
     shuttingDown = true;
     homeController.abort();
     if (homeCacheTimer) clearTimeout(homeCacheTimer);
@@ -2615,6 +2816,7 @@ export function createLoomServer({
     backgroundStopped = Promise.allSettled([
       offlineJournal.stop(),
       offlinePending,
+      trashCleanupPending,
       homeCachePending,
       costTotalsPending?.catch(() => {}),
       auditBackfill,

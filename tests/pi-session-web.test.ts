@@ -23,6 +23,8 @@ class Element {
   value = '';
   hidden = false;
   disabled = false;
+  checked = false;
+  indeterminate = false;
   dataset: Record<string, string> = {};
   children: Element[] = [];
   attributes: Record<string, string> = {};
@@ -246,7 +248,7 @@ async function page(
     cachedCount?: number;
   }[] = [];
   let poll: (() => void) | undefined;
-  let confirmation = true;
+  let confirmation: boolean | boolean[] = true;
   const prompts: string[] = [];
   const navigations: string[] = [];
   const windowListeners = new Map<string, () => void>();
@@ -324,6 +326,7 @@ async function page(
     },
     confirm: (message: string) => {
       prompts.push(message);
+      if (Array.isArray(confirmation)) return confirmation.shift() ?? false;
       return confirmation;
     },
     fetch: async (
@@ -559,8 +562,8 @@ async function page(
     documentListening: (name: string) => documentListeners.has(name),
     prompts,
     navigations,
-    setConfirmation: (next: boolean) => {
-      confirmation = next;
+    setConfirmation: (next: boolean | boolean[]) => {
+      confirmation = Array.isArray(next) ? [...next] : next;
     },
     setRecords: (next: unknown[]) => {
       records = next;
@@ -796,7 +799,7 @@ test('home overview updates preserve loaded session rows while the request list 
   pending.resolve(Response.json(overrides[homePath]));
   await tick();
   assert.match(app.el('sessions').text(), /Kept session/);
-  assert.equal(app.el('sessions').children[0]?.children[1]?.text(), '4');
+  assert.equal(app.el('sessions').children[0]?.children[2]?.text(), '4');
   overrides[homePath] = { ...summary, total: 0, rows: [] };
   await app.poll();
   assert.match(app.el('session-count').text(), /^0 个会话/);
@@ -906,7 +909,7 @@ test('session titles skip automatic continuation and compacted history in old re
   await opened.poll();
   assert.equal(opened.el('session-title').textContent, title);
   const home = await page('', [summary], undefined, []);
-  assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+  assert.equal(home.el('sessions').children[0]?.children[1]?.children[0]?.textContent, 'session');
   const named = await page(
     '?session=session',
     [{ ...summary, sessionName: '手动指定的会话名' }],
@@ -940,7 +943,7 @@ test('session titles recover from cached compression reminders', async () => {
     });
     assert.equal(opened.el('session-title').textContent, title);
     const home = await page('', [summary], undefined, []);
-    assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+    assert.equal(home.el('sessions').children[0]?.children[1]?.children[0]?.textContent, 'session');
   }
 });
 
@@ -961,7 +964,7 @@ test('cached subagent notices do not become session titles in the page or home l
   });
   assert.equal(opened.el('session-title').textContent, title);
   const home = await page('', [summary], undefined, []);
-  assert.equal(home.el('sessions').children[0]?.children[0]?.children[0]?.textContent, 'session');
+  assert.equal(home.el('sessions').children[0]?.children[1]?.children[0]?.textContent, 'session');
   const named = await page(
     '?session=session',
     [{ ...summary, sessionName: '手动指定的标题' }],
@@ -2755,7 +2758,7 @@ test('home recent model uses the latest known response model when Pi bodies and 
     undefined,
     [],
   );
-  assert.equal(view.el('sessions').children[0]?.children[4]?.text(), 'codex/gpt-6.1-sol');
+  assert.equal(view.el('sessions').children[0]?.children[5]?.text(), 'codex/gpt-6.1-sol');
 });
 
 test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
@@ -3394,7 +3397,7 @@ test('token totals switch to M and B at three million with three decimals', asyn
   const tokens = new Map(
     view
       .el('sessions')
-      .children.map((row) => [row.children[0]?.children[0]?.title, row.children[2]?.text()]),
+      .children.map((row) => [row.children[1]?.children[0]?.title, row.children[3]?.text()]),
   );
   assert.equal(tokens.get('small'), '2,999,999');
   assert.equal(tokens.get('million'), '3.000M');
@@ -6088,7 +6091,7 @@ test('home list shows elapsed update times and refreshes them while polling', as
     })),
   );
   await view.poll();
-  const times = () => view.el('sessions').children.map((row) => row.children[5]?.text());
+  const times = () => view.el('sessions').children.map((row) => row.children[6]?.text());
   assert.deepEqual(times(), [
     '0s',
     '59s',
@@ -6127,11 +6130,11 @@ test('home list orders all session sources by their newest update', async () => 
   await view.poll();
   const rows = view.el('sessions').children;
   assert.deepEqual(
-    rows.map((row) => row.children[0]?.children[0]?.title),
+    rows.map((row) => row.children[1]?.children[0]?.title),
     ['conflict', 'combined', 'history', 'proxy', 'old', 'unknown'],
   );
-  assert.equal(rows[1]?.children[5]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
-  assert.equal(rows[5]?.children[5]?.text(), '—');
+  assert.equal(rows[1]?.children[6]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
+  assert.equal(rows[5]?.children[6]?.text(), '—');
 });
 
 test('home list distinguishes interrupted records from usage coverage', async () => {
@@ -6202,7 +6205,7 @@ test('home list headers sort on the server and toggle direction', async () => {
     [{ ...piSource, id: 'history', sessionId: 'session-c', updatedAt: '2025-12-31T00:00:00Z' }],
   );
   await view.poll();
-  const rows = () => view.el('sessions').children.map((row) => row.children[0]?.children[0]?.title);
+  const rows = () => view.el('sessions').children.map((row) => row.children[1]?.children[0]?.title);
   assert.equal(view.el('sort-tokens').attributes['aria-sort'], 'none');
   view.el('sort-tokens').listeners.click?.();
   await tick();
@@ -7070,4 +7073,402 @@ test('home search filters session titles, resets pagination, preserves sort, and
     app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
     basePath,
   );
+});
+
+test('home checkboxes select all, delete selected sessions, and double-click restores deleted Pi sessions', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath = `${basePath}&view=trash`;
+  const loomOnlyRow = {
+    key: 'session:loom-only',
+    sessionId: 'loom-only',
+    sourceId: null,
+    conflict: false,
+    sessionName: '仅Loom会话',
+    firstUser: null,
+    question: null,
+    requests: 2,
+    interrupted: 0,
+    tokens: 50,
+    tokenCount: 2,
+    model: 'test',
+    updated: '2026-11-15T00:00:00Z',
+    cost: { amount: 0, covered: 0, count: 2 },
+  };
+  const piRow = {
+    key: 'session:with-pi',
+    sessionId: 'with-pi',
+    sourceId: 'src-pi',
+    conflict: false,
+    sessionName: '含Pi历史会话',
+    firstUser: null,
+    question: null,
+    requests: 4,
+    interrupted: 0,
+    tokens: 200,
+    tokenCount: 4,
+    model: 'test',
+    updated: '2026-11-15T00:01:00Z',
+    cost: { amount: 0.01, covered: 4, count: 4 },
+    source: { ...piSource, id: 'src-pi', sessionId: 'with-pi', status: 'available' },
+  };
+  const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const deletedPiRow = { ...piRow, loomDeleted: true, trashKind: 'pi' as const, expiresAt };
+  const deletedLoomRow = {
+    ...loomOnlyRow,
+    loomDeleted: true,
+    trashKind: 'loom' as const,
+    expiresAt,
+  };
+  let state: 'initial' | 'deleted' | 'restored' = 'initial';
+  const deleteGate = Promise.withResolvers<void>();
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => {
+      if (state === 'initial') {
+        return {
+          format: 'summary',
+          total: 40,
+          trashTotal: 0,
+          selectableTotal: 40,
+          selectablePiTotal: 12,
+          selectableLoomTotal: 28,
+          stale: false,
+          pending: 0,
+          hidden: [],
+          rows: [piRow, loomOnlyRow],
+        };
+      }
+      if (state === 'deleted') {
+        return {
+          format: 'summary',
+          total: 0,
+          trashTotal: 40,
+          selectableTotal: 0,
+          selectablePiTotal: 0,
+          selectableLoomTotal: 0,
+          stale: false,
+          pending: 0,
+          hidden: [],
+          rows: [],
+        };
+      }
+      return {
+        format: 'summary',
+        total: 1,
+        trashTotal: 39,
+        selectableTotal: 1,
+        selectablePiTotal: 1,
+        selectableLoomTotal: 0,
+        stale: false,
+        pending: 0,
+        hidden: [],
+        rows: [piRow],
+      };
+    },
+    [trashPath]: () => {
+      if (state === 'deleted') {
+        return {
+          format: 'summary',
+          total: 40,
+          trashTotal: 40,
+          selectableTotal: 0,
+          selectablePiTotal: 0,
+          selectableLoomTotal: 0,
+          stale: false,
+          pending: 0,
+          hidden: [],
+          rows: [deletedPiRow, deletedLoomRow],
+        };
+      }
+      return {
+        format: 'summary',
+        total: 39,
+        trashTotal: 39,
+        selectableTotal: 0,
+        selectablePiTotal: 0,
+        selectableLoomTotal: 0,
+        stale: false,
+        pending: 0,
+        hidden: [],
+        rows: [deletedLoomRow],
+      };
+    },
+    '/api/home/sessions/delete': async () => {
+      await deleteGate.promise;
+      state = 'deleted';
+      return {
+        ok: true,
+        deleted: ['loom-only'],
+        purged: [{ sessionId: 'with-pi', sourceId: 'src-pi' }],
+        blocked: [],
+      };
+    },
+    '/api/home/sessions/restore': () => {
+      state = 'restored';
+      return { ok: true, kind: 'pi', sessionId: 'with-pi', sourceId: 'src-pi' };
+    },
+  });
+
+  const selectAll = app.el('select-all-sessions');
+  const selectionHint = app.el('session-selection-hint');
+  const deleteBtn = app.el('delete-sessions');
+  const viewActiveBtn = app.el('home-view-active');
+  const viewTrashBtn = app.el('home-view-trash');
+  assert.equal(selectAll.checked, false);
+  assert.equal(selectionHint.hidden, true);
+  assert.equal(deleteBtn.hidden, true);
+  assert.equal(deleteBtn.disabled, true);
+  assert.equal(app.el('session-count').textContent, '40 个会话');
+  assert.equal(viewActiveBtn.attributes['aria-pressed'], 'true');
+  assert.equal(viewTrashBtn.attributes['aria-pressed'], 'false');
+  assert.equal(viewTrashBtn.textContent, '回收站');
+
+  // Select one row -> indeterminate select-all, delete button shows count 1.
+  const firstCheckbox = app.el('sessions').children[0]?.children[0]?.children[0];
+  assert(firstCheckbox);
+  firstCheckbox.checked = true;
+  firstCheckbox.listeners.change?.();
+  assert.equal(selectAll.checked, false);
+  assert.equal(selectAll.indeterminate, true);
+  assert.equal(selectionHint.hidden, true);
+  assert.equal(deleteBtn.hidden, false);
+  assert.equal(deleteBtn.textContent, '删除所选 (1)');
+
+  // 1st click on header multi-select checkbox -> selects current page all items (2).
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.equal(selectAll.checked, true);
+  assert.equal(selectAll.indeterminate, false);
+  assert.doesNotMatch(selectAll.className, /\bis-select-all-matching\b/);
+  assert.equal(selectionHint.hidden, false);
+  assert.match(selectionHint.textContent, /已选当前页 \(2\).*选择全部 \(40\)/);
+  assert.equal(deleteBtn.textContent, '删除所选 (2)');
+
+  // Cancelling current-page delete only prompts once (no 2nd confirm).
+  const promptsBeforeSingle = app.prompts.length;
+  app.setConfirmation([false]);
+  deleteBtn.listeners.click?.();
+  assert.equal(app.prompts.length, promptsBeforeSingle + 1);
+
+  // 2nd click on header multi-select checkbox -> expands to select all 40 matching sessions.
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(selectAll.checked, true);
+  assert.equal(selectAll.indeterminate, false);
+  assert.match(selectAll.className, /\bis-select-all-matching\b/);
+  assert.equal(selectionHint.hidden, false);
+  assert.match(selectionHint.textContent, /已选择全部 \(40\)/);
+  assert.equal(deleteBtn.textContent, '删除全部 (40)');
+
+  // 3rd click on header multi-select checkbox -> clears all selection.
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(selectAll.checked, false);
+  assert.doesNotMatch(selectAll.className, /\bis-select-all-matching\b/);
+  assert.equal(selectionHint.hidden, true);
+  assert.equal(deleteBtn.hidden, true);
+
+  // Click twice from empty -> current page (2) then all matching (40).
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '删除所选 (2)');
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '删除全部 (40)');
+
+  // Cancelling on the second confirmation aborts deletion (two prompts shown with Pi vs Loom counts).
+  const promptsBeforeAllCancel = app.prompts.length;
+  app.setConfirmation([true, false]);
+  deleteBtn.listeners.click?.();
+  await tick();
+  assert.equal(app.prompts.length, promptsBeforeAllCancel + 2);
+  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /含 Pi 历史 12 条，Loom 独占 28 条/);
+  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /28 个 Loom 独占会话/);
+  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /12 个含 Pi 历史的会话/);
+  assert.match(app.prompts[promptsBeforeAllCancel + 1] ?? '', /含 Pi 历史 12 条，Loom 独占 28 条/);
+  assert.equal(
+    app.calls.some((call) => call.path === '/api/home/sessions/delete'),
+    false,
+    'second confirmation cancel must abort delete',
+  );
+  assert.equal(deleteBtn.hidden, false);
+
+  // Confirming twice -> UI IMMEDIATELY hides deleted rows from normal view while POST runs in background.
+  app.setConfirmation([true, true]);
+  deleteBtn.listeners.click?.();
+  assert.equal(app.el('session-count').textContent, '0 个会话');
+  assert.equal(viewTrashBtn.textContent, '回收站 (40)');
+  assert.equal(deleteBtn.hidden, true);
+  assert.match(app.el('sessions').text(), /暂无会话/);
+
+  // A poll arriving before the background delete finishes must not bring deleted rows back.
+  await app.poll();
+  assert.match(app.el('sessions').text(), /暂无会话/);
+
+  // Complete the background delete and reconcile with server state.
+  deleteGate.resolve();
+  await tick();
+  await tick();
+  await tick();
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert(deleteCall);
+  assert.deepEqual(JSON.parse(deleteCall.body ?? '{}'), { allMatching: true, query: '' });
+  assert.equal(app.el('session-count').textContent, '0 个会话');
+  assert.equal(viewTrashBtn.textContent, '回收站 (40)');
+  assert.equal(selectAll.disabled, true);
+  assert.equal(deleteBtn.hidden, true);
+
+  // Switch filter to Recycle Bin -> shows trashed rows with normal row styling (no brown highlight).
+  viewTrashBtn.listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(viewActiveBtn.attributes['aria-pressed'], 'false');
+  assert.equal(viewTrashBtn.attributes['aria-pressed'], 'true');
+  assert.equal(app.el('session-count').textContent, '回收站 40 个会话');
+  const deletedRow = app.el('sessions').children[0];
+  assert(deletedRow);
+  assert.equal(deletedRow.className, 'session-row');
+  assert.equal(deletedRow.children[0]?.children[0]?.disabled, true);
+  const titleEl = deletedRow.children[1]?.children[0];
+  assert.equal(titleEl?.tagName, 'span', 'trashed row title is not a clickable link');
+  assert.equal(titleEl?.href, '');
+  assert.match(deletedRow.text(), /含Pi历史会话/);
+  assert.match(deletedRow.text(), /双击从 Pi 恢复/);
+  assert.match(deletedRow.text(), /200/);
+  assert.equal(selectAll.disabled, true);
+  assert.equal(deleteBtn.hidden, true);
+
+  // Double-clicking and choosing Cancel does not call restore.
+  app.setConfirmation(false);
+  deletedRow.listeners.dblclick?.();
+  await tick();
+  assert.equal(
+    app.calls.some((call) => call.path === '/api/home/sessions/restore'),
+    false,
+  );
+
+  // Double-clicking and choosing OK calls restore and removes row from Recycle Bin.
+  app.setConfirmation(true);
+  deletedRow.listeners.dblclick?.();
+  await tick();
+  await tick();
+  const restoreCall = app.calls.find((call) => call.path === '/api/home/sessions/restore');
+  assert(restoreCall);
+  assert.deepEqual(JSON.parse(restoreCall.body ?? '{}'), {
+    key: 'session:with-pi',
+    sessionId: 'with-pi',
+    sourceId: 'src-pi',
+  });
+  assert.equal(viewTrashBtn.textContent, '回收站 (39)');
+
+  // Switch back to normal Sessions view -> restored row is a clickable link again.
+  viewActiveBtn.listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-count').textContent, '1 个会话');
+  const restoredRow = app.el('sessions').children[0];
+  assert(restoredRow);
+  assert.equal(restoredRow.children[1]?.children[0]?.tagName, 'a');
+  const restoredCheckbox = restoredRow.children[0]?.children[0];
+  assert(restoredCheckbox);
+  assert.equal(restoredCheckbox.disabled, false);
+
+  // Deleting an individual / current-page selection requires only ONE confirmation (no 2nd confirm).
+  restoredCheckbox.checked = true;
+  restoredCheckbox.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '删除所选 (1)');
+  const promptsBeforeOneConfirm = app.prompts.length;
+  const deleteCallsBefore = app.calls.filter(
+    (call) => call.path === '/api/home/sessions/delete',
+  ).length;
+  app.setConfirmation([true, false]);
+  deleteBtn.listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(app.prompts.length, promptsBeforeOneConfirm + 1);
+  const deleteCallsAfter = app.calls.filter((call) => call.path === '/api/home/sessions/delete');
+  assert.equal(deleteCallsAfter.length, deleteCallsBefore + 1);
+  assert.deepEqual(JSON.parse(deleteCallsAfter.at(-1)?.body ?? '{}'), {
+    sessions: [{ key: 'session:with-pi', sessionId: 'with-pi', sourceId: 'src-pi' }],
+  });
+});
+
+test('header multi-select stays enabled when current page is all trashed but later pages have selectable sessions', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashedRow = {
+    key: 'session:trashed-1',
+    sessionId: 'trashed-1',
+    sourceId: null,
+    sessionName: '回收站会话',
+    firstUser: '回收站会话',
+    requests: 1,
+    incomplete: 0,
+    tokens: 100,
+    tokensKnown: 1,
+    cost: 0,
+    costKnown: 1,
+    costTotal: 1,
+    model: 'gpt-5',
+    updated: '2026-04-12T00:00:00Z',
+    source: null,
+    loomDeleted: true,
+    trashKind: 'loom' as const,
+    expiresAt: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+  };
+  let remaining = 15;
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: remaining,
+      trashTotal: 20,
+      selectableTotal: remaining,
+      selectablePiTotal: remaining > 0 ? 5 : 0,
+      selectableLoomTotal: remaining > 0 ? 10 : 0,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [trashedRow],
+    }),
+    '/api/home/sessions/delete': () => {
+      remaining = 0;
+      return { ok: true, deleted: [], purged: [], blocked: [] };
+    },
+  });
+
+  const selectAll = app.el('select-all-sessions');
+  const deleteBtn = app.el('delete-sessions');
+  const hint = app.el('session-selection-hint');
+  assert.equal(selectAll.disabled, false);
+  assert.equal(selectAll.checked, false);
+  assert.equal(app.el('session-count').textContent, '15 个会话');
+  assert.equal(app.el('home-view-trash').textContent, '回收站 (20)');
+  assert.match(selectAll.title, /本页无可选项.*选择全部 \(15\)/);
+
+  // Clicking header checkbox directly selects all 15 remaining sessions on later pages.
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.equal(selectAll.checked, true);
+  assert.match(selectAll.className, /\bis-select-all-matching\b/);
+  assert.equal(deleteBtn.hidden, false);
+  assert.equal(deleteBtn.textContent, '删除全部 (15)');
+  assert.equal(hint.hidden, false);
+
+  // Clicking again clears selection.
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(selectAll.checked, false);
+  assert.doesNotMatch(selectAll.className, /\bis-select-all-matching\b/);
+  assert.equal(deleteBtn.hidden, true);
+
+  // Select all again and confirm twice -> deletes all 15 and then disables header checkbox when 0 remain.
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  app.setConfirmation([true, true]);
+  deleteBtn.listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(selectAll.disabled, true);
+  assert.equal(selectAll.checked, false);
+  assert.equal(deleteBtn.hidden, true);
 });

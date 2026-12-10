@@ -22,7 +22,12 @@ import {
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
-import { HomeIndex, type HomeSessionRow } from './home-index.ts';
+import {
+  HomeIndex,
+  type HomeSessionRow,
+  type HomeSessionView,
+  trashRetentionMs,
+} from './home-index.ts';
 import {
   extractPiEntryProvider,
   projectedPiMessage,
@@ -1959,14 +1964,546 @@ export class Storage {
     this.home().requestTitles(sessions);
   }
 
+  refreshHomeSessions(sessions: string[]): void {
+    this.home().refreshSessions(sessions);
+  }
+
+  deleteHomeSessions(
+    input:
+      | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+      | { allMatching: true; query?: string },
+  ): {
+    deleted: string[];
+    purged: Array<{ sessionId: string; sourceId: string; path: string }>;
+    blocked: string[];
+  } {
+    this.home();
+    const targets = Array.isArray(input)
+      ? input
+      : this.home().matchingSelectableTargets(input.query ?? '');
+    const deleted: string[] = [];
+    const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
+    const blocked: string[] = [];
+    const touchedSessions = new Set<string>();
+    const now = Date.now();
+    const deletedAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + trashRetentionMs).toISOString();
+    const compactSource = (
+      source: Record<string, unknown> | undefined,
+      fallback: { id: string; sessionId: string; path: string; root: string },
+      conflict: boolean,
+    ) => ({
+      id: fallback.id,
+      sessionId: fallback.sessionId,
+      path: fallback.path,
+      root: fallback.root,
+      status: 'available',
+      ...(typeof source?.replies === 'number' ? { replies: source.replies } : {}),
+      ...(source?.temporary === true ? { temporary: true } : {}),
+      conflict,
+      hidden: false,
+    });
+    const recordDeletedRequests = (sessionId: string, preservePiHistory: boolean) => {
+      const filter = preservePiHistory
+        ? " AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'"
+        : '';
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?${filter}`,
+        )
+        .run(sessionId);
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO deleted_requests(id)
+          SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?${filter}
+          AND json_type(summary,'$.piRequestId')='text'`,
+        )
+        .run(sessionId);
+      if (!preservePiHistory) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+            SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+            WHERE records.session_id=? AND merged.type='text'`,
+          )
+          .run(sessionId);
+      }
+    };
+    const clearCostTotals = (sessionId: string, sourceId?: string) => {
+      this.db
+        .prepare(
+          `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+        )
+        .run(
+          sourceId ? `source:${sourceId}` : '',
+          sourceId ? `row:source:${sourceId}` : '',
+          `session:${sessionId}`,
+          'clones:global',
+          'clones:group',
+        );
+    };
+    const upsertTrash = this.db.prepare(
+      `INSERT INTO session_trash(key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET
+        kind=excluded.kind,session_id=excluded.session_id,source_id=excluded.source_id,
+        path=excluded.path,root=excluded.root,identity=excluded.identity,
+        summary=excluded.summary,deleted_at=excluded.deleted_at,expires_at=excluded.expires_at`,
+    );
+    const upsertDeletedCost = this.db.prepare(
+      `INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at)
+      VALUES(?,?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET
+        session_id=excluded.session_id,source_id=excluded.source_id,
+        summary=excluded.summary,deleted_at=excluded.deleted_at`,
+    );
+    let mutated = false;
+    const deletedBodies: RecordBodies[] = [];
+    const piBodyIds: number[] = [];
+    const removeRecords = this.db.prepare(
+      'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
+    );
+    const readPiBodies = this.db.prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?');
+    this.transaction(() => {
+      for (const target of targets) {
+        const sessionId = target.sessionId;
+        if (!sessionId) continue;
+        const requestedSourceId =
+          typeof target.sourceId === 'string' && target.sourceId ? target.sourceId : null;
+        const activeSources = this.db
+          .prepare(
+            "SELECT id, session_id, path, root, identity, status FROM pi_sources WHERE session_id=? AND status<>'cleaned'",
+          )
+          .all(sessionId);
+        const availableSources = activeSources.filter((row) => row.status === 'available');
+        const matchedAvailable = requestedSourceId
+          ? availableSources.find((row) => String(row.id) === requestedSourceId)
+          : availableSources.length === 1
+            ? availableSources[0]
+            : undefined;
+        const isConflictRow = Boolean(
+          matchedAvailable &&
+            activeSources.length > 1 &&
+            requestedSourceId !== null &&
+            target.key === `source:${requestedSourceId}`,
+        );
+        if (
+          !isConflictRow &&
+          this.db
+            .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
+            .get(sessionId)
+        ) {
+          blocked.push(sessionId);
+          continue;
+        }
+        if (matchedAvailable) {
+          const sourceId = String(matchedAvailable.id);
+          const key = isConflictRow ? `source:${sourceId}` : `session:${sessionId}`;
+          const existingRow = this.db
+            .prepare('SELECT summary FROM home_session_rows WHERE key=?')
+            .get(key);
+          const computedRows = existingRow ? undefined : this.buildHomeRows(sessionId, false);
+          const snapshot = existingRow
+            ? (JSON.parse(String(existingRow.summary)) as HomeSessionRow)
+            : (computedRows?.find((row) => row.key === key) ??
+              computedRows?.find((row) => row.sourceId === sourceId));
+          const fallback = {
+            id: sourceId,
+            sessionId,
+            path: String(matchedAvailable.path),
+            root: String(matchedAvailable.root),
+          };
+          const homeSnapshot: HomeSessionRow = snapshot
+            ? {
+                key,
+                sessionId,
+                sourceId,
+                conflict: Boolean(snapshot.conflict),
+                sessionName: snapshot.sessionName ?? null,
+                firstUser: snapshot.firstUser ?? null,
+                ...(snapshot.titleResolved ? { titleResolved: true } : {}),
+                ...(snapshot.piCapture ? { piCapture: snapshot.piCapture } : {}),
+                question: snapshot.question ?? null,
+                requests: snapshot.requests,
+                interrupted: snapshot.interrupted,
+                tokens: snapshot.tokens,
+                tokenCount: snapshot.tokenCount,
+                model: snapshot.model,
+                updated: snapshot.updated,
+                cost: snapshot.cost,
+                source: compactSource(snapshot.source, fallback, Boolean(snapshot.conflict)),
+                loomDeleted: true,
+                trashKind: 'pi',
+                deletedAt,
+                expiresAt,
+              }
+            : {
+                key,
+                sessionId,
+                sourceId,
+                conflict: isConflictRow,
+                sessionName: null,
+                firstUser: null,
+                question: null,
+                requests: 0,
+                interrupted: 0,
+                tokens: null,
+                tokenCount: 0,
+                model: null,
+                updated: null,
+                cost: { amount: 0, covered: 0, count: 0 },
+                source: compactSource(undefined, fallback, isConflictRow),
+                loomDeleted: true,
+                trashKind: 'pi',
+                deletedAt,
+                expiresAt,
+              };
+          const costSnapshot = this.snapshotSessionCostTotal(
+            key,
+            sessionId,
+            sourceId,
+            isConflictRow,
+          );
+          if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
+            upsertDeletedCost.run(
+              key,
+              sessionId,
+              sourceId,
+              JSON.stringify(costSnapshot),
+              deletedAt,
+            );
+          }
+          if (!isConflictRow) {
+            recordDeletedRequests(sessionId, true);
+            for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
+              deletedBodies.push(row);
+            this.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
+          }
+          for (const row of readPiBodies.all(sourceId)) {
+            if (row.body != null) piBodyIds.push(Number(row.body));
+          }
+          this.db.prepare('DELETE FROM pi_cost_views WHERE source_id=?').run(sourceId);
+          this.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
+          this.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
+          clearCostTotals(sessionId, sourceId);
+          this.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+          upsertTrash.run(
+            key,
+            'pi',
+            sessionId,
+            sourceId,
+            String(matchedAvailable.path),
+            String(matchedAvailable.root),
+            String(matchedAvailable.identity),
+            JSON.stringify(homeSnapshot),
+            deletedAt,
+            expiresAt,
+          );
+          purged.push({ sessionId, sourceId, path: String(matchedAvailable.path) });
+          touchedSessions.add(sessionId);
+          mutated = true;
+          continue;
+        }
+        // Loom-only session: move into the 7-day recycle bin so it can be restored before expiry.
+        const key = `session:${sessionId}`;
+        if (this.db.prepare('SELECT 1 FROM session_trash WHERE key=?').get(key)) continue;
+        const hasRecords = Boolean(
+          this.db.prepare('SELECT 1 FROM records WHERE session_id=? LIMIT 1').get(sessionId),
+        );
+        const missingSources = activeSources.filter((row) => row.status === 'missing');
+        if (!hasRecords && !missingSources.length) continue;
+        const existingRow = this.db
+          .prepare('SELECT summary FROM home_session_rows WHERE key=?')
+          .get(key);
+        const computedRows = existingRow ? undefined : this.buildHomeRows(sessionId, false);
+        const snapshot = existingRow
+          ? (JSON.parse(String(existingRow.summary)) as HomeSessionRow)
+          : computedRows?.find((row) => row.key === key);
+        const homeSnapshot: HomeSessionRow = snapshot
+          ? {
+              ...snapshot,
+              key,
+              sessionId,
+              loomDeleted: true,
+              trashKind: 'loom',
+              deletedAt,
+              expiresAt,
+            }
+          : {
+              key,
+              sessionId,
+              sourceId: null,
+              conflict: false,
+              sessionName: null,
+              firstUser: null,
+              question: null,
+              requests: 0,
+              interrupted: 0,
+              tokens: null,
+              tokenCount: 0,
+              model: null,
+              updated: null,
+              cost: { amount: 0, covered: 0, count: 0 },
+              loomDeleted: true,
+              trashKind: 'loom',
+              deletedAt,
+              expiresAt,
+            };
+        const missingSourceId = missingSources.length === 1 ? String(missingSources[0]?.id) : null;
+        const costSnapshot = this.snapshotSessionCostTotal(key, sessionId, missingSourceId, false);
+        if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
+          upsertDeletedCost.run(
+            key,
+            sessionId,
+            missingSourceId,
+            JSON.stringify(costSnapshot),
+            deletedAt,
+          );
+        }
+        clearCostTotals(sessionId);
+        upsertTrash.run(
+          key,
+          'loom',
+          sessionId,
+          null,
+          null,
+          null,
+          null,
+          JSON.stringify(homeSnapshot),
+          deletedAt,
+          expiresAt,
+        );
+        deleted.push(sessionId);
+        touchedSessions.add(sessionId);
+        mutated = true;
+      }
+      if (mutated) {
+        this.clearOverviewSnapshot(false);
+        if (deletedBodies.length) this.releaseRecordBodies(deletedBodies);
+        if (piBodyIds.length) this.content.release(piBodyIds);
+        this.home().refreshSessions([...touchedSessions]);
+      }
+    });
+    if (mutated) this.overviewRevision++;
+    return { deleted, purged, blocked };
+  }
+
+  getTrashedSession(lookup: { key?: string; sessionId?: string; sourceId?: string | null }):
+    | {
+        key: string;
+        kind: 'loom' | 'pi';
+        sessionId: string;
+        sourceId: string | null;
+        path: string | null;
+        root: string | null;
+        identity: string | null;
+        summary: HomeSessionRow;
+        deletedAt: string;
+        expiresAt: string;
+      }
+    | undefined {
+    const table = this.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+      .get();
+    if (!table) return undefined;
+    const row = lookup.key
+      ? this.db
+          .prepare(
+            'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE key=?',
+          )
+          .get(lookup.key)
+      : lookup.sourceId
+        ? this.db
+            .prepare(
+              'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=?',
+            )
+            .get(lookup.sourceId)
+        : lookup.sessionId
+          ? this.db
+              .prepare(
+                'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id=? LIMIT 1',
+              )
+              .get(lookup.sessionId)
+          : undefined;
+    if (!row) return undefined;
+    return {
+      key: String(row.key),
+      kind: row.kind === 'pi' ? 'pi' : 'loom',
+      sessionId: String(row.session_id),
+      sourceId: row.source_id === null ? null : String(row.source_id),
+      path: row.path === null ? null : String(row.path),
+      root: row.root === null ? null : String(row.root),
+      identity: row.identity === null ? null : String(row.identity),
+      summary: JSON.parse(String(row.summary)) as HomeSessionRow,
+      deletedAt: String(row.deleted_at),
+      expiresAt: String(row.expires_at),
+    };
+  }
+
+  restoreTrashedSession(key: string, currentIdentity?: string): boolean {
+    this.home();
+    const restored = this.transaction(() => {
+      const trashed = this.db
+        .prepare('SELECT kind, session_id, source_id, identity FROM session_trash WHERE key=?')
+        .get(key);
+      if (!trashed) return false;
+      const sessionId = String(trashed.session_id);
+      this.clearOverviewSnapshot(false);
+      this.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
+      this.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
+      if (trashed.kind === 'pi' && trashed.source_id !== null) {
+        const sourceId = String(trashed.source_id);
+        const sameIdentity = !currentIdentity || currentIdentity === String(trashed.identity);
+        if (sameIdentity) {
+          const updated = this.db
+            .prepare(
+              "UPDATE pi_sources SET status='available', active_generation=0 WHERE id=? AND status='cleaned'",
+            )
+            .run(sourceId);
+          if (Number(updated.changes) > 0) {
+            this.db
+              .prepare('INSERT OR IGNORE INTO pi_generations (source_id, generation) VALUES (?, 0)')
+              .run(sourceId);
+          }
+        } else {
+          this.db.prepare("DELETE FROM pi_sources WHERE id=? AND status='cleaned'").run(sourceId);
+        }
+      } else {
+        this.home().refreshSessions([sessionId]);
+      }
+      return true;
+    });
+    if (restored) this.overviewRevision++;
+    return restored;
+  }
+
+  purgeExpiredTrash(
+    nowIso = new Date().toISOString(),
+    limit = 50,
+  ): { purged: number; remaining: number } {
+    this.home();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+      throw new Error('Invalid trash purge limit');
+    const deletedBodies: RecordBodies[] = [];
+    const piBodyIds: number[] = [];
+    const touchedSessions = new Set<string>();
+    const removeRecords = this.db.prepare(
+      'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
+    );
+    const readPiBodies = this.db.prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?');
+    let purgedCount = 0;
+    const remaining = this.transaction(() => {
+      const expired = this.db
+        .prepare(
+          'SELECT key, kind, session_id FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
+        )
+        .all(nowIso, limit);
+      for (const item of expired) {
+        const key = String(item.key);
+        const sessionId = String(item.session_id);
+        if (item.kind === 'loom') {
+          if (
+            this.db
+              .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
+              .get(sessionId)
+          )
+            continue;
+          const hasArchivedCost = Boolean(
+            this.db.prepare('SELECT 1 FROM deleted_session_costs WHERE key=?').get(key),
+          );
+          if (!hasArchivedCost) {
+            const missingForCost = this.db
+              .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
+              .all(sessionId);
+            const missingSourceId =
+              missingForCost.length === 1 ? String(missingForCost[0]?.id) : null;
+            const costSnapshot = this.snapshotSessionCostTotal(
+              key,
+              sessionId,
+              missingSourceId,
+              false,
+            );
+            if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
+              this.db
+                .prepare(
+                  `INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at)
+                  VALUES(?,?,?,?,?)
+                  ON CONFLICT(key) DO UPDATE SET
+                    session_id=excluded.session_id,source_id=excluded.source_id,
+                    summary=excluded.summary,deleted_at=excluded.deleted_at`,
+                )
+                .run(key, sessionId, missingSourceId, JSON.stringify(costSnapshot), nowIso);
+            }
+          }
+          this.db
+            .prepare(
+              'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=?',
+            )
+            .run(sessionId);
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?
+              AND json_type(summary,'$.piRequestId')='text'`,
+            )
+            .run(sessionId);
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+              WHERE records.session_id=? AND merged.type='text'`,
+            )
+            .run(sessionId);
+          for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
+            deletedBodies.push(row);
+          const missingSources = this.db
+            .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status='missing'")
+            .all(sessionId);
+          for (const src of missingSources) {
+            const sourceId = String(src.id);
+            for (const row of readPiBodies.all(sourceId)) {
+              if (row.body != null) piBodyIds.push(Number(row.body));
+            }
+            this.db.prepare('DELETE FROM pi_cost_views WHERE source_id=?').run(sourceId);
+            this.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
+            this.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
+            this.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+          }
+          this.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
+          this.db
+            .prepare(
+              `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?) OR scope LIKE 'clone:source:%'`,
+            )
+            .run(`session:${sessionId}`, 'clones:global', 'clones:group');
+        }
+        this.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
+        touchedSessions.add(sessionId);
+        purgedCount++;
+      }
+      if (purgedCount > 0) {
+        this.clearOverviewSnapshot(false);
+        if (deletedBodies.length) this.releaseRecordBodies(deletedBodies);
+        if (piBodyIds.length) this.content.release(piBodyIds);
+        this.home().refreshSessions([...touchedSessions]);
+      }
+      return Number(
+        this.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)
+          ?.n ?? 0,
+      );
+    });
+    if (purgedCount > 0) this.overviewRevision++;
+    return { purged: purgedCount, remaining };
+  }
+
   homeSummaryPage(
     page: number,
     limit: number,
     sort: HomeSessionSort = 'updated',
     direction: HomeSortDirection = 'desc',
     query = '',
+    view: HomeSessionView = 'active',
   ) {
-    const result = this.home().page(page, limit, sort, direction, query);
+    const result = this.home().page(page, limit, sort, direction, query, view);
     if (!this.readOnly)
       this.requestHomeTitles(
         result.rows
@@ -2024,6 +2561,22 @@ export class Storage {
       const previousTitles = this.db
         .prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?')
         .all(session);
+      const deletedRows = this.db
+        .prepare(
+          'SELECT key,kind,summary,deleted_at,expires_at FROM session_trash WHERE session_id=?',
+        )
+        .all(session)
+        .map((row) => ({
+          key: String(row.key),
+          kind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
+          row: {
+            ...(JSON.parse(String(row.summary)) as HomeSessionRow),
+            loomDeleted: true,
+            trashKind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
+            deletedAt: String(row.deleted_at),
+            expiresAt: String(row.expires_at),
+          },
+        }));
       if (
         sources.length === 1 &&
         this.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
@@ -2113,12 +2666,32 @@ export class Storage {
           ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
         };
       };
-      if (sources.length <= 1)
-        return records.length || sources.length ? [make(records, sources[0], false)] : [];
-      return [
-        ...(records.length ? [make(records, undefined, false)] : []),
-        ...sources.map((source) => make([], source, true)),
-      ];
+      const activeRows =
+        sources.length <= 1
+          ? records.length || sources.length
+            ? [make(records, sources[0], false)]
+            : []
+          : [
+              ...(records.length ? [make(records, undefined, false)] : []),
+              ...sources.map((source) => make([], source, true)),
+            ];
+      if (!deletedRows.length) return activeRows;
+      const trashedByKey = new Map(deletedRows.map((item) => [item.key, item]));
+      const merged: HomeSessionRow[] = [];
+      const seenKeys = new Set<string>();
+      for (const row of activeRows) {
+        const trashed = trashedByKey.get(row.key);
+        if (trashed && trashed.kind === 'loom') {
+          merged.push(trashed.row);
+        } else {
+          merged.push(row);
+        }
+        seenKeys.add(row.key);
+      }
+      for (const item of deletedRows) {
+        if (!seenKeys.has(item.key)) merged.push(item.row);
+      }
+      return merged;
     };
     return this.deferCostWrites ? this.readTransaction(compute) : compute();
   }
@@ -3753,6 +4326,78 @@ export class Storage {
     }
   }
 
+  private summarizeCostRecords(records: readonly CostRecord[]): SessionCostTotal {
+    let amount = 0,
+      covered = 0;
+    for (const record of records) {
+      const cost = record.cost as { amount?: unknown } | null | undefined;
+      if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0) {
+        amount += cost.amount;
+        covered++;
+      }
+    }
+    return {
+      amount,
+      covered,
+      count: records.length,
+      ...sumUsage(records),
+      modelUsage: modelUsageByDay(records),
+    };
+  }
+
+  private snapshotSessionCostTotal(
+    key: string,
+    sessionId: string,
+    sourceId: string | null,
+    isConflictRow: boolean,
+  ): SessionCostTotal {
+    if (!isConflictRow) {
+      const sourceInfo = sourceId
+        ? (this.db
+            .prepare(
+              `SELECT s.id, s.active_generation AS generation, g.offset
+              FROM pi_sources s LEFT JOIN pi_generations g
+              ON g.source_id = s.id AND g.generation = s.active_generation
+              WHERE s.id = ?`,
+            )
+            .get(sourceId) as { id?: string; generation?: number; offset?: number } | undefined)
+        : undefined;
+      const fingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            sessionTotalsVersion,
+            sourceInfo?.id,
+            sourceInfo?.generation,
+            sourceInfo?.offset,
+            this.home().revision(sessionId),
+          ]),
+        )
+        .digest('hex');
+      const cached = this.db
+        .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
+        .get(key);
+      if (cached?.fingerprint === fingerprint) {
+        return JSON.parse(String(cached.summary)) as SessionCostTotal;
+      }
+    }
+    const actual = isConflictRow
+      ? []
+      : this.list([sessionId], true).map((record) => ({
+          ...record.summary,
+          branchId: record.branchId,
+          createdAt: record.createdAt,
+        }));
+    let history: Array<Record<string, unknown>> = [];
+    if (sourceId) {
+      try {
+        history = this.listPiCostRecords(sourceId);
+      } catch {
+        history = [];
+      }
+    }
+    return this.summarizeCostRecords(reconcileSessionRecords(history, actual));
+  }
+
   private *sessionCostTotalsSteps(preparedOnly = false): Generator<void, SessionCostTotal[], void> {
     const sources = this.sessionCostSources();
     type Captures = ReturnType<Storage['list']>;
@@ -3774,6 +4419,32 @@ export class Storage {
     const recordSessions = new Set<string>();
     // Captures without a session have no per-session index to resume from, and current databases
     // no longer produce them; keep the original materialization only for those legacy rows.
+    const deletedCostKeys = new Set<string>();
+    const deletedCostTotals: SessionCostTotal[] = [];
+    if (
+      this.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_session_costs'")
+        .get()
+    ) {
+      for (const row of this.db.prepare('SELECT key, summary FROM deleted_session_costs').all()) {
+        deletedCostKeys.add(String(row.key));
+        try {
+          deletedCostTotals.push(JSON.parse(String(row.summary)) as SessionCostTotal);
+        } catch {
+          /* Ignore malformed rows. */
+        }
+      }
+    }
+    const trashedLoomSessions = new Set<string>(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+        .get()
+        ? this.db
+            .prepare("SELECT session_id FROM session_trash WHERE kind='loom'")
+            .all()
+            .map((row) => String(row.session_id))
+        : [],
+    );
     const unscoped = this.db
       .prepare('SELECT 1 AS present FROM records WHERE session_id IS NULL LIMIT 1')
       .get();
@@ -3788,6 +4459,7 @@ export class Storage {
       }
       for (const [session, records] of grouped) {
         recordSessions.add(session);
+        if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
         const matching = sourcesBySession.get(session) ?? [];
         if (matching.length === 1 && matching[0]?.hidden) continue;
         scopes.push({
@@ -3807,6 +4479,7 @@ export class Storage {
       for (const row of rows) {
         const session = String(row.session);
         recordSessions.add(session);
+        if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
         const matching = sourcesBySession.get(session) ?? [];
         if (matching.length === 1 && matching[0]?.hidden) continue;
         scopes.push({
@@ -3819,6 +4492,7 @@ export class Storage {
     }
     for (const source of sources) {
       const session = String(source.sessionId);
+      if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
       if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
       if (sourcesBySession.get(session)?.length === 1 && recordSessions.has(session)) continue;
       scopes.push({
@@ -3841,24 +4515,8 @@ export class Storage {
       branchId: record.branchId,
       createdAt: record.createdAt,
     });
-    const summarizeRecords = (records: readonly CostRecord[]): SessionCostTotal => {
-      let amount = 0,
-        covered = 0;
-      for (const record of records) {
-        const cost = record.cost as { amount?: unknown } | null | undefined;
-        if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0) {
-          amount += cost.amount;
-          covered++;
-        }
-      }
-      return {
-        amount,
-        covered,
-        count: records.length,
-        ...sumUsage(records),
-        modelUsage: modelUsageByDay(records),
-      };
-    };
+    const summarizeRecords = (records: readonly CostRecord[]): SessionCostTotal =>
+      this.summarizeCostRecords(records);
     const cloneSources = this.cloneParticipantSources(sources);
     const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
     const cloneScopes: typeof scopes = [];
@@ -4028,6 +4686,7 @@ export class Storage {
       totals.push(total);
       yield;
     }
+    if (deletedCostTotals.length) totals.push(...deletedCostTotals);
     return totals;
   }
 

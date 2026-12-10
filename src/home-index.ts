@@ -5,6 +5,8 @@ import { homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
+export type HomeSessionView = 'active' | 'trash';
+
 /** Rebuildable metadata only. No request, response, or Pi-history body is stored here. */
 export interface HomeSessionRow {
   key: string;
@@ -25,7 +27,12 @@ export interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
+  loomDeleted?: boolean;
+  trashKind?: 'loom' | 'pi';
+  deletedAt?: string;
+  expiresAt?: string;
 }
+export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1`;
 const fields = {
   updated: 'updated',
@@ -48,7 +55,65 @@ export function createHomeSchema(db: DatabaseSync): void {
     updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
     summary TEXT NOT NULL, generated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);`);
+  CREATE INDEX IF NOT EXISTS home_rows_session ON home_session_rows(session_id);
+  CREATE TABLE IF NOT EXISTS session_trash (
+    key TEXT PRIMARY KEY, kind TEXT NOT NULL, session_id TEXT NOT NULL, source_id TEXT,
+    path TEXT, root TEXT, identity TEXT,
+    summary TEXT NOT NULL, deleted_at TEXT NOT NULL, expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS session_trash_session ON session_trash(session_id);
+  CREATE INDEX IF NOT EXISTS session_trash_source ON session_trash(source_id);
+  CREATE INDEX IF NOT EXISTS session_trash_expires ON session_trash(expires_at);
+  CREATE TABLE IF NOT EXISTS deleted_session_costs (
+    key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
+    summary TEXT NOT NULL, deleted_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS deleted_session_costs_session ON deleted_session_costs(session_id);`);
+  // Migrate any legacy pi_deleted_sessions rows into session_trash seamlessly.
+  if (
+    db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pi_deleted_sessions'")
+      .get()
+  ) {
+    const legacyRows = db
+      .prepare(
+        'SELECT key,session_id,source_id,path,root,identity,summary,deleted_at FROM pi_deleted_sessions',
+      )
+      .all();
+    const insertTrash = db.prepare(`INSERT OR IGNORE INTO session_trash
+      (key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+    for (const row of legacyRows) {
+      const deletedAt = String(row.deleted_at);
+      const parsedAt = Date.parse(deletedAt);
+      const expiresAt = new Date(
+        (Number.isFinite(parsedAt) ? parsedAt : Date.now()) + trashRetentionMs,
+      ).toISOString();
+      const summary = {
+        ...(JSON.parse(String(row.summary)) as HomeSessionRow),
+        loomDeleted: true,
+        trashKind: 'pi' as const,
+        deletedAt,
+        expiresAt,
+      };
+      insertTrash.run(
+        String(row.key),
+        'pi',
+        String(row.session_id),
+        String(row.source_id),
+        String(row.path),
+        String(row.root),
+        String(row.identity),
+        JSON.stringify(summary),
+        deletedAt,
+        expiresAt,
+      );
+    }
+    db.exec(`DROP TRIGGER IF EXISTS home_dirty_pi_deleted_sessions_insert;
+      DROP TRIGGER IF EXISTS home_dirty_pi_deleted_sessions_update;
+      DROP TRIGGER IF EXISTS home_dirty_pi_deleted_sessions_delete;
+      DROP TABLE IF EXISTS pi_deleted_sessions;`);
+  }
   if (
     !db
       .prepare('PRAGMA table_info(home_cache_dirty)')
@@ -80,6 +145,8 @@ export function createHomeSchema(db: DatabaseSync): void {
     'records',
     'pi_sources',
     'pi_hidden',
+    'session_trash',
+    'deleted_session_costs',
     'pi_generations',
     'request_costs',
     'pi_costs',
@@ -258,12 +325,75 @@ export class HomeIndex {
     };
   }
 
+  refreshSessions(sessions: string[]): void {
+    const unique = [...new Set(sessions.filter(Boolean))];
+    if (!unique.length) return;
+    const insert = this.db.prepare(`INSERT INTO home_session_rows
+      (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+    const run = () => {
+      for (const session of unique) {
+        const rows = this.load(session, false);
+        this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);
+        for (const row of rows)
+          insert.run(
+            row.key,
+            row.sessionId,
+            row.sourceId,
+            row.updated,
+            row.requests,
+            row.tokens,
+            row.cost.covered ? row.cost.amount : null,
+            row.model,
+            JSON.stringify(row),
+            new Date().toISOString(),
+          );
+        this.db.prepare('DELETE FROM home_cache_dirty WHERE session_id=?').run(session);
+      }
+    };
+    if (this.db.isTransaction) {
+      run();
+      return;
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      run();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  matchingSelectableTargets(
+    query = '',
+  ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
+    const needle = query.trim();
+    const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
+    const statement = this.db.prepare(
+      "SELECT key, session_id, source_id, summary FROM home_session_rows WHERE COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1",
+    );
+    for (const row of statement.iterate()) {
+      if (needle) {
+        const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
+        if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+      }
+      targets.push({
+        key: String(row.key),
+        sessionId: String(row.session_id),
+        sourceId: row.source_id === null ? null : String(row.source_id),
+      });
+    }
+    return targets;
+  }
+
   page(
     page: number,
     limit: number,
     sort: HomeSessionSort,
     direction: HomeSortDirection,
     query = '',
+    view: HomeSessionView = 'active',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -274,7 +404,8 @@ export class HomeIndex {
       !Object.hasOwn(fields, sort) ||
       !['asc', 'desc'].includes(direction) ||
       typeof query !== 'string' ||
-      query.trim().length > 200
+      query.trim().length > 200 ||
+      (view !== 'active' && view !== 'trash')
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
@@ -284,14 +415,39 @@ export class HomeIndex {
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
       );
       if (!needle) {
+        const filter =
+          view === 'trash'
+            ? "json_extract(summary, '$.loomDeleted') = 1"
+            : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
         const rows = this.db
           .prepare(`SELECT summary,generated_at FROM home_session_rows
+        WHERE ${filter}
         ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
           .all(limit, page * limit);
+        const counts = this.db
+          .prepare(
+            `SELECT
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 THEN 1 ELSE 0 END), 0) AS active_total,
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total
+            FROM home_session_rows`,
+          )
+          .get() as
+          | { active_total?: number; active_pi_total?: number; trash_total?: number }
+          | undefined;
+        const activeTotal = Number(counts?.active_total ?? 0);
+        const activePiTotal = Number(counts?.active_pi_total ?? 0);
+        const trashTotal = Number(counts?.trash_total ?? 0);
+        const selectableTotal = view === 'trash' ? 0 : activeTotal;
+        const selectablePiTotal = view === 'trash' ? 0 : activePiTotal;
+        const selectableLoomTotal = view === 'trash' ? 0 : Math.max(0, activeTotal - activePiTotal);
         return {
-          total: Number(
-            this.db.prepare('SELECT COUNT(*) AS n FROM home_session_rows').get()?.n ?? 0,
-          ),
+          total: view === 'trash' ? trashTotal : activeTotal,
+          activeTotal,
+          trashTotal,
+          selectableTotal,
+          selectablePiTotal,
+          selectableLoomTotal,
           rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
           generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
           revision: this.revision(),
@@ -300,7 +456,10 @@ export class HomeIndex {
         };
       }
       const offset = page * limit;
-      let total = 0;
+      let activeTotal = 0;
+      let activePiTotal = 0;
+      let trashTotal = 0;
+      let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       let generatedAt: string | null = null;
       const statement = this.db.prepare(`SELECT summary,generated_at FROM home_session_rows
@@ -308,15 +467,32 @@ export class HomeIndex {
       for (const row of statement.iterate()) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
-        if (total >= offset && matched.length < limit) {
-          matched.push(parsed);
-          const at = String(row.generated_at);
-          if (generatedAt === null || at < generatedAt) generatedAt = at;
+        const isTrashed = parsed.loomDeleted === true;
+        if (isTrashed) {
+          trashTotal++;
+        } else {
+          activeTotal++;
+          if (parsed.source?.status === 'available') activePiTotal++;
         }
-        total++;
+        if (view === 'trash' ? isTrashed : !isTrashed) {
+          if (viewCount >= offset && matched.length < limit) {
+            matched.push(parsed);
+            const at = String(row.generated_at);
+            if (generatedAt === null || at < generatedAt) generatedAt = at;
+          }
+          viewCount++;
+        }
       }
+      const selectableTotal = view === 'trash' ? 0 : activeTotal;
+      const selectablePiTotal = view === 'trash' ? 0 : activePiTotal;
+      const selectableLoomTotal = view === 'trash' ? 0 : Math.max(0, activeTotal - activePiTotal);
       return {
-        total,
+        total: view === 'trash' ? trashTotal : activeTotal,
+        activeTotal,
+        trashTotal,
+        selectableTotal,
+        selectablePiTotal,
+        selectableLoomTotal,
         rows: matched,
         generatedAt,
         revision: this.revision(),

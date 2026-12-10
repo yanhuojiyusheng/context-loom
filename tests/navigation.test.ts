@@ -371,7 +371,7 @@ test('home lists linked sessions without loading request details', async () => {
       '/api/cost-totals',
     ],
   );
-  const link = el('sessions').children[1]?.children[0]?.children[0];
+  const link = el('sessions').children[1]?.children[1]?.children[0];
   assert(link);
   assert.equal(link.href, `/?session=${encodeURIComponent('会话 &/?#+')}`);
   const opened = await page(new URL(link.href, 'http://localhost').search);
@@ -412,19 +412,19 @@ test('home paginates sessions and retains links', async () => {
   const items = Array.from({ length: 41 }, (_, index) => record(`r${index}`, `s${index}`));
   const { el } = await page('', items);
   assert.equal(el('sessions').children.length, 20);
-  assert.equal(el('sessions').children[0]?.children[1]?.textContent, '1');
+  assert.equal(el('sessions').children[0]?.children[2]?.textContent, '1');
   let controls = el('session-pagination').children;
   assert.equal(controls[0]?.disabled, true);
   assert.equal(controls[1]?.disabled, true);
   assert.equal(controls[2]?.textContent, '第 1 / 3 页');
   controls[3]?.listeners.click?.();
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.textContent, 's20');
+  assert.equal(el('sessions').children[0]?.children[1]?.children[0]?.textContent, 's20');
   controls = el('session-pagination').children;
   controls[3]?.listeners.click?.();
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(el('sessions').children.length, 1);
-  assert.equal(el('sessions').children[0]?.children[0]?.children[0]?.href, '/?session=s40');
+  assert.equal(el('sessions').children[0]?.children[1]?.children[0]?.href, '/?session=s40');
   controls = el('session-pagination').children;
   assert.equal(controls[3]?.disabled, true);
   assert.equal(controls[4]?.disabled, true);
@@ -437,7 +437,7 @@ test('home pagination jumps to first, last and a specified page', async () => {
   const items = Array.from({ length: 61 }, (_, index) => record(`r${index}`, `s${index}`));
   const { el } = await page('', items);
   const controls = () => el('session-pagination').children;
-  const firstTitle = () => el('sessions').children[0]?.children[0]?.children[0]?.textContent;
+  const firstTitle = () => el('sessions').children[0]?.children[1]?.children[0]?.textContent;
   controls()[4]?.listeners.click?.();
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(firstTitle(), 's60');
@@ -502,11 +502,11 @@ test('home token totals count complete usage and identify missing data', async (
   ];
   const { el } = await page('', items);
   const rows = el('sessions').children;
-  const partial = rows[0]?.children[2];
+  const partial = rows[0]?.children[3];
   assert.equal(partial?.text(), '1,025（1/2）');
   assert.match(partial?.title ?? '', /1\/2 次请求有完整用量/);
-  assert.equal(rows[1]?.children[2]?.text(), '0');
-  assert.equal(rows[2]?.children[2]?.text(), '未知');
+  assert.equal(rows[1]?.children[3]?.text(), '0');
+  assert.equal(rows[2]?.children[3]?.text(), '未知');
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   assert.match(html, /Token 使用总数/);
   assert.doesNotMatch(html, /<th scope="col">Agent<\/th>/);
@@ -519,11 +519,11 @@ test('session titles use the pi name, then the first user message, then the id',
   const { el } = await page('', [named, first, bare]);
   const cards = el('sessions').children;
   assert.deepEqual(
-    cards.map((card) => card.children[0]?.children[0]?.textContent),
+    cards.map((card) => card.children[1]?.children[0]?.textContent),
     ['重构缓存图', '帮我审一下分支', 'bare-session'],
   );
   assert.deepEqual(
-    cards.map((card) => card.children[0]?.children[0]?.title),
+    cards.map((card) => card.children[1]?.children[0]?.title),
     ['named-session', 'first-session', 'bare-session'],
   );
   const opened = await page('?session=first-session', [first]);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +23,7 @@ async function fixture(
     overviewTimeoutMs?: number;
     encode?: EncodeOptions;
     readWorkers?: number;
+    piRoots?: string[];
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-perf-api-'));
@@ -31,7 +32,12 @@ async function fixture(
     false,
     options.readWorkers ? { readWorkers: options.readWorkers } : undefined,
   );
-  const server = createLoomServer({ dataDir: dir, storage, piRoots: [], ...options });
+  const server = createLoomServer({
+    dataDir: dir,
+    storage,
+    piRoots: options.piRoots ?? [],
+    ...options,
+  });
   let stopped: Promise<void> | undefined;
   const shutdown = () => {
     server.closeAllConnections();
@@ -1370,4 +1376,354 @@ test('compact home summary filters sessions by title with sorting and pagination
     );
     assert.equal(tooLong.status, 400);
   });
+});
+
+test('home session delete removes loom-only sessions, purges pi-history DB data without touching disk, and restores from pi history', async () => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'loom-home-delete-pi-'));
+  const projDir = join(piRoot, 'proj');
+  await mkdir(projDir, { recursive: true });
+  const piSessionId = 'pi-deletable-session';
+  const piFile = join(projDir, `${piSessionId}.jsonl`);
+  const piContent = [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: piSessionId,
+      timestamp: '2026-11-14T00:00:00.000Z',
+      cwd: projDir,
+    }),
+    JSON.stringify({
+      type: 'session_info',
+      id: 'info-1',
+      parentId: null,
+      timestamp: '2026-11-14T00:00:01.000Z',
+      name: '带Pi历史会话',
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'u-1',
+      parentId: 'info-1',
+      timestamp: '2026-11-14T00:00:02.000Z',
+      message: { role: 'user', content: '测试提问' },
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'a-1',
+      parentId: 'u-1',
+      timestamp: '2026-11-14T00:00:03.000Z',
+      message: {
+        role: 'assistant',
+        model: 'gpt-5',
+        content: [{ type: 'text', text: '测试回答' }],
+        usage: { input: 1000, output: 200, cacheRead: 100, cacheWrite: 0, totalTokens: 1300 },
+      },
+    }),
+  ].join('\n');
+  await writeFile(piFile, `${piContent}\n`, 'utf8');
+  try {
+    await fixture(
+      async (storage, base) => {
+        // Trigger Pi sync and wait until the Pi source is imported.
+        const syncRes = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(syncRes.status, 202);
+        const deadline = Date.now() + 10_000;
+        let piSources = await storage.listPiSources();
+        while (!piSources.length && Date.now() < deadline) {
+          await delay(30);
+          piSources = await storage.listPiSources();
+        }
+        assert.equal(piSources.length, 1, JSON.stringify(await storage.getPiSyncState()));
+        const sourceId = String(piSources[0]!.id);
+
+        // Add one captured record to the Pi session, one priced Loom-only session, and one in-progress session.
+        await add(storage, piSessionId, 10);
+        const loomOnlyId = randomUUID();
+        await storage.create({
+          id: loomOnlyId,
+          sessionId: 'loom-only-session',
+          createdAt: '2026-11-14T00:00:11Z',
+          request: { model: 'gpt-5', messages: [{ role: 'user', content: 'loom only question' }] },
+          summary: { firstUser: 'Loom 独占会话' },
+        });
+        await storage.complete(loomOnlyId, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'gpt-5',
+            messages: [{ role: 'assistant', content: 'reply' }],
+            usage: {
+              prompt_tokens: 2000,
+              completion_tokens: 400,
+              total_tokens: 2400,
+              prompt_tokens_details: { cached_tokens: 500 },
+            },
+          },
+          summary: {
+            responseModel: 'gpt-5',
+            complete: true,
+            usage: {
+              prompt_tokens: 2000,
+              completion_tokens: 400,
+              total_tokens: 2400,
+              prompt_tokens_details: { cached_tokens: 500 },
+            },
+          },
+        });
+        await storage.create({
+          id: randomUUID(),
+          sessionId: 'active-session',
+          createdAt: '2026-11-14T00:00:12Z',
+          request: { messages: [{ role: 'user', content: 'running' }] },
+          summary: { firstUser: '运行中会话' },
+        });
+        await storage.homeSummaryPage(0, 20);
+        while ((await storage.refreshHomeCache(10)).pending) {}
+        const sumOverview = async () => {
+          const totals = await storage.listSessionCostTotals();
+          return {
+            amount: Number(totals.reduce((acc, item) => acc + item.amount, 0).toFixed(8)),
+            covered: totals.reduce((acc, item) => acc + item.covered, 0),
+            count: totals.reduce((acc, item) => acc + item.count, 0),
+            totalTokens: totals.reduce((acc, item) => acc + (item.totalTokens ?? 0), 0),
+          };
+        };
+        const baselineOverview = await sumOverview();
+        assert.ok(baselineOverview.amount > 0, 'baseline test records must carry non-zero cost');
+        assert.ok(baselineOverview.totalTokens > 0);
+
+        // Batch delete all three.
+        const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessions: [
+              { key: `session:${piSessionId}`, sessionId: piSessionId, sourceId },
+              { key: 'session:loom-only-session', sessionId: 'loom-only-session', sourceId: null },
+              { key: 'session:active-session', sessionId: 'active-session', sourceId: null },
+            ],
+          }),
+        });
+        assert.equal(delRes.status, 200);
+        const delJson = (await delRes.json()) as {
+          deleted: string[];
+          purged: Array<{ sessionId: string; sourceId: string }>;
+          blocked: string[];
+        };
+        assert.deepEqual(delJson.deleted, ['loom-only-session']);
+        assert.equal(delJson.purged.length, 1);
+        assert.equal(delJson.purged[0]?.sessionId, piSessionId);
+        assert.deepEqual(delJson.blocked, ['active-session']);
+
+        // Disk Pi history file must remain completely untouched.
+        assert.equal(await readFile(piFile, 'utf8'), `${piContent}\n`);
+
+        // Loom DB immediately purges records & Pi entries for the Pi session, while loom-only stays
+        // in the 7-day recycle bin so it can still be restored before expiry.
+        assert.equal((await storage.list([piSessionId])).length, 0);
+        assert.equal((await storage.list(['loom-only-session'])).length, 1);
+        assert.equal(
+          (await storage.listPiSources()).filter((s) => s.status !== 'cleaned').length,
+          0,
+        );
+        assert.equal((await storage.listPiGenerations(sourceId)).length, 0);
+
+        // Even after another Pi sync, the deleted Pi session must NOT be re-imported into Loom DB.
+        const resync = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(resync.status, 202);
+        await delay(150);
+        assert.equal(
+          (await storage.listPiSources()).filter((s) => s.status !== 'cleaned').length,
+          0,
+        );
+        assert.equal((await storage.listPiGenerations(sourceId)).length, 0);
+
+        // Active home summary hides trashed sessions (total=1, trashTotal=2), while view=trash lists both trashed sessions.
+        const afterDelActive = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as {
+          total: number;
+          activeTotal: number;
+          trashTotal: number;
+          selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+          rows: Array<{ sessionId: string; loomDeleted?: boolean }>;
+        };
+        assert.equal(afterDelActive.total, 1);
+        assert.equal(afterDelActive.activeTotal, 1);
+        assert.equal(afterDelActive.trashTotal, 2);
+        assert.equal(afterDelActive.selectableTotal, 1);
+        assert.equal(afterDelActive.selectablePiTotal, 0);
+        assert.equal(afterDelActive.selectableLoomTotal, 1);
+        assert.deepEqual(
+          afterDelActive.rows.map((row) => row.sessionId),
+          ['active-session'],
+        );
+        // Deleted sessions' costs & usage remain preserved in the home overview without double counting.
+        assert.deepEqual(await sumOverview(), baselineOverview);
+
+        const afterDelTrash = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as {
+          total: number;
+          activeTotal: number;
+          trashTotal: number;
+          selectableTotal: number;
+          rows: Array<{
+            key: string;
+            sessionId: string;
+            sourceId: string | null;
+            loomDeleted?: boolean;
+            trashKind?: 'loom' | 'pi';
+            expiresAt?: string;
+            sessionName: string | null;
+            requests: number;
+          }>;
+        };
+        assert.equal(afterDelTrash.total, 2);
+        assert.equal(afterDelTrash.activeTotal, 1);
+        assert.equal(afterDelTrash.trashTotal, 2);
+        assert.equal(afterDelTrash.selectableTotal, 0);
+        const loomTrash = afterDelTrash.rows.find((row) => row.sessionId === 'loom-only-session');
+        assert(loomTrash);
+        assert.equal(loomTrash.loomDeleted, true);
+        assert.equal(loomTrash.trashKind, 'loom');
+        assert(loomTrash.expiresAt);
+        const tombstone = afterDelTrash.rows.find((row) => row.sessionId === piSessionId);
+        assert(tombstone);
+        assert.equal(tombstone.loomDeleted, true);
+        assert.equal(tombstone.trashKind, 'pi');
+        assert.equal(tombstone.sessionName, '带Pi历史会话');
+        assert.equal(tombstone.sourceId, sourceId);
+
+        // Restore loom-only session from recycle bin -> instant lossless restore.
+        const restoreLoom = await fetch(`${base}/api/home/sessions/restore`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            key: loomTrash.key,
+            sessionId: 'loom-only-session',
+            sourceId: null,
+          }),
+        });
+        assert.equal(restoreLoom.status, 200);
+        const afterLoomRestore = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as {
+          total: number;
+          trashTotal: number;
+          selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+          rows: Array<{ sessionId: string; loomDeleted?: boolean }>;
+        };
+        assert.equal(afterLoomRestore.total, 2);
+        assert.equal(afterLoomRestore.trashTotal, 1);
+        assert.equal(afterLoomRestore.selectableTotal, 2);
+        assert.equal(afterLoomRestore.selectablePiTotal, 0);
+        assert.equal(afterLoomRestore.selectableLoomTotal, 2);
+        // Restoring loom-only session removes its archived cost snapshot so it is not double-counted.
+        assert.deepEqual(await sumOverview(), baselineOverview);
+        assert.equal(
+          afterLoomRestore.rows.find((row) => row.sessionId === 'loom-only-session')?.loomDeleted,
+          undefined,
+        );
+
+        // Restore Pi session from Pi history -> re-imports from disk and turns off loomDeleted.
+        const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key: tombstone.key, sessionId: piSessionId, sourceId }),
+        });
+        assert.equal(restoreRes.status, 200);
+        const filteredPiSummary = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&q=${encodeURIComponent('带Pi历史')}`,
+          )
+        ).json()) as {
+          selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+        };
+        assert.equal(filteredPiSummary.selectableTotal, 1);
+        assert.equal(filteredPiSummary.selectablePiTotal, 1);
+        assert.equal(filteredPiSummary.selectableLoomTotal, 0);
+        const restoredSources = (await storage.listPiSources()).filter(
+          (s) => s.status !== 'cleaned',
+        );
+        assert.equal(restoredSources.length, 1);
+        assert.equal(restoredSources[0]?.sessionId, piSessionId);
+        const afterRestore = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as {
+          rows: Array<{ sessionId: string; loomDeleted?: boolean; sessionName: string | null }>;
+        };
+        const liveRow = afterRestore.rows.find((row) => row.sessionId === piSessionId);
+        assert(liveRow);
+        assert.equal(liveRow.loomDeleted, undefined);
+        assert.equal(liveRow.sessionName, '带Pi历史会话');
+
+        // Delete all matching sessions via allMatching: true (active-session stays blocked).
+        const beforeSecondDeleteOverview = await sumOverview();
+        const delAll = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '' }),
+        });
+        assert.equal(delAll.status, 200);
+        const delAllJson = (await delAll.json()) as {
+          deleted: string[];
+          purged: Array<{ sessionId: string }>;
+          blocked: string[];
+        };
+        assert.deepEqual(delAllJson.deleted, ['loom-only-session']);
+        assert.equal(delAllJson.purged.length, 1);
+        assert.deepEqual(delAllJson.blocked, ['active-session']);
+
+        // Remove disk Pi file and verify restore fails cleanly with 409.
+        await rm(piFile, { force: true });
+        const missingRestore = await fetch(`${base}/api/home/sessions/restore`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key: `session:${piSessionId}`, sessionId: piSessionId, sourceId }),
+        });
+        assert.equal(missingRestore.status, 409);
+
+        // After 7 days, purgeExpiredTrash permanently deletes loom-only records and clears expired trash rows.
+        const beforeExpiry = await storage.purgeExpiredTrash(
+          new Date(Date.now() + 6 * 24 * 60 * 60 * 1000).toISOString(),
+        );
+        assert.equal(beforeExpiry.purged, 0);
+        const afterExpiry = await storage.purgeExpiredTrash(
+          new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString(),
+        );
+        assert.equal(afterExpiry.purged, 2);
+        assert.equal((await storage.list(['loom-only-session'])).length, 0);
+        const finalSummary = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as {
+          total: number;
+          rows: Array<{ sessionId: string }>;
+        };
+        assert.equal(finalSummary.total, 1);
+        assert.deepEqual(
+          finalSummary.rows.map((row) => row.sessionId),
+          ['active-session'],
+        );
+        // Even after 7-day permanent recycle-bin purge, deleted sessions' costs remain permanently in overview.
+        assert.deepEqual(await sumOverview(), beforeSecondDeleteOverview);
+      },
+      { piRoots: [piRoot] },
+    );
+  } finally {
+    await rm(piRoot, { recursive: true, force: true });
+  }
 });

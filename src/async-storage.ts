@@ -583,6 +583,29 @@ export class AsyncStorage {
   delete(id: string): Promise<boolean> {
     return this.call('delete', [id], 'interactive');
   }
+  deleteHomeSessions(
+    ...args: Parameters<Storage['deleteHomeSessions']>
+  ): Promise<ReturnType<Storage['deleteHomeSessions']>> {
+    return this.call('deleteHomeSessions', args, 'interactive');
+  }
+  getTrashedSession(
+    ...args: Parameters<Storage['getTrashedSession']>
+  ): Promise<ReturnType<Storage['getTrashedSession']>> {
+    return this.read('getTrashedSession', args);
+  }
+  restoreTrashedSession(
+    ...args: Parameters<Storage['restoreTrashedSession']>
+  ): Promise<ReturnType<Storage['restoreTrashedSession']>> {
+    return this.call('restoreTrashedSession', args, 'interactive');
+  }
+  purgeExpiredTrash(
+    ...args: Parameters<Storage['purgeExpiredTrash']>
+  ): Promise<ReturnType<Storage['purgeExpiredTrash']>> {
+    return this.call('purgeExpiredTrash', args, 'background');
+  }
+  refreshHomeSessions(sessions: string[]): Promise<void> {
+    return this.call('refreshHomeSessions', [sessions], 'interactive');
+  }
   bindPiRoot(
     ...args: Parameters<Storage['bindPiRoot']>
   ): Promise<ReturnType<Storage['bindPiRoot']>> {

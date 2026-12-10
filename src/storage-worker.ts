@@ -146,6 +146,25 @@ port.on(
         case 'delete':
           result = storage.delete(args[0] as string);
           break;
+        case 'deleteHomeSessions':
+          result = storage.deleteHomeSessions(
+            ...(args as Parameters<Storage['deleteHomeSessions']>),
+          );
+          break;
+        case 'getTrashedSession':
+          result = storage.getTrashedSession(...(args as Parameters<Storage['getTrashedSession']>));
+          break;
+        case 'restoreTrashedSession':
+          result = storage.restoreTrashedSession(
+            ...(args as Parameters<Storage['restoreTrashedSession']>),
+          );
+          break;
+        case 'purgeExpiredTrash':
+          result = storage.purgeExpiredTrash(...(args as Parameters<Storage['purgeExpiredTrash']>));
+          break;
+        case 'refreshHomeSessions':
+          result = storage.refreshHomeSessions(args[0] as string[]);
+          break;
         case 'bindPiRoot':
           result = storage.bindPiRoot(...(args as Parameters<Storage['bindPiRoot']>));
           break;
