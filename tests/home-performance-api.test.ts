@@ -2244,3 +2244,220 @@ test('POST /api/home/sessions/delete and /purge support kind=loom and kind=pi ca
     await rm(piRoot, { recursive: true, force: true });
   }
 });
+
+test('GET /api/home/sessions and DELETE support filtering sessions by any used model and provider', async () => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'context-loom-model-filter-pi-'));
+  const projDir = join(piRoot, '--workspace-models--');
+  await mkdir(projDir, { recursive: true });
+  await writeFile(
+    join(projDir, '2026-11-16T00-00-10-000Z_pi-multi.jsonl'),
+    `${[
+      JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: 'pi-multi-model',
+        timestamp: '2026-11-16T00:00:10.000Z',
+        cwd: '/workspace/models',
+      }),
+      JSON.stringify({
+        type: 'session_info',
+        id: 'info-1',
+        parentId: null,
+        timestamp: '2026-11-16T00:00:10.000Z',
+        name: 'Pi 多模型会话',
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u-1',
+        parentId: 'info-1',
+        timestamp: '2026-11-16T00:00:10.000Z',
+        message: { role: 'user', content: '第一轮' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a-1',
+        parentId: 'u-1',
+        timestamp: '2026-11-16T00:00:11.000Z',
+        message: {
+          role: 'assistant',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          content: [{ type: 'text', text: 'ok1' }],
+          usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60 },
+        },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u-2',
+        parentId: 'a-1',
+        timestamp: '2026-11-16T00:00:20.000Z',
+        message: { role: 'user', content: '第二轮' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a-2',
+        parentId: 'u-2',
+        timestamp: '2026-11-16T00:00:21.000Z',
+        message: {
+          role: 'assistant',
+          provider: 'my-relay',
+          model: 'gpt-5',
+          content: [{ type: 'text', text: 'ok2' }],
+          usage: { input: 80, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 100 },
+        },
+      }),
+    ].join('\n')}\n`,
+    'utf8',
+  );
+  try {
+    await fixture(
+      async (storage, base) => {
+        const syncRes = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(syncRes.status, 202);
+        const deadline = Date.now() + 10_000;
+        let piSources = await storage.listPiSources();
+        while (piSources.length < 1 && Date.now() < deadline) {
+          await delay(30);
+          piSources = await storage.listPiSources();
+        }
+        assert.equal(piSources.length, 1);
+
+        // Session A: earlier request used claude-sonnet-4, latest request used gpt-5.
+        const multiReq1 = randomUUID();
+        await storage.create({
+          id: multiReq1,
+          sessionId: 'loom-multi-model',
+          createdAt: '2026-11-16T00:01:00Z',
+          request: {
+            model: 'claude-sonnet-4',
+            messages: [{ role: 'user', content: '多模型会话' }],
+          },
+          summary: { firstUser: '多模型会话', model: 'claude-sonnet-4', provider: 'anthropic' },
+        });
+        await storage.complete(multiReq1, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'claude-sonnet-4',
+            messages: [{ role: 'assistant', content: 'ok' }],
+            usage: null,
+          },
+          summary: { responseModel: 'claude-sonnet-4', provider: 'anthropic', complete: true },
+        });
+        const multiReq2 = randomUUID();
+        await storage.create({
+          id: multiReq2,
+          sessionId: 'loom-multi-model',
+          createdAt: '2026-11-16T00:02:00Z',
+          request: { model: 'gpt-5', messages: [{ role: 'user', content: '切到 gpt-5' }] },
+          summary: { model: 'gpt-5', provider: 'openai' },
+        });
+        await storage.complete(multiReq2, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'gpt-5',
+            messages: [{ role: 'assistant', content: 'ok' }],
+            usage: null,
+          },
+          summary: { responseModel: 'gpt-5', provider: 'openai', complete: true },
+        });
+
+        // Session B: only used gpt-5 (openai).
+        const gptOnlyReq = randomUUID();
+        await storage.create({
+          id: gptOnlyReq,
+          sessionId: 'loom-gpt-only',
+          createdAt: '2026-11-16T00:03:00Z',
+          request: { model: 'gpt-5', messages: [{ role: 'user', content: '纯 GPT-5 会话' }] },
+          summary: { firstUser: '纯 GPT-5 会话', model: 'gpt-5', provider: 'openai' },
+        });
+        await storage.complete(gptOnlyReq, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'gpt-5',
+            messages: [{ role: 'assistant', content: 'ok' }],
+            usage: null,
+          },
+          summary: { responseModel: 'gpt-5', provider: 'openai', complete: true },
+        });
+
+        await storage.homeSummaryPage(0, 20);
+        while ((await storage.refreshHomeCache(10)).pending) {}
+
+        // Filtering by earlier model claude-sonnet-4 finds loom-multi-model even though its latest model is gpt-5.
+        const claudeRes = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&model=${encodeURIComponent('claude-sonnet-4')}`,
+          )
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(claudeRes.total, 1);
+        assert.deepEqual(
+          claudeRes.rows.map((r) => r.sessionId),
+          ['loom-multi-model'],
+        );
+
+        // Filtering by earlier Pi-history model deepseek-chat finds pi-multi-model.
+        const deepseekRes = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&model=${encodeURIComponent('deepseek-chat')}`,
+          )
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(deepseekRes.total, 1);
+        assert.deepEqual(
+          deepseekRes.rows.map((r) => r.sessionId),
+          ['pi-multi-model'],
+        );
+
+        // Filtering by gpt-5 across all providers returns all 3 sessions.
+        const gptAllRes = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&model=${encodeURIComponent('gpt-5')}`,
+          )
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(gptAllRes.total, 3);
+        assert.deepEqual(gptAllRes.rows.map((r) => r.sessionId).sort(), [
+          'loom-gpt-only',
+          'loom-multi-model',
+          'pi-multi-model',
+        ]);
+
+        // Filtering by gpt-5 + provider=my-relay returns ONLY pi-multi-model.
+        const gptRelayRes = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&model=${encodeURIComponent('gpt-5')}&provider=${encodeURIComponent('my-relay')}`,
+          )
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(gptRelayRes.total, 1);
+        assert.deepEqual(
+          gptRelayRes.rows.map((r) => r.sessionId),
+          ['pi-multi-model'],
+        );
+
+        // Deleting allMatching scoped to model=claude-sonnet-4 removes only loom-multi-model.
+        const delClaude = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', model: 'claude-sonnet-4' }),
+        });
+        assert.equal(delClaude.status, 200);
+        const remaining = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(remaining.total, 2);
+        assert.deepEqual(remaining.rows.map((r) => r.sessionId).sort(), [
+          'loom-gpt-only',
+          'pi-multi-model',
+        ]);
+      },
+      { piRoots: [piRoot] },
+    );
+  } finally {
+    await rm(piRoot, { recursive: true, force: true });
+  }
+});

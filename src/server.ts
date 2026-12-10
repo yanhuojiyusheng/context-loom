@@ -1523,7 +1523,14 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let deleteInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string; cwd?: string; kind?: 'all' | 'loom' | 'pi' };
+          | {
+              allMatching: true;
+              query?: string;
+              cwd?: string;
+              kind?: 'all' | 'loom' | 'pi';
+              model?: string;
+              provider?: string;
+            };
         let touchesPi = false;
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -1534,6 +1541,16 @@ export function createLoomServer({
           const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
           if (cwd.length > 1000) {
             json(res, 400, { error: 'Invalid cwd' });
+            return;
+          }
+          const model = typeof body.model === 'string' ? body.model.trim() : '';
+          if (model.length > 200) {
+            json(res, 400, { error: 'Invalid model' });
+            return;
+          }
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+          if (provider.length > 200) {
+            json(res, 400, { error: 'Invalid provider' });
             return;
           }
           const rawKind = body.kind;
@@ -1552,6 +1569,8 @@ export function createLoomServer({
             query,
             ...(cwd ? { cwd } : {}),
             ...(kind !== 'all' ? { kind } : {}),
+            ...(model ? { model } : {}),
+            ...(provider ? { provider } : {}),
           };
           touchesPi = kind !== 'loom';
         } else {
@@ -1631,7 +1650,14 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let purgeInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string; cwd?: string; kind?: 'all' | 'loom' | 'pi' };
+          | {
+              allMatching: true;
+              query?: string;
+              cwd?: string;
+              kind?: 'all' | 'loom' | 'pi';
+              model?: string;
+              provider?: string;
+            };
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           if (query.length > 200) {
@@ -1641,6 +1667,16 @@ export function createLoomServer({
           const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
           if (cwd.length > 1000) {
             json(res, 400, { error: 'Invalid cwd' });
+            return;
+          }
+          const model = typeof body.model === 'string' ? body.model.trim() : '';
+          if (model.length > 200) {
+            json(res, 400, { error: 'Invalid model' });
+            return;
+          }
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+          if (provider.length > 200) {
+            json(res, 400, { error: 'Invalid provider' });
             return;
           }
           const rawKind = body.kind;
@@ -1659,6 +1695,8 @@ export function createLoomServer({
             query,
             ...(cwd ? { cwd } : {}),
             ...(kind !== 'all' ? { kind } : {}),
+            ...(model ? { model } : {}),
+            ...(provider ? { provider } : {}),
           };
         } else {
           const list = Array.isArray(body.sessions) ? body.sessions : null;
@@ -1824,6 +1862,16 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid cwd' });
           return;
         }
+        const model = (params.get('model') ?? '').trim();
+        if (model.length > 200) {
+          json(res, 400, { error: 'Invalid model' });
+          return;
+        }
+        const provider = (params.get('provider') ?? '').trim();
+        if (provider.length > 200) {
+          json(res, 400, { error: 'Invalid provider' });
+          return;
+        }
         if (params.get('format') === 'summary') {
           const result = await storage.homeSummaryPage(
             page,
@@ -1833,6 +1881,8 @@ export function createLoomServer({
             query,
             view,
             cwd,
+            model,
+            provider,
           );
           warmHomeCache();
           await sendJson(res, 200, {

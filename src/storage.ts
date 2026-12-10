@@ -17,7 +17,9 @@ import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { costCacheVersion, snapshotCapturedReply, snapshotPiReply } from './cost.ts';
 import {
   type CostRecord,
+  modelLabel,
   modelUsageByDay,
+  providerLabel,
   reconcileSessionRecords,
   sumSessionCosts,
   sumUsage,
@@ -1973,7 +1975,14 @@ export class Storage {
   deleteHomeSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string; cwd?: string; kind?: HomeSessionDeleteKind },
+      | {
+          allMatching: true;
+          query?: string;
+          cwd?: string;
+          kind?: HomeSessionDeleteKind;
+          model?: string;
+          provider?: string;
+        },
   ): {
     deleted: string[];
     purged: Array<{ sessionId: string; sourceId: string; path: string }>;
@@ -1987,6 +1996,8 @@ export class Storage {
           'active',
           input.cwd ?? '',
           input.kind ?? 'all',
+          input.model ?? '',
+          input.provider ?? '',
         );
     const deleted: string[] = [];
     const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
@@ -2509,7 +2520,14 @@ export class Storage {
   purgeTrashedSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string; cwd?: string; kind?: HomeSessionDeleteKind },
+      | {
+          allMatching: true;
+          query?: string;
+          cwd?: string;
+          kind?: HomeSessionDeleteKind;
+          model?: string;
+          provider?: string;
+        },
   ): { purged: string[]; blocked: string[] } {
     this.home();
     const nowIso = new Date().toISOString();
@@ -2521,6 +2539,8 @@ export class Storage {
             'trash',
             input.cwd ?? '',
             input.kind ?? 'all',
+            input.model ?? '',
+            input.provider ?? '',
           );
       const seen = new Set<string>();
       const items: Array<{ key: string; kind: string; sessionId: string }> = [];
@@ -2585,8 +2605,20 @@ export class Storage {
     query = '',
     view: HomeSessionView = 'active',
     cwd = '',
+    model = '',
+    provider = '',
   ) {
-    const result = this.home().page(page, limit, sort, direction, query, view, cwd);
+    const result = this.home().page(
+      page,
+      limit,
+      sort,
+      direction,
+      query,
+      view,
+      cwd,
+      model,
+      provider,
+    );
     if (!this.readOnly)
       this.requestHomeTitles(
         result.rows
@@ -2686,6 +2718,85 @@ export class Storage {
           actual.map((item) => item.responseModel).find(nonblank) ??
           actual.map((item) => item.model).find(nonblank) ??
           (nonblank(source?.lastModel) ? source.lastModel : null);
+        const usedModelMap = new Map<string, { model: string; provider: string }>();
+        const recordUsedModel = (entry: CostRecord) => {
+          const entryModel = modelLabel(entry);
+          const entryProvider = providerLabel(entry);
+          const pairKey = `${entryProvider}\0${entryModel}`;
+          if (!usedModelMap.has(pairKey)) {
+            usedModelMap.set(pairKey, { model: entryModel, provider: entryProvider });
+          }
+        };
+        for (const item of actual) recordUsedModel(item);
+        if (source && typeof source.id === 'string' && source.id) {
+          const sourceMeta = this.db
+            .prepare(
+              `SELECT s.active_generation AS generation, g.offset
+              FROM pi_sources s LEFT JOIN pi_generations g
+              ON g.source_id = s.id AND g.generation = s.active_generation
+              WHERE s.id = ?`,
+            )
+            .get(source.id) as { generation?: number; offset?: number } | undefined;
+          const cachedView = sourceMeta
+            ? (this.db
+                .prepare(
+                  'SELECT generation, offset, version, records FROM pi_cost_views WHERE source_id = ?',
+                )
+                .get(source.id) as
+                | { generation?: number; offset?: number; version?: string; records?: string }
+                | undefined)
+            : undefined;
+          if (
+            cachedView &&
+            cachedView.generation === sourceMeta?.generation &&
+            cachedView.offset === sourceMeta?.offset &&
+            cachedView.version === piCostViewVersion &&
+            typeof cachedView.records === 'string'
+          ) {
+            const viewRecords = JSON.parse(cachedView.records) as CostRecord[];
+            for (const entry of viewRecords) recordUsedModel(entry);
+          } else if (sourceMeta && typeof sourceMeta.generation === 'number') {
+            const providerCol = this.hasPiProvider ? ', provider' : '';
+            const piEntries = this.db
+              .prepare(
+                `SELECT type, model, response_model${providerCol}
+                FROM pi_entries
+                WHERE source_id = ? AND generation = ?
+                  AND (type = 'model_change' OR (type = 'message' AND role = 'assistant'))
+                ORDER BY offset ASC`,
+              )
+              .all(source.id, sourceMeta.generation) as Array<{
+              type?: string;
+              model?: unknown;
+              response_model?: unknown;
+              provider?: unknown;
+            }>;
+            let activeProvider: string | undefined;
+            for (const entry of piEntries) {
+              const explicitProvider =
+                typeof entry.provider === 'string' && entry.provider.trim()
+                  ? entry.provider.trim()
+                  : undefined;
+              if (entry.type === 'model_change') {
+                if (explicitProvider) activeProvider = explicitProvider;
+                continue;
+              }
+              const provider = explicitProvider ?? activeProvider;
+              if (explicitProvider) activeProvider = explicitProvider;
+              recordUsedModel({
+                ...(provider ? { provider } : {}),
+                model:
+                  typeof entry.response_model === 'string' && entry.response_model.trim()
+                    ? entry.response_model
+                    : entry.model,
+              });
+            }
+          }
+        }
+        if (!usedModelMap.size && model) recordUsedModel({ model });
+        const usedModels = [...usedModelMap.values()].sort(
+          (a, b) => a.model.localeCompare(b.model) || a.provider.localeCompare(b.provider),
+        );
         const updated =
           [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
         const costs = source ? object(source.sessionCosts) : sumSessionCosts([], actual);
@@ -2748,6 +2859,7 @@ export class Storage {
           tokens: usage.totalCount ? usage.totalTokens : sourceTokens,
           tokenCount: usage.totalCount,
           model,
+          usedModels,
           updated,
           cost: {
             amount: Number(costs.amount ?? 0),

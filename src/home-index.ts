@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
+import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import { homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
@@ -33,6 +34,7 @@ export interface HomeSessionRow {
   tokens: number | null;
   tokenCount: number;
   model: string | null;
+  usedModels?: Array<{ model: string; provider: string }>;
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
@@ -42,7 +44,19 @@ export interface HomeSessionRow {
   expiresAt?: string;
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
-const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1`;
+const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1:used-models-v1`;
+function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
+  if (!model && !provider) return true;
+  if (Array.isArray(row.usedModels)) {
+    return row.usedModels.some(
+      (entry) => (!model || entry.model === model) && (!provider || entry.provider === provider),
+    );
+  }
+  if (!row.model) return false;
+  const fallbackModel = modelLabel({ model: row.model });
+  const fallbackProvider = providerLabel({ model: row.model });
+  return (!model || fallbackModel === model) && (!provider || fallbackProvider === provider);
+}
 const fields = {
   updated: 'updated',
   requests: 'requests',
@@ -406,9 +420,13 @@ export class HomeIndex {
     view: HomeSessionView = 'active',
     cwd = '',
     kind: HomeSessionDeleteKind = 'all',
+    model = '',
+    provider = '',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const workspace = cwd.trim();
+    const modelFilter = model.trim();
+    const providerFilter = provider.trim();
     const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
     const filter =
       view === 'trash'
@@ -434,9 +452,14 @@ export class HomeIndex {
       `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
     for (const row of statement.iterate(...cwdParams)) {
-      if (needle) {
+      if (needle || modelFilter || providerFilter) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
-        if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (
+          (modelFilter || providerFilter) &&
+          !matchesModelFilter(parsed, modelFilter, providerFilter)
+        )
+          continue;
       }
       targets.push({
         key: String(row.key),
@@ -455,6 +478,8 @@ export class HomeIndex {
     query = '',
     view: HomeSessionView = 'active',
     cwd = '',
+    model = '',
+    provider = '',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -468,12 +493,18 @@ export class HomeIndex {
       query.trim().length > 200 ||
       (view !== 'active' && view !== 'trash') ||
       typeof cwd !== 'string' ||
-      cwd.trim().length > 1000
+      cwd.trim().length > 1000 ||
+      typeof model !== 'string' ||
+      model.trim().length > 200 ||
+      typeof provider !== 'string' ||
+      provider.trim().length > 200
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
     const needle = query.trim();
     const workspace = cwd.trim();
+    const modelFilter = model.trim();
+    const providerFilter = provider.trim();
     const matchesWorkspace = (value: string | null): boolean => {
       if (!workspace) return true;
       if (workspace === noWorkspaceFilter) return value === null;
@@ -483,7 +514,7 @@ export class HomeIndex {
       const pending = Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
       );
-      if (!needle) {
+      if (!needle && !modelFilter && !providerFilter) {
         const filter =
           view === 'trash'
             ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -573,7 +604,12 @@ export class HomeIndex {
         ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key`);
       for (const row of statement.iterate()) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
-        if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (
+          (modelFilter || providerFilter) &&
+          !matchesModelFilter(parsed, modelFilter, providerFilter)
+        )
+          continue;
         const rowCwd =
           row.cwd !== null
             ? String(row.cwd)

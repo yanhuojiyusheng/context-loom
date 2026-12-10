@@ -31,6 +31,8 @@ class Element {
   listeners: Record<string, (event?: TestMouseEvent) => void> = {};
   open = false;
   clientWidth = 800;
+  scrollTop = 0;
+  scrollLeft = 0;
   style: Record<string, string> = {};
   scrolled = false;
   focused = false;
@@ -8037,4 +8039,386 @@ test('delete and purge modals support selecting Loom-only or Pi-history category
     query: '',
     kind: 'loom',
   });
+});
+
+test('clicking a specific model in the overview chart filters home sessions and syncs clearing', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const gptOpenaiPath = `${basePath}&model=gpt-5&provider=openai`;
+  const claudeOnlyPath = `${basePath}&model=claude-sonnet-4`;
+  const rowGpt = {
+    key: 'session:s-gpt',
+    sessionId: 's-gpt',
+    sourceId: null,
+    source: null,
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 500,
+    tokenCount: 2,
+    cost: { amount: 0.01, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-02T00:00:00.000Z',
+    sessionName: '含 GPT-5 会话',
+    firstUser: '含 GPT-5 会话',
+  };
+  const rowClaude = {
+    key: 'session:s-claude',
+    sessionId: 's-claude',
+    sourceId: null,
+    source: null,
+    conflict: false,
+    requests: 1,
+    interrupted: 0,
+    tokens: 300,
+    tokenCount: 1,
+    cost: { amount: 0.01, covered: 1, count: 1 },
+    model: 'claude-sonnet-4',
+    updated: '2026-04-01T00:00:00.000Z',
+    sessionName: '含 Claude 会话',
+    firstUser: '含 Claude 会话',
+  };
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 2,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowGpt, rowClaude],
+    }),
+    [gptOpenaiPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowGpt],
+    }),
+    [claudeOnlyPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowClaude],
+    }),
+    '/api/home/overview': () => ({
+      ready: true,
+      stale: false,
+      generatedAt: '2026-04-02T00:00:00.000Z',
+      totals: [
+        {
+          amount: 0.02,
+          covered: 3,
+          count: 3,
+          modelUsage: [
+            {
+              day: '2026-04-02',
+              provider: 'openai',
+              model: 'gpt-5',
+              tokens: 500,
+              tokenCount: 2,
+              amount: 0.01,
+              costCount: 2,
+              count: 2,
+            },
+            {
+              day: '2026-04-01',
+              provider: 'anthropic',
+              model: 'claude-sonnet-4',
+              tokens: 300,
+              tokenCount: 1,
+              amount: 0.01,
+              costCount: 1,
+              count: 1,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  clickIn(app.el('home-overview'), '所有');
+
+  // 1) In provider split, clicking a provider drills down WITHOUT filtering sessions yet.
+  const providerRows = descendants([app.el('home-overview')]).filter(
+    (node) => node.className === 'model-chart-legend-item',
+  );
+  const openaiBtn = providerRows.find((node) => node.text().includes('OpenAI'));
+  assert(openaiBtn?.listeners.click);
+  openaiBtn.listeners.click();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, true);
+  assert.equal(
+    app.calls.some((call) => call.path.includes('model=')),
+    false,
+  );
+
+  // Clicking a specific model inside provider drilldown filters sessions with model + provider.
+  const drillModelBtn = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-legend-item' && node.text().includes('gpt-5'),
+  );
+  assert(drillModelBtn?.listeners.click);
+  drillModelBtn.listeners.click();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, false);
+  assert.match(app.el('session-model-filter').text(), /模型：gpt-5 · OpenAI/);
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /含 GPT-5 会话/);
+  assert.equal(app.el('session-count').textContent, '找到 1 个匹配会话');
+
+  // Clicking the chip's clear button clears the model filter and refreshes all sessions.
+  const chipClear = descendants([app.el('session-model-filter')]).find(
+    (node) => node.tagName === 'button',
+  );
+  assert(chipClear?.listeners.click);
+  chipClear.listeners.click();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, true);
+  assert.equal(app.el('sessions').children.length, 2);
+
+  // 2) In "模型" split, clicking a model filters sessions by model only (no provider param).
+  clickIn(app.el('home-overview'), '模型');
+  const claudeBtn = descendants([app.el('home-overview')]).find(
+    (node) =>
+      node.className === 'model-chart-legend-item' && node.text().includes('claude-sonnet-4'),
+  );
+  assert(claudeBtn?.listeners.click);
+  claudeBtn.listeners.click();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, false);
+  assert.match(app.el('session-model-filter').text(), /模型：claude-sonnet-4/);
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /含 Claude 会话/);
+
+  // Clicking "显示全部模型" clears the filter.
+  clickIn(app.el('home-overview'), '显示全部模型');
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, true);
+  assert.equal(app.el('sessions').children.length, 2);
+});
+
+test('model chart preserves legend and horizontal scroll position across overview and session refreshes', async () => {
+  let overviewTick = 1;
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:s-1',
+          sessionId: 's-1',
+          sourceId: null,
+          source: null,
+          conflict: false,
+          requests: overviewTick,
+          interrupted: 0,
+          tokens: 500 * overviewTick,
+          tokenCount: overviewTick,
+          cost: { amount: 0.01 * overviewTick, covered: overviewTick, count: overviewTick },
+          model: 'gpt-5',
+          updated: `2026-04-02T00:00:0${overviewTick}.000Z`,
+          sessionName: '测试会话',
+          firstUser: '测试会话',
+        },
+      ],
+    }),
+    '/api/home/overview': () => ({
+      ready: true,
+      stale: false,
+      generatedAt: `2026-04-02T00:00:0${overviewTick}.000Z`,
+      totals: [
+        {
+          amount: 0.01 * overviewTick,
+          covered: overviewTick,
+          count: overviewTick,
+          modelUsage: [
+            {
+              day: '2026-04-02',
+              provider: 'openai',
+              model: 'gpt-5',
+              tokens: 500 * overviewTick,
+              tokenCount: overviewTick,
+              amount: 0.01 * overviewTick,
+              costCount: overviewTick,
+              count: overviewTick,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  clickIn(app.el('home-overview'), '所有');
+  const firstLegend = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-legend',
+  );
+  const firstScroller = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-scroll',
+  );
+  assert(firstLegend && firstScroller);
+  firstLegend.scrollTop = 120;
+  firstLegend.listeners.scroll?.();
+  firstScroller.scrollLeft = 75;
+  firstScroller.listeners.scroll?.();
+
+  // Polling with an updated overview snapshot re-renders the chart but preserves scroll offsets.
+  overviewTick = 2;
+  await app.poll();
+  await tick();
+  await tick();
+  const nextLegend = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-legend',
+  );
+  const nextScroller = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-scroll',
+  );
+  assert(nextLegend && nextScroller);
+  assert.equal(nextLegend.scrollTop, 120);
+  assert.equal(nextScroller.scrollLeft, 75);
+});
+
+test('clicking 其他 in the overview chart expands folded models and allows selecting them to filter sessions', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const tailModelPath = `${basePath}&model=model-tail-9`;
+  const rowAll = {
+    key: 'session:s-all',
+    sessionId: 's-all',
+    sourceId: null,
+    source: null,
+    conflict: false,
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    cost: { amount: 0, covered: 1, count: 1 },
+    model: 'model-1',
+    updated: '2026-04-02T00:00:00.000Z',
+    sessionName: '普通会话',
+    firstUser: '普通会话',
+  };
+  const rowTail = {
+    ...rowAll,
+    key: 'session:s-tail',
+    sessionId: 's-tail',
+    model: 'model-tail-9',
+    sessionName: '尾部模型会话',
+    firstUser: '尾部模型会话',
+  };
+  const modelUsage = Array.from({ length: 9 }, (_, i) => ({
+    day: '2026-04-02',
+    provider: 'openai',
+    model: i < 7 ? `model-${i + 1}` : `model-tail-${i + 1}`,
+    tokens: (10 - i) * 100,
+    tokenCount: 1,
+    amount: 0.01,
+    costCount: 1,
+    count: 1,
+  }));
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 2,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowAll, rowTail],
+    }),
+    [tailModelPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowTail],
+    }),
+    '/api/home/overview': () => ({
+      ready: true,
+      stale: false,
+      generatedAt: '2026-04-02T00:00:00.000Z',
+      totals: [{ amount: 0.09, covered: 9, count: 9, modelUsage }],
+    }),
+  });
+  clickIn(app.el('home-overview'), '所有');
+  clickIn(app.el('home-overview'), '模型');
+
+  // Collapsed by default: "其他 (2)" is clickable and aria-expanded="false".
+  let otherToggle = descendants([app.el('home-overview')]).find(
+    (node) => node.dataset.chartModel === '__other__',
+  );
+  assert(otherToggle);
+  assert.equal(otherToggle.disabled, false);
+  assert.equal(otherToggle.attributes['aria-expanded'], 'false');
+  assert.doesNotMatch(app.el('home-overview').text(), /model-tail-9/);
+
+  // Click "其他 (2)" -> expands tail models into .model-chart-other-list.
+  otherToggle.listeners.click?.();
+  otherToggle = descendants([app.el('home-overview')]).find(
+    (node) => node.dataset.chartModel === '__other__',
+  );
+  assert.equal(otherToggle?.attributes['aria-expanded'], 'true');
+  const tailBtn = descendants([app.el('home-overview')]).find(
+    (node) => node.dataset.chartModel === 'model-tail-9',
+  );
+  assert(tailBtn?.listeners.click);
+
+  // Clicking the expanded tail model filters both chart and session list.
+  tailBtn.listeners.click();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, false);
+  assert.match(app.el('session-model-filter').text(), /模型：model-tail-9/);
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /尾部模型会话/);
+
+  // Resetting returns to full list and clicking "其他 (2)" again collapses it.
+  clickIn(app.el('home-overview'), '显示全部模型');
+  await tick();
+  await tick();
+  otherToggle = descendants([app.el('home-overview')]).find(
+    (node) => node.dataset.chartModel === '__other__',
+  );
+  assert.equal(otherToggle?.attributes['aria-expanded'], 'true');
+  otherToggle?.listeners.click?.();
+  otherToggle = descendants([app.el('home-overview')]).find(
+    (node) => node.dataset.chartModel === '__other__',
+  );
+  assert.equal(otherToggle?.attributes['aria-expanded'], 'false');
+  assert.doesNotMatch(app.el('home-overview').text(), /model-tail-9/);
 });

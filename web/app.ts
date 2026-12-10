@@ -458,6 +458,10 @@ let sessionSort: SessionSort = 'updated';
 let sessionDir: 'asc' | 'desc' = 'desc';
 let sessionQuery = '';
 let homeRenderedQuery = '';
+let sessionModelFilter = '';
+let sessionProviderFilter = '';
+let homeRenderedModel = '';
+let homeRenderedProvider = '';
 let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
@@ -466,9 +470,91 @@ const homeViewTrashButton = el('home-view-trash') as HTMLButtonElement;
 const sessionWorkspaceSelect = el('session-workspace') as HTMLSelectElement;
 const sessionSearchInput = el('session-search') as HTMLInputElement;
 const sessionSearchClear = el('session-search-clear') as HTMLButtonElement;
+const sessionModelFilterChip = el('session-model-filter');
 const selectAllSessions = el('select-all-sessions') as HTMLInputElement;
 const deleteSessionsButton = el('delete-sessions') as HTMLButtonElement;
 const sessionSelectionHint = el('session-selection-hint');
+function activeChartModelFilter(): { model: string; provider: string; label: string } | null {
+  if (modelChartSplit === 'provider') {
+    if (!selectedChartModel || !selectedChartDrillModel) return null;
+    return {
+      model: selectedChartDrillModel,
+      provider: selectedChartModel,
+      label: `${selectedChartDrillModel} · ${providerDisplayName(selectedChartModel)}`,
+    };
+  }
+  if (modelChartSplit === 'modelAt') {
+    if (!selectedChartModel) return null;
+    const sep = selectedChartModel.indexOf('\0');
+    if (sep < 0) return { model: selectedChartModel, provider: '', label: selectedChartModel };
+    const provider = selectedChartModel.slice(0, sep);
+    const model = selectedChartModel.slice(sep + 1);
+    return {
+      model,
+      provider,
+      label: `${model} · ${providerDisplayName(provider)}`,
+    };
+  }
+  if (!selectedChartModel) return null;
+  return { model: selectedChartModel, provider: '', label: selectedChartModel };
+}
+function formatSessionModelLabel(model: string, provider: string): string {
+  return provider ? `${model} · ${providerDisplayName(provider)}` : model;
+}
+let activeModelChartPanel: HTMLElement | null = null;
+let activeModelChartLegend: HTMLElement | null = null;
+let activeModelChartScroller: HTMLElement | null = null;
+let modelChartLegendScrollTop = 0;
+let modelChartScrollLeft = 0;
+let homeOverviewRenderedSignature: string | null = null;
+function captureModelChartScroll() {
+  if (activeModelChartLegend) modelChartLegendScrollTop = activeModelChartLegend.scrollTop;
+  if (activeModelChartScroller) modelChartScrollLeft = activeModelChartScroller.scrollLeft;
+}
+function restoreModelChartScroll() {
+  if (activeModelChartLegend) activeModelChartLegend.scrollTop = modelChartLegendScrollTop;
+  if (activeModelChartScroller) activeModelChartScroller.scrollLeft = modelChartScrollLeft;
+}
+function renderSessionModelFilterChip() {
+  if (!sessionModelFilter) {
+    sessionModelFilterChip.hidden = true;
+    sessionModelFilterChip.replaceChildren();
+    return;
+  }
+  const label = formatSessionModelLabel(sessionModelFilter, sessionProviderFilter);
+  const text = node('span', `模型：${label}`, 'session-model-filter-text');
+  text.title = `当前仅显示至少有一次请求使用过「${label}」的会话`;
+  const clear = node('button', '×', 'session-model-filter-clear');
+  clear.type = 'button';
+  clear.setAttribute('aria-label', `清除模型筛选 ${label}`);
+  clear.title = '清除模型筛选';
+  clear.addEventListener('click', () => {
+    if (modelChartSplit === 'provider' && selectedChartDrillModel) {
+      selectedChartDrillModel = undefined;
+    } else {
+      selectedChartModel = undefined;
+      selectedChartDrillModel = undefined;
+    }
+    if (activeModelChartPanel) modelUsageChart(activeModelChartPanel);
+    syncHomeModelFilter();
+  });
+  sessionModelFilterChip.hidden = false;
+  sessionModelFilterChip.replaceChildren(text, clear);
+}
+function syncHomeModelFilter() {
+  const next = activeChartModelFilter();
+  const nextModel = next?.model ?? '';
+  const nextProvider = next?.provider ?? '';
+  if (nextModel === sessionModelFilter && nextProvider === sessionProviderFilter) return;
+  sessionModelFilter = nextModel;
+  sessionProviderFilter = nextProvider;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  sessionPage = 0;
+  renderSessionModelFilterChip();
+  syncHomeSelectionControls();
+  if (sessionId === null) void refresh();
+}
 function workspaceFilterLabel(cwd: string): string {
   return cwd === noWorkspaceFilter ? '未记录路径' : cwd;
 }
@@ -567,8 +653,8 @@ function formatTrashBadge(data: HomeSessionRow): string {
   const action = data.trashKind === 'pi' ? '双击从 Pi 恢复' : '双击恢复';
   return ` · ${expiryText}（${action}）`;
 }
-function allFilterKey(query: string, workspace: string): string {
-  return JSON.stringify([query, workspace]);
+function allFilterKey(query: string, workspace: string, model = '', provider = ''): string {
+  return JSON.stringify([query, workspace, model, provider]);
 }
 function pendingKindsFor(
   ops: ReadonlyArray<{ filterKey: string; kind: HomeSessionDeleteKind }>,
@@ -593,6 +679,8 @@ function applyPendingHomeDeletes(
   query: string,
   workspace: string,
   view: HomeView,
+  model = '',
+  provider = '',
 ): {
   rows: HomeSessionRow[];
   total: number;
@@ -601,7 +689,7 @@ function applyPendingHomeDeletes(
   selectablePiTotal: number | null;
   selectableLoomTotal: number | null;
 } {
-  const filterKey = allFilterKey(query, workspace);
+  const filterKey = allFilterKey(query, workspace, model, provider);
   if (view === 'trash') {
     const purging = pendingKindsFor(pendingPurgeAllOps, filterKey);
     const purgingAll = purging.loom && purging.pi;
@@ -984,6 +1072,9 @@ async function deleteSelectedHomeSessions() {
   const categoryChoice = { loom: true, pi: true };
   const filterScopeText = [
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
+    sessionModelFilter
+      ? `使用过模型「${formatSessionModelLabel(sessionModelFilter, sessionProviderFilter)}」的`
+      : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
   ].join('');
   const resolveCategoryState = () => {
@@ -1158,7 +1249,9 @@ async function deleteSelectedHomeSessions() {
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
   const activeQuery = sessionQuery;
   const activeWorkspace = sessionWorkspace;
-  const filterKey = allFilterKey(activeQuery, activeWorkspace);
+  const activeModel = sessionModelFilter;
+  const activeProvider = sessionProviderFilter;
+  const filterKey = allFilterKey(activeQuery, activeWorkspace, activeModel, activeProvider);
   const actionView = homeView;
   selectAllMatching = false;
   selectedHomeSessions.clear();
@@ -1194,6 +1287,8 @@ async function deleteSelectedHomeSessions() {
       activeQuery,
       activeWorkspace,
       actionView,
+      activeModel,
+      activeProvider,
     );
     homeRows = effective.rows;
     homeSessionTotal = effective.total;
@@ -1212,6 +1307,8 @@ async function deleteSelectedHomeSessions() {
         query: activeQuery,
         ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
         ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
+        ...(activeModel ? { model: activeModel } : {}),
+        ...(activeProvider ? { provider: activeProvider } : {}),
       }
     : {
         sessions: targetChosen.map((item) => ({
@@ -5110,6 +5207,7 @@ let modelChartSplit: 'provider' | 'modelAt' | 'model' = 'provider';
 let modelChartDays: 1 | 7 | 30 | undefined = 30;
 let selectedChartModel: string | undefined;
 let selectedChartDrillModel: string | undefined;
+let modelChartOtherExpanded = false;
 
 const CHART_PALETTE = [
   '#2f6f55',
@@ -5208,6 +5306,10 @@ function focusChartButton(panel: HTMLElement, match: (button: HTMLButtonElement)
 }
 
 function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
+  captureModelChartScroll();
+  activeModelChartPanel = panel;
+  activeModelChartLegend = null;
+  activeModelChartScroller = null;
   panel.replaceChildren();
   const header = node('div', undefined, 'model-chart-header');
   const leftControls = node('div', undefined, 'model-chart-left');
@@ -5251,9 +5353,12 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
         modelChartSplit = split;
         selectedChartModel = undefined;
         selectedChartDrillModel = undefined;
+        modelChartOtherExpanded = false;
+        modelChartLegendScrollTop = 0;
       }
       modelUsageChart(panel);
       focusChartButton(panel, (candidate) => candidate.textContent === label);
+      syncHomeModelFilter();
     });
     splitSwitch.append(button);
   }
@@ -5351,7 +5456,10 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       reset.addEventListener('click', () => {
         selectedChartModel = undefined;
         selectedChartDrillModel = undefined;
+        modelChartOtherExpanded = false;
+        modelChartLegendScrollTop = 0;
         modelUsageChart(panel);
+        syncHomeModelFilter();
       });
       panel.append(reset);
     }
@@ -5773,11 +5881,14 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       if (drillingProvider && selectedChartDrillModel) {
         selectedChartDrillModel = undefined;
       } else {
+        if (drillingProvider) modelChartOtherExpanded = false;
         selectedChartModel = undefined;
         selectedChartDrillModel = undefined;
       }
+      modelChartLegendScrollTop = 0;
       modelUsageChart(panel);
       focusChartButton(panel, (candidate) => candidate.dataset.chartModel !== undefined);
+      syncHomeModelFilter();
     });
     legendHeading.append(reset);
   }
@@ -5792,24 +5903,41 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     covered: number,
     totalCount: number,
     interactive: boolean,
+    options?: {
+      container?: HTMLElement;
+      emphasizeId?: string;
+      toggleOther?: boolean;
+    },
   ) => {
     const value = metricOf(entry);
+    const toggleOther = options?.toggleOther === true;
     const item = node(
       'button',
       undefined,
-      `model-chart-legend-item${interactive ? '' : ' is-plain'}`,
+      `model-chart-legend-item${toggleOther ? ' is-other-toggle' : interactive ? '' : ' is-plain'}`,
     );
     item.type = 'button';
     item.dataset.chartModel = entry.id;
-    const pressed = activeFilter === entry.id;
-    item.setAttribute('aria-pressed', String(pressed));
-    if (interactive) {
+    if (toggleOther) {
+      item.setAttribute('aria-expanded', String(modelChartOtherExpanded));
+      item.addEventListener('click', () => {
+        modelChartOtherExpanded = !modelChartOtherExpanded;
+        modelUsageChart(panel);
+        focusChartButton(panel, (candidate) => candidate.dataset.chartModel === '__other__');
+      });
+    } else if (interactive) {
+      const pressed = activeFilter === entry.id;
+      item.setAttribute('aria-pressed', String(pressed));
       item.addEventListener('click', () => {
         if (drillingProvider) {
           selectedChartDrillModel = selectedChartDrillModel === entry.id ? undefined : entry.id;
         } else {
           selectedChartModel = selectedChartModel === entry.id ? undefined : entry.id;
           selectedChartDrillModel = undefined;
+          if (modelChartSplit === 'provider') {
+            modelChartOtherExpanded = false;
+            modelChartLegendScrollTop = 0;
+          }
         }
         modelUsageChart(panel);
         focusChartButton(
@@ -5817,12 +5945,15 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
           (candidate) =>
             candidate.dataset.chartModel === entry.id || candidate.dataset.chartModel !== undefined,
         );
+        syncHomeModelFilter();
       });
     } else {
+      item.setAttribute('aria-pressed', 'false');
       item.disabled = true;
     }
-    item.addEventListener('mouseenter', () => emphasize(entry.id));
-    item.addEventListener('focus', () => emphasize(entry.id));
+    const hoverId = options?.emphasizeId ?? entry.id;
+    item.addEventListener('mouseenter', () => emphasize(hoverId));
+    item.addEventListener('focus', () => emphasize(hoverId));
     item.addEventListener('mouseleave', () => emphasize(null));
     item.addEventListener('blur', () => emphasize(null));
 
@@ -5833,6 +5964,9 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     nameWrap.title = `${entry.label}${entry.at ?? ''}`;
     nameWrap.append(node('span', entry.label, 'model-chart-name-main'));
     if (entry.at) nameWrap.append(node('span', entry.at, 'model-chart-at'));
+    if (toggleOther) {
+      nameWrap.append(node('span', modelChartOtherExpanded ? '▾' : '▸', 'model-chart-other-caret'));
+    }
     const valueLabel = node(
       'strong',
       covered ? formatMetric(value) : '未知',
@@ -5867,7 +6001,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     }
     const details = node('small', metaParts.join(' · '), 'model-chart-model-detail');
     item.append(labelRow, track, details);
-    legend.append(item);
+    (options?.container ?? legend).append(item);
   };
 
   for (const entry of topSeries) {
@@ -5902,7 +6036,23 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       restCovered += cov?.covered ?? coveredOf(entry);
       restTotalCount += cov?.count ?? entry.count;
     }
-    renderLegendRow(restCombined, CHART_OTHER_COLOR, restCovered, restTotalCount, false);
+    renderLegendRow(restCombined, CHART_OTHER_COLOR, restCovered, restTotalCount, true, {
+      toggleOther: true,
+    });
+    if (modelChartOtherExpanded) {
+      const otherList = node('div', undefined, 'model-chart-other-list');
+      for (const entry of restSeries) {
+        const cov = coverageBySeries.get(entry.id) ?? {
+          covered: coveredOf(entry),
+          count: entry.count,
+        };
+        renderLegendRow(entry, CHART_OTHER_COLOR, cov.covered, cov.count, true, {
+          container: otherList,
+          emphasizeId: '__other__',
+        });
+      }
+      legend.append(otherList);
+    }
   } else if (activeFilter && !topIds.has(activeFilter)) {
     const chosen = restSeries.find((entry) => entry.id === activeFilter);
     if (chosen) {
@@ -5916,11 +6066,20 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
 
   const layout = node('div', undefined, 'model-chart-layout');
   layout.append(scroller, legend);
+  scroller.addEventListener('scroll', () => {
+    modelChartScrollLeft = scroller.scrollLeft;
+  });
+  legend.addEventListener('scroll', () => {
+    modelChartLegendScrollTop = legend.scrollTop;
+  });
+  activeModelChartScroller = scroller;
+  activeModelChartLegend = legend;
   const chartHint =
     effectiveSplit === 'provider'
-      ? '点击任意供应商可下钻查看其模型分布；按 UTC 日期统计，费用为估算值。'
-      : '点击任意排行项可单独筛选；按 UTC 日期统计，费用为估算值。';
+      ? '点击任意供应商可下钻查看其模型分布，再点击模型可联动筛选下方会话；按 UTC 日期统计，费用为估算值。'
+      : '点击任意模型可单独查看并联动筛选下方会话；按 UTC 日期统计，费用为估算值。';
   panel.append(layout, node('p', chartHint, 'muted overview-hint'));
+  restoreModelChartScroll();
   return panel;
 }
 function renderOverview(
@@ -5929,10 +6088,23 @@ function renderOverview(
   home = false,
   costItems: Summary[] = items,
   capturedCount = items.length,
+  legacyErrorNote = false,
 ) {
   const section = el(home ? 'home-overview' : 'session-overview');
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   if (home) {
+    const histories = piSources.filter((source) => !source.hidden);
+    const signature = JSON.stringify([
+      homeOverviewGeneratedAt,
+      homeCostStale,
+      homeCostError,
+      capturedCount,
+      histories.length > 0,
+      legacyErrorNote,
+      homeCostTotals,
+    ]);
+    if (section.children.length > 0 && homeOverviewRenderedSignature === signature) return;
+    captureModelChartScroll();
     const head = node('div', undefined, 'overview-head');
     head.append(node('h2', '所有会话总览'));
     const statusParts: string[] = [];
@@ -6072,7 +6244,6 @@ function renderOverview(
     );
     strip.append(providerCell);
 
-    const histories = piSources.filter((source) => !source.hidden);
     const note = node(
       'p',
       `当前页 ${capturedCount} 次请求；总量为各次请求累计，按官方价格快照估算（非实际账单）。${histories.length ? '已合并 pi 历史上报用量，无法确认的重复记录可能重复计入。' : ''}${!homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
@@ -6082,6 +6253,9 @@ function renderOverview(
       '历史上下文会重复计入；缓存命中率按有完整缓存数据的输入 token 加权；缺少价格、时段或用量的记录未计入对应总额。';
 
     section.append(strip, modelUsageChart(), note);
+    if (legacyErrorNote) section.append(node('p', '费用汇总读取失败。', 'muted overview-hint'));
+    homeOverviewRenderedSignature = signature;
+    restoreModelChartScroll();
     return;
   }
 
@@ -8347,13 +8521,15 @@ function renderHomeSummary() {
   renderOverview([], [], true);
   syncHomeViewControls();
   renderWorkspaceOptions();
+  renderSessionModelFilterChip();
   const staleSuffix = homeRowsStale ? '（更新中）' : '';
+  const hasSearchOrModelFilter = Boolean(sessionQuery || sessionModelFilter);
   el('session-count').textContent =
     homeView === 'trash'
-      ? sessionQuery
+      ? hasSearchOrModelFilter
         ? `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
         : `回收站 ${homeSessionTotal} 个会话${staleSuffix}`
-      : sessionQuery
+      : hasSearchOrModelFilter
         ? `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
         : `${homeSessionTotal} 个会话${staleSuffix}`;
   const list = el('sessions');
@@ -8537,23 +8713,32 @@ function renderHomeSummary() {
   syncHomeSelectionControls();
   if (!homeRows?.length) {
     const row = node('tr');
+    const modelLabelText = sessionModelFilter
+      ? formatSessionModelLabel(sessionModelFilter, sessionProviderFilter)
+      : '';
     const cell = node(
       'td',
       homeView === 'trash'
         ? sessionQuery
           ? '回收站中未找到匹配该标题的会话。'
-          : sessionWorkspace
-            ? '回收站该路径下暂无会话。'
-            : '回收站为空。'
+          : modelLabelText
+            ? `回收站中未找到使用过模型「${modelLabelText}」的会话。`
+            : sessionWorkspace
+              ? '回收站该路径下暂无会话。'
+              : '回收站为空。'
         : sessionQuery
           ? homeRowsPending
             ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
             : '未找到匹配该标题的会话。'
-          : homeRowsPending
-            ? '正在准备会话列表，稍后会自动更新。'
-            : sessionWorkspace
-              ? '该路径下暂无会话。'
-              : '暂无会话。',
+          : modelLabelText
+            ? homeRowsPending
+              ? `未找到使用过模型「${modelLabelText}」的会话（会话列表仍在更新，稍后会自动刷新）。`
+              : `未找到使用过模型「${modelLabelText}」的会话。`
+            : homeRowsPending
+              ? '正在准备会话列表，稍后会自动更新。'
+              : sessionWorkspace
+                ? '该路径下暂无会话。'
+                : '暂无会话。',
       'empty',
     );
     cell.setAttribute('colspan', '7');
@@ -8664,9 +8849,10 @@ function renderList() {
       records,
       records.map((item) => cacheStats(item.usage)),
       true,
+      records,
+      records.length,
+      homeCostError,
     );
-    if (homeCostError)
-      el('home-overview').append(node('p', '费用汇总读取失败。', 'muted overview-hint'));
     el('session-count').textContent = `${homeSessionTotal} 个会话`;
     const list = el('sessions');
     list.replaceChildren();
@@ -8920,9 +9106,15 @@ async function refresh() {
       const requestQuery = sessionQuery;
       const requestView = homeView;
       const requestWorkspace = sessionWorkspace;
+      const requestModel = sessionModelFilter;
+      const requestProvider = sessionProviderFilter;
       const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
       const viewParam = requestView === 'trash' ? '&view=trash' : '';
       const cwdParam = requestWorkspace ? `&cwd=${encodeURIComponent(requestWorkspace)}` : '';
+      const modelParam = requestModel ? `&model=${encodeURIComponent(requestModel)}` : '';
+      const providerParam = requestProvider
+        ? `&provider=${encodeURIComponent(requestProvider)}`
+        : '';
       const page = await api<{
         total: number;
         trashTotal?: number;
@@ -8939,7 +9131,7 @@ async function refresh() {
         stale?: boolean;
         pending?: number;
       }>(
-        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}`,
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}`,
       );
       if (seq !== listSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -8976,6 +9168,8 @@ async function refresh() {
           requestQuery,
           requestWorkspace,
           requestView,
+          requestModel,
+          requestProvider,
         );
         const changed =
           JSON.stringify([
@@ -8992,6 +9186,8 @@ async function refresh() {
             homeRenderedQuery,
             homeRenderedView,
             homeRenderedWorkspace,
+            homeRenderedModel,
+            homeRenderedProvider,
           ]) !==
           JSON.stringify([
             effective.rows,
@@ -9007,6 +9203,8 @@ async function refresh() {
             requestQuery,
             requestView,
             requestWorkspace,
+            requestModel,
+            requestProvider,
           ]);
         homeRows = effective.rows;
         homeSessionTotal = effective.total;
@@ -9021,6 +9219,8 @@ async function refresh() {
         homeRenderedQuery = requestQuery;
         homeRenderedView = requestView;
         homeRenderedWorkspace = requestWorkspace;
+        homeRenderedModel = requestModel;
+        homeRenderedProvider = requestProvider;
         piSources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
         piSourcesAvailable = true;
         if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {
