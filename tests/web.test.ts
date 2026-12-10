@@ -579,6 +579,7 @@ for (const outcome of ['pending', 'failed'] as const) {
       await element('delete').click();
       assert.deepEqual(deleted, [], 'must not delete B while B has never been displayed');
       assert.equal(confirmations(), 0);
+      assert.equal(element('confirm-modal').hidden, true);
       assert.equal(element('delete').disabled, true);
     }
     pending.resolve(Response.json(record('B')));
@@ -602,20 +603,24 @@ test('delete handler rejects a selection whose detail has not loaded', async () 
   for (const listener of element('delete').listeners.get('click') ?? []) await listener();
   assert.deepEqual(deleted, []);
   assert.equal(confirmations(), 0);
+  assert.equal(element('confirm-modal').hidden, true);
   pending.resolve(Response.json(record('B')));
   await settle();
 });
 
 test('successful selection allows deleting the displayed record', async () => {
-  const { element, pending, deleted, confirmations } = await page();
+  const { element, pending, deleted } = await page();
   pending.resolve(Response.json(record('B')));
   await settle();
   assert.match(element('content').text(), /message-B/);
   assert.doesNotMatch(element('content').text(), /message-A/);
   assert.equal(element('delete').disabled, false);
-  await element('delete').click();
+  const deletion = element('delete').click();
+  assert.equal(element('confirm-modal').hidden, false);
+  await element('confirm-modal-ok').click();
+  await deletion;
   assert.deepEqual(deleted, ['/api/requests/B']);
-  assert.equal(confirmations(), 1);
+  assert.equal(element('confirm-modal').hidden, true);
 });
 
 test('usage shows reported tokens and cache rate in both views, with unknown for missing fields', async () => {

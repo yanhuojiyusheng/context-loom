@@ -1040,7 +1040,9 @@ function confirmDialog(input: ConfirmDialogStepInput | ConfirmDialogStepInput[])
   return new Promise<boolean>((resolve) => {
     activeConfirmDialog = { steps, index: 0, resolve, previousFocus: active };
     confirmModal.hidden = false;
-    document.addEventListener('keydown', onConfirmModalKeydown);
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onConfirmModalKeydown);
+    }
     renderActiveConfirmStep();
   });
 }
