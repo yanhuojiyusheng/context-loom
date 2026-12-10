@@ -248,8 +248,6 @@ async function page(
     cachedCount?: number;
   }[] = [];
   let poll: (() => void) | undefined;
-  let confirmation: boolean | boolean[] = true;
-  const prompts: string[] = [];
   const navigations: string[] = [];
   const windowListeners = new Map<string, () => void>();
   const scroll = { x: 0, y: 0 };
@@ -324,10 +322,10 @@ async function page(
     setTimeout: (callback: () => void) => {
       poll = callback;
     },
-    confirm: (message: string) => {
-      prompts.push(message);
-      if (Array.isArray(confirmation)) return confirmation.shift() ?? false;
-      return confirmation;
+    confirm: () => {
+      throw new Error(
+        'Native window.confirm must not be called; use the custom confirmation modal',
+      );
     },
     fetch: async (
       path: string,
@@ -560,11 +558,7 @@ async function page(
     pageShow: () => windowListeners.get('pageshow')?.(),
     dispatchDocument: (name: string, event: TestMouseEvent) => documentListeners.get(name)?.(event),
     documentListening: (name: string) => documentListeners.has(name),
-    prompts,
     navigations,
-    setConfirmation: (next: boolean | boolean[]) => {
-      confirmation = Array.isArray(next) ? [...next] : next;
-    },
     setRecords: (next: unknown[]) => {
       records = next;
     },
@@ -6470,6 +6464,8 @@ test('request deletion submits once while pending and allows a failed operation 
   const button = app.el('delete');
   assert(button.listeners.click);
   button.listeners.click();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  app.el('confirm-modal-ok').listeners.click?.();
   button.listeners.click();
   await tick();
   const deletes = () => app.calls.filter((call) => call.path === path && call.method === 'DELETE');
@@ -6481,6 +6477,7 @@ test('request deletion submits once while pending and allows a failed operation 
     method === 'DELETE' ? Promise.resolve(new Response(null, { status: 204 })) : request;
   app.setRecords([]);
   button.listeners.click();
+  app.el('confirm-modal-ok').listeners.click?.();
   button.listeners.click();
   await tick();
   assert.equal(deletes().length, 2);
@@ -6532,13 +6529,17 @@ test('missing source deletion explains its scope and requires confirmation', asy
     (item) => item.tagName === 'button' && /确认清理/.test(item.text()),
   );
   assert(button?.listeners.click);
-  view.setConfirmation(false);
   button.listeners.click();
+  assert.equal(view.el('confirm-modal').hidden, false);
+  assert.match(view.el('confirm-modal-title').textContent, /清理已消失来源/);
+  assert.match(view.el('confirm-modal-details').text(), /导入历史.*实际请求.*pi 源文件/);
+  view.el('confirm-modal-cancel').listeners.click?.();
   await tick();
-  assert.match(view.prompts[0] ?? '', /导入历史.*实际请求.*pi 源文件/);
+  assert.equal(view.el('confirm-modal').hidden, true);
   assert(!view.calls.some((call) => call.path.endsWith('/delete-missing')));
-  view.setConfirmation(true);
   button.listeners.click();
+  assert.equal(view.el('confirm-modal').hidden, false);
+  view.el('confirm-modal-ok').listeners.click?.();
   await tick();
   const deletion = view.calls.find(
     (call) => call.method === 'POST' && call.path.endsWith('/delete-missing'),
@@ -7275,11 +7276,14 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   assert.match(selectionHint.textContent, /已选当前页 \(2\).*选择全部 \(40\)/);
   assert.equal(deleteBtn.textContent, '删除所选 (2)');
 
-  // Cancelling current-page delete only prompts once (no 2nd confirm).
-  const promptsBeforeSingle = app.prompts.length;
-  app.setConfirmation([false]);
+  // Cancelling current-page delete shows single-step modal (no step badge) and closes cleanly on Cancel.
   deleteBtn.listeners.click?.();
-  assert.equal(app.prompts.length, promptsBeforeSingle + 1);
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-step').hidden, true);
+  assert.equal(app.el('confirm-modal-title').textContent, '移入回收站');
+  app.el('confirm-modal-cancel').listeners.click?.();
+  await tick();
+  assert.equal(app.el('confirm-modal').hidden, true);
 
   // 2nd click on header multi-select checkbox -> expands to select all 40 matching sessions.
   selectAll.checked = false;
@@ -7307,16 +7311,21 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   selectAll.listeners.change?.();
   assert.equal(deleteBtn.textContent, '删除全部 (40)');
 
-  // Cancelling on the second confirmation aborts deletion (two prompts shown with Pi vs Loom counts).
-  const promptsBeforeAllCancel = app.prompts.length;
-  app.setConfirmation([true, false]);
+  // Cancelling on the second step aborts deletion (two steps shown in modal with Pi vs Loom counts).
   deleteBtn.listeners.click?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-step').hidden, false);
+  assert.equal(app.el('confirm-modal-step').textContent, '第 1 / 2 步');
+  assert.match(app.el('confirm-modal-message').textContent, /含 Pi 历史 12 条，Loom 独占 28 条/);
+  assert.match(app.el('confirm-modal-details').text(), /28 个 Loom 独占会话/);
+  assert.match(app.el('confirm-modal-details').text(), /12 个含 Pi 历史的会话/);
+  app.el('confirm-modal-ok').listeners.click?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-step').textContent, '第 2 / 2 步');
+  assert.match(app.el('confirm-modal-message').textContent, /含 Pi 历史 12 条，Loom 独占 28 条/);
+  app.el('confirm-modal-cancel').listeners.click?.();
   await tick();
-  assert.equal(app.prompts.length, promptsBeforeAllCancel + 2);
-  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /含 Pi 历史 12 条，Loom 独占 28 条/);
-  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /28 个 Loom 独占会话/);
-  assert.match(app.prompts[promptsBeforeAllCancel] ?? '', /12 个含 Pi 历史的会话/);
-  assert.match(app.prompts[promptsBeforeAllCancel + 1] ?? '', /含 Pi 历史 12 条，Loom 独占 28 条/);
+  assert.equal(app.el('confirm-modal').hidden, true);
   assert.equal(
     app.calls.some((call) => call.path === '/api/home/sessions/delete'),
     false,
@@ -7324,9 +7333,12 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   );
   assert.equal(deleteBtn.hidden, false);
 
-  // Confirming twice -> UI IMMEDIATELY hides deleted rows from normal view while POST runs in background.
-  app.setConfirmation([true, true]);
+  // Confirming both steps -> UI IMMEDIATELY hides deleted rows from normal view while POST runs in background.
   deleteBtn.listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  assert.equal(app.el('confirm-modal').hidden, true);
   assert.equal(app.el('session-count').textContent, '0 个会话');
   assert.equal(viewTrashBtn.textContent, '回收站 (40)');
   assert.equal(deleteBtn.hidden, true);
@@ -7370,18 +7382,26 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   assert.equal(selectAll.disabled, false);
   assert.equal(deleteBtn.hidden, true);
 
-  // Double-clicking and choosing Cancel does not call restore.
-  app.setConfirmation(false);
+  // Double-clicking and pressing Escape cancels restore and removes keydown listener.
   deletedRow.listeners.dblclick?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.match(app.el('confirm-modal-ok').className, /\bis-primary\b/);
+  app.dispatchDocument('keydown', {
+    key: 'Escape',
+    preventDefault() {},
+  } as unknown as TestMouseEvent);
   await tick();
+  assert.equal(app.el('confirm-modal').hidden, true);
   assert.equal(
     app.calls.some((call) => call.path === '/api/home/sessions/restore'),
     false,
   );
 
-  // Double-clicking and choosing OK calls restore and removes row from Recycle Bin.
-  app.setConfirmation(true);
+  // Double-clicking and clicking OK calls restore and removes row from Recycle Bin.
   deletedRow.listeners.dblclick?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
   await tick();
   await tick();
   const restoreCall = app.calls.find((call) => call.path === '/api/home/sessions/restore');
@@ -7393,19 +7413,22 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   });
   assert.equal(viewTrashBtn.textContent, '回收站 (39)');
 
-  // Selecting all in Recycle Bin shows 永久清空全部 (39) and requires two confirmations.
+  // Selecting all in Recycle Bin shows 永久清空全部 (39) and requires two steps in modal.
   selectAll.checked = true;
   selectAll.listeners.change?.();
   assert.equal(deleteBtn.textContent, '永久清空所选 (1)');
   selectAll.checked = false;
   selectAll.listeners.change?.();
   assert.equal(deleteBtn.textContent, '永久清空全部 (39)');
-  const promptsBeforePurgeAll = app.prompts.length;
-  app.setConfirmation([true, true]);
   deleteBtn.listeners.click?.();
-  assert.equal(app.prompts.length, promptsBeforePurgeAll + 2);
-  assert.match(app.prompts[promptsBeforePurgeAll] ?? '', /永久清空回收站中全部 39 个/);
-  assert.match(app.prompts[promptsBeforePurgeAll] ?? '', /含 Pi 历史 11 条，Loom 独占 28 条/);
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-step').textContent, '第 1 / 2 步');
+  assert.match(app.el('confirm-modal-message').textContent, /永久清空回收站中全部 39 个/);
+  assert.match(app.el('confirm-modal-message').textContent, /含 Pi 历史 11 条，Loom 独占 28 条/);
+  app.el('confirm-modal-ok').listeners.click?.();
+  assert.equal(app.el('confirm-modal-step').textContent, '第 2 / 2 步');
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
   assert.equal(app.el('session-count').textContent, '回收站 0 个会话');
   assert.equal(viewTrashBtn.textContent, '回收站');
   assert.match(app.el('sessions').text(), /回收站为空/);
@@ -7428,20 +7451,21 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   assert(restoredCheckbox);
   assert.equal(restoredCheckbox.disabled, false);
 
-  // Deleting an individual / current-page selection requires only ONE confirmation (no 2nd confirm).
+  // Deleting an individual / current-page selection requires only ONE step in modal (no step badge).
   restoredCheckbox.checked = true;
   restoredCheckbox.listeners.change?.();
   assert.equal(deleteBtn.textContent, '删除所选 (1)');
-  const promptsBeforeOneConfirm = app.prompts.length;
   const deleteCallsBefore = app.calls.filter(
     (call) => call.path === '/api/home/sessions/delete',
   ).length;
-  app.setConfirmation([true, false]);
   deleteBtn.listeners.click?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-step').hidden, true);
+  app.el('confirm-modal-ok').listeners.click?.();
   await tick();
   await tick();
   await tick();
-  assert.equal(app.prompts.length, promptsBeforeOneConfirm + 1);
+  assert.equal(app.el('confirm-modal').hidden, true);
   const deleteCallsAfter = app.calls.filter((call) => call.path === '/api/home/sessions/delete');
   assert.equal(deleteCallsAfter.length, deleteCallsBefore + 1);
   assert.deepEqual(JSON.parse(deleteCallsAfter.at(-1)?.body ?? '{}'), {
@@ -7516,11 +7540,13 @@ test('header multi-select stays enabled when current page is all trashed but lat
   assert.doesNotMatch(selectAll.className, /\bis-select-all-matching\b/);
   assert.equal(deleteBtn.hidden, true);
 
-  // Select all again and confirm twice -> deletes all 15 and then disables header checkbox when 0 remain.
+  // Select all again and confirm both steps -> deletes all 15 and then disables header checkbox when 0 remain.
   selectAll.checked = true;
   selectAll.listeners.change?.();
-  app.setConfirmation([true, true]);
   deleteBtn.listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
   await tick();
   await tick();
   await tick();
@@ -7625,10 +7651,23 @@ test('workspace path switcher filters home sessions and scopes select-all deleti
   selectAll.checked = false;
   selectAll.listeners.change?.();
   assert.equal(deleteBtn.textContent, '删除全部匹配 (2)');
-  const promptIdx = app.prompts.length;
-  app.setConfirmation([true, true]);
   deleteBtn.listeners.click?.();
-  assert.match(app.prompts[promptIdx] ?? '', /路径「\/work\/alpha」中/);
+  assert.match(app.el('confirm-modal-message').textContent, /路径「\/work\/alpha」中/);
+  // Clicking the dimmed backdrop cancels cleanly.
+  app.el('confirm-modal').listeners.click?.({
+    target: app.el('confirm-modal'),
+  } as unknown as TestMouseEvent);
+  await tick();
+  assert.equal(app.el('confirm-modal').hidden, true);
+  assert.equal(
+    app.calls.some((call) => call.path === '/api/home/sessions/delete'),
+    false,
+  );
+  // Confirming both steps runs the scoped delete.
+  deleteBtn.listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
   await tick();
   await tick();
   await tick();

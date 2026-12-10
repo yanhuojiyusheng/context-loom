@@ -739,7 +739,117 @@ selectAllSessions.addEventListener('change', () => {
   }
   syncHomeSelectionControls();
 });
-function deleteSelectedHomeSessions() {
+interface ConfirmDialogStep {
+  title: string;
+  message: string;
+  details?: string[];
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'primary' | 'danger';
+}
+const confirmModal = el('confirm-modal');
+const confirmModalTitle = el('confirm-modal-title');
+const confirmModalStep = el('confirm-modal-step');
+const confirmModalMessage = el('confirm-modal-message');
+const confirmModalDetails = el('confirm-modal-details');
+const confirmModalCancel = el('confirm-modal-cancel') as HTMLButtonElement;
+const confirmModalOk = el('confirm-modal-ok') as HTMLButtonElement;
+confirmModal.hidden = true;
+let activeConfirmDialog: {
+  steps: ConfirmDialogStep[];
+  index: number;
+  resolve: (accepted: boolean) => void;
+  previousFocus: HTMLElement | null;
+} | null = null;
+function renderActiveConfirmStep() {
+  if (!activeConfirmDialog) return;
+  const { steps, index } = activeConfirmDialog;
+  const step = steps[index];
+  if (!step) return;
+  const total = steps.length;
+  const isFinal = index === total - 1;
+  confirmModalTitle.textContent = step.title;
+  if (total > 1) {
+    confirmModalStep.hidden = false;
+    confirmModalStep.textContent = `第 ${index + 1} / ${total} 步`;
+    if (isFinal) addClass(confirmModalStep, 'is-final');
+    else removeClass(confirmModalStep, 'is-final');
+  } else {
+    confirmModalStep.hidden = true;
+    confirmModalStep.textContent = '';
+    removeClass(confirmModalStep, 'is-final');
+  }
+  confirmModalMessage.textContent = step.message;
+  const details = step.details?.filter(Boolean) ?? [];
+  if (details.length) {
+    confirmModalDetails.hidden = false;
+    confirmModalDetails.replaceChildren(...details.map((text) => node('li', text)));
+    if (step.tone === 'danger') addClass(confirmModalDetails, 'is-danger');
+    else removeClass(confirmModalDetails, 'is-danger');
+  } else {
+    confirmModalDetails.hidden = true;
+    confirmModalDetails.replaceChildren();
+    removeClass(confirmModalDetails, 'is-danger');
+  }
+  confirmModalCancel.textContent = step.cancelLabel ?? '取消';
+  confirmModalOk.textContent = step.confirmLabel ?? (isFinal ? '确定' : '继续');
+  removeClass(confirmModalOk, 'is-primary');
+  removeClass(confirmModalOk, 'is-danger');
+  addClass(confirmModalOk, step.tone === 'danger' ? 'is-danger' : 'is-primary');
+  const focusTarget = step.tone === 'danger' ? confirmModalCancel : confirmModalOk;
+  if (typeof focusTarget.focus === 'function') focusTarget.focus();
+}
+function closeConfirmDialog(accepted: boolean) {
+  const current = activeConfirmDialog;
+  if (!current) return;
+  activeConfirmDialog = null;
+  confirmModal.hidden = true;
+  if (typeof document.removeEventListener === 'function') {
+    document.removeEventListener('keydown', onConfirmModalKeydown);
+  }
+  if (current.previousFocus && typeof current.previousFocus.focus === 'function') {
+    current.previousFocus.focus();
+  }
+  current.resolve(accepted);
+}
+function onConfirmModalKeydown(event: KeyboardEvent) {
+  if (!activeConfirmDialog) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeConfirmDialog(false);
+  }
+}
+confirmModalCancel.addEventListener('click', () => {
+  closeConfirmDialog(false);
+});
+confirmModalOk.addEventListener('click', () => {
+  if (!activeConfirmDialog) return;
+  if (activeConfirmDialog.index + 1 < activeConfirmDialog.steps.length) {
+    activeConfirmDialog.index++;
+    renderActiveConfirmStep();
+    return;
+  }
+  closeConfirmDialog(true);
+});
+confirmModal.addEventListener('click', (event) => {
+  if (event.target === confirmModal) closeConfirmDialog(false);
+});
+function confirmDialog(input: ConfirmDialogStep | ConfirmDialogStep[]): Promise<boolean> {
+  const steps = Array.isArray(input) ? input : [input];
+  if (!steps.length || activeConfirmDialog) return Promise.resolve(false);
+  const active =
+    typeof document !== 'undefined' && 'activeElement' in document
+      ? (document.activeElement as HTMLElement | null)
+      : null;
+  return new Promise<boolean>((resolve) => {
+    activeConfirmDialog = { steps, index: 0, resolve, previousFocus: active };
+    confirmModal.hidden = false;
+    document.addEventListener('keydown', onConfirmModalKeydown);
+    renderActiveConfirmStep();
+  });
+}
+
+async function deleteSelectedHomeSessions() {
   if (homeSessionActionPending) return;
   const isTrashPurge = homeView === 'trash';
   const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
@@ -755,77 +865,121 @@ function deleteSelectedHomeSessions() {
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
   ].join('');
-  const firstPrompt = isTrashPurge
-    ? isAllMatching
-      ? (() => {
-          const heading = `确定永久清空回收站中${filterScopeText}全部 ${count} 个会话？`;
-          if (allBreakdown) {
-            const details: string[] = [];
-            if (allBreakdown.loomOnlyCount > 0)
-              details.push(
-                `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
-              );
-            if (allBreakdown.piCount > 0)
-              details.push(
-                `- ${allBreakdown.piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
-              );
-            details.push('- 汇总页中的历史费用统计将继续永久保留。');
-            return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
-          }
-          return `${heading}\n- Loom 独占会话的数据将被永久删除，无法恢复。\n- 含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。\n- 汇总页中的历史费用统计将继续永久保留。`;
-        })()
-      : (() => {
-          const piCount = chosen.filter((item) => item.hasPiHistory).length;
-          const loomOnlyCount = chosen.length - piCount;
-          const details: string[] = [];
-          if (loomOnlyCount > 0)
-            details.push(`- ${loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`);
-          if (piCount > 0)
-            details.push(
-              `- ${piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
-            );
-          details.push('- 汇总页中的历史费用统计将继续永久保留。');
-          return `确定永久清空选中的 ${count} 个回收站会话？\n${details.join('\n')}`;
-        })()
-    : isAllMatching
-      ? (() => {
-          const heading = `确定将${filterScopeText}全部 ${count} 个会话移入回收站？`;
-          if (allBreakdown) {
-            const details: string[] = [];
-            if (allBreakdown.loomOnlyCount > 0)
-              details.push(
-                `- ${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
-              );
-            if (allBreakdown.piCount > 0)
-              details.push(
-                `- ${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-              );
-            return `${heading}（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）\n${details.join('\n')}`;
-          }
-          return `${heading}\n- Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。\n- 含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`;
-        })()
-      : (() => {
-          const piCount = chosen.filter((item) => item.hasPiHistory).length;
-          const loomOnlyCount = chosen.length - piCount;
-          const details: string[] = [];
-          if (loomOnlyCount > 0)
-            details.push(
-              `- ${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
-            );
-          if (piCount > 0)
-            details.push(
-              `- ${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-            );
-          return `确定将选中的 ${count} 个会话移入回收站？\n${details.join('\n')}`;
-        })();
-  if (!confirm(firstPrompt)) return;
   const breakdownSuffix = allBreakdown
     ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
     : '';
-  const secondPrompt = isTrashPurge
-    ? `请再次确认：此操作不可恢复，确定永久清空回收站中${filterScopeText}全部 ${count} 个会话吗？${breakdownSuffix}`
-    : `请再次确认：确定要将${filterScopeText}全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`;
-  if (isAllMatching && !confirm(secondPrompt)) return;
+  const firstStep: ConfirmDialogStep = isTrashPurge
+    ? isAllMatching
+      ? (() => {
+          const details: string[] = [];
+          if (allBreakdown) {
+            if (allBreakdown.loomOnlyCount > 0)
+              details.push(
+                `${allBreakdown.loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
+              );
+            if (allBreakdown.piCount > 0)
+              details.push(
+                `${allBreakdown.piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
+              );
+          } else {
+            details.push('Loom 独占会话的数据将被永久删除，无法恢复。');
+            details.push('含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。');
+          }
+          details.push('汇总页中的历史费用统计将继续永久保留。');
+          return {
+            title: '永久清空回收站',
+            message: `确定永久清空回收站中${filterScopeText}全部 ${count} 个会话？${breakdownSuffix}`,
+            details,
+            confirmLabel: '下一步',
+            tone: 'danger',
+          };
+        })()
+      : (() => {
+          const piCount = chosen.filter((item) => item.hasPiHistory).length;
+          const loomOnlyCount = chosen.length - piCount;
+          const details: string[] = [];
+          if (loomOnlyCount > 0)
+            details.push(`${loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`);
+          if (piCount > 0)
+            details.push(
+              `${piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
+            );
+          details.push('汇总页中的历史费用统计将继续永久保留。');
+          return {
+            title: '永久清空回收站',
+            message: `确定永久清空选中的 ${count} 个回收站会话？`,
+            details,
+            confirmLabel: '永久清空',
+            tone: 'danger',
+          };
+        })()
+    : isAllMatching
+      ? (() => {
+          const details: string[] = [];
+          if (allBreakdown) {
+            if (allBreakdown.loomOnlyCount > 0)
+              details.push(
+                `${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+              );
+            if (allBreakdown.piCount > 0)
+              details.push(
+                `${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+              );
+          } else {
+            details.push(
+              `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+            );
+            details.push(
+              `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+            );
+          }
+          return {
+            title: '移入回收站',
+            message: `确定将${filterScopeText}全部 ${count} 个会话移入回收站？${breakdownSuffix}`,
+            details,
+            confirmLabel: '下一步',
+            tone: 'danger',
+          };
+        })()
+      : (() => {
+          const piCount = chosen.filter((item) => item.hasPiHistory).length;
+          const loomOnlyCount = chosen.length - piCount;
+          const details: string[] = [];
+          if (loomOnlyCount > 0)
+            details.push(
+              `${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
+            );
+          if (piCount > 0)
+            details.push(
+              `${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+            );
+          return {
+            title: '移入回收站',
+            message: `确定将选中的 ${count} 个会话移入回收站？`,
+            details,
+            confirmLabel: '移入回收站',
+            tone: 'danger',
+          };
+        })();
+  const steps: ConfirmDialogStep[] = [firstStep];
+  if (isAllMatching) {
+    steps.push(
+      isTrashPurge
+        ? {
+            title: '再次确认永久清空',
+            message: `此操作不可恢复，确定永久清空回收站中${filterScopeText}全部 ${count} 个会话吗？${breakdownSuffix}`,
+            confirmLabel: '确认永久清空',
+            tone: 'danger',
+          }
+        : {
+            title: '再次确认移入回收站',
+            message: `确定要将${filterScopeText}全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`,
+            confirmLabel: '确认移入回收站',
+            tone: 'danger',
+          },
+    );
+  }
+  if (!(await confirmDialog(steps))) return;
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
   const activeQuery = sessionQuery;
   const activeWorkspace = sessionWorkspace;
@@ -930,7 +1084,7 @@ function deleteSelectedHomeSessions() {
   });
 }
 deleteSessionsButton.addEventListener('click', () => {
-  deleteSelectedHomeSessions();
+  void deleteSelectedHomeSessions();
 });
 async function restoreTrashedSession(target: {
   key: string;
@@ -6797,9 +6951,16 @@ function piActionButton(label: string, source: PiSource, action: string): HTMLBu
     if (pendingPiActions.has(source.id)) return;
     if (
       action === 'delete-missing' &&
-      !confirm(
-        '确认清理此已消失来源？将删除此来源的导入历史及可确定归属的 Loom 实际请求；pi 源文件不会被删除。此操作不可撤销。',
-      )
+      !(await confirmDialog({
+        title: '清理已消失来源',
+        message: '确认清理此已消失来源？',
+        details: [
+          '将删除此来源的导入历史及可确定归属的 Loom 实际请求。',
+          '磁盘上的 pi 源文件不会被删除，此操作不可撤销。',
+        ],
+        confirmLabel: '确认清理',
+        tone: 'danger',
+      }))
     )
       return;
     pendingPiActions.add(source.id);
@@ -8055,12 +8216,26 @@ function renderHomeSummary() {
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
-      row.addEventListener('dblclick', (event) => {
+      row.addEventListener('dblclick', async (event) => {
         if (homeSessionActionPending || event?.target === checkbox) return;
-        const prompt = isPiTrash
-          ? '该会话已经被 Loom 删除（回收站中），是否要从 Pi 历史恢复？'
-          : '该会话在回收站中（7 天后自动清理），是否要恢复？';
-        if (!confirm(prompt)) return;
+        const confirmed = await confirmDialog(
+          isPiTrash
+            ? {
+                title: '从 Pi 历史恢复会话',
+                message: `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
+                details: ['恢复后将重新同步该会话的历史记录，并移出回收站。'],
+                confirmLabel: '从 Pi 历史恢复',
+                tone: 'primary',
+              }
+            : {
+                title: '恢复会话',
+                message: `确定将「${displayTitle}」从回收站恢复？`,
+                details: ['恢复后会话将回到正常列表，不会在 7 天到期时被清理。'],
+                confirmLabel: '立即恢复',
+                tone: 'primary',
+              },
+        );
+        if (!confirmed) return;
         void restoreTrashedSession({
           key: data.key,
           sessionId: data.sessionId,
@@ -8777,7 +8952,16 @@ deleteButton.addEventListener('click', async () => {
   const id = detail.id;
   if (pendingRequestDeletes.has(id)) return;
   const errorScope = `action:delete-request:${id}`;
-  if (!confirm('删除此请求记录？其他请求快照中仍可能包含相同历史内容。')) return;
+  if (
+    !(await confirmDialog({
+      title: '删除请求记录',
+      message: '确定删除此请求记录？',
+      details: ['其他请求快照中仍可能包含相同的历史上下文内容。'],
+      confirmLabel: '删除',
+      tone: 'danger',
+    }))
+  )
+    return;
   pendingRequestDeletes.add(id);
   try {
     await api<null>(`/api/requests/${id}`, { method: 'DELETE' });
