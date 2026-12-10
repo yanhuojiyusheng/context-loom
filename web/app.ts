@@ -391,9 +391,20 @@ function cancelPiCurrent() {
 let sequence = 0;
 let detailAbort: AbortController | undefined;
 function piCaptureLabel(kind: Summary['piCapture']): string {
-  if (kind === 'memory') return 'Pi 未保存历史';
+  if (kind === 'memory') return '内存会话';
   if (kind === 'standalone') return 'Pi 独立调用';
   return '';
+}
+
+function markPiCapture(element: HTMLElement, kind: Summary['piCapture']) {
+  const label = piCaptureLabel(kind);
+  if (!label) return;
+  const badge = node('small', label, 'pi-no-history-badge');
+  badge.title =
+    kind === 'memory'
+      ? 'Pi 纯内存会话，未写入磁盘历史文件，请求由 Loom 代理完整记录。'
+      : 'Pi 独立模型调用，未关联到会话历史文件。';
+  element.append(badge);
 }
 
 // 经过代理的请求都会入库，但会话文件可能不在 Pi 的会话目录里（例如插件自己的目录）。
@@ -8263,8 +8274,7 @@ function renderHomeSummary() {
     markNoHistorySession(title, data);
     if (data.source && data.conflict)
       title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
-    const capture = piCaptureLabel(data.piCapture);
-    if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
+    markPiCapture(title, data.piCapture);
     const count = node('td', String(data.requests));
     if (data.interrupted)
       count.append(node('small', ` · ${data.interrupted} 条残缺`, 'session-coverage'));
@@ -8478,8 +8488,7 @@ function renderList() {
         title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
       else if (!source && isolated.some((item) => item.sessionId === id))
         title.append(node('small', ' · 实际请求归属不确定', 'session-coverage'));
-      const capture = piCaptureLabel(items[0]?.piCapture);
-      if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
+      markPiCapture(title, items[0]?.piCapture);
       const totals = items.flatMap((item) => {
         const { input, output } = cacheStats(item.usage);
         return input === undefined || output === undefined ? [] : [input + output];

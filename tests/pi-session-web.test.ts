@@ -676,8 +676,10 @@ test('requests without Pi history are labelled on the home list and the request 
       ],
     },
   });
-  assert.match(app.el('sessions').text(), /临时会话 · Pi 未保存历史/u);
-  assert.doesNotMatch(app.el('sessions').text(), /已保存会话 · Pi/u);
+  const firstRowTitle = app.el('sessions').children[0]?.children[1];
+  assert.match(firstRowTitle?.text() ?? '', /临时会话.*内存会话/u);
+  assert.equal(firstRowTitle?.children[1]?.className, 'pi-no-history-badge');
+  assert.doesNotMatch(app.el('sessions').text(), /已保存会话.*内存会话/u);
   const detailPage = await page('?session=memory', [], undefined, [], {
     '/api/requests?session=memory&view=page&limit=100': {
       records: [{ ...request, sessionId: 'memory', piCapture: 'memory' }],
@@ -687,7 +689,7 @@ test('requests without Pi history are labelled on the home list and the request 
     },
     '/api/requests/request-1': { ...request, sessionId: 'memory', piCapture: 'memory' },
   });
-  assert.match(detailPage.el('meta').text(), /Pi 未保存历史/u);
+  assert.match(detailPage.el('meta').text(), /内存会话/u);
   assert.match(detailPage.el('meta').text(), /HTTP 200/u);
   const standalone = await page('?session=standalone', [], undefined, [], {
     '/api/requests?session=standalone&view=page&limit=100': {
@@ -732,7 +734,7 @@ test('a saved Pi history from a temporary workspace has its own label', async ()
   });
   const rows = home.el('sessions').children;
   assert.doesNotMatch(rows[0]?.text() ?? '', /Pi 临时目录/u);
-  assert.doesNotMatch(rows[0]?.text() ?? '', /Pi 未保存历史/u);
+  assert.doesNotMatch(rows[0]?.text() ?? '', /内存会话/u);
   assert.doesNotMatch(rows[1]?.text() ?? '', /Pi 临时目录/u);
   const history = await page('?session=session', [], undefined, [source]);
   assert.doesNotMatch(history.el('content').text(), /Pi 临时目录/u);
