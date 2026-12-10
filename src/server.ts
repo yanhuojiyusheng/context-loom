@@ -1523,7 +1523,7 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let deleteInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string };
+          | { allMatching: true; query?: string; cwd?: string };
         let touchesPi = false;
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -1531,7 +1531,12 @@ export function createLoomServer({
             json(res, 400, { error: 'Invalid query' });
             return;
           }
-          deleteInput = { allMatching: true, query };
+          const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+          if (cwd.length > 1000) {
+            json(res, 400, { error: 'Invalid cwd' });
+            return;
+          }
+          deleteInput = { allMatching: true, query, ...(cwd ? { cwd } : {}) };
           touchesPi = true;
         } else {
           const rawList = body.sessions;
@@ -1610,14 +1615,19 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let purgeInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string };
+          | { allMatching: true; query?: string; cwd?: string };
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           if (query.length > 200) {
             json(res, 400, { error: 'Invalid query' });
             return;
           }
-          purgeInput = { allMatching: true, query };
+          const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+          if (cwd.length > 1000) {
+            json(res, 400, { error: 'Invalid cwd' });
+            return;
+          }
+          purgeInput = { allMatching: true, query, ...(cwd ? { cwd } : {}) };
         } else {
           const list = Array.isArray(body.sessions) ? body.sessions : null;
           if (!list || list.length === 0 || list.length > 200) {
@@ -1777,8 +1787,21 @@ export function createLoomServer({
           json(res, 400, { error: 'Invalid view' });
           return;
         }
+        const cwd = (params.get('cwd') ?? '').trim();
+        if (cwd.length > 1000) {
+          json(res, 400, { error: 'Invalid cwd' });
+          return;
+        }
         if (params.get('format') === 'summary') {
-          const result = await storage.homeSummaryPage(page, limit, sort, direction, query, view);
+          const result = await storage.homeSummaryPage(
+            page,
+            limit,
+            sort,
+            direction,
+            query,
+            view,
+            cwd,
+          );
           warmHomeCache();
           await sendJson(res, 200, {
             ...result,
@@ -2530,10 +2553,12 @@ export function createLoomServer({
         error: null as string | null,
       };
       const providerHeader = headerText(req.headers['x-loom-provider']);
+      const cwdHeader = headerText(req.headers['x-loom-cwd']);
       const summary = {
         upstream: record.upstream,
         sessionName: record.sessionName,
         ...(providerHeader ? { provider: providerHeader } : {}),
+        ...(cwdHeader ? { cwd: cwdHeader } : {}),
         model: payload.model,
         firstUser: firstUserText(context.messages),
         status: 0,

@@ -944,6 +944,7 @@ export class Storage {
             source: 'pi-offline',
             piRequestId: input.id,
             ...(replayProvider ? { provider: replayProvider } : {}),
+            ...(typeof input.cwd === 'string' && input.cwd.trim() ? { cwd: input.cwd.trim() } : {}),
             model: input.request.model,
             sessionName: input.sessionName,
             firstUser: firstUserTitle(requestContext(input.request).messages),
@@ -1971,7 +1972,7 @@ export class Storage {
   deleteHomeSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string },
+      | { allMatching: true; query?: string; cwd?: string },
   ): {
     deleted: string[];
     purged: Array<{ sessionId: string; sourceId: string; path: string }>;
@@ -1980,7 +1981,7 @@ export class Storage {
     this.home();
     const targets = Array.isArray(input)
       ? input
-      : this.home().matchingSelectableTargets(input.query ?? '');
+      : this.home().matchingSelectableTargets(input.query ?? '', 'active', input.cwd ?? '');
     const deleted: string[] = [];
     const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
     const blocked: string[] = [];
@@ -2113,12 +2114,28 @@ export class Storage {
             path: String(matchedAvailable.path),
             root: String(matchedAvailable.root),
           };
+          const sourceCwdRow = this.db
+            .prepare(
+              `SELECT NULLIF(TRIM(json_extract(g.checkpoint, '$.header.cwd')), '') AS cwd
+              FROM pi_sources s JOIN pi_generations g
+              ON g.source_id = s.id AND g.generation = s.active_generation
+              WHERE s.id = ?`,
+            )
+            .get(sourceId) as { cwd?: string | null } | undefined;
+          const snapshotCwd =
+            (typeof snapshot?.cwd === 'string' && snapshot.cwd.trim()
+              ? snapshot.cwd.trim()
+              : null) ??
+            (typeof sourceCwdRow?.cwd === 'string' && sourceCwdRow.cwd.trim()
+              ? sourceCwdRow.cwd.trim()
+              : null);
           const homeSnapshot: HomeSessionRow = snapshot
             ? {
                 key,
                 sessionId,
                 sourceId,
                 conflict: Boolean(snapshot.conflict),
+                ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
                 sessionName: snapshot.sessionName ?? null,
                 firstUser: snapshot.firstUser ?? null,
                 ...(snapshot.titleResolved ? { titleResolved: true } : {}),
@@ -2142,6 +2159,7 @@ export class Storage {
                 sessionId,
                 sourceId,
                 conflict: isConflictRow,
+                ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
                 sessionName: null,
                 firstUser: null,
                 question: null,
@@ -2485,14 +2503,14 @@ export class Storage {
   purgeTrashedSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string },
+      | { allMatching: true; query?: string; cwd?: string },
   ): { purged: string[]; blocked: string[] } {
     this.home();
     const nowIso = new Date().toISOString();
     const result = this.transaction(() => {
       const targets = Array.isArray(input)
         ? input
-        : this.home().matchingSelectableTargets(input.query ?? '', 'trash');
+        : this.home().matchingSelectableTargets(input.query ?? '', 'trash', input.cwd ?? '');
       const seen = new Set<string>();
       const items: Array<{ key: string; kind: string; sessionId: string }> = [];
       const byKey = this.db.prepare('SELECT key, kind, session_id FROM session_trash WHERE key=?');
@@ -2555,8 +2573,9 @@ export class Storage {
     direction: HomeSortDirection = 'desc',
     query = '',
     view: HomeSessionView = 'active',
+    cwd = '',
   ) {
-    const result = this.home().page(page, limit, sort, direction, query, view);
+    const result = this.home().page(page, limit, sort, direction, query, view, cwd);
     if (!this.readOnly)
       this.requestHomeTitles(
         result.rows
@@ -2688,11 +2707,19 @@ export class Storage {
           }
           titleResolved = true;
         }
+        const rowCwd =
+          (nonblank(source?.cwd) ? source.cwd.trim() : null) ??
+          actual
+            .map((item) => item.cwd)
+            .find(nonblank)
+            ?.trim() ??
+          (nonblank(previous.cwd) ? previous.cwd.trim() : null);
         return {
           key,
           sessionId: session,
           sourceId: source ? String(source.id) : null,
           conflict,
+          ...(rowCwd ? { cwd: rowCwd } : {}),
           sessionName:
             actual.map((item) => item.sessionName).find(nonblank) ??
             (nonblank(source?.sessionName) ? source.sessionName : null),
@@ -3089,6 +3116,7 @@ export class Storage {
       .map(
         ({ workspaceCwd, ...source }): Record<string, unknown> => ({
           ...source,
+          cwd: typeof workspaceCwd === 'string' && workspaceCwd.trim() ? workspaceCwd.trim() : null,
           temporaryWorkspace: Number(isTemporaryWorkspace(workspaceCwd)),
         }),
       );

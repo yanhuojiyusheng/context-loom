@@ -94,6 +94,7 @@ type LegacyProviderConfig = {
 
 export interface PiExtensionContext {
   model?: PiExtensionModel;
+  cwd?: string;
   readonly signal?: AbortSignal;
   getSystemPrompt?(): string;
   isIdle?(): boolean;
@@ -109,6 +110,7 @@ export interface PiExtensionContext {
     getSessionId(): string;
     getLeafId(): string | null;
     getSessionName?(): string | undefined;
+    getCwd?(): string | undefined;
     isPersisted?(): boolean;
     buildSessionProjection?(): {
       messages: unknown[];
@@ -452,11 +454,14 @@ export function createPiProxyExtension(
     const sessionId =
       session?.getSessionId() ??
       `pi-standalone-${createHash('sha256').update(routing).digest('hex')}`;
+    const rawCwd = session?.getCwd?.() ?? ctx.cwd;
+    const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : null;
     const request: PiReplayRecord = {
       id,
       sessionId,
       branchId: session?.getLeafId() ?? null,
       sessionName: session?.getSessionName?.() ?? null,
+      ...(cwd ? { cwd } : {}),
       ...(model.provider?.trim() ? { provider: model.provider.trim() } : {}),
       ...(!session
         ? { piCapture: 'standalone' }
@@ -482,6 +487,7 @@ export function createPiProxyExtension(
       'x-loom-session-name': request.sessionName
         ? encodeURIComponent(request.sessionName.replace(/[\r\n\t]+/g, ' ').trim())
         : null,
+      'x-loom-cwd': cwd ? encodeURIComponent(cwd.replace(/[\r\n\t]+/g, ' ').trim()) : null,
     };
     const settleAttempt = () => {
       attempts.delete(request.id);

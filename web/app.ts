@@ -20,11 +20,17 @@ interface Summary {
   // pi-goal 的完成审核：按提示词里的 goal id 归属的会话。
   question?: { goalId: string; objective: string | null } | null;
 }
+interface HomeWorkspaceSummary {
+  cwd: string | null;
+  count: number;
+  updated: string | null;
+}
 interface HomeSessionRow {
   key: string;
   sessionId: string;
   sourceId: string | null;
   conflict: boolean;
+  cwd?: string | null;
   sessionName: string | null;
   firstUser: string | null;
   question: Summary['question'];
@@ -100,6 +106,7 @@ interface PiSource {
   id: string;
   sessionId: string;
   path?: string;
+  cwd?: string | null;
   status?: string;
   hidden?: boolean;
   hiddenBaselineEstablished?: boolean;
@@ -420,8 +427,12 @@ let listKey = '';
 const sessionsPerPage = 20;
 let sessionPage = 0;
 type HomeView = 'active' | 'trash';
+const noWorkspaceFilter = '__none__';
 let homeView: HomeView = 'active';
 let homeRenderedView: HomeView = 'active';
+let sessionWorkspace = '';
+let homeRenderedWorkspace = '';
+let homeWorkspaces: HomeWorkspaceSummary[] = [];
 let homeSessionTotal = 0;
 let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
@@ -446,11 +457,54 @@ let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
 const homeViewActiveButton = el('home-view-active') as HTMLButtonElement;
 const homeViewTrashButton = el('home-view-trash') as HTMLButtonElement;
+const sessionWorkspaceSelect = el('session-workspace') as HTMLSelectElement;
 const sessionSearchInput = el('session-search') as HTMLInputElement;
 const sessionSearchClear = el('session-search-clear') as HTMLButtonElement;
 const selectAllSessions = el('select-all-sessions') as HTMLInputElement;
 const deleteSessionsButton = el('delete-sessions') as HTMLButtonElement;
 const sessionSelectionHint = el('session-selection-hint');
+function workspaceFilterLabel(cwd: string): string {
+  return cwd === noWorkspaceFilter ? '未记录路径' : cwd;
+}
+function renderWorkspaceOptions() {
+  const totalCount = homeWorkspaces.reduce((sum, item) => sum + item.count, 0);
+  const options: HTMLOptionElement[] = [];
+  const allOption = node('option', totalCount > 0 ? `全部路径 (${totalCount})` : '全部路径');
+  allOption.value = '';
+  options.push(allOption);
+  let selectedFound = sessionWorkspace === '';
+  for (const item of homeWorkspaces) {
+    const value = item.cwd ?? noWorkspaceFilter;
+    if (value === sessionWorkspace) selectedFound = true;
+    const label = item.cwd ?? '未记录路径';
+    const option = node('option', `${label} (${item.count})`);
+    option.value = value;
+    options.push(option);
+  }
+  if (!selectedFound) {
+    const fallback = node('option', `${workspaceFilterLabel(sessionWorkspace)} (0)`);
+    fallback.value = sessionWorkspace;
+    options.push(fallback);
+  }
+  sessionWorkspaceSelect.replaceChildren(...options);
+  sessionWorkspaceSelect.value = sessionWorkspace;
+  sessionWorkspaceSelect.title = sessionWorkspace
+    ? workspaceFilterLabel(sessionWorkspace)
+    : '全部路径';
+}
+sessionWorkspaceSelect.addEventListener('change', () => {
+  const next = sessionWorkspaceSelect.value.trim();
+  if (next === sessionWorkspace) return;
+  sessionWorkspace = next;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  sessionPage = 0;
+  sessionWorkspaceSelect.title = sessionWorkspace
+    ? workspaceFilterLabel(sessionWorkspace)
+    : '全部路径';
+  syncHomeSelectionControls();
+  void refresh();
+});
 function syncHomeViewControls() {
   homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
   homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
@@ -498,6 +552,9 @@ function formatTrashBadge(data: HomeSessionRow): string {
   const action = data.trashKind === 'pi' ? '双击从 Pi 恢复' : '双击恢复';
   return ` · ${expiryText}（${action}）`;
 }
+function allFilterKey(query: string, workspace: string): string {
+  return JSON.stringify([query, workspace]);
+}
 function applyPendingHomeDeletes(
   rows: HomeSessionRow[],
   total: number,
@@ -506,6 +563,7 @@ function applyPendingHomeDeletes(
   selectablePiTotal: number | null,
   selectableLoomTotal: number | null,
   query: string,
+  workspace: string,
   view: HomeView,
 ): {
   rows: HomeSessionRow[];
@@ -515,8 +573,9 @@ function applyPendingHomeDeletes(
   selectablePiTotal: number | null;
   selectableLoomTotal: number | null;
 } {
+  const filterKey = allFilterKey(query, workspace);
   if (view === 'trash') {
-    const purgingAll = pendingPurgeAllQueries.has(query);
+    const purgingAll = pendingPurgeAllQueries.has(filterKey);
     if (!pendingTrashPurges.size && !purgingAll) {
       return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
     }
@@ -555,10 +614,10 @@ function applyPendingHomeDeletes(
         selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - purgedLoomNow),
     };
   }
-  const adjustedTrashTotal = pendingPurgeAllQueries.has(query)
+  const adjustedTrashTotal = pendingPurgeAllQueries.has(filterKey)
     ? 0
     : Math.max(0, trashTotal - pendingTrashPurges.size);
-  const matchingAllExpires = pendingDeleteAllQueries.get(query);
+  const matchingAllExpires = pendingDeleteAllQueries.get(filterKey);
   if (!pendingHomeDeletes.size && !matchingAllExpires) {
     return {
       rows,
@@ -626,7 +685,7 @@ function syncHomeSelectionControls() {
     !selectAllMatching && pageSelected > 0 && pageSelected < pageTotal;
   if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
   else removeClass(selectAllSessions, 'is-select-all-matching');
-  const scopeLabel = sessionQuery ? '全部匹配' : '全部';
+  const scopeLabel = sessionQuery || sessionWorkspace ? '全部匹配' : '全部';
   const selectAllLabel = selectAllMatching
     ? `已选择${scopeLabel} (${allTotal})，再次点击取消全选`
     : pageTotal === 0 && allTotal > 0
@@ -697,10 +756,14 @@ function deleteSelectedHomeSessions() {
     isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
       ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
+  const filterScopeText = [
+    sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
+    sessionQuery ? `匹配「${sessionQuery}」的` : '',
+  ].join('');
   const firstPrompt = isTrashPurge
     ? isAllMatching
       ? (() => {
-          const heading = `确定永久清空回收站中全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话？`;
+          const heading = `确定永久清空回收站中${filterScopeText}全部 ${count} 个会话？`;
           if (allBreakdown) {
             const details: string[] = [];
             if (allBreakdown.loomOnlyCount > 0)
@@ -731,7 +794,7 @@ function deleteSelectedHomeSessions() {
         })()
     : isAllMatching
       ? (() => {
-          const heading = `确定将全部 ${count} 个${sessionQuery ? `匹配「${sessionQuery}」的` : ''}会话移入回收站？`;
+          const heading = `确定将${filterScopeText}全部 ${count} 个会话移入回收站？`;
           if (allBreakdown) {
             const details: string[] = [];
             if (allBreakdown.loomOnlyCount > 0)
@@ -765,24 +828,26 @@ function deleteSelectedHomeSessions() {
     ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
     : '';
   const secondPrompt = isTrashPurge
-    ? `请再次确认：此操作不可恢复，确定永久清空回收站中全部 ${count} 个会话吗？${breakdownSuffix}`
-    : `请再次确认：确定要将全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`;
+    ? `请再次确认：此操作不可恢复，确定永久清空回收站中${filterScopeText}全部 ${count} 个会话吗？${breakdownSuffix}`
+    : `请再次确认：确定要将${filterScopeText}全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`;
   if (isAllMatching && !confirm(secondPrompt)) return;
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
   const activeQuery = sessionQuery;
+  const activeWorkspace = sessionWorkspace;
+  const filterKey = allFilterKey(activeQuery, activeWorkspace);
   const actionView = homeView;
   selectAllMatching = false;
   selectedHomeSessions.clear();
   if (isTrashPurge) {
     if (isAllMatching) {
-      pendingPurgeAllQueries.add(activeQuery);
+      pendingPurgeAllQueries.add(filterKey);
     } else {
       for (const item of chosen) {
         pendingTrashPurges.set(item.key, { trashKind: item.hasPiHistory ? 'pi' : 'loom' });
       }
     }
   } else if (isAllMatching) {
-    pendingDeleteAllQueries.set(activeQuery, expiresAt);
+    pendingDeleteAllQueries.set(filterKey, expiresAt);
   } else {
     for (const item of chosen) {
       pendingHomeDeletes.set(item.key, {
@@ -800,6 +865,7 @@ function deleteSelectedHomeSessions() {
       homeSelectablePiTotal,
       homeSelectableLoomTotal,
       activeQuery,
+      activeWorkspace,
       actionView,
     );
     homeRows = effective.rows;
@@ -814,7 +880,11 @@ function deleteSelectedHomeSessions() {
     syncHomeSelectionControls();
   }
   const payload = isAllMatching
-    ? { allMatching: true, query: activeQuery }
+    ? {
+        allMatching: true,
+        query: activeQuery,
+        ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
+      }
     : {
         sessions: chosen.map((item) => ({
           key: item.key,
@@ -853,10 +923,10 @@ function deleteSelectedHomeSessions() {
       showError(error, errorScope, isTrashPurge ? '清空回收站' : '删除会话');
     } finally {
       if (isTrashPurge) {
-        if (isAllMatching) pendingPurgeAllQueries.delete(activeQuery);
+        if (isAllMatching) pendingPurgeAllQueries.delete(filterKey);
         for (const key of batchKeys) pendingTrashPurges.delete(key);
       } else {
-        if (isAllMatching) pendingDeleteAllQueries.delete(activeQuery);
+        if (isAllMatching) pendingDeleteAllQueries.delete(filterKey);
         for (const key of batchKeys) pendingHomeDeletes.delete(key);
       }
       await refresh();
@@ -7915,6 +7985,7 @@ function renderSessionPagination() {
 function renderHomeSummary() {
   renderOverview([], [], true);
   syncHomeViewControls();
+  renderWorkspaceOptions();
   const staleSuffix = homeRowsStale ? '（更新中）' : '';
   el('session-count').textContent =
     homeView === 'trash'
@@ -7985,7 +8056,7 @@ function renderHomeSummary() {
         : '该会话在回收站中（7 天后自动清理），双击可恢复';
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
-      title.append(deletedTitle, node('small', formatTrashBadge(data), 'session-coverage'));
+      title.append(deletedTitle);
       row.addEventListener('dblclick', (event) => {
         if (homeSessionActionPending || event?.target === checkbox) return;
         const prompt = isPiTrash
@@ -8004,16 +8075,22 @@ function renderHomeSummary() {
       link.title = data.sessionId;
       title.append(link);
     }
+    const workspaceCwd =
+      typeof data.cwd === 'string' && data.cwd.trim()
+        ? data.cwd.trim()
+        : typeof data.source?.cwd === 'string' && data.source.cwd.trim()
+          ? data.source.cwd.trim()
+          : null;
+    if (workspaceCwd) {
+      const badge = node('small', workspaceCwd, 'session-workspace-badge');
+      badge.title = `工作目录：${workspaceCwd}`;
+      title.append(badge);
+    }
+    if (isDeleted) title.append(node('small', formatTrashBadge(data), 'session-coverage'));
     markTemporaryPiSource(title, data.source);
     markNoHistorySession(title, data);
-    if (data.source)
-      title.append(
-        node(
-          'small',
-          ` · pi 来源：${data.source.path ?? data.sourceId}${data.conflict ? '（冲突，归属不确定）' : ''}`,
-          'session-coverage',
-        ),
-      );
+    if (data.source && data.conflict)
+      title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
     const capture = piCaptureLabel(data.piCapture);
     if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
     const count = node('td', String(data.requests));
@@ -8052,14 +8129,18 @@ function renderHomeSummary() {
       homeView === 'trash'
         ? sessionQuery
           ? '回收站中未找到匹配该标题的会话。'
-          : '回收站为空。'
+          : sessionWorkspace
+            ? '回收站该路径下暂无会话。'
+            : '回收站为空。'
         : sessionQuery
           ? homeRowsPending
             ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
             : '未找到匹配该标题的会话。'
           : homeRowsPending
             ? '正在准备会话列表，稍后会自动更新。'
-            : '暂无会话。',
+            : sessionWorkspace
+              ? '该路径下暂无会话。'
+              : '暂无会话。',
       'empty',
     );
     cell.setAttribute('colspan', '7');
@@ -8206,21 +8287,22 @@ function renderList() {
       link.title = id;
       const title = node('td');
       title.append(link);
+      const fallbackCwd =
+        typeof source?.cwd === 'string' && source.cwd.trim() ? source.cwd.trim() : null;
+      if (fallbackCwd) {
+        const badge = node('small', fallbackCwd, 'session-workspace-badge');
+        badge.title = `工作目录：${fallbackCwd}`;
+        title.append(badge);
+      }
       markTemporaryPiSource(title, source);
       markNoHistorySession(title, {
         source,
         piCapture: items[0]?.piCapture,
         requests: items.length,
       });
-      if (source)
-        title.append(
-          node(
-            'small',
-            ` · pi 来源：${source.path ?? source.id}${isolated.includes(source) ? '（冲突，归属不确定）' : ''}`,
-            'session-coverage',
-          ),
-        );
-      else if (isolated.some((item) => item.sessionId === id))
+      if (source && isolated.includes(source))
+        title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
+      else if (!source && isolated.some((item) => item.sessionId === id))
         title.append(node('small', ' · 实际请求归属不确定', 'session-coverage'));
       const capture = piCaptureLabel(items[0]?.piCapture);
       if (capture) title.append(node('small', ` · ${capture}`, 'session-coverage'));
@@ -8406,14 +8488,17 @@ async function refresh() {
       if (!homePageReady) renderList();
       const requestQuery = sessionQuery;
       const requestView = homeView;
+      const requestWorkspace = sessionWorkspace;
       const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
       const viewParam = requestView === 'trash' ? '&view=trash' : '';
+      const cwdParam = requestWorkspace ? `&cwd=${encodeURIComponent(requestWorkspace)}` : '';
       const page = await api<{
         total: number;
         trashTotal?: number;
         selectableTotal?: number;
         selectablePiTotal?: number;
         selectableLoomTotal?: number;
+        workspaces?: HomeWorkspaceSummary[];
         sources: PiSource[];
         records: Summary[];
         hidden: PiSource[];
@@ -8423,7 +8508,7 @@ async function refresh() {
         stale?: boolean;
         pending?: number;
       }>(
-        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}`,
+        `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}`,
       );
       if (seq !== listSequence) return;
       if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -8449,6 +8534,7 @@ async function refresh() {
             : rawSelectablePi !== null
               ? Math.max(0, rawSelectable - rawSelectablePi)
               : null;
+        const nextWorkspaces = Array.isArray(page.workspaces) ? page.workspaces : [];
         const effective = applyPendingHomeDeletes(
           page.rows,
           page.total,
@@ -8457,6 +8543,7 @@ async function refresh() {
           rawSelectablePi,
           rawSelectableLoom,
           requestQuery,
+          requestWorkspace,
           requestView,
         );
         const changed =
@@ -8467,11 +8554,13 @@ async function refresh() {
             homeSelectableTotal,
             homeSelectablePiTotal,
             homeSelectableLoomTotal,
+            homeWorkspaces,
             homeRowsStale,
             homeRowsPending,
             homeHiddenSources,
             homeRenderedQuery,
             homeRenderedView,
+            homeRenderedWorkspace,
           ]) !==
           JSON.stringify([
             effective.rows,
@@ -8480,11 +8569,13 @@ async function refresh() {
             effective.selectableTotal,
             effective.selectablePiTotal,
             effective.selectableLoomTotal,
+            nextWorkspaces,
             page.stale,
             page.pending,
             page.hidden ?? [],
             requestQuery,
             requestView,
+            requestWorkspace,
           ]);
         homeRows = effective.rows;
         homeSessionTotal = effective.total;
@@ -8492,11 +8583,13 @@ async function refresh() {
         homeSelectableTotal = effective.selectableTotal;
         homeSelectablePiTotal = effective.selectablePiTotal;
         homeSelectableLoomTotal = effective.selectableLoomTotal;
+        homeWorkspaces = nextWorkspaces;
         homeRowsStale = page.stale ?? false;
         homeRowsPending = page.pending ?? 0;
         homeHiddenSources = page.hidden ?? [];
         homeRenderedQuery = requestQuery;
         homeRenderedView = requestView;
+        homeRenderedWorkspace = requestWorkspace;
         piSources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
         piSourcesAvailable = true;
         if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {

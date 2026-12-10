@@ -6339,7 +6339,7 @@ function descendants(elements: Iterable<Element>): Element[] {
 test('branch selection requests the encoded source and displays only the selected projection', async () => {
   const view = await page('?session=session', []);
   const selector = descendants(view.elements.values()).find(
-    (element) => element.tagName === 'select',
+    (element) => element.tagName === 'select' && element.attributes['aria-label'] === '历史分支',
   );
   assert(selector, 'branch selector is missing');
   selector.value = 'branch-a';
@@ -7364,6 +7364,7 @@ test('home checkboxes select all, delete selected sessions, and double-click res
   assert.equal(titleEl?.tagName, 'span', 'trashed row title is not a clickable link');
   assert.equal(titleEl?.href, '');
   assert.match(deletedRow.text(), /含Pi历史会话/);
+  assert.doesNotMatch(deletedRow.text(), /pi 来源：/);
   assert.match(deletedRow.text(), /双击从 Pi 恢复/);
   assert.match(deletedRow.text(), /200/);
   assert.equal(selectAll.disabled, false);
@@ -7526,4 +7527,125 @@ test('header multi-select stays enabled when current page is all trashed but lat
   assert.equal(selectAll.disabled, true);
   assert.equal(selectAll.checked, false);
   assert.equal(deleteBtn.hidden, true);
+});
+
+test('workspace path switcher filters home sessions and scopes select-all deletion to the chosen cwd', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const alphaPath = `${basePath}&cwd=${encodeURIComponent('/work/alpha')}`;
+  const workspaces = [
+    { cwd: '/work/alpha', count: 2, updated: '2026-04-12T00:00:02Z' },
+    { cwd: '/work/beta', count: 1, updated: '2026-04-12T00:00:01Z' },
+    { cwd: null, count: 1, updated: '2026-04-12T00:00:00Z' },
+  ];
+  const rowAlpha = {
+    key: 'session:alpha-1',
+    sessionId: 'alpha-1',
+    sourceId: null,
+    cwd: '/work/alpha',
+    sessionName: 'Alpha 会话',
+    firstUser: 'Alpha 会话',
+    requests: 1,
+    incomplete: 0,
+    tokens: 100,
+    tokensKnown: 1,
+    cost: 0,
+    costKnown: 1,
+    costTotal: 1,
+    model: 'gpt-5',
+    updated: '2026-04-12T00:00:02Z',
+    source: null,
+  };
+  const rowBeta = {
+    ...rowAlpha,
+    key: 'session:beta-1',
+    sessionId: 'beta-1',
+    cwd: '/work/beta',
+    sessionName: 'Beta 会话',
+    firstUser: 'Beta 会话',
+  };
+  let alphaDeleted = false;
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: alphaDeleted ? 2 : 4,
+      trashTotal: alphaDeleted ? 2 : 0,
+      selectableTotal: alphaDeleted ? 2 : 4,
+      selectablePiTotal: 0,
+      selectableLoomTotal: alphaDeleted ? 2 : 4,
+      workspaces: alphaDeleted ? workspaces.slice(1) : workspaces,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: alphaDeleted ? [rowBeta] : [rowAlpha, rowBeta],
+    }),
+    [alphaPath]: () => ({
+      format: 'summary',
+      total: alphaDeleted ? 0 : 2,
+      trashTotal: alphaDeleted ? 2 : 0,
+      selectableTotal: alphaDeleted ? 0 : 2,
+      selectablePiTotal: 0,
+      selectableLoomTotal: alphaDeleted ? 0 : 2,
+      workspaces: alphaDeleted ? workspaces.slice(1) : workspaces,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: alphaDeleted ? [] : [rowAlpha],
+    }),
+    '/api/home/sessions/delete': () => {
+      alphaDeleted = true;
+      return { ok: true, deleted: ['alpha-1'], purged: [], blocked: [] };
+    },
+  });
+
+  const select = app.el('session-workspace');
+  assert.equal(select.children.length, 4);
+  assert.equal(select.children[0]?.textContent, '全部路径 (4)');
+  assert.equal(select.children[1]?.textContent, '/work/alpha (2)');
+  assert.equal(select.children[2]?.textContent, '/work/beta (1)');
+  assert.equal(select.children[3]?.textContent, '未记录路径 (1)');
+
+  // Switch workspace to /work/alpha -> fetches with cwd param and keeps all workspace options.
+  select.value = '/work/alpha';
+  select.listeners.change?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-count').textContent, '2 个会话');
+  assert.match(app.el('sessions').text(), /Alpha 会话/);
+  const titleCell = app.el('sessions').children[0]?.children[1];
+  assert.equal(titleCell?.children[1]?.className, 'session-workspace-badge');
+  assert.equal(titleCell?.children[1]?.textContent, '/work/alpha');
+  assert.equal(select.children.length, 4);
+
+  // Select all matching in /work/alpha -> sends cwd in allMatching delete payload and mentions path in prompt.
+  const selectAll = app.el('select-all-sessions');
+  const deleteBtn = app.el('delete-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '删除所选 (1)');
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.equal(deleteBtn.textContent, '删除全部匹配 (2)');
+  const promptIdx = app.prompts.length;
+  app.setConfirmation([true, true]);
+  deleteBtn.listeners.click?.();
+  assert.match(app.prompts[promptIdx] ?? '', /路径「\/work\/alpha」中/);
+  await tick();
+  await tick();
+  await tick();
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert(deleteCall);
+  assert.deepEqual(JSON.parse(deleteCall.body ?? '{}'), {
+    allMatching: true,
+    query: '',
+    cwd: '/work/alpha',
+  });
+  assert.match(app.el('sessions').text(), /该路径下暂无会话/);
+
+  // Switch back to all workspaces -> omits cwd query param.
+  select.value = '';
+  select.listeners.change?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-count').textContent, '2 个会话');
+  assert.match(app.el('sessions').text(), /Beta 会话/);
 });

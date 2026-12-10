@@ -102,14 +102,46 @@ header span {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-.session-toolbar #session-count {
+.session-view-tabs {
+  flex: 0 0 auto;
+}
+.session-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  margin-top: 10px;
+}
+.session-status-bar #session-count {
   margin: 0;
 }
-.session-toolbar #delete-sessions,
+.session-status-bar #delete-sessions,
 .session-view-tabs button {
   min-height: 36px;
   padding: 6px 12px;
+  white-space: nowrap;
+}
+.session-workspace-select {
+  width: 260px;
+  flex: 0 1 260px;
+  min-width: 160px;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  font: inherit;
+  color: var(--ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  text-overflow: ellipsis;
+}
+.session-workspace-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .session-selection-hint {
   font-size: 12px;
@@ -143,6 +175,7 @@ header span {
 }
 .session-table-wrap {
   margin-top: 12px;
+  min-height: calc(100vh - 160px);
   overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -153,6 +186,21 @@ header span {
   min-width: 720px;
   border-collapse: collapse;
   text-align: left;
+}
+.session-table th#sort-requests {
+  width: 110px;
+}
+.session-table th#sort-tokens {
+  width: 150px;
+}
+.session-table th#sort-cost {
+  width: 150px;
+}
+.session-table th#sort-model {
+  width: 190px;
+}
+.session-table th#sort-updated {
+  width: 140px;
 }
 .session-table th,
 .session-table td {
@@ -193,7 +241,7 @@ header span {
 .session-table th[aria-sort="descending"] button::after {
   content: " ▼";
 }
-.session-table tr:last-child td {
+.session-table td.empty {
   border-bottom: 0;
 }
 .session-table th.session-select-col,
@@ -245,6 +293,17 @@ header span {
   margin-left: 4px;
   color: var(--muted);
 }
+.session-workspace-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #edf2ee;
+  color: #35523d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  vertical-align: baseline;
+}
 .pi-temporary-badge {
   display: inline-block;
   margin-inline-start: 6px;
@@ -265,6 +324,7 @@ header span {
   justify-content: flex-end;
   align-items: center;
   gap: 12px;
+  min-height: 44px;
   margin-top: 16px;
   color: var(--muted);
 }

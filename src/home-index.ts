@@ -6,6 +6,13 @@ import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
 export type HomeSessionView = 'active' | 'trash';
+export const noWorkspaceFilter = '__none__';
+
+export interface HomeWorkspaceSummary {
+  cwd: string | null;
+  count: number;
+  updated: string | null;
+}
 
 /** Rebuildable metadata only. No request, response, or Pi-history body is stored here. */
 export interface HomeSessionRow {
@@ -13,6 +20,7 @@ export interface HomeSessionRow {
   sessionId: string;
   sourceId: string | null;
   conflict: boolean;
+  cwd?: string | null;
   sessionName: string | null;
   firstUser: string | null;
   titleResolved?: boolean;
@@ -51,7 +59,7 @@ export function createHomeSchema(db: DatabaseSync): void {
     session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, resolve_title INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS home_session_rows (
-    key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
+    key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT, cwd TEXT,
     updated TEXT, requests INTEGER NOT NULL, tokens INTEGER, amount REAL, model TEXT,
     summary TEXT NOT NULL, generated_at TEXT NOT NULL
   );
@@ -114,6 +122,27 @@ export function createHomeSchema(db: DatabaseSync): void {
       DROP TRIGGER IF EXISTS home_dirty_pi_deleted_sessions_delete;
       DROP TABLE IF EXISTS pi_deleted_sessions;`);
   }
+  if (
+    !db
+      .prepare('PRAGMA table_info(home_session_rows)')
+      .all()
+      .some((column) => column.name === 'cwd')
+  ) {
+    db.exec('ALTER TABLE home_session_rows ADD COLUMN cwd TEXT');
+    db.exec(`UPDATE home_session_rows
+      SET cwd = COALESCE(
+        NULLIF(TRIM(json_extract(summary, '$.cwd')), ''),
+        NULLIF(TRIM(json_extract(summary, '$.source.cwd')), ''),
+        (
+          SELECT NULLIF(TRIM(json_extract(g.checkpoint, '$.header.cwd')), '')
+          FROM pi_sources s
+          JOIN pi_generations g ON g.source_id = s.id AND g.generation = s.active_generation
+          WHERE s.id = home_session_rows.source_id AND s.status <> 'cleaned'
+        )
+      )
+      WHERE cwd IS NULL`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS home_rows_cwd ON home_session_rows(cwd);');
   if (
     !db
       .prepare('PRAGMA table_info(home_cache_dirty)')
@@ -271,8 +300,8 @@ export class HomeIndex {
         .all(limit);
     }
     const insert = this.db.prepare(`INSERT INTO home_session_rows
-      (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+      (key,session_id,source_id,cwd,updated,requests,tokens,amount,model,summary,generated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
     let attempted = 0;
     try {
       for (const item of dirty) {
@@ -282,11 +311,13 @@ export class HomeIndex {
         this.db.exec('SAVEPOINT home_refresh');
         try {
           this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);
-          for (const row of rows)
+          for (const row of rows) {
+            const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : null;
             insert.run(
               row.key,
               row.sessionId,
               row.sourceId,
+              cwd,
               row.updated,
               row.requests,
               row.tokens,
@@ -295,6 +326,7 @@ export class HomeIndex {
               JSON.stringify(row),
               new Date().toISOString(),
             );
+          }
           const cleared = this.db
             .prepare('DELETE FROM home_cache_dirty WHERE session_id=? AND revision=?')
             .run(session, Number(item.revision));
@@ -329,17 +361,19 @@ export class HomeIndex {
     const unique = [...new Set(sessions.filter(Boolean))];
     if (!unique.length) return;
     const insert = this.db.prepare(`INSERT INTO home_session_rows
-      (key,session_id,source_id,updated,requests,tokens,amount,model,summary,generated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+      (key,session_id,source_id,cwd,updated,requests,tokens,amount,model,summary,generated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
     const run = () => {
       for (const session of unique) {
         const rows = this.load(session, false);
         this.db.prepare('DELETE FROM home_session_rows WHERE session_id=?').run(session);
-        for (const row of rows)
+        for (const row of rows) {
+          const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : null;
           insert.run(
             row.key,
             row.sessionId,
             row.sourceId,
+            cwd,
             row.updated,
             row.requests,
             row.tokens,
@@ -348,6 +382,7 @@ export class HomeIndex {
             JSON.stringify(row),
             new Date().toISOString(),
           );
+        }
         this.db.prepare('DELETE FROM home_cache_dirty WHERE session_id=?').run(session);
       }
     };
@@ -368,17 +403,25 @@ export class HomeIndex {
   matchingSelectableTargets(
     query = '',
     view: HomeSessionView = 'active',
+    cwd = '',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
+    const workspace = cwd.trim();
     const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
     const filter =
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
         : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+    const cwdClause = !workspace
+      ? ''
+      : workspace === noWorkspaceFilter
+        ? ' AND cwd IS NULL'
+        : ' AND cwd = ?';
+    const cwdParams = workspace && workspace !== noWorkspaceFilter ? [workspace] : [];
     const statement = this.db.prepare(
-      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}`,
+      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}`,
     );
-    for (const row of statement.iterate()) {
+    for (const row of statement.iterate(...cwdParams)) {
       if (needle) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
@@ -399,6 +442,7 @@ export class HomeIndex {
     direction: HomeSortDirection,
     query = '',
     view: HomeSessionView = 'active',
+    cwd = '',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -410,11 +454,19 @@ export class HomeIndex {
       !['asc', 'desc'].includes(direction) ||
       typeof query !== 'string' ||
       query.trim().length > 200 ||
-      (view !== 'active' && view !== 'trash')
+      (view !== 'active' && view !== 'trash') ||
+      typeof cwd !== 'string' ||
+      cwd.trim().length > 1000
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
     const needle = query.trim();
+    const workspace = cwd.trim();
+    const matchesWorkspace = (value: string | null): boolean => {
+      if (!workspace) return true;
+      if (workspace === noWorkspaceFilter) return value === null;
+      return value === workspace;
+    };
     const read = () => {
       const pending = Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
@@ -424,11 +476,17 @@ export class HomeIndex {
           view === 'trash'
             ? "json_extract(summary, '$.loomDeleted') = 1"
             : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+        const cwdClause = !workspace
+          ? ''
+          : workspace === noWorkspaceFilter
+            ? ' AND cwd IS NULL'
+            : ' AND cwd = ?';
+        const cwdParams = workspace && workspace !== noWorkspaceFilter ? [workspace] : [];
         const rows = this.db
-          .prepare(`SELECT summary,generated_at FROM home_session_rows
-        WHERE ${filter}
+          .prepare(`SELECT summary,cwd,generated_at FROM home_session_rows
+        WHERE ${filter}${cwdClause}
         ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key LIMIT ? OFFSET ?`)
-          .all(limit, page * limit);
+          .all(...cwdParams, limit, page * limit);
         const counts = this.db
           .prepare(
             `SELECT
@@ -436,9 +494,10 @@ export class HomeIndex {
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total
-            FROM home_session_rows`,
+            FROM home_session_rows
+            WHERE 1=1${cwdClause}`,
           )
-          .get() as
+          .get(...cwdParams) as
           | {
               active_total?: number;
               active_pi_total?: number;
@@ -446,6 +505,22 @@ export class HomeIndex {
               trash_pi_total?: number;
             }
           | undefined;
+        const workspaces = this.db
+          .prepare(
+            `SELECT cwd, COUNT(*) AS n, MAX(updated) AS latest
+            FROM home_session_rows
+            WHERE ${filter}
+            GROUP BY cwd
+            ORDER BY (cwd IS NULL), MAX(updated) DESC, COUNT(*) DESC, cwd ASC`,
+          )
+          .all()
+          .map(
+            (row): HomeWorkspaceSummary => ({
+              cwd: row.cwd === null ? null : String(row.cwd),
+              count: Number(row.n ?? 0),
+              updated: row.latest === null ? null : String(row.latest),
+            }),
+          );
         const activeTotal = Number(counts?.active_total ?? 0);
         const activePiTotal = Number(counts?.active_pi_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
@@ -460,7 +535,13 @@ export class HomeIndex {
           selectableTotal,
           selectablePiTotal,
           selectableLoomTotal,
-          rows: rows.map((row) => JSON.parse(String(row.summary)) as HomeSessionRow),
+          workspaces,
+          rows: rows.map((row) => {
+            const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
+            return parsed.cwd === undefined && row.cwd !== null
+              ? { ...parsed, cwd: String(row.cwd) }
+              : parsed;
+          }),
           generatedAt: rows.map((row) => String(row.generated_at)).sort()[0] ?? null,
           revision: this.revision(),
           stale: pending > 0,
@@ -474,13 +555,32 @@ export class HomeIndex {
       let trashPiTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
+      const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
       let generatedAt: string | null = null;
-      const statement = this.db.prepare(`SELECT summary,generated_at FROM home_session_rows
+      const statement = this.db.prepare(`SELECT summary,cwd,generated_at FROM home_session_rows
         ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key`);
       for (const row of statement.iterate()) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (!matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        const rowCwd =
+          row.cwd !== null
+            ? String(row.cwd)
+            : typeof parsed.cwd === 'string' && parsed.cwd.trim()
+              ? parsed.cwd.trim()
+              : null;
         const isTrashed = parsed.loomDeleted === true;
+        if (view === 'trash' ? isTrashed : !isTrashed) {
+          const existing = workspaceBuckets.get(rowCwd);
+          if (existing) {
+            existing.count++;
+            if (parsed.updated && (!existing.updated || parsed.updated > existing.updated)) {
+              existing.updated = parsed.updated;
+            }
+          } else {
+            workspaceBuckets.set(rowCwd, { count: 1, updated: parsed.updated ?? null });
+          }
+        }
+        if (!matchesWorkspace(rowCwd)) continue;
         if (isTrashed) {
           trashTotal++;
           if (parsed.trashKind === 'pi') trashPiTotal++;
@@ -490,13 +590,29 @@ export class HomeIndex {
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
-            matched.push(parsed);
+            matched.push(
+              parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed,
+            );
             const at = String(row.generated_at);
             if (generatedAt === null || at < generatedAt) generatedAt = at;
           }
           viewCount++;
         }
       }
+      const workspaces: HomeWorkspaceSummary[] = [...workspaceBuckets.entries()]
+        .map(([bucketCwd, bucket]) => ({
+          cwd: bucketCwd,
+          count: bucket.count,
+          updated: bucket.updated,
+        }))
+        .sort((a, b) => {
+          if ((a.cwd === null) !== (b.cwd === null)) return a.cwd === null ? 1 : -1;
+          if ((a.updated ?? '') !== (b.updated ?? '')) {
+            return (b.updated ?? '').localeCompare(a.updated ?? '');
+          }
+          if (a.count !== b.count) return b.count - a.count;
+          return (a.cwd ?? '').localeCompare(b.cwd ?? '');
+        });
       const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
       const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
       const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
@@ -507,6 +623,7 @@ export class HomeIndex {
         selectableTotal,
         selectablePiTotal,
         selectableLoomTotal,
+        workspaces,
         rows: matched,
         generatedAt,
         revision: this.revision(),

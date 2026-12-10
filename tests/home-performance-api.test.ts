@@ -1913,3 +1913,190 @@ test('POST /api/home/sessions/purge permanently clears selected and all-matching
     await rm(piRoot, { recursive: true, force: true });
   }
 });
+
+test('home sessions can be listed, filtered, deleted, and purged by workspace cwd', async () => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'loom-home-cwd-pi-'));
+  const projAlpha = join(piRoot, 'alpha');
+  const projBeta = join(piRoot, 'beta');
+  await mkdir(projAlpha, { recursive: true });
+  await mkdir(projBeta, { recursive: true });
+  const writePiSession = async (
+    dir: string,
+    id: string,
+    cwd: string,
+    name: string,
+    timestamp: string,
+  ) => {
+    const file = join(dir, `${id}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: 'session', version: 3, id, timestamp, cwd }),
+      JSON.stringify({ type: 'session_info', id: 'info-1', parentId: null, timestamp, name }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u-1',
+        parentId: 'info-1',
+        timestamp,
+        message: { role: 'user', content: name },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a-1',
+        parentId: 'u-1',
+        timestamp,
+        message: {
+          role: 'assistant',
+          model: 'gpt-5',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120 },
+        },
+      }),
+    ].join('\n');
+    await writeFile(file, `${lines}\n`, 'utf8');
+  };
+  await writePiSession(
+    projAlpha,
+    'pi-alpha',
+    '/workspace/alpha',
+    'Alpha Pi 会话',
+    '2026-11-14T00:00:10.000Z',
+  );
+  await writePiSession(
+    projBeta,
+    'pi-beta',
+    '/workspace/beta',
+    'Beta Pi 会话',
+    '2026-11-14T00:00:20.000Z',
+  );
+  try {
+    await fixture(
+      async (storage, base) => {
+        const syncRes = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(syncRes.status, 202);
+        const deadline = Date.now() + 10_000;
+        let piSources = await storage.listPiSources();
+        while (piSources.length < 2 && Date.now() < deadline) {
+          await delay(30);
+          piSources = await storage.listPiSources();
+        }
+        assert.equal(piSources.length, 2);
+
+        // One Loom-only session with explicit cwd (/workspace/alpha), one legacy Loom-only session without cwd.
+        const loomAlphaId = randomUUID();
+        await storage.create({
+          id: loomAlphaId,
+          sessionId: 'loom-alpha',
+          createdAt: '2026-11-14T00:00:30Z',
+          request: { model: 'gpt-5', messages: [{ role: 'user', content: 'Alpha Loom 会话' }] },
+          summary: { firstUser: 'Alpha Loom 会话', cwd: '/workspace/alpha' },
+        });
+        await storage.complete(loomAlphaId, {
+          status: 'complete',
+          rawResponse: 'raw',
+          response: {
+            model: 'gpt-5',
+            messages: [{ role: 'assistant', content: 'ok' }],
+            usage: null,
+          },
+          summary: { responseModel: 'gpt-5', complete: true, cwd: '/workspace/alpha' },
+        });
+        await add(storage, 'loom-no-cwd', 5);
+        await storage.homeSummaryPage(0, 20);
+        while ((await storage.refreshHomeCache(10)).pending) {}
+
+        // Unfiltered summary returns all 4 sessions and 3 workspace buckets ordered by recency with null last.
+        const allRes = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as {
+          total: number;
+          workspaces: Array<{ cwd: string | null; count: number; updated: string | null }>;
+          rows: Array<{ sessionId: string; cwd?: string | null }>;
+        };
+        assert.equal(allRes.total, 4);
+        assert.deepEqual(
+          allRes.workspaces.map((w) => [w.cwd, w.count]),
+          [
+            ['/workspace/alpha', 2],
+            ['/workspace/beta', 1],
+            [null, 1],
+          ],
+        );
+
+        // Filtering by /workspace/alpha returns only its 2 sessions while keeping all 3 workspace options.
+        const alphaRes = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&cwd=${encodeURIComponent('/workspace/alpha')}`,
+          )
+        ).json()) as {
+          total: number;
+          selectableTotal: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+          workspaces: Array<{ cwd: string | null; count: number }>;
+          rows: Array<{ sessionId: string; cwd?: string | null }>;
+        };
+        assert.equal(alphaRes.total, 2);
+        assert.equal(alphaRes.selectableTotal, 2);
+        assert.equal(alphaRes.selectablePiTotal, 1);
+        assert.equal(alphaRes.selectableLoomTotal, 1);
+        assert.deepEqual(alphaRes.rows.map((r) => r.sessionId).sort(), ['loom-alpha', 'pi-alpha']);
+        assert.equal(alphaRes.workspaces.length, 3);
+
+        // Filtering by __none__ returns only the session without cwd.
+        const noneRes = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&cwd=__none__`)
+        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        assert.equal(noneRes.total, 1);
+        assert.deepEqual(
+          noneRes.rows.map((r) => r.sessionId),
+          ['loom-no-cwd'],
+        );
+
+        // Deleting allMatching scoped to /workspace/alpha moves ONLY alpha sessions to trash.
+        const delAlpha = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', cwd: '/workspace/alpha' }),
+        });
+        assert.equal(delAlpha.status, 200);
+        const remainingActive = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as { total: number; trashTotal: number; rows: Array<{ sessionId: string }> };
+        assert.equal(remainingActive.total, 2);
+        assert.equal(remainingActive.trashTotal, 2);
+        assert.deepEqual(remainingActive.rows.map((r) => r.sessionId).sort(), [
+          'loom-no-cwd',
+          'pi-beta',
+        ]);
+
+        // Recycle bin filtered by /workspace/alpha shows both trashed alpha sessions and supports scoped purge.
+        const alphaTrash = (await (
+          await fetch(
+            `${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash&cwd=${encodeURIComponent('/workspace/alpha')}`,
+          )
+        ).json()) as { total: number; rows: Array<{ sessionId: string; cwd?: string | null }> };
+        assert.equal(alphaTrash.total, 2);
+        assert.deepEqual(alphaTrash.rows.map((r) => r.sessionId).sort(), [
+          'loom-alpha',
+          'pi-alpha',
+        ]);
+        const purgeAlpha = await fetch(`${base}/api/home/sessions/purge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', cwd: '/workspace/alpha' }),
+        });
+        assert.equal(purgeAlpha.status, 200);
+        const afterPurgeTrash = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as { total: number };
+        assert.equal(afterPurgeTrash.total, 0);
+      },
+      { piRoots: [piRoot] },
+    );
+  } finally {
+    await rm(piRoot, { recursive: true, force: true });
+  }
+});
