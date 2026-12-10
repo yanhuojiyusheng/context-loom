@@ -1523,7 +1523,7 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let deleteInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string; cwd?: string };
+          | { allMatching: true; query?: string; cwd?: string; kind?: 'all' | 'loom' | 'pi' };
         let touchesPi = false;
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -1536,8 +1536,24 @@ export function createLoomServer({
             json(res, 400, { error: 'Invalid cwd' });
             return;
           }
-          deleteInput = { allMatching: true, query, ...(cwd ? { cwd } : {}) };
-          touchesPi = true;
+          const rawKind = body.kind;
+          if (
+            rawKind !== undefined &&
+            rawKind !== 'all' &&
+            rawKind !== 'loom' &&
+            rawKind !== 'pi'
+          ) {
+            json(res, 400, { error: 'Invalid kind' });
+            return;
+          }
+          const kind = rawKind ?? 'all';
+          deleteInput = {
+            allMatching: true,
+            query,
+            ...(cwd ? { cwd } : {}),
+            ...(kind !== 'all' ? { kind } : {}),
+          };
+          touchesPi = kind !== 'loom';
         } else {
           const rawList = body.sessions;
           if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 100) {
@@ -1615,7 +1631,7 @@ export function createLoomServer({
         const allMatching = body.allMatching === true;
         let purgeInput:
           | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-          | { allMatching: true; query?: string; cwd?: string };
+          | { allMatching: true; query?: string; cwd?: string; kind?: 'all' | 'loom' | 'pi' };
         if (allMatching) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           if (query.length > 200) {
@@ -1627,7 +1643,23 @@ export function createLoomServer({
             json(res, 400, { error: 'Invalid cwd' });
             return;
           }
-          purgeInput = { allMatching: true, query, ...(cwd ? { cwd } : {}) };
+          const rawKind = body.kind;
+          if (
+            rawKind !== undefined &&
+            rawKind !== 'all' &&
+            rawKind !== 'loom' &&
+            rawKind !== 'pi'
+          ) {
+            json(res, 400, { error: 'Invalid kind' });
+            return;
+          }
+          const kind = rawKind ?? 'all';
+          purgeInput = {
+            allMatching: true,
+            query,
+            ...(cwd ? { cwd } : {}),
+            ...(kind !== 'all' ? { kind } : {}),
+          };
         } else {
           const list = Array.isArray(body.sessions) ? body.sessions : null;
           if (!list || list.length === 0 || list.length > 200) {

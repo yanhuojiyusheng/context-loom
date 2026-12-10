@@ -3403,7 +3403,7 @@ test('token totals switch to M and B at three million with three decimals', asyn
   assert.match(overview, /总 token3\.006B/);
 });
 
-test('model chart uses M and B units for token values', async () => {
+test('model chart uses uniform compact M and B units on the Y axis', async () => {
   const view = await page('', []);
   view.setCostTotals([
     {
@@ -3429,7 +3429,37 @@ test('model chart uses M and B units for token values', async () => {
   const nodes = descendants([view.el('home-overview')]);
   const legend = nodes.find((item) => item.className === 'model-chart-legend-item');
   assert.match(legend?.text() ?? '', /big3\.000M/);
-  assert(nodes.some((item) => item.tagName === 'text' && item.text() === '3.000M'));
+  const axisLabels = nodes
+    .filter((item) => item.tagName === 'text' && item.attributes.class === 'chart-axis-label')
+    .map((item) => item.text());
+  assert.deepEqual(axisLabels.slice(0, 5), ['0', '1M', '2M', '3M', '4M']);
+
+  const hugeView = await page('', []);
+  hugeView.setCostTotals([
+    {
+      amount: 0,
+      covered: 0,
+      count: 1,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'huge',
+          tokens: 3_500_000_000,
+          tokenCount: 1,
+          amount: 0,
+          costCount: 0,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await hugeView.poll();
+  clickIn(hugeView.el('home-overview'), '所有');
+  clickIn(hugeView.el('home-overview'), '模型');
+  const hugeAxisLabels = descendants([hugeView.el('home-overview')])
+    .filter((item) => item.tagName === 'text' && item.attributes.class === 'chart-axis-label')
+    .map((item) => item.text());
+  assert.deepEqual(hugeAxisLabels.slice(0, 5), ['0', '1B', '2B', '3B', '4B']);
 });
 
 test('home overview defaults to provider split, supports drilldown, model-at-provider split, hover highlight, and top-7 folding', async () => {
@@ -7689,4 +7719,322 @@ test('workspace path switcher filters home sessions and scopes select-all deleti
   await tick();
   assert.equal(app.el('session-count').textContent, '2 个会话');
   assert.match(app.el('sessions').text(), /Beta 会话/);
+});
+
+test('home table highlights selected rows, supports select-cell click, and sets model/Pi-only tooltips', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:loom-1',
+          sessionId: 'loom-1',
+          sourceId: null,
+          source: null,
+          conflict: false,
+          requests: 4,
+          interrupted: 1,
+          tokens: 12000,
+          tokenCount: 3,
+          cost: { amount: 0.0123, covered: 2, count: 4 },
+          model: 'opendesign/deepseek-v4.1-flash-eco',
+          updated: '2026-04-02T00:00:00.000Z',
+          cwd: '/work/demo',
+          sessionName: 'Loom 会话',
+          firstUser: 'Loom 会话',
+        },
+        {
+          key: 'session:pi-only',
+          sessionId: 'pi-only',
+          sourceId: 'src-pi',
+          source: {
+            id: 'src-pi',
+            sessionId: 'pi-only',
+            name: 'Pi 历史会话',
+            status: 'available',
+            replies: 3,
+            totalTokens: 4200,
+          },
+          conflict: false,
+          requests: 0,
+          interrupted: 0,
+          tokens: 4200,
+          tokenCount: 0,
+          cost: { amount: 0, covered: 0, count: 0 },
+          model: 'google/models/gemini-4-hydrogen',
+          updated: '2026-04-01T00:00:00.000Z',
+          cwd: '/work/demo',
+          sessionName: 'Pi 历史会话',
+          firstUser: 'Pi 历史会话',
+        },
+      ],
+    }),
+  });
+
+  const rows = app.el('sessions').children;
+  assert.equal(rows.length, 2);
+  const firstRow = rows[0]!;
+  const secondRow = rows[1]!;
+
+  // Cell classes, sublines, model tooltip, and Pi-only token tooltip.
+  assert.match(firstRow.children[2]?.className ?? '', /\bsession-num-col\b/);
+  assert.match(firstRow.children[2]?.children[0]?.className ?? '', /\bsession-subline\b/);
+  assert.equal(firstRow.children[2]?.children[0]?.textContent, '1 条残缺');
+  assert.match(firstRow.children[3]?.children[0]?.className ?? '', /\bsession-subline\b/);
+  assert.equal(firstRow.children[3]?.children[0]?.textContent, '（3/4）');
+  assert.match(firstRow.children[4]?.children[0]?.className ?? '', /\bsession-subline\b/);
+  assert.equal(firstRow.children[4]?.children[0]?.textContent, '（2/4）');
+  assert.match(firstRow.children[5]?.className ?? '', /\bsession-model-col\b/);
+  assert.equal(firstRow.children[5]?.title, 'opendesign/deepseek-v4.1-flash-eco');
+  assert.match(secondRow.children[3]?.title ?? '', /来自 Pi 历史记录/);
+
+  // Clicking the checkbox cell toggles selection and highlights the row.
+  const firstSelectCell = firstRow.children[0]!;
+  const firstCheckbox = firstSelectCell.children[0]!;
+  assert.doesNotMatch(firstRow.className, /\bis-selected\b/);
+  firstSelectCell.listeners.click?.({ target: firstSelectCell } as unknown as TestMouseEvent);
+  assert.equal(firstCheckbox.checked, true);
+  assert.match(firstRow.className, /\bis-selected\b/);
+
+  // Clicking the cell again deselects it.
+  firstSelectCell.listeners.click?.({ target: firstSelectCell } as unknown as TestMouseEvent);
+  assert.equal(firstCheckbox.checked, false);
+  assert.doesNotMatch(firstRow.className, /\bis-selected\b/);
+
+  // Header select-all highlights all selectable rows.
+  const selectAll = app.el('select-all-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.match(firstRow.className, /\bis-selected\b/);
+  assert.match(secondRow.className, /\bis-selected\b/);
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  assert.doesNotMatch(firstRow.className, /\bis-selected\b/);
+  assert.doesNotMatch(secondRow.className, /\bis-selected\b/);
+});
+
+test('delete and purge modals support selecting Loom-only or Pi-history category', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&view=trash';
+  let loomPurged = false;
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: loomPurged ? 1 : 409,
+      selectableTotal: 2,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:loom-a',
+          sessionId: 'loom-a',
+          sourceId: null,
+          source: null,
+          conflict: false,
+          requests: 1,
+          interrupted: 0,
+          tokens: 100,
+          tokenCount: 1,
+          cost: { amount: 0, covered: 1, count: 1 },
+          model: 'gpt-5',
+          updated: '2026-04-02T00:00:00.000Z',
+          sessionName: 'Loom 独占',
+          firstUser: 'Loom 独占',
+        },
+        {
+          key: 'session:pi-a',
+          sessionId: 'pi-a',
+          sourceId: 'src-pi-a',
+          source: {
+            id: 'src-pi-a',
+            sessionId: 'pi-a',
+            name: 'Pi 历史',
+            status: 'available',
+            replies: 2,
+          },
+          conflict: false,
+          requests: 1,
+          interrupted: 0,
+          tokens: 200,
+          tokenCount: 1,
+          cost: { amount: 0, covered: 1, count: 1 },
+          model: 'gpt-5',
+          updated: '2026-04-01T00:00:00.000Z',
+          sessionName: 'Pi 历史',
+          firstUser: 'Pi 历史',
+        },
+      ],
+    }),
+    [trashPath]: () => ({
+      format: 'summary',
+      total: loomPurged ? 1 : 409,
+      trashTotal: loomPurged ? 1 : 409,
+      selectableTotal: loomPurged ? 1 : 409,
+      selectablePiTotal: 1,
+      selectableLoomTotal: loomPurged ? 0 : 408,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: loomPurged
+        ? [
+            {
+              key: 'session:trash-pi',
+              sessionId: 'trash-pi',
+              sourceId: 'src-trash-pi',
+              source: null,
+              conflict: false,
+              requests: 0,
+              interrupted: 0,
+              tokens: 500,
+              tokenCount: 0,
+              cost: { amount: 0, covered: 0, count: 0 },
+              model: 'gpt-5',
+              updated: '2026-04-01T00:00:00.000Z',
+              sessionName: '回收站 Pi',
+              firstUser: '回收站 Pi',
+              loomDeleted: true,
+              trashKind: 'pi',
+              expiresAt: '2026-04-10T00:00:00.000Z',
+            },
+          ]
+        : [
+            {
+              key: 'session:trash-loom',
+              sessionId: 'trash-loom',
+              sourceId: null,
+              source: null,
+              conflict: false,
+              requests: 1,
+              interrupted: 0,
+              tokens: 300,
+              tokenCount: 1,
+              cost: { amount: 0, covered: 1, count: 1 },
+              model: 'gpt-5',
+              updated: '2026-04-02T00:00:00.000Z',
+              sessionName: '回收站 Loom',
+              firstUser: '回收站 Loom',
+              loomDeleted: true,
+              trashKind: 'loom',
+              expiresAt: '2026-04-10T00:00:00.000Z',
+            },
+            {
+              key: 'session:trash-pi',
+              sessionId: 'trash-pi',
+              sourceId: 'src-trash-pi',
+              source: null,
+              conflict: false,
+              requests: 0,
+              interrupted: 0,
+              tokens: 500,
+              tokenCount: 0,
+              cost: { amount: 0, covered: 0, count: 0 },
+              model: 'gpt-5',
+              updated: '2026-04-01T00:00:00.000Z',
+              sessionName: '回收站 Pi',
+              firstUser: '回收站 Pi',
+              loomDeleted: true,
+              trashKind: 'pi',
+              expiresAt: '2026-04-10T00:00:00.000Z',
+            },
+          ],
+    }),
+    '/api/home/sessions/delete': () => ({ ok: true, deleted: ['loom-a'], purged: [], blocked: [] }),
+    '/api/home/sessions/purge': () => {
+      loomPurged = true;
+      return { ok: true, purged: ['session:trash-loom'], blocked: [] };
+    },
+  });
+
+  // 1) Explicit mixed selection on active list: uncheck Pi -> deletes only Loom-only session.
+  const selectAll = app.el('select-all-sessions');
+  const deleteBtn = app.el('delete-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  deleteBtn.listeners.click?.();
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-options').hidden, false);
+  const activeOptionInputs = descendants([app.el('confirm-modal-options')]).filter(
+    (node) => node.tagName === 'input',
+  );
+  assert.equal(activeOptionInputs.length, 2);
+  const activePiBox = activeOptionInputs.find((node) => node.dataset.optionId === 'pi')!;
+  activePiBox.checked = false;
+  activePiBox.listeners.change?.();
+  assert.match(app.el('confirm-modal-message').textContent, /1 个Loom 独占会话/);
+  assert.doesNotMatch(app.el('confirm-modal-details').text(), /含 Pi 历史/);
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert(deleteCall);
+  assert.deepEqual(JSON.parse(deleteCall.body ?? '{}'), {
+    sessions: [{ key: 'session:loom-a', sessionId: 'loom-a', sourceId: null }],
+  });
+
+  // 2) Switch to trash view, select all matching (408 Loom + 1 Pi), purge Loom-only.
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  await tick();
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  deleteBtn.listeners.click?.();
+  assert.equal(app.el('confirm-modal-options').hidden, false);
+  const trashOptionInputs = descendants([app.el('confirm-modal-options')]).filter(
+    (node) => node.tagName === 'input',
+  );
+  const trashLoomBox = trashOptionInputs.find((node) => node.dataset.optionId === 'loom')!;
+  const trashPiBox = trashOptionInputs.find((node) => node.dataset.optionId === 'pi')!;
+  // Uncheck Pi -> message & details show only 408 Loom-only sessions.
+  trashPiBox.checked = false;
+  trashPiBox.listeners.change?.();
+  assert.match(app.el('confirm-modal-message').textContent, /408 个Loom 独占会话/);
+  assert.doesNotMatch(app.el('confirm-modal-details').text(), /Pi 历史/);
+  // Uncheck Loom too -> confirm button becomes disabled.
+  trashLoomBox.checked = false;
+  trashLoomBox.listeners.change?.();
+  assert.equal(app.el('confirm-modal-ok').disabled, true);
+  assert.match(app.el('confirm-modal-message').textContent, /请至少勾选一种/);
+  // Re-check Loom -> proceed through step 1 & step 2.
+  trashLoomBox.checked = true;
+  trashLoomBox.listeners.change?.();
+  assert.equal(app.el('confirm-modal-ok').disabled, false);
+  app.el('confirm-modal-ok').listeners.click?.();
+  assert.equal(app.el('confirm-modal-step').textContent, '第 2 / 2 步');
+  assert.match(app.el('confirm-modal-message').textContent, /408 个Loom 独占会话/);
+  app.el('confirm-modal-ok').listeners.click?.();
+  await Promise.resolve();
+  // Optimistic UI immediately removes Loom row while keeping the Pi trash row visible.
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /回收站 Pi/);
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+  const purgeCall = app.calls.find((call) => call.path === '/api/home/sessions/purge');
+  assert(purgeCall);
+  assert.deepEqual(JSON.parse(purgeCall.body ?? '{}'), {
+    allMatching: true,
+    query: '',
+    kind: 'loom',
+  });
 });

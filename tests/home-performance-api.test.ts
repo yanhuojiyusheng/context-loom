@@ -2100,3 +2100,147 @@ test('home sessions can be listed, filtered, deleted, and purged by workspace cw
     await rm(piRoot, { recursive: true, force: true });
   }
 });
+
+test('POST /api/home/sessions/delete and /purge support kind=loom and kind=pi category filtering', async () => {
+  const piRoot = await mkdtemp(join(tmpdir(), 'context-loom-kind-pi-'));
+  const projDir = join(piRoot, '--workspace-kind--');
+  await mkdir(projDir, { recursive: true });
+  await writeFile(
+    join(projDir, '2026-11-15T00-00-10-000Z_pi-only.jsonl'),
+    `${[
+      JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: 'pi-kind',
+        timestamp: '2026-11-15T00:00:10.000Z',
+        cwd: '/workspace/kind',
+      }),
+      JSON.stringify({
+        type: 'session_info',
+        id: 'info-1',
+        parentId: null,
+        timestamp: '2026-11-15T00:00:10.000Z',
+        name: 'Pi 分类测试',
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'u-1',
+        parentId: 'info-1',
+        timestamp: '2026-11-15T00:00:10.000Z',
+        message: { role: 'user', content: 'Pi 分类测试' },
+      }),
+      JSON.stringify({
+        type: 'message',
+        id: 'a-1',
+        parentId: 'u-1',
+        timestamp: '2026-11-15T00:00:10.000Z',
+        message: {
+          role: 'assistant',
+          model: 'gpt-5',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60 },
+        },
+      }),
+    ].join('\n')}\n`,
+    'utf8',
+  );
+  try {
+    await fixture(
+      async (storage, base) => {
+        const syncRes = await fetch(`${base}/api/pi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'all' }),
+        });
+        assert.equal(syncRes.status, 202);
+        const deadline = Date.now() + 10_000;
+        let piSources = await storage.listPiSources();
+        while (piSources.length < 1 && Date.now() < deadline) {
+          await delay(30);
+          piSources = await storage.listPiSources();
+        }
+        assert.equal(piSources.length, 1);
+
+        await add(storage, 'loom-kind-1', 1);
+        await add(storage, 'loom-kind-2', 2);
+        await storage.homeSummaryPage(0, 20);
+        while ((await storage.refreshHomeCache(10)).pending) {}
+
+        // Invalid kind is rejected with 400 on both endpoints.
+        const badDelete = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', kind: 'unknown' }),
+        });
+        assert.equal(badDelete.status, 400);
+        const badPurge = await fetch(`${base}/api/home/sessions/purge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', kind: 'unknown' }),
+        });
+        assert.equal(badPurge.status, 400);
+
+        // Delete only Loom-only sessions -> Pi session stays active.
+        const delLoom = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', kind: 'loom' }),
+        });
+        assert.equal(delLoom.status, 200);
+        const afterDelLoom = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc`)
+        ).json()) as { total: number; trashTotal: number; rows: Array<{ sessionId: string }> };
+        assert.equal(afterDelLoom.total, 1);
+        assert.equal(afterDelLoom.trashTotal, 2);
+        assert.deepEqual(
+          afterDelLoom.rows.map((r) => r.sessionId),
+          ['pi-kind'],
+        );
+
+        // Delete remaining Pi session -> trash now has 2 Loom + 1 Pi.
+        const delPi = await fetch(`${base}/api/home/sessions/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', kind: 'pi' }),
+        });
+        assert.equal(delPi.status, 200);
+        const trashBeforePurge = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as {
+          total: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+        };
+        assert.equal(trashBeforePurge.total, 3);
+        assert.equal(trashBeforePurge.selectablePiTotal, 1);
+        assert.equal(trashBeforePurge.selectableLoomTotal, 2);
+
+        // Purge only Loom-only sessions in trash -> Pi session remains in trash.
+        const purgeLoom = await fetch(`${base}/api/home/sessions/purge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ allMatching: true, query: '', kind: 'loom' }),
+        });
+        assert.equal(purgeLoom.status, 200);
+        const trashAfterLoomPurge = (await (
+          await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&view=trash`)
+        ).json()) as {
+          total: number;
+          selectablePiTotal: number;
+          selectableLoomTotal: number;
+          rows: Array<{ sessionId: string; trashKind?: string }>;
+        };
+        assert.equal(trashAfterLoomPurge.total, 1);
+        assert.equal(trashAfterLoomPurge.selectablePiTotal, 1);
+        assert.equal(trashAfterLoomPurge.selectableLoomTotal, 0);
+        assert.deepEqual(
+          trashAfterLoomPurge.rows.map((r) => [r.sessionId, r.trashKind]),
+          [['pi-kind', 'pi']],
+        );
+      },
+      { piRoots: [piRoot] },
+    );
+  } finally {
+    await rm(piRoot, { recursive: true, force: true });
+  }
+});

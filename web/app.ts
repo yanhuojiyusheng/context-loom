@@ -538,15 +538,24 @@ interface HomeSelectionEntry {
   sourceId: string | null;
   hasPiHistory: boolean;
 }
+type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 const selectedHomeSessions = new Map<string, HomeSelectionEntry>();
 const pendingHomeDeletes = new Map<string, { trashKind: 'loom' | 'pi'; expiresAt: string }>();
-const pendingDeleteAllQueries = new Map<string, string>();
+const pendingDeleteAllOps: Array<{
+  filterKey: string;
+  kind: HomeSessionDeleteKind;
+  expiresAt: string;
+}> = [];
 const pendingTrashPurges = new Map<string, { trashKind: 'loom' | 'pi' }>();
-const pendingPurgeAllQueries = new Set<string>();
+const pendingPurgeAllOps: Array<{
+  filterKey: string;
+  kind: HomeSessionDeleteKind;
+}> = [];
 let selectAllMatching = false;
 let homeDeleteQueue: Promise<void> = Promise.resolve();
 let homeSelectableEntries: HomeSelectionEntry[] = [];
 let homeRowCheckboxes = new Map<string, HTMLInputElement>();
+let homeRowElements = new Map<string, HTMLTableRowElement>();
 let homeSessionActionPending = false;
 const trashRetentionDays = 7;
 function formatTrashBadge(data: HomeSessionRow): string {
@@ -560,6 +569,19 @@ function formatTrashBadge(data: HomeSessionRow): string {
 }
 function allFilterKey(query: string, workspace: string): string {
   return JSON.stringify([query, workspace]);
+}
+function pendingKindsFor(
+  ops: ReadonlyArray<{ filterKey: string; kind: HomeSessionDeleteKind }>,
+  filterKey: string,
+): { loom: boolean; pi: boolean } {
+  let loom = false;
+  let pi = false;
+  for (const op of ops) {
+    if (op.filterKey !== filterKey) continue;
+    if (op.kind === 'all' || op.kind === 'loom') loom = true;
+    if (op.kind === 'all' || op.kind === 'pi') pi = true;
+  }
+  return { loom, pi };
 }
 function applyPendingHomeDeletes(
   rows: HomeSessionRow[],
@@ -581,8 +603,9 @@ function applyPendingHomeDeletes(
 } {
   const filterKey = allFilterKey(query, workspace);
   if (view === 'trash') {
-    const purgingAll = pendingPurgeAllQueries.has(filterKey);
-    if (!pendingTrashPurges.size && !purgingAll) {
+    const purging = pendingKindsFor(pendingPurgeAllOps, filterKey);
+    const purgingAll = purging.loom && purging.pi;
+    if (!pendingTrashPurges.size && !purging.loom && !purging.pi) {
       return { rows, total, trashTotal, selectableTotal, selectablePiTotal, selectableLoomTotal };
     }
     if (purgingAll) {
@@ -600,31 +623,36 @@ function applyPendingHomeDeletes(
     let purgedPiNow = 0;
     let purgedLoomNow = 0;
     for (const row of rows) {
+      const isPi = row.trashKind === 'pi';
       const pending = pendingTrashPurges.get(row.key);
-      if (pending) {
+      if (pending || (isPi ? purging.pi : purging.loom)) {
         purgedNow++;
-        if (pending.trashKind === 'pi') purgedPiNow++;
+        if (isPi) purgedPiNow++;
         else purgedLoomNow++;
         continue;
       }
       nextRows.push(row);
     }
+    const removedPi = purging.pi ? (selectablePiTotal ?? purgedPiNow) : purgedPiNow;
+    const removedLoom = purging.loom ? (selectableLoomTotal ?? purgedLoomNow) : purgedLoomNow;
+    const removedTotal = purging.pi || purging.loom ? removedPi + removedLoom : purgedNow;
     return {
       rows: nextRows,
-      total: Math.max(0, total - purgedNow),
-      trashTotal: Math.max(0, trashTotal - purgedNow),
-      selectableTotal: Math.max(0, selectableTotal - purgedNow),
+      total: Math.max(0, total - removedTotal),
+      trashTotal: Math.max(0, trashTotal - removedTotal),
+      selectableTotal: Math.max(0, selectableTotal - removedTotal),
       selectablePiTotal:
-        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - purgedPiNow),
+        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - removedPi),
       selectableLoomTotal:
-        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - purgedLoomNow),
+        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - removedLoom),
     };
   }
-  const adjustedTrashTotal = pendingPurgeAllQueries.has(filterKey)
-    ? 0
-    : Math.max(0, trashTotal - pendingTrashPurges.size);
-  const matchingAllExpires = pendingDeleteAllQueries.get(filterKey);
-  if (!pendingHomeDeletes.size && !matchingAllExpires) {
+  const purgingTrash = pendingKindsFor(pendingPurgeAllOps, filterKey);
+  const adjustedTrashTotal =
+    purgingTrash.loom && purgingTrash.pi ? 0 : Math.max(0, trashTotal - pendingTrashPurges.size);
+  const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
+  const deletingAll = deleting.loom && deleting.pi;
+  if (!pendingHomeDeletes.size && !deleting.loom && !deleting.pi) {
     return {
       rows,
       total,
@@ -634,7 +662,7 @@ function applyPendingHomeDeletes(
       selectableLoomTotal,
     };
   }
-  if (matchingAllExpires) {
+  if (deletingAll) {
     return {
       rows: [],
       total: 0,
@@ -650,24 +678,28 @@ function applyPendingHomeDeletes(
   let trashedLoomNow = 0;
   for (const row of rows) {
     if (row.loomDeleted) continue;
+    const isPi = row.source?.status === 'available';
     const pending = pendingHomeDeletes.get(row.key);
-    if (pending) {
+    if (pending || (isPi ? deleting.pi : deleting.loom)) {
       trashedNow++;
-      if (pending.trashKind === 'pi') trashedPiNow++;
+      if (isPi) trashedPiNow++;
       else trashedLoomNow++;
       continue;
     }
     nextRows.push(row);
   }
+  const removedPi = deleting.pi ? (selectablePiTotal ?? trashedPiNow) : trashedPiNow;
+  const removedLoom = deleting.loom ? (selectableLoomTotal ?? trashedLoomNow) : trashedLoomNow;
+  const removedTotal = deleting.pi || deleting.loom ? removedPi + removedLoom : trashedNow;
   return {
     rows: nextRows,
-    total: Math.max(0, total - trashedNow),
-    trashTotal: adjustedTrashTotal + trashedNow,
-    selectableTotal: Math.max(0, selectableTotal - trashedNow),
+    total: Math.max(0, total - removedTotal),
+    trashTotal: adjustedTrashTotal + removedTotal,
+    selectableTotal: Math.max(0, selectableTotal - removedTotal),
     selectablePiTotal:
-      selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - trashedPiNow),
+      selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - removedPi),
     selectableLoomTotal:
-      selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - trashedLoomNow),
+      selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - removedLoom),
   };
 }
 function syncHomeSelectionControls() {
@@ -722,8 +754,14 @@ function syncHomeSelectionControls() {
       ? `${actionVerb}所选 (${effectiveSelected})`
       : `${actionVerb}所选`;
   for (const [key, checkbox] of homeRowCheckboxes) {
-    checkbox.checked = selectedHomeSessions.has(key);
+    const selected = selectedHomeSessions.has(key);
+    checkbox.checked = selected;
     checkbox.disabled = homeSessionActionPending;
+    const rowEl = homeRowElements.get(key);
+    if (rowEl) {
+      if (selected) addClass(rowEl, 'is-selected');
+      else removeClass(rowEl, 'is-selected');
+    }
   }
 }
 selectAllSessions.addEventListener('change', () => {
@@ -750,33 +788,50 @@ selectAllSessions.addEventListener('change', () => {
   }
   syncHomeSelectionControls();
 });
+interface ConfirmDialogOption {
+  id: string;
+  label: string;
+  count?: number | null;
+  checked: boolean;
+}
 interface ConfirmDialogStep {
   title: string;
   message: string;
   details?: string[];
+  optionsTitle?: string;
+  options?: ConfirmDialogOption[];
+  onOptionToggle?: (id: string, checked: boolean) => void;
   confirmLabel?: string;
   cancelLabel?: string;
+  confirmDisabled?: boolean;
   tone?: 'primary' | 'danger';
 }
+type ConfirmDialogStepInput = ConfirmDialogStep | (() => ConfirmDialogStep);
 const confirmModal = el('confirm-modal');
 const confirmModalTitle = el('confirm-modal-title');
 const confirmModalStep = el('confirm-modal-step');
 const confirmModalMessage = el('confirm-modal-message');
+const confirmModalOptions = el('confirm-modal-options');
 const confirmModalDetails = el('confirm-modal-details');
 const confirmModalCancel = el('confirm-modal-cancel') as HTMLButtonElement;
 const confirmModalOk = el('confirm-modal-ok') as HTMLButtonElement;
 confirmModal.hidden = true;
+confirmModalOptions.hidden = true;
 let activeConfirmDialog: {
-  steps: ConfirmDialogStep[];
+  steps: ConfirmDialogStepInput[];
   index: number;
   resolve: (accepted: boolean) => void;
   previousFocus: HTMLElement | null;
 } | null = null;
-function renderActiveConfirmStep() {
+function resolveConfirmStep(stepInput: ConfirmDialogStepInput): ConfirmDialogStep {
+  return typeof stepInput === 'function' ? stepInput() : stepInput;
+}
+function renderActiveConfirmStep(preserveOptions = false) {
   if (!activeConfirmDialog) return;
   const { steps, index } = activeConfirmDialog;
-  const step = steps[index];
-  if (!step) return;
+  const stepInput = steps[index];
+  if (!stepInput) return;
+  const step = resolveConfirmStep(stepInput);
   const total = steps.length;
   const isFinal = index === total - 1;
   confirmModalTitle.textContent = step.title;
@@ -791,6 +846,41 @@ function renderActiveConfirmStep() {
     removeClass(confirmModalStep, 'is-final');
   }
   confirmModalMessage.textContent = step.message;
+  if (!preserveOptions) {
+    const options = step.options ?? [];
+    if (options.length) {
+      confirmModalOptions.hidden = false;
+      const children: HTMLElement[] = [];
+      if (step.optionsTitle) {
+        children.push(node('p', step.optionsTitle, 'modal-options-title'));
+      }
+      for (const option of options) {
+        const label = node('label', undefined, 'modal-option');
+        const main = node('span', undefined, 'modal-option-main');
+        const checkbox = node('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = option.checked;
+        checkbox.value = option.id;
+        checkbox.dataset.optionId = option.id;
+        checkbox.addEventListener('change', () => {
+          step.onOptionToggle?.(option.id, checkbox.checked);
+          renderActiveConfirmStep(true);
+        });
+        main.append(checkbox, node('span', option.label));
+        label.append(main);
+        if (typeof option.count === 'number') {
+          label.append(
+            node('span', `${option.count.toLocaleString('en-US')} 条`, 'modal-option-count'),
+          );
+        }
+        children.push(label);
+      }
+      confirmModalOptions.replaceChildren(...children);
+    } else {
+      confirmModalOptions.hidden = true;
+      confirmModalOptions.replaceChildren();
+    }
+  }
   const details = step.details?.filter(Boolean) ?? [];
   if (details.length) {
     confirmModalDetails.hidden = false;
@@ -804,17 +894,24 @@ function renderActiveConfirmStep() {
   }
   confirmModalCancel.textContent = step.cancelLabel ?? '取消';
   confirmModalOk.textContent = step.confirmLabel ?? (isFinal ? '确定' : '继续');
+  confirmModalOk.disabled = Boolean(step.confirmDisabled);
   removeClass(confirmModalOk, 'is-primary');
   removeClass(confirmModalOk, 'is-danger');
   addClass(confirmModalOk, step.tone === 'danger' ? 'is-danger' : 'is-primary');
-  const focusTarget = step.tone === 'danger' ? confirmModalCancel : confirmModalOk;
-  if (typeof focusTarget.focus === 'function') focusTarget.focus();
+  if (!preserveOptions) {
+    const focusTarget =
+      step.tone === 'danger' || confirmModalOk.disabled ? confirmModalCancel : confirmModalOk;
+    if (typeof focusTarget.focus === 'function') focusTarget.focus();
+  }
 }
 function closeConfirmDialog(accepted: boolean) {
   const current = activeConfirmDialog;
   if (!current) return;
   activeConfirmDialog = null;
   confirmModal.hidden = true;
+  confirmModalOptions.hidden = true;
+  confirmModalOptions.replaceChildren();
+  confirmModalOk.disabled = false;
   if (typeof document.removeEventListener === 'function') {
     document.removeEventListener('keydown', onConfirmModalKeydown);
   }
@@ -834,7 +931,7 @@ confirmModalCancel.addEventListener('click', () => {
   closeConfirmDialog(false);
 });
 confirmModalOk.addEventListener('click', () => {
-  if (!activeConfirmDialog) return;
+  if (!activeConfirmDialog || confirmModalOk.disabled) return;
   if (activeConfirmDialog.index + 1 < activeConfirmDialog.steps.length) {
     activeConfirmDialog.index++;
     renderActiveConfirmStep();
@@ -845,7 +942,7 @@ confirmModalOk.addEventListener('click', () => {
 confirmModal.addEventListener('click', (event) => {
   if (event.target === confirmModal) closeConfirmDialog(false);
 });
-function confirmDialog(input: ConfirmDialogStep | ConfirmDialogStep[]): Promise<boolean> {
+function confirmDialog(input: ConfirmDialogStepInput | ConfirmDialogStepInput[]): Promise<boolean> {
   const steps = Array.isArray(input) ? input : [input];
   if (!steps.length || activeConfirmDialog) return Promise.resolve(false);
   const active =
@@ -872,125 +969,192 @@ async function deleteSelectedHomeSessions() {
     isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
       ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
+  const availablePiCount = isAllMatching
+    ? (allBreakdown?.piCount ?? null)
+    : chosen.filter((item) => item.hasPiHistory).length;
+  const availableLoomCount = isAllMatching
+    ? (allBreakdown?.loomOnlyCount ?? null)
+    : chosen.length - (availablePiCount ?? 0);
+  const showCategoryOptions =
+    (availablePiCount !== null &&
+      availableLoomCount !== null &&
+      availablePiCount > 0 &&
+      availableLoomCount > 0) ||
+    (isAllMatching && allBreakdown === null);
+  const categoryChoice = { loom: true, pi: true };
   const filterScopeText = [
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
   ].join('');
-  const breakdownSuffix = allBreakdown
-    ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
-    : '';
-  const firstStep: ConfirmDialogStep = isTrashPurge
-    ? isAllMatching
-      ? (() => {
-          const details: string[] = [];
-          if (allBreakdown) {
-            if (allBreakdown.loomOnlyCount > 0)
-              details.push(
-                `${allBreakdown.loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
-              );
-            if (allBreakdown.piCount > 0)
-              details.push(
-                `${allBreakdown.piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
-              );
-          } else {
-            details.push('Loom 独占会话的数据将被永久删除，无法恢复。');
-            details.push('含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。');
-          }
-          details.push('汇总页中的历史费用统计将继续永久保留。');
-          return {
-            title: '永久清空回收站',
-            message: `确定永久清空回收站中${filterScopeText}全部 ${count} 个会话？${breakdownSuffix}`,
-            details,
-            confirmLabel: '下一步',
-            tone: 'danger',
-          };
-        })()
-      : (() => {
-          const piCount = chosen.filter((item) => item.hasPiHistory).length;
-          const loomOnlyCount = chosen.length - piCount;
-          const details: string[] = [];
-          if (loomOnlyCount > 0)
-            details.push(`${loomOnlyCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`);
-          if (piCount > 0)
-            details.push(
-              `${piCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
-            );
-          details.push('汇总页中的历史费用统计将继续永久保留。');
-          return {
-            title: '永久清空回收站',
-            message: `确定永久清空选中的 ${count} 个回收站会话？`,
-            details,
-            confirmLabel: '永久清空',
-            tone: 'danger',
-          };
-        })()
-    : isAllMatching
-      ? (() => {
-          const details: string[] = [];
-          if (allBreakdown) {
-            if (allBreakdown.loomOnlyCount > 0)
-              details.push(
-                `${allBreakdown.loomOnlyCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
-              );
-            if (allBreakdown.piCount > 0)
-              details.push(
-                `${allBreakdown.piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-              );
-          } else {
-            details.push(
-              `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
-            );
-            details.push(
-              `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-            );
-          }
-          return {
-            title: '移入回收站',
-            message: `确定将${filterScopeText}全部 ${count} 个会话移入回收站？${breakdownSuffix}`,
-            details,
-            confirmLabel: '下一步',
-            tone: 'danger',
-          };
-        })()
-      : (() => {
-          const piCount = chosen.filter((item) => item.hasPiHistory).length;
-          const loomOnlyCount = chosen.length - piCount;
-          const details: string[] = [];
-          if (loomOnlyCount > 0)
-            details.push(
-              `${loomOnlyCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
-            );
-          if (piCount > 0)
-            details.push(
-              `${piCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-            );
-          return {
-            title: '移入回收站',
-            message: `确定将选中的 ${count} 个会话移入回收站？`,
-            details,
-            confirmLabel: '移入回收站',
-            tone: 'danger',
-          };
-        })();
-  const steps: ConfirmDialogStep[] = [firstStep];
+  const resolveCategoryState = () => {
+    const includeLoom = showCategoryOptions
+      ? categoryChoice.loom
+      : availableLoomCount === null
+        ? true
+        : availableLoomCount > 0;
+    const includePi = showCategoryOptions
+      ? categoryChoice.pi
+      : availablePiCount === null
+        ? true
+        : availablePiCount > 0;
+    const kind: HomeSessionDeleteKind | null = !showCategoryOptions
+      ? 'all'
+      : includeLoom && includePi
+        ? 'all'
+        : includeLoom
+          ? 'loom'
+          : includePi
+            ? 'pi'
+            : null;
+    const selectedLoomCount = includeLoom ? availableLoomCount : 0;
+    const selectedPiCount = includePi ? availablePiCount : 0;
+    const selectedCount =
+      kind === null
+        ? 0
+        : kind === 'all'
+          ? count
+          : kind === 'loom'
+            ? availableLoomCount
+            : availablePiCount;
+    return {
+      includeLoom,
+      includePi,
+      kind,
+      selectedLoomCount,
+      selectedPiCount,
+      selectedCount,
+    };
+  };
+  const buildBreakdownSuffix = (kind: HomeSessionDeleteKind | null) =>
+    kind === 'all' && allBreakdown
+      ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
+      : '';
+  const buildTargetPhrase = (kind: HomeSessionDeleteKind, selectedCount: number | null) => {
+    if (isAllMatching) {
+      if (kind === 'all') return `${filterScopeText}全部 ${count} 个会话`;
+      const kindLabel = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+      return `${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabel}`;
+    }
+    if (kind === 'all')
+      return isTrashPurge ? `选中的 ${count} 个回收站会话` : `选中的 ${count} 个会话`;
+    const kindLabel = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+    return `选中的 ${selectedCount ?? 0} 个${kindLabel}`;
+  };
+  const buildFirstStep = (): ConfirmDialogStep => {
+    const state = resolveCategoryState();
+    const optionFields = showCategoryOptions
+      ? {
+          optionsTitle: `按类型选择要${isTrashPurge ? '永久清空' : '移入回收站'}的会话`,
+          options: [
+            {
+              id: 'loom',
+              label: 'Loom 独占会话',
+              count: availableLoomCount,
+              checked: categoryChoice.loom,
+            },
+            {
+              id: 'pi',
+              label: '含 Pi 历史会话',
+              count: availablePiCount,
+              checked: categoryChoice.pi,
+            },
+          ] as ConfirmDialogOption[],
+          onOptionToggle: (id: string, checked: boolean) => {
+            if (id === 'loom') categoryChoice.loom = checked;
+            else if (id === 'pi') categoryChoice.pi = checked;
+          },
+        }
+      : {};
+    if (state.kind === null) {
+      return {
+        title: isTrashPurge ? '永久清空回收站' : '移入回收站',
+        message: `请至少勾选一种要${isTrashPurge ? '永久清空' : '移入回收站'}的会话类型。`,
+        ...optionFields,
+        confirmLabel: isAllMatching ? '下一步' : isTrashPurge ? '永久清空' : '移入回收站',
+        confirmDisabled: true,
+        tone: 'danger',
+      };
+    }
+    const details: string[] = [];
+    if (isTrashPurge) {
+      if (state.includeLoom) {
+        details.push(
+          state.selectedLoomCount !== null
+            ? `${state.selectedLoomCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`
+            : 'Loom 独占会话的数据将被永久删除，无法恢复。',
+        );
+      }
+      if (state.includePi) {
+        details.push(
+          state.selectedPiCount !== null
+            ? `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`
+            : '含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。',
+        );
+      }
+      details.push('汇总页中的历史费用统计将继续永久保留。');
+      const prefix = isAllMatching ? '回收站中' : '';
+      return {
+        title: '永久清空回收站',
+        message: `确定永久清空${prefix}${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
+        ...optionFields,
+        details,
+        confirmLabel: isAllMatching ? '下一步' : '永久清空',
+        tone: 'danger',
+      };
+    }
+    if (state.includeLoom) {
+      details.push(
+        state.selectedLoomCount !== null
+          ? isAllMatching
+            ? `${state.selectedLoomCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`
+            : `${state.selectedLoomCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`
+          : `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+      );
+    }
+    if (state.includePi) {
+      details.push(
+        state.selectedPiCount !== null
+          ? `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`
+          : `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+      );
+    }
+    return {
+      title: '移入回收站',
+      message: `确定将${buildTargetPhrase(state.kind, state.selectedCount)}移入回收站？${buildBreakdownSuffix(state.kind)}`,
+      ...optionFields,
+      details,
+      confirmLabel: isAllMatching ? '下一步' : '移入回收站',
+      tone: 'danger',
+    };
+  };
+  const steps: ConfirmDialogStepInput[] = [buildFirstStep];
   if (isAllMatching) {
-    steps.push(
-      isTrashPurge
+    steps.push(() => {
+      const state = resolveCategoryState();
+      const kind = state.kind ?? 'all';
+      return isTrashPurge
         ? {
             title: '再次确认永久清空',
-            message: `此操作不可恢复，确定永久清空回收站中${filterScopeText}全部 ${count} 个会话吗？${breakdownSuffix}`,
+            message: `此操作不可恢复，确定永久清空回收站中${buildTargetPhrase(kind, state.selectedCount)}吗？${buildBreakdownSuffix(kind)}`,
             confirmLabel: '确认永久清空',
             tone: 'danger',
           }
         : {
             title: '再次确认移入回收站',
-            message: `确定要将${filterScopeText}全部 ${count} 个会话移入回收站吗？${breakdownSuffix}`,
+            message: `确定要将${buildTargetPhrase(kind, state.selectedCount)}移入回收站吗？${buildBreakdownSuffix(kind)}`,
             confirmLabel: '确认移入回收站',
             tone: 'danger',
-          },
-    );
+          };
+    });
   }
   if (!(await confirmDialog(steps))) return;
+  const finalState = resolveCategoryState();
+  if (finalState.kind === null) return;
+  const selectedKind = finalState.kind;
+  const targetChosen = isAllMatching
+    ? []
+    : chosen.filter((item) => (item.hasPiHistory ? finalState.includePi : finalState.includeLoom));
+  if (!isAllMatching && !targetChosen.length) return;
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
   const activeQuery = sessionQuery;
   const activeWorkspace = sessionWorkspace;
@@ -998,18 +1162,21 @@ async function deleteSelectedHomeSessions() {
   const actionView = homeView;
   selectAllMatching = false;
   selectedHomeSessions.clear();
+  const pendingPurgeOp = isTrashPurge && isAllMatching ? { filterKey, kind: selectedKind } : null;
+  const pendingDeleteOp =
+    !isTrashPurge && isAllMatching ? { filterKey, kind: selectedKind, expiresAt } : null;
   if (isTrashPurge) {
-    if (isAllMatching) {
-      pendingPurgeAllQueries.add(filterKey);
+    if (pendingPurgeOp) {
+      pendingPurgeAllOps.push(pendingPurgeOp);
     } else {
-      for (const item of chosen) {
+      for (const item of targetChosen) {
         pendingTrashPurges.set(item.key, { trashKind: item.hasPiHistory ? 'pi' : 'loom' });
       }
     }
-  } else if (isAllMatching) {
-    pendingDeleteAllQueries.set(filterKey, expiresAt);
+  } else if (pendingDeleteOp) {
+    pendingDeleteAllOps.push(pendingDeleteOp);
   } else {
-    for (const item of chosen) {
+    for (const item of targetChosen) {
       pendingHomeDeletes.set(item.key, {
         trashKind: item.hasPiHistory ? 'pi' : 'loom',
         expiresAt,
@@ -1044,15 +1211,16 @@ async function deleteSelectedHomeSessions() {
         allMatching: true,
         query: activeQuery,
         ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
+        ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
       }
     : {
-        sessions: chosen.map((item) => ({
+        sessions: targetChosen.map((item) => ({
           key: item.key,
           sessionId: item.sessionId,
           sourceId: item.sourceId,
         })),
       };
-  const batchKeys = isAllMatching ? [] : chosen.map((item) => item.key);
+  const batchKeys = isAllMatching ? [] : targetChosen.map((item) => item.key);
   const errorScope = isTrashPurge ? 'action:purge-sessions' : 'action:delete-sessions';
   const endpoint = isTrashPurge ? '/api/home/sessions/purge' : '/api/home/sessions/delete';
   homeDeleteQueue = homeDeleteQueue.then(async () => {
@@ -1083,10 +1251,16 @@ async function deleteSelectedHomeSessions() {
       showError(error, errorScope, isTrashPurge ? '清空回收站' : '删除会话');
     } finally {
       if (isTrashPurge) {
-        if (isAllMatching) pendingPurgeAllQueries.delete(filterKey);
+        if (pendingPurgeOp) {
+          const idx = pendingPurgeAllOps.indexOf(pendingPurgeOp);
+          if (idx >= 0) pendingPurgeAllOps.splice(idx, 1);
+        }
         for (const key of batchKeys) pendingTrashPurges.delete(key);
       } else {
-        if (isAllMatching) pendingDeleteAllQueries.delete(filterKey);
+        if (pendingDeleteOp) {
+          const idx = pendingDeleteAllOps.indexOf(pendingDeleteOp);
+          if (idx >= 0) pendingDeleteAllOps.splice(idx, 1);
+        }
         for (const key of batchKeys) pendingHomeDeletes.delete(key);
       }
       await refresh();
@@ -1557,6 +1731,21 @@ function formatTokens(value: number): string {
   if (value >= 3_000_000_000) return `${(value / 1_000_000_000).toFixed(3)}B`;
   if (value >= 3_000_000) return `${(value / 1_000_000).toFixed(3)}M`;
   return value.toLocaleString('en-US');
+}
+function formatAxisNumber(scaled: number): string {
+  const fixed =
+    scaled >= 100 ? scaled.toFixed(0) : scaled >= 10 ? scaled.toFixed(1) : scaled.toFixed(2);
+  return fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+}
+function formatAxisTokens(value: number, axisMax: number): string {
+  const rounded = Math.round(value);
+  if (rounded === 0) return '0';
+  const scale = Math.max(axisMax, rounded);
+  if (scale >= 1_000_000_000_000) return `${formatAxisNumber(value / 1_000_000_000_000)}T`;
+  if (scale >= 1_000_000_000) return `${formatAxisNumber(value / 1_000_000_000)}B`;
+  if (scale >= 1_000_000) return `${formatAxisNumber(value / 1_000_000)}M`;
+  if (scale >= 10_000) return `${formatAxisNumber(value / 1_000)}K`;
+  return rounded.toLocaleString('en-US');
 }
 function formatBytes(value: number | undefined): string {
   if (value === undefined) return '未知';
@@ -5305,12 +5494,14 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
         : `${value.toLocaleString('en-US')} 次`;
   const formatAxis = (value: number) =>
     modelChartMetric === 'tokens'
-      ? formatTokens(Math.round(value))
+      ? formatAxisTokens(value, axisTop)
       : modelChartMetric === 'amount'
-        ? value >= 10
-          ? `$${value.toFixed(0)}`
-          : `$${value.toFixed(2)}`
-        : Math.round(value).toLocaleString('en-US');
+        ? value === 0
+          ? '$0'
+          : value >= 10
+            ? `$${value.toFixed(0)}`
+            : `$${value.toFixed(2)}`
+        : formatAxisTokens(value, axisTop);
   const formatCompactCost = (amount: number) =>
     amount > 0 && amount < 0.0001 ? '<$0.0001' : `$${amount.toFixed(4)}`;
 
@@ -6257,7 +6448,7 @@ function renderMetricChart(
     label.setAttribute('x', String(chartBox.left - 8));
     label.setAttribute('y', String(y(value) + 4));
     label.setAttribute('text-anchor', 'end');
-    label.textContent = metric === 'cache' ? `${value}%` : formatTokens(Math.round(value));
+    label.textContent = metric === 'cache' ? `${value}%` : formatAxisTokens(value, maxValue);
     chart.append(grid, label);
   }
   // The x axis carries request numbers plus the wall clock at both ends.
@@ -8169,6 +8360,7 @@ function renderHomeSummary() {
   list.replaceChildren();
   homeSelectableEntries = [];
   homeRowCheckboxes = new Map();
+  homeRowElements = new Map();
   for (const data of homeRows ?? []) {
     const isDeleted = data.loomDeleted === true || homeView === 'trash';
     const row = node('tr', undefined, 'session-row');
@@ -8190,6 +8382,7 @@ function renderHomeSummary() {
       checkbox.disabled = true;
       checkbox.setAttribute('aria-label', `${displayTitle}（回收站）`);
     } else {
+      addClass(selectCell, 'is-clickable');
       const entry: HomeSelectionEntry = {
         key: data.key,
         sessionId: data.sessionId,
@@ -8199,26 +8392,40 @@ function renderHomeSummary() {
       };
       homeSelectableEntries.push(entry);
       homeRowCheckboxes.set(data.key, checkbox);
-      checkbox.checked = selectAllMatching || selectedHomeSessions.has(data.key);
+      homeRowElements.set(data.key, row);
+      const checked = selectAllMatching || selectedHomeSessions.has(data.key);
+      checkbox.checked = checked;
+      if (checked) addClass(row, 'is-selected');
       checkbox.disabled = homeSessionActionPending;
       checkbox.setAttribute(
         'aria-label',
         homeView === 'trash' ? `选择回收站会话 ${displayTitle}` : `选择会话 ${displayTitle}`,
       );
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) selectedHomeSessions.set(data.key, entry);
+      const applySelection = (nextChecked: boolean) => {
+        if (nextChecked) selectedHomeSessions.set(data.key, entry);
         else {
           selectAllMatching = false;
           selectedHomeSessions.delete(data.key);
         }
         syncHomeSelectionControls();
+      };
+      checkbox.addEventListener('change', () => {
+        applySelection(checkbox.checked);
       });
       checkbox.addEventListener('dblclick', (event) => {
         event.stopPropagation();
       });
+      selectCell.addEventListener('click', (event) => {
+        if (event?.target === checkbox || checkbox.disabled) return;
+        checkbox.checked = !checkbox.checked;
+        applySelection(checkbox.checked);
+      });
+      selectCell.addEventListener('dblclick', (event) => {
+        event.stopPropagation();
+      });
     }
     selectCell.append(checkbox);
-    const title = node('td');
+    const title = node('td', undefined, 'session-title-col');
     if (isDeleted) {
       const isPiTrash = data.trashKind === 'pi';
       row.title = isPiTrash
@@ -8275,15 +8482,30 @@ function renderHomeSummary() {
     if (data.source && data.conflict)
       title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
     markPiCapture(title, data.piCapture);
-    const count = node('td', String(data.requests));
+    const count = node('td', String(data.requests), 'session-num-col');
     if (data.interrupted)
-      count.append(node('small', ` · ${data.interrupted} 条残缺`, 'session-coverage'));
+      count.append(node('small', `${data.interrupted} 条残缺`, 'session-coverage session-subline'));
     if (data.source?.replies)
-      count.append(node('small', ` · pi ${data.source.replies} 条回复`, 'session-coverage'));
-    const tokens = node('td', data.tokens === null ? '未知' : formatTokens(data.tokens));
-    tokens.title = `${data.tokenCount}/${data.requests} 次请求有完整用量；历史上下文重复计入。`;
+      count.append(
+        node('small', `pi ${data.source.replies} 条回复`, 'session-coverage session-subline'),
+      );
+    const tokens = node(
+      'td',
+      data.tokens === null ? '未知' : formatTokens(data.tokens),
+      'session-num-col',
+    );
+    tokens.title =
+      data.requests === 0 && data.tokens !== null
+        ? '来自 Pi 历史记录的回复累计用量；历史上下文重复计入。'
+        : `${data.tokenCount}/${data.requests} 次请求有完整用量；历史上下文重复计入。`;
     if (data.tokenCount > 0 && data.tokenCount < data.requests)
-      tokens.append(node('small', `（${data.tokenCount}/${data.requests}）`, 'session-coverage'));
+      tokens.append(
+        node(
+          'small',
+          `（${data.tokenCount}/${data.requests}）`,
+          'session-coverage session-subline',
+        ),
+      );
     const cost = node(
       'td',
       data.cost.covered
@@ -8291,16 +8513,25 @@ function renderHomeSummary() {
           ? '<$0.0001'
           : `$${data.cost.amount.toFixed(4)}`
         : '未知',
+      'session-num-col',
     );
     cost.title = `${data.cost.covered}/${data.cost.count} 条记录有费用；按官方价格估算。`;
     if (data.cost.covered > 0 && data.cost.covered < data.cost.count)
-      cost.append(node('small', `（${data.cost.covered}/${data.cost.count}）`, 'session-coverage'));
-    const time = node('td', '—');
+      cost.append(
+        node(
+          'small',
+          `（${data.cost.covered}/${data.cost.count}）`,
+          'session-coverage session-subline',
+        ),
+      );
+    const modelCell = node('td', data.model ?? '—', 'session-model-col');
+    if (data.model) modelCell.title = data.model;
+    const time = node('td', '—', 'session-time-col');
     if (data.updated) {
       time.dataset.updatedAt = data.updated;
       time.title = new Date(data.updated).toLocaleString();
     }
-    row.append(selectCell, title, count, tokens, cost, node('td', data.model ?? '—'), time);
+    row.append(selectCell, title, count, tokens, cost, modelCell, time);
     list.append(row);
   }
   syncHomeSelectionControls();
@@ -8441,13 +8672,14 @@ function renderList() {
     list.replaceChildren();
     homeSelectableEntries = [];
     homeRowCheckboxes = new Map();
+    homeRowElements = new Map();
     const visible = rows;
     for (const rowData of visible) {
       const { id, items, source } = rowData;
       const rowKey = source && isolated.includes(source) ? `source:${source.id}` : `session:${id}`;
       const row = node('tr', undefined, 'session-row');
       const displayTitle = sessionTitle(items, id, source);
-      const selectCell = node('td', undefined, 'session-select-col');
+      const selectCell = node('td', undefined, 'session-select-col is-clickable');
       const checkbox = node('input');
       checkbox.type = 'checkbox';
       const entry: HomeSelectionEntry = {
@@ -8458,19 +8690,30 @@ function renderList() {
       };
       homeSelectableEntries.push(entry);
       homeRowCheckboxes.set(rowKey, checkbox);
-      checkbox.checked = selectedHomeSessions.has(rowKey);
+      homeRowElements.set(rowKey, row);
+      const checked = selectedHomeSessions.has(rowKey);
+      checkbox.checked = checked;
+      if (checked) addClass(row, 'is-selected');
       checkbox.disabled = homeSessionActionPending;
       checkbox.setAttribute('aria-label', `选择会话 ${displayTitle}`);
-      checkbox.addEventListener('change', () => {
-        if (checkbox.checked) selectedHomeSessions.set(rowKey, entry);
+      const applySelection = (nextChecked: boolean) => {
+        if (nextChecked) selectedHomeSessions.set(rowKey, entry);
         else selectedHomeSessions.delete(rowKey);
         syncHomeSelectionControls();
+      };
+      checkbox.addEventListener('change', () => {
+        applySelection(checkbox.checked);
+      });
+      selectCell.addEventListener('click', (event) => {
+        if (event?.target === checkbox || checkbox.disabled) return;
+        checkbox.checked = !checkbox.checked;
+        applySelection(checkbox.checked);
       });
       selectCell.append(checkbox);
       const link = node('a', displayTitle, 'session-link');
       link.href = `/?session=${encodeURIComponent(id)}${source ? `&source=${encodeURIComponent(source.id)}` : ''}`;
       link.title = id;
-      const title = node('td');
+      const title = node('td', undefined, 'session-title-col');
       title.append(link);
       const fallbackCwd =
         typeof source?.cwd === 'string' && source.cwd.trim() ? source.cwd.trim() : null;
@@ -8505,6 +8748,7 @@ function renderList() {
           : historyTotal !== undefined
             ? formatTokens(historyTotal)
             : '未知',
+        'session-num-col',
       );
       tokenCell.title = totals.length
         ? `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`
@@ -8512,10 +8756,12 @@ function renderList() {
           ? '没有可用的用量数据。'
           : 'pi 历史消息自报的用量之和：输入、输出、缓存读取与缓存写入，历史上下文重复计入。';
       if (!totals.length && historyTotal !== undefined)
-        tokenCell.append(node('small', ' · pi 历史', 'session-coverage'));
+        tokenCell.append(node('small', 'pi 历史', 'session-coverage session-subline'));
       else if (totals.length && totals.length < items.length)
-        tokenCell.append(node('small', `（${totals.length}/${items.length}）`, 'session-coverage'));
-      const requestCell = node('td', String(items.length));
+        tokenCell.append(
+          node('small', `（${totals.length}/${items.length}）`, 'session-coverage session-subline'),
+        );
+      const requestCell = node('td', String(items.length), 'session-num-col');
       const interrupted = items.filter(
         (item) =>
           item.state === 'interrupted' ||
@@ -8523,9 +8769,13 @@ function renderList() {
           (item.state === undefined && !item.complete),
       ).length;
       if (interrupted)
-        requestCell.append(node('small', ` · ${interrupted} 条残缺`, 'session-coverage'));
+        requestCell.append(
+          node('small', `${interrupted} 条残缺`, 'session-coverage session-subline'),
+        );
       if (typeof source?.replies === 'number' && source.replies > 0)
-        requestCell.append(node('small', ` · pi ${source.replies} 条回复`, 'session-coverage'));
+        requestCell.append(
+          node('small', `pi ${source.replies} 条回复`, 'session-coverage session-subline'),
+        );
       const amounts = items.flatMap((item) => {
         const amount = item.cost?.amount;
         return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 ? [amount] : [];
@@ -8546,28 +8796,26 @@ function renderList() {
             ? '<$0.0001'
             : `$${cost.amount.toFixed(4)}`
           : '未知',
+        'session-num-col',
       );
       if (cost?.covered && cost.covered < cost.count)
-        costCell.append(node('small', `（${cost.covered}/${cost.count}）`, 'session-coverage'));
+        costCell.append(
+          node('small', `（${cost.covered}/${cost.count}）`, 'session-coverage session-subline'),
+        );
       costCell.title = cost
         ? `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`
         : '费用数据暂不可用。';
+      const fallbackModel = recentModel(items, source);
+      const modelCell = node('td', fallbackModel ?? '—', 'session-model-col');
+      if (fallbackModel) modelCell.title = fallbackModel;
       const time = updatedAt(rowData);
-      const timeCell = node('td', '—');
+      const timeCell = node('td', '—', 'session-time-col');
       if (time) {
         timeCell.dataset.updatedAt = time.value;
         const date = new Date(time.time);
         if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString();
       }
-      row.append(
-        selectCell,
-        title,
-        requestCell,
-        tokenCell,
-        costCell,
-        node('td', recentModel(items, source) ?? '—'),
-        timeCell,
-      );
+      row.append(selectCell, title, requestCell, tokenCell, costCell, modelCell, timeCell);
       list.append(row);
     }
     syncHomeSelectionControls();

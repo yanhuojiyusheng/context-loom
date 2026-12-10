@@ -24,6 +24,7 @@ import {
 } from './cost-summary.ts';
 import {
   HomeIndex,
+  type HomeSessionDeleteKind,
   type HomeSessionRow,
   type HomeSessionView,
   trashRetentionMs,
@@ -1972,7 +1973,7 @@ export class Storage {
   deleteHomeSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string; cwd?: string },
+      | { allMatching: true; query?: string; cwd?: string; kind?: HomeSessionDeleteKind },
   ): {
     deleted: string[];
     purged: Array<{ sessionId: string; sourceId: string; path: string }>;
@@ -1981,7 +1982,12 @@ export class Storage {
     this.home();
     const targets = Array.isArray(input)
       ? input
-      : this.home().matchingSelectableTargets(input.query ?? '', 'active', input.cwd ?? '');
+      : this.home().matchingSelectableTargets(
+          input.query ?? '',
+          'active',
+          input.cwd ?? '',
+          input.kind ?? 'all',
+        );
     const deleted: string[] = [];
     const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
     const blocked: string[] = [];
@@ -2503,14 +2509,19 @@ export class Storage {
   purgeTrashedSessions(
     input:
       | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | { allMatching: true; query?: string; cwd?: string },
+      | { allMatching: true; query?: string; cwd?: string; kind?: HomeSessionDeleteKind },
   ): { purged: string[]; blocked: string[] } {
     this.home();
     const nowIso = new Date().toISOString();
     const result = this.transaction(() => {
       const targets = Array.isArray(input)
         ? input
-        : this.home().matchingSelectableTargets(input.query ?? '', 'trash', input.cwd ?? '');
+        : this.home().matchingSelectableTargets(
+            input.query ?? '',
+            'trash',
+            input.cwd ?? '',
+            input.kind ?? 'all',
+          );
       const seen = new Set<string>();
       const items: Array<{ key: string; kind: string; sessionId: string }> = [];
       const byKey = this.db.prepare('SELECT key, kind, session_id FROM session_trash WHERE key=?');

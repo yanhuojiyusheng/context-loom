@@ -6,6 +6,7 @@ import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
 export type HomeSessionView = 'active' | 'trash';
+export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 export const noWorkspaceFilter = '__none__';
 
 export interface HomeWorkspaceSummary {
@@ -404,6 +405,7 @@ export class HomeIndex {
     query = '',
     view: HomeSessionView = 'active',
     cwd = '',
+    kind: HomeSessionDeleteKind = 'all',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const workspace = cwd.trim();
@@ -417,9 +419,19 @@ export class HomeIndex {
       : workspace === noWorkspaceFilter
         ? ' AND cwd IS NULL'
         : ' AND cwd = ?';
+    const kindClause =
+      kind === 'all'
+        ? ''
+        : view === 'trash'
+          ? kind === 'pi'
+            ? " AND json_extract(summary, '$.trashKind') = 'pi'"
+            : " AND COALESCE(json_extract(summary, '$.trashKind'), '') <> 'pi'"
+          : kind === 'pi'
+            ? " AND json_extract(summary, '$.source.status') = 'available'"
+            : " AND COALESCE(json_extract(summary, '$.source.status'), '') <> 'available'";
     const cwdParams = workspace && workspace !== noWorkspaceFilter ? [workspace] : [];
     const statement = this.db.prepare(
-      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}`,
+      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
     for (const row of statement.iterate(...cwdParams)) {
       if (needle) {
