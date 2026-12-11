@@ -22,6 +22,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import type { HomeSessionView } from './home-index.ts';
 import { type EncodeOptions, encodeJson, encodeJsonParts } from './json-encode.ts';
 import { PiCurrentBroker } from './pi-current.ts';
@@ -733,9 +734,13 @@ export function createLoomServer({
       question: row.question ?? null,
       ...row.summary,
       requestBodyBytes: row.requestBodyBytes,
-      ...(Array.isArray(row.request.input) || typeof row.request.input === 'string'
-        ? { requestProtocol: 'responses' as const }
-        : {}),
+      ...(row.summary.requestProtocol
+        ? {}
+        : isGoogleInteractionsRequest(row.request)
+          ? { requestProtocol: 'google-interactions' as const }
+          : Array.isArray(row.request.input) || typeof row.request.input === 'string'
+            ? { requestProtocol: 'responses' as const }
+            : {}),
       request,
       // 转发体与收到的请求逐字节相同时复用同一份转换结果；流式读取不再重复下发它。
       forwardedSame: shared,
@@ -2493,7 +2498,11 @@ export function createLoomServer({
           ? '/responses'
           : path.endsWith('/messages')
             ? '/messages'
-            : null;
+            : path.endsWith('/interactions:createPerUserQuota')
+              ? '/interactions:createPerUserQuota'
+              : path.endsWith('/interactions')
+                ? '/interactions'
+                : null;
       if (req.method !== 'POST' || !path.startsWith('/proxy/') || !endpoint) {
         json(res, 404, { error: 'Not found' });
         return;
@@ -2572,14 +2581,17 @@ export function createLoomServer({
         if (
           !Array.isArray(payload.messages) &&
           !(
-            endpoint === '/responses' &&
+            (endpoint === '/responses' ||
+              endpoint === '/interactions' ||
+              endpoint === '/interactions:createPerUserQuota') &&
             (Array.isArray(payload.input) || typeof payload.input === 'string')
           )
         )
           throw new Error('Missing context');
       } catch {
         json(res, 400, {
-          error: 'Expected a Chat Completions/Anthropic messages or Responses input JSON request',
+          error:
+            'Expected a Chat Completions/Anthropic messages, Responses, or Google Interactions input JSON request',
         });
         return;
       }
@@ -2650,7 +2662,11 @@ export function createLoomServer({
         ...(piRequestId ? { piRequestId } : {}),
         ...(piCapture ? { piCapture } : {}),
         ...(auditBranchMissing ? { auditBranchMissing: true } : {}),
-        ...(endpoint === '/messages' ? { requestProtocol: 'anthropic' } : {}),
+        ...(endpoint === '/messages'
+          ? { requestProtocol: 'anthropic' }
+          : endpoint === '/interactions' || endpoint === '/interactions:createPerUserQuota'
+            ? { requestProtocol: 'google-interactions' }
+            : {}),
       };
       const requestTicket = queue.create({
         id,

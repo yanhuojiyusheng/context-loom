@@ -77,7 +77,7 @@ interface TokenEstimate {
 interface Detail extends Summary {
   messageOrigins?: Record<number, { role: string; customType?: string }>;
   requestBodyBytes?: number;
-  requestProtocol?: 'responses' | 'anthropic';
+  requestProtocol?: 'responses' | 'anthropic' | 'google-interactions';
   status: number;
   branchId: string | null;
   error: string | null;
@@ -4876,7 +4876,12 @@ function render() {
       return;
     }
     if (detail.requestProtocol) {
-      const protocol = detail.requestProtocol === 'responses' ? 'Responses' : 'Anthropic Messages';
+      const protocol =
+        detail.requestProtocol === 'responses'
+          ? 'Responses'
+          : detail.requestProtocol === 'google-interactions'
+            ? 'Google Interactions'
+            : 'Anthropic Messages';
       const native = node('a', `查看收到和转发的 ${protocol} 原生 JSON`);
       native.setAttribute('href', `/api/requests/${encodeURIComponent(detail.id)}?native=1`);
       native.setAttribute('target', '_blank');
@@ -5228,6 +5233,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   openai: 'OpenAI',
   'openai-codex': 'OpenAI Codex',
   google: 'Google',
+  'google-ai-ultra': 'Google AI Ultra',
   'google-antigravity': 'Google Antigravity',
   'google-gemini-cli': 'Google Gemini CLI',
   'google-vertex': 'Google Vertex',

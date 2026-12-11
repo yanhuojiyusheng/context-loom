@@ -1,8 +1,9 @@
 import { AnthropicResponse, anthropicRequest } from './anthropic.ts';
+import { GoogleInteractionsResponse, googleInteractionsRequest } from './google-interactions.ts';
 import { ResponsesResponse, responsesRequest } from './responses.ts';
 
 export function requestContext(request: Record<string, unknown>): Record<string, unknown> {
-  return anthropicRequest(responsesRequest(request));
+  return anthropicRequest(responsesRequest(googleInteractionsRequest(request)));
 }
 
 export function object(value: unknown): Record<string, unknown> {
@@ -23,11 +24,13 @@ export function decodeResponse(raw: string, streaming: boolean) {
   let responseId: string | null = null;
   const responses = new ResponsesResponse();
   const anthropic = new AnthropicResponse();
+  const googleInteractions = new GoogleInteractionsResponse();
   const choices = new Map<number, Record<string, unknown>>();
   const tools = new Map<number, Map<number, Record<string, unknown>>>();
   const consume = (value: unknown) => {
     const chunk = object(value);
-    if (anthropic.consume(chunk) || responses.consume(chunk)) return;
+    if (anthropic.consume(chunk) || googleInteractions.consume(chunk) || responses.consume(chunk))
+      return;
     if (model === null && typeof chunk.model === 'string' && chunk.model) model = chunk.model;
     if (responseId === null && typeof chunk.id === 'string' && chunk.id) responseId = chunk.id;
     if (chunk.error != null) {
@@ -139,6 +142,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
     }
   }
   if (anthropic.seen) return anthropic.result(parseError);
+  if (googleInteractions.seen) return googleInteractions.result(parseError);
   if (responses.seen) return responses.result(parseError);
   return {
     messages,

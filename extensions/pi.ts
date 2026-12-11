@@ -166,7 +166,12 @@ function providerContext(ctx: PiExtensionContext, options: PiProviderOptions | u
 }
 
 function supportedApi(api: string | undefined): boolean {
-  return api === 'openai-completions' || api === 'openai-responses' || api === 'anthropic-messages';
+  return (
+    api === 'openai-completions' ||
+    api === 'openai-responses' ||
+    api === 'anthropic-messages' ||
+    api === 'google-interactions'
+  );
 }
 
 export function loomUrl(): string {
