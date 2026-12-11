@@ -74,6 +74,16 @@ async function startListener(dataDir: string, port = 0, token?: string, dropRepl
   };
 }
 
+function forwardWithFreshTimeout(
+  fetchImpl: typeof globalThis.fetch,
+  args: Parameters<typeof globalThis.fetch>,
+): ReturnType<typeof globalThis.fetch> {
+  const [input, init] = args;
+  // Swapping a fixture subprocess inside a fetch mock can exceed probeState's 700ms timeout
+  // under CI/coverage load, so give the real request a fresh timeout after the swap finishes.
+  return fetchImpl(input, init?.signal ? { ...init, signal: AbortSignal.timeout(5000) } : init);
+}
+
 function startRow(dir: string, baseUrl: string) {
   using db = new DatabaseSync(join(dir, '.service-start.sqlite'), { readOnly: true });
   return db.prepare('SELECT pid, started_at FROM starts WHERE base_url = ?').get(baseUrl);
@@ -125,6 +135,7 @@ test('a port replacement between discovery and shutdown does not receive its own
         await listener.close();
         replacement = await startListener(dir, listener.port, 'replacement-token');
         await writeFile(shutdownTokenPath(dir), 'replacement-token');
+        return forwardWithFreshTimeout(fetch, args);
       }
       return fetch(...args);
     });
@@ -171,6 +182,7 @@ test('stop refuses a same-directory managed replacement before the first probe',
       const pid = replacement.pid;
       await coordinateServiceStart(dir, original.baseUrl, async () => ({ pid, logStart: 0 }));
       await writeFile(shutdownTokenPath(dir), 'replacement-token');
+      return forwardWithFreshTimeout(fetch, args);
     }
     return fetch(...args);
   });
@@ -243,6 +255,7 @@ test('a lost shutdown response can be reconciled after another listener takes th
       const pid = replacement.pid;
       await coordinateServiceStart(dir, listener.baseUrl, async () => ({ pid, logStart: 0 }));
       await writeFile(shutdownTokenPath(dir), 'replacement-token');
+      return forwardWithFreshTimeout(fetch, args);
     }
     return fetch(...args);
   });
