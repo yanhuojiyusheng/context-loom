@@ -58,6 +58,33 @@ async function fixture(
     await rm(dir, { recursive: true, force: true });
   }
 }
+async function waitForPiSync(storage: AsyncStorage, base: string, expectedSources: number) {
+  const syncRes = await fetch(`${base}/api/pi/sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'all' }),
+  });
+  assert.equal(syncRes.status, 202);
+  const deadline = Date.now() + 10_000;
+  let piSources = await storage.listPiSources();
+  let state = await storage.getPiSyncState();
+  while (
+    (piSources.length < expectedSources ||
+      !state ||
+      state.phase !== 'idle' ||
+      state.completed < expectedSources) &&
+    Date.now() < deadline
+  ) {
+    await delay(30);
+    piSources = await storage.listPiSources();
+    state = await storage.getPiSyncState();
+  }
+  assert.equal(piSources.length, expectedSources, JSON.stringify(state));
+  assert.equal(state?.phase, 'idle', JSON.stringify(state));
+  assert.ok((state?.completed ?? 0) >= expectedSources, JSON.stringify(state));
+  return piSources;
+}
+
 async function add(storage: AsyncStorage, session: string, n: number) {
   const id = randomUUID();
   await storage.create({
@@ -1425,20 +1452,8 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
   try {
     await fixture(
       async (storage, base) => {
-        // Trigger Pi sync and wait until the Pi source is imported.
-        const syncRes = await fetch(`${base}/api/pi/sync`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'all' }),
-        });
-        assert.equal(syncRes.status, 202);
-        const deadline = Date.now() + 10_000;
-        let piSources = await storage.listPiSources();
-        while (!piSources.length && Date.now() < deadline) {
-          await delay(30);
-          piSources = await storage.listPiSources();
-        }
-        assert.equal(piSources.length, 1, JSON.stringify(await storage.getPiSyncState()));
+        // Trigger Pi sync and wait until the Pi source and its entries are fully committed.
+        const piSources = await waitForPiSync(storage, base, 1);
         const sourceId = String(piSources[0]!.id);
 
         // Add one captured record to the Pi session, one priced Loom-only session, and one in-progress session.
@@ -1461,7 +1476,7 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
               prompt_tokens: 2000,
               completion_tokens: 400,
               total_tokens: 2400,
-              prompt_tokens_details: { cached_tokens: 500 },
+              prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 },
             },
           },
           summary: {
@@ -1471,7 +1486,7 @@ test('home session delete removes loom-only sessions, purges pi-history DB data 
               prompt_tokens: 2000,
               completion_tokens: 400,
               total_tokens: 2400,
-              prompt_tokens_details: { cached_tokens: 500 },
+              prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 },
             },
           },
         });
@@ -1779,19 +1794,7 @@ test('POST /api/home/sessions/purge permanently clears selected and all-matching
   try {
     await fixture(
       async (storage, base) => {
-        const syncRes = await fetch(`${base}/api/pi/sync`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'all' }),
-        });
-        assert.equal(syncRes.status, 202);
-        const deadline = Date.now() + 10_000;
-        let piSources = await storage.listPiSources();
-        while (!piSources.length && Date.now() < deadline) {
-          await delay(30);
-          piSources = await storage.listPiSources();
-        }
-        assert.equal(piSources.length, 1);
+        await waitForPiSync(storage, base, 1);
 
         const loomId = randomUUID();
         await storage.create({
@@ -1811,7 +1814,7 @@ test('POST /api/home/sessions/purge permanently clears selected and all-matching
               prompt_tokens: 1500,
               completion_tokens: 300,
               total_tokens: 1800,
-              prompt_tokens_details: { cached_tokens: 200 },
+              prompt_tokens_details: { cached_tokens: 200, cache_write_tokens: 0 },
             },
           },
           summary: {
@@ -1821,7 +1824,7 @@ test('POST /api/home/sessions/purge permanently clears selected and all-matching
               prompt_tokens: 1500,
               completion_tokens: 300,
               total_tokens: 1800,
-              prompt_tokens_details: { cached_tokens: 200 },
+              prompt_tokens_details: { cached_tokens: 200, cache_write_tokens: 0 },
             },
           },
         });
@@ -1972,19 +1975,7 @@ test('home sessions can be listed, filtered, deleted, and purged by workspace cw
   try {
     await fixture(
       async (storage, base) => {
-        const syncRes = await fetch(`${base}/api/pi/sync`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'all' }),
-        });
-        assert.equal(syncRes.status, 202);
-        const deadline = Date.now() + 10_000;
-        let piSources = await storage.listPiSources();
-        while (piSources.length < 2 && Date.now() < deadline) {
-          await delay(30);
-          piSources = await storage.listPiSources();
-        }
-        assert.equal(piSources.length, 2);
+        await waitForPiSync(storage, base, 2);
 
         // One Loom-only session with explicit cwd (/workspace/alpha), one legacy Loom-only session without cwd.
         const loomAlphaId = randomUUID();
@@ -2149,19 +2140,7 @@ test('POST /api/home/sessions/delete and /purge support kind=loom and kind=pi ca
   try {
     await fixture(
       async (storage, base) => {
-        const syncRes = await fetch(`${base}/api/pi/sync`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'all' }),
-        });
-        assert.equal(syncRes.status, 202);
-        const deadline = Date.now() + 10_000;
-        let piSources = await storage.listPiSources();
-        while (piSources.length < 1 && Date.now() < deadline) {
-          await delay(30);
-          piSources = await storage.listPiSources();
-        }
-        assert.equal(piSources.length, 1);
+        await waitForPiSync(storage, base, 1);
 
         await add(storage, 'loom-kind-1', 1);
         await add(storage, 'loom-kind-2', 2);
@@ -2314,19 +2293,7 @@ test('GET /api/home/sessions and DELETE support filtering sessions by any used m
   try {
     await fixture(
       async (storage, base) => {
-        const syncRes = await fetch(`${base}/api/pi/sync`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'all' }),
-        });
-        assert.equal(syncRes.status, 202);
-        const deadline = Date.now() + 10_000;
-        let piSources = await storage.listPiSources();
-        while (piSources.length < 1 && Date.now() < deadline) {
-          await delay(30);
-          piSources = await storage.listPiSources();
-        }
-        assert.equal(piSources.length, 1);
+        await waitForPiSync(storage, base, 1);
 
         // Session A: earlier request used claude-sonnet-4, latest request used gpt-5.
         const multiReq1 = randomUUID();
