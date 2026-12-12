@@ -7,6 +7,7 @@ import { lockDataDirectory } from './data-directory-lock.ts';
 import { followDiagnostics, parseDiagnosticViewArgs } from './diagnostic-view.ts';
 import { followLogs } from './follow-logs.ts';
 import { installPi, uninstallPi } from './install.ts';
+import { localFetch } from './local-fetch.ts';
 import {
   configuredDataDir,
   ensureService,
@@ -421,7 +422,7 @@ async function main(args: string[]): Promise<void> {
       );
     }
     try {
-      const response = await fetch(`${options.baseUrl}/api/pi/sync`, {
+      const response = await localFetch(`${options.baseUrl}/api/pi/sync`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ mode: 'all' }),

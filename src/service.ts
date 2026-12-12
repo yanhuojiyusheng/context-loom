@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
+import { localFetch } from './local-fetch.ts';
 import {
   coordinateServiceStart,
   managedServiceProcess,
@@ -88,7 +89,7 @@ type ProbeResult =
 async function probeState(baseUrl: string, timeout = 700): Promise<ProbeResult> {
   let response: Response;
   try {
-    response = await fetch(`${baseUrl}/api/status`, {
+    response = await localFetch(`${baseUrl}/api/status`, {
       signal: AbortSignal.timeout(timeout),
       redirect: 'error',
       headers: { 'x-loom-probe': '1' },
@@ -585,7 +586,7 @@ async function requestShutdown(
   token: string,
 ): Promise<'accepted' | 'rejected' | 'unknown'> {
   try {
-    const response = await fetch(`${baseUrl}/api/shutdown`, {
+    const response = await localFetch(`${baseUrl}/api/shutdown`, {
       method: 'POST',
       headers: { 'x-loom-shutdown': token, 'x-loom-pid': String(pid) },
       redirect: 'error',

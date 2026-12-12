@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DiagnosticLog, directoryKey } from '../src/diagnostic-log.ts';
+import { localFetch } from '../src/local-fetch.ts';
 import {
   PiJournalReplayError,
   type PiReplayRecord,
@@ -214,7 +215,7 @@ export function createPiProxyExtension(
       const members = new Set<SharedJournalMember>();
       const instance = new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
         if (![...members].some((member) => member.ready())) return false;
-        const response = await fetch(`${config.baseUrl}/api/pi/replay`, {
+        const response = await localFetch(`${config.baseUrl}/api/pi/replay`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(record),
@@ -303,7 +304,7 @@ export function createPiProxyExtension(
         sharedJournal?.journal ??
         new PiRequestJournal(join(config.dataDir, 'pi-pending'), async (record) => {
           if (!ready) return false;
-          const response = await fetch(`${config.baseUrl}/api/pi/replay`, {
+          const response = await localFetch(`${config.baseUrl}/api/pi/replay`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(record),
@@ -543,7 +544,7 @@ export function createPiProxyExtension(
                 }
                 if (state.ready && !stopped && !callSettled) {
                   try {
-                    const response = await fetch(`${config.baseUrl}/api/pi/payload`, {
+                    const response = await localFetch(`${config.baseUrl}/api/pi/payload`, {
                       method: 'POST',
                       headers: { 'content-type': 'application/json' },
                       body: JSON.stringify({ sessionId, piRequestId: request.id, payload }),

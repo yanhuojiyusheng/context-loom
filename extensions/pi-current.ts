@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { localFetch } from '../src/local-fetch.ts';
 import type { PiNativeContext } from '../src/pi-current.ts';
 import { piCurrentMaxBytes } from '../src/pi-current-limits.ts';
 import type { PiExtensionApi, PiExtensionContext } from './pi.ts';
@@ -54,7 +55,7 @@ export class PiCurrentReporter {
   ) {
     this.pi = pi;
     this.base = base;
-    this.fetcher = options.fetcher ?? fetch;
+    this.fetcher = options.fetcher ?? localFetch;
     this.intervalMs = options.intervalMs ?? 2000;
   }
   start(ctx: PiExtensionContext): void {

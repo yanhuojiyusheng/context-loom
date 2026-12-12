@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { installPiProxyTransport } from '../extensions/pi-transport.ts';
+import { localFetch, localHttpFetch } from '../src/local-fetch.ts';
+
+const runNode = promisify(execFile);
+
+async function listen(server: Server): Promise<{ port: number; baseUrl: string }> {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return { port: address.port, baseUrl: `http://127.0.0.1:${address.port}` };
+}
+
+async function closeServer(server: Server): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+test('localHttpFetch streams SSE incrementally and forwards headers, body, errors and aborts', async () => {
+  let sendSecondChunk: (() => void) | undefined;
+  const server = createServer(async (req, res) => {
+    if (req.url === '/stream') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers['x-loom-request-id'], 'req-1');
+      assert.equal(Buffer.concat(chunks).toString('utf8'), '{"hello":"loom"}');
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'x-multi': ['a', 'b'],
+      });
+      res.write('data: first\n\n');
+      await new Promise<void>((resolve) => {
+        sendSecondChunk = resolve;
+      });
+      res.end('data: second\n\n');
+      return;
+    }
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: 'http://127.0.0.1:1/other' });
+      res.end();
+      return;
+    }
+    if (req.url === '/hang') {
+      return;
+    }
+    if (req.url === '/no-content') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const { baseUrl } = await listen(server);
+  try {
+    // Streaming request via Web Request (same shape pi-transport passes) + incremental SSE read.
+    const request = new Request(`${baseUrl}/stream`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-request-id': 'req-1',
+      },
+      body: '{"hello":"loom"}',
+    });
+    const response = await localHttpFetch(request);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-multi'), 'a, b');
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    assert.equal(decoder.decode(first.value), 'data: first\n\n');
+    assert.ok(sendSecondChunk, 'first SSE chunk must arrive before the server finishes');
+    sendSecondChunk();
+    const second = await reader.read();
+    assert.equal(second.done, false);
+    assert.equal(decoder.decode(second.value), 'data: second\n\n');
+    assert.equal((await reader.read()).done, true);
+
+    // 204 returns a null body without throwing.
+    const empty = await localHttpFetch(`${baseUrl}/no-content`);
+    assert.equal(empty.status, 204);
+    assert.equal(await empty.text(), '');
+
+    // redirect: 'error' rejects on 3xx responses.
+    await assert.rejects(
+      localHttpFetch(`${baseUrl}/redirect`, { redirect: 'error' }),
+      /fetch failed/,
+    );
+
+    // AbortSignal.timeout preserves TimeoutError name.
+    await assert.rejects(
+      localHttpFetch(`${baseUrl}/hang`, { signal: AbortSignal.timeout(80) }),
+      (error: unknown) => error instanceof Error && error.name === 'TimeoutError',
+    );
+  } finally {
+    sendSecondChunk?.();
+    await closeServer(server);
+  }
+
+  // Closed loopback port produces TypeError('fetch failed', { cause }) with the socket error code
+  // (ECONNREFUSED on native OSes; WSL2 mirrored loopback relay can also emit ECONNRESET).
+  const closed = createServer();
+  const { baseUrl: closedBase } = await listen(closed);
+  await closeServer(closed);
+  await assert.rejects(localHttpFetch(`${closedBase}/api/status`), (error: unknown) => {
+    assert.ok(error instanceof TypeError);
+    assert.equal(error.message, 'fetch failed');
+    const cause = error.cause as { code?: string } | undefined;
+    assert.ok(cause?.code === 'ECONNREFUSED' || cause?.code === 'ECONNRESET');
+    return true;
+  });
+});
+
+test('localFetch and findService bypass HTTP_PROXY when NO_PROXY uses Windows-style 127.* wildcard', async () => {
+  let proxyHits = 0;
+  const badProxy = createServer((_req, res) => {
+    proxyHits++;
+    res.writeHead(502);
+    res.end();
+  });
+  badProxy.on('connect', (_req, socket) => {
+    proxyHits++;
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
+  let loomProxyHits = 0;
+  const loom = createServer((req, res) => {
+    if (req.url === '/api/status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          service: 'context-loom',
+          protocolVersion: 1,
+          pid: process.pid,
+          dataDir: '/tmp/loom-proxy-test',
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith('/proxy/')) {
+      loomProxyHits++;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"ok":true}\n\n');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const { baseUrl: proxyUrl } = await listen(badProxy);
+  const { baseUrl: loomUrl } = await listen(loom);
+  const serviceModule = new URL('../src/service.ts', import.meta.url).href;
+  const transportModule = new URL('../extensions/pi-transport.ts', import.meta.url).href;
+  try {
+    // Run a child Node 24 process with NODE_USE_ENV_PROXY=1 and NO_PROXY=127.*,localhost
+    // (the exact WSL/Windows proxy shape that breaks undici for 127.0.0.1).
+    const script = `
+      import assert from 'node:assert/strict';
+      import { findService } from ${JSON.stringify(serviceModule)};
+      import { installPiProxyTransport } from ${JSON.stringify(transportModule)};
+
+      const loomUrl = ${JSON.stringify(loomUrl)};
+      // Confirm bare Node fetch DOES hit the broken proxy with NO_PROXY=127.* (either CONNECT
+      // tunnel rejection or direct 502 proxy response).
+      const rawStatus = await fetch(loomUrl + '/api/status').then(
+        (res) => res.status,
+        () => 0,
+      );
+      assert.notEqual(rawStatus, 200);
+
+      // Install Loom's transport dispatcher first (matching Pi's extension lifecycle).
+      const stop = installPiProxyTransport({
+        baseUrl: loomUrl,
+        owns: (id) => id === 'req-proxy-1',
+        ready: () => true,
+        bypass: () => { throw new Error('must not bypass healthy local Loom'); },
+      });
+      try {
+        // findService must unwrap Loom's dispatcher and still reach 127.0.0.1 directly.
+        const info = await findService(loomUrl, 1500);
+        assert.equal(info?.service, 'context-loom');
+        assert.equal(info?.dataDir, '/tmp/loom-proxy-test');
+
+        // Proxied model request through pi-transport must also bypass HTTP_PROXY.
+        const streamed = await fetch(
+          loomUrl + '/proxy/' + encodeURIComponent('https://upstream.invalid/v1') + '/responses',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-loom-request-id': 'req-proxy-1' },
+            body: '{"input":"hi"}',
+          },
+        );
+        assert.equal(streamed.status, 200);
+        assert.equal(await streamed.text(), 'data: {"ok":true}\\n\\n');
+      } finally {
+        stop();
+      }
+    `;
+    await runNode(process.execPath, ['--input-type=module', '-e', script], {
+      env: {
+        ...process.env,
+        NODE_USE_ENV_PROXY: '1',
+        HTTP_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        https_proxy: proxyUrl,
+        NO_PROXY: '127.*,localhost,<local>',
+        no_proxy: '127.*,localhost,<local>',
+      },
+      timeout: 10_000,
+    });
+    assert.equal(proxyHits, 1, 'only the control bare fetch should have touched HTTP_PROXY');
+    assert.equal(loomProxyHits, 1, 'proxied request should have reached local Loom directly');
+  } finally {
+    await closeServer(badProxy);
+    await closeServer(loom);
+  }
+});
+
+test('localFetch respects test mocks and pi-transport routes local vs upstream separately', async () => {
+  const loom = createServer((req, res) => {
+    if (req.url?.startsWith('/proxy/')) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('from-local-loom');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const { baseUrl: loomUrl } = await listen(loom);
+
+  // A test stub passed to localFetch is always respected.
+  let stubCalls = 0;
+  const stub: typeof fetch = async () => {
+    stubCalls++;
+    return new Response('from-stub');
+  };
+  const stubRes = await localFetch(`${loomUrl}/api/status`, undefined, stub);
+  assert.equal(await stubRes.text(), 'from-stub');
+  assert.equal(stubCalls, 1);
+
+  // Simulate Pi's installed undici fetch: fails if called for 127.0.0.1, succeeds for remote URLs.
+  const saved = globalThis.fetch;
+  const upstreamUrls: string[] = [];
+  const bypasses: Array<{ piRequestId: string; reason: string }> = [];
+  const fakeUndiciFetch: typeof fetch = function fetch(input) {
+    const fetchImpl = () => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith('http://127.0.0.1:')) {
+        throw new Error('runtime fetch must not be called for local 127.0.0.1 Loom');
+      }
+      upstreamUrls.push(url);
+      return Promise.resolve(new Response('direct-upstream-ok'));
+    };
+    return fetchImpl();
+  };
+  globalThis.fetch = fakeUndiciFetch;
+  let ready = true;
+  const stop = installPiProxyTransport({
+    baseUrl: loomUrl,
+    owns: (id) => id === 'req-route',
+    ready: () => ready,
+    bypass: (event) => bypasses.push(event),
+  });
+  try {
+    // When ready, local /proxy/ traffic bypasses runtime fetch and reaches local Loom directly.
+    const proxied = await fetch(
+      `${loomUrl}/proxy/${encodeURIComponent('https://upstream.example/v1')}/responses`,
+      {
+        method: 'POST',
+        headers: { 'x-loom-request-id': 'req-route' },
+        body: '{"ok":true}',
+      },
+    );
+    assert.equal(await proxied.text(), 'from-local-loom');
+    assert.deepEqual(upstreamUrls, []);
+    assert.deepEqual(bypasses, []);
+
+    // When not ready, direct upstream fallback still uses runtime fetch (preserving upstream proxy).
+    ready = false;
+    const direct = await fetch(
+      `${loomUrl}/proxy/${encodeURIComponent('https://upstream.example/v1')}/responses`,
+      {
+        method: 'POST',
+        headers: { 'x-loom-request-id': 'req-route' },
+        body: '{"ok":true}',
+      },
+    );
+    assert.equal(await direct.text(), 'direct-upstream-ok');
+    assert.deepEqual(upstreamUrls, ['https://upstream.example/v1/responses']);
+    assert.deepEqual(bypasses, [{ piRequestId: 'req-route', reason: 'service_not_ready' }]);
+  } finally {
+    stop();
+    globalThis.fetch = saved;
+    await closeServer(loom);
+  }
+});
