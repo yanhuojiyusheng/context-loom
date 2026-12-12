@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { createLoomServer } from '../src/server.ts';
 import { Storage } from '../src/storage.ts';
@@ -93,12 +94,12 @@ test('a healthy HTTP service confirms committed archives while its writer is blo
 
 test('Pi merges repeated confirmation timeouts and reports their cumulative count', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-warning-'));
-  const fetch = globalThis.fetch;
+  const fetch = localTransport.fetch;
   const error = console.error;
   const clock = Date.now;
   let now = 100_000;
   const warnings: string[] = [];
-  globalThis.fetch = async () => new Response('{}');
+  localTransport.fetch = async () => new Response('{}');
   console.error = (...args) => {
     warnings.push(args.join(' '));
   };
@@ -122,7 +123,7 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
     assert.equal((await readdir(dir)).length, 8, 'unconfirmed archives must remain on disk');
   } finally {
     await fixture.shutdown();
-    globalThis.fetch = fetch;
+    localTransport.fetch = fetch;
     console.error = error;
     Date.now = clock;
     await rm(dir, { recursive: true, force: true });
@@ -132,7 +133,7 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
 test('Pi allows a full archived-context upload more time than a metadata ACK probe', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-upload-'));
   const savedDir = process.env.LOOM_DATA_DIR;
-  const fetch = globalThis.fetch;
+  const fetch = localTransport.fetch;
   const timeout = AbortSignal.timeout;
   const deadlines: number[] = [];
   let uploaded!: () => void;
@@ -144,7 +145,7 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
     deadlines.push(milliseconds);
     return timeout(milliseconds);
   };
-  globalThis.fetch = async (input, init) => {
+  localTransport.fetch = async (input, init) => {
     const replay = String(input).endsWith('/api/pi/replay');
     const record = JSON.parse(String(init?.body ?? '{}'));
     if (replay && record.request) uploaded();
@@ -162,7 +163,7 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
     await fixture.shutdown();
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = savedDir;
-    globalThis.fetch = fetch;
+    localTransport.fetch = fetch;
     AbortSignal.timeout = timeout;
     await rm(dir, { recursive: true, force: true });
   }
@@ -171,7 +172,7 @@ test('Pi allows a full archived-context upload more time than a metadata ACK pro
 test('Pi reports a confirmed archive whose cleanup failed and finishes it on the next scan', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-pi-cleanup-'));
   const savedDir = process.env.LOOM_DATA_DIR;
-  const fetch = globalThis.fetch;
+  const fetch = localTransport.fetch;
   const error = console.error;
   process.env.LOOM_DATA_DIR = dir;
   const pending = join(dir, 'pi-pending');
@@ -182,7 +183,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
   };
   let replayCalls = 0;
   let confirmed: string | undefined;
-  globalThis.fetch = async (input, init) => {
+  localTransport.fetch = async (input, init) => {
     if (!String(input).endsWith('/api/pi/replay')) return new Response('{}');
     replayCalls++;
     const record = JSON.parse(String(init?.body ?? '{}')) as { id: string; request?: unknown };
@@ -227,7 +228,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     await fixture.shutdown();
     if (savedDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = savedDir;
-    globalThis.fetch = fetch;
+    localTransport.fetch = fetch;
     console.error = error;
     await rm(dir, { recursive: true, force: true });
   }

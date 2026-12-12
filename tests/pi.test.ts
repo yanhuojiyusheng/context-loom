@@ -9,6 +9,7 @@ import {
   getPiProxyBaseUrl,
   type PiExtensionApi,
 } from '../extensions/pi.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import { type PiReplayRecord, PiRequestJournal } from '../src/pi-request-journal.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
@@ -82,7 +83,7 @@ test('preserves input and never routes models after service startup fails', asyn
 });
 
 test('checks the service again before every provider request', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   let checks = 0;
   const fixture = piProviderFixture({
     ensure: async () => {
@@ -100,7 +101,7 @@ test('checks the service again before every provider request', async (t) => {
 });
 
 test('captures session, branch and title at provider invocation', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   let sessionId = 'session-a';
   let leaf: string | null = 'leaf-1';
   let title: string | undefined = '重构缓存图';

@@ -1,22 +1,29 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { installPiProxyTransport } from '../extensions/pi-transport.ts';
+import { localTransport } from '../src/local-fetch.ts';
 
 const baseUrl = 'http://127.0.0.1:18900';
 const proxy = `${baseUrl}/proxy/${encodeURIComponent('https://upstream.test/v1')}/responses`;
 
 test('ambiguous network failures and upstream HTTP errors never trigger a direct resend', async () => {
   const saved = globalThis.fetch;
+  const savedLocal = localTransport.fetch;
   try {
     for (const result of ['ECONNRESET', 'UND_ERR_SOCKET', 503] as const) {
       let calls = 0;
       let bypasses = 0;
-      globalThis.fetch = async () => {
+      const failLocal: typeof fetch = async () => {
         calls++;
         if (typeof result === 'number') return new Response('upstream failure', { status: result });
         throw new TypeError('fetch failed', {
           cause: Object.assign(new Error(result), { code: result }),
         });
+      };
+      localTransport.fetch = failLocal;
+      globalThis.fetch = async () => {
+        calls++;
+        throw new Error('must not resend directly');
       };
       const stop = installPiProxyTransport({
         baseUrl,
@@ -41,12 +48,14 @@ test('ambiguous network failures and upstream HTTP errors never trigger a direct
       }
     }
   } finally {
+    localTransport.fetch = savedLocal;
     globalThis.fetch = saved;
   }
 });
 
 test('transport reports the direct branch only, with the owning request id and reason', async () => {
   const saved = globalThis.fetch;
+  const savedLocal = localTransport.fetch;
   const urls: string[] = [];
   const events: Array<{ piRequestId: string; reason: string }> = [];
   let stop: (() => void) | undefined;
@@ -74,15 +83,16 @@ test('transport reports the direct branch only, with the owning request id and r
 
     // A refused local connection resends the same body upstream and reports connection_refused.
     const bodies: string[] = [];
-    let attempt = 0;
-    globalThis.fetch = async (input, init) => {
-      attempt++;
+    localTransport.fetch = async (input, init) => {
       const request = new Request(input, init);
       bodies.push(await request.clone().text());
-      if (attempt === 1)
-        throw new TypeError('fetch failed', {
-          cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
-        });
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+      });
+    };
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      bodies.push(await request.clone().text());
       urls.push(request.url);
       return new Response('direct reply');
     };
@@ -105,6 +115,7 @@ test('transport reports the direct branch only, with the owning request id and r
     assert.equal(urls.at(-1), 'https://upstream.test/v1/responses');
   } finally {
     stop?.();
+    localTransport.fetch = savedLocal;
     globalThis.fetch = saved;
   }
 });

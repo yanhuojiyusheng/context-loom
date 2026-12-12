@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { localTransport } from '../src/local-fetch.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
 async function listen(server: Server) {
@@ -113,10 +114,10 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
     const savedDataDir = process.env.LOOM_DATA_DIR;
     process.env.LOOM_DATA_DIR = dir;
     let available = true;
-    const previousFetch = globalThis.fetch;
+    const previousFetch = localTransport.fetch;
     let closed = false;
     if (stage === 'connection refused after probe')
-      globalThis.fetch = async (input, init) => {
+      localTransport.fetch = async (input, init) => {
         const url = input instanceof Request ? input.url : String(input);
         if (closed && url.startsWith(`${loomUrl}/proxy/`))
           throw new TypeError('fetch failed', {
@@ -202,7 +203,7 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
       assert.equal(typeof bypasses[0]?.directoryKey, 'string');
     } finally {
       await fixture.shutdown();
-      globalThis.fetch = previousFetch;
+      localTransport.fetch = previousFetch;
       console.error = previousError;
       if (!closed) await close(loom);
       await close(upstream);

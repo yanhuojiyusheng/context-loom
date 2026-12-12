@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { localTransport } from '../src/local-fetch.ts';
 import { ensureService } from '../src/service.ts';
 import { coordinateServiceStart } from '../src/service-startup.ts';
 
@@ -80,9 +81,9 @@ test('a slow bound service is awaited without launching another process', async 
 });
 
 test('independent pi processes share one service startup, including its not-ready interval', async (t) => {
-  const fetch = globalThis.fetch;
+  const fetch = localTransport.fetch;
   const expectNoPortShutdown = t.mock.method(
-    globalThis,
+    localTransport,
     'fetch',
     (input: RequestInfo | URL, init?: RequestInit) => {
       assert(!String(input).endsWith('/stop'), 'cleanup must not stop a process by port');

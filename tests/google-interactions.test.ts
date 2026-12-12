@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { isGoogleInteractionsRequest } from '../src/google-interactions.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import { decodeResponse, object, requestContext } from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
@@ -313,7 +314,7 @@ test('Google Interactions SSE and JSON decode thoughts, text, tool calls, usage 
 });
 
 test('pi routes Google Interactions calls through Loom proxy while leaving unsupported APIs untouched', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   const model = {
     id: 'gemini-4-hydrogen',
     api: 'google-interactions',

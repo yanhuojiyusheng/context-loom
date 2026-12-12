@@ -5,7 +5,8 @@ import { createServer, type Server } from 'node:http';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { installPiProxyTransport } from '../extensions/pi-transport.ts';
-import { localFetch, localHttpFetch } from '../src/local-fetch.ts';
+import { localFetch, localHttpFetch, localTransport } from '../src/local-fetch.ts';
+import { findService } from '../src/service.ts';
 
 const runNode = promisify(execFile);
 
@@ -224,8 +225,20 @@ test('localFetch and findService bypass HTTP_PROXY when NO_PROXY uses Windows-st
   }
 });
 
-test('localFetch respects test mocks and pi-transport routes local vs upstream separately', async () => {
+test('localFetch bypasses third-party globalThis.fetch wrappers while pi-transport keeps them for upstream', async (t) => {
   const loom = createServer((req, res) => {
+    if (req.url === '/api/status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          service: 'context-loom',
+          protocolVersion: 1,
+          pid: process.pid,
+          dataDir: '/tmp/loom-wrapper-test',
+        }),
+      );
+      return;
+    }
     if (req.url?.startsWith('/proxy/')) {
       res.writeHead(200, { 'content-type': 'text/plain' });
       res.end('from-local-loom');
@@ -236,32 +249,27 @@ test('localFetch respects test mocks and pi-transport routes local vs upstream s
   });
   const { baseUrl: loomUrl } = await listen(loom);
 
-  // A test stub passed to localFetch is always respected.
-  let stubCalls = 0;
-  const stub: typeof fetch = async () => {
-    stubCalls++;
-    return new Response('from-stub');
-  };
-  const stubRes = await localFetch(`${loomUrl}/api/status`, undefined, stub);
+  // Explicit localTransport.fetch mocks are honored by tests.
+  const stub = t.mock.method(localTransport, 'fetch', async () => new Response('from-stub'));
+  const stubRes = await localFetch(`${loomUrl}/api/status`);
   assert.equal(await stubRes.text(), 'from-stub');
-  assert.equal(stubCalls, 1);
+  assert.equal(stub.mock.callCount(), 1);
+  stub.mock.restore();
 
-  // Simulate Pi's installed undici fetch: fails if called for 127.0.0.1, succeeds for remote URLs.
-  const saved = globalThis.fetch;
+  // Simulate both Pi's proxying fetch underneath and a third-party plugin (like billion-context)
+  // installing a guarded getter/setter accessor on globalThis.fetch on top of Loom's dispatcher.
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
   const upstreamUrls: string[] = [];
   const bypasses: Array<{ piRequestId: string; reason: string }> = [];
-  const fakeUndiciFetch: typeof fetch = function fetch(input) {
-    const fetchImpl = () => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (url.startsWith('http://127.0.0.1:')) {
-        throw new Error('runtime fetch must not be called for local 127.0.0.1 Loom');
-      }
-      upstreamUrls.push(url);
-      return Promise.resolve(new Response('direct-upstream-ok'));
-    };
-    return fetchImpl();
+  const underlyingProxyFetch: typeof fetch = async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith('http://127.0.0.1:')) {
+      throw new Error('third-party/proxy fetch must not be called for local 127.0.0.1 Loom');
+    }
+    upstreamUrls.push(url);
+    return new Response('direct-upstream-ok');
   };
-  globalThis.fetch = fakeUndiciFetch;
+  globalThis.fetch = underlyingProxyFetch;
   let ready = true;
   const stop = installPiProxyTransport({
     baseUrl: loomUrl,
@@ -269,8 +277,21 @@ test('localFetch respects test mocks and pi-transport routes local vs upstream s
     ready: () => ready,
     bypass: (event) => bypasses.push(event),
   });
+  const loomDispatcher = globalThis.fetch;
+  const thirdPartyWrapper: typeof fetch = (input, init) => loomDispatcher(input, init);
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    enumerable: true,
+    get: () => thirdPartyWrapper,
+    set: () => {},
+  });
   try {
-    // When ready, local /proxy/ traffic bypasses runtime fetch and reaches local Loom directly.
+    // findService must bypass the third-party globalThis.fetch accessor and hit 127.0.0.1 directly.
+    const info = await findService(loomUrl, 1500);
+    assert.equal(info?.service, 'context-loom');
+    assert.equal(info?.dataDir, '/tmp/loom-wrapper-test');
+
+    // When ready, local /proxy/ traffic also bypasses the underlying proxying fetch.
     const proxied = await fetch(
       `${loomUrl}/proxy/${encodeURIComponent('https://upstream.example/v1')}/responses`,
       {
@@ -283,7 +304,7 @@ test('localFetch respects test mocks and pi-transport routes local vs upstream s
     assert.deepEqual(upstreamUrls, []);
     assert.deepEqual(bypasses, []);
 
-    // When not ready, direct upstream fallback still uses runtime fetch (preserving upstream proxy).
+    // When not ready, direct upstream fallback still uses the underlying fetch (preserving proxy).
     ready = false;
     const direct = await fetch(
       `${loomUrl}/proxy/${encodeURIComponent('https://upstream.example/v1')}/responses`,
@@ -297,8 +318,8 @@ test('localFetch respects test mocks and pi-transport routes local vs upstream s
     assert.deepEqual(upstreamUrls, ['https://upstream.example/v1/responses']);
     assert.deepEqual(bypasses, [{ piRequestId: 'req-route', reason: 'service_not_ready' }]);
   } finally {
+    if (originalDesc) Object.defineProperty(globalThis, 'fetch', originalDesc);
     stop();
-    globalThis.fetch = saved;
     await closeServer(loom);
   }
 });

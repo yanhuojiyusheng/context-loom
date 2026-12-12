@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { localTransport } from '../src/local-fetch.ts';
 import { ensureService, stopService } from '../src/service.ts';
 
 async function fixture(
@@ -79,18 +80,22 @@ process.send('locked');
 
 test('a start waits for a draining service to release the data directory', async (t) => {
   await fixture(async (options) => {
-    const fetch = globalThis.fetch;
+    const fetch = localTransport.fetch;
     let probes = 0;
-    const mock = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
-      if (String(args[0]) === `${options.baseUrl}/api/status` && ++probes === 3) {
-        // Initial discovery, then two loop probes. The lock must prevent the first launch.
-        await assert.rejects(readFile(options.launches), { code: 'ENOENT' });
-        const exited = once(options.holder, 'exit');
-        options.holder.send('release');
-        await exited;
-      }
-      return fetch(...args);
-    });
+    const mock = t.mock.method(
+      localTransport,
+      'fetch',
+      async (...args: Parameters<typeof fetch>) => {
+        if (String(args[0]) === `${options.baseUrl}/api/status` && ++probes === 3) {
+          // Initial discovery, then two loop probes. The lock must prevent the first launch.
+          await assert.rejects(readFile(options.launches), { code: 'ENOENT' });
+          const exited = once(options.holder, 'exit');
+          options.holder.send('release');
+          await exited;
+        }
+        return fetch(...args);
+      },
+    );
     try {
       const info = await ensureService(options);
       assert(probes >= 3);

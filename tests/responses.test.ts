@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import * as protocol from '../src/protocol.ts';
 import { createLoomServer } from '../src/server.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
@@ -293,7 +294,7 @@ test('opening a session catches new native requests before the six-hour scan', a
 });
 
 test('pi routes Responses chat calls while leaving other APIs untouched', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   const model = {
     id: 'fixture',
     api: 'openai-responses',

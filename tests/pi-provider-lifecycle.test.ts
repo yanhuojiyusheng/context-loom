@@ -9,6 +9,7 @@ import {
   type PiExtensionContext,
   type PiProvider,
 } from '../extensions/pi.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
@@ -23,6 +24,7 @@ function deferred<T>() {
 test('interleaved provider calls keep the original request, branch and terminal reply together', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-provider-calls-'));
   const originalFetch = globalThis.fetch;
+  const originalLocalFetch = localTransport.fetch;
   const previousDir = process.env.LOOM_DATA_DIR;
   process.env.LOOM_DATA_DIR = dir;
   const model = {
@@ -36,13 +38,15 @@ test('interleaved provider calls keep the original request, branch and terminal 
   let available = true;
   const wire: { body: unknown; headers: Headers; url: string }[] = [];
   const payloads: Record<string, unknown>[] = [];
-  globalThis.fetch = async (input, init) => {
+  const captureFetch: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
     if (request.url.endsWith('/api/pi/payload'))
       payloads.push((await request.json()) as Record<string, unknown>);
     else wire.push({ body: await request.json(), headers: request.headers, url: request.url });
     return new Response('{}');
   };
+  globalThis.fetch = captureFetch;
+  localTransport.fetch = captureFetch;
   const firstPrepared = deferred<void>();
   const releaseFirst = deferred<void>();
   const alreadySent = new Map<string, ReturnType<typeof deferred<void>>>();
@@ -209,6 +213,7 @@ test('interleaved provider calls keep the original request, branch and terminal 
   } finally {
     await handlers.get('session_shutdown')?.({}, context);
     globalThis.fetch = originalFetch;
+    localTransport.fetch = originalLocalFetch;
     if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = previousDir;
     await rm(dir, { recursive: true, force: true });
@@ -328,15 +333,18 @@ test('an inherited provider captures the child call once with the child session 
   const pending = join(dir, 'pending');
   const previousDir = process.env.LOOM_DATA_DIR;
   const originalFetch = globalThis.fetch;
+  const originalLocalFetch = localTransport.fetch;
   process.env.LOOM_DATA_DIR = dir;
   const wire: Request[] = [];
   const payloads: unknown[] = [];
-  globalThis.fetch = async (input, init) => {
+  const captureFetch: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
     if (request.url.endsWith('/api/pi/payload')) payloads.push(await request.json());
     else wire.push(request);
     return new Response('{}');
   };
+  globalThis.fetch = captureFetch;
+  localTransport.fetch = captureFetch;
   const parent = piProviderFixture({
     journal: { journal: new PiRequestJournal(pending, async () => false) },
     async send(model, payload, options) {
@@ -386,6 +394,7 @@ test('an inherited provider captures the child call once with the child session 
     await child.shutdown();
     await parent.shutdown();
     globalThis.fetch = originalFetch;
+    localTransport.fetch = originalLocalFetch;
     if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = previousDir;
     await rm(dir, { recursive: true, force: true });
@@ -396,11 +405,11 @@ test('multiple default Pi extensions in one process share a single request journ
   const dir = await mkdtemp(join(tmpdir(), 'loom-shared-journal-'));
   const previousDir = process.env.LOOM_DATA_DIR;
   const previousUrl = process.env.LOOM_URL;
-  const originalFetch = globalThis.fetch;
+  const originalLocalFetch = localTransport.fetch;
   process.env.LOOM_DATA_DIR = dir;
   process.env.LOOM_URL = 'http://127.0.0.1:19876';
   const replayBodies: Array<{ id: string; responseId?: string; request?: unknown }> = [];
-  globalThis.fetch = async (input, init) => {
+  localTransport.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (url.endsWith('/api/status')) {
       return new Response(
@@ -500,7 +509,7 @@ test('multiple default Pi extensions in one process share a single request journ
   } finally {
     await second.shutdown();
     await first.shutdown();
-    globalThis.fetch = originalFetch;
+    localTransport.fetch = originalLocalFetch;
     if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = previousDir;
     if (previousUrl === undefined) delete process.env.LOOM_URL;

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { localTransport } from '../src/local-fetch.ts';
 import { PiRequestJournal } from '../src/pi-request-journal.ts';
 
 import { piProviderFixture } from './pi-provider-fixture.ts';
@@ -47,8 +48,8 @@ test('message completion persists the response without waiting for replay confir
     confirm = resolve;
   });
   const journal = new PiRequestJournal(dir, () => confirmation);
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('{}');
+  const originalFetch = localTransport.fetch;
+  localTransport.fetch = async () => new Response('{}');
   let id: string | undefined;
   const fixture = piProviderFixture({
     journal: { journal },
@@ -79,7 +80,7 @@ test('message completion persists the response without waiting for replay confir
     if (timer) clearTimeout(timer);
     confirm(false);
     await fixture.shutdown();
-    globalThis.fetch = originalFetch;
+    localTransport.fetch = originalFetch;
     await rm(dir, { recursive: true, force: true });
   }
 });

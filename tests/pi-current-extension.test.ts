@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PiExtensionApi, PiExtensionContext } from '../extensions/pi.ts';
 import { nativePiContext, PiCurrentReporter } from '../extensions/pi-current.ts';
+import { localTransport } from '../src/local-fetch.ts';
 import { PiCurrentBroker } from '../src/pi-current.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
@@ -58,7 +59,7 @@ test('context reporting follows background service recovery and stops during out
   let reported = Promise.withResolvers<void>();
   const started = t.mock.method(PiCurrentReporter.prototype, 'start', () => reported.resolve());
   const stopped = t.mock.method(PiCurrentReporter.prototype, 'stop', () => {});
-  t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   let available = false;
   const fixture = piProviderFixture({
     context: ctx,

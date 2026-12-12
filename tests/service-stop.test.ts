@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { localTransport } from '../src/local-fetch.ts';
 import { shutdownTokenPath, stopService } from '../src/service.ts';
 import { coordinateServiceStart, releaseServiceStart } from '../src/service-startup.ts';
 
@@ -129,16 +130,20 @@ test('a port replacement between discovery and shutdown does not receive its own
   let replacement: Awaited<ReturnType<typeof startListener>> | undefined;
   try {
     await writeFile(shutdownTokenPath(dir), 'original-token');
-    const fetch = globalThis.fetch;
-    const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
-      if (String(args[0]) === `${listener.baseUrl}/api/shutdown` && !replacement) {
-        await listener.close();
-        replacement = await startListener(dir, listener.port, 'replacement-token');
-        await writeFile(shutdownTokenPath(dir), 'replacement-token');
-        return forwardWithFreshTimeout(fetch, args);
-      }
-      return fetch(...args);
-    });
+    const fetch = localTransport.fetch;
+    const swap = t.mock.method(
+      localTransport,
+      'fetch',
+      async (...args: Parameters<typeof fetch>) => {
+        if (String(args[0]) === `${listener.baseUrl}/api/shutdown` && !replacement) {
+          await listener.close();
+          replacement = await startListener(dir, listener.port, 'replacement-token');
+          await writeFile(shutdownTokenPath(dir), 'replacement-token');
+          return forwardWithFreshTimeout(fetch, args);
+        }
+        return fetch(...args);
+      },
+    );
     try {
       await assert.rejects(
         stopService({ baseUrl: listener.baseUrl, dataDir: dir, expectedPid: listener.pid }),
@@ -173,8 +178,8 @@ test('stop refuses a same-directory managed replacement before the first probe',
     }
     return kill(pid, name);
   });
-  const fetch = globalThis.fetch;
-  const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+  const fetch = localTransport.fetch;
+  const swap = t.mock.method(localTransport, 'fetch', async (...args: Parameters<typeof fetch>) => {
     if (String(args[0]) === `${original.baseUrl}/api/status` && !replacement) {
       await original.close();
       releaseServiceStart(dir, original.baseUrl, original.pid);
@@ -246,8 +251,8 @@ test('a lost shutdown response can be reconciled after another listener takes th
   const listener = await startListener(dir, 0, 'original-token', true);
   let replacement: Awaited<ReturnType<typeof startListener>> | undefined;
   let probes = 0;
-  const fetch = globalThis.fetch;
-  const swap = t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+  const fetch = localTransport.fetch;
+  const swap = t.mock.method(localTransport, 'fetch', async (...args: Parameters<typeof fetch>) => {
     if (String(args[0]) === `${listener.baseUrl}/api/status` && ++probes === 2) {
       assert.deepEqual(await listener.exited, [0, null]);
       releaseServiceStart(dir, listener.baseUrl, listener.pid);

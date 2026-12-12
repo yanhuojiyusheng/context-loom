@@ -1,46 +1,9 @@
 import type { OutgoingHttpHeaders } from 'node:http';
 import { Agent, request as httpRequest, type IncomingMessage } from 'node:http';
 
-/**
- * Marker placed on Loom's own fetch dispatcher so `localFetch` can inspect the underlying fetch
- * function instead of treating Loom's wrapper as a user/test mock.
- */
-export const localFetchPassthrough = Symbol.for('context-loom.local-fetch-passthrough');
-
 // Dedicated non-proxy loopback agent: bypasses HTTP_PROXY/NO_PROXY (including Windows-style `127.*`
 // entries that undici does not recognize) as well as Node 24's NODE_USE_ENV_PROXY=1.
 const localAgent = new Agent({ keepAlive: false, maxSockets: 64 });
-const initialFetch = globalThis.fetch;
-
-type FetchWithMeta = typeof fetch & {
-  [localFetchPassthrough]?: typeof fetch;
-  mock?: unknown;
-};
-
-function unwrapFetch(fn: typeof fetch): FetchWithMeta {
-  let current: FetchWithMeta = fn;
-  for (let depth = 0; depth < 8; depth++) {
-    const next = current[localFetchPassthrough];
-    if (typeof next !== 'function' || next === current) break;
-    current = next;
-  }
-  return current;
-}
-
-function isRuntimeFetch(fn: typeof fetch): boolean {
-  const target = unwrapFetch(fn);
-  if (typeof target.mock === 'object' && target.mock !== null) return false;
-  if (target === initialFetch) return true;
-  if (target.name !== 'fetch') return false;
-  try {
-    const source = Function.prototype.toString.call(target);
-    return (
-      source.includes('[native code]') || source.includes('fetchImpl') || source.includes('undici')
-    );
-  } catch {
-    return false;
-  }
-}
 
 function loopbackHttpUrl(input: string | URL | Request): URL | null {
   try {
@@ -314,18 +277,16 @@ export async function localHttpFetch(
 }
 
 /**
- * Fetch helper for Context Loom's local `http://127.0.0.1` endpoints.
- * When `fallback` is the runtime's real `fetch` (Node built-in or Pi's undici `fetch`), sends
- * directly over `node:http` so an external `HTTP_PROXY` + `NO_PROXY=127.*` never intercepts
- * loopback traffic. When tests replace or mock `globalThis.fetch`, delegates to the mock.
+ * Transport used for Context Loom's local `http://127.0.0.1` loopback calls.
+ * Always bypasses `globalThis.fetch` so external `HTTP_PROXY` / `NO_PROXY=127.*`, Pi's global
+ * `undici.EnvHttpProxyAgent`, and third-party `fetch` wrappers (such as other Pi extensions)
+ * never intercept Loom's local control or proxy traffic. Tests can mock `localTransport.fetch`
+ * directly when intercepting local requests.
  */
-export function localFetch(
-  input: string | URL | Request,
-  init?: RequestInit,
-  fallback: typeof fetch = globalThis.fetch,
-): Promise<Response> {
-  if (loopbackHttpUrl(input) && isRuntimeFetch(fallback)) {
-    return localHttpFetch(input, init);
-  }
-  return fallback(input, init);
+export const localTransport: { fetch: typeof fetch } = {
+  fetch: localHttpFetch,
+};
+
+export function localFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  return localTransport.fetch(input, init);
 }
