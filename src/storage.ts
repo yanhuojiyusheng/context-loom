@@ -461,6 +461,7 @@ export class Storage {
       // Only the primary connection creates the schema and repairs missing indexes.
       if (!this.homeWorker)
         this.transaction(() => {
+          this.schemaVersion();
           // A database indexed by an earlier release may carry a narrower `pi_sources_session`.
           const index = this.db
             .prepare(
@@ -520,20 +521,25 @@ export class Storage {
    * 返回时只可能是 0（全新建库）或当前版本。
    */
   private schemaVersion(): number {
-    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-    if (version === storageSchemaVersion) return version;
-    if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
-    if (version !== 0) throw legacySchemaError(version);
-    const empty =
-      Number(
-        this.db
-          .prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
-          .get()?.n,
-      ) === 0;
-    if (empty) return version;
-    // user_version = 0 但有表：是没记版本的旧库，不能当成新库在上面建新结构。
-    validateLegacyVersionZero(this.db);
-    throw legacySchemaError(0);
+    // Read user_version and sqlite_schema against one snapshot so a concurrent process cannot
+    // commit the new schema between the two reads and make a fresh database look like version 0.
+    return this.readTransaction(() => {
+      const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
+      if (version === storageSchemaVersion) return version;
+      if (version > storageSchemaVersion)
+        throw new Error(`Unsupported database version ${version}`);
+      if (version !== 0) throw legacySchemaError(version);
+      const empty =
+        Number(
+          this.db
+            .prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
+            .get()?.n,
+        ) === 0;
+      if (empty) return version;
+      // user_version = 0 但有表：是没记版本的旧库，不能当成新库在上面建新结构。
+      validateLegacyVersionZero(this.db);
+      throw legacySchemaError(0);
+    });
   }
 
   /**
