@@ -1954,9 +1954,25 @@ details {
   margin: 12px 0;
 }
 summary {
+  list-style: none;
   cursor: pointer;
-  padding: 14px;
+  padding: 12px 14px;
   font-weight: 600;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+details > summary::before {
+  content: "▸";
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-right: 7px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  transition: transform var(--dur-fast) var(--ease);
+}
+details[open] > summary::before {
+  transform: rotate(90deg);
 }
 details pre {
   padding: 0 16px 16px;
@@ -2350,7 +2366,7 @@ details pre {
 .tool-item > summary {
   padding: 6px 0;
   font-weight: 400;
-  cursor: default;
+  cursor: pointer;
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -2501,18 +2517,6 @@ details pre {
   flex-wrap: nowrap;
   align-items: baseline;
   gap: 0 2px;
-}
-.content-block > summary::before {
-  content: "▸";
-  display: inline-block;
-  flex: 0 0 auto;
-  margin-right: 6px;
-  color: var(--muted);
-  font-size: var(--text-2xs);
-  transition: transform 0.12s ease;
-}
-.content-block[open] > summary::before {
-  transform: rotate(90deg);
 }
 /* token 紧随内容，占比保持在行尾。 */
 .content-block summary .block-share {

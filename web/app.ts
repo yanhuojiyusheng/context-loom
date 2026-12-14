@@ -5216,16 +5216,17 @@ let selectedChartModel: string | undefined;
 let selectedChartDrillModel: string | undefined;
 let modelChartOtherExpanded = false;
 
+// 图表分类色直接引用样式表里的主题变量，切换配色主题时无需重绘整张图。
 const CHART_PALETTE = [
-  '#2f6f55',
-  '#2b6cb0',
-  '#c97a2b',
-  '#7b5ea7',
-  '#0f8b8d',
-  '#c0566b',
-  '#5b7282',
+  'var(--chart-1)',
+  'var(--chart-2)',
+  'var(--chart-3)',
+  'var(--chart-4)',
+  'var(--chart-5)',
+  'var(--chart-6)',
+  'var(--chart-7)',
 ] as const;
-const CHART_OTHER_COLOR = '#b5beb8';
+const CHART_OTHER_COLOR = 'var(--chart-other)';
 const CHART_TOP_LIMIT = CHART_PALETTE.length;
 
 const PROVIDER_NAMES: Record<string, string> = {
