@@ -352,6 +352,40 @@ function recentModel(items: Summary[], source?: PiSource): string | undefined {
   if (valid(requested)) return requested;
   return valid(source?.lastModel) ? source.lastModel : undefined;
 }
+// 截短深层工作目录，优先保留末尾两段便于辨认项目，完整路径放在悬停提示中。
+function compactWorkspacePath(cwd: string): string {
+  if (cwd.length <= 32) return cwd;
+  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
+  const parts = cwd.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return cwd;
+  return `…${sep}${parts.slice(-2).join(sep)}`;
+}
+type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
+function setMetaText(text: string): void {
+  const meta = el('meta');
+  meta.replaceChildren();
+  meta.textContent = text;
+}
+function setMetaPills(items: Array<{ text: string; tone?: MetaTone }>): void {
+  const meta = el('meta');
+  meta.textContent = '';
+  const nodes: HTMLElement[] = [];
+  for (const item of items) {
+    if (!item.text) continue;
+    nodes.push(
+      node('span', item.text, item.tone ? `meta-pill meta-pill-${item.tone}` : 'meta-pill'),
+    );
+  }
+  meta.replaceChildren(...nodes);
+}
+function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText)
+    return Promise.resolve(false);
+  return navigator.clipboard.writeText(text).then(
+    () => true,
+    () => false,
+  );
+}
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
   const title = sessionTitle(items, sessionId, currentPiSource());
@@ -359,8 +393,32 @@ function applySessionTitle(items: Summary[]): void {
   heading.replaceChildren();
   heading.textContent = title;
   // 标题右侧用括号补上会话 ID：改名或首条消息都会变，只有它是不变的记录标识。
-  if (sessionId && sessionId !== title)
-    heading.append(node('span', `（${sessionId}）`, 'session-code'));
+  if (sessionId && sessionId !== title) {
+    const id = sessionId;
+    const code = node('span', `（${id}）`, 'session-code');
+    code.title = '点击复制会话 ID';
+    code.tabIndex = 0;
+    code.setAttribute('role', 'button');
+    code.setAttribute('aria-label', `复制会话 ID ${id}`);
+    let resetTimer: ReturnType<typeof setTimeout> | undefined;
+    const copy = () => {
+      void copyTextToClipboard(id).then((ok) => {
+        if (!ok) return;
+        code.dataset.copied = 'true';
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          delete code.dataset.copied;
+        }, 1600);
+      });
+    };
+    code.addEventListener('click', copy);
+    code.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      copy();
+    });
+    heading.append(code);
+  }
   document.title = `${title} · Context Loom`;
 }
 const deleteButton = el('delete') as HTMLButtonElement;
@@ -4196,7 +4254,7 @@ async function jumpToTokenPath(path: string): Promise<void> {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   }
   if (generation === appendGeneration)
-    el('meta').textContent = '无法在当前上下文中定位该内容，可能已被移除或修改。';
+    setMetaText('无法在当前上下文中定位该内容，可能已被移除或修改。');
 }
 
 function readableReasoning(value: unknown): string {
@@ -4282,11 +4340,15 @@ function drawPiCurrent(result: PiCurrentView): void {
             : result.state === 'error'
               ? `当前上下文读取失败：${result.error ?? '未知错误'}`
               : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
-    el('meta').textContent = '';
+    setMetaText('');
     build.append(node('p', reason, 'note'));
   } else {
-    el('meta').textContent =
-      `${new Date(snapshot.capturedAt).toLocaleString()} · ${snapshot.model?.id ?? '未知模型'} · 思考 ${snapshot.thinkingLevel ?? '默认'} · 当前分支 ${snapshot.branchId ?? '空'}`;
+    setMetaPills([
+      { text: new Date(snapshot.capturedAt).toLocaleString(), tone: 'muted' },
+      { text: snapshot.model?.id ?? '未知模型', tone: 'mono' },
+      { text: `思考 ${snapshot.thinkingLevel ?? '默认'}`, tone: 'accent' },
+      { text: `当前分支 ${snapshot.branchId ?? '空'}`, tone: 'mono' },
+    ]);
     build.append(
       node(
         'p',
@@ -4731,15 +4793,28 @@ function render() {
     Object.keys(tokenImageUnits).length > 0 ||
     Object.keys(backfilledTokens).length > 0;
   renderTabs();
-  el('meta').textContent = [
-    new Date(detail.createdAt).toLocaleString(),
-    request.model ?? '未知模型',
-    reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`,
-    piCaptureLabel(detail.piCapture),
-    `分支 ${detail.branchId ?? '未提供'}`,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const httpStatus = detail.status;
+  const statusTone: MetaTone =
+    reconstructed || offline
+      ? 'warn'
+      : typeof httpStatus === 'number' && httpStatus >= 500
+        ? 'danger'
+        : typeof httpStatus === 'number' && httpStatus >= 400
+          ? 'warn'
+          : typeof httpStatus === 'number' && httpStatus >= 200 && httpStatus < 300
+            ? 'ok'
+            : 'muted';
+  const captureText = piCaptureLabel(detail.piCapture);
+  setMetaPills([
+    { text: new Date(detail.createdAt).toLocaleString(), tone: 'muted' },
+    { text: String(request.model ?? '未知模型'), tone: 'mono' },
+    {
+      text: reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`,
+      tone: statusTone,
+    },
+    ...(captureText ? [{ text: captureText, tone: 'accent' as const }] : []),
+    { text: `分支 ${detail.branchId ?? '未提供'}`, tone: 'mono' },
+  ]);
   markNoHistorySession(el('meta'), {
     source: currentPiSource(),
     piCapture: detail.piCapture,
@@ -7102,7 +7177,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
     if (version === sequence && !controller?.signal.aborted) {
       showError(signal.aborted ? signal.reason : error, 'detail');
       if (detail?.id !== id) {
-        el('meta').textContent = '';
+        setMetaText('');
         el('token-map').replaceChildren();
         el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
       }
@@ -7117,9 +7192,14 @@ function renderPending(id: string) {
   appendGeneration++;
   el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty'));
   const summary = records.find((item) => item.id === id);
-  el('meta').textContent = summary
-    ? `${new Date(summary.createdAt).toLocaleString()} · ${summary.model ?? summary.responseModel ?? '未知模型'}`
-    : '';
+  if (summary) {
+    setMetaPills([
+      { text: new Date(summary.createdAt).toLocaleString(), tone: 'muted' },
+      { text: summary.model ?? summary.responseModel ?? '未知模型', tone: 'mono' },
+    ]);
+  } else {
+    setMetaText('');
+  }
   const content = el('content');
   const parts: HTMLElement[] = [];
   if (summary?.firstUser) parts.push(node('p', summary.firstUser, 'pending-preview'));
@@ -7234,10 +7314,10 @@ async function jumpToChartPoint(item: Summary) {
       await renderPiHistory();
       if (!currentJump()) return;
     }
-    el('meta').textContent = '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。';
+    setMetaText('无法在当前上下文中定位该记录，可能已被压缩、移除或修改。');
     return;
   }
-  if (item.history) el('meta').textContent = '';
+  if (item.history) setMetaText('');
   containers.forEach((container) => {
     container.open = true;
   });
@@ -7326,7 +7406,7 @@ function renderPiBar() {
       cancelDetailRequest();
       detail = null;
       deleteButton.disabled = true;
-      el('meta').textContent = '';
+      setMetaText('');
       piDetailKey = '';
       renderPiBar();
       void renderPiHistory();
@@ -7747,7 +7827,7 @@ async function renderPiHistory() {
     if (mode === 'raw' || (!historyViewLeaf && (detail !== null || currentRecords().length)))
       return;
     renderTabs();
-    el('meta').textContent = '';
+    setMetaText('');
     const items = currentRecords();
     const note = node(
       'p',
@@ -8664,7 +8744,7 @@ function renderHomeSummary() {
           ? data.source.cwd.trim()
           : null;
     if (workspaceCwd) {
-      const badge = node('small', workspaceCwd, 'session-workspace-badge');
+      const badge = node('small', compactWorkspacePath(workspaceCwd), 'session-workspace-badge');
       badge.title = `工作目录：${workspaceCwd}`;
       title.append(badge);
     }
@@ -8919,7 +8999,7 @@ function renderList() {
       const fallbackCwd =
         typeof source?.cwd === 'string' && source.cwd.trim() ? source.cwd.trim() : null;
       if (fallbackCwd) {
-        const badge = node('small', fallbackCwd, 'session-workspace-badge');
+        const badge = node('small', compactWorkspacePath(fallbackCwd), 'session-workspace-badge');
         badge.title = `工作目录：${fallbackCwd}`;
         title.append(badge);
       }
@@ -9051,7 +9131,7 @@ function renderList() {
       cancelDetailRequest();
       detail = null;
       deleteButton.disabled = true;
-      el('meta').textContent = '';
+      setMetaText('');
       // 没有代理请求时，上下文区显示 pi 历史（如果这个会话有导入来源）；两者不并排，也不伪造请求。
       const source = currentPiSource();
       if (source && !source.hidden) {
@@ -9373,7 +9453,7 @@ el('conversation').addEventListener('click', () => {
   selected = null;
   detail = null;
   deleteButton.disabled = true;
-  el('meta').textContent = '';
+  setMetaText('');
   piDetailKey = '';
   if (currentPiSource()) void renderPiHistory();
   else el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
@@ -9395,7 +9475,7 @@ el('raw').addEventListener('click', () => {
     return;
   }
   piDetailSequence++;
-  el('meta').textContent = '';
+  setMetaText('');
   el('token-map').replaceChildren();
   el('content').replaceChildren(node('p', '此会话没有可查看的代理请求记录。', 'empty'));
 });
@@ -9413,7 +9493,7 @@ el('pi-current').addEventListener('click', () => {
   appendGeneration++;
   deleteButton.disabled = true;
   renderTabs();
-  el('meta').textContent = '';
+  setMetaText('');
   el('pi-context-bar').hidden = true;
   if (piCurrentView) showPiCurrent(piCurrentView);
   else {
