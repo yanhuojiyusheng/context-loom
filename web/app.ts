@@ -4341,7 +4341,7 @@ function drawPiCurrent(result: PiCurrentView): void {
               ? `当前上下文读取失败：${result.error ?? '未知错误'}`
               : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
     setMetaText('');
-    build.append(node('p', reason, 'note'));
+    build.append(node('p', reason, result.state === 'waiting' ? 'note' : 'note note-warn'));
   } else {
     setMetaPills([
       { text: new Date(snapshot.capturedAt).toLocaleString(), tone: 'muted' },
@@ -4368,7 +4368,7 @@ function drawPiCurrent(result: PiCurrentView): void {
       );
     if (snapshot.partial)
       build.append(
-        node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note'),
+        node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note note-warn'),
       );
     if (snapshot.busy)
       build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
@@ -4842,11 +4842,19 @@ function render() {
     );
   if (missingForwarded)
     content.append(
-      node('p', '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。', 'note'),
+      node(
+        'p',
+        '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。',
+        'note note-warn',
+      ),
     );
   else if (!object(detail.forwardedRequest))
     content.append(
-      node('p', '实际转发请求的格式不是对象，无法按分块显示；请查看原始请求视图。', 'note'),
+      node(
+        'p',
+        '实际转发请求的格式不是对象，无法按分块显示；请查看原始请求视图。',
+        'note note-warn',
+      ),
     );
   // 下一次回到「没有选中请求」的状态时要重新构建历史（它自己的缓存键已经不成立了）。
   piDetailKey = '';
@@ -4856,7 +4864,7 @@ function render() {
       node(
         'p',
         '请求进行中，响应尚未完成；用量暂按已知内容估算，收到响应 usage 后自动更新本次请求。',
-        'note',
+        'note note-info',
       ),
     );
   else if (state === 'interrupted' || !detail.response.complete || detail.error)
@@ -4864,7 +4872,7 @@ function render() {
       node(
         'p',
         `记录不完整：${detail.error ?? '响应未正常结束或无法完整解析'}。原始响应仍可查看。`,
-        'note',
+        'note note-warn',
       ),
     );
   const cache = cacheStats(detail.response.usage);
@@ -7238,7 +7246,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 function renderPending(id: string) {
   if (requestComparison?.id !== id) requestComparison = undefined;
   appendGeneration++;
-  el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty'));
+  el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty is-loading'));
   const summary = records.find((item) => item.id === id);
   if (summary) {
     setMetaPills([
@@ -7261,7 +7269,11 @@ function renderPending(id: string) {
       ),
     );
   parts.push(
-    node('p', summary ? '正在加载完整请求上下文…' : '正在加载所选请求…', 'empty pending-note'),
+    node(
+      'p',
+      summary ? '正在加载完整请求上下文…' : '正在加载所选请求…',
+      'empty pending-note is-loading',
+    ),
   );
   content.replaceChildren(...parts);
   renderPiBar();
@@ -7909,9 +7921,11 @@ async function renderPiHistory() {
   const version = ++piDetailSequence;
   piDetailKey = key;
   if (firstRender && (historyViewLeaf || detail === null))
-    el('token-map').replaceChildren(node('p', '正在加载历史上下文的 Token 分布…', 'empty'));
+    el('token-map').replaceChildren(
+      node('p', '正在加载历史上下文的 Token 分布…', 'empty is-loading'),
+    );
   if (detail === null && currentRecords().length === 0 && firstRender) {
-    content.replaceChildren(node('p', '正在加载历史上下文…', 'empty'));
+    content.replaceChildren(node('p', '正在加载历史上下文…', 'empty is-loading'));
     void api<{
       entries: { id: string; type: string; timestamp: string | null; text: string | null }[];
     }>(`/api/pi/sessions/${encodeURIComponent(source.id)}/preview`)
@@ -9545,8 +9559,10 @@ el('pi-current').addEventListener('click', () => {
   el('pi-context-bar').hidden = true;
   if (piCurrentView) showPiCurrent(piCurrentView);
   else {
-    el('token-map').replaceChildren(node('p', '正在加载 Pi 当前上下文的 Token 分布…', 'empty'));
-    el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty'));
+    el('token-map').replaceChildren(
+      node('p', '正在加载 Pi 当前上下文的 Token 分布…', 'empty is-loading'),
+    );
+    el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty is-loading'));
   }
   void renderPiCurrent();
 });

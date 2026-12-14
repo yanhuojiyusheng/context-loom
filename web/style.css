@@ -551,7 +551,8 @@ header span {
   padding: 48px 20px;
   text-align: center;
   color: var(--muted);
-  border-bottom: 0;
+  border: 0;
+  border-radius: 0;
 }
 .session-table th.session-select-col,
 .session-table td.session-select-col {
@@ -2064,8 +2065,42 @@ button.danger:hover:not(:disabled) {
   font-weight: 600;
 }
 .empty {
-  padding: 12vh 0;
-  max-width: 560px;
+  margin: 16px 0;
+  padding: 28px 24px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.7;
+}
+.empty.is-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.empty.is-loading::after {
+  content: "";
+  width: min(260px, 70%);
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    90deg,
+    var(--surface-3) 20%,
+    var(--accent-tint) 50%,
+    var(--surface-3) 80%
+  );
+  background-size: 220% 100%;
+  animation: loom-shimmer 1.3s ease-in-out infinite;
+}
+@keyframes loom-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
 }
 /* 点击后先显示列表里的摘要，提示行只占一行，不要撑出整屏空白。 */
 .pending-preview {
@@ -2078,7 +2113,8 @@ button.danger:hover:not(:disabled) {
   margin: 0 0 10px;
 }
 .empty.pending-note {
-  padding: 12px 0;
+  margin: 10px 0;
+  padding: 16px 20px;
 }
 h1 {
   margin: 4px 0 6px;
@@ -2973,8 +3009,8 @@ summary:focus-visible {
 #warning {
   white-space: pre-wrap;
 }
-/* 内容区里的阅读说明只是提示，用中性色，和页面顶部的真正警告区分开。 */
-#content > .note {
+/* 内容区里的阅读说明只是提示，用中性色；真正的异常或残缺提醒用暖色突出。 */
+#content .note {
   margin: 12px 0;
   padding: 10px 14px;
   border: 1px solid var(--line);
@@ -2983,6 +3019,47 @@ summary:focus-visible {
   background: var(--surface-2);
   color: var(--muted);
   font-size: var(--text-sm);
+}
+#content .note.note-warn {
+  border-color: var(--warn-line);
+  border-left-color: var(--warn-accent);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+#content .note.note-info {
+  border-color: var(--accent-line);
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.pi-current-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+}
+.pi-current-view > :not(h2):not(button) {
+  grid-column: 1 / -1;
+}
+.pi-current-view > h2 {
+  margin: 4px 0;
+  font-size: var(--text-lg);
+  color: var(--ink);
+}
+.pi-current-view > button {
+  justify-self: end;
+}
+.pi-current-view > p.muted {
+  margin: 4px 0;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+p.request-metadata {
+  padding: 12px 16px;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
 }
 @media (max-width: 720px) {
   header {
@@ -3103,7 +3180,8 @@ summary:focus-visible {
   }
   .modal-backdrop,
   .modal-card,
-  .chart-jump-highlight {
+  .chart-jump-highlight,
+  .empty.is-loading::after {
     animation: none;
   }
   *,
