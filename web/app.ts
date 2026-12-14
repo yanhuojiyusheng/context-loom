@@ -6168,10 +6168,16 @@ function renderOverview(
     // Cell 1: Total tokens + input/output breakdown
     const tokenCell = node('div', undefined, 'overview-cell');
     const tokenSub = node('div', undefined, 'overview-sub');
+    // 标签与数值分开成节点，由样式留出间距，文本内容保持「输入 token1,000」以兼容读屏与测试。
+    const subItem = (label: string, value: string) => {
+      const item = node('span');
+      item.append(node('span', label), node('span', value, 'overview-sub-value'));
+      return item;
+    };
     tokenSub.append(
-      node('span', `输入 token${totalsUnavailable ? '未知' : cloneInput.value}`),
+      subItem('输入 token', totalsUnavailable ? '未知' : cloneInput.value),
       node('span', ' · ', 'overview-sep'),
-      node('span', `输出 token${totalsUnavailable ? '未知' : cloneOutput.value}`),
+      subItem('输出 token', totalsUnavailable ? '未知' : cloneOutput.value),
     );
     tokenCell.append(
       node('span', '总 token', 'overview-label'),
