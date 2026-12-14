@@ -378,6 +378,22 @@ function setMetaPills(items: Array<{ text: string; tone?: MetaTone }>): void {
   }
   meta.replaceChildren(...nodes);
 }
+function showToast(message: string): void {
+  const region = document.getElementById('toast-region');
+  if (!region) return;
+  const toast = node('div', message, 'toast');
+  // 用动画结束事件自动清理，不占用全局定时器，且在动画结束后保持 DOM 干净。
+  toast.addEventListener('animationend', () => {
+    if (region.children[0] === toast) region.replaceChildren();
+  });
+  region.replaceChildren(toast);
+}
+function scheduleUiReset(callback: () => void, ms: number): void {
+  // 仅在真实浏览器存在 window.setTimeout 时延时复原，不干扰测试沙箱里的轮询定时器。
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    window.setTimeout(callback, ms);
+  }
+}
 function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText)
     return Promise.resolve(false);
@@ -400,14 +416,15 @@ function applySessionTitle(items: Summary[]): void {
     code.tabIndex = 0;
     code.setAttribute('role', 'button');
     code.setAttribute('aria-label', `复制会话 ID ${id}`);
-    let resetTimer: ReturnType<typeof setTimeout> | undefined;
+    let copyEpoch = 0;
     const copy = () => {
       void copyTextToClipboard(id).then((ok) => {
         if (!ok) return;
+        const epoch = ++copyEpoch;
         code.dataset.copied = 'true';
-        clearTimeout(resetTimer);
-        resetTimer = setTimeout(() => {
-          delete code.dataset.copied;
+        showToast('已复制会话 ID');
+        scheduleUiReset(() => {
+          if (copyEpoch === epoch) delete code.dataset.copied;
         }, 1600);
       });
     };
@@ -1403,6 +1420,7 @@ async function deleteSelectedHomeSessions() {
         );
       } else {
         clearOperationError(errorScope);
+        showToast(isTrashPurge ? '已永久清空所选会话' : '已移入回收站');
       }
     } catch (error) {
       showError(error, errorScope, isTrashPurge ? '清空回收站' : '删除会话');
@@ -1444,6 +1462,7 @@ async function restoreTrashedSession(target: {
       body: JSON.stringify(target),
     });
     clearOperationError(errorScope);
+    showToast('会话已恢复');
     await refresh();
     void refreshPi();
   } catch (error) {
@@ -4274,11 +4293,30 @@ function readableReasoning(value: unknown): string {
     .join('\n\n');
 }
 
+let toolbarPrevTarget: string | undefined;
+let toolbarNextTarget: string | undefined;
+function syncToolbarNav() {
+  const nav = document.getElementById('toolbar-nav');
+  if (!nav) return;
+  const prevBtn = document.getElementById('toolbar-prev') as HTMLButtonElement | null;
+  const nextBtn = document.getElementById('toolbar-next') as HTMLButtonElement | null;
+  const requests = currentRecords()
+    .slice()
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const show = mode !== 'pi-current' && requests.length > 1;
+  nav.hidden = !show;
+  const idx = requests.findIndex((item) => item.id === selected);
+  toolbarPrevTarget = idx > 0 ? requests[idx - 1]?.id : undefined;
+  toolbarNextTarget = idx >= 0 && idx < requests.length - 1 ? requests[idx + 1]?.id : undefined;
+  if (prevBtn) prevBtn.disabled = !toolbarPrevTarget;
+  if (nextBtn) nextBtn.disabled = !toolbarNextTarget;
+}
 function renderTabs() {
   el('conversation').setAttribute('aria-pressed', String(mode === 'conversation'));
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('pi-current').setAttribute('aria-pressed', String(mode === 'pi-current'));
   deleteButton.hidden = mode === 'pi-current';
+  syncToolbarNav();
 }
 function showPiCurrent(result: PiCurrentView): void {
   if (mode !== 'pi-current') return;
@@ -7662,6 +7700,7 @@ function renderPiSync(status: PiSyncStatus | null) {
         body: JSON.stringify(body),
       });
       syncActionError = '';
+      showToast('已触发历史同步');
       await refreshPi();
     } catch (error) {
       syncActionError = `历史同步失败：${error instanceof Error ? error.message : String(error)}`;
@@ -9695,6 +9734,7 @@ deleteButton.addEventListener('click', async () => {
   try {
     await api<null>(`/api/requests/${id}`, { method: 'DELETE' });
     clearOperationError(errorScope);
+    showToast('请求记录已删除');
     await refresh();
   } catch (error) {
     showError(error, errorScope, '删除请求');
@@ -9702,6 +9742,25 @@ deleteButton.addEventListener('click', async () => {
     pendingRequestDeletes.delete(id);
   }
 });
+document.getElementById('toolbar-prev')?.addEventListener('click', () => {
+  if (toolbarPrevTarget) void select(toolbarPrevTarget);
+});
+document.getElementById('toolbar-next')?.addEventListener('click', () => {
+  if (toolbarNextTarget) void select(toolbarNextTarget);
+});
+{
+  const topButton = document.getElementById('back-to-top');
+  if (topButton && typeof window !== 'undefined') {
+    const syncTop = () => {
+      topButton.hidden = window.scrollY < Math.max(560, window.innerHeight * 1.4);
+    };
+    window.addEventListener('scroll', syncTop, { passive: true });
+    topButton.addEventListener('click', () => {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    syncTop();
+  }
+}
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
