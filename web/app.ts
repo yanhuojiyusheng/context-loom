@@ -1715,6 +1715,31 @@ function jsonText(text: string, pretty = false): string | undefined {
     return undefined;
   }
 }
+function createCopyButton(getText: () => string, label = '复制内容'): HTMLButtonElement {
+  const button = node('button', undefined, 'copy-btn') as HTMLButtonElement;
+  button.type = 'button';
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  let copyEpoch = 0;
+  button.addEventListener('click', (event) => {
+    event?.stopPropagation?.();
+    void copyTextToClipboard(getText()).then((ok) => {
+      if (!ok) return;
+      const epoch = ++copyEpoch;
+      button.dataset.copied = 'true';
+      button.title = '已复制';
+      showToast('已复制到剪贴板');
+      scheduleUiReset(() => {
+        if (copyEpoch === epoch) {
+          delete button.dataset.copied;
+          button.title = label;
+        }
+      }, 1600);
+    });
+  });
+  button.addEventListener('dblclick', (event) => event?.stopPropagation?.());
+  return button;
+}
 function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTMLElement {
   const wrap = node('div', undefined, 'json-view-wrap');
   const pre = node('pre', undefined, 'json-view');
@@ -1731,8 +1756,9 @@ function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTML
     button.title = state.wrapped ? '取消自动换行' : '自动换行';
   });
   button.addEventListener('dblclick', (event) => event.stopPropagation());
+  const copy = createCopyButton(() => text, '复制 JSON');
   const toolbar = node('div', undefined, 'json-toolbar');
-  toolbar.append(button);
+  toolbar.append(button, copy);
   wrap.append(toolbar, pre);
   if (text.length > jsonHighlightLimit) {
     pre.textContent = text;
@@ -2105,11 +2131,19 @@ function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
     }
     parent.append(node('span', value.slice(offset)));
   }
+  const appendCodeBlock = (lines: string[]) => {
+    const snippet = lines.join('\n');
+    const wrap = node('div', undefined, 'code-block-wrap');
+    const toolbar = node('div', undefined, 'code-toolbar');
+    toolbar.append(createCopyButton(() => snippet, '复制代码'));
+    wrap.append(toolbar, node('pre', snippet, 'code-block'));
+    body.append(wrap);
+  };
   for (const line of text.split('\n')) {
     if (/^\s*```/.test(line)) {
       if (code === null) code = [];
       else {
-        body.append(node('pre', code.join('\n'), 'code-block'));
+        appendCodeBlock(code);
         code = null;
       }
       continue;
@@ -2124,7 +2158,7 @@ function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
     inline(paragraph, heading?.[2] ?? (bullet ? `• ${bullet[1]}` : line));
     body.append(paragraph);
   }
-  if (code !== null) body.append(node('pre', code.join('\n'), 'code-block'));
+  if (code !== null) appendCodeBlock(code);
   return body;
 }
 function skillsContent(text: string, path?: string): HTMLElement | null {

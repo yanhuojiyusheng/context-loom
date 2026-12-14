@@ -2514,17 +2514,66 @@ details pre {
   position: relative;
   background: var(--json-bg);
 }
-.json-toolbar {
+.json-toolbar,
+.code-toolbar {
   position: absolute;
   top: 6px;
   right: 8px;
   z-index: 1;
-  opacity: 0.4;
-  transition: opacity 0.15s;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease);
 }
 .json-view-wrap:hover .json-toolbar,
-.json-view-wrap:focus-within .json-toolbar {
+.json-view-wrap:focus-within .json-toolbar,
+.code-block-wrap:hover .code-toolbar,
+.code-block-wrap:focus-within .code-toolbar {
   opacity: 1;
+}
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-color: transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+}
+.copy-btn::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background-color: currentColor;
+  mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5 2.5A1.5 1.5 0 0 1 6.5 1h6A1.5 1.5 0 0 1 14 2.5v7a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 5 9.5v-7Zm1.5-.25a.25.25 0 0 0-.25.25v7c0 .14.11.25.25.25h6a.25.25 0 0 0 .25-.25v-7a.25.25 0 0 0-.25-.25h-6Z'/%3E%3Cpath d='M3.5 5A1.5 1.5 0 0 0 2 6.5v7A1.5 1.5 0 0 0 3.5 15h6a1.5 1.5 0 0 0 1.5-1.5V12h-1.25v1.5a.25.25 0 0 1-.25.25h-6a.25.25 0 0 1-.25-.25v-7a.25.25 0 0 1 .25-.25H4V5h-.5Z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+.copy-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+.copy-btn[data-copied="true"] {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+.copy-btn[data-copied="true"]::before {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M13.5 4.2 6.4 11.3 2.8 7.7l1.05-1.05L6.4 9.2l6.05-6.05 1.05 1.05Z'/%3E%3C/svg%3E");
+}
+.code-block-wrap {
+  position: relative;
+  margin: 8px 0;
+}
+.code-block-wrap > .code-block {
+  margin: 0;
+  padding-right: 40px;
 }
 .json-wrap {
   min-height: 24px;
