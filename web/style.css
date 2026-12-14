@@ -201,6 +201,17 @@
   background: var(--bg);
   color: var(--ink);
 }
+/* 系统深色且脚本尚未初始化时的底色兜底，避免首帧闪白（符合严格 CSP 无内联脚本要求）。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-mode]) {
+    color-scheme: dark;
+    --bg: #101513;
+    --surface: #161d1a;
+    --ink: #e6ede9;
+    --muted: #9aa8a0;
+    --line: #2a3630;
+  }
+}
 /* 雾蓝（浅色）：中性冷灰底 + 靛蓝强调色 */
 :root[data-theme="slate"] {
   color-scheme: light;
@@ -562,6 +573,26 @@ header span {
 }
 #connection[data-state="error"]::before {
   background: var(--danger);
+}
+.theme-select {
+  width: auto;
+  min-width: 112px;
+  min-height: var(--control-h);
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+.theme-select:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
 }
 #pi-sync-failures details {
   background: transparent;

@@ -9795,6 +9795,62 @@ document.getElementById('toolbar-next')?.addEventListener('click', () => {
     syncTop();
   }
 }
+// 多主题切换：持久化到 localStorage，选「跟随系统」时随操作系统明暗模式实时响应。
+{
+  type ThemeChoice = 'auto' | 'pine' | 'slate' | 'paper' | 'pine-dark' | 'midnight';
+  const themeLabels: Record<ThemeChoice, string> = {
+    auto: '跟随系统',
+    pine: '松林 · 浅色',
+    slate: '雾蓝 · 浅色',
+    paper: '暖纸 · 浅色',
+    'pine-dark': '松墨 · 深色',
+    midnight: '午夜 · 深色',
+  };
+  const isThemeChoice = (v: unknown): v is ThemeChoice =>
+    typeof v === 'string' && Object.hasOwn(themeLabels, v);
+  const media =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+  const readStoredTheme = (): ThemeChoice => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('loom-theme') : null;
+      return isThemeChoice(saved) ? saved : 'auto';
+    } catch {
+      return 'auto';
+    }
+  };
+  let currentChoice: ThemeChoice = readStoredTheme();
+  const applyThemeChoice = (choice: ThemeChoice) => {
+    currentChoice = choice;
+    const root = (document as { documentElement?: HTMLElement }).documentElement;
+    if (root) {
+      const dark =
+        choice === 'pine-dark' ||
+        choice === 'midnight' ||
+        (choice === 'auto' && Boolean(media?.matches));
+      root.dataset.theme = choice === 'auto' ? (dark ? 'pine-dark' : 'pine') : choice;
+      root.dataset.colorMode = dark ? 'dark' : 'light';
+    }
+    const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
+    if (picker && picker.value !== choice) picker.value = choice;
+  };
+  applyThemeChoice(currentChoice);
+  const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
+  picker?.addEventListener('change', () => {
+    const next = isThemeChoice(picker.value) ? picker.value : 'auto';
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('loom-theme', next);
+    } catch {
+      // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
+    }
+    applyThemeChoice(next);
+    showToast(`已切换主题：${themeLabels[next]}`);
+  });
+  media?.addEventListener?.('change', () => {
+    if (currentChoice === 'auto') applyThemeChoice('auto');
+  });
+}
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
