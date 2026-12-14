@@ -1,236 +1,114 @@
-interface Summary {
-  id: string;
-  sessionId: string;
-  branchId?: string | null;
-  historyParentId?: string | null;
-  historyEntryId?: string;
-  history?: boolean;
-  createdAt: string;
-  model?: string;
-  responseModel?: string | null;
-  complete: boolean;
-  source?: 'pi-history' | 'pi-offline';
-  piCapture?: 'memory' | 'standalone';
-  state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
-  usage?: unknown;
-  cost?: { amount?: number } | null;
-  responseId?: string | null;
-  sessionName?: string | null;
-  firstUser?: string | null;
-  // pi-goal 的完成审核：按提示词里的 goal id 归属的会话。
-  question?: { goalId: string; objective: string | null } | null;
-}
-interface HomeWorkspaceSummary {
-  cwd: string | null;
-  count: number;
-  updated: string | null;
-}
-interface HomeSessionRow {
-  key: string;
-  sessionId: string;
-  sourceId: string | null;
-  conflict: boolean;
-  cwd?: string | null;
-  sessionName: string | null;
-  firstUser: string | null;
-  question: Summary['question'];
-  piCapture?: Summary['piCapture'];
-  requests: number;
-  interrupted: number;
-  tokens: number | null;
-  tokenCount: number;
-  model: string | null;
-  updated: string | null;
-  cost: { amount: number; covered: number; count: number };
-  source?: PiSource;
-  loomDeleted?: boolean;
-  trashKind?: 'loom' | 'pi';
-  deletedAt?: string;
-  expiresAt?: string;
-}
+import {
+  ApiResponseError,
+  addClass,
+  api,
+  collectElements,
+  confirmDialog,
+  copyTextToClipboard,
+  createCopyButton,
+  el,
+  findElement,
+  initBackToTop,
+  initConfirmModal,
+  initThemePicker,
+  isAbort,
+  isTimeout,
+  newAbortController,
+  node,
+  readDeadline,
+  removeClass,
+  scheduleUiReset,
+  setMetaPills,
+  setMetaText,
+  showToast,
+  svg,
+} from './dom.js';
+import {
+  allFilterKey,
+  assignSeriesColors,
+  blockTokenLabel,
+  CHART_OTHER_COLOR,
+  CHART_TOP_LIMIT,
+  cacheStats,
+  callDescription,
+  callPreview,
+  chartAxisTop,
+  chipValue,
+  compactWorkspacePath,
+  contextTitleCandidates,
+  estimatedContextTokens,
+  expandPiDetail,
+  formatAxisTokens,
+  formatBytes,
+  formatSessionModelLabel,
+  formatTokenChange,
+  formatTokens,
+  formatTrashBadge,
+  inferRowProvider,
+  isImagePart,
+  messageChars,
+  messageImages,
+  noWorkspaceFilter,
+  object,
+  piCaptureLabel,
+  previewOf,
+  profileOf,
+  providerDisplayName,
+  readableReasoning,
+  recentModel,
+  textOf,
+  titleUnmarkedText,
+  titleUserText,
+  tokenCount,
+  tokenLabel,
+  tokenOrUnknown,
+  trashRetentionDays,
+  workspaceFilterLabel,
+} from './format.js';
+import type {
+  BackendProfile,
+  BlockDiffInfo,
+  CacheStats,
+  ConfirmDialogOption,
+  ConfirmDialogStep,
+  ConfirmDialogStepInput,
+  ContentViewControl,
+  ContentViews,
+  ContextDiffIndex,
+  Detail,
+  DiffJumpTarget,
+  HomeCostTotal,
+  HomeSelectionEntry,
+  HomeSessionDeleteKind,
+  HomeSessionRow,
+  HomeView,
+  HomeWorkspaceSummary,
+  JsonWrapState,
+  MetaTone,
+  ModelUsage,
+  PiCurrentSnapshot,
+  PiCurrentView,
+  PiDetail,
+  PiSource,
+  PiSyncStatus,
+  RequestComparison,
+  RequestComparisonState,
+  RequestTextChange,
+  SessionSort,
+  Summary,
+  TokenEstimate,
+  TokenMapBlock,
+  TokenMapKind,
+} from './types.js';
+
 let homeRows: HomeSessionRow[] | undefined;
 let homePageReady = false;
 let homeRowsStale = false;
 let homeRowsPending = 0;
 let sessionRevision: string | undefined;
 let sessionMetadataComplete = false;
-interface BackendProfile {
-  // 基线估算值：只含一句「hi」的请求也要付这么多，和请求内容无关；null = 未实测。
-  hidden: number | null;
-  // 本地计数 → 该后端口径的系数，消息与工具定义分别标定。
-  messages: number;
-  tools: number;
-}
-interface TokenEstimate {
-  // 真实后端模型（来自响应），token 估算强依赖它。
-  backend: string | null;
-  // 新服务返回 { hidden, messages, tools }；旧服务返回一个数（所有块同乘），重启服务后才会变。
-  scale: BackendProfile | number;
-  units: Record<string, number>;
-  imageUnits?: Record<string, number>;
-  unknownImages?: string[];
-  unknownReasoning?: string[];
-  estimated: number;
-  // 补显示的思考的本地估算 token（按消息下标）：它们没随请求发出，不在 units 里。
-  backfilled?: Record<number, number>;
-}
-interface Detail extends Summary {
-  messageOrigins?: Record<number, { role: string; customType?: string }>;
-  requestBodyBytes?: number;
-  requestProtocol?: 'responses' | 'anthropic' | 'google-interactions';
-  status: number;
-  branchId: string | null;
-  error: string | null;
-  request: { model?: string; messages: Record<string, unknown>[]; tools?: unknown };
-  forwardedRequest: unknown;
-  // 流式读取时，逐字节相同的转发体不再下发；这里用它把 request 直接当作转发体。
-  forwardedSame?: boolean;
-  response: { complete: boolean; messages: Record<string, unknown>[]; raw: string; usage: unknown };
-  inferredUserTokens?: { index: number; tokens: number };
-  tokens?: TokenEstimate;
-  // pi 侧有、这次请求没带的思考：按请求里的消息下标给出，来源见 piThinkingSource。
-  piThinking?: Record<string, string>;
-  piThinkingSource?: 'pi-request' | 'pi-history';
-  piMessages?: { captured: number; sent: number };
-  // 扩展在 bili 改写前送来、并被这条记录认领的 pi 原始请求。
-  piRequest?: string | null;
-}
-function el(id: string): HTMLElement {
-  const element = document.getElementById(id);
-  if (!element) throw new Error(`Missing element: ${id}`);
-  return element;
-}
 const sessionId = new URLSearchParams(location.search).get('session');
 const sourceId = new URLSearchParams(location.search).get('source');
-interface PiSource {
-  id: string;
-  sessionId: string;
-  path?: string;
-  cwd?: string | null;
-  status?: string;
-  hidden?: boolean;
-  hiddenBaselineEstablished?: boolean;
-  conflict?: boolean;
-  requestOnly?: number | boolean;
-  temporaryWorkspace?: number;
-  // 当前 generation 的文件偏移：追加条目时会变，用它判断历史有没有更新。
-  activeGeneration?: string | number | null;
-  activeOffset?: number | null;
-  // 由服务端从导入的 pi 条目汇总；历史会话没有 Loom 请求记录也能显示标题与用量。
-  sessionName?: string | null;
-  firstUser?: string | null;
-  lastModel?: string | null;
-  updatedAt?: string | null;
-  inputTokens?: number | null;
-  outputTokens?: number | null;
-  cacheReadTokens?: number | null;
-  cacheWriteTokens?: number | null;
-  cachePairedInputTokens?: number | null;
-  cachePairedReadTokens?: number | null;
-  totalTokens?: number | null;
-  replies?: number | null;
-  parentPath?: string | null;
-  parentAvailable?: number | boolean | null;
-  inheritedTokens?: number | null;
-  inheritedReplies?: number | null;
-  inheritedTokenReplies?: number | null;
-  tokenReplies?: number | null;
-  sessionCosts?: { amount: number; covered: number; count: number };
-  cloneCosts?: {
-    inherited: { amount: number; covered: number; count: number };
-    current: { amount: number; covered: number; count: number };
-  };
-}
-interface PiDetail {
-  inferredUserTokens?: Record<string, number>;
-  tools?: unknown[];
-  leaves?: string[];
-  selectedLeaf?: string;
-  projection?: {
-    messages?: unknown[];
-    diagnostics?: unknown[];
-    path?: unknown[];
-    projectedEntries?: unknown[];
-  };
-  // 历史没有 Loom 请求记录可算 token，服务端按与请求相同的方式对投影消息做本地估算。
-  tokens?: {
-    units?: Record<string, number>;
-    imageUnits?: Record<string, number>;
-    unknownImages?: string[];
-    unknownReasoning?: string[];
-    scale?: unknown;
-    estimated?: number;
-  };
-}
-function expandPiDetail(result: PiDetail & { compact?: boolean }): PiDetail {
-  if (!result.compact || !result.projection) return result;
-  const projection = result.projection;
-  const path = (projection.path ?? []).map((value) => {
-    const entry = object(value);
-    if (!entry) throw new Error('Invalid historical entry');
-    return { ...entry, data: entry.data ?? entry.raw };
-  });
-  const projectedEntries = (projection.projectedEntries ?? []).map((value) => {
-    const item = object(value);
-    const index = item?.sourceIndex;
-    if (!item || typeof index !== 'number' || !path[index] || !Array.isArray(item.messages))
-      throw new Error('Invalid historical projection');
-    const sourceEntry = path[index];
-    const data = object(sourceEntry.data);
-    const messages = item.messages.map((message: unknown) => {
-      if (message !== null) return message;
-      if (!data?.message) throw new Error('Invalid historical message');
-      return data.message;
-    });
-    return { sourceEntry, messages };
-  });
-  projection.path = path;
-  projection.projectedEntries = projectedEntries;
-  projection.messages = projectedEntries.flatMap((entry) => entry.messages);
-  return result;
-}
-interface PiCurrentSnapshot {
-  messageOrigins?: Record<number, { role: string; customType?: string }>;
-  capturedAt: string;
-  source?: 'session-file' | 'runtime';
-  sourcePath?: string;
-  recordedAt?: string;
-  partial?: boolean;
-  branchId: string | null;
-  contextFormat?: 'request';
-  systemPrompt: string;
-  messages: unknown[];
-  tools: unknown[];
-  model: { provider: string | null; id: string | null; api: string | null } | null;
-  thinkingLevel: string | null;
-  busy?: boolean;
-  sessionName?: string;
-  omitted?: { images: number; bytes: number };
-}
-interface PiCurrentView {
-  state: 'offline' | 'waiting' | 'conflict' | 'unsupported' | 'ready' | 'error';
-  instances: { instanceId: string; branchId: string | null }[];
-  instanceId?: string;
-  snapshotId?: string;
-  snapshot?: PiCurrentSnapshot;
-  tokens?: TokenEstimate;
-  error?: string;
-  unchanged?: boolean;
-}
-interface PiSyncStatus {
-  phase?: string;
-  completed?: number;
-  failed?: number;
-  error?: string | null;
-  failures?: {
-    root: string;
-    path?: string;
-    error?: string;
-    status?: 'failed' | 'pending' | 'retrying';
-    failedAt?: string;
-    lastAttemptAt?: string;
-  }[];
-}
 let piSources: PiSource[] = [];
 let piSourcesAvailable = false;
 let piListKey = '';
@@ -249,57 +127,6 @@ if (sessionId !== null) {
 let sessionTitleHint: string | null = null;
 let inferredSessionTitle: string | undefined;
 let inferredTitleIsGoal = false;
-function titleUnmarkedText(value: string): string {
-  return value
-    .slice(0, 2000)
-    .replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '')
-    .trim();
-}
-// 记录中的 user 也可能是代理生成的摘要或续跑提示，只用于标题时跳过这些包装。
-function titleUserText(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  const text = titleUnmarkedText(value);
-  if (
-    /^(?:This is an efficiency nudge|⚠️ Context limit reached|\[ACP |The conversation history before this point was compacted into|\[Compressed conversation section\]|\[PI GOAL ACTIVE\b|\[STEWARD (?:ACTIVE|WRAPPING UP)\b|<pi_goal_|<pi_subagents_notice\b|(?:# Conversation|<conversation>)\s*\[User\]:|Attached image\(s\) from tool result:)/u.test(
-      text,
-    )
-  )
-    return '';
-  return text.replace(/\s+/gu, ' ');
-}
-function contextTitleCandidates(messages: unknown): { questions: string[]; goals: string[] } {
-  const questions: string[] = [];
-  const goals: string[] = [];
-  if (!Array.isArray(messages)) return { questions, goals };
-  for (const value of messages) {
-    const message = object(value);
-    if (message?.role !== 'user') continue;
-    const content = message.content;
-    const raw = Array.isArray(content)
-      ? content
-          .filter((part) => ['text', 'input_text'].includes(String(object(part)?.type)))
-          .map((part) => String(object(part)?.text ?? '').slice(0, 2000))
-          .join(' ')
-      : content;
-    const text = titleUserText(raw);
-    if (text) questions.push(text);
-    else if (typeof raw === 'string') {
-      const unmarked = titleUnmarkedText(raw);
-      // 插件注入的状态块不是用户输入，但它可能带着用户下达的目标，标题只取目标。
-      const steward = /^\[STEWARD\b/u.test(unmarked)
-        ? unmarked.match(/<objective>\s*([\s\S]*?)\s*<\/objective>/u)?.[1]
-        : undefined;
-      if (steward) {
-        const objective = titleUserText(steward);
-        if (objective) goals.push(objective);
-      }
-      if (!/^\[PI GOAL ACTIVE\b/u.test(unmarked)) continue;
-      const objective = unmarked.match(/<untrusted_objective>\s*([^\r\n<]+)/u)?.[1];
-      if (objective) goals.push(titleUserText(objective.replace(/^在\s+(?:\/|~\/)\S+\s+/u, '')));
-    }
-  }
-  return { questions, goals };
-}
 // pi 的会话标题规则：重命名后的名字，否则实际用户提问；两者都没有才退回会话 ID。
 function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
   const named = items.find((item) => item.sessionName)?.sessionName ?? source?.sessionName;
@@ -342,65 +169,6 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
   const short =
     Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
   return agent ? `[子 agent · ${agent}] ${short}` : short;
-}
-function recentModel(items: Summary[], source?: PiSource): string | undefined {
-  const valid = (value: unknown): value is string =>
-    typeof value === 'string' && value.trim().length > 0;
-  const response = items.find((item) => valid(item.responseModel))?.responseModel;
-  if (valid(response)) return response;
-  const requested = items.find((item) => valid(item.model))?.model;
-  if (valid(requested)) return requested;
-  return valid(source?.lastModel) ? source.lastModel : undefined;
-}
-// 截短深层工作目录，优先保留末尾两段便于辨认项目，完整路径放在悬停提示中。
-function compactWorkspacePath(cwd: string): string {
-  if (cwd.length <= 32) return cwd;
-  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
-  const parts = cwd.split(/[\\/]+/).filter(Boolean);
-  if (parts.length <= 2) return cwd;
-  return `…${sep}${parts.slice(-2).join(sep)}`;
-}
-type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
-function setMetaText(text: string): void {
-  const meta = el('meta');
-  meta.replaceChildren();
-  meta.textContent = text;
-}
-function setMetaPills(items: Array<{ text: string; tone?: MetaTone }>): void {
-  const meta = el('meta');
-  meta.textContent = '';
-  const nodes: HTMLElement[] = [];
-  for (const item of items) {
-    if (!item.text) continue;
-    nodes.push(
-      node('span', item.text, item.tone ? `meta-pill meta-pill-${item.tone}` : 'meta-pill'),
-    );
-  }
-  meta.replaceChildren(...nodes);
-}
-function showToast(message: string): void {
-  const region = document.getElementById('toast-region');
-  if (!region) return;
-  const toast = node('div', message, 'toast');
-  // 用动画结束事件自动清理，不占用全局定时器，且在动画结束后保持 DOM 干净。
-  toast.addEventListener('animationend', () => {
-    if (region.children[0] === toast) region.replaceChildren();
-  });
-  region.replaceChildren(toast);
-}
-function scheduleUiReset(callback: () => void, ms: number): void {
-  // 仅在真实浏览器存在 window.setTimeout 时延时复原，不干扰测试沙箱里的轮询定时器。
-  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-    window.setTimeout(callback, ms);
-  }
-}
-function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText)
-    return Promise.resolve(false);
-  return navigator.clipboard.writeText(text).then(
-    () => true,
-    () => false,
-  );
 }
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
@@ -465,11 +233,6 @@ function cancelPiCurrent() {
 }
 let sequence = 0;
 let detailAbort: AbortController | undefined;
-function piCaptureLabel(kind: Summary['piCapture']): string {
-  if (kind === 'memory') return '内存会话';
-  if (kind === 'standalone') return 'Pi 独立调用';
-  return '';
-}
 
 function markPiCapture(element: HTMLElement, kind: Summary['piCapture']) {
   const label = piCaptureLabel(kind);
@@ -507,8 +270,6 @@ function cancelDetailRequest() {
 let listKey = '';
 const sessionsPerPage = 20;
 let sessionPage = 0;
-type HomeView = 'active' | 'trash';
-const noWorkspaceFilter = '__none__';
 let homeView: HomeView = 'active';
 let homeRenderedView: HomeView = 'active';
 let sessionWorkspace = '';
@@ -521,7 +282,6 @@ let homeSelectablePiTotal: number | null = null;
 let homeSelectableLoomTotal: number | null = null;
 let homeHiddenSources: PiSource[] = [];
 let listSequence = 0;
-type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
 const sessionSortColumns: { key: SessionSort; id: string }[] = [
   { key: 'requests', id: 'sort-requests' },
   { key: 'tokens', id: 'sort-tokens' },
@@ -572,9 +332,6 @@ function activeChartModelFilter(): { model: string; provider: string; label: str
   }
   if (!selectedChartModel) return null;
   return { model: selectedChartModel, provider: '', label: selectedChartModel };
-}
-function formatSessionModelLabel(model: string, provider: string): string {
-  return provider ? `${model} · ${providerDisplayName(provider)}` : model;
 }
 let activeModelChartPanel: HTMLElement | null = null;
 let activeModelChartLegend: HTMLElement | null = null;
@@ -629,9 +386,6 @@ function syncHomeModelFilter() {
   renderSessionModelFilterChip();
   syncHomeSelectionControls();
   if (sessionId === null) void refresh();
-}
-function workspaceFilterLabel(cwd: string): string {
-  return cwd === noWorkspaceFilter ? '未记录路径' : cwd;
 }
 function renderWorkspaceOptions() {
   const totalCount = homeWorkspaces.reduce((sum, item) => sum + item.count, 0);
@@ -693,13 +447,6 @@ homeViewActiveButton.addEventListener('click', () => {
 homeViewTrashButton.addEventListener('click', () => {
   setHomeView('trash');
 });
-interface HomeSelectionEntry {
-  key: string;
-  sessionId: string;
-  sourceId: string | null;
-  hasPiHistory: boolean;
-}
-type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 const selectedHomeSessions = new Map<string, HomeSelectionEntry>();
 const pendingHomeDeletes = new Map<string, { trashKind: 'loom' | 'pi'; expiresAt: string }>();
 const pendingDeleteAllOps: Array<{
@@ -718,19 +465,6 @@ let homeSelectableEntries: HomeSelectionEntry[] = [];
 let homeRowCheckboxes = new Map<string, HTMLInputElement>();
 let homeRowElements = new Map<string, HTMLTableRowElement>();
 let homeSessionActionPending = false;
-const trashRetentionDays = 7;
-function formatTrashBadge(data: HomeSessionRow): string {
-  const expiresMs = data.expiresAt ? Date.parse(data.expiresAt) : Number.NaN;
-  const daysLeft = Number.isFinite(expiresMs)
-    ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 86_400_000))
-    : trashRetentionDays;
-  const expiryText = daysLeft > 0 ? `剩余 ${daysLeft} 天` : '即将清理';
-  const action = data.trashKind === 'pi' ? '双击从 Pi 恢复' : '双击恢复';
-  return ` · ${expiryText}（${action}）`;
-}
-function allFilterKey(query: string, workspace: string, model = '', provider = ''): string {
-  return JSON.stringify([query, workspace, model, provider]);
-}
 function pendingKindsFor(
   ops: ReadonlyArray<{ filterKey: string; kind: HomeSessionDeleteKind }>,
   filterKey: string,
@@ -951,176 +685,7 @@ selectAllSessions.addEventListener('change', () => {
   }
   syncHomeSelectionControls();
 });
-interface ConfirmDialogOption {
-  id: string;
-  label: string;
-  count?: number | null;
-  checked: boolean;
-}
-interface ConfirmDialogStep {
-  title: string;
-  message: string;
-  details?: string[];
-  optionsTitle?: string;
-  options?: ConfirmDialogOption[];
-  onOptionToggle?: (id: string, checked: boolean) => void;
-  confirmLabel?: string;
-  cancelLabel?: string;
-  confirmDisabled?: boolean;
-  tone?: 'primary' | 'danger';
-}
-type ConfirmDialogStepInput = ConfirmDialogStep | (() => ConfirmDialogStep);
-const confirmModal = el('confirm-modal');
-const confirmModalTitle = el('confirm-modal-title');
-const confirmModalStep = el('confirm-modal-step');
-const confirmModalMessage = el('confirm-modal-message');
-const confirmModalOptions = el('confirm-modal-options');
-const confirmModalDetails = el('confirm-modal-details');
-const confirmModalCancel = el('confirm-modal-cancel') as HTMLButtonElement;
-const confirmModalOk = el('confirm-modal-ok') as HTMLButtonElement;
-confirmModal.hidden = true;
-confirmModalOptions.hidden = true;
-let activeConfirmDialog: {
-  steps: ConfirmDialogStepInput[];
-  index: number;
-  resolve: (accepted: boolean) => void;
-  previousFocus: HTMLElement | null;
-} | null = null;
-function resolveConfirmStep(stepInput: ConfirmDialogStepInput): ConfirmDialogStep {
-  return typeof stepInput === 'function' ? stepInput() : stepInput;
-}
-function renderActiveConfirmStep(preserveOptions = false) {
-  if (!activeConfirmDialog) return;
-  const { steps, index } = activeConfirmDialog;
-  const stepInput = steps[index];
-  if (!stepInput) return;
-  const step = resolveConfirmStep(stepInput);
-  const total = steps.length;
-  const isFinal = index === total - 1;
-  confirmModalTitle.textContent = step.title;
-  if (total > 1) {
-    confirmModalStep.hidden = false;
-    confirmModalStep.textContent = `第 ${index + 1} / ${total} 步`;
-    if (isFinal) addClass(confirmModalStep, 'is-final');
-    else removeClass(confirmModalStep, 'is-final');
-  } else {
-    confirmModalStep.hidden = true;
-    confirmModalStep.textContent = '';
-    removeClass(confirmModalStep, 'is-final');
-  }
-  confirmModalMessage.textContent = step.message;
-  if (!preserveOptions) {
-    const options = step.options ?? [];
-    if (options.length) {
-      confirmModalOptions.hidden = false;
-      const children: HTMLElement[] = [];
-      if (step.optionsTitle) {
-        children.push(node('p', step.optionsTitle, 'modal-options-title'));
-      }
-      for (const option of options) {
-        const label = node('label', undefined, 'modal-option');
-        const main = node('span', undefined, 'modal-option-main');
-        const checkbox = node('input');
-        checkbox.type = 'checkbox';
-        checkbox.checked = option.checked;
-        checkbox.value = option.id;
-        checkbox.dataset.optionId = option.id;
-        checkbox.addEventListener('change', () => {
-          step.onOptionToggle?.(option.id, checkbox.checked);
-          renderActiveConfirmStep(true);
-        });
-        main.append(checkbox, node('span', option.label));
-        label.append(main);
-        if (typeof option.count === 'number') {
-          label.append(
-            node('span', `${option.count.toLocaleString('en-US')} 条`, 'modal-option-count'),
-          );
-        }
-        children.push(label);
-      }
-      confirmModalOptions.replaceChildren(...children);
-    } else {
-      confirmModalOptions.hidden = true;
-      confirmModalOptions.replaceChildren();
-    }
-  }
-  const details = step.details?.filter(Boolean) ?? [];
-  if (details.length) {
-    confirmModalDetails.hidden = false;
-    confirmModalDetails.replaceChildren(...details.map((text) => node('li', text)));
-    if (step.tone === 'danger') addClass(confirmModalDetails, 'is-danger');
-    else removeClass(confirmModalDetails, 'is-danger');
-  } else {
-    confirmModalDetails.hidden = true;
-    confirmModalDetails.replaceChildren();
-    removeClass(confirmModalDetails, 'is-danger');
-  }
-  confirmModalCancel.textContent = step.cancelLabel ?? '取消';
-  confirmModalOk.textContent = step.confirmLabel ?? (isFinal ? '确定' : '继续');
-  confirmModalOk.disabled = Boolean(step.confirmDisabled);
-  removeClass(confirmModalOk, 'is-primary');
-  removeClass(confirmModalOk, 'is-danger');
-  addClass(confirmModalOk, step.tone === 'danger' ? 'is-danger' : 'is-primary');
-  if (!preserveOptions) {
-    const focusTarget =
-      step.tone === 'danger' || confirmModalOk.disabled ? confirmModalCancel : confirmModalOk;
-    if (typeof focusTarget.focus === 'function') focusTarget.focus();
-  }
-}
-function closeConfirmDialog(accepted: boolean) {
-  const current = activeConfirmDialog;
-  if (!current) return;
-  activeConfirmDialog = null;
-  confirmModal.hidden = true;
-  confirmModalOptions.hidden = true;
-  confirmModalOptions.replaceChildren();
-  confirmModalOk.disabled = false;
-  if (typeof document.removeEventListener === 'function') {
-    document.removeEventListener('keydown', onConfirmModalKeydown);
-  }
-  if (current.previousFocus && typeof current.previousFocus.focus === 'function') {
-    current.previousFocus.focus();
-  }
-  current.resolve(accepted);
-}
-function onConfirmModalKeydown(event: KeyboardEvent) {
-  if (!activeConfirmDialog) return;
-  if (event.key === 'Escape') {
-    event.preventDefault();
-    closeConfirmDialog(false);
-  }
-}
-confirmModalCancel.addEventListener('click', () => {
-  closeConfirmDialog(false);
-});
-confirmModalOk.addEventListener('click', () => {
-  if (!activeConfirmDialog || confirmModalOk.disabled) return;
-  if (activeConfirmDialog.index + 1 < activeConfirmDialog.steps.length) {
-    activeConfirmDialog.index++;
-    renderActiveConfirmStep();
-    return;
-  }
-  closeConfirmDialog(true);
-});
-confirmModal.addEventListener('click', (event) => {
-  if (event.target === confirmModal) closeConfirmDialog(false);
-});
-function confirmDialog(input: ConfirmDialogStepInput | ConfirmDialogStepInput[]): Promise<boolean> {
-  const steps = Array.isArray(input) ? input : [input];
-  if (!steps.length || activeConfirmDialog) return Promise.resolve(false);
-  const active =
-    typeof document !== 'undefined' && 'activeElement' in document
-      ? (document.activeElement as HTMLElement | null)
-      : null;
-  return new Promise<boolean>((resolve) => {
-    activeConfirmDialog = { steps, index: 0, resolve, previousFocus: active };
-    confirmModal.hidden = false;
-    if (typeof document.addEventListener === 'function') {
-      document.addEventListener('keydown', onConfirmModalKeydown);
-    }
-    renderActiveConfirmStep();
-  });
-}
+initConfirmModal();
 
 async function deleteSelectedHomeSessions() {
   if (homeSessionActionPending) return;
@@ -1551,64 +1116,7 @@ for (const { key, id } of sessionSortColumns)
   el(id).addEventListener('click', () => changeSessionSort(key));
 renderSessionSort();
 
-class ApiResponseError extends Error {
-  constructor(status: number) {
-    super(`读取失败（${status}）`);
-    this.status = status;
-  }
-  readonly status: number;
-}
-function readDeadline(signal?: AbortSignal | null): AbortSignal {
-  const deadline = AbortSignal.timeout(15_000);
-  return signal ? AbortSignal.any([signal, deadline]) : deadline;
-}
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const method = options?.method?.toUpperCase() ?? 'GET';
-  const signal = method === 'GET' ? readDeadline(options?.signal) : undefined;
-  try {
-    const response = await fetch(path, signal ? { ...options, signal } : options);
-    if (!response.ok) throw new ApiResponseError(response.status);
-    return (response.status === 204 ? null : await response.json()) as T;
-  } catch (error) {
-    // 浏览器读取响应正文时可能把超时表现为 AbortError，使用请求信号的原始原因。
-    throw signal?.aborted ? signal.reason : error;
-  }
-}
-function isTimeout(error: unknown): boolean {
-  return (error as { name?: string } | null)?.name === 'TimeoutError';
-}
-// 切换选择后旧请求的结果不能再覆写新选择；调用方 abort 后要能认出这次失败不是真错误。
-function isAbort(error: unknown): boolean {
-  return (error as { name?: string } | null)?.name === 'AbortError';
-}
-function newAbortController(): AbortController | undefined {
-  return typeof AbortController === 'function' ? new AbortController() : undefined;
-}
-function node<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  text?: string,
-  className?: string,
-): HTMLElementTagNameMap[K] {
-  const result = document.createElement(tag);
-  if (text !== undefined) result.textContent = text;
-  if (className) result.className = className;
-  return result;
-}
-interface ContentViewState {
-  open: boolean;
-  raw?: boolean;
-  wrapped?: boolean;
-}
-interface ContentViewControl {
-  key: string;
-  read(): Partial<ContentViewState>;
-  restore(state: ContentViewState): void;
-}
 const contentViewControls = new WeakMap<HTMLElement, ContentViewControl>();
-interface ContentViews {
-  states: Map<string, ContentViewState>;
-  restored: WeakSet<HTMLElement>;
-}
 let restoringContentViews: ContentViews | undefined;
 // Message positions and block paths stay stable when a reply or backfilled thinking is added.
 // Include the parent folds, so a tool definition and a message never share view state.
@@ -1701,7 +1209,6 @@ function dump(title: string, value: unknown, lazy = true) {
   return box;
 }
 const jsonHighlightLimit = 200_000;
-type JsonWrapState = { wrapped: boolean };
 // 只对对象／数组启用；超过上限直接按纯文本显示，避免一次展开卡住页面。
 function jsonText(text: string, pretty = false): string | undefined {
   const trimmed = text.trim();
@@ -1714,31 +1221,6 @@ function jsonText(text: string, pretty = false): string | undefined {
   } catch {
     return undefined;
   }
-}
-function createCopyButton(getText: () => string, label = '复制内容'): HTMLButtonElement {
-  const button = node('button', undefined, 'copy-btn') as HTMLButtonElement;
-  button.type = 'button';
-  button.setAttribute('aria-label', label);
-  button.title = label;
-  let copyEpoch = 0;
-  button.addEventListener('click', (event) => {
-    event?.stopPropagation?.();
-    void copyTextToClipboard(getText()).then((ok) => {
-      if (!ok) return;
-      const epoch = ++copyEpoch;
-      button.dataset.copied = 'true';
-      button.title = '已复制';
-      showToast('已复制到剪贴板');
-      scheduleUiReset(() => {
-        if (copyEpoch === epoch) {
-          delete button.dataset.copied;
-          button.title = label;
-        }
-      }, 1600);
-    });
-  });
-  button.addEventListener('dblclick', (event) => event?.stopPropagation?.());
-  return button;
 }
 function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTMLElement {
   const wrap = node('div', undefined, 'json-view-wrap');
@@ -1799,11 +1281,6 @@ function jsonOrPre(text: string, pretty = false, state?: JsonWrapState): HTMLEle
   const json = jsonText(text, pretty);
   return json === undefined ? node('pre', text) : jsonView(json, state);
 }
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
 // 长列表分批插入：每帧只做几毫秒，输入和点击不会排在一整次同步渲染后面。新一轮渲染开始后
 // 旧批次立刻作废，避免旧内容补进已经换过的页面。
 const appendChunk = 8;
@@ -1842,80 +1319,6 @@ function appendBatched(target: HTMLElement, items: HTMLElement[], generation: nu
   };
   step();
 }
-function textOf(value: unknown): string {
-  return typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value));
-}
-// 标题预览只读开头一段：正文可能上百万字符，整段 split/压平会让渲染本身变成瓶颈。
-const previewHeadLimit = 4096;
-function previewOf(text: string): string {
-  if (!text.length) return '';
-  const head = text.length > previewHeadLimit ? text.slice(0, previewHeadLimit) : text;
-  // 缩略内容只取第一行：整段文本（尤其工具结果）会撑满标题行，折叠状态下反而更难扫。
-  const firstLine = (head.split('\n').find((line) => line.trim()) ?? '').trim();
-  // JSON 的第一行通常只有一个「{」，没有信息量；这时退回压平后的开头一段。
-  const clipped = (firstLine.length >= 20 ? firstLine : head.replace(/\s+/g, ' ').trim()).replace(
-    /\s+/g,
-    ' ',
-  );
-  const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
-  if (clipped) return `${snippet} · ${text.length} 字符`;
-  return text.length ? `空白字符 · ${text.length} 字符` : '';
-}
-// 分组标题里的字符数只要数量级：递归累加字符串长度，不必对每条消息做一遍 JSON 序列化。
-// 图片按 token 计数（图片块自己显示 token），base64 本体不计入字符，否则一轮的字符数会被图片撑到几万。
-const imagePartTypes = ['image', 'image_url', 'input_image'];
-function isImagePart(data: Record<string, unknown> | undefined): boolean {
-  return data !== undefined && imagePartTypes.includes(String(data.type));
-}
-function messageChars(value: unknown): number {
-  if (typeof value === 'string') return value.length;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
-  if (Array.isArray(value))
-    return value.reduce<number>((total, item) => total + messageChars(item), 0);
-  const data = object(value);
-  if (isImagePart(data)) return 0;
-  return data
-    ? Object.values(data).reduce<number>((total, item) => total + messageChars(item), 0)
-    : 0;
-}
-// 图片按张数单独说明：字符数里不含图片，只有 token 计数看不出到底带了几张。
-function messageImages(value: unknown): number {
-  if (Array.isArray(value))
-    return value.reduce<number>((total, item) => total + messageImages(item), 0);
-  const data = object(value);
-  if (!data) return 0;
-  const self = isImagePart(data) ? 1 : 0;
-  return Object.values(data).reduce<number>((total, item) => total + messageImages(item), self);
-}
-interface CacheStats {
-  input: number | undefined;
-  output: number | undefined;
-  cached: number | undefined;
-  // Percentage 0–100 when the upstream reported both input and cache tokens.
-  rate: number | undefined;
-}
-function tokenCount(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-function cacheStats(usage: unknown): CacheStats {
-  const data = object(usage);
-  const input = tokenCount(data?.prompt_tokens);
-  const output = tokenCount(data?.completion_tokens);
-  // Upstreams disagree on where cache hits are reported; take the first field that carries a count.
-  const cached = [
-    object(data?.prompt_tokens_details)?.cached_tokens,
-    data?.prompt_cache_hit_tokens,
-    data?.cached_read_tokens,
-    data?.cached_tokens,
-  ]
-    .map(tokenCount)
-    .find((value) => value !== undefined);
-  const rate =
-    input !== undefined && input > 0 && cached !== undefined && cached <= input
-      ? (cached / input) * 100
-      : undefined;
-  return { input, output, cached, rate };
-}
 // 分块 token 由服务端用本地分词器估算，再按真实后端的标定换算；只有 usage 里的总量是实测值。
 let tokenUnits: Record<string, number> = {};
 let tokenImageUnits: Record<string, number> = {};
@@ -1929,44 +1332,6 @@ let tokenReady = false;
 // 这样流式过程中占比不会整片消失，请求完成后刷新又换成实测口径。
 let tokenBase: number | undefined;
 let tokenBaseMeasured = false;
-function formatTokens(value: number): string {
-  if (value >= 3_000_000_000) return `${(value / 1_000_000_000).toFixed(3)}B`;
-  if (value >= 3_000_000) return `${(value / 1_000_000).toFixed(3)}M`;
-  return value.toLocaleString('en-US');
-}
-function formatAxisNumber(scaled: number): string {
-  const fixed =
-    scaled >= 100 ? scaled.toFixed(0) : scaled >= 10 ? scaled.toFixed(1) : scaled.toFixed(2);
-  return fixed.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
-}
-function formatAxisTokens(value: number, axisMax: number): string {
-  const rounded = Math.round(value);
-  if (rounded === 0) return '0';
-  const scale = Math.max(axisMax, rounded);
-  if (scale >= 1_000_000_000_000) return `${formatAxisNumber(value / 1_000_000_000_000)}T`;
-  if (scale >= 1_000_000_000) return `${formatAxisNumber(value / 1_000_000_000)}B`;
-  if (scale >= 1_000_000) return `${formatAxisNumber(value / 1_000_000)}M`;
-  if (scale >= 10_000) return `${formatAxisNumber(value / 1_000)}K`;
-  return rounded.toLocaleString('en-US');
-}
-function formatBytes(value: number | undefined): string {
-  if (value === undefined) return '未知';
-  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
-  if (value >= 1024) return `${(value / 1024).toFixed(2)} KiB`;
-  return `${value} B`;
-}
-function formatTokenChange(value: number): string {
-  return `${value < 0 ? '-' : '+'}${formatTokens(Math.abs(value))}`;
-}
-function tokenOrUnknown(value: number | undefined): string {
-  return value === undefined ? '未知' : formatTokens(value);
-}
-function tokenLabel(tokens: number): string {
-  return `≈${formatTokens(tokens)} token`;
-}
-function blockTokenLabel(tokens: number | undefined): string {
-  return tokens === undefined ? '' : `${formatTokens(tokens)} token`;
-}
 function blockShare(tokens: number | undefined, override?: string): HTMLElement {
   const ratio =
     tokens !== undefined && tokenBase !== undefined && tokenBase > 0
@@ -1999,31 +1364,6 @@ function contextRemainder(
     'p',
     `未归入内容块 ≈${formatTokens(missing)} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
     'context-remainder',
-  );
-}
-// 口径可以是对象（按后端标定）也可以是一个数（旧服务）；坏值一律退回 1，绝不把 NaN 印到页面上。
-function profileOf(scale: unknown): BackendProfile {
-  const factor = (value: unknown) =>
-    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1;
-  if (typeof scale === 'number')
-    return { hidden: null, messages: factor(scale), tools: factor(scale) };
-  const raw = (scale ?? {}) as Record<string, unknown>;
-  const hidden = raw.hidden;
-  return {
-    hidden: typeof hidden === 'number' && Number.isFinite(hidden) && hidden >= 0 ? hidden : null,
-    messages: factor(raw.messages),
-    tools: factor(raw.tools),
-  };
-}
-
-function estimatedContextTokens(estimate: TokenEstimate): number {
-  const profile = profileOf(estimate.scale);
-  const tools = estimate.units.tools ?? 0;
-  const images = Object.values(estimate.imageUnits ?? {}).reduce((sum, count) => sum + count, 0);
-  return (
-    Math.round(tools * profile.tools) +
-    Math.round((estimate.estimated - tools - images) * profile.messages) +
-    images
   );
 }
 
@@ -2240,73 +1580,7 @@ function skillsContent(text: string, path?: string): HTMLElement | null {
   if (offset < text.length) list.append(node('pre', text.slice(offset)));
   return list;
 }
-function addClass(element: HTMLElement, name: string) {
-  const names = element.className ? element.className.split(' ') : [];
-  if (!names.includes(name)) element.className = [...names, name].join(' ');
-}
-function removeClass(element: HTMLElement, name: string) {
-  if (!element.className) return;
-  element.className = element.className
-    .split(' ')
-    .filter((item) => item && item !== name)
-    .join(' ');
-}
-function findElement(
-  root: HTMLElement,
-  predicate: (item: HTMLElement) => boolean,
-): HTMLElement | undefined {
-  if (predicate(root)) return root;
-  for (const child of Array.from(root.children)) {
-    const found = findElement(child as HTMLElement, predicate);
-    if (found) return found;
-  }
-  return undefined;
-}
-function collectElements(
-  root: HTMLElement,
-  predicate: (item: HTMLElement) => boolean,
-  out: HTMLElement[] = [],
-): HTMLElement[] {
-  if (predicate(root)) out.push(root);
-  for (const child of Array.from(root.children)) {
-    collectElements(child as HTMLElement, predicate, out);
-  }
-  return out;
-}
 const blockPopulate = new WeakMap<HTMLElement, () => void>();
-
-type RequestTextChange = {
-  path: string;
-  kind: 'edit' | 'append';
-  before?: string;
-  after?: string;
-  prefix?: string;
-  suffix?: string;
-  range?: { start: number; end: number };
-};
-type RequestComparison =
-  | {
-      status: 'compared';
-      previousId?: string;
-      previousCreatedAt: string;
-      changes: RequestTextChange[];
-      contextChanges?: RequestTextChange[];
-    }
-  | { status: 'no-previous' | 'not-captured' | 'previous-not-captured' };
-
-type ContextDiffIndex = {
-  status: RequestComparison['status'] | 'loading';
-  toolsHasEdit: boolean;
-  toolsWholeChanges: RequestTextChange[];
-  toolEdits: Map<number, RequestTextChange[]>;
-  appendedMessages: Set<number>;
-  messageAppends: Set<number>;
-  editedMessages: Set<number>;
-  messageEdits: Map<number, RequestTextChange[]>;
-  deletedMessages: { index: number; change: RequestTextChange }[];
-  pathChanges: Map<string, RequestTextChange[]>;
-  allChanges: RequestTextChange[];
-};
 
 function buildContextDiff(result?: RequestComparison): ContextDiffIndex {
   const index: ContextDiffIndex = {
@@ -2364,12 +1638,6 @@ function buildContextDiff(result?: RequestComparison): ContextDiffIndex {
   index.deletedMessages.sort((a, b) => a.index - b.index);
   return index;
 }
-
-type BlockDiffInfo = {
-  textChanges: RequestTextChange[];
-  extraChanges: RequestTextChange[];
-  addedWhole?: boolean;
-};
 
 function matchingPathChanges(
   diff: ContextDiffIndex | undefined,
@@ -2830,10 +2098,6 @@ function block(
 }
 // Fields that carry context: every other request field is reported outside the context sequence.
 const contextFields = new Set(['messages', 'tools']);
-function chipValue(value: unknown): { text: string; full: string } {
-  const full = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value));
-  return { text: full.length > 24 ? `${full.slice(0, 24)}…` : full, full };
-}
 // Request fields that never reach the model as context: one compact line above the context.
 function requestMeta(request: object) {
   const chips: HTMLElement[] = [];
@@ -3244,32 +2508,6 @@ function piOriginalRequestBlock(key: string) {
   box.append(body);
   return box;
 }
-function callDescription(value: unknown): string {
-  const call = object(value);
-  const fn = object(call?.function);
-  return `${fn?.name ?? call?.name ?? '未知工具'}`;
-}
-// 工具调用的参数可能是 JSON 字符串（OpenAI），也可能已经是对象（pi／Anthropic）。
-function callArguments(value: unknown): unknown {
-  const call = object(value);
-  const fn = object(call?.function) ?? call;
-  const raw = fn?.arguments ?? fn?.input;
-  if (typeof raw !== 'string') return raw;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
-  }
-}
-// 标题只展示真正要做的事：bash 显示命令本身，其他工具显示参数对象。
-function callPreview(value: unknown): string {
-  const args = callArguments(value);
-  const data = object(args);
-  const command = data?.command ?? data?.cmd;
-  if (typeof command === 'string') return command;
-  if (typeof args === 'string') return args;
-  return args === undefined ? '' : textOf(args);
-}
 function renderMessage(
   message: Record<string, unknown>,
   index: number,
@@ -3513,26 +2751,6 @@ function renderMessage(
   }
   for (const child of bodyNodes) item.append(child);
   return item;
-}
-type TokenMapKind =
-  | 'system'
-  | 'tools'
-  | 'thinking'
-  | 'output'
-  | 'calls'
-  | 'results'
-  | 'user'
-  | 'plugins'
-  | 'unknown'
-  | 'unattributed';
-interface TokenMapBlock {
-  key: string;
-  kind: TokenMapKind;
-  label: string;
-  tokens: number;
-  order: number;
-  values: Map<string, unknown>;
-  tokensByValue: Map<string, number>;
 }
 const tokenMapLabels: Record<TokenMapKind, string> = {
   system: '系统指令',
@@ -4319,23 +3537,6 @@ async function jumpToTokenPath(path: string): Promise<void> {
     setMetaText('无法在当前上下文中定位该内容，可能已被移除或修改。');
 }
 
-function readableReasoning(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value)) return value.map(readableReasoning).filter(Boolean).join('\n\n');
-  const item = object(value);
-  if (
-    !item ||
-    item.type === 'reasoning.encrypted' ||
-    item.type === 'redacted_thinking' ||
-    item.redacted === true
-  )
-    return '';
-  return ['thinking', 'text', 'reasoning', 'reasoning_content', 'summary', 'content']
-    .map((key) => readableReasoning(item[key]))
-    .filter(Boolean)
-    .join('\n\n');
-}
-
 let toolbarPrevTarget: string | undefined;
 let toolbarNextTarget: string | undefined;
 function syncToolbarNav() {
@@ -4581,15 +3782,6 @@ async function renderPiCurrent(force = false): Promise<void> {
     }
   }
 }
-type RequestComparisonState = {
-  id: string;
-  block: HTMLDetailsElement;
-  body: HTMLElement;
-  state: 'idle' | 'loading' | 'loaded' | 'error';
-  abort?: AbortController | undefined;
-  result?: RequestComparison;
-  diff?: ContextDiffIndex;
-};
 let requestComparison: RequestComparisonState | undefined;
 
 function renderComparison(body: HTMLElement, result: RequestComparison) {
@@ -4705,12 +3897,6 @@ function ensureRequestComparison(id: string, canCompare: boolean): RequestCompar
   if (canCompare) void loadRequestComparison(entry);
   return entry;
 }
-
-type DiffJumpTarget =
-  | { kind: 'tools' }
-  | { kind: 'tool'; toolIndex: number }
-  | { kind: 'message'; messageIndex: number; groupKey?: string }
-  | { kind: 'deleted'; deletedIndex: number; groupKey?: string };
 
 let lastDiffJumpFocus: HTMLElement | undefined;
 
@@ -5353,11 +4539,7 @@ function renderContext(
     content.append(reply);
   }
 }
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const chartBox = { width: 640, height: 280, top: 28, right: 14, bottom: 44, left: 46 };
-function svg<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] {
-  return document.createElementNS(SVG_NS, tag);
-}
 // 旧服务的列表没有 usage。用量跟随当前摘要对象，只保留图表需要的数字；
 // 摘要移出列表后，补载结果也可以被回收。
 const legacyUsage = new WeakMap<Summary, CacheStats>();
@@ -5411,100 +4593,6 @@ let modelChartDays: 1 | 7 | 30 | undefined = 30;
 let selectedChartModel: string | undefined;
 let selectedChartDrillModel: string | undefined;
 let modelChartOtherExpanded = false;
-
-// 图表分类色直接引用样式表里的主题变量，切换配色主题时无需重绘整张图。
-const CHART_PALETTE = [
-  'var(--chart-1)',
-  'var(--chart-2)',
-  'var(--chart-3)',
-  'var(--chart-4)',
-  'var(--chart-5)',
-  'var(--chart-6)',
-  'var(--chart-7)',
-] as const;
-const CHART_OTHER_COLOR = 'var(--chart-other)';
-const CHART_TOP_LIMIT = CHART_PALETTE.length;
-
-const PROVIDER_NAMES: Record<string, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  'openai-codex': 'OpenAI Codex',
-  google: 'Google',
-  'google-ai-ultra': 'Google AI Ultra',
-  'google-antigravity': 'Google Antigravity',
-  'google-gemini-cli': 'Google Gemini CLI',
-  'google-vertex': 'Google Vertex',
-  deepseek: 'DeepSeek',
-  zai: 'Z.AI',
-  xai: 'xAI',
-  moonshotai: 'Moonshot',
-  minimax: 'MiniMax',
-  mistral: 'Mistral',
-  xiaomi: 'Xiaomi',
-  qwen: 'Qwen',
-  openrouter: 'OpenRouter',
-};
-
-const FRONTEND_MODEL_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
-  [/^claude(?:[-_.]|$)/i, 'anthropic'],
-  [/^(?:gpt[-_.]|o[134](?:[-_.]|$)|codex(?:[-_.]|$)|chatgpt)/i, 'openai'],
-  [/^(?:gemini|gemma)(?:[-_.]|$)/i, 'google'],
-  [/^deepseek(?:[-_.]|$)/i, 'deepseek'],
-  [/^glm(?:[-_.]|$)/i, 'zai'],
-  [/^grok(?:[-_.]|$)/i, 'xai'],
-  [/^(?:kimi|moonshot)(?:[-_.]|$)/i, 'moonshotai'],
-  [/^minimax(?:[-_.]|$)/i, 'minimax'],
-  [/^(?:mistral|codestral|pixtral|ministral)(?:[-_.]|$)/i, 'mistral'],
-  [/^mimo(?:[-_.]|$)/i, 'xiaomi'],
-  [/^(?:qwen|qwq)(?:[-_.\d]|$)/i, 'qwen'],
-];
-
-function inferRowProvider(row: ModelUsage): string {
-  if (typeof row.provider === 'string' && row.provider.trim()) return row.provider.trim();
-  let model = row.model.trim();
-  if (model.toLowerCase().startsWith('magpie/') && model.slice(7).includes('/')) {
-    model = model.slice(7).trim();
-  }
-  if (model.toLowerCase().startsWith('group/')) return '未知供应商';
-  const slash = model.indexOf('/');
-  if (slash > 0) {
-    const prefix = model.slice(0, slash).trim();
-    if (prefix && prefix.toLowerCase() !== 'models') return prefix;
-  }
-  for (const [pattern, vendor] of FRONTEND_MODEL_PROVIDERS) {
-    if (pattern.test(model)) return vendor;
-  }
-  return '未知供应商';
-}
-
-function providerDisplayName(provider: string): string {
-  return PROVIDER_NAMES[provider.toLowerCase()] ?? provider;
-}
-
-/** Round Y-axis ceiling into 4 clean steps (borrowed from Magpie's ledAxis). */
-function chartAxisTop(max: number): number {
-  if (!(max > 0)) return 4;
-  const exponent = 10 ** Math.floor(Math.log10(max / 4));
-  for (const step of [1, 2, 2.5, 5, 10]) {
-    if (step * exponent * 4 >= max) return step * exponent * 4;
-  }
-  return 10 * exponent * 4;
-}
-
-/** Assign each top series a hash-stable color slot so ranks changing never swaps colors. */
-function assignSeriesColors(ids: readonly string[]): Map<string, string> {
-  const used: boolean[] = [];
-  const colors = new Map<string, string>();
-  for (const id of [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-    let slot = 0;
-    for (const ch of id) slot = (slot * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
-    slot %= CHART_PALETTE.length;
-    while (used[slot]) slot = (slot + 1) % CHART_PALETTE.length;
-    used[slot] = true;
-    colors.set(id, CHART_PALETTE[slot] ?? CHART_PALETTE[0]);
-  }
-  return colors;
-}
 
 function focusChartButton(panel: HTMLElement, match: (button: HTMLButtonElement) => boolean) {
   Array.from(panel.querySelectorAll<HTMLButtonElement>('button')).find(match)?.focus();
@@ -8513,31 +7601,6 @@ async function renderPiHistory() {
   appendBatched(context, roundsToAppend, generation);
 }
 
-interface ModelUsage {
-  day: string;
-  provider?: string;
-  model: string;
-  tokens: number;
-  tokenCount: number;
-  amount: number;
-  costCount: number;
-  count: number;
-}
-interface HomeCostTotal {
-  amount: number;
-  covered: number;
-  count: number;
-  modelUsage?: ModelUsage[];
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
-  cachedTokens?: number;
-  pairedInputTokens?: number;
-  inputCount?: number;
-  outputCount?: number;
-  totalCount?: number;
-  cachedCount?: number;
-}
 let homeOverviewAvailable: boolean | undefined;
 let homeOverviewRetryAt = 0;
 let homeOverviewGeneratedAt: string | null = null;
@@ -9791,75 +8854,8 @@ document.getElementById('toolbar-prev')?.addEventListener('click', () => {
 document.getElementById('toolbar-next')?.addEventListener('click', () => {
   if (toolbarNextTarget) void select(toolbarNextTarget);
 });
-{
-  const topButton = document.getElementById('back-to-top');
-  if (topButton && typeof window !== 'undefined') {
-    const syncTop = () => {
-      topButton.hidden = window.scrollY < Math.max(560, window.innerHeight * 1.4);
-    };
-    window.addEventListener('scroll', syncTop, { passive: true });
-    topButton.addEventListener('click', () => {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
-    syncTop();
-  }
-}
-// 多主题切换：持久化到 localStorage，选「跟随系统」时随操作系统明暗模式实时响应。
-{
-  type ThemeChoice = 'auto' | 'pine' | 'slate' | 'paper' | 'pine-dark' | 'midnight';
-  const themeLabels: Record<ThemeChoice, string> = {
-    auto: '跟随系统',
-    pine: '松林 · 浅色',
-    slate: '雾蓝 · 浅色',
-    paper: '暖纸 · 浅色',
-    'pine-dark': '松墨 · 深色',
-    midnight: '午夜 · 深色',
-  };
-  const isThemeChoice = (v: unknown): v is ThemeChoice =>
-    typeof v === 'string' && Object.hasOwn(themeLabels, v);
-  const media =
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(prefers-color-scheme: dark)')
-      : null;
-  const readStoredTheme = (): ThemeChoice => {
-    try {
-      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('loom-theme') : null;
-      return isThemeChoice(saved) ? saved : 'auto';
-    } catch {
-      return 'auto';
-    }
-  };
-  let currentChoice: ThemeChoice = readStoredTheme();
-  const applyThemeChoice = (choice: ThemeChoice) => {
-    currentChoice = choice;
-    const root = (document as { documentElement?: HTMLElement }).documentElement;
-    if (root) {
-      const dark =
-        choice === 'pine-dark' ||
-        choice === 'midnight' ||
-        (choice === 'auto' && Boolean(media?.matches));
-      root.dataset.theme = choice === 'auto' ? (dark ? 'pine-dark' : 'pine') : choice;
-      root.dataset.colorMode = dark ? 'dark' : 'light';
-    }
-    const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
-    if (picker && picker.value !== choice) picker.value = choice;
-  };
-  applyThemeChoice(currentChoice);
-  const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
-  picker?.addEventListener('change', () => {
-    const next = isThemeChoice(picker.value) ? picker.value : 'auto';
-    try {
-      if (typeof localStorage !== 'undefined') localStorage.setItem('loom-theme', next);
-    } catch {
-      // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
-    }
-    applyThemeChoice(next);
-    showToast(`已切换主题：${themeLabels[next]}`);
-  });
-  media?.addEventListener?.('change', () => {
-    if (currentChoice === 'auto') applyThemeChoice('auto');
-  });
-}
+initBackToTop();
+initThemePicker();
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
