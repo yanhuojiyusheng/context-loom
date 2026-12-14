@@ -9081,11 +9081,14 @@ function renderWarnings() {
   if (warning.hidden !== nextHidden) warning.hidden = nextHidden;
   if (warning.textContent !== nextText) warning.textContent = nextText;
   const connection = el('connection');
+  // data-state 只驱动状态标签的颜色圆点，文字仍是唯一的信息来源。
   if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:'))) {
     if (connection.textContent !== '连接或读取失败') connection.textContent = '连接或读取失败';
+    if (connection.dataset.state !== 'error') connection.dataset.state = 'error';
   } else if (statusConnected) {
     if (connection.textContent !== '本地已连接 · 每 2 秒更新')
       connection.textContent = '本地已连接 · 每 2 秒更新';
+    if (connection.dataset.state !== 'ok') connection.dataset.state = 'ok';
   }
 }
 function clearOperationError(scope: string) {
