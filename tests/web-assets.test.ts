@@ -70,6 +70,56 @@ test('a current build is served while a stale build is flagged and warned about'
     assert.equal(await stale.text(), 'console.log("built");\n');
     const status = await (await fetch(`${base}/api/status`)).json();
     assert.match(status.warnings.join(' '), /pnpm build/);
+
+    // 重新构建后警告自动清除。
+    await utimes(built, new Date('2026-01-04T00:00:00Z'), new Date('2026-01-04T00:00:00Z'));
+    const recovered = await fetch(`${base}/app.js`);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers.get('x-loom-build'), 'ready');
+    const recoveredStatus = await (await fetch(`${base}/api/status`)).json();
+    assert.doesNotMatch(recoveredStatus.warnings.join(' '), /pnpm build/);
+  } finally {
+    await close(loom);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('multi-module web scripts are served safely and checked for staleness', async () => {
+  const root = await layout();
+  const appTs = join(root, 'web/app.ts');
+  const modTs = join(root, 'web/format.ts');
+  const appJs = join(root, 'dist/web/app.js');
+  const modJs = join(root, 'dist/web/format.js');
+  await writeFile(appTs, "import { ok } from './format.js'; console.log(ok);\n");
+  await writeFile(modTs, 'export const ok = true;\n');
+  await writeFile(appJs, "import { ok } from './format.js'; console.log(ok);\n");
+  await writeFile(modJs, 'export const ok = true;\n');
+  const t1 = new Date('2026-01-01T00:00:00Z');
+  const t2 = new Date('2026-01-02T00:00:00Z');
+  const t3 = new Date('2026-01-03T00:00:00Z');
+  await utimes(appTs, t1, t1);
+  await utimes(modTs, t1, t1);
+  await utimes(appJs, t2, t2);
+  await utimes(modJs, t2, t2);
+  const loom = createLoomServer({ dataDir: join(root, 'data'), webRoot: root });
+  const base = await listen(loom);
+  try {
+    const entry = await fetch(`${base}/app.js`);
+    assert.equal(entry.headers.get('x-loom-build'), 'ready');
+    const sub = await fetch(`${base}/format.js`);
+    assert.equal(sub.status, 200);
+    assert.match(sub.headers.get('content-type') ?? '', /text\/javascript/);
+    assert.equal(await sub.text(), 'export const ok = true;\n');
+
+    const missing = await fetch(`${base}/nonexistent.js`);
+    assert.equal(missing.status, 404);
+    const traversal = await fetch(`${base}/../package.json`);
+    assert.equal(traversal.status, 404);
+
+    // 仅子模块源码变新，入口校验也要识别为 stale。
+    await utimes(modTs, t3, t3);
+    const stale = await fetch(`${base}/app.js`);
+    assert.equal(stale.headers.get('x-loom-build'), 'stale');
   } finally {
     await close(loom);
     await rm(root, { recursive: true, force: true });

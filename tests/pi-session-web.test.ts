@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { countTokens, requestTokens } from '../src/tokens.ts';
+import { loadWebAppSource } from './load-web-app.ts';
 
 // This harness runs the real page script with an in-memory DOM and a closed fake API.
 // The fixtures assume the list contains PiSource fields and the detail includes
@@ -82,9 +82,7 @@ class Element {
     return this.textContent + this.children.map((child) => child.text()).join('');
   }
 }
-const source = stripTypeScriptTypes(
-  await readFile(new URL('../web/app.ts', import.meta.url), 'utf8'),
-);
+const source = await loadWebAppSource();
 const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
 const staticElements = new Map(
   [...html.matchAll(/<([\w-]+)\b[^>]*\bid="([^"]+)"[^>]*>([^<]*)/g)].map((match) => [

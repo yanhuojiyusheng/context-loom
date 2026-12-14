@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { loadWebAppSource } from './load-web-app.ts';
 
 class Element {
   textContent = '';
@@ -37,9 +37,7 @@ class Element {
     return this.textContent + this.children.map((item) => item.text()).join('');
   }
 }
-const source = stripTypeScriptTypes(
-  await readFile(new URL('../web/app.ts', import.meta.url), 'utf8'),
-);
+const source = await loadWebAppSource();
 const record = (id: string, sessionId: string, firstUser?: string) => ({
   id,
   sessionId,

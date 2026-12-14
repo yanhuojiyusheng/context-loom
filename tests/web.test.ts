@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { loadWebAppSource } from './load-web-app.ts';
 
 // Only the DOM surface used by app.ts; all selection/render/delete logic is real.
 class Element {
@@ -95,9 +95,7 @@ function findClass(element: Element, className: string): Element | undefined {
   return undefined;
 }
 
-const source = stripTypeScriptTypes(
-  await readFile(new URL('../web/app.ts', import.meta.url), 'utf8'),
-);
+const source = await loadWebAppSource();
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 async function page(

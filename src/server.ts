@@ -255,21 +255,29 @@ function errorReason(error: unknown): string {
   }
   return String(error);
 }
+const staleBuildWarning = '网页资源比 web/*.ts 旧：请运行 pnpm build 后刷新页面。';
 // 网页脚本是编译产物；缺失或过期时给页面一句能看懂的话，而不是空白页或 500。
 async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready'> {
-  let builtAt: number;
+  let appBuiltAt: number;
   try {
-    builtAt = (await stat(join(root, 'dist/web/app.js'))).mtimeMs;
+    appBuiltAt = (await stat(join(root, 'dist/web/app.js'))).mtimeMs;
   } catch {
     return 'missing';
   }
   try {
-    let newest = 0;
     for (const name of await readdir(join(root, 'web'))) {
       if (!name.endsWith('.ts')) continue;
-      newest = Math.max(newest, (await stat(join(root, 'web', name))).mtimeMs);
+      const sourceAt = (await stat(join(root, 'web', name))).mtimeMs;
+      const outPath = join(root, 'dist/web', `${name.slice(0, -3)}.js`);
+      let outAt: number;
+      try {
+        outAt = (await stat(outPath)).mtimeMs;
+      } catch {
+        return 'stale';
+      }
+      if (sourceAt > outAt || (name === 'app.ts' && sourceAt > appBuiltAt)) return 'stale';
     }
-    return newest > builtAt ? 'stale' : 'ready';
+    return 'ready';
   } catch {
     return 'ready';
   }
@@ -1074,12 +1082,15 @@ export function createLoomServer({
         return;
       }
       const path = (req.url ?? '/').split('?')[0] ?? '/';
-      const assets: Record<string, [string, string]> = {
-        '/': ['index.html', 'text/html; charset=utf-8'],
-        '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-        '/style.css': ['style.css', 'text/css; charset=utf-8'],
-      };
-      const asset = assets[path];
+      const scriptMatch = /^\/([a-z0-9-]+)\.js$/.exec(path);
+      const asset: [string, string, boolean] | undefined =
+        path === '/'
+          ? ['index.html', 'text/html; charset=utf-8', false]
+          : path === '/style.css'
+            ? ['style.css', 'text/css; charset=utf-8', false]
+            : scriptMatch
+              ? [`${scriptMatch[1]}.js`, 'text/javascript; charset=utf-8', true]
+              : undefined;
       if (req.method === 'GET' && asset) {
         const build = path === '/app.js' ? await webBuildState(webRoot) : null;
         readScope.getStore()?.throwIfAborted();
@@ -1095,12 +1106,24 @@ export function createLoomServer({
         }
         if (build === 'stale' && !buildWarning) {
           buildWarning = true;
-          warn('网页资源比 web/*.ts 旧：请运行 pnpm build 后刷新页面。');
+          warn(staleBuildWarning);
+        } else if (build === 'ready' && buildWarning) {
+          buildWarning = false;
+          warnings.delete(staleBuildWarning);
         }
-        const body = await readFile(
-          join(webRoot, path === '/app.js' ? 'dist/web/app.js' : `web/${asset[0]}`),
-          { signal },
-        );
+        let body: Buffer;
+        try {
+          body = await readFile(
+            join(webRoot, asset[2] ? `dist/web/${asset[0]}` : `web/${asset[0]}`),
+            { signal },
+          );
+        } catch (error) {
+          if (asset[2] && error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+            json(res, 404, { error: 'Not found' });
+            return;
+          }
+          throw error;
+        }
         readScope.getStore()?.throwIfAborted();
         res.writeHead(200, {
           'content-type': asset[1],
