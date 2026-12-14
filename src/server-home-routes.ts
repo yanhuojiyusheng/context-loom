@@ -1,0 +1,700 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AsyncStorage } from './async-storage.ts';
+import type { HomeSessionView } from './home-index.ts';
+import type { PiSync } from './pi-sync.ts';
+import { object } from './protocol.ts';
+import { readScope, runRead, waitForRead } from './read-deadline.ts';
+import { errorReason, json, type RequestBodyReader } from './server-http.ts';
+import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
+import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
+
+export type HomeRoutesDeps = {
+  storage: AsyncStorage;
+  sync: PiSync;
+  readTimeoutMs: number;
+  overviewTimeoutMs: number;
+  readRequestBody: RequestBodyReader;
+  sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
+  warnError: (message: string, error: unknown) => void;
+  displayState: (
+    id: string,
+    state: string,
+    error: string | null,
+  ) => { state: string; error: string | null };
+  isShuttingDown: () => boolean;
+  isPiMutation: () => boolean;
+  setPiMutation: (active: boolean) => void;
+  isSyncStarted: () => boolean;
+};
+
+export function createHomeRoutes(deps: HomeRoutesDeps) {
+  const {
+    storage,
+    sync,
+    readTimeoutMs,
+    overviewTimeoutMs,
+    readRequestBody,
+    sendJson,
+    warnError,
+    displayState,
+    isShuttingDown,
+    isPiMutation,
+    setPiMutation,
+    isSyncStarted,
+  } = deps;
+
+  let costTotalsPending: ReturnType<AsyncStorage['listSessionCostTotals']> | undefined;
+  let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
+  let homeCachePending: Promise<void> | undefined;
+  let homeCacheRetryMs = 0;
+  let overviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let overviewNextAt = 0;
+  let overviewRetryMs = 1000;
+  let overviewErrorRetryMs = 30_000;
+  let overviewHistoryChanged = false;
+  let overviewError: string | null = null;
+  let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
+  const homeController = new AbortController();
+
+  const backgroundRead = <T>(work: () => Promise<T>) =>
+    runRead(homeController.signal, work, readTimeoutMs);
+  // 首页全量汇总跨越全库会话，不应被单次前台读的 10 秒预算掐断重来。
+  const overviewRead = <T>(work: () => Promise<T>) =>
+    runRead(homeController.signal, work, overviewTimeoutMs);
+
+  let overviewSnapshotPending:
+    | {
+        promise: Promise<Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>>;
+        waiters: number;
+      }
+    | undefined;
+
+  const readHomeOverview = async () => {
+    if (overviewSnapshot) return overviewSnapshot;
+    const signal = readScope.getStore();
+    let entry = overviewSnapshotPending;
+    if (!entry) {
+      const created = {
+        waiters: 0,
+        promise: Promise.resolve(
+          undefined as unknown as Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>>,
+        ),
+      };
+      created.promise = storage
+        .homeOverviewSnapshot()
+        .then((snapshot) => {
+          if (created.waiters > 0) overviewSnapshot ??= snapshot;
+          return overviewSnapshot ?? snapshot;
+        })
+        .finally(() => {
+          if (overviewSnapshotPending === created) overviewSnapshotPending = undefined;
+        });
+      overviewSnapshotPending = created;
+      entry = created;
+    }
+    entry.waiters++;
+    try {
+      const snapshot = await (signal ? waitForRead(entry.promise, signal) : entry.promise);
+      signal?.throwIfAborted();
+      return snapshot;
+    } finally {
+      entry.waiters--;
+      if (entry.waiters <= 0 && overviewSnapshotPending === entry) {
+        overviewSnapshotPending = undefined;
+      }
+    }
+  };
+
+  const warmHomeCache = () => {
+    if (isShuttingDown() || homeCachePending || homeCacheTimer) return;
+    let hasMore = false;
+    homeCachePending = backgroundRead(async () => {
+      const signal = readScope.getStore();
+      // Each session is a separate low-priority worker job: writes and clicks can run between them.
+      for (let i = 0; i < 8 && !isShuttingDown(); i++) {
+        const refreshed = await storage.refreshHomeCache(1);
+        signal?.throwIfAborted();
+        if (refreshed.updated && overviewSnapshot)
+          overviewSnapshot = { ...overviewSnapshot, stale: true };
+        hasMore = refreshed.pending > 0;
+        if (!hasMore) break;
+      }
+      homeCacheRetryMs = 0;
+    })
+      .catch((error) => {
+        if (isShuttingDown()) return;
+        hasMore = true;
+        if (isTransientStorageError(error)) {
+          homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
+        } else {
+          homeCacheRetryMs = Math.min(30_000, Math.max(250, homeCacheRetryMs * 2));
+          warnError('首页索引更新失败', error);
+        }
+      })
+      .finally(() => {
+        homeCachePending = undefined;
+        if (!isShuttingDown() && hasMore) {
+          homeCacheTimer = setTimeout(() => {
+            homeCacheTimer = undefined;
+            warmHomeCache();
+          }, homeCacheRetryMs || 250).unref();
+        }
+      });
+  };
+
+  const scheduleHomeOverview = (delay: number) => {
+    if (isShuttingDown()) return;
+    if (overviewTimer) clearTimeout(overviewTimer);
+    overviewTimer = setTimeout(() => {
+      overviewTimer = undefined;
+      refreshHomeOverview();
+    }, delay).unref();
+  };
+
+  const refreshHomeOverview = () => {
+    if (isShuttingDown()) return false;
+    if (costTotalsPending) return true;
+    const wait = overviewNextAt - Date.now();
+    if (wait > 0) {
+      if (!overviewTimer) scheduleHomeOverview(wait);
+      return false;
+    }
+    costTotalsPending = overviewRead(async () => {
+      const signal = readScope.getStore();
+      const totals = await storage.listSessionCostTotals();
+      signal?.throwIfAborted();
+      const snapshot = await storage.homeOverviewSnapshot();
+      signal?.throwIfAborted();
+      overviewSnapshot = snapshot;
+      overviewError = null;
+      overviewRetryMs = 1000;
+      overviewErrorRetryMs = 30_000;
+      overviewHistoryChanged = false;
+      overviewNextAt = Date.now() + 30_000;
+      return totals;
+    })
+      .catch((error) => {
+        if (isShuttingDown()) throw error;
+        if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
+        overviewHistoryChanged = isSessionCostHistoryChanged(error);
+        if (overviewHistoryChanged) {
+          overviewNextAt = Date.now() + overviewRetryMs;
+          overviewRetryMs = Math.min(30_000, overviewRetryMs * 2);
+        } else {
+          overviewError = errorReason(error);
+          overviewNextAt = Date.now() + overviewErrorRetryMs;
+          overviewErrorRetryMs = Math.min(300_000, overviewErrorRetryMs * 2);
+          warnError('首页汇总更新失败', error);
+        }
+        throw error;
+      })
+      .finally(() => {
+        costTotalsPending = undefined;
+        if (overviewHistoryChanged || overviewError !== null || overviewSnapshot?.stale) {
+          scheduleHomeOverview(Math.max(0, overviewNextAt - Date.now()));
+        }
+      });
+    void costTotalsPending.catch(() => {});
+    return true;
+  };
+
+  const readCostTotals = async (force = false) => {
+    // Explicit legacy reads can retry a real error or refresh changed inputs, but
+    // must not let polling bypass the backoff for concurrent history changes.
+    if (force && !costTotalsPending && !overviewHistoryChanged) overviewNextAt = 0;
+    refreshHomeOverview();
+    try {
+      const signal = readScope.getStore();
+      if (costTotalsPending)
+        return await (signal ? waitForRead(costTotalsPending, signal) : costTotalsPending);
+    } catch (error) {
+      if (!isSessionCostHistoryChanged(error)) throw error;
+    }
+    return storage.lastSessionCostTotals();
+  };
+
+  let trashCleanupPending: Promise<void> | undefined;
+  const runTrashCleanup = () => {
+    if (isShuttingDown() || trashCleanupPending) return;
+    trashCleanupPending = (async () => {
+      try {
+        while (!isShuttingDown()) {
+          const result = await storage.purgeExpiredTrash(new Date().toISOString(), 50);
+          if (!result.purged || !result.remaining) break;
+        }
+      } catch {
+        // Ignore transient cleanup failures; the next hourly sweep will retry.
+      }
+    })().finally(() => {
+      trashCleanupPending = undefined;
+    });
+  };
+  const trashCleanupTimer = setInterval(runTrashCleanup, 60 * 60 * 1000);
+  trashCleanupTimer.unref();
+
+  const handle = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+  ): Promise<boolean> => {
+    if (path === '/api/home/sessions/delete' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req, res, 64 * 1024, 'Request too large');
+      if (!rawBody) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      const body = object(parsed);
+      const allMatching = body.allMatching === true;
+      let deleteInput:
+        | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+        | {
+            allMatching: true;
+            query?: string;
+            cwd?: string;
+            kind?: 'all' | 'loom' | 'pi';
+            model?: string;
+            provider?: string;
+          };
+      let touchesPi = false;
+      if (allMatching) {
+        const query = typeof body.query === 'string' ? body.query.trim() : '';
+        if (query.length > 200) {
+          json(res, 400, { error: 'Invalid query' });
+          return true;
+        }
+        const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+        if (cwd.length > 1000) {
+          json(res, 400, { error: 'Invalid cwd' });
+          return true;
+        }
+        const model = typeof body.model === 'string' ? body.model.trim() : '';
+        if (model.length > 200) {
+          json(res, 400, { error: 'Invalid model' });
+          return true;
+        }
+        const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+        if (provider.length > 200) {
+          json(res, 400, { error: 'Invalid provider' });
+          return true;
+        }
+        const rawKind = body.kind;
+        if (rawKind !== undefined && rawKind !== 'all' && rawKind !== 'loom' && rawKind !== 'pi') {
+          json(res, 400, { error: 'Invalid kind' });
+          return true;
+        }
+        const kind = rawKind ?? 'all';
+        deleteInput = {
+          allMatching: true,
+          query,
+          ...(cwd ? { cwd } : {}),
+          ...(kind !== 'all' ? { kind } : {}),
+          ...(model ? { model } : {}),
+          ...(provider ? { provider } : {}),
+        };
+        touchesPi = kind !== 'loom';
+      } else {
+        const rawList = body.sessions;
+        if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 100) {
+          json(res, 400, { error: 'Invalid sessions list' });
+          return true;
+        }
+        const targets: Array<{ sessionId: string; sourceId?: string | null; key?: string }> = [];
+        for (const item of rawList) {
+          const entry = object(item);
+          if (typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) {
+            json(res, 400, { error: 'Invalid session entry' });
+            return true;
+          }
+          targets.push({
+            sessionId: entry.sessionId,
+            ...(typeof entry.sourceId === 'string'
+              ? { sourceId: entry.sourceId }
+              : entry.sourceId === null
+                ? { sourceId: null }
+                : {}),
+            ...(typeof entry.key === 'string' ? { key: entry.key } : {}),
+          });
+        }
+        deleteInput = targets;
+        touchesPi = targets.some(
+          (item) => typeof item.sourceId === 'string' && item.sourceId.length > 0,
+        );
+      }
+      if (touchesPi && isPiMutation()) {
+        json(res, 409, { error: 'Session operation in progress' });
+        return true;
+      }
+      if (isShuttingDown()) {
+        json(res, 503, { error: 'Context Loom is stopping', retry: true });
+        return true;
+      }
+      if (touchesPi) setPiMutation(true);
+      try {
+        if (touchesPi) {
+          await sync.stop();
+          if (isShuttingDown()) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return true;
+          }
+        }
+        const result = await storage.deleteHomeSessions(deleteInput);
+        for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
+        if (!result.deleted.length && !result.purged.length && result.blocked.length) {
+          json(res, 409, {
+            error: '所选会话存在正在进行的请求，暂未删除。',
+            ...result,
+          });
+          return true;
+        }
+        json(res, 200, { ok: true, ...result });
+      } finally {
+        if (touchesPi) {
+          setPiMutation(false);
+          if (isSyncStarted()) sync.start(false);
+        }
+      }
+      return true;
+    }
+    if (path === '/api/home/sessions/purge' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req, res, 64 * 1024, 'Request too large');
+      if (!rawBody) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      const body = object(parsed);
+      const allMatching = body.allMatching === true;
+      let purgeInput:
+        | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+        | {
+            allMatching: true;
+            query?: string;
+            cwd?: string;
+            kind?: 'all' | 'loom' | 'pi';
+            model?: string;
+            provider?: string;
+          };
+      if (allMatching) {
+        const query = typeof body.query === 'string' ? body.query.trim() : '';
+        if (query.length > 200) {
+          json(res, 400, { error: 'Invalid query' });
+          return true;
+        }
+        const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+        if (cwd.length > 1000) {
+          json(res, 400, { error: 'Invalid cwd' });
+          return true;
+        }
+        const model = typeof body.model === 'string' ? body.model.trim() : '';
+        if (model.length > 200) {
+          json(res, 400, { error: 'Invalid model' });
+          return true;
+        }
+        const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+        if (provider.length > 200) {
+          json(res, 400, { error: 'Invalid provider' });
+          return true;
+        }
+        const rawKind = body.kind;
+        if (rawKind !== undefined && rawKind !== 'all' && rawKind !== 'loom' && rawKind !== 'pi') {
+          json(res, 400, { error: 'Invalid kind' });
+          return true;
+        }
+        const kind = rawKind ?? 'all';
+        purgeInput = {
+          allMatching: true,
+          query,
+          ...(cwd ? { cwd } : {}),
+          ...(kind !== 'all' ? { kind } : {}),
+          ...(model ? { model } : {}),
+          ...(provider ? { provider } : {}),
+        };
+      } else {
+        const list = Array.isArray(body.sessions) ? body.sessions : null;
+        if (!list || list.length === 0 || list.length > 200) {
+          json(res, 400, { error: 'Expected 1 to 200 sessions to purge' });
+          return true;
+        }
+        const targets: Array<{ sessionId: string; sourceId?: string | null; key?: string }> = [];
+        for (const item of list) {
+          const entry = object(item);
+          if (typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) {
+            json(res, 400, { error: 'Each session entry requires a sessionId' });
+            return true;
+          }
+          const sourceId =
+            typeof entry.sourceId === 'string' && entry.sourceId.trim()
+              ? entry.sourceId.trim()
+              : null;
+          const key =
+            typeof entry.key === 'string' && entry.key.trim() ? entry.key.trim() : undefined;
+          targets.push({ sessionId: entry.sessionId.trim(), sourceId, ...(key ? { key } : {}) });
+        }
+        purgeInput = targets;
+      }
+      if (isShuttingDown()) {
+        json(res, 503, { error: 'Context Loom is stopping', retry: true });
+        return true;
+      }
+      const result = await storage.purgeTrashedSessions(purgeInput);
+      if (result.blocked.length > 0 && result.purged.length === 0) {
+        json(res, 409, {
+          error: '所选会话存在正在进行的请求，暂未清空。',
+          ...result,
+        });
+        return true;
+      }
+      json(res, 200, { ok: true, ...result });
+      return true;
+    }
+    if (path === '/api/home/sessions/restore' && req.method === 'POST') {
+      const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+      if (!rawBody) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      const body = object(parsed);
+      const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : undefined;
+      const sessionId =
+        typeof body.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim()
+          : undefined;
+      const sourceId =
+        typeof body.sourceId === 'string' && body.sourceId.trim()
+          ? body.sourceId.trim()
+          : undefined;
+      if (!key && !sourceId && !sessionId) {
+        json(res, 400, { error: 'Invalid restore target' });
+        return true;
+      }
+      if (isShuttingDown()) {
+        json(res, 503, { error: 'Context Loom is stopping', retry: true });
+        return true;
+      }
+      const trashed = await storage.getTrashedSession({
+        ...(key ? { key } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(sourceId ? { sourceId } : {}),
+      });
+      if (!trashed) {
+        json(res, 404, { error: '未找到回收站中的会话记录。' });
+        return true;
+      }
+      if (trashed.kind === 'loom') {
+        const restored = await storage.restoreTrashedSession(trashed.key);
+        if (!restored) {
+          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          return true;
+        }
+        json(res, 200, { ok: true, kind: 'loom', sessionId: trashed.sessionId });
+        return true;
+      }
+      if (isPiMutation()) {
+        json(res, 409, { error: 'Session operation in progress' });
+        return true;
+      }
+      setPiMutation(true);
+      try {
+        if (!trashed.root || !trashed.path || !trashed.sourceId) {
+          json(res, 409, { error: 'Pi 历史来源信息不完整，无法恢复。' });
+          return true;
+        }
+        const verified = await sync.verifyRestorableSource(trashed.root, trashed.path);
+        if (!verified) {
+          json(res, 409, {
+            error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+          });
+          return true;
+        }
+        await sync.stop();
+        if (isShuttingDown()) {
+          json(res, 503, { error: 'Context Loom is stopping', retry: true });
+          return true;
+        }
+        const restored = await storage.restoreTrashedSession(trashed.key, verified.identity);
+        if (!restored) {
+          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          return true;
+        }
+        sync.forgetSource(trashed.sourceId, trashed.path);
+        await sync.scan('all', { root: verified.configuredRoot, path: trashed.path });
+        await storage.refreshHomeSessions([trashed.sessionId]);
+        json(res, 200, {
+          ok: true,
+          kind: 'pi',
+          sessionId: trashed.sessionId,
+          sourceId: trashed.sourceId,
+        });
+      } finally {
+        setPiMutation(false);
+        if (isSyncStarted()) sync.start(false);
+      }
+      return true;
+    }
+    if (path === '/api/home/sessions' && req.method === 'GET') {
+      const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const page = Number(params.get('page') ?? '0');
+      const limit = Number(params.get('limit') ?? '20');
+      if (
+        !Number.isSafeInteger(page) ||
+        page < 0 ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > 100
+      ) {
+        json(res, 400, { error: 'Invalid page' });
+        return true;
+      }
+      const sort = (params.get('sort') ?? 'updated') as HomeSessionSort;
+      const direction = (params.get('dir') ?? 'desc') as HomeSortDirection;
+      if (
+        !['requests', 'tokens', 'cost', 'model', 'updated'].includes(sort) ||
+        (direction !== 'asc' && direction !== 'desc')
+      ) {
+        json(res, 400, { error: 'Invalid sort' });
+        return true;
+      }
+      const query = (params.get('q') ?? '').trim();
+      if (query.length > 200) {
+        json(res, 400, { error: 'Invalid query' });
+        return true;
+      }
+      const view = (params.get('view') ?? 'active') as HomeSessionView;
+      if (view !== 'active' && view !== 'trash') {
+        json(res, 400, { error: 'Invalid view' });
+        return true;
+      }
+      const cwd = (params.get('cwd') ?? '').trim();
+      if (cwd.length > 1000) {
+        json(res, 400, { error: 'Invalid cwd' });
+        return true;
+      }
+      const model = (params.get('model') ?? '').trim();
+      if (model.length > 200) {
+        json(res, 400, { error: 'Invalid model' });
+        return true;
+      }
+      const provider = (params.get('provider') ?? '').trim();
+      if (provider.length > 200) {
+        json(res, 400, { error: 'Invalid provider' });
+        return true;
+      }
+      if (params.get('format') === 'summary') {
+        const result = await storage.homeSummaryPage(
+          page,
+          limit,
+          sort,
+          direction,
+          query,
+          view,
+          cwd,
+          model,
+          provider,
+        );
+        warmHomeCache();
+        await sendJson(res, 200, {
+          ...result,
+          format: 'summary',
+          hidden: await storage.listHiddenPiSessions(),
+        });
+        return true;
+      }
+      // 费用排序需要全库汇总；已有首页总览时直接复用，避免每个分页都等待。
+      if (sort === 'cost' && !(await storage.lastSessionCostTotals())) {
+        await readCostTotals();
+      }
+      const result = await storage.homeSessionPage(page, limit, sort, direction);
+      // 一页里的来源一次查完，逐行查询会让 20 行的页面等 20 次数据库往返。
+      const pageSourceIds = result.rows
+        .map((row) => row.sourceId)
+        .filter((id): id is string => typeof id === 'string');
+      const sourceById = new Map(
+        (pageSourceIds.length ? await storage.listPiSources(pageSourceIds) : []).map((source) => [
+          String(source.id),
+          source,
+        ]),
+      );
+      const sources = [];
+      for (const row of result.rows) {
+        if (typeof row.sourceId !== 'string') continue;
+        const source = sourceById.get(row.sourceId);
+        if (source)
+          sources.push({
+            ...source,
+            updatedAt: row.updated || source.updatedAt || null,
+            conflict: Boolean(row.conflict),
+            hidden: false,
+          });
+      }
+      const ids = result.rows.filter((row) => !row.conflict).map((row) => String(row.sessionId));
+      const records = (await storage.list(ids)).map((row) => ({
+        id: row.id,
+        sessionId: row.sessionId,
+        branchId: row.branchId,
+        createdAt: row.createdAt,
+        question: row.question ?? null,
+        ...row.summary,
+        ...displayState(row.id, row.status, row.error),
+      }));
+      await sendJson(res, 200, {
+        total: result.total,
+        order: result.rows.map((row) => ({
+          sessionId: String(row.sessionId),
+          sourceId: typeof row.sourceId === 'string' ? row.sourceId : null,
+        })),
+        sources,
+        records,
+        hidden: result.hidden.map((row) => ({
+          ...row,
+          hidden: true,
+          hiddenBaselineEstablished: Boolean(row.hiddenBaselineEstablished),
+        })),
+      });
+      return true;
+    }
+    if (req.method === 'GET' && path === '/api/home/overview') {
+      const snapshot = await readHomeOverview();
+      const refreshing = refreshHomeOverview();
+      await sendJson(res, 200, {
+        ...snapshot,
+        stale: snapshot.stale || refreshing,
+        refreshing,
+        error: overviewError,
+      });
+      return true;
+    }
+    if (req.method === 'GET' && path === '/api/cost-totals/snapshot') {
+      await sendJson(res, 200, await storage.lastSessionCostTotals());
+      return true;
+    }
+    if (req.method === 'GET' && path === '/api/cost-totals') {
+      const totals = await readCostTotals(true);
+      await sendJson(res, totals === null ? 202 : 200, totals);
+      return true;
+    }
+    return false;
+  };
+
+  return {
+    handle,
+    startTrashCleanup: runTrashCleanup,
+    stop: () => {
+      clearInterval(trashCleanupTimer);
+      homeController.abort();
+      if (homeCacheTimer) clearTimeout(homeCacheTimer);
+      if (overviewTimer) clearTimeout(overviewTimer);
+      return [trashCleanupPending, homeCachePending, costTotalsPending?.catch(() => {})];
+    },
+  };
+}
