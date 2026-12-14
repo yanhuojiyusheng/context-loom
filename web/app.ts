@@ -1,34 +1,22 @@
 import {
   appendBatched,
   appendState,
-  blockPopulate,
   buildContextDiff,
-  contentViewControls,
   dump,
-  groupCovers,
   groupKeyOf,
   groupPopulate,
   groupStateKeys,
-  jsonOrPre,
-  matchingPathChanges,
-  parseDeletedMessage,
   preserveContentViews,
   renderComparison,
-  renderDiffText,
-  renderedContent,
-  renderInlineDiffList,
-  renderUnclaimedMessageDiff,
   revealGroups,
 } from './content-render.js';
 import {
   ApiResponseError,
   addClass,
   api,
-  collectElements,
   confirmDialog,
   copyTextToClipboard,
   el,
-  findElement,
   initBackToTop,
   initConfirmModal,
   initThemePicker,
@@ -47,14 +35,10 @@ import {
 import {
   allFilterKey,
   assignSeriesColors,
-  blockTokenLabel,
   CHART_OTHER_COLOR,
   CHART_TOP_LIMIT,
   cacheStats,
-  callDescription,
-  callPreview,
   chartAxisTop,
-  chipValue,
   compactWorkspacePath,
   contextTitleCandidates,
   estimatedContextTokens,
@@ -67,16 +51,12 @@ import {
   formatTrashBadge,
   inferRowProvider,
   messageChars,
-  messageImages,
   noWorkspaceFilter,
   object,
   piCaptureLabel,
-  previewOf,
   profileOf,
   providerDisplayName,
-  readableReasoning,
   recentModel,
-  textOf,
   titleUnmarkedText,
   titleUserText,
   tokenCount,
@@ -85,24 +65,35 @@ import {
   trashRetentionDays,
   workspaceFilterLabel,
 } from './format.js';
+import {
+  clearDiffJumpFocus,
+  contextEnv,
+  contextJumpState,
+  groupBlock,
+  jumpToTokenPath,
+  messageTokens,
+  piOriginalRequestBlock,
+  renderContext,
+  renderMessage,
+  requestMeta,
+  scrollToContextTarget,
+  tokenState,
+  toolsBlock,
+  userPreview,
+} from './messages.js';
 import { buildTokenMap } from './token-map.js';
 import type {
-  BackendProfile,
-  BlockDiffInfo,
   CacheStats,
   ConfirmDialogOption,
   ConfirmDialogStep,
   ConfirmDialogStepInput,
-  ContextDiffIndex,
   Detail,
-  DiffJumpTarget,
   HomeCostTotal,
   HomeSelectionEntry,
   HomeSessionDeleteKind,
   HomeSessionRow,
   HomeView,
   HomeWorkspaceSummary,
-  JsonWrapState,
   MetaTone,
   ModelUsage,
   PiCurrentSnapshot,
@@ -112,7 +103,6 @@ import type {
   PiSyncStatus,
   RequestComparison,
   RequestComparisonState,
-  RequestTextChange,
   SessionSort,
   Summary,
   TokenEstimate,
@@ -227,10 +217,6 @@ const deleteButton = el('delete') as HTMLButtonElement;
 let records: Summary[] = [];
 let selected: string | null = null;
 let detail: Detail | null = null;
-// 当前渲染的请求里，pi 侧有但本次请求没带的思考；renderMessage 按消息下标取。
-let droppedThinking: Record<string, string> = {};
-// 补显示的思考自己的估算 token（本地计数，按消息下标），用于块的 token 与占比。
-let backfilledTokens: Record<number, number> = {};
 let mode = 'conversation';
 let piCurrentVersion = 0;
 let piCurrentAbort: AbortController | undefined;
@@ -242,6 +228,19 @@ let piCurrentTokens: TokenEstimate | undefined;
 let piCurrentKey = '';
 let piCurrentView: PiCurrentView | undefined;
 let pageSuspended = false;
+contextEnv.getMode = () => mode;
+contextEnv.ensureConversationMode = () => {
+  if (mode === 'raw') {
+    mode = 'conversation';
+    render();
+  }
+};
+contextEnv.getCompactImageContext = () => ({
+  sessionId,
+  snapshotId: piCurrentSnapshotId,
+  version: piCurrentVersion,
+  instance: piCurrentInstance,
+});
 function cancelPiCurrent() {
   piCurrentVersion++;
   piCurrentAbort?.abort();
@@ -1133,1107 +1132,6 @@ for (const { key, id } of sessionSortColumns)
   el(id).addEventListener('click', () => changeSessionSort(key));
 renderSessionSort();
 
-// 分块 token 由服务端用本地分词器估算，再按真实后端的标定换算；只有 usage 里的总量是实测值。
-let tokenUnits: Record<string, number> = {};
-let tokenImageUnits: Record<string, number> = {};
-let tokenUnknownImages: string[] = [];
-let tokenUnknownReasoning: string[] = [];
-let tokenProfile: BackendProfile = { hidden: null, messages: 1, tools: 1 };
-// 旧服务只返回一个数，没有按后端标定的基线估算值与工具口径，页面据实说明而不是装作已标定。
-let tokenLegacy = false;
-let tokenReady = false;
-// 各块百分比的基准：有实测输入就用实测值，请求还没结束（没有 usage）时退回分块估算合计，
-// 这样流式过程中占比不会整片消失，请求完成后刷新又换成实测口径。
-let tokenBase: number | undefined;
-let tokenBaseMeasured = false;
-function blockShare(tokens: number | undefined, override?: string): HTMLElement {
-  const ratio =
-    tokens !== undefined && tokenBase !== undefined && tokenBase > 0
-      ? (tokens / tokenBase) * 100
-      : undefined;
-  // 非零但不足 0.1% 的块不显示成 0.0%：那看起来像算错了。
-  const share =
-    ratio === undefined ? '' : ratio > 0 && ratio < 0.1 ? '<0.1%' : `${ratio.toFixed(1)}%`;
-  const label = node('span', share, 'block-share');
-  label.title = share
-    ? (override ??
-      (tokenBaseMeasured
-        ? '估算占输入 token 的比例'
-        : mode === 'pi-current'
-          ? '估算占当前 Pi 上下文估算合计的比例，尚无实际请求 usage'
-          : '估算占分块估算合计的比例（本次请求尚未返回 usage）'))
-    : '';
-  return label;
-}
-// 分块估算只覆盖能显示和编辑的上下文；服务端模板、隐藏内容与估算误差没有对应的块，
-// 单独列一行，屏幕上各块的百分比之和才等于 100%，同时不把它们伪装成上下文块。
-function contextRemainder(
-  total: number | undefined,
-  input: number | undefined,
-): HTMLElement | null {
-  if (total === undefined || input === undefined || input <= 0 || total >= input) return null;
-  const missing = input - total;
-  const share = (missing / input) * 100;
-  return node(
-    'p',
-    `未归入内容块 ≈${formatTokens(missing)} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
-    'context-remainder',
-  );
-}
-
-// 内容块与 JSON 路径一一对应；拿不到路径（例如本次响应、图片）就不显示数字。
-function unitTokens(path: string | undefined): number | undefined {
-  if (path === undefined || tokenUnknownImages.includes(path)) return undefined;
-  if (tokenImageUnits[path] !== undefined) return tokenImageUnits[path];
-  const value = tokenUnits[path];
-  if (value === undefined) return undefined;
-  const factor =
-    path === 'tools' || path.startsWith('tools[') ? tokenProfile.tools : tokenProfile.messages;
-  return Math.round(value * factor);
-}
-// Index each unit once: collapsed rounds must not rescan every token unit for every message.
-let indexedTokenUnits: typeof tokenUnits | undefined;
-let indexedImageUnits: typeof tokenImageUnits | undefined;
-let indexedUnknownImages: typeof tokenUnknownImages | undefined;
-let indexedUnknownReasoning: typeof tokenUnknownReasoning | undefined;
-let tokensByMessage = new Map<number, { text: number; images: number; unknown: boolean }>();
-function indexMessageTokens() {
-  if (
-    indexedTokenUnits === tokenUnits &&
-    indexedImageUnits === tokenImageUnits &&
-    indexedUnknownImages === tokenUnknownImages &&
-    indexedUnknownReasoning === tokenUnknownReasoning
-  )
-    return;
-  indexedTokenUnits = tokenUnits;
-  indexedImageUnits = tokenImageUnits;
-  indexedUnknownImages = tokenUnknownImages;
-  indexedUnknownReasoning = tokenUnknownReasoning;
-  tokensByMessage = new Map();
-  const unit = (path: string) => {
-    const match = /^messages\[(\d+)\](?:\.|$)/.exec(path);
-    if (!match) return undefined;
-    const index = Number(match[1]);
-    let value = tokensByMessage.get(index);
-    if (!value) {
-      value = { text: 0, images: 0, unknown: false };
-      tokensByMessage.set(index, value);
-    }
-    return value;
-  };
-  for (const [path, count] of Object.entries(tokenUnits)) {
-    if (/\.skills\[\d+\]$/.test(path)) continue;
-    const value = unit(path);
-    if (value) value.text += count;
-  }
-  for (const [path, count] of Object.entries(tokenImageUnits)) {
-    const value = unit(path);
-    if (value) value.images += count;
-  }
-  for (const path of [...tokenUnknownImages, ...tokenUnknownReasoning]) {
-    const value = unit(path);
-    if (value) value.unknown = true;
-  }
-}
-// 一条消息的估算值 = 该消息名下所有单元之和（正文分段、思考、工具调用等）。
-function messageTokens(indexes: number[]): number | undefined {
-  if (!tokenReady) return undefined;
-  indexMessageTokens();
-  let total = 0;
-  let images = 0;
-  for (const index of indexes) {
-    const value = tokensByMessage.get(index);
-    if (value?.unknown) return undefined;
-    // 补显示的思考没进请求，units 里没有它，单独加上才和消息块的显示对得上。
-    total += (value?.text ?? 0) + (backfilledTokens[index] ?? 0);
-    images += value?.images ?? 0;
-  }
-  return Math.round(total * tokenProfile.messages) + images;
-}
-const blockLabels: Record<string, string> = {
-  text: '文本',
-  thinking: '思考',
-  call: '工具调用',
-  result: '工具结果',
-  image: '图片',
-  unknown: '未知内容',
-  system: '系统提示词',
-  skills: 'Skills',
-  mcp: 'MCP',
-  plugin: '插件消息',
-  memory: '记忆／项目指令',
-  tools: '工具定义',
-};
-function skillsContent(text: string, path?: string): HTMLElement | null {
-  const entries = Array.from(text.matchAll(/<skill>\s*<name>([^<]*)<\/name>[\s\S]*?<\/skill>/g));
-  if (!entries.length) return null;
-  const list = node('div', undefined, 'skill-list');
-  let offset = 0;
-  for (const [index, entry] of entries.entries()) {
-    const between = text.slice(offset, entry.index);
-    if (between.trim()) list.append(node('pre', between));
-    const name = (entry[1] ?? '').replace(
-      /&(amp|lt|gt|quot|apos);/g,
-      (_match, entity: string) =>
-        ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[entity] ?? _match,
-    );
-    const item = node('details', undefined, 'tool-item');
-    const summary = node('summary');
-    const tokens = unitTokens(path === undefined ? undefined : `${path}.skills[${index}]`);
-    summary.append(
-      blockShare(tokens),
-      node('strong', name, 'tool-name'),
-      node('span', blockTokenLabel(tokens), 'block-tokens'),
-    );
-    const body = node('div', undefined, 'tool-body');
-    body.tabIndex = 0;
-    let raw = false;
-    const render = () => {
-      item.dataset.view = raw ? 'raw' : 'rendered';
-      body.dataset.view = item.dataset.view;
-      body.title = raw
-        ? '原文 · 双击或按 Enter 返回渲染内容'
-        : '渲染内容 · 双击或按 Enter 查看原文';
-      body.setAttribute('aria-label', body.title);
-      if (raw) {
-        body.replaceChildren(node('pre', entry[0]));
-      } else {
-        const description = /<description>([\s\S]*?)<\/description>/.exec(entry[0])?.[1] ?? '';
-        const location = /<location>([\s\S]*?)<\/location>/.exec(entry[0])?.[1] ?? '';
-        body.replaceChildren(node('p', description, 'tool-description'), node('p', location));
-      }
-    };
-    const toggle = () => {
-      raw = !raw;
-      render();
-    };
-    // A collapsed block shows no content, so the dashed "raw" border would claim a state the page
-    // cannot show. Closing the block returns it to the rendered view.
-    item.addEventListener('toggle', () => {
-      if (item.open || !raw) return;
-      raw = false;
-      render();
-    });
-    item.addEventListener('dblclick', (event) => {
-      event.stopPropagation();
-      event.preventDefault();
-      item.open = true;
-      toggle();
-    });
-    body.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && event.target === body) {
-        event.preventDefault();
-        event.stopPropagation();
-        toggle();
-      }
-    });
-    contentViewControls.set(item, {
-      key: `skill:${index}:${name}`,
-      read: () => ({ raw }),
-      restore: (view) => {
-        raw = view.open && (view.raw ?? false);
-        render();
-      },
-    });
-    render();
-    item.append(summary, body);
-    list.append(item);
-    offset = entry.index + entry[0].length;
-  }
-  if (offset < text.length) list.append(node('pre', text.slice(offset)));
-  return list;
-}
-
-function deletedMessageCard(
-  change: RequestTextChange,
-  originalIndex: number,
-  calls: Map<string, string>,
-): HTMLElement {
-  const parsed = parseDeletedMessage(change.before);
-  if (parsed) {
-    // 复用正常消息的渲染管线（Markdown、分段、工具调用、双击切原文），仅标记为已删除且不计入本次 token。
-    const item = renderMessage(parsed, originalIndex, calls, true, true);
-    delete item.dataset.messageIndex;
-    item.dataset.deletedIndex = String(originalIndex);
-    addClass(item, 'message-diff-edit');
-    addClass(item, 'message-diff-deleted');
-    const heading = findElement(item, (el) => el.tagName.toLowerCase() === 'h3');
-    if (heading) {
-      heading.textContent = `已删除 · ${heading.textContent}`;
-      heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
-    }
-    for (const blockEl of collectElements(
-      item,
-      (el) => el.tagName.toLowerCase() === 'details' && el.className.includes('content-block'),
-    )) {
-      addClass(blockEl, 'diff-has-edit');
-    }
-    return item;
-  }
-  const item = node('article', undefined, 'message message-diff-edit message-diff-deleted');
-  item.dataset.deletedIndex = String(originalIndex);
-  const heading = node('h3', `已删除的历史消息（原位置 #${originalIndex + 1}）`);
-  heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
-  item.append(heading);
-  const pre = node('pre', undefined, 'context-diff-text');
-  pre.append(node('del', change.before ?? '', 'context-diff-del'));
-  item.append(pre);
-  return item;
-}
-
-function block(
-  kind: string,
-  value: unknown,
-  description = '',
-  rawValue: unknown = value,
-  expanded = false,
-  tokens?: number,
-  path?: string,
-  shareTitle?: string,
-  diffInfo?: BlockDiffInfo,
-) {
-  let shownValue = value;
-  let shownRaw = rawValue;
-  const box = node('details', undefined, `content-block block-${kind}`);
-  if (path !== undefined) box.dataset.tokenPath = path;
-  // Collapsed by default; only the newest answered turn is opened by render().
-  box.open = expanded;
-  const summary = node('summary');
-  // 正文、原始 JSON 和图片标记都等到第一次展开再构造：折叠时只建标题里的预览。
-  let text: string | undefined;
-  const textOfValue = () => (text ??= textOf(shownValue));
-  let rawText: string | undefined;
-  const textOfRaw = () => (rawText ??= shownRaw === shownValue ? textOfValue() : textOf(shownRaw));
-  const previewSource =
-    kind === 'image' ? undefined : kind === 'call' ? callPreview(shownValue) : textOfValue();
-  const preview = previewSource === undefined ? '' : previewOf(previewSource);
-  const previewNode = node(
-    'span',
-    preview,
-    kind === 'call' ? 'block-preview call-command' : 'block-preview',
-  );
-  // 命令可能很长，标题只显示截断后的预览，悬停仍能拿到完整命令。
-  if (kind === 'call' && previewSource) previewNode.title = previewSource;
-  const blockChanges = diffInfo ? [...diffInfo.textChanges, ...diffInfo.extraChanges] : [];
-  const hasBlockEdit = blockChanges.some((c) => c.kind === 'edit');
-  const hasBlockAppend =
-    Boolean(diffInfo?.addedWhole) || blockChanges.some((c) => c.kind === 'append');
-  if (hasBlockEdit) addClass(box, 'diff-has-edit');
-  else if (hasBlockAppend) addClass(box, 'diff-has-new');
-  summary.append(
-    blockShare(tokens, shareTitle),
-    node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
-    ...(hasBlockEdit
-      ? [node('span', '前文差异', 'diff-tag diff-tag-edit')]
-      : hasBlockAppend
-        ? [node('span', diffInfo?.addedWhole ? '新增' : '末尾追加', 'diff-tag diff-tag-new')]
-        : []),
-    node('span', description, 'block-description'),
-    previewNode,
-    node('span', blockTokenLabel(tokens), 'block-tokens'),
-  );
-  const body = node('div', undefined, 'block-body');
-  body.tabIndex = 0;
-  const jsonState: JsonWrapState = { wrapped: false };
-  let raw = false;
-  let remoteImageLoaded = false;
-  let populated = false;
-  // Compact current-context images arrive as path-addressed stubs; fetch the exact part on first
-  // expansion and leave the legacy full-payload rendering untouched.
-  let compactImageLoaded = false;
-  let compactImageState: 'idle' | 'loading' | 'error' = 'idle';
-  let compactImageError = '';
-  const loadCompactImage = async (ref: string) => {
-    const expected = piCurrentSnapshotId;
-    const version = piCurrentVersion;
-    const params = new URLSearchParams({
-      session: sessionId ?? '',
-      snapshot: expected ?? '',
-      path: ref,
-    });
-    if (piCurrentInstance) params.set('instance', piCurrentInstance);
-    try {
-      const loaded = await api<{ snapshotId: string; value: unknown }>(
-        `/api/pi/current/content?${params}`,
-      );
-      if (version !== piCurrentVersion || expected !== piCurrentSnapshotId) return;
-      shownValue = loaded.value;
-      shownRaw = loaded.value;
-      text = undefined;
-      rawText = undefined;
-      compactImageLoaded = true;
-      compactImageState = 'idle';
-      renderBody();
-    } catch (error) {
-      if (version !== piCurrentVersion || expected !== piCurrentSnapshotId || isAbort(error))
-        return;
-      compactImageState = 'error';
-      compactImageError =
-        error instanceof ApiResponseError && error.status === 409
-          ? '当前上下文已更新，请刷新页面'
-          : error instanceof Error
-            ? error.message
-            : String(error);
-      renderBody();
-    }
-  };
-  const renderBody = () => {
-    populated = true;
-    body.dataset.view = raw ? 'raw' : 'rendered';
-    box.dataset.view = body.dataset.view;
-    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
-    body.setAttribute('aria-label', body.title);
-    const image = kind === 'image' ? object(shownValue) : undefined;
-    const loom = object(image?.loom);
-    const loomRef = typeof loom?.ref === 'string' ? loom.ref : undefined;
-    if (kind === 'image' && loomRef && !compactImageLoaded) {
-      if (compactImageState === 'idle') {
-        compactImageState = 'loading';
-        void loadCompactImage(loomRef);
-      }
-      if (!raw) {
-        if (compactImageState === 'error') {
-          const retry = node('button', '重新加载图片');
-          retry.type = 'button';
-          retry.addEventListener('click', () => {
-            compactImageState = 'idle';
-            compactImageError = '';
-            renderBody();
-          });
-          body.replaceChildren(node('p', `图片按需加载失败：${compactImageError}`, 'note'), retry);
-        } else body.replaceChildren(node('p', '正在加载图片…', 'muted'));
-        return;
-      }
-    }
-    const source = object(image?.source);
-    const url =
-      typeof image?.image_url === 'string' ? image.image_url : object(image?.image_url)?.url;
-    const data = image?.data ?? source?.data;
-    const mime = image?.mimeType ?? image?.media_type ?? source?.media_type;
-    const src =
-      typeof url === 'string'
-        ? url
-        : typeof data === 'string' && typeof mime === 'string'
-          ? `data:${mime};base64,${data}`
-          : '';
-    if (!raw && /^https?:\/\//i.test(src) && !remoteImageLoaded) {
-      const load = node('button', '加载外部图片');
-      load.setAttribute('type', 'button');
-      load.addEventListener('click', () => {
-        remoteImageLoaded = true;
-        renderBody();
-      });
-      const urlText = node('span', src, 'muted');
-      const wrap = node('div', undefined, 'remote-image-guard');
-      wrap.append(load, urlText);
-      body.replaceChildren(wrap);
-    } else if (!raw && /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
-      const preview = node('img', undefined, 'image-preview');
-      preview.setAttribute('referrerpolicy', 'no-referrer');
-      preview.setAttribute('src', src);
-      preview.setAttribute('alt', '图片');
-      preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));
-      body.replaceChildren(preview);
-    } else {
-      const textChanges =
-        !raw && typeof shownValue === 'string' ? (diffInfo?.textChanges ?? []) : [];
-      const extraChanges = !raw ? (diffInfo?.extraChanges ?? []) : [];
-      const main =
-        textChanges.length > 0
-          ? renderDiffText(textOfValue(), textChanges)
-          : raw || typeof shownValue !== 'string'
-            ? jsonOrPre(textOfRaw(), false, jsonState)
-            : kind === 'skills'
-              ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
-              : renderedContent(textOfValue(), jsonState);
-      if (extraChanges.length > 0) body.replaceChildren(renderInlineDiffList(extraChanges), main);
-      else body.replaceChildren(main);
-    }
-  };
-  blockPopulate.set(box, () => {
-    if (!populated) renderBody();
-  });
-  const toggle = () => {
-    raw = !raw;
-    renderBody();
-  };
-  // Closing the block hides the content, so the dashed raw border must not survive it.
-  box.addEventListener('toggle', () => {
-    // 第一次展开才建正文；已经建过就保持用户当前的视图。
-    if (box.open) {
-      if (!populated) renderBody();
-      return;
-    }
-    if (!raw) return;
-    raw = false;
-    renderBody();
-  });
-  summary.addEventListener('dblclick', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    // 折叠状态下双击标题：展开并切到原文，否则只能看到虚线边框却没有内容。
-    box.open = true;
-    raw = !raw;
-    renderBody();
-  });
-  body.addEventListener('dblclick', toggle);
-  body.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target === body) {
-      event.preventDefault();
-      toggle();
-    }
-  });
-  // 折叠时也要能看出当前视图；正文节点等真正展开时再建。
-  body.dataset.view = 'rendered';
-  box.dataset.view = 'rendered';
-  body.title = '渲染内容 · 双击或按 Enter 查看原文';
-  body.setAttribute('aria-label', body.title);
-  contentViewControls.set(box, {
-    key: `block:${kind}:${path ?? description}`,
-    read: () => ({ raw, wrapped: jsonState.wrapped }),
-    restore: (view) => {
-      const nextRaw = view.open && (view.raw ?? false);
-      const wrapped = view.wrapped ?? false;
-      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
-      raw = nextRaw;
-      jsonState.wrapped = wrapped;
-      if (view.open && (!populated || changed)) renderBody();
-      else if (!view.open) populated = false;
-    },
-  });
-  if (expanded) renderBody();
-  box.append(summary, body);
-  return box;
-}
-// Fields that carry context: every other request field is reported outside the context sequence.
-const contextFields = new Set(['messages', 'tools']);
-// Request fields that never reach the model as context: one compact line above the context.
-function requestMeta(request: object) {
-  const chips: HTMLElement[] = [];
-  for (const [key, value] of Object.entries(request)) {
-    if (value === undefined || contextFields.has(key) || key === 'model') continue;
-    const { text, full } = chipValue(value);
-    const chip = node('span', undefined, 'chip');
-    chip.title = `${key} = ${full}`;
-    chip.append(node('span', key, 'chip-key'), node('span', text, 'chip-value'));
-    chips.push(chip);
-  }
-  if (!chips.length) return null;
-  const row = node('section', undefined, 'request-meta');
-  row.append(node('span', '请求参数（不进入上下文）', 'request-meta-label'), ...chips);
-  return row;
-}
-function toolEntry(tool: unknown, index: number, tokens?: number, edits?: RequestTextChange[]) {
-  const call = object(tool);
-  const fn = object(call?.function) ?? call;
-  const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
-  const description = typeof fn?.description === 'string' ? fn.description : '';
-  const item = node('details', undefined, 'tool-item');
-  item.dataset.tokenPath = `tools[${index}]`;
-  const hasEdit = Boolean(edits?.length);
-  if (hasEdit) addClass(item, 'diff-has-edit');
-  // Collapsed by default: 18 expanded tools make the page ~14k px tall.
-  item.open = false;
-  const summary = node('summary');
-  summary.append(
-    blockShare(tokens),
-    node('strong', name, 'tool-name'),
-    ...(hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
-    node('span', blockTokenLabel(tokens), 'block-tokens'),
-  );
-  const body = node('div', undefined, 'tool-body');
-  body.tabIndex = 0;
-  const jsonState: JsonWrapState = { wrapped: false };
-  let raw = false;
-  let populated = false;
-  const descPathA = `tools[${index}].function.description`;
-  const descPathB = `tools[${index}].description`;
-  const descChanges = (edits ?? []).filter(
-    (c) => (c.path === descPathA || c.path === descPathB) && c.range !== undefined,
-  );
-  const otherEdits = (edits ?? []).filter((c) => !descChanges.includes(c));
-  const renderBody = () => {
-    populated = true;
-    body.dataset.view = raw ? 'raw' : 'rendered';
-    item.dataset.view = body.dataset.view;
-    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
-    body.setAttribute('aria-label', body.title);
-    if (raw) {
-      body.replaceChildren(jsonOrPre(textOf(tool), false, jsonState));
-      return;
-    }
-    const parts: HTMLElement[] = [];
-    if (otherEdits.length > 0) parts.push(renderInlineDiffList(otherEdits));
-    if (descChanges.length > 0 && description) {
-      const descWrap = node('div', undefined, 'tool-description');
-      descWrap.append(renderDiffText(description, descChanges));
-      parts.push(descWrap);
-    } else {
-      parts.push(node('p', description || '无描述', 'tool-description'));
-    }
-    parts.push(jsonOrPre(textOf(fn?.parameters ?? {}), false, jsonState));
-    body.replaceChildren(...parts);
-  };
-  blockPopulate.set(item, () => {
-    if (!populated) renderBody();
-  });
-  const toggle = () => {
-    raw = !raw;
-    renderBody();
-  };
-  // Closing the block hides the content, so the dashed raw border must not survive it.
-  item.addEventListener('toggle', () => {
-    if (item.open) {
-      // 工具定义可能很大（几十个参数）：第一次展开才序列化。
-      if (!populated) renderBody();
-      return;
-    }
-    if (!raw) return;
-    raw = false;
-    renderBody();
-  });
-  summary.addEventListener('dblclick', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    item.open = true;
-    raw = !raw;
-    renderBody();
-  });
-  body.addEventListener('dblclick', toggle);
-  body.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target === body) {
-      event.preventDefault();
-      toggle();
-    }
-  });
-  body.dataset.view = 'rendered';
-  item.dataset.view = 'rendered';
-  contentViewControls.set(item, {
-    key: `tool:${index}:${name}`,
-    read: () => ({ raw, wrapped: jsonState.wrapped }),
-    restore: (view) => {
-      const nextRaw = view.open && (view.raw ?? false);
-      const wrapped = view.wrapped ?? false;
-      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
-      raw = nextRaw;
-      jsonState.wrapped = wrapped;
-      if (view.open && (!populated || changed)) renderBody();
-      else if (!view.open) populated = false;
-    },
-  });
-  item.append(summary, body);
-  return item;
-}
-// Tool definitions are context too: one block in their request position, one entry per tool.
-function toolsBlock(value: unknown, diff?: ContextDiffIndex) {
-  const tools = Array.isArray(value) ? value : [];
-  const total = unitTokens('tools');
-  const counts = blockTokenLabel(total);
-  const box = node('details', undefined, 'content-block block-tools');
-  box.dataset.tokenPath = 'tools';
-  if (diff?.toolsHasEdit) addClass(box, 'diff-has-edit');
-  box.open = false;
-  const summary = node('summary');
-  summary.append(
-    blockShare(total),
-    node('span', blockLabels.tools, 'badge badge-tools'),
-    ...(diff?.toolsHasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
-    node('span', `${tools.length} 个工具，按请求顺序`, 'block-description'),
-    node('span', counts, 'block-tokens'),
-  );
-  const body = node('div', undefined, 'tool-list');
-  if (diff?.toolsWholeChanges.length) {
-    body.append(renderInlineDiffList(diff.toolsWholeChanges));
-  }
-  tools.forEach((tool, index) => {
-    body.append(toolEntry(tool, index, unitTokens(`tools[${index}]`), diff?.toolEdits.get(index)));
-  });
-  box.append(summary, body);
-  return box;
-}
-// A foldable group of messages: one shared shape for the leading instructions and for one turn of
-// the conversation. The heading says what the group holds; the messages inside keep their own
-// headings and content blocks, so nothing is flattened or reordered.
-// 描述由若干段拼成，个别段（如图片张数）带自己的样式，所以用文本节点而不是大段字符串。
-function descriptionSpan(description: string | (string | HTMLElement)[]) {
-  const span = node('span', undefined, 'block-description');
-  if (typeof description === 'string') {
-    span.textContent = description;
-    return span;
-  }
-  for (const part of description) span.append(typeof part === 'string' ? node('span', part) : part);
-  return span;
-}
-function groupBlock(
-  boxClass: string,
-  badgeClass: string,
-  label: string,
-  // 描述可以是纯文本，也可以是分段的文本与节点（标题里某些信息要单独上色）。
-  description: string | (string | HTMLElement)[],
-  opened: boolean,
-  fill: (body: HTMLElement) => void,
-  tokens?: number,
-  covers?: (key: string) => boolean,
-  tags: HTMLElement[] = [],
-) {
-  const box = node('details', undefined, `content-block ${boxClass}`);
-  box.open = opened;
-  const summary = node('summary');
-  const counts = blockTokenLabel(tokens);
-  summary.append(
-    blockShare(tokens),
-    node('span', label, `badge ${badgeClass}`),
-    descriptionSpan(description),
-    ...tags,
-    node('span', counts, 'block-tokens'),
-  );
-  const body = node('div', undefined, 'fold-list');
-  // 一轮旧对话可能包含几百条消息：折叠时只建标题，第一次展开才构造消息和自己的正文。
-  let populated = false;
-  const populate = () => {
-    if (populated) return;
-    populated = true;
-    fill(body);
-  };
-  if (opened) populate();
-  box.addEventListener('toggle', () => {
-    if (box.open) populate();
-  });
-  if (covers) {
-    groupCovers.set(box, covers);
-    groupPopulate.set(box, populate);
-  }
-  if (boxClass === 'block-round') {
-    box.addEventListener('dblclick', (event) => {
-      const target = event.target as Element | null;
-      const classes = target?.className?.split(' ') ?? [];
-      // Blank padding lives on the group, its header row and the message article. Text and
-      // rendered content still keep their own double-click actions, such as the raw view.
-      if (
-        !box.open ||
-        (target !== box && target !== summary && target !== body && !classes.includes('message'))
-      )
-        return;
-      event.preventDefault();
-      box.open = false;
-    });
-  }
-  box.append(summary, body);
-  return box;
-}
-// The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
-// (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
-// prefix is one block on the page.
-function instructionsBlock(
-  messages: Record<string, unknown>[],
-  calls: Map<string, string>,
-  lastUser: number,
-  tokens?: number,
-  diff?: ContextDiffIndex,
-  deleted: { index: number; change: RequestTextChange }[] = [],
-) {
-  const chars = messages.reduce((total, message) => total + messageChars(message), 0);
-  const hasEdit =
-    deleted.length > 0 || messages.some((_, index) => diff?.editedMessages.has(index));
-  const tags = hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : [];
-  const box = groupBlock(
-    'block-instructions',
-    'badge-system',
-    '系统指令',
-    `${messages.length} 条消息 · ${chars} 字符`,
-    false,
-    (body) => {
-      messages.forEach((message, index) => {
-        body.append(renderMessage(message, index, calls, index === lastUser, false, diff));
-      });
-      for (const item of deleted) {
-        body.append(deletedMessageCard(item.change, item.index, calls));
-      }
-    },
-    tokens,
-    (key) =>
-      messages.some((_, index) => String(index) === key) ||
-      deleted.some((item) => `del:${item.index}` === key),
-    tags,
-  );
-  if (hasEdit) addClass(box, 'diff-has-edit');
-  return box;
-}
-function userPreview(message: Record<string, unknown>): string {
-  // The heading should show what the user said, not the raw JSON envelope of a segmented message.
-  const parts = Array.isArray(message.content) ? message.content : [message.content];
-  const raw = parts
-    .map((part) => (typeof part === 'string' ? part : String(object(part)?.text ?? '')))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  // Same rule as the session title: drop leading paired markers some clients prepend, keep the rest.
-  const stripped = raw.replace(/^(?:<[^<>]{1,120}>[^<>]*<\/[^<>]{1,120}>\s*)+/u, '').trim();
-  const text = stripped || raw;
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
-}
-// One turn: the user's message plus everything the agent did before answering (tool calls, results,
-// intermediate replies). A new turn starts at each user message, so rounds line up with the
-// conversation the model actually sees. The model's reply to the newest turn belongs to that turn;
-// it is marked because it is not part of this request's context yet.
-function roundBlock(
-  messages: Record<string, unknown>[],
-  indexes: number[],
-  number: number,
-  calls: Map<string, string>,
-  lastUser: number,
-  opened: boolean,
-  reply: Record<string, unknown>[] = [],
-  tokens?: number,
-  diff?: ContextDiffIndex,
-  deleted: { index: number; change: RequestTextChange }[] = [],
-) {
-  const first = messages[indexes[0] ?? 0] ?? {};
-  const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
-  const images = indexes.reduce((total, index) => total + messageImages(messages[index] ?? {}), 0);
-  const hasEdit = deleted.length > 0 || indexes.some((index) => diff?.editedMessages.has(index));
-  const hasNew =
-    reply.length > 0 ||
-    indexes.some(
-      (index) =>
-        diff?.appendedMessages.has(index) ||
-        diff?.messageAppends.has(index) ||
-        (diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser),
-    );
-  // 图片张数单独上色，一眼能看出这一轮带了图片；没有图片时仍是纯文本。
-  const counts = `${userPreview(first)} · ${indexes.length} 条消息`;
-  const description = images
-    ? [counts, node('span', ` · ${images} 张图片`, 'round-images'), ` · ${chars} 字符`]
-    : `${counts} · ${chars} 字符`;
-  const tags: HTMLElement[] = [];
-  if (hasEdit) tags.push(node('span', '前文差异', 'diff-tag diff-tag-edit'));
-  if (hasNew) tags.push(node('span', '最新收发', 'diff-tag diff-tag-new'));
-  const box = groupBlock(
-    'block-round',
-    'badge-round',
-    `第 ${number} 轮`,
-    description,
-    opened,
-    (body) => {
-      const deletedByPos = new Map<number, { index: number; change: RequestTextChange }[]>();
-      const trailingDeleted: { index: number; change: RequestTextChange }[] = [];
-      for (const item of deleted) {
-        const anchor = indexes.find((idx) => idx >= item.index);
-        if (anchor === undefined) trailingDeleted.push(item);
-        else {
-          const list = deletedByPos.get(anchor) ?? [];
-          list.push(item);
-          deletedByPos.set(anchor, list);
-        }
-      }
-      for (const index of indexes) {
-        for (const item of deletedByPos.get(index) ?? []) {
-          body.append(deletedMessageCard(item.change, item.index, calls));
-        }
-        const initialNew = diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
-        body.append(
-          renderMessage(
-            messages[index] ?? {},
-            index,
-            calls,
-            index === lastUser || Boolean(diff?.appendedMessages.has(index)),
-            false,
-            diff,
-            false,
-            initialNew,
-          ),
-        );
-      }
-      for (const item of trailingDeleted) {
-        body.append(deletedMessageCard(item.change, item.index, calls));
-      }
-      if (!reply.length) return;
-      body.append(
-        node('div', `本次响应 · ${reply.length} 条消息（下一次请求才进入上下文）`, 'turn-response'),
-      );
-      reply.forEach((message, position) => {
-        body.append(
-          renderMessage(message, messages.length + position, calls, true, false, diff, true),
-        );
-      });
-    },
-    tokens,
-    (key) =>
-      indexes.some((index) => String(index) === key) ||
-      deleted.some((item) => `del:${item.index}` === key) ||
-      reply.some((_, position) => String(messages.length + position) === key),
-    tags,
-  );
-  if (hasEdit) addClass(box, 'diff-has-edit');
-  if (hasNew) addClass(box, 'diff-has-new');
-  return box;
-}
-// pi 原始请求（bili 改写前）只在展开时去取：它能直接说明模型到底收到了什么。
-function piOriginalRequestBlock(key: string) {
-  const box = node('details', undefined, 'content-block');
-  box.append(node('summary', 'pi 原始请求（bili 改写前）'));
-  const body = node('div', undefined, 'block-body');
-  let loaded = false;
-  box.addEventListener('toggle', async () => {
-    if (!box.open || loaded) return;
-    loaded = true;
-    body.replaceChildren(node('p', '读取中…', 'muted'));
-    try {
-      body.replaceChildren(
-        dump('请求体', await api<unknown>(`/api/pi/payload/${encodeURIComponent(key)}`), false),
-      );
-    } catch (error) {
-      loaded = false;
-      body.replaceChildren(node('p', `原始请求读取失败：${String(error)}`, 'note'));
-    }
-  });
-  box.append(body);
-  return box;
-}
-function renderMessage(
-  message: Record<string, unknown>,
-  index: number,
-  calls: Map<string, string>,
-  expanded = false,
-  excluded = false,
-  diff?: ContextDiffIndex,
-  isReply = false,
-  initialNew = false,
-) {
-  const role = String(message.role ?? 'unknown');
-  // Raw role names only: pi sends OpenAI-style roles, and a developer message is shown as system.
-  const shown = role === 'developer' ? 'system' : role;
-  const item = node('article', undefined, 'message');
-  item.dataset.role = role;
-  item.dataset.messageIndex = String(index);
-  const hasEdit = !isReply && Boolean(diff?.editedMessages.has(index));
-  const isAppended = !isReply && Boolean(diff?.appendedMessages.has(index));
-  const hasAppend = !isReply && Boolean(diff?.messageAppends.has(index));
-  const isNew = isReply || isAppended || hasAppend || initialNew;
-  if (hasEdit) addClass(item, 'message-diff-edit');
-  if (isNew) addClass(item, 'message-diff-new');
-  const result = role === 'tool' || role === 'function';
-  const toolName = message.name ?? calls.get(String(message.tool_call_id));
-  const tool = typeof toolName === 'string' ? toolName : '未知工具';
-  const association = result ? tool : '';
-  const heading = node(
-    'h3',
-    `${String(index + 1).padStart(2, '0')}  ${shown}${association ? ` ${association}` : ''}`,
-  );
-  const base = `messages[${index}]`;
-  const messageEdits = !isReply ? (diff?.messageEdits.get(index) ?? []) : [];
-  const insertedEarlier = messageEdits.some(
-    (c) => c.path === base && c.before === undefined && c.after !== undefined,
-  );
-  if (hasEdit)
-    heading.append(
-      node('span', insertedEarlier ? '前文新增' : '前文差异', 'diff-tag diff-tag-edit'),
-    );
-  if (isReply) heading.append(node('span', '本次回复', 'diff-tag diff-tag-new'));
-  else if (isAppended) heading.append(node('span', '本次新增', 'diff-tag diff-tag-new'));
-  else if (hasAppend) heading.append(node('span', '末尾追加', 'diff-tag diff-tag-new'));
-  else if (initialNew) heading.append(node('span', '本次发送', 'diff-tag diff-tag-new'));
-  item.append(heading);
-  const bodyNodes: HTMLElement[] = [];
-  const claimed = new Set<RequestTextChange>();
-  // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样，
-  // token 与占比用服务端为这段思考单独估的值（它不在请求的 units 里）。
-  const dropped = excluded ? undefined : droppedThinking[String(index)];
-  const droppedTokens = excluded ? undefined : backfilledTokens[index];
-  // 这一段没进请求，占比是「按实测输入估算」的对照值：悬停时说清，免得块加起来超过 100% 让人困惑。
-  if (dropped)
-    bodyNodes.push(
-      block(
-        'thinking',
-        dropped,
-        '',
-        dropped,
-        expanded,
-        droppedTokens === undefined ? undefined : Math.round(droppedTokens * tokenProfile.messages),
-        undefined,
-        '这段思考没随本次请求发送；占比按估算对照，模型并没收到',
-      ),
-    );
-  if (
-    !excluded &&
-    role === 'user' &&
-    detail?.inferredUserTokens?.index === index &&
-    !historyViewLeaf
-  ) {
-    bodyNodes.push(
-      node(
-        'p',
-        `基于相邻请求差值反推 ≈${formatTokens(detail.inferredUserTokens.tokens)} token`,
-        'muted',
-      ),
-    );
-  }
-  const add = (
-    kind: string,
-    value: unknown,
-    description = '',
-    rawValue: unknown = value,
-    path?: string,
-    sectionRange?: { start: number; end: number },
-  ) =>
-    bodyNodes.push(
-      block(
-        kind,
-        value,
-        description,
-        rawValue,
-        expanded,
-        excluded ? undefined : unitTokens(path),
-        path,
-        undefined,
-        !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
-      ),
-    );
-  const addReasoning = (value: unknown, description: string, path: string | undefined) => {
-    if (value == null || value === '') return;
-    if (Array.isArray(value)) {
-      value.forEach((part, index) => {
-        addReasoning(part, description, path === undefined ? undefined : `${path}[${index}]`);
-      });
-      return;
-    }
-    const part = object(value);
-    const signature =
-      part?.type === 'reasoning.signature' ? part.signature : part?.thinkingSignature;
-    const opaque =
-      part?.type === 'reasoning.encrypted' ||
-      part?.type === 'redacted_thinking' ||
-      part?.redacted === true ||
-      (typeof part?.encrypted_content === 'string' && part.encrypted_content.length > 0) ||
-      (typeof signature === 'string' &&
-        signature.length > 0 &&
-        !['reasoning', 'reasoning_content', 'reasoning_text'].includes(signature));
-    add(
-      'thinking',
-      readableReasoning(value) || '未提供可读思考文本。',
-      opaque ? '加密推理状态或签名 · token 未知；数字仅为可读部分估算' : description,
-      value,
-      path,
-    );
-  };
-  function content(value: unknown, envelope?: unknown, path?: string) {
-    if (Array.isArray(value)) {
-      value.forEach((part, position) => {
-        content(part, undefined, path === undefined ? undefined : `${path}[${position}]`);
-      });
-      return;
-    }
-    if (typeof value === 'string') {
-      // Empty placeholders carry no text; whitespace is retained because it can consume tokens.
-      if (!value.length) return;
-      if (role === 'system' || role === 'developer') {
-        // A structured part is one source object, even when its text contains section markers.
-        if (envelope !== undefined) {
-          add('system', value, '', undefined, path);
-          return;
-        }
-        // Explicit section delimiters only. Untagged plugin additions cannot be attributed.
-        const markers =
-          /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
-        let offset = 0;
-        let section = 0;
-        const sectionPath = () =>
-          path === undefined ? undefined : `${path}.sections[${section++}]`;
-        for (const match of value.matchAll(markers)) {
-          if (match.index > offset)
-            add('system', value.slice(offset, match.index), '', undefined, sectionPath(), {
-              start: offset,
-              end: match.index,
-            });
-          const tag = match[1] ?? '';
-          const kind = ['skills', 'available_skills'].includes(tag)
-            ? 'skills'
-            : tag.startsWith('mcp')
-              ? 'mcp'
-              : tag.startsWith('plugin')
-                ? 'plugin'
-                : 'memory';
-          add(kind, match[0], tag, undefined, sectionPath(), {
-            start: match.index,
-            end: match.index + match[0].length,
-          });
-          offset = match.index + match[0].length;
-        }
-        if (offset < value.length || !value.length)
-          add('system', value.slice(offset), '', undefined, sectionPath(), {
-            start: offset,
-            end: value.length,
-          });
-      } else add(result ? 'result' : 'text', value, association, undefined, path);
-      return;
-    }
-    const part = object(value);
-    const type = String(part?.type ?? 'unknown');
-    if (type === 'text' && typeof part?.text === 'string') {
-      content(part.text, part, path);
-    } else {
-      if (['thinking', 'reasoning', 'redacted_thinking'].includes(type)) {
-        addReasoning(value, type, path);
-        return;
-      }
-      const kind = ['tool_call', 'toolCall', 'tool_use'].includes(type)
-        ? 'call'
-        : ['tool_result'].includes(type)
-          ? 'result'
-          : ['image', 'image_url', 'input_image'].includes(type)
-            ? 'image'
-            : 'unknown';
-      // 非文本分段也带上路径，分块 token 才能落到思考、工具调用、图片这些子块上。
-      const description =
-        kind === 'call'
-          ? callDescription(value)
-          : kind === 'image' && path && tokenUnknownImages.includes(path)
-            ? '图片 token 未知'
-            : type;
-      add(kind, value, description, value, path);
-    }
-  }
-  // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
-  // so show it first even when an upstream serialized `content` ahead of `reasoning_content`.
-  const reasoning = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
-  const rank = (key: string) =>
-    reasoning.includes(key)
-      ? 0
-      : key === 'content'
-        ? 1
-        : key === 'tool_calls' || key === 'function_call'
-          ? 2
-          : 3;
-  for (const [key, value] of Object.entries(message).sort(([a], [b]) => rank(a) - rank(b))) {
-    if (key === 'role' || value === undefined) continue;
-    // The heading already shows which call a result answers.
-    if (result && (key === 'tool_call_id' || key === 'name')) continue;
-    if (key === 'content') {
-      if (value !== null) content(value, undefined, `${base}.content`);
-    } else if (key === 'output') {
-      add('result', value, association, value, `${base}.${key}`);
-    } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
-      addReasoning(value, key, `${base}.${key}`);
-    } else if (key === 'tool_calls' && Array.isArray(value)) {
-      for (const [position, call] of value.entries()) {
-        add('call', call, callDescription(call), call, `${base}.tool_calls[${position}]`);
-        const data = object(call);
-        const name = object(data?.function)?.name ?? data?.name;
-        if (typeof data?.id === 'string' && typeof name === 'string') calls.set(data.id, name);
-      }
-    } else if (key === 'function_call') {
-      add('call', value, callDescription(value), value, `${base}.function_call`);
-    } else {
-      add('unknown', value, key);
-    }
-  }
-  const unclaimed = messageEdits.filter((change) => !claimed.has(change));
-  if (unclaimed.length > 0) {
-    item.append(renderUnclaimedMessageDiff(unclaimed, base));
-  }
-  for (const child of bodyNodes) item.append(child);
-  return item;
-}
 function renderTokenMap(
   request: Record<string, unknown>,
   input?: number,
@@ -2242,12 +1140,12 @@ function renderTokenMap(
   return buildTokenMap(
     request,
     {
-      tokenUnits,
-      tokenImageUnits,
-      tokenUnknownImages,
-      tokenUnknownReasoning,
-      tokenProfile,
-      tokenReady,
+      tokenUnits: tokenState.units,
+      tokenImageUnits: tokenState.imageUnits,
+      tokenUnknownImages: tokenState.unknownImages,
+      tokenUnknownReasoning: tokenState.unknownReasoning,
+      tokenProfile: tokenState.profile,
+      tokenReady: tokenState.ready,
       onJumpToPath: (path) => {
         void jumpToTokenPath(path);
       },
@@ -2255,78 +1153,6 @@ function renderTokenMap(
     input,
     origins,
   );
-}
-
-let contextJumpHistory:
-  | { left: number; top: number; generation: number; key: 'ArrowLeft' | 'ArrowRight' }
-  | undefined;
-
-function scrollToContextTarget(target: HTMLElement, left: number, top: number): void {
-  contextJumpHistory = { left, top, generation: appendState.generation, key: 'ArrowLeft' };
-  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-}
-
-async function jumpToTokenPath(path: string): Promise<void> {
-  const left = window.scrollX;
-  const top = window.scrollY;
-  if (mode === 'raw') {
-    mode = 'conversation';
-    render();
-  }
-  const generation = appendState.generation;
-  const index = /^messages\[(\d+)\]/.exec(path)?.[1];
-  const content = el('content');
-  while (generation === appendState.generation) {
-    revealGroups(index);
-    const details = Array.from(content.querySelectorAll<HTMLElement>('details'));
-    let target = details.find((item) => item.dataset.tokenPath === path);
-    if (!target && index !== undefined) {
-      const message = Array.from(content.querySelectorAll<HTMLElement>('.message')).find(
-        (item) => item.dataset.messageIndex === index,
-      );
-      if (message) {
-        const candidates = Array.from(message.querySelectorAll<HTMLElement>('details'));
-        target =
-          candidates.find((item) => {
-            const candidate = item.dataset.tokenPath;
-            return (
-              candidate !== undefined &&
-              (path.startsWith(`${candidate}.`) ||
-                path.startsWith(`${candidate}[`) ||
-                candidate.startsWith(`${path}.`) ||
-                candidate.startsWith(`${path}[`))
-            );
-          }) ?? message;
-      }
-    }
-    if (target) {
-      if (target.parentElement) {
-        let ancestor: HTMLElement | null = target;
-        while (ancestor && ancestor !== content) {
-          if (ancestor.tagName.toLowerCase() === 'details')
-            (ancestor as HTMLDetailsElement).open = true;
-          ancestor = ancestor.parentElement;
-        }
-      } else {
-        for (const parent of details) {
-          if (
-            parent === target ||
-            Array.from(parent.querySelectorAll<HTMLElement>('details')).includes(target)
-          )
-            (parent as HTMLDetailsElement).open = true;
-        }
-      }
-      target.classList.remove('chart-jump-highlight');
-      void target.offsetWidth;
-      target.classList.add('chart-jump-highlight');
-      scrollToContextTarget(target, left, top);
-      return;
-    }
-    if (appendState.appendingGeneration !== generation) break;
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  }
-  if (generation === appendState.generation)
-    setMetaText('无法在当前上下文中定位该内容，可能已被移除或修改。');
 }
 
 let toolbarPrevTarget: string | undefined;
@@ -2455,25 +1281,27 @@ function drawPiCurrent(result: PiCurrentView): void {
         ),
       );
     const estimate = piCurrentTokens;
-    droppedThinking = {};
-    backfilledTokens = {};
-    tokenUnits = estimate?.units ?? {};
-    tokenImageUnits = estimate?.imageUnits ?? {};
-    tokenUnknownImages = estimate?.unknownImages ?? [];
-    tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
-    tokenProfile = profileOf(estimate?.scale);
-    tokenLegacy = typeof estimate?.scale === 'number';
-    tokenReady = estimate !== undefined;
-    tokenBaseMeasured = false;
+    tokenState.droppedThinking = {};
+    tokenState.backfilledTokens = {};
+    tokenState.inferredUserTokens = undefined;
+    tokenState.units = estimate?.units ?? {};
+    tokenState.imageUnits = estimate?.imageUnits ?? {};
+    tokenState.unknownImages = estimate?.unknownImages ?? [];
+    tokenState.unknownReasoning = estimate?.unknownReasoning ?? [];
+    tokenState.profile = profileOf(estimate?.scale);
+    tokenState.legacy = typeof estimate?.scale === 'number';
+    tokenState.ready = estimate !== undefined;
+    tokenState.baseMeasured = false;
     piInferredUserTokens = {};
     const total = estimate ? estimatedContextTokens(estimate) : undefined;
-    tokenBase = tokenUnknownImages.length || tokenUnknownReasoning.length ? undefined : total;
+    tokenState.base =
+      tokenState.unknownImages.length || tokenState.unknownReasoning.length ? undefined : total;
     build.append(
       node(
         'p',
         total === undefined
           ? 'Token 估算暂不可用。'
-          : `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，未知图片或推理状态不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+          : `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，未知图片或推理状态不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
         'request-metadata',
       ),
     );
@@ -2642,167 +1470,28 @@ function ensureRequestComparison(id: string, canCompare: boolean): RequestCompar
   return entry;
 }
 
-let lastDiffJumpFocus: HTMLElement | undefined;
-
-function highlightJumpFocus(target: HTMLElement) {
-  if (lastDiffJumpFocus) removeClass(lastDiffJumpFocus, 'diff-jump-focus');
-  addClass(target, 'diff-jump-focus');
-  lastDiffJumpFocus = target;
-  target.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-}
-
-let diffJumpSequence = 0;
-
-async function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
-  const jumpId = ++diffJumpSequence;
-  const generation = appendState.generation;
-  const content = el('content');
-  if (target.kind === 'tools' || target.kind === 'tool') {
-    const toolsBox = findElement(content, (item) =>
-      item.className.split(' ').includes('block-tools'),
-    ) as HTMLDetailsElement | undefined;
-    if (!toolsBox) return;
-    toolsBox.open = true;
-    if (target.kind === 'tools') {
-      highlightJumpFocus(toolsBox);
-      return;
-    }
-    const toolPath = `tools[${target.toolIndex}]`;
-    const toolItem = findElement(toolsBox, (item) => item.dataset.tokenPath === toolPath) as
-      | HTMLDetailsElement
-      | undefined;
-    if (!toolItem) {
-      highlightJumpFocus(toolsBox);
-      return;
-    }
-    toolItem.open = true;
-    blockPopulate.get(toolItem)?.();
-    const mark = findElement(toolItem, (item) => {
-      const cls = item.className.split(' ');
-      return cls.includes('context-diff-edit') || cls.includes('context-diff-del');
-    });
-    highlightJumpFocus(mark ?? toolItem);
-    return;
-  }
-  const locateCard = () => {
-    if (target.groupKey !== undefined) revealGroups(target.groupKey);
-    return target.kind === 'deleted'
-      ? findElement(content, (item) => item.dataset.deletedIndex === String(target.deletedIndex))
-      : findElement(content, (item) => item.dataset.messageIndex === String(target.messageIndex));
-  };
-  let card = locateCard();
-  while (!card && appendState.appendingGeneration === generation && jumpId === diffJumpSequence) {
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    if (jumpId !== diffJumpSequence || generation !== appendState.generation) return;
-    card = locateCard();
-  }
-  if (!card) return;
-  const blocks = collectElements(
-    card,
-    (item) =>
-      item.tagName.toLowerCase() === 'details' &&
-      item.className.split(' ').includes(modeKind === 'edit' ? 'diff-has-edit' : 'diff-has-new'),
-  );
-  for (const details of blocks) {
-    (details as HTMLDetailsElement).open = true;
-    blockPopulate.get(details)?.();
-  }
-  if (modeKind === 'new' && !blocks.length) {
-    // 新增消息展开其内部第一个折叠块，方便直接看到最新文本。
-    const firstBlock = findElement(
-      card,
-      (item) =>
-        item.tagName.toLowerCase() === 'details' && item.className.includes('content-block'),
-    );
-    if (firstBlock) {
-      (firstBlock as HTMLDetailsElement).open = true;
-      blockPopulate.get(firstBlock)?.();
-    }
-  }
-  const preferred = findElement(card, (item) => {
-    const cls = item.className.split(' ');
-    return modeKind === 'edit'
-      ? cls.includes('context-diff-edit') || cls.includes('context-diff-del')
-      : cls.includes('context-diff-append');
-  });
-  highlightJumpFocus(preferred ?? card);
-}
-
-function renderDiffJumpBar(
-  newTargets: DiffJumpTarget[],
-  editTargets: DiffJumpTarget[],
-  loading: boolean,
-): HTMLElement {
-  const bar = node('div', undefined, 'diff-jump-bar');
-  bar.setAttribute('role', 'region');
-  bar.setAttribute('aria-label', '快速跳转到高亮区域');
-
-  let newCursor = -1;
-  let editCursor = -1;
-
-  const newBtn = node('button', undefined, 'diff-jump-btn diff-jump-new') as HTMLButtonElement;
-  newBtn.type = 'button';
-  const newLabel = node('span', `最新收发 (${newTargets.length})`, 'diff-jump-label');
-  newBtn.append(node('span', undefined, 'diff-swatch diff-swatch-new'), newLabel);
-  newBtn.disabled = newTargets.length === 0;
-  newBtn.title = newTargets.length
-    ? '点击依次跳转到本次最新发送和收到的消息'
-    : '当前请求没有可跳转的最新收发消息';
-  newBtn.addEventListener('click', () => {
-    if (!newTargets.length) return;
-    newCursor = (newCursor + 1) % newTargets.length;
-    newLabel.textContent = `最新收发 ${newCursor + 1}/${newTargets.length}`;
-    const target = newTargets[newCursor];
-    if (target) jumpToDiffTarget(target, 'new');
-  });
-
-  const editBtn = node('button', undefined, 'diff-jump-btn diff-jump-edit') as HTMLButtonElement;
-  editBtn.type = 'button';
-  const editLabel = node(
-    'span',
-    loading ? '前文差异 …' : `前文差异 (${editTargets.length})`,
-    'diff-jump-label',
-  );
-  editBtn.append(node('span', undefined, 'diff-swatch diff-swatch-edit'), editLabel);
-  editBtn.disabled = loading || editTargets.length === 0;
-  editBtn.title = loading
-    ? '正在与上一次请求对比…'
-    : editTargets.length
-      ? '点击依次跳转到与上一次请求不同的前文区域'
-      : '前文与上一次请求无差异';
-  editBtn.addEventListener('click', () => {
-    if (!editTargets.length) return;
-    editCursor = (editCursor + 1) % editTargets.length;
-    editLabel.textContent = `前文差异 ${editCursor + 1}/${editTargets.length}`;
-    const target = editTargets[editCursor];
-    if (target) jumpToDiffTarget(target, 'edit');
-  });
-
-  bar.append(newBtn, editBtn);
-  return bar;
-}
-
 function render() {
   if (mode === 'pi-current' || !detail) return;
-  lastDiffJumpFocus = undefined;
+  clearDiffJumpFocus();
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const reconstructed = detail.source === 'pi-history';
   const offline = detail.source === 'pi-offline';
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
-  droppedThinking = detail.piThinking ?? {};
-  backfilledTokens = estimate?.backfilled ?? {};
-  tokenUnits = estimate?.units ?? {};
-  tokenImageUnits = estimate?.imageUnits ?? {};
-  tokenUnknownImages = estimate?.unknownImages ?? [];
-  tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
-  tokenLegacy = typeof estimate?.scale === 'number';
-  tokenProfile = profileOf(estimate?.scale);
-  tokenReady =
-    Object.keys(tokenUnits).length > 0 ||
-    Object.keys(tokenImageUnits).length > 0 ||
-    Object.keys(backfilledTokens).length > 0;
+  tokenState.droppedThinking = detail.piThinking ?? {};
+  tokenState.backfilledTokens = estimate?.backfilled ?? {};
+  tokenState.inferredUserTokens = !historyViewLeaf ? detail.inferredUserTokens : undefined;
+  tokenState.units = estimate?.units ?? {};
+  tokenState.imageUnits = estimate?.imageUnits ?? {};
+  tokenState.unknownImages = estimate?.unknownImages ?? [];
+  tokenState.unknownReasoning = estimate?.unknownReasoning ?? [];
+  tokenState.legacy = typeof estimate?.scale === 'number';
+  tokenState.profile = profileOf(estimate?.scale);
+  tokenState.ready =
+    Object.keys(tokenState.units).length > 0 ||
+    Object.keys(tokenState.imageUnits).length > 0 ||
+    Object.keys(tokenState.backfilledTokens).length > 0;
   renderTabs();
   const httpStatus = detail.status;
   const statusTone: MetaTone =
@@ -2889,8 +1578,8 @@ function render() {
   const cache = cacheStats(detail.response.usage);
   const input = cache.input;
   // 先用实测输入占位；没有 usage 时下面会用分块估算合计兜底。
-  tokenBase = input;
-  tokenBaseMeasured = input !== undefined;
+  tokenState.base = input;
+  tokenState.baseMeasured = input !== undefined;
   const output = cache.output;
   const cached = cache.cached;
   const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
@@ -2927,15 +1616,16 @@ function render() {
   let contextTotal: number | undefined;
   const helpNotes: HTMLElement[] = [];
   if (estimate) {
-    const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
+    const images = Object.values(tokenState.imageUnits).reduce((sum, count) => sum + count, 0);
     const total = estimatedContextTokens(estimate);
-    contextTotal = tokenUnknownImages.length || tokenUnknownReasoning.length ? undefined : total;
+    contextTotal =
+      tokenState.unknownImages.length || tokenState.unknownReasoning.length ? undefined : total;
     // 请求还在进行（没有 usage）时占比按分块估算合计算，避免整片空白；
     // 已经结束但缺 usage 的记录仍不显示占比，避免把估算值当成实测口径。
-    if (input === undefined && state === 'in_progress') tokenBase = contextTotal;
-    const hidden = tokenProfile.hidden ?? 0;
+    if (input === undefined && state === 'in_progress') tokenState.base = contextTotal;
+    const hidden = tokenState.profile.hidden ?? 0;
     const parts = [
-      `分块估算合计 ${tokenLabel(total)}${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+      `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
     ];
     if (images) parts.push('图片按 GPT-5.4 规则参考估算');
     if (hidden > 0) parts.push(`基线估算值 ≈${formatTokens(hidden)} token`);
@@ -2943,30 +1633,30 @@ function render() {
       const diff = input - total - hidden;
       parts.push(
         `实测输入 ${formatTokens(input)} token`,
-        `${tokenUnknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
+        `${tokenState.unknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
       );
     }
     stats.append(node('p', parts.join(' · '), 'usage-summary'));
     helpNotes.push(
       node(
         'p',
-        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenState.profile.messages}、工具定义 × ${tokenState.profile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
         'muted',
       ),
     );
     const calibrationNote = node(
       'p',
-      tokenLegacy
+      tokenState.legacy
         ? 'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。'
-        : tokenProfile.hidden === null
+        : tokenState.profile.hidden === null
           ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
-          : tokenProfile.hidden > 0
-            ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenProfile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
+          : tokenState.profile.hidden > 0
+            ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenState.profile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
             : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
-      tokenLegacy ? 'usage-warning' : 'muted',
+      tokenState.legacy ? 'usage-warning' : 'muted',
     );
     // 旧口径服务提醒属于异常提示，始终可见；其余口径说明收入折叠区。
-    if (tokenLegacy) stats.append(calibrationNote);
+    if (tokenState.legacy) stats.append(calibrationNote);
     else helpNotes.push(calibrationNote);
   }
   helpNotes.push(
@@ -3044,244 +1734,6 @@ function render() {
     contextTotal,
     diff: comparison.diff,
   });
-}
-function renderContext(
-  content: HTMLElement,
-  request: Record<string, unknown>,
-  replyMessages: Record<string, unknown>[] = [],
-  options: {
-    title?: string;
-    input?: number | undefined;
-    contextTotal?: number | undefined;
-    diff?: ContextDiffIndex | undefined;
-  } = {},
-) {
-  const { title = '请求上下文', input, contextTotal, diff } = options;
-  const calls = new Map<string, string>();
-  const received = node('section', undefined, 'message-section');
-  const messages = Array.isArray(request.messages)
-    ? request.messages.map((message) => object(message) ?? {})
-    : [];
-  const toolCount = Array.isArray(request.tools) ? request.tools.length : 0;
-  const imageCount = messages.reduce(
-    (count, message) =>
-      count +
-      (Array.isArray(message.content)
-        ? message.content.filter((part: unknown) => {
-            const item = object(part);
-            return (
-              item?.type === 'image_url' || item?.type === 'image' || item?.type === 'input_image'
-            );
-          }).length
-        : 0),
-    0,
-  );
-  // Show leading instructions together; later instruction messages keep their original positions.
-  const instruction = (message: Record<string, unknown>) =>
-    message.role === 'system' || message.role === 'developer';
-  let split = 0;
-  while (split < messages.length && instruction(messages[split] ?? {})) split += 1;
-  // A turn starts at a user message and runs until the next one: tool calls, results and interim
-  // replies all belong to that turn. Anything before the first user message stays on its own.
-  const leading: number[] = [];
-  const roleAt = (index: number) => messages[index]?.role;
-  let cursor = split;
-  while (cursor < messages.length && roleAt(cursor) !== 'user') {
-    leading.push(cursor);
-    cursor += 1;
-  }
-  const rounds: number[][] = [];
-  for (; cursor < messages.length; cursor += 1) {
-    const last = rounds[rounds.length - 1];
-    if (roleAt(cursor) === 'user' || last === undefined) rounds.push([cursor]);
-    else last.push(cursor);
-  }
-  // Only the newest user turn opens by default; earlier context stays collapsed.
-  const lastUser = messages.reduce(
-    (last, message, index) => (message.role === 'user' ? index : last),
-    -1,
-  );
-
-  // 将被删除的历史消息归属到最接近的区块，方便在上下文中展示并跳转。
-  const instructionsDeleted: { index: number; change: RequestTextChange }[] = [];
-  const leadingDeleted: { index: number; change: RequestTextChange }[] = [];
-  const roundDeleted: { index: number; change: RequestTextChange }[][] = rounds.map(() => []);
-  const orphanDeleted: { index: number; change: RequestTextChange }[] = [];
-  for (const item of diff?.deletedMessages ?? []) {
-    if (split > 0 && item.index < split) {
-      instructionsDeleted.push(item);
-      continue;
-    }
-    const leadingEnd = leading.length ? (leading[leading.length - 1] ?? split) + 1 : split;
-    if (leading.length > 0 && item.index < leadingEnd) {
-      leadingDeleted.push(item);
-      continue;
-    }
-    if (rounds.length > 0) {
-      let placed = false;
-      for (let i = 0; i < rounds.length; i++) {
-        const round = rounds[i] ?? [];
-        const nextStart = rounds[i + 1]?.[0];
-        if (nextStart === undefined || item.index < nextStart) {
-          roundDeleted[i]?.push(item);
-          placed = true;
-          break;
-        }
-        if (round.length && item.index <= (round[round.length - 1] ?? 0)) {
-          roundDeleted[i]?.push(item);
-          placed = true;
-          break;
-        }
-      }
-      if (!placed) roundDeleted[rounds.length - 1]?.push(item);
-    } else {
-      orphanDeleted.push(item);
-    }
-  }
-
-  // 收集红/绿快速跳转目标（按页面从上到下顺序）。
-  const newTargets: DiffJumpTarget[] = [];
-  const editTargets: DiffJumpTarget[] = [];
-  if (diff) {
-    if (diff.toolsWholeChanges.length) editTargets.push({ kind: 'tools' });
-    for (const toolIndex of [...diff.toolEdits.keys()].sort((a, b) => a - b)) {
-      editTargets.push({ kind: 'tool', toolIndex });
-    }
-    for (let index = 0; index < split; index++) {
-      if (diff.editedMessages.has(index)) {
-        editTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
-      }
-    }
-    for (const item of instructionsDeleted) {
-      editTargets.push({
-        kind: 'deleted',
-        deletedIndex: item.index,
-        groupKey: `del:${item.index}`,
-      });
-    }
-    for (const index of leading) {
-      if (diff.editedMessages.has(index))
-        editTargets.push({ kind: 'message', messageIndex: index });
-      if (diff.appendedMessages.has(index) || diff.messageAppends.has(index)) {
-        newTargets.push({ kind: 'message', messageIndex: index });
-      }
-    }
-    for (const item of leadingDeleted) {
-      editTargets.push({ kind: 'deleted', deletedIndex: item.index });
-    }
-    rounds.forEach((indexes, position) => {
-      const deletedHere = roundDeleted[position] ?? [];
-      for (const index of indexes) {
-        if (diff.editedMessages.has(index)) {
-          editTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
-        }
-        const initialNew = diff.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
-        if (diff.appendedMessages.has(index) || diff.messageAppends.has(index) || initialNew) {
-          newTargets.push({ kind: 'message', messageIndex: index, groupKey: String(index) });
-        }
-      }
-      for (const item of deletedHere) {
-        editTargets.push({
-          kind: 'deleted',
-          deletedIndex: item.index,
-          groupKey: `del:${item.index}`,
-        });
-      }
-      if (position === rounds.length - 1) {
-        replyMessages.forEach((_, replyPos) => {
-          const idx = messages.length + replyPos;
-          newTargets.push({ kind: 'message', messageIndex: idx, groupKey: String(idx) });
-        });
-      }
-    });
-    for (const item of orphanDeleted) {
-      editTargets.push({ kind: 'deleted', deletedIndex: item.index });
-    }
-    if (!rounds.length) {
-      replyMessages.forEach((_, replyPos) => {
-        newTargets.push({ kind: 'message', messageIndex: messages.length + replyPos });
-      });
-    }
-  }
-
-  received.append(
-    node(
-      'h2',
-      `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息 · ${imageCount} 张图片${
-        rounds.length ? ` · ${rounds.length} 轮对话` : ''
-      }`,
-    ),
-  );
-  if (diff) {
-    content.append(renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading'));
-  }
-  if (request.tools !== undefined) received.append(toolsBlock(request.tools, diff));
-  // The leading instruction run is one foldable block; a system message further down stays in place.
-  if (split > 0) {
-    const tokens = messageTokens(Array.from({ length: split }, (_, index) => index));
-    received.append(
-      instructionsBlock(
-        messages.slice(0, split),
-        calls,
-        lastUser,
-        tokens,
-        diff,
-        instructionsDeleted,
-      ),
-    );
-  }
-  for (const index of leading) {
-    received.append(
-      renderMessage(
-        messages[index] ?? {},
-        index,
-        calls,
-        index === lastUser || Boolean(diff?.appendedMessages.has(index)),
-        false,
-        diff,
-      ),
-    );
-  }
-  for (const item of leadingDeleted) {
-    received.append(deletedMessageCard(item.change, item.index, calls));
-  }
-  rounds.forEach((indexes, position) => {
-    const newest = position === rounds.length - 1;
-    const tokens = messageTokens(indexes);
-    received.append(
-      roundBlock(
-        messages,
-        indexes,
-        position + 1,
-        calls,
-        lastUser,
-        newest,
-        newest ? replyMessages : [],
-        tokens,
-        diff,
-        roundDeleted[position] ?? [],
-      ),
-    );
-  });
-  for (const item of orphanDeleted) {
-    received.append(deletedMessageCard(item.change, item.index, calls));
-  }
-  const remainder = contextRemainder(contextTotal, input);
-  if (remainder) received.append(remainder);
-  // 一轮长会话可能有几百个块：先插首屏，再按帧补齐，点击和输入不用排队等整棵 DOM。
-  const generation = ++appendState.generation;
-  const parts = Array.from(received.children, (item) => item as HTMLElement);
-  received.replaceChildren();
-  content.append(received);
-  appendBatched(received, parts, generation);
-  // A request without a user message has no turn to attach the reply to, so it keeps its own section.
-  if (!rounds.length && replyMessages.length) {
-    const reply = node('section', undefined, 'message-section');
-    reply.append(node('h2', `本次响应 · ${replyMessages.length} 条消息`));
-    for (const [index, message] of replyMessages.entries())
-      reply.append(renderMessage(message, messages.length + index, calls, true, false, diff, true));
-    content.append(reply);
-  }
 }
 const chartBox = { width: 640, height: 280, top: 28, right: 14, bottom: 44, left: 46 };
 // 旧服务的列表没有 usage。用量跟随当前摘要对象，只保留图表需要的数字；
@@ -6157,33 +4609,35 @@ async function renderPiHistory() {
     .filter((message): message is Record<string, unknown> => message !== undefined);
   // 和请求视图用同一套分块估算：服务端按同样的 JSON 路径算出 units，这里只负责取数和换算。
   const estimate = earlierEntries.length ? undefined : result.tokens;
-  tokenUnits = estimate?.units ?? {};
-  tokenImageUnits = estimate?.imageUnits ?? {};
-  tokenUnknownImages = estimate?.unknownImages ?? [];
-  tokenUnknownReasoning = estimate?.unknownReasoning ?? [];
-  tokenLegacy = typeof estimate?.scale === 'number';
-  tokenProfile = profileOf(estimate?.scale);
-  tokenReady = Object.keys(tokenUnits).length > 0 || Object.keys(tokenImageUnits).length > 0;
+  tokenState.units = estimate?.units ?? {};
+  tokenState.imageUnits = estimate?.imageUnits ?? {};
+  tokenState.unknownImages = estimate?.unknownImages ?? [];
+  tokenState.unknownReasoning = estimate?.unknownReasoning ?? [];
+  tokenState.legacy = typeof estimate?.scale === 'number';
+  tokenState.profile = profileOf(estimate?.scale);
+  tokenState.ready =
+    Object.keys(tokenState.units).length > 0 || Object.keys(tokenState.imageUnits).length > 0;
   // 历史投影不对应某一次完整请求，不能用某次请求的输入量计算各块占比。
-  tokenBase = undefined;
-  tokenBaseMeasured = false;
-  droppedThinking = {};
-  backfilledTokens = {};
-  lastDiffJumpFocus = undefined;
+  tokenState.base = undefined;
+  tokenState.baseMeasured = false;
+  tokenState.droppedThinking = {};
+  tokenState.backfilledTokens = {};
+  tokenState.inferredUserTokens = undefined;
+  clearDiffJumpFocus();
   if (estimate) {
-    const tools = tokenUnits.tools ?? 0;
+    const tools = tokenState.units.tools ?? 0;
     const estimated = estimate.estimated ?? 0;
-    const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
+    const images = Object.values(tokenState.imageUnits).reduce((sum, count) => sum + count, 0);
     const scaled =
-      Math.round(tools * tokenProfile.tools) +
-      Math.round((estimated - tools - images) * tokenProfile.messages) +
+      Math.round(tools * tokenState.profile.tools) +
+      Math.round((estimated - tools - images) * tokenState.profile.messages) +
       images;
     const notes = [
-      `分块估算合计 ≈${formatTokens(scaled)} token${tokenUnknownImages.length || tokenUnknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+      `分块估算合计 ≈${formatTokens(scaled)} token${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
     ];
     if (images) notes.push('图片按 GPT-5.4 规则参考估算');
-    if (tokenProfile.hidden !== null)
-      notes.push(`基线估算值 ≈${formatTokens(tokenProfile.hidden)} token`);
+    if (tokenState.profile.hidden !== null)
+      notes.push(`基线估算值 ≈${formatTokens(tokenState.profile.hidden)} token`);
     else notes.push('该后端未标定，按 1:1 计数');
     build.append(
       node('p', `${notes.join(' · ')}；历史投影不对应单次请求，不显示输入占比。`, 'pi-usage'),
@@ -7680,7 +6134,7 @@ function poll() {
 }
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('keydown', (event) => {
-    const jump = contextJumpHistory;
+    const jump = contextJumpState.history;
     if (
       jump?.generation !== appendState.generation ||
       event.defaultPrevented ||
@@ -7692,7 +6146,7 @@ if (typeof document.addEventListener === 'function') {
     )
       return;
     event.preventDefault();
-    contextJumpHistory = {
+    contextJumpState.history = {
       left: window.scrollX,
       top: window.scrollY,
       generation: jump.generation,
