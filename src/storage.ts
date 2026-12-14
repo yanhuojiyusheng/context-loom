@@ -1,24 +1,15 @@
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
-import { costCacheVersion, snapshotCapturedReply } from './cost.ts';
+import type { AuditInfo } from './audit-turns.ts';
 import {
   HomeIndex,
   type HomeSessionDeleteKind,
   type HomeSessionRow,
   type HomeSessionView,
 } from './home-index.ts';
-import {
-  canonicalPiMessage,
-  type PiRequestImport,
-  recordedUsage,
-  samePiRecordedReply,
-} from './pi-reconstructed.ts';
-import { isPiCapture, type PiReplayRecord, validPiRequestId } from './pi-request-journal.ts';
-import { requestContext } from './protocol.ts';
-import { compareContextText, compareRequestText, type RequestTextChange } from './request-diff.ts';
-import { firstUserTitle } from './session-title.ts';
-import { jsonHash, projectRecordResponse } from './storage-codec.ts';
+import type { PiRequestImport } from './pi-reconstructed.ts';
+import type { PiReplayRecord } from './pi-request-journal.ts';
+import { jsonHash } from './storage-codec.ts';
 import { ContentStore } from './storage-content.ts';
 import {
   clearOverviewSnapshot as clearOverviewSnapshotImpl,
@@ -40,7 +31,6 @@ import {
   sessionCostPreparation as sessionCostPreparationImpl,
   snapshotSessionCostTotal as snapshotSessionCostTotalImpl,
 } from './storage-costs.ts';
-import { type ComparisonEntry, compareManifests } from './storage-diff.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 import {
   buildHomeRows as buildHomeRowsImpl,
@@ -96,6 +86,26 @@ import {
   stagePiAppend as stagePiAppendImpl,
 } from './storage-pi.ts';
 import {
+  auditBranchId as auditBranchIdImpl,
+  backfillAudit as backfillAuditImpl,
+  comparePreviousRequest as comparePreviousRequestImpl,
+  compareRequests as compareRequestsImpl,
+  completeRecord as completeRecordImpl,
+  createRecord as createRecordImpl,
+  createStorageRequestState,
+  deleteRecord as deleteRecordImpl,
+  getRecordDetail as getRecordDetailImpl,
+  getRecord as getRecordImpl,
+  importPiRequests as importPiRequestsImpl,
+  listRecords as listRecordsImpl,
+  previousRecordId as previousRecordIdImpl,
+  pruneRecords as pruneRecordsImpl,
+  recordStatus as recordStatusImpl,
+  releaseRecordBodies as releaseRecordBodiesImpl,
+  replayPiRequestOutcome as replayPiRequestOutcomeImpl,
+  type StorageRequestContext,
+} from './storage-requests.ts';
+import {
   createStorageSchema,
   legacySchemaError,
   restartRecoveryError,
@@ -108,13 +118,10 @@ import {
   type CostSnapshot,
   type CreateRecord,
   cloneJson,
-  completePiReply,
-  completePiReplySql,
   defaultBusyTimeoutMs,
   type HomeSessionSort,
   type HomeSortDirection,
   initBusyTimeoutMs,
-  object,
   type PiBatch,
   type PiCheckpoint,
   type PiCleanupDiscovery,
@@ -177,8 +184,8 @@ export type {
 export class Storage {
   private unitLookup: StatementSync | undefined;
   private unitInsert: StatementSync | undefined;
-  private readonly piUnitIds = new Map<string, number>();
-  private piUnitScope: string | undefined;
+  private readonly requestState = createStorageRequestState();
+  private cachedRequestContext: StorageRequestContext | undefined;
   private db: DatabaseSync;
   private readonly content: ContentStore;
   private readonly snapshots: SnapshotStore;
@@ -553,8 +560,27 @@ export class Storage {
     };
   }
 
-  private requestDeleted(id: string): boolean {
-    return Boolean(this.db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
+  private requestContext(): StorageRequestContext {
+    this.cachedRequestContext ??= {
+      db: this.db,
+      content: this.content,
+      snapshots: this.snapshots,
+      readOnly: this.readOnly,
+      state: this.requestState,
+      transaction: (fn, budgetMs) => this.transaction(fn, budgetMs),
+      readTransaction: (fn) => this.readTransaction(fn),
+      snapshot: (body, scope, hashes, known) => this.snapshot(body, scope, hashes, known),
+      restore: (snapshot, units, snapshotCache) => this.restore(snapshot, units, snapshotCache),
+      restoreEntries: (entries, units, measureBytes) =>
+        this.restoreEntries(entries, units, measureBytes),
+      restoreRequestPair: (row, measureForwardedBytes) =>
+        this.restoreRequestPair(row, measureForwardedBytes),
+      clearOverviewSnapshot: (invalidate) => this.clearOverviewSnapshot(invalidate),
+      bumpOverviewRevision: () => {
+        this.overviewRevision++;
+      },
+    };
+    return this.cachedRequestContext;
   }
 
   writeRecordBatch(writes: readonly QueuedRecordWrite[], budgetMs: number): void {
@@ -578,38 +604,7 @@ export class Storage {
   }
 
   create(input: CreateRecord, budgetMs?: number): void {
-    this.transaction(() => {
-      if (this.requestDeleted(input.id)) return;
-      if (
-        input.sessionId &&
-        this.db
-          .prepare("SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
-          .get(input.sessionId)
-      )
-        throw new Error('Pi session was cleaned');
-      // A separate prefix prevents a session identifier from colliding with an anonymous request.
-      const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
-      const request = this.snapshot(input.request, scope);
-      const forwardedRequest = input.forwardedRequest ?? input.request;
-      const forwarded =
-        forwardedRequest === input.request ? request : this.snapshot(forwardedRequest, scope);
-      this.db
-        .prepare(
-          'INSERT INTO records (id, session_id, branch_id, created_at, status, summary, request, forwarded_request, question) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        )
-        .run(
-          input.id,
-          input.sessionId ?? null,
-          input.branchId ?? null,
-          input.createdAt,
-          'in_progress',
-          JSON.stringify(input.summary ?? {}),
-          request,
-          forwarded,
-          input.question ? JSON.stringify(input.question) : null,
-        );
-    }, budgetMs);
-    this.overviewRevision++;
+    createRecordImpl(this.requestContext(), input, budgetMs);
   }
 
   /** Idempotent offline recovery. ACK only committed rows, never overwrite a wire capture. */
@@ -622,190 +617,7 @@ export class Storage {
    * log the real outcome instead of inferring it from `persisted: true`.
    */
   replayPiRequestOutcome(input: PiReplayRecord): PiReplayOutcome {
-    if (!validPiRequestId(input.id) || typeof input.sessionId !== 'string' || !input.sessionId)
-      throw new Error('Invalid Pi replay identity');
-    const canWrite =
-      !this.readOnly &&
-      input.request !== undefined &&
-      Array.isArray(requestContext(input.request).messages) &&
-      typeof input.createdAt === 'string' &&
-      Number.isFinite(Date.parse(input.createdAt));
-    const run = (): PiReplayOutcome => {
-      // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
-      if (this.requestDeleted(input.id)) return { kind: 'suppressed' };
-      const row = this.db
-        .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
-        .get(input.id);
-      if (row && row.session_id !== input.sessionId) return { kind: 'pending' };
-      const assistant = input.assistant;
-      const responseId = typeof assistant?.responseId === 'string' ? assistant.responseId : null;
-      const probeId = responseId ?? input.responseId;
-      if (typeof probeId === 'string') {
-        const confirmed = this.db
-          .prepare(`SELECT id FROM records
-      WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
-      AND json_extract(summary,'$.responseId')=? AND ${completePiReplySql}`)
-          .get(input.sessionId, input.id, probeId);
-        // Report the row that actually holds the reply, not the Pi correlation ID.
-        if (confirmed) return { kind: 'existing', recordId: String(confirmed.id), complete: true };
-      }
-      const summary = row ? object(JSON.parse(String(row.summary))) : {};
-      const owned = summary.source === 'pi-offline';
-      if (row && row.status !== 'in_progress' && row.response !== null) {
-        const storedResponse =
-          summary.complete === undefined ? JSON.parse(this.content.read(Number(row.response))) : {};
-        const complete = completePiReply(summary.complete, row.status, storedResponse);
-        // A probe alone cannot authorize dropping an archive based on an incomplete row.
-        const hasFinalReply =
-          assistant && assistant.stopReason !== 'error' && assistant.stopReason !== 'aborted';
-        if (
-          (!complete && (!input.request || hasFinalReply)) ||
-          (typeof probeId === 'string' &&
-            typeof summary.responseId === 'string' &&
-            probeId !== summary.responseId)
-        )
-          return { kind: 'pending' };
-        return { kind: 'existing', recordId: input.id, complete };
-      }
-      if (!canWrite || !input.request || typeof input.createdAt !== 'string')
-        return { kind: 'pending' };
-      if (row && !owned && !(row.status === 'interrupted' && row.response === null))
-        return { kind: 'pending' };
-      const model = assistant?.responseModel ?? assistant?.model ?? null;
-      const usage = recordedUsage(assistant?.usage);
-      const status =
-        !assistant || assistant.stopReason === 'aborted'
-          ? 'interrupted'
-          : assistant.stopReason === 'error'
-            ? 'error'
-            : 'complete';
-      const response = {
-        model,
-        messages: assistant ? [canonicalPiMessage(assistant)] : [],
-        usage,
-        raw: '',
-        complete: status === 'complete',
-      };
-      const captures = this.db
-        .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id FROM records
-        WHERE session_id=? AND json_extract(summary,'$.piRequestId')=?
-        AND json_extract(summary,'$.source') IS NOT 'pi-offline' AND ${completePiReplySql}`)
-        .all(input.sessionId, input.id);
-      // A replay carrying no assistant reply cannot improve on an already-complete wire capture
-      // for the same Pi request ID; ACK it instead of writing a duplicate interrupted record.
-      if (!assistant && captures.length > 0)
-        return {
-          kind: 'existing',
-          recordId: String(captures[0]?.id),
-          complete: true,
-        };
-      // Only a complete copy may stand in for the archived reply. A truncated capture that kept the
-      // response ID is still a real attempt, so the archive must be written next to it.
-      const matching = captures.find((capture) =>
-        this.matchesPiReply(
-          capture,
-          responseId,
-          response,
-          responseId === null || capture.reply_id == null,
-        ),
-      );
-      if (matching)
-        return {
-          kind: 'existing',
-          recordId: String(matching.id),
-          complete: true,
-        };
-      const replayProvider =
-        (typeof input.provider === 'string' && input.provider.trim()
-          ? input.provider.trim()
-          : null) ??
-        (typeof assistant?.provider === 'string' && assistant.provider.trim()
-          ? assistant.provider.trim()
-          : null);
-      if (!row)
-        this.create({
-          id: input.id,
-          sessionId: input.sessionId,
-          branchId: input.branchId ?? null,
-          createdAt: input.createdAt,
-          request: input.request,
-          summary: {
-            source: 'pi-offline',
-            piRequestId: input.id,
-            ...(replayProvider ? { provider: replayProvider } : {}),
-            ...(typeof input.cwd === 'string' && input.cwd.trim() ? { cwd: input.cwd.trim() } : {}),
-            model: input.request.model,
-            sessionName: input.sessionName,
-            firstUser: firstUserTitle(requestContext(input.request).messages),
-            complete: false,
-          },
-        });
-      else if (row.status !== 'in_progress')
-        this.db
-          .prepare(
-            "UPDATE records SET status='in_progress',error=NULL WHERE id=? AND response IS NULL",
-          )
-          .run(input.id);
-      this.complete(input.id, {
-        status,
-        rawResponse: '',
-        response,
-        error: !assistant
-          ? input.failure === undefined
-            ? 'Pi exited before a final assistant message was saved'
-            : `Pi request ended without a reply: ${input.failure}`
-          : status === 'complete'
-            ? null
-            : String(assistant.errorMessage ?? 'Pi request interrupted'),
-        summary: {
-          source: 'pi-offline',
-          ...(isPiCapture(input.piCapture) ? { piCapture: input.piCapture } : {}),
-          responseModel: model,
-          responseId: assistant?.responseId ?? null,
-          usage,
-          complete: status === 'complete',
-          piOffline: true,
-        },
-      });
-      // Confirm the row and its terminal state in this same call: `saved` must name real data.
-      const written = this.db
-        .prepare('SELECT status,response FROM records WHERE id=?')
-        .get(input.id);
-      if (!written || written.response === null)
-        throw new Error('Pi replay finished without a stored reply');
-      return { kind: 'saved', recordId: input.id, status };
-    };
-    return canWrite ? this.transaction(run) : this.readTransaction(run);
-  }
-
-  private matchesPiReply(
-    row: Row,
-    responseId: string | null,
-    response: unknown,
-    allowFallback = true,
-  ): boolean {
-    if (responseId !== null && row.reply_id === responseId) return true;
-    if (!allowFallback || row.fallback_allowed === 0 || row.response == null) return false;
-    try {
-      return samePiRecordedReply(JSON.parse(this.content.read(Number(row.response))), response);
-    } catch {
-      // Unreadable old data cannot establish that two calls are the same.
-      return false;
-    }
-  }
-
-  private isEmptyInterruptedOfflineArchive(row: Row): boolean {
-    if (row.status !== 'interrupted' || row.reply_id != null) return false;
-    if (row.response == null) return true;
-    try {
-      const parsed = object(JSON.parse(this.content.read(Number(row.response))));
-      return (
-        parsed.complete !== true &&
-        (!Array.isArray(parsed.messages) || parsed.messages.length === 0)
-      );
-    } catch {
-      return false;
-    }
+    return replayPiRequestOutcomeImpl(this.requestContext(), input);
   }
 
   /** Store a reconstructed Pi call in exactly the same snapshot/object format as captures. */
@@ -819,267 +631,11 @@ export class Storage {
   importPiRequests(
     inputs: readonly PiRequestImport[],
   ): Array<'imported' | 'unchanged' | 'captured'> {
-    if (inputs.length > 16) throw new Error('Pi request import batch exceeds 16 calls');
-    if (!inputs.length) return [];
-    const scope = inputs[0]?.sessionId;
-    if (scope !== this.piUnitScope) {
-      this.piUnitIds.clear();
-      this.piUnitScope = scope;
-    }
-    try {
-      const results = this.transaction(() => {
-        const replaced: RecordBodies[] = [];
-        const results = inputs.map((input) =>
-          this.importPiRequestRow(input, this.piUnitIds, replaced),
-        );
-        this.releaseRecordBodies(replaced);
-        return results;
-      });
-      if (results.includes('imported')) this.overviewRevision++;
-      return results;
-    } catch (error) {
-      this.piUnitIds.clear();
-      throw error;
-    }
-  }
-
-  private importPiRequestRow(
-    input: PiRequestImport,
-    units: Map<string, number>,
-    replaced: RecordBodies[],
-  ): 'imported' | 'unchanged' | 'captured' {
-    const source = this.db
-      .prepare("SELECT session_id FROM pi_sources WHERE id=? AND status<>'cleaned'")
-      .get(input.sourceId);
-    if (source?.session_id !== input.sessionId)
-      throw new Error('Pi request source identity mismatch');
-    const responseId = input.response.responseId;
-    // Keep the exact ID lookup separate so SQLite can seek into the reply index instead of
-    // scanning every capture in this session for each reconstructed request.
-    // A truncated capture kept this response ID but cannot represent the whole reply, so the
-    // reconstructed call is still imported and both copies stay readable.
-    if (
-      responseId !== null &&
-      this.db
-        .prepare(`SELECT 1 FROM records WHERE session_id=?
-          AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-          AND json_extract(summary,'$.source') IS NOT 'pi-offline'
-          AND json_extract(summary,'$.responseId')=? AND ${completePiReplySql} LIMIT 1`)
-        .get(input.sessionId, responseId)
-    )
-      return 'captured';
-    if (object(input.summary.piHistory).captureFallback !== false) {
-      const createdMs = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(input.createdAt)
-        ? Date.parse(input.createdAt)
-        : Number.NaN;
-      const candidates = Number.isFinite(createdMs)
-        ? this.db
-            .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
-              AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-              AND json_extract(summary,'$.source') IS NOT 'pi-offline'
-              ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
-              AND ${completePiReplySql}
-              AND created_at BETWEEN ? AND ?
-              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
-            .all(
-              input.sessionId,
-              input.branchId,
-              new Date(createdMs - 31_000).toISOString(),
-              new Date(createdMs + 31_000).toISOString(),
-              input.createdAt,
-            )
-        : this.db
-            .prepare(`SELECT response FROM records WHERE session_id=? AND branch_id IS ?
-              AND COALESCE(json_extract(summary,'$.source'),'')<>'pi-history'
-              AND json_extract(summary,'$.source') IS NOT 'pi-offline'
-              ${responseId === null ? '' : "AND json_extract(summary,'$.responseId') IS NULL"}
-              AND ${completePiReplySql}
-              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400`)
-            .all(input.sessionId, input.branchId, input.createdAt);
-      if (candidates.some((row) => this.matchesPiReply(row, null, input.response)))
-        return 'captured';
-    }
-    if (this.requestDeleted(input.id)) return 'unchanged';
-    const existing = this.db
-      .prepare(
-        'SELECT summary,request,forwarded_request,response,raw_response FROM records WHERE id=?',
-      )
-      .get(input.id) as (RecordBodies & { summary: string }) | undefined;
-    if (existing) {
-      const summary = JSON.parse(String(existing.summary)) as Record<string, unknown>;
-      if (summary.source !== 'pi-history')
-        throw new Error('Pi reconstruction record identity collision');
-      if (object(summary.piHistory).contentHash === input.contentHash) return 'unchanged' as const;
-    }
-    const request = this.snapshot(
-      input.request,
-      `session:${input.sessionId}`,
-      input.unitHashes,
-      units,
-    );
-    const projection = projectRecordResponse(input.response);
-    this.db
-      .prepare(`INSERT INTO records (id,session_id,branch_id,created_at,status,error,summary,request,forwarded_request,response,raw_response,raw_shared,response_model,response_usage)
-        VALUES (?,?,?,?,?,?,?,?,?,?,NULL,0,?,?) ON CONFLICT(id) DO UPDATE SET
-        branch_id=excluded.branch_id,created_at=excluded.created_at,status=excluded.status,error=excluded.error,
-        summary=excluded.summary,request=excluded.request,forwarded_request=excluded.forwarded_request,
-        response=excluded.response,raw_response=NULL,raw_shared=0,response_model=excluded.response_model,response_usage=excluded.response_usage`)
-      .run(
-        input.id,
-        input.sessionId,
-        input.branchId,
-        input.createdAt,
-        input.status,
-        input.response.upstreamError,
-        JSON.stringify(input.summary),
-        request,
-        request,
-        this.content.put(JSON.stringify(input.response)),
-        projection.model,
-        projection.usage,
-      );
-    if (existing) {
-      this.db.prepare('DELETE FROM request_costs WHERE record_id=?').run(input.id);
-      replaced.push(existing);
-    }
-    const oldCost = this.db
-      .prepare('SELECT snapshot FROM pi_costs WHERE source_id=? AND entry_id=? AND content_hash=?')
-      .get(input.sourceId, input.entryId, input.entryHash);
-    const cost = oldCost
-      ? String(oldCost.snapshot)
-      : (() => {
-          const value = snapshotCapturedReply(
-            input.summary.responseModel,
-            input.summary.usage,
-            input.createdAt,
-          );
-          return value ? JSON.stringify(value) : undefined;
-        })();
-    if (cost)
-      this.db
-        .prepare('INSERT OR IGNORE INTO request_costs(record_id,snapshot) VALUES(?,?)')
-        .run(input.id, cost);
-    this.clearOverviewSnapshot();
-    return 'imported';
+    return importPiRequestsImpl(this.requestContext(), inputs);
   }
 
   complete(id: string, completion: Completion, budgetMs?: number): void {
-    const responseText = JSON.stringify(completion.response);
-    if (responseText === undefined) throw new TypeError('Response must be JSON serializable');
-    const rawShared =
-      completion.response !== null &&
-      typeof completion.response === 'object' &&
-      !Array.isArray(completion.response) &&
-      (completion.rawResponse === undefined
-        ? typeof object(completion.response).raw === 'string'
-        : object(completion.response).raw === completion.rawResponse);
-    const projection = projectRecordResponse(completion.response);
-    this.transaction(() => {
-      const row = this.db
-        .prepare('SELECT status, summary, created_at FROM records WHERE id = ?')
-        .get(id);
-      if (!row && this.requestDeleted(id)) return;
-      if (row?.status !== 'in_progress') throw new Error(`Request ${id} is not in progress`);
-      const summary = { ...object(JSON.parse(String(row.summary))), ...completion.summary };
-      if (object(completion.response).complete === false) summary.complete = false;
-      this.db
-        .prepare(
-          `UPDATE records SET status = ?, error = ?, summary = ?, response = ?, raw_response = ?,
-          raw_shared = ?, response_model = ?, response_usage = ? WHERE id = ?`,
-        )
-        .run(
-          completion.status,
-          completion.error ?? null,
-          JSON.stringify(summary),
-          this.content.put(responseText),
-          rawShared ? null : this.content.put(completion.rawResponse ?? ''),
-          rawShared ? 1 : 0,
-          projection.model,
-          projection.usage,
-          id,
-        );
-      const cost = snapshotCapturedReply(
-        completion.summary?.responseModel,
-        completion.summary?.usage,
-        String(row.created_at),
-      );
-      if (cost)
-        this.db
-          .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
-          .run(id, JSON.stringify(cost));
-      if (
-        summary.source === 'pi-offline' ||
-        !completePiReply(summary.complete, completion.status, completion.response)
-      )
-        return;
-      const identity = this.db
-        .prepare('SELECT session_id,branch_id,created_at FROM records WHERE id=?')
-        .get(id);
-      if (identity?.session_id != null) {
-        const responseId =
-          typeof completion.summary?.responseId === 'string' ? completion.summary.responseId : null;
-        const replaced = this.db
-          .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id,
-            json_extract(summary,'$.piHistory.captureFallback') AS fallback_allowed FROM records WHERE session_id=?
-          AND json_extract(summary,'$.source')='pi-history' AND (
-            (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
-              (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL) AND branch_id IS ?
-              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
-          .all(
-            String(identity.session_id),
-            responseId,
-            responseId,
-            responseId,
-            identity.branch_id == null ? null : String(identity.branch_id),
-            String(identity.created_at),
-          );
-        const matching = replaced.filter((row) =>
-          this.matchesPiReply(row, responseId, completion.response),
-        );
-        const redundant = matching.map((value) => String(value.id));
-        if (redundant.length)
-          this.db
-            .prepare(
-              "UPDATE records SET summary=json_set(summary,'$.piMergedHistoryIds',json(?)) WHERE id=?",
-            )
-            .run(JSON.stringify(redundant), id);
-        if (typeof summary.piRequestId === 'string') {
-          const archived = this.db
-            .prepare(`SELECT id,status,response,json_extract(summary,'$.responseId') AS reply_id
-              FROM records WHERE id=? AND session_id=? AND json_extract(summary,'$.source')='pi-offline'`)
-            .get(summary.piRequestId, String(identity.session_id));
-          if (
-            archived &&
-            (this.matchesPiReply(
-              archived,
-              responseId,
-              completion.response,
-              responseId === null || archived.reply_id == null,
-            ) ||
-              this.isEmptyInterruptedOfflineArchive(archived))
-          )
-            redundant.push(String(archived.id));
-        }
-        this.deleteRecordIds(redundant, false);
-      }
-    }, budgetMs);
-    this.overviewRevision++;
-  }
-
-  private summary(row: Row) {
-    const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
-    if (typeof summary.complete !== 'boolean') summary.complete = row.status === 'complete';
-    return {
-      id: String(row.id),
-      sessionId: row.session_id as string | null,
-      branchId: row.branch_id as string | null,
-      createdAt: String(row.created_at),
-      status: String(row.status),
-      error: row.error as string | null,
-      // 审核请求的会话归属与目标摘要；普通请求为 null。
-      question: row.question == null ? null : (JSON.parse(String(row.question)) as AuditInfo),
-      summary,
-    };
+    completeRecordImpl(this.requestContext(), id, completion, budgetMs);
   }
 
   /** Read-only workers collect backfill. Writable connections use the callback's own transactions. */
@@ -1142,217 +698,23 @@ export class Storage {
   }
 
   list(sessionIds?: string[], persist = false, limit?: number) {
-    const selectRows =
-      this.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
-        r.question,
-        c.snapshot AS cost_snapshot, u.version AS unavailable_version,
-        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_model END AS actual_model,
-        CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_usage END AS actual_usage
-        FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
-        LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
-        ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
-        ORDER BY r.created_at DESC, r.id DESC ${limit === undefined ? '' : 'LIMIT ?'}`);
-    const readRows = () =>
-      selectRows.all(
-        ...(sessionIds
-          ? [costCacheVersion, costCacheVersion, JSON.stringify(sessionIds)]
-          : [costCacheVersion, costCacheVersion]),
-        ...(limit === undefined ? [] : [limit]),
-      );
-    const insert = this.db.prepare(
-      'INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)',
-    );
-    const unavailable =
-      this.db.prepare(`INSERT INTO request_cost_unavailable (record_id,version) VALUES (?,?)
-      ON CONFLICT(record_id) DO UPDATE SET version=excluded.version`);
-    const mapRow = (row: ReturnType<typeof readRows>[number]) => {
-      const item = this.summary(row);
-      let cost =
-        row.cost_snapshot == null ? null : (JSON.parse(String(row.cost_snapshot)) as CostSnapshot);
-      if (!cost && row.actual_model != null && row.actual_usage != null) {
-        cost = snapshotCapturedReply(
-          JSON.parse(String(row.actual_model)),
-          JSON.parse(String(row.actual_usage)),
-          item.createdAt,
-        );
-        if (cost && persist) insert.run(item.id, JSON.stringify(cost));
-      }
-      if (
-        persist &&
-        !cost &&
-        item.status !== 'in_progress' &&
-        row.unavailable_version !== costCacheVersion
-      )
-        unavailable.run(item.id, costCacheVersion);
-      if (cost) item.summary.cost = cost;
-      return item;
-    };
-    // 读路径不能抢写锁：列表刷新、页面加载只算不存，回填缓存留给费用汇总那条路径。
-    if (!persist) return readRows().map(mapRow);
-    return this.transaction(() => readRows().map(mapRow));
+    return listRecordsImpl(this.requestContext(), sessionIds, persist, limit);
   }
 
-  /**
-   * 审核请求靠提示词里的 goal id 归属，同一次审核靠提示词指纹认：同 goal 的两次审核
-   * 提示词几乎不会相同，而一次审核的几十上百个请求指纹一致。轮次写进 branch_id，
-   * 页面因此能按「第几次审核」分开看。
-   */
   auditBranchId(sessionId: string, info: AuditInfo, createdAt: string): string {
-    const fingerprint = info.fingerprint ?? createdAt;
-    const row = this.db
-      .prepare(
-        `SELECT branch_id AS branchId FROM records
-        WHERE session_id = ? AND branch_id IS NOT NULL AND question IS NOT NULL
-          AND json_extract(question, '$.fingerprint') = ?
-        ORDER BY created_at LIMIT 1`,
-      )
-      .get(sessionId, fingerprint);
-    return row ? String(row.branchId) : `${sessionId}:${createdAt}`;
+    return auditBranchIdImpl(this.requestContext(), sessionId, info, createdAt);
   }
 
-  private assignAudit(id: string, info: AuditInfo, createdAt: string): number {
-    const sessionId = auditSessionId(info);
-    // 先按已有记录算出轮次，再把自己写进去，否则自身会参与分组。
-    const branchId = this.auditBranchId(sessionId, info, createdAt);
-    const result = this.db
-      .prepare('UPDATE records SET session_id = ?, branch_id = ?, question = ? WHERE id = ?')
-      .run(sessionId, branchId, JSON.stringify(info), id);
-    return Number(result.changes);
-  }
-
-  /** 已归到审核会话、但还没记提示词指纹的记录（早期按空档切轮次时写的）。 */
-  private listAuditsMissingFingerprint() {
-    return this.db
-      .prepare(
-        `SELECT id, created_at AS createdAt, request, question FROM records
-        WHERE question IS NOT NULL AND json_extract(question, '$.fingerprint') IS NULL
-        ORDER BY created_at, id`,
-      )
-      .all()
-      .map((row) => ({
-        id: String(row.id),
-        createdAt: String(row.createdAt),
-        request: this.restore(String(row.request)),
-        question: true,
-      }));
-  }
-
-  /** 没有会话头的请求；请求体在这里一并解出，只为抽出审核标记。 */
-  private listUnassigned() {
-    return this.db
-      .prepare(
-        `SELECT id, created_at AS createdAt, request FROM records
-        WHERE session_id GLOB 'unassigned-*' ORDER BY created_at, id`,
-      )
-      .all()
-      .map((row) => ({
-        id: String(row.id),
-        createdAt: String(row.createdAt),
-        request: this.restore(String(row.request)),
-        question: false,
-      }));
-  }
-
-  /**
-   * 早期版本把没有会话头的请求逐条记成 unassigned-*；这里补做归属。审核记录按提示词
-   * 指纹重新认轮次，顺带修掉早期只按请求空档切轮次时并进来的多次审核。重复调用是幂等
-   * 的（指纹已记下的直接跳过）；改的是会话归属，费用汇总随之失效。
-   */
   backfillAudit(): number {
-    return this.transaction(() => {
-      let changed = 0;
-      const stale = this.listAuditsMissingFingerprint();
-      for (const row of [...this.listUnassigned(), ...stale]) {
-        const messages = object(row.request).messages;
-        const info = auditInfo(messages);
-        if (!info) continue;
-        const fingerprint = auditFingerprint(messages);
-        if (!fingerprint) continue;
-        info.fingerprint = fingerprint;
-        const answer = this.assignAudit(row.id, info, row.createdAt);
-        changed += row.question ? Math.max(answer, 1) : answer;
-      }
-      if (changed > 0) {
-        this.clearOverviewSnapshot();
-        this.db.exec("DELETE FROM session_cost_totals WHERE scope <> 'overview:snapshot'");
-      }
-      return changed;
-    });
+    return backfillAuditImpl(this.requestContext());
   }
 
   previousRecordId(id: string): string | undefined {
-    const row = this.db
-      .prepare(`SELECT p.id FROM records current
-      JOIN records p ON p.session_id IS current.session_id
-      WHERE current.id = ? AND (p.created_at, p.id) < (current.created_at, current.id)
-      ORDER BY p.created_at DESC, p.id DESC LIMIT 1`)
-      .get(id);
-    return row ? String(row.id) : undefined;
+    return previousRecordIdImpl(this.requestContext(), id);
   }
 
   comparePreviousRequest(id: string) {
-    return this.readTransaction(() => {
-      const select = this.db.prepare(`SELECT id, session_id, created_at, forwarded_request,
-        json_extract(summary, '$.source') AS source FROM records WHERE id = ?`);
-      const captured = (row: Row) =>
-        row.forwarded_request != null && row.source !== 'pi-history' && row.source !== 'pi-offline';
-      const current = select.get(id);
-      if (!current) return undefined;
-      if (!captured(current)) return { status: 'not-captured' as const };
-      const previousId = current.session_id == null ? undefined : this.previousRecordId(id);
-      const previous = previousId ? select.get(previousId) : undefined;
-      if (!previous) return { status: 'no-previous' as const };
-      const previousCreatedAt = String(previous.created_at);
-      if (!captured(previous))
-        return { status: 'previous-not-captured' as const, previousCreatedAt };
-
-      let changes: RequestTextChange[] = [];
-      let contextChanges: RequestTextChange[] = [];
-      if (previous.forwarded_request !== current.forwarded_request) {
-        const snapshotCache = new Map<number, { text: string; depth: number; scope: string }>();
-        const prevEntries = JSON.parse(
-          this.snapshots.read(Number(previous.forwarded_request), snapshotCache),
-        ) as SnapshotEntry[];
-        const currEntries = JSON.parse(
-          this.snapshots.read(Number(current.forwarded_request), snapshotCache),
-        ) as SnapshotEntry[];
-        const unit = this.db.prepare('SELECT content FROM units WHERE id=?');
-        const unitCache = new Map<number, string>();
-        const readUnit = (unitId: number) => {
-          let text = unitCache.get(unitId);
-          if (text === undefined) {
-            const row = unit.get(unitId);
-            if (!row) throw new Error(`Missing content unit ${unitId}`);
-            text = this.content.read(Number(row.content));
-            unitCache.set(unitId, text);
-          }
-          return JSON.parse(text) as unknown;
-        };
-        changes = compareRequestText(prevEntries, currEntries, readUnit);
-        const prevBody = this.restoreEntries(prevEntries, unitCache).body;
-        const currBody = this.restoreEntries(currEntries, unitCache).body;
-        if (
-          prevBody &&
-          currBody &&
-          typeof prevBody === 'object' &&
-          typeof currBody === 'object' &&
-          !Array.isArray(prevBody) &&
-          !Array.isArray(currBody)
-        ) {
-          contextChanges = compareContextText(
-            requestContext(prevBody as Record<string, unknown>),
-            requestContext(currBody as Record<string, unknown>),
-          );
-        }
-      }
-      return {
-        status: 'compared' as const,
-        previousId,
-        previousCreatedAt,
-        changes,
-        contextChanges,
-      };
-    });
+    return comparePreviousRequestImpl(this.requestContext(), id);
   }
 
   compareRequests(
@@ -1360,115 +722,25 @@ export class Storage {
     afterId: string,
     version: 'original' | 'forwarded' = 'original',
   ) {
-    return this.readTransaction(() => {
-      const select = this.db.prepare(
-        'SELECT id,session_id,request,forwarded_request FROM records WHERE id=?',
-      );
-      const before = select.get(beforeId),
-        after = select.get(afterId);
-      if (!before || !after) return undefined;
-      if (
-        before.session_id !== after.session_id ||
-        (before.session_id === null && beforeId !== afterId)
-      ) {
-        const error = new Error('Request comparison requires the same session');
-        error.name = 'RequestComparisonError';
-        throw error;
-      }
-      const unit = this.db.prepare('SELECT hash FROM units WHERE id=?');
-      const hashes = new Map<number, string>();
-      const manifest = (row: Row): ComparisonEntry[] => {
-        const id = Number(version === 'forwarded' ? row.forwarded_request : row.request);
-        return (JSON.parse(this.snapshots.read(id)) as SnapshotEntry[]).map(
-          ([key, kind, value]) => {
-            if (kind === 'value') return [key, kind, value];
-            return [
-              key,
-              kind,
-              value.map((id) => {
-                const saved = hashes.get(id);
-                if (saved) return saved;
-                const body = unit.get(id);
-                if (!body) throw new Error(`Missing content unit ${id}`);
-                const hash = String(body.hash);
-                hashes.set(id, hash);
-                return hash;
-              }),
-            ];
-          },
-        );
-      };
-      return { beforeId, afterId, version, ...compareManifests(manifest(before), manifest(after)) };
-    });
+    return compareRequestsImpl(this.requestContext(), beforeId, afterId, version);
   }
 
   get(id: string) {
-    return this.readTransaction(() => {
-      const row = this.db.prepare('SELECT * FROM records WHERE id = ?').get(id);
-      if (!row) return undefined;
-      const { request, forwardedRequest } = this.restoreRequestPair(row);
-      return {
-        ...this.summary(row),
-        request,
-        forwardedRequest,
-        ...this.decodeResponse(row, true),
-      };
-    });
+    return getRecordImpl(this.requestContext(), id);
   }
 
   /** Like get(), but skips the inflated raw response that only the raw view needs. */
   getDetail(id: string) {
-    return this.readTransaction(() => {
-      const row = this.db
-        .prepare(
-          'SELECT id, session_id, branch_id, created_at, status, error, summary, request, forwarded_request, response, raw_shared, question FROM records WHERE id = ?',
-        )
-        .get(id);
-      if (!row) return undefined;
-      const bodies = this.restoreRequestPair(row, true);
-      return {
-        ...this.summary(row),
-        request: bodies.request,
-        forwardedRequest: bodies.forwardedRequest,
-        forwardedSame: bodies.same,
-        requestBodyBytes: bodies.forwardedBytes,
-        ...this.decodeResponse(row, false),
-      };
-    });
-  }
-
-  /**
-   * 正文只在需要完整记录时解压；`raw` 只在单独保存了原始流时读到（共享时正文里已经有）。
-   */
-  private decodeResponse(
-    row: Row,
-    includeRaw: boolean,
-  ): { response: unknown; rawResponse?: string | null } {
-    const response =
-      row.response == null
-        ? null
-        : (JSON.parse(this.content.read(Number(row.response))) as unknown);
-    if (!includeRaw) return { response };
-    if (Number(row.raw_shared) === 1) {
-      const raw = object(response).raw;
-      if (typeof raw !== 'string')
-        throw new Error('Shared raw response requires a string response.raw');
-      return { response, rawResponse: raw };
-    }
-    return {
-      response,
-      rawResponse: row.raw_response == null ? null : this.content.read(Number(row.raw_response)),
-    };
+    return getRecordDetailImpl(this.requestContext(), id);
   }
 
   /** Status only: detail caching needs the stored state without loading the record. */
   recordStatus(id: string): string | undefined {
-    const row = this.db.prepare('SELECT status FROM records WHERE id = ?').get(id);
-    return row ? String(row.status) : undefined;
+    return recordStatusImpl(this.requestContext(), id);
   }
 
   delete(id: string): boolean {
-    return this.transaction(() => this.deleteRecordIds([id]) > 0);
+    return deleteRecordImpl(this.requestContext(), id);
   }
 
   /** Count the same selection as pruneRecords without opening a writable database. */
@@ -1485,68 +757,15 @@ export class Storage {
 
   /** Delete only finished records and invalidate the affected cost snapshots. */
   pruneRecords(policy: PrunePolicy): PruneResult {
-    const { sql, value } = pruneSelection(policy);
-    return this.transaction(() => {
-      const rows = this.db.prepare(sql).all(value);
-      const deleted = this.deleteRecordIds(rows.map((row) => String(row.id)));
-      return pruneResult(this.db, deleted);
-    });
-  }
-
-  private deleteRecordIds(ids: readonly string[], suppressReplay = true): number {
-    if (!ids.length) return 0;
-    const mark = this.db.prepare(
-      'INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE id=?',
-    );
-    // Deleting an attempt also suppresses its shared terminal archive, not other wire attempts.
-    const markPi = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
-      SELECT json_extract(summary,'$.piRequestId') FROM records WHERE id=?
-      AND json_type(summary,'$.piRequestId')='text'`);
-    const markHistory = this.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
-      SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
-      WHERE records.id=? AND merged.type='text'`);
-    const remove = this.db.prepare(
-      'DELETE FROM records WHERE id=? RETURNING request,forwarded_request,response,raw_response',
-    );
-    const deleted: RecordBodies[] = [];
-    for (const id of ids) {
-      if (suppressReplay) {
-        mark.run(id);
-        markPi.run(id);
-        markHistory.run(id);
-      }
-      const row = remove.get(id) as RecordBodies | undefined;
-      if (row) deleted.push(row);
-    }
-    if (deleted.length) {
-      this.clearOverviewSnapshot();
-      this.releaseRecordBodies(deleted);
-    }
-    return deleted.length;
+    return pruneRecordsImpl(this.requestContext(), policy);
   }
 
   private releaseRecordBodies(records: readonly RecordBodies[]): void {
-    if (!records.length) return;
-    const { units, bodies } = this.snapshots.release(
-      records.flatMap((row) => [row.request, row.forwarded_request]),
-    );
-    if (units.length) {
-      const released = this.db
-        .prepare(`DELETE FROM units WHERE id IN (SELECT value FROM json_each(?))
-          AND NOT EXISTS(SELECT 1 FROM refs WHERE unit_id=units.id) RETURNING content`)
-        .all(JSON.stringify(units));
-      if (released.length) this.piUnitIds.clear();
-      for (const row of released) bodies.push(Number(row.content));
-    }
-    for (const row of records) {
-      if (row.response !== null) bodies.push(row.response);
-      if (row.raw_response !== null) bodies.push(row.raw_response);
-    }
-    this.content.release(bodies);
+    releaseRecordBodiesImpl(this.requestContext(), records);
   }
 
   private collectGarbage(): void {
-    this.piUnitIds.clear();
+    this.requestState.piUnitIds.clear();
     const units = this.snapshots.collect();
     this.db
       .prepare(
