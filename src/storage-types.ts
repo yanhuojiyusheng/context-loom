@@ -203,6 +203,17 @@ export type QueuedRecordWrite =
   | { method: 'create'; input: CreateRecord }
   | { method: 'complete'; id: string; input: Completion };
 
+export type RecordSummary = {
+  id: string;
+  sessionId: string | null;
+  branchId: string | null;
+  createdAt: string;
+  status: string;
+  error: string | null;
+  question: AuditInfo | null;
+  summary: Record<string, unknown>;
+};
+
 export type Row = Record<string, unknown>;
 export type RecordBodies = {
   request: number;
