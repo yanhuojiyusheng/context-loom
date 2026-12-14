@@ -1,0 +1,1071 @@
+import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { reconcileClonedHistorySteps } from './clone-usage.ts';
+import { snapshotPiReply } from './cost.ts';
+import {
+  type CostRecord,
+  modelUsageByDay,
+  reconcileSessionRecords,
+  sumUsage,
+} from './cost-summary.ts';
+import type { HomeIndex } from './home-index.ts';
+import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
+import type { ContentStore } from './storage-content.ts';
+import {
+  type CostSnapshot,
+  costCaptureBatch,
+  type PiCostBackfill,
+  type PiCostEntry,
+  type PiHistoryBackfill,
+  piCostViewVersion,
+  type RecordSummary,
+  type SessionCostTotal,
+  sessionTotalsVersion,
+} from './storage-types.ts';
+
+export type StorageCostState = {
+  totalsBatches: Map<
+    string,
+    {
+      sources: string;
+      revision: number;
+      homeRevision: string;
+      iterator: Generator<void, SessionCostTotal[], void>;
+    }
+  >;
+  costBatches: Map<
+    string,
+    {
+      sourceId: string;
+      identity: boolean;
+      generation: unknown;
+      offset: unknown;
+      after: number;
+      rows: PiCostEntry[];
+    }
+  >;
+  cloneIdentities: Map<
+    string,
+    { generation: unknown; offset: unknown; records: { id: string; contentHash: string }[] }
+  >;
+};
+
+export function createStorageCostState(): StorageCostState {
+  return {
+    totalsBatches: new Map(),
+    costBatches: new Map(),
+    cloneIdentities: new Map(),
+  };
+}
+
+export type StorageCostContext = {
+  db: DatabaseSync;
+  content: ContentStore;
+  hasPiProvider: boolean;
+  deferCostWrites: boolean;
+  state: StorageCostState;
+  home(): HomeIndex;
+  transaction<T>(fn: () => T, budgetMs?: number): T;
+  list(sessionIds?: string[], persist?: boolean, limit?: number): RecordSummary[];
+  getOverviewRevision(): number;
+  bumpOverviewRevision(): void;
+  getPiHistoryBackfill(): PiHistoryBackfill | undefined;
+};
+
+export function commitPiHistoryBackfill(
+  ctx: StorageCostContext,
+  backfill: PiHistoryBackfill,
+): void {
+  ctx.transaction(() => {
+    const unchanged = commitPiCostBackfill(ctx, backfill.costs);
+    if (!unchanged) return;
+    if (backfill.providers?.length && ctx.hasPiProvider) {
+      const update = ctx.db.prepare(
+        'UPDATE pi_entries SET provider = ? WHERE source_id = ? AND generation = ? AND id = ? AND provider IS NULL',
+      );
+      for (const { sourceId, generation, id, provider } of backfill.providers)
+        update.run(provider, sourceId, generation, id);
+    }
+    if (backfill.views.length) {
+      // Do not publish a view for a generation that moved while the read was running.
+      const write = ctx.db.prepare(`INSERT INTO pi_cost_views
+        (source_id,generation,offset,version,records)
+        SELECT s.id,g.generation,g.offset,?,? FROM pi_sources s JOIN pi_generations g
+        ON g.source_id=s.id AND g.generation=s.active_generation
+        WHERE s.id=? AND g.generation=? AND g.offset=?
+        ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,
+        offset=excluded.offset,version=excluded.version,records=excluded.records
+        WHERE pi_cost_views.generation IS NOT excluded.generation
+           OR pi_cost_views.offset IS NOT excluded.offset
+           OR pi_cost_views.version IS NOT excluded.version`);
+      for (const { sourceId, generation, offset, records } of backfill.views)
+        write.run(piCostViewVersion, records, sourceId, generation, offset);
+    }
+    if (backfill.totals.length) {
+      // Preserve a newer calculation if the cached fingerprint changed after the read.
+      const write = ctx.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary)
+        VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,
+        summary=excluded.summary WHERE session_cost_totals.fingerprint IS ?`);
+      for (const { scope, fingerprint, summary, previous } of backfill.totals)
+        write.run(scope, fingerprint, summary, previous);
+    }
+  });
+}
+
+/** Keep the first frozen cost and skip entries removed by a concurrent prune. */
+export function commitPiCostBackfill(ctx: StorageCostContext, costs: PiCostBackfill[]): boolean {
+  if (!costs.length) return true;
+  const insert = ctx.db.prepare(`INSERT OR IGNORE INTO pi_costs
+    (source_id, entry_id, content_hash, snapshot) SELECT ?, ?, ?, ? WHERE EXISTS (
+      SELECT 1 FROM pi_entries WHERE source_id = ? AND id = ? AND hash = ?
+    )`);
+  const get = ctx.db.prepare(`SELECT snapshot FROM pi_costs
+    WHERE source_id = ? AND entry_id = ? AND content_hash = ?`);
+  let unchanged = true;
+  for (const { sourceId, id, hash, snapshot } of costs) {
+    const value = JSON.stringify(snapshot);
+    if (
+      Number(insert.run(sourceId, id, hash, value, sourceId, id, hash).changes) === 0 &&
+      get.get(sourceId, id, hash)?.snapshot !== value
+    )
+      unchanged = false;
+  }
+  return unchanged;
+}
+
+function piCostWriter(ctx: StorageCostContext, sourceId: string) {
+  if (ctx.deferCostWrites)
+    return (id: string, hash: string, snapshot: CostSnapshot) => {
+      ctx.getPiHistoryBackfill()?.costs.push({ sourceId, id, hash, snapshot });
+    };
+  const insert = ctx.db.prepare(
+    'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+  );
+  return (id: string, hash: string, snapshot: CostSnapshot) => {
+    insert.run(sourceId, id, hash, JSON.stringify(snapshot));
+  };
+}
+
+/** Atomically keep the first successful estimate, even after price catalog updates. */
+export function saveRequestCost(
+  ctx: StorageCostContext,
+  id: string,
+  snapshot: CostSnapshot,
+): CostSnapshot {
+  const result = ctx.transaction(() => {
+    ctx.db
+      .prepare('INSERT OR IGNORE INTO request_costs (record_id, snapshot) VALUES (?, ?)')
+      .run(id, JSON.stringify(snapshot));
+    const row = ctx.db.prepare('SELECT snapshot FROM request_costs WHERE record_id = ?').get(id);
+    if (!row) throw new Error('Failed to save request cost');
+    return JSON.parse(String(row.snapshot)) as CostSnapshot;
+  });
+  ctx.bumpOverviewRevision();
+  return result;
+}
+
+/** The content hash distinguishes entries rewritten with the same pi entry ID. */
+export function savePiCost(
+  ctx: StorageCostContext,
+  sourceId: string,
+  entryId: string,
+  contentHash: string,
+  snapshot: CostSnapshot,
+): CostSnapshot {
+  const result = ctx.transaction(() => {
+    ctx.db
+      .prepare(
+        'INSERT OR IGNORE INTO pi_costs (source_id, entry_id, content_hash, snapshot) VALUES (?, ?, ?, ?)',
+      )
+      .run(sourceId, entryId, contentHash, JSON.stringify(snapshot));
+    const source = ctx.db.prepare('SELECT session_id FROM pi_sources WHERE id = ?').get(sourceId);
+    ctx.db.prepare('DELETE FROM pi_cost_views WHERE source_id = ?').run(sourceId);
+    ctx.db
+      .prepare(
+        `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+      )
+      .run(
+        `source:${sourceId}`,
+        `row:source:${sourceId}`,
+        source ? `session:${String(source.session_id)}` : '',
+        'clones:global',
+        'clones:group',
+      );
+    const row = ctx.db
+      .prepare(
+        'SELECT snapshot FROM pi_costs WHERE source_id = ? AND entry_id = ? AND content_hash = ?',
+      )
+      .get(sourceId, entryId, contentHash);
+    if (!row) throw new Error('Failed to save pi cost');
+    return JSON.parse(String(row.snapshot)) as CostSnapshot;
+  });
+  ctx.bumpOverviewRevision();
+  return result;
+}
+
+/**
+ * Entries of the active generation as the cost and clone-identity queries need them: light
+ * columns plus the `pi_costs` snapshot for the same content hash. Compressed bodies are never
+ * opened, so a damaged body cannot break cost reporting or clone identity.
+ */
+export function listPiCostEntries(
+  ctx: StorageCostContext,
+  sourceId: string,
+  after = -1,
+  limit = -1,
+): PiCostEntry[] {
+  const providerColumn = ctx.hasPiProvider ? 'e.provider' : 'NULL';
+  const rows = ctx.db
+    .prepare(`SELECT e.id, e.parent_id AS parentId, e.type, e.timestamp, e.offset, e.hash,
+      s.active_generation AS generation, ${providerColumn} AS provider,
+      e.role, e.model, e.response_model AS responseModel, e.response_id AS responseId,
+      e.input_tokens AS input, e.output_tokens AS output, e.cache_read_tokens AS cacheRead,
+      e.cache_write_tokens AS cacheWrite, e.cache_write_1h_tokens AS cacheWrite1h,
+      e.has_cache_write_1h AS hasCacheWrite1h, e.text_fields AS textFields, c.snapshot AS cost
+      FROM pi_entries e JOIN pi_sources s ON s.id=e.source_id AND s.active_generation=e.generation
+      LEFT JOIN pi_costs c ON c.source_id=e.source_id AND c.entry_id=e.id AND c.content_hash=e.hash
+      WHERE e.source_id = ? AND e.offset > ? ORDER BY e.offset LIMIT ?`)
+    .all(sourceId, after, limit);
+  const saveCost = piCostWriter(ctx, sourceId);
+  const bodyOf = ctx.db.prepare(
+    'SELECT body FROM pi_entry_bodies WHERE source_id = ? AND generation = ? AND id = ?',
+  );
+  const updateProvider =
+    ctx.hasPiProvider && !ctx.deferCostWrites
+      ? ctx.db.prepare(
+          'UPDATE pi_entries SET provider = ? WHERE source_id = ? AND generation = ? AND id = ? AND provider IS NULL',
+        )
+      : undefined;
+  const mapRows = () =>
+    rows.map((row) => {
+      const contentHash = String(row.hash);
+      const timestamp = row.timestamp as string | null;
+      const message = projectedPiMessage({
+        role: row.role,
+        model: row.model,
+        responseModel: row.responseModel,
+        responseId: row.responseId,
+        textFields: row.textFields,
+        input: row.input,
+        output: row.output,
+        cacheRead: row.cacheRead,
+        cacheWrite: row.cacheWrite,
+        cacheWrite1h: row.cacheWrite1h,
+        hasCacheWrite1h: row.hasCacheWrite1h,
+      });
+      let provider = typeof row.provider === 'string' ? row.provider : undefined;
+      if (
+        provider === undefined &&
+        (row.type === 'model_change' || (row.type === 'message' && message.role === 'assistant'))
+      ) {
+        const generation = Number(row.generation);
+        const id = String(row.id);
+        try {
+          const body = bodyOf.get(sourceId, generation, id);
+          if (body && body.body != null) {
+            provider = extractPiEntryProvider(JSON.parse(ctx.content.read(Number(body.body))));
+            if (updateProvider) updateProvider.run(provider, sourceId, generation, id);
+            else if (ctx.hasPiProvider) {
+              const backfill = ctx.getPiHistoryBackfill();
+              if (backfill) {
+                backfill.providers ??= [];
+                backfill.providers.push({ sourceId, generation, id, provider });
+              }
+            }
+          }
+        } catch {
+          // A damaged or missing body must never break cost reporting; fall back to model catalog.
+        }
+      }
+      let cost: CostSnapshot | null =
+        row.cost == null ? null : (JSON.parse(String(row.cost)) as CostSnapshot);
+      if (!cost && row.type === 'message' && timestamp) {
+        cost = snapshotPiReply(message, timestamp);
+        if (cost) saveCost(String(row.id), contentHash, cost);
+      }
+      return {
+        id: String(row.id),
+        parentId: row.parentId as string | null,
+        type: String(row.type),
+        timestamp,
+        offset: Number(row.offset),
+        contentHash,
+        raw: { message },
+        ...(provider ? { provider } : {}),
+        ...(cost ? { cost } : {}),
+      };
+    });
+  return ctx.deferCostWrites ? mapRows() : ctx.transaction(mapRows);
+}
+
+/** Compact, durable index of the latest history branch for cost reconciliation. */
+export function listPiCostRecords(
+  ctx: StorageCostContext,
+  sourceId: string,
+  preparedRows?: PiCostEntry[],
+  preparedOnly = false,
+) {
+  const source = ctx.db
+    .prepare(`SELECT s.active_generation AS generation, g.offset
+      FROM pi_sources s JOIN pi_generations g
+      ON g.source_id = s.id AND g.generation = s.active_generation WHERE s.id = ?`)
+    .get(sourceId);
+  if (!source) throw new Error('Unknown pi source');
+  const cached = ctx.db
+    .prepare('SELECT generation, offset, version, records FROM pi_cost_views WHERE source_id = ?')
+    .get(sourceId);
+  if (
+    cached &&
+    cached.generation === source.generation &&
+    cached.offset === source.offset &&
+    cached.version === piCostViewVersion
+  )
+    return JSON.parse(String(cached.records)) as Array<Record<string, unknown>>;
+  if (preparedOnly) throw new Error('Pi cost preparation expired');
+  const rows = preparedRows ?? listPiCostEntries(ctx, sourceId);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const path = [] as typeof rows;
+  const seen = new Set<string>();
+  let entry = rows.at(-1);
+  while (entry) {
+    if (seen.has(entry.id)) throw new Error('Cycle in pi history');
+    seen.add(entry.id);
+    path.push(entry);
+    if (entry.parentId === null) break;
+    const parent = byId.get(entry.parentId);
+    if (!parent) throw new Error('Missing pi history parent');
+    entry = parent;
+  }
+  let activeProvider: string | undefined;
+  const records = path.reverse().flatMap((row) => {
+    if (row.type === 'model_change') {
+      if (row.provider) activeProvider = row.provider;
+      return [];
+    }
+    const message = row.raw.message;
+    if (row.type !== 'message' || message.role !== 'assistant') return [];
+    const provider = row.provider || activeProvider;
+    if (row.provider) activeProvider = row.provider;
+    const usage = message.usage as Record<string, unknown> | undefined;
+    const number = (value: unknown) =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    const input = number(usage?.input),
+      cachedTokens = number(usage?.cacheRead),
+      write = number(usage?.cacheWrite);
+    return [
+      {
+        id: row.id,
+        contentHash: row.contentHash,
+        history: true,
+        historyParentId: row.parentId,
+        createdAt: row.timestamp ?? '',
+        complete: true,
+        responseId: message.responseId,
+        ...(provider ? { provider } : {}),
+        model:
+          typeof message.responseModel === 'string' && message.responseModel.trim()
+            ? message.responseModel
+            : message.model,
+        cost: row.cost ?? null,
+        usage: {
+          prompt_tokens:
+            input !== undefined && cachedTokens !== undefined && write !== undefined
+              ? input + cachedTokens + write
+              : undefined,
+          cached_tokens: cachedTokens,
+          completion_tokens: number(usage?.output),
+        },
+      },
+    ];
+  });
+  const encoded = JSON.stringify(records);
+  if (ctx.deferCostWrites) {
+    ctx.getPiHistoryBackfill()?.views.push({
+      sourceId,
+      generation: source.generation as number,
+      offset: source.offset as number,
+      records: encoded,
+    });
+  } else {
+    ctx.db
+      .prepare(`INSERT INTO pi_cost_views (source_id,generation,offset,version,records) VALUES (?,?,?,?,?)
+        ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,version=excluded.version,records=excluded.records`)
+      .run(
+        sourceId,
+        source.generation as number,
+        source.offset as number,
+        piCostViewVersion,
+        encoded,
+      );
+  }
+  return JSON.parse(encoded) as Array<Record<string, unknown>>;
+}
+
+function sessionCostSources(ctx: StorageCostContext) {
+  return ctx.db
+    .prepare(`SELECT s.id, s.session_id AS sessionId, s.active_generation AS generation,
+      g.offset, s.path, json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
+      EXISTS(SELECT 1 FROM pi_hidden h WHERE h.session_id = s.session_id) AS hidden
+      FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+      WHERE s.status <> 'cleaned' ORDER BY s.id`)
+    .all();
+}
+
+function cloneParticipantSources(sources: ReturnType<typeof sessionCostSources>) {
+  const parents = new Set(
+    sources.map((source) => source.parentPath).filter((path) => typeof path === 'string'),
+  );
+  if (!parents.size) return [];
+  return sources.filter(
+    (source) =>
+      typeof source.parentPath === 'string' ||
+      (typeof source.path === 'string' && parents.has(source.path)),
+  );
+}
+
+/**
+ * Only sources participating in a parent/child clone link share deduplication state; regular
+ * sessions keep their own per-session cache entries and do not invalidate the clone group.
+ */
+function cloneGroupFingerprint(
+  ctx: StorageCostContext,
+  sources: ReturnType<typeof sessionCostSources>,
+  cloneSources: ReturnType<typeof sessionCostSources>,
+): string {
+  const counts = new Map<string, number>();
+  for (const source of sources) {
+    const session = String(source.sessionId);
+    counts.set(session, (counts.get(session) ?? 0) + 1);
+  }
+  const sessionRevisions = [...new Set(cloneSources.map((source) => String(source.sessionId)))]
+    .sort()
+    .map((session) => [session, counts.get(session) ?? 0, ctx.home().revision(session)]);
+  return createHash('sha256')
+    .update(JSON.stringify([sessionTotalsVersion, cloneSources, sessionRevisions]))
+    .digest('hex');
+}
+
+export function sessionCostPreparation(ctx: StorageCostContext) {
+  const sources = sessionCostSources(ctx);
+  if (!sources.length) return [];
+  const cloneSources = cloneParticipantSources(sources);
+  const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
+  let clonesCached = false;
+  if (cloneSources.length) {
+    const fingerprint = cloneGroupFingerprint(ctx, sources, cloneSources);
+    const cached = ctx.db
+      .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
+      .get('clones:group');
+    clonesCached = cached?.fingerprint === fingerprint;
+  }
+  const prepared = new Map(
+    ctx.db
+      .prepare('SELECT source_id, generation, offset, version FROM pi_cost_views')
+      .all()
+      .map((row) => [String(row.source_id), row]),
+  );
+  const needed: Array<{ id: string; identity: boolean }> = [];
+  for (const source of sources) {
+    const id = String(source.id);
+    const identity = cloneIds.has(id);
+    if (identity && clonesCached) continue;
+    const cost = prepared.get(id);
+    const costReady =
+      cost !== undefined &&
+      cost.generation === source.generation &&
+      cost.offset === source.offset &&
+      cost.version === piCostViewVersion;
+    let identityReady = !identity;
+    if (identity) {
+      const cached = ctx.state.cloneIdentities.get(id);
+      identityReady =
+        cached !== undefined &&
+        cached.generation === source.generation &&
+        cached.offset === source.offset;
+    }
+    if (!costReady || !identityReady) needed.push({ id, identity });
+  }
+  return needed;
+}
+
+export function prepareSessionCostBatch(
+  ctx: StorageCostContext,
+  token: string,
+  sourceId: string,
+  identity: boolean,
+  sliceMs = 0,
+): boolean {
+  const source = ctx.db
+    .prepare(`SELECT s.active_generation AS generation, g.offset
+      FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+      WHERE s.id=?`)
+    .get(sourceId);
+  if (!source) {
+    ctx.state.costBatches.delete(token);
+    return true;
+  }
+  let batch = ctx.state.costBatches.get(token);
+  if (!batch) {
+    const cached = ctx.db
+      .prepare('SELECT generation, offset, version FROM pi_cost_views WHERE source_id=?')
+      .get(sourceId);
+    const identityCache = ctx.state.cloneIdentities.get(sourceId);
+    if (
+      cached?.generation === source.generation &&
+      cached?.offset === source.offset &&
+      cached?.version === piCostViewVersion &&
+      (!identity ||
+        (identityCache !== undefined &&
+          identityCache.generation === source.generation &&
+          identityCache.offset === source.offset))
+    )
+      return true;
+    batch = {
+      sourceId,
+      identity,
+      generation: source.generation,
+      offset: source.offset,
+      after: -1,
+      rows: [],
+    };
+    ctx.state.costBatches.set(token, batch);
+  }
+  if (
+    batch.sourceId !== sourceId ||
+    batch.identity !== identity ||
+    batch.generation !== source.generation ||
+    batch.offset !== source.offset
+  ) {
+    ctx.state.costBatches.delete(token);
+    return true;
+  }
+  const deadline = sliceMs > 0 ? performance.now() + sliceMs : 0;
+  const maxPages = sliceMs > 0 ? 16 : 1;
+  for (let pages = 0; pages < maxPages; pages++) {
+    const rows = listPiCostEntries(ctx, sourceId, batch.after, 32);
+    batch.rows.push(...rows);
+    if (rows.length < 32) {
+      try {
+        prepareSessionCostSource(ctx, sourceId, identity, batch.rows);
+      } finally {
+        ctx.state.costBatches.delete(token);
+      }
+      return true;
+    }
+    const last = rows.at(-1);
+    if (last) batch.after = last.offset;
+    if (deadline === 0 || performance.now() >= deadline) return false;
+  }
+  return false;
+}
+
+export function prepareSessionCostSource(
+  ctx: StorageCostContext,
+  sourceId: string,
+  identity: boolean,
+  preparedRows?: PiCostEntry[],
+): void {
+  const source = ctx.db
+    .prepare(
+      `SELECT s.active_generation AS generation, g.offset FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation WHERE s.id=?`,
+    )
+    .get(sourceId);
+  if (!source) return;
+  listPiCostRecords(ctx, sourceId, preparedRows);
+  if (!identity) return;
+  const cached = ctx.state.cloneIdentities.get(sourceId);
+  if (cached && cached.generation === source.generation && cached.offset === source.offset) return;
+  const records = (preparedRows ?? listPiCostEntries(ctx, sourceId)).flatMap((entry) =>
+    entry.type === 'message' && entry.raw.message.role === 'assistant'
+      ? [{ id: entry.id, contentHash: entry.contentHash }]
+      : [],
+  );
+  ctx.state.cloneIdentities.set(sourceId, {
+    generation: source.generation,
+    offset: source.offset,
+    records,
+  });
+}
+
+export function clearOverviewSnapshot(ctx: StorageCostContext, invalidate = true): void {
+  if (invalidate) ctx.bumpOverviewRevision();
+  ctx.db
+    .prepare("DELETE FROM session_cost_totals WHERE scope IN ('clones:global', 'clones:group')")
+    .run();
+}
+
+export function lastSessionCostTotals(ctx: StorageCostContext): SessionCostTotal[] | null {
+  const row = ctx.db
+    .prepare(
+      "SELECT summary FROM session_cost_totals WHERE scope IN ('overview:snapshot', 'clones:global') ORDER BY scope = 'overview:snapshot' DESC LIMIT 1",
+    )
+    .get();
+  if (!row) return null;
+  try {
+    const value: unknown = JSON.parse(String(row.summary));
+    return Array.isArray(value) ? (value as SessionCostTotal[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function homeOverviewSnapshot(ctx: StorageCostContext) {
+  const revision = ctx.home().revision();
+  const row = ctx.db
+    .prepare(
+      "SELECT summary,revision,fingerprint FROM session_cost_totals WHERE scope='overview:snapshot'",
+    )
+    .get();
+  let metadata: { generatedAt?: string; revision?: string } = {};
+  try {
+    metadata = JSON.parse(String(row?.revision ?? '{}'));
+  } catch {
+    /* Older snapshots have no timestamp. */
+  }
+  return {
+    totals: lastSessionCostTotals(ctx),
+    generatedAt: metadata.generatedAt ?? null,
+    stale: !row || row.fingerprint !== sessionTotalsVersion || metadata.revision !== revision,
+  };
+}
+
+function saveOverviewSnapshot(
+  ctx: StorageCostContext,
+  totals: SessionCostTotal[],
+  revision = ctx.home().revision(),
+): void {
+  ctx.db
+    .prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary,revision) VALUES ('overview:snapshot',?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,revision=excluded.revision`)
+    .run(
+      sessionTotalsVersion,
+      JSON.stringify(totals),
+      JSON.stringify({ generatedAt: new Date().toISOString(), revision }),
+    );
+}
+
+/** Return false if any source changed while its cost data was being prepared. */
+function sessionCostsPrepared(ctx: StorageCostContext): boolean {
+  return sessionCostPreparation(ctx).length === 0;
+}
+
+export function listPreparedSessionCostTotals(ctx: StorageCostContext): SessionCostTotal[] | null {
+  return sessionCostsPrepared(ctx) ? listSessionCostTotals(ctx) : null;
+}
+
+export function nextTotalsBatch(
+  ctx: StorageCostContext,
+  token: string,
+  sliceMs = 0,
+): { done: boolean; result?: SessionCostTotal[] | null } {
+  let batch = ctx.state.totalsBatches.get(token);
+  if (!batch) {
+    if (!sessionCostsPrepared(ctx)) return { done: true, result: null };
+    batch = {
+      sources: JSON.stringify(sessionCostSources(ctx)),
+      revision: ctx.getOverviewRevision(),
+      homeRevision: ctx.home().revision(),
+      iterator: sessionCostTotalsSteps(ctx, true),
+    };
+    ctx.state.totalsBatches.set(token, batch);
+  }
+  const deadline = sliceMs > 0 ? performance.now() + sliceMs : 0;
+  const maxSteps = sliceMs > 0 ? 256 : 1;
+  try {
+    for (let steps = 0; steps < maxSteps; steps++) {
+      const step = batch.iterator.next();
+      if (step.done) {
+        ctx.state.totalsBatches.delete(token);
+        const result =
+          batch.sources === JSON.stringify(sessionCostSources(ctx)) ? step.value : null;
+        // Captures are the immutable metadata array read at iterator start. Concurrent request
+        // writes make this a stale snapshot, but must not discard every completed calculation.
+        if (result) saveOverviewSnapshot(ctx, result, batch.homeRevision);
+        return { done: true, result };
+      }
+      if (deadline === 0 || performance.now() >= deadline) return { done: false };
+    }
+    return { done: false };
+  } catch (error) {
+    ctx.state.totalsBatches.delete(token);
+    if (error instanceof Error && error.message === 'Pi cost preparation expired')
+      return { done: true, result: null };
+    throw error;
+  }
+}
+
+/** Persist each session total against its active history and captured request summaries. */
+export function listSessionCostTotals(ctx: StorageCostContext): SessionCostTotal[] {
+  const iterator = sessionCostTotalsSteps(ctx);
+  for (;;) {
+    const step = iterator.next();
+    if (step.done) {
+      saveOverviewSnapshot(ctx, step.value);
+      return step.value;
+    }
+  }
+}
+
+function summarizeCostRecords(records: readonly CostRecord[]): SessionCostTotal {
+  let amount = 0,
+    covered = 0;
+  for (const record of records) {
+    const cost = record.cost as { amount?: unknown } | null | undefined;
+    if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0) {
+      amount += cost.amount;
+      covered++;
+    }
+  }
+  return {
+    amount,
+    covered,
+    count: records.length,
+    ...sumUsage(records),
+    modelUsage: modelUsageByDay(records),
+  };
+}
+
+export function snapshotSessionCostTotal(
+  ctx: StorageCostContext,
+  key: string,
+  sessionId: string,
+  sourceId: string | null,
+  isConflictRow: boolean,
+): SessionCostTotal {
+  if (!isConflictRow) {
+    const sourceInfo = sourceId
+      ? (ctx.db
+          .prepare(
+            `SELECT s.id, s.active_generation AS generation, g.offset
+              FROM pi_sources s LEFT JOIN pi_generations g
+              ON g.source_id = s.id AND g.generation = s.active_generation
+              WHERE s.id = ?`,
+          )
+          .get(sourceId) as { id?: string; generation?: number; offset?: number } | undefined)
+      : undefined;
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          sessionTotalsVersion,
+          sourceInfo?.id,
+          sourceInfo?.generation,
+          sourceInfo?.offset,
+          ctx.home().revision(sessionId),
+        ]),
+      )
+      .digest('hex');
+    const cached = ctx.db
+      .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
+      .get(key);
+    if (cached?.fingerprint === fingerprint) {
+      return JSON.parse(String(cached.summary)) as SessionCostTotal;
+    }
+  }
+  const actual = isConflictRow
+    ? []
+    : ctx.list([sessionId], true).map((record) => ({
+        ...record.summary,
+        branchId: record.branchId,
+        createdAt: record.createdAt,
+      }));
+  let history: Array<Record<string, unknown>> = [];
+  if (sourceId) {
+    try {
+      history = listPiCostRecords(ctx, sourceId);
+    } catch {
+      history = [];
+    }
+  }
+  return summarizeCostRecords(reconcileSessionRecords(history, actual));
+}
+
+function* sessionCostTotalsSteps(
+  ctx: StorageCostContext,
+  preparedOnly = false,
+): Generator<void, SessionCostTotal[], void> {
+  const sources = sessionCostSources(ctx);
+  type Captures = RecordSummary[];
+  const sourcesBySession = new Map<string, typeof sources>();
+  for (const source of sources) {
+    const session = String(source.sessionId);
+    const bucket = sourcesBySession.get(session) ?? [];
+    bucket.push(source);
+    sourcesBySession.set(session, bucket);
+  }
+  const scopes: {
+    scope: string;
+    source: (typeof sources)[number] | undefined;
+    /** Session whose home revision keys this scope's cache; null for request-only captures. */
+    session: string | null;
+    /** Undefined means the captures are loaded only after the scope cache misses. */
+    captures: Captures | undefined;
+  }[] = [];
+  const recordSessions = new Set<string>();
+  // Captures without a session have no per-session index to resume from, and current databases
+  // no longer produce them; keep the original materialization only for those legacy rows.
+  const deletedCostKeys = new Set<string>();
+  const deletedCostTotals: SessionCostTotal[] = [];
+  if (
+    ctx.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_session_costs'")
+      .get()
+  ) {
+    for (const row of ctx.db.prepare('SELECT key, summary FROM deleted_session_costs').all()) {
+      deletedCostKeys.add(String(row.key));
+      try {
+        deletedCostTotals.push(JSON.parse(String(row.summary)) as SessionCostTotal);
+      } catch {
+        /* Ignore malformed rows. */
+      }
+    }
+  }
+  const trashedLoomSessions = new Set<string>(
+    ctx.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get()
+      ? ctx.db
+          .prepare("SELECT session_id FROM session_trash WHERE kind='loom'")
+          .all()
+          .map((row) => String(row.session_id))
+      : [],
+  );
+  const unscoped = ctx.db
+    .prepare('SELECT 1 AS present FROM records WHERE session_id IS NULL LIMIT 1')
+    .get();
+  if (unscoped) {
+    const captures = ctx.list(undefined, true);
+    const grouped = new Map<string, Captures>();
+    for (const record of captures) {
+      const id = record.sessionId ?? `request:${record.id}`;
+      const bucket = grouped.get(id) ?? [];
+      bucket.push(record);
+      grouped.set(id, bucket);
+    }
+    for (const [session, records] of grouped) {
+      recordSessions.add(session);
+      if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
+      const matching = sourcesBySession.get(session) ?? [];
+      if (matching.length === 1 && matching[0]?.hidden) continue;
+      scopes.push({
+        scope: `session:${session}`,
+        source: matching.length === 1 ? matching[0] : undefined,
+        session: null,
+        captures: records,
+      });
+    }
+  } else {
+    // Narrow index-only enumeration: one row per session instead of every capture row, so the
+    // scope list is known before any transaction is opened.
+    const rows = ctx.db
+      .prepare(`SELECT session_id AS session, MAX(created_at) AS latest FROM records
+        WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY latest DESC, session_id`)
+      .all();
+    for (const row of rows) {
+      const session = String(row.session);
+      recordSessions.add(session);
+      if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
+      const matching = sourcesBySession.get(session) ?? [];
+      if (matching.length === 1 && matching[0]?.hidden) continue;
+      scopes.push({
+        scope: `session:${session}`,
+        source: matching.length === 1 ? matching[0] : undefined,
+        session,
+        captures: undefined,
+      });
+    }
+  }
+  for (const source of sources) {
+    const session = String(source.sessionId);
+    if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
+    if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
+    if (sourcesBySession.get(session)?.length === 1 && recordSessions.has(session)) continue;
+    scopes.push({
+      scope: `source:${String(source.id)}`,
+      source,
+      session: null,
+      captures: [],
+    });
+  }
+  const readCache = ctx.db.prepare(
+    'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
+  );
+  const writeCache =
+    ctx.db.prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary,revision)
+      VALUES (?,?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,
+      revision=excluded.revision`);
+  const toActual = (record: Captures[number]) => ({
+    ...record.summary,
+    branchId: record.branchId,
+    createdAt: record.createdAt,
+  });
+  const cloneSources = cloneParticipantSources(sources);
+  const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
+  const cloneScopes: typeof scopes = [];
+  const regularScopes: typeof scopes = [];
+  for (const item of scopes) {
+    if (item.source && cloneIds.has(String(item.source.id))) cloneScopes.push(item);
+    else regularScopes.push(item);
+  }
+  const totals: SessionCostTotal[] = [];
+  if (cloneSources.length) {
+    const groupFingerprint = cloneGroupFingerprint(ctx, sources, cloneSources);
+    const cached = readCache.get('clones:group');
+    if (cached?.fingerprint === groupFingerprint) {
+      totals.push(...(JSON.parse(String(cached.summary)) as SessionCostTotal[]));
+      yield;
+    } else {
+      const historyBySource: ReturnType<typeof listPiCostRecords>[] = [];
+      for (const source of cloneSources) {
+        historyBySource.push(listPiCostRecords(ctx, String(source.id), undefined, preparedOnly));
+        yield;
+      }
+      // Clone files contain all branches, including replies no longer on the parent's current branch.
+      const identityBySource = cloneSources.map((source) => {
+        const id = String(source.id);
+        const cachedIdentity = ctx.state.cloneIdentities.get(id);
+        if (
+          !cachedIdentity ||
+          cachedIdentity.generation !== source.generation ||
+          cachedIdentity.offset !== source.offset
+        ) {
+          if (preparedOnly) throw new Error('Pi cost preparation expired');
+          prepareSessionCostSource(ctx, id, true);
+        }
+        return ctx.state.cloneIdentities.get(id)?.records ?? [];
+      });
+      const cloned = yield* reconcileClonedHistorySteps(
+        cloneSources.map((source, index) => ({
+          path: String(source.path),
+          ...(typeof source.parentPath === 'string' ? { parentPath: source.parentPath } : {}),
+          records: identityBySource[index] ?? [],
+        })),
+      );
+      const indexById = new Map(cloneSources.map((source, index) => [String(source.id), index]));
+      const seen = new Set<string>();
+      const cloneTotals: SessionCostTotal[] = [];
+      const pendingCaptures = new Map<string, Captures>();
+      for (let at = 0; at < cloneScopes.length; at++) {
+        const item = cloneScopes[at];
+        if (!item) break;
+        const { source } = item;
+        let records = item.captures;
+        if (records === undefined) {
+          const session = item.session as string;
+          if (!pendingCaptures.has(session)) {
+            const sessions: string[] = [];
+            for (
+              let next = at;
+              next < cloneScopes.length && sessions.length < costCaptureBatch;
+              next++
+            ) {
+              const candidate = cloneScopes[next];
+              if (!candidate || candidate.captures !== undefined || candidate.session === null)
+                break;
+              sessions.push(candidate.session);
+            }
+            const grouped = new Map<string, Captures>();
+            for (const record of ctx.list(sessions, true)) {
+              const id = record.sessionId as string;
+              const bucket = grouped.get(id) ?? [];
+              bucket.push(record);
+              grouped.set(id, bucket);
+            }
+            for (const id of sessions) pendingCaptures.set(id, grouped.get(id) ?? []);
+          }
+          records = pendingCaptures.get(session) ?? [];
+          pendingCaptures.delete(session);
+        }
+        const index = source ? indexById.get(String(source.id)) : undefined;
+        const history = index === undefined ? [] : (historyBySource[index] ?? []);
+        const keys = new Map(
+          (index === undefined ? [] : (cloned[index] ?? [])).map((entry) => [
+            JSON.stringify([entry.id, entry.contentHash]),
+            entry.globalKey,
+          ]),
+        );
+        const actual = records.map(toActual);
+        const matched = reconcileSessionRecords(history, actual);
+        const unique = matched.filter((record) => {
+          const raw = record as Record<string, unknown>;
+          const key = keys.get(JSON.stringify([raw.id, raw.contentHash]));
+          if (!key) return true;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        cloneTotals.push(summarizeCostRecords(unique));
+        yield;
+      }
+      writeCache.run('clones:group', groupFingerprint, JSON.stringify(cloneTotals), '');
+      totals.push(...cloneTotals);
+    }
+  }
+  for (const item of regularScopes) {
+    const { scope, source } = item;
+    let records = item.captures;
+    let fingerprint: string | undefined;
+    if (records === undefined) {
+      // Session captures are read only when this scope's cache is stale. The revision is bumped
+      // by triggers on records, sources, hidden flags and cost rows for this session.
+      fingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            sessionTotalsVersion,
+            source?.id,
+            source?.generation,
+            source?.offset,
+            ctx.home().revision(item.session as string),
+          ]),
+        )
+        .digest('hex');
+      const cached = readCache.get(scope);
+      if (cached?.fingerprint === fingerprint) {
+        totals.push(JSON.parse(String(cached.summary)) as SessionCostTotal);
+        yield;
+        continue;
+      }
+      records = ctx.list([item.session as string], true);
+    }
+    const actual = records.map(toActual);
+    fingerprint ??= createHash('sha256')
+      .update(
+        JSON.stringify([
+          sessionTotalsVersion,
+          source?.id,
+          source?.generation,
+          source?.offset,
+          actual,
+        ]),
+      )
+      .digest('hex');
+    const cached = readCache.get(scope);
+    if (cached?.fingerprint === fingerprint) {
+      totals.push(JSON.parse(String(cached.summary)) as SessionCostTotal);
+      yield;
+      continue;
+    }
+    const history = source
+      ? listPiCostRecords(ctx, String(source.id), undefined, preparedOnly)
+      : [];
+    const matched = reconcileSessionRecords(history, actual);
+    const total = summarizeCostRecords(matched);
+    // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
+    // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
+    const requests = records.length;
+    // 时间戳是字符串，不能用 Math.max 比较。
+    let updated = '';
+    for (const record of records) {
+      if (record.createdAt > updated) updated = record.createdAt;
+    }
+    const revision = [
+      source?.generation ?? '',
+      source?.offset ?? '',
+      requests,
+      requests === 0 ? '' : updated,
+    ].join(':');
+    writeCache.run(scope, fingerprint, JSON.stringify(total), revision);
+    totals.push(total);
+    yield;
+  }
+  if (deletedCostTotals.length) totals.push(...deletedCostTotals);
+  return totals;
+}
