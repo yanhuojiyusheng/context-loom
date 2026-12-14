@@ -4876,18 +4876,37 @@ function render() {
   const cached = cache.cached;
   const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
   const stats = node('section', undefined, 'request-metadata');
-  const bodySize = node(
-    'span',
-    `本次请求体大小：${formatBytes(detail.requestBodyBytes)}${reconstructed ? '（还原体）' : offline ? '（插件存档）' : ''}`,
+  const usageStrip = node('div', undefined, 'usage-strip');
+  const usageCell = (label: string, value: string, extraClass = '') => {
+    const cell = node('div', label, extraClass ? `usage-cell ${extraClass}` : 'usage-cell');
+    cell.append(node('strong', value, 'usage-value'));
+    return cell;
+  };
+  const sep = () => {
+    const s = node('span', ' · ', 'usage-sep');
+    s.setAttribute('aria-hidden', 'true');
+    return s;
+  };
+  const sizeCell = usageCell(
+    '本次请求体大小：',
+    `${formatBytes(detail.requestBodyBytes)}${reconstructed ? '（还原体）' : offline ? '（插件存档）' : ''}`,
+    'usage-size',
   );
-  bodySize.title = `${detail.requestBodyBytes === undefined ? '字节数未知' : `${detail.requestBodyBytes.toLocaleString('en-US')} 字节`}；按保存的${reconstructed ? '还原请求' : offline ? '插件存档请求' : '转发请求'} JSON 重新序列化后的 UTF-8 字节数计算，不含 HTTP 头及原始空白；不是 token 数。`;
-  const usage = node(
-    'p',
-    `输入 token：${tokenOrUnknown(input)} · 输出 token：${tokenOrUnknown(output)} · 缓存命中 token：${tokenOrUnknown(cached)} · 缓存命中率：${rate} · `,
+  sizeCell.title = `${detail.requestBodyBytes === undefined ? '字节数未知' : `${detail.requestBodyBytes.toLocaleString('en-US')} 字节`}；按保存的${reconstructed ? '还原请求' : offline ? '插件存档请求' : '转发请求'} JSON 重新序列化后的 UTF-8 字节数计算，不含 HTTP 头及原始空白；不是 token 数。`;
+  usageStrip.append(
+    usageCell('输入 token：', tokenOrUnknown(input)),
+    sep(),
+    usageCell('输出 token：', tokenOrUnknown(output)),
+    sep(),
+    usageCell('缓存命中 token：', tokenOrUnknown(cached)),
+    sep(),
+    usageCell('缓存命中率：', rate, cache.rate !== undefined ? 'usage-rate' : ''),
+    sep(),
+    sizeCell,
   );
-  usage.append(bodySize);
-  stats.append(node('h2', '本次请求用量'), usage);
+  stats.append(node('h2', '本次请求用量'), usageStrip);
   let contextTotal: number | undefined;
+  const helpNotes: HTMLElement[] = [];
   if (estimate) {
     const images = Object.values(tokenImageUnits).reduce((sum, count) => sum + count, 0);
     const total = estimatedContextTokens(estimate);
@@ -4908,35 +4927,48 @@ function render() {
         `${tokenUnknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
       );
     }
-    stats.append(node('p', parts.join(' · ')));
-    stats.append(
+    stats.append(node('p', parts.join(' · '), 'usage-summary'));
+    helpNotes.push(
       node(
         'p',
         `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenProfile.messages}、工具定义 × ${tokenProfile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
         'muted',
       ),
     );
-    stats.append(
-      node(
-        'p',
-        tokenLegacy
-          ? 'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。'
-          : tokenProfile.hidden === null
-            ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
-            : tokenProfile.hidden > 0
-              ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenProfile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
-              : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
-        'muted',
-      ),
+    const calibrationNote = node(
+      'p',
+      tokenLegacy
+        ? 'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。'
+        : tokenProfile.hidden === null
+          ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
+          : tokenProfile.hidden > 0
+            ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenProfile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
+            : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
+      tokenLegacy ? 'usage-warning' : 'muted',
     );
+    // 旧口径服务提醒属于异常提示，始终可见；其余口径说明收入折叠区。
+    if (tokenLegacy) stats.append(calibrationNote);
+    else helpNotes.push(calibrationNote);
   }
-  stats.append(
+  helpNotes.push(
     node(
       'p',
       '以接口返回的 usage 为准；命中率 = 缓存命中 token / 输入 token。接口未提供具体命中内容的位置，不能据此标记某个内容块是否命中。',
       'muted',
     ),
   );
+  const helpToggle = node('button', '估算与口径说明', 'inline-help-toggle');
+  helpToggle.type = 'button';
+  helpToggle.setAttribute('aria-expanded', 'false');
+  const helpBody = node('div', undefined, 'inline-help-body');
+  helpBody.hidden = true;
+  helpBody.append(...helpNotes);
+  helpToggle.addEventListener('click', () => {
+    const open = helpBody.hidden;
+    helpBody.hidden = !open;
+    helpToggle.setAttribute('aria-expanded', String(open));
+  });
+  stats.append(helpToggle, helpBody);
   el('token-map').replaceChildren(renderTokenMap(request, input, detail.messageOrigins));
   const meta = requestMeta(request);
   if (meta) content.append(meta);
@@ -7026,20 +7058,36 @@ function renderMetricChart(
     status.append(reset);
     section.append(status);
   }
-  section.append(
-    chart,
+  section.append(chart);
+  // 缺少数据或圆点密集隐藏属于状态提示，保持直显；常规读图说明收入折叠区。
+  const statusNotices: string[] = [];
+  if (metric === 'context' && !visiblePoints.length)
+    statusNotices.push('当前范围没有输入 token 数据。');
+  if (dotsHidden)
+    statusNotices.push(
+      metric === 'cache'
+        ? '数据密集，部分圆点和掉点标记已隐藏；继续放大可查看。'
+        : '数据密集，部分圆点已隐藏；继续放大可查看。',
+    );
+  const footer = node('div', undefined, 'chart-footer');
+  if (statusNotices.length) footer.append(node('p', statusNotices.join(''), 'muted chart-notice'));
+  const help = node('details', undefined, 'inline-help');
+  help.append(
+    node('summary', '图表与操作说明'),
     node(
       'p',
       metric === 'cache'
-        ? `${dotsHidden ? '数据密集，部分圆点和掉点标记已隐藏；继续放大可查看。' : ''}按住鼠标拖动图表可放大选中范围。${
+        ? `按住鼠标拖动图表可放大选中范围。${
             hasHistory
               ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
               : '折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
           }`
-        : `${visiblePoints.length ? '' : '当前范围没有输入 token 数据。'}${dotsHidden ? '数据密集，部分圆点已隐藏；继续放大可查看。' : ''}每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。`,
+        : '每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。',
       'muted chart-hint',
     ),
   );
+  footer.append(help);
+  section.append(footer);
   return measured;
 }
 // Keep the plot as wide as its column when the window is resized; one frame of drag = one redraw.
