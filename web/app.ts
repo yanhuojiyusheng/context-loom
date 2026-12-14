@@ -1,11 +1,32 @@
 import {
+  appendBatched,
+  appendState,
+  blockPopulate,
+  buildContextDiff,
+  contentViewControls,
+  dump,
+  groupCovers,
+  groupKeyOf,
+  groupPopulate,
+  groupStateKeys,
+  jsonOrPre,
+  matchingPathChanges,
+  parseDeletedMessage,
+  preserveContentViews,
+  renderComparison,
+  renderDiffText,
+  renderedContent,
+  renderInlineDiffList,
+  renderUnclaimedMessageDiff,
+  revealGroups,
+} from './content-render.js';
+import {
   ApiResponseError,
   addClass,
   api,
   collectElements,
   confirmDialog,
   copyTextToClipboard,
-  createCopyButton,
   el,
   findElement,
   initBackToTop,
@@ -72,8 +93,6 @@ import type {
   ConfirmDialogOption,
   ConfirmDialogStep,
   ConfirmDialogStepInput,
-  ContentViewControl,
-  ContentViews,
   ContextDiffIndex,
   Detail,
   DiffJumpTarget,
@@ -1116,209 +1135,6 @@ for (const { key, id } of sessionSortColumns)
   el(id).addEventListener('click', () => changeSessionSort(key));
 renderSessionSort();
 
-const contentViewControls = new WeakMap<HTMLElement, ContentViewControl>();
-let restoringContentViews: ContentViews | undefined;
-// Message positions and block paths stay stable when a reply or backfilled thinking is added.
-// Include the parent folds, so a tool definition and a message never share view state.
-function visitContentViews(
-  root: HTMLElement,
-  visit: (box: HTMLDetailsElement, key: string) => void,
-) {
-  const walk = (item: HTMLElement, parents: string[]) => {
-    const tag = item.tagName.toLowerCase();
-    // View state lives in structural containers, never inside highlighted JSON or Markdown.
-    if (
-      tag === 'summary' ||
-      tag === 'pre' ||
-      item.className === 'json-view-wrap' ||
-      item.className === 'rendered-content'
-    )
-      return;
-    let path = parents;
-    if (item.dataset.messageIndex !== undefined)
-      path = [...path, `message:${item.dataset.role}:${item.dataset.messageIndex}`];
-    if (tag === 'details') {
-      const key = contentViewControls.get(item)?.key ?? groupKeyOf(item);
-      if (key !== undefined) {
-        path = [...path, key];
-        visit(item as HTMLDetailsElement, JSON.stringify(path));
-      }
-    }
-    for (const child of Array.from(item.children)) walk(child as HTMLElement, path);
-  };
-  walk(root, []);
-}
-function restoreContentViews(root: HTMLElement, views: ContentViews) {
-  visitContentViews(root, (box, key) => {
-    const state = views.states.get(key);
-    if (!state || views.restored.has(box)) return;
-    views.restored.add(box);
-    box.open = state.open;
-    if (state.open) groupPopulate.get(box)?.();
-    contentViewControls.get(box)?.restore(state);
-  });
-}
-function preserveContentViews(draw: () => void) {
-  const content = el('content');
-  // A metrics frame can arrive before the previous redraw has appended its final groups.
-  const pending = appendingGeneration === appendGeneration ? appendingContentViews : undefined;
-  const views: ContentViews = { states: new Map(pending?.states), restored: new WeakSet() };
-  visitContentViews(content, (box, key) => {
-    views.states.set(key, { open: box.open, ...contentViewControls.get(box)?.read() });
-  });
-  const previous = restoringContentViews;
-  restoringContentViews = views;
-  try {
-    draw();
-    restoreContentViews(content, views);
-  } finally {
-    restoringContentViews = previous;
-  }
-}
-function dump(title: string, value: unknown, lazy = true) {
-  const box = node('details');
-  box.append(node('summary', title));
-  const state: JsonWrapState = { wrapped: false };
-  let populated = false;
-  const populate = () => {
-    if (populated) return;
-    populated = true;
-    box.append(
-      typeof value === 'string'
-        ? jsonOrPre(value, true, state)
-        : jsonOrPre(JSON.stringify(value, null, 2) ?? String(value), false, state),
-    );
-  };
-  contentViewControls.set(box, {
-    key: `dump:${title}`,
-    read: () => ({ wrapped: state.wrapped }),
-    restore: (view) => {
-      state.wrapped = view.wrapped ?? false;
-      if (view.open) {
-        box.replaceChildren(box.children[0] as HTMLElement);
-        populated = false;
-        populate();
-      }
-    },
-  });
-  if (lazy) {
-    box.addEventListener('toggle', () => {
-      if (box.open) populate();
-    });
-  } else populate();
-  return box;
-}
-const jsonHighlightLimit = 200_000;
-// 只对对象／数组启用；超过上限直接按纯文本显示，避免一次展开卡住页面。
-function jsonText(text: string, pretty = false): string | undefined {
-  const trimmed = text.trim();
-  if (trimmed.length > jsonHighlightLimit || (trimmed[0] !== '{' && trimmed[0] !== '['))
-    return undefined;
-  try {
-    const parsed = JSON.parse(trimmed);
-    // 已经排过版的原文保持不动；压缩成一行的内容才重新缩进。
-    return pretty && !trimmed.includes('\n') ? JSON.stringify(parsed, null, 2) : text;
-  } catch {
-    return undefined;
-  }
-}
-function jsonView(text: string, state: JsonWrapState = { wrapped: false }): HTMLElement {
-  const wrap = node('div', undefined, 'json-view-wrap');
-  const pre = node('pre', undefined, 'json-view');
-  pre.dataset.wrap = String(state.wrapped);
-  const button = node('button', undefined, 'json-wrap');
-  button.type = 'button';
-  button.setAttribute('aria-label', '自动换行');
-  button.setAttribute('aria-pressed', String(state.wrapped));
-  button.title = state.wrapped ? '取消自动换行' : '自动换行';
-  button.addEventListener('click', () => {
-    state.wrapped = !state.wrapped;
-    pre.dataset.wrap = String(state.wrapped);
-    button.setAttribute('aria-pressed', String(state.wrapped));
-    button.title = state.wrapped ? '取消自动换行' : '自动换行';
-  });
-  button.addEventListener('dblclick', (event) => event.stopPropagation());
-  const copy = createCopyButton(() => text, '复制 JSON');
-  const toolbar = node('div', undefined, 'json-toolbar');
-  toolbar.append(button, copy);
-  wrap.append(toolbar, pre);
-  if (text.length > jsonHighlightLimit) {
-    pre.textContent = text;
-    return wrap;
-  }
-  const token =
-    /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],:])/g;
-  const lines = text.split('\n');
-  for (const [index, line] of lines.entries()) {
-    const row = node('span', undefined, 'json-line');
-    row.dataset.line = String(index + 1);
-    let offset = 0;
-    for (const match of line.matchAll(token)) {
-      if (match.index > offset) row.append(node('span', line.slice(offset, match.index)));
-      const className =
-        match[1] !== undefined
-          ? 'json-key'
-          : match[2] !== undefined
-            ? 'json-string'
-            : match[3] !== undefined
-              ? 'json-boolean'
-              : match[4] !== undefined
-                ? 'json-null'
-                : match[5] !== undefined
-                  ? 'json-number'
-                  : 'json-punctuation';
-      row.append(node('span', match[0], className));
-      offset = match.index + match[0].length;
-    }
-    if (offset < line.length) row.append(node('span', line.slice(offset)));
-    pre.append(row);
-    // 纯展示用的换行：复制时仍是完整 JSON，但不会占一个可见行。
-    if (index < lines.length - 1) pre.append(node('span', '\n', 'json-eol'));
-  }
-  return wrap;
-}
-function jsonOrPre(text: string, pretty = false, state?: JsonWrapState): HTMLElement {
-  const json = jsonText(text, pretty);
-  return json === undefined ? node('pre', text) : jsonView(json, state);
-}
-// 长列表分批插入：每帧只做几毫秒，输入和点击不会排在一整次同步渲染后面。新一轮渲染开始后
-// 旧批次立刻作废，避免旧内容补进已经换过的页面。
-const appendChunk = 8;
-let appendGeneration = 0;
-let appendingGeneration: number | undefined;
-let appendingContentViews: ContentViews | undefined;
-function appendBatched(target: HTMLElement, items: HTMLElement[], generation: number): void {
-  const views = restoringContentViews;
-  const append = (batch: HTMLElement[]) => {
-    target.append(...batch);
-    if (views) for (const item of batch) restoreContentViews(item, views);
-  };
-  appendingGeneration = undefined;
-  appendingContentViews = undefined;
-  if (items.length <= appendChunk || typeof requestAnimationFrame !== 'function') {
-    append(items);
-    return;
-  }
-  appendingGeneration = generation;
-  appendingContentViews = views;
-  let index = 0;
-  const step = () => {
-    if (generation !== appendGeneration) return;
-    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    while (index < items.length) {
-      append(items.slice(index, index + appendChunk));
-      index += appendChunk;
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (now - started >= 8) break;
-    }
-    if (index < items.length) requestAnimationFrame(step);
-    else {
-      appendingGeneration = undefined;
-      appendingContentViews = undefined;
-    }
-  };
-  step();
-}
 // 分块 token 由服务端用本地分词器估算，再按真实后端的标定换算；只有 usage 里的总量是实测值。
 let tokenUnits: Record<string, number> = {};
 let tokenImageUnits: Record<string, number> = {};
@@ -1450,57 +1266,6 @@ const blockLabels: Record<string, string> = {
   memory: '记忆／项目指令',
   tools: '工具定义',
 };
-const renderedContentLimit = 200_000;
-// A small safe Markdown subset: never interpret model output as HTML.
-function renderedContent(text: string, jsonState?: JsonWrapState): HTMLElement {
-  const json = jsonText(text, true);
-  if (json !== undefined) return jsonView(json, jsonState);
-  if (text.length > renderedContentLimit) return node('pre', text);
-  const body = node('div', undefined, 'rendered-content');
-  let code: string[] | null = null;
-  function inline(parent: HTMLElement, value: string) {
-    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
-    let offset = 0;
-    for (const match of value.matchAll(pattern)) {
-      parent.append(node('span', value.slice(offset, match.index)));
-      const isCode = match[0].startsWith('`');
-      parent.append(
-        node(isCode ? 'code' : 'strong', match[0].slice(isCode ? 1 : 2, isCode ? -1 : -2)),
-      );
-      offset = match.index + match[0].length;
-    }
-    parent.append(node('span', value.slice(offset)));
-  }
-  const appendCodeBlock = (lines: string[]) => {
-    const snippet = lines.join('\n');
-    const wrap = node('div', undefined, 'code-block-wrap');
-    const toolbar = node('div', undefined, 'code-toolbar');
-    toolbar.append(createCopyButton(() => snippet, '复制代码'));
-    wrap.append(toolbar, node('pre', snippet, 'code-block'));
-    body.append(wrap);
-  };
-  for (const line of text.split('\n')) {
-    if (/^\s*```/.test(line)) {
-      if (code === null) code = [];
-      else {
-        appendCodeBlock(code);
-        code = null;
-      }
-      continue;
-    }
-    if (code !== null) {
-      code.push(line);
-      continue;
-    }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
-    const paragraph = node(heading ? 'h4' : 'p');
-    inline(paragraph, heading?.[2] ?? (bullet ? `• ${bullet[1]}` : line));
-    body.append(paragraph);
-  }
-  if (code !== null) appendCodeBlock(code);
-  return body;
-}
 function skillsContent(text: string, path?: string): HTMLElement | null {
   const entries = Array.from(text.matchAll(/<skill>\s*<name>([^<]*)<\/name>[\s\S]*?<\/skill>/g));
   if (!entries.length) return null;
@@ -1579,260 +1344,6 @@ function skillsContent(text: string, path?: string): HTMLElement | null {
   }
   if (offset < text.length) list.append(node('pre', text.slice(offset)));
   return list;
-}
-const blockPopulate = new WeakMap<HTMLElement, () => void>();
-
-function buildContextDiff(result?: RequestComparison): ContextDiffIndex {
-  const index: ContextDiffIndex = {
-    status: result ? result.status : 'loading',
-    toolsHasEdit: false,
-    toolsWholeChanges: [],
-    toolEdits: new Map(),
-    appendedMessages: new Set(),
-    messageAppends: new Set(),
-    editedMessages: new Set(),
-    messageEdits: new Map(),
-    deletedMessages: [],
-    pathChanges: new Map(),
-    allChanges: [],
-  };
-  if (result?.status !== 'compared') return index;
-  const changes = result.contextChanges ?? result.changes;
-  index.allChanges = changes;
-  for (const change of changes) {
-    const existing = index.pathChanges.get(change.path) ?? [];
-    existing.push(change);
-    index.pathChanges.set(change.path, existing);
-
-    if (change.path === 'tools') {
-      index.toolsHasEdit = true;
-      index.toolsWholeChanges.push(change);
-      continue;
-    }
-    const toolMatch = /^tools\[(\d+)\]/.exec(change.path);
-    if (toolMatch) {
-      const toolIdx = Number(toolMatch[1]);
-      index.toolsHasEdit = true;
-      const list = index.toolEdits.get(toolIdx) ?? [];
-      list.push(change);
-      index.toolEdits.set(toolIdx, list);
-      continue;
-    }
-    const msgMatch = /^messages\[(\d+)\](.*)$/.exec(change.path);
-    if (msgMatch) {
-      const msgIdx = Number(msgMatch[1]);
-      const subPath = msgMatch[2] ?? '';
-      if (change.kind === 'append') {
-        if (subPath === '') index.appendedMessages.add(msgIdx);
-        else index.messageAppends.add(msgIdx);
-      } else if (subPath === '' && change.before !== undefined && change.after === undefined) {
-        index.deletedMessages.push({ index: msgIdx, change });
-      } else {
-        index.editedMessages.add(msgIdx);
-        const list = index.messageEdits.get(msgIdx) ?? [];
-        list.push(change);
-        index.messageEdits.set(msgIdx, list);
-      }
-    }
-  }
-  index.deletedMessages.sort((a, b) => a.index - b.index);
-  return index;
-}
-
-function matchingPathChanges(
-  diff: ContextDiffIndex | undefined,
-  path: string | undefined,
-  sectionRange?: { start: number; end: number },
-  claimed?: Set<RequestTextChange>,
-): BlockDiffInfo {
-  if (!diff || !path) return { textChanges: [], extraChanges: [] };
-  const textChanges: RequestTextChange[] = [];
-  const extraChanges: RequestTextChange[] = [];
-  let addedWhole = false;
-  if (sectionRange) {
-    // Leading system/developer string split by <skills>/<mcp> tags: project parent content ranges into this slice.
-    const basePath = path.replace(/\.sections\[\d+\]$/, '');
-    const parentChanges = diff.pathChanges.get(basePath) ?? [];
-    for (const change of parentChanges) {
-      if (!change.range) continue;
-      const { start, end } = change.range;
-      if (end < sectionRange.start || start > sectionRange.end) continue;
-      if (start === end && (start < sectionRange.start || start > sectionRange.end)) continue;
-      claimed?.add(change);
-      const localStart = Math.max(0, start - sectionRange.start);
-      const localEnd = Math.min(sectionRange.end - sectionRange.start, end - sectionRange.start);
-      textChanges.push({
-        ...change,
-        range: { start: localStart, end: localEnd },
-      });
-    }
-    return { textChanges, extraChanges };
-  }
-  const directPaths = [path, `${path}.text`, `${path}.thinking`];
-  const seen = new Set<RequestTextChange>();
-  for (const candidate of directPaths) {
-    for (const change of diff.pathChanges.get(candidate) ?? []) {
-      seen.add(change);
-      claimed?.add(change);
-      if (change.range) textChanges.push(change);
-      else if (change.before === undefined && change.after !== undefined) {
-        // 整块新增的内容已经由当前 block 正常渲染，不再在上方重复打印一遍原始 JSON。
-        addedWhole = true;
-      } else {
-        extraChanges.push(change);
-      }
-    }
-  }
-  const arrayParent = path.replace(/\[\d+\]$/, '');
-  if (arrayParent !== path) {
-    for (const change of diff.pathChanges.get(arrayParent) ?? []) {
-      if (change.before === undefined && change.after !== undefined) {
-        seen.add(change);
-        claimed?.add(change);
-        addedWhole = true;
-      }
-    }
-  }
-  const dotPrefix = `${path}.`;
-  const bracketPrefix = `${path}[`;
-  for (const change of diff.allChanges) {
-    if (seen.has(change)) continue;
-    if (change.path.startsWith(dotPrefix) || change.path.startsWith(bracketPrefix)) {
-      claimed?.add(change);
-      extraChanges.push(change);
-    }
-  }
-  return { textChanges, extraChanges, ...(addedWhole ? { addedWhole: true } : {}) };
-}
-
-function renderDiffText(text: string, changes: RequestTextChange[]): HTMLElement {
-  const pre = node('pre', undefined, 'context-diff-text');
-  const valid = changes
-    .filter(
-      (c) =>
-        c.range && c.range.start >= 0 && c.range.end >= c.range.start && c.range.end <= text.length,
-    )
-    .sort((a, b) => (a.range?.start ?? 0) - (b.range?.start ?? 0));
-  let cursor = 0;
-  for (const change of valid) {
-    const start = change.range?.start ?? 0;
-    const end = change.range?.end ?? start;
-    if (start < cursor) continue;
-    if (start > cursor) pre.append(text.slice(cursor, start));
-    if (change.before !== undefined && change.before.length > 0) {
-      const del = node('del', change.before, 'context-diff-del');
-      del.title = '较上次请求删除或替换的旧内容';
-      pre.append(del);
-    }
-    if (end > start) {
-      const mark = node(
-        'mark',
-        text.slice(start, end),
-        change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
-      );
-      mark.title = change.kind === 'append' ? '本次末尾追加内容' : '较上次请求改动的新内容';
-      pre.append(mark);
-    }
-    cursor = end;
-  }
-  if (cursor < text.length) pre.append(text.slice(cursor));
-  return pre;
-}
-
-function renderUnclaimedMessageDiff(changes: RequestTextChange[], base: string): HTMLElement {
-  const wrap = node('div', undefined, 'context-diff-inline-list context-diff-unclaimed');
-  const insertedWhole = changes.some(
-    (c) => c.path === base && c.before === undefined && c.after !== undefined,
-  );
-  if (insertedWhole) {
-    wrap.append(
-      node('p', '较上次请求在前文位置新增了此条消息（非末尾追加）。', 'context-diff-note'),
-    );
-  }
-  for (const change of changes) {
-    if (change.path === base && change.before === undefined && change.after !== undefined) continue;
-    const row = node('div', undefined, 'context-diff-inline-row');
-    const rel = change.path.startsWith(`${base}.`)
-      ? change.path.slice(base.length + 1)
-      : change.path === base
-        ? '消息整体'
-        : change.path;
-    const label =
-      change.before !== undefined && change.after === undefined
-        ? `已删除字段：${rel}`
-        : change.before === undefined && change.after !== undefined
-          ? `新增字段：${rel}`
-          : `字段变动：${rel}`;
-    row.append(node('code', label, 'request-diff-path'));
-    if (change.before !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node('del', change.before || '“”', 'context-diff-del'),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    if (change.after !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node(
-          'mark',
-          change.after || '“”',
-          change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
-        ),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    wrap.append(row);
-  }
-  return wrap;
-}
-
-function renderInlineDiffList(changes: RequestTextChange[]): HTMLElement {
-  const wrap = node('div', undefined, 'context-diff-inline-list');
-  for (const change of changes) {
-    const row = node('div', undefined, 'context-diff-inline-row');
-    row.append(node('code', change.path, 'request-diff-path'));
-    if (change.before !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node('del', change.before || '“”', 'context-diff-del'),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    if (change.after !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node(
-          'mark',
-          change.after || '“”',
-          change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
-        ),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    wrap.append(row);
-  }
-  return wrap;
-}
-
-function parseDeletedMessage(before?: string): Record<string, unknown> | undefined {
-  if (!before) return undefined;
-  try {
-    const parsed = JSON.parse(before) as unknown;
-    const obj = object(parsed);
-    if (obj && ('role' in obj || 'content' in obj || 'tool_calls' in obj)) return obj;
-  } catch {
-    // 非 JSON 消息对象时走纯文本兜底。
-  }
-  return undefined;
 }
 
 function deletedMessageCard(
@@ -2311,33 +1822,6 @@ function groupBlock(
   }
   box.append(summary, body);
   return box;
-}
-// 跳转前要知道目标在哪一组：折叠组按标题里的轮次信息回答，命中后再展开并建内容。
-const groupCovers = new WeakMap<HTMLElement, (key: string) => boolean>();
-const groupPopulate = new WeakMap<HTMLElement, () => void>();
-const groupStateKeys = new WeakMap<HTMLElement, string>();
-function groupKeyOf(box: HTMLElement): string | undefined {
-  const stable = groupStateKeys.get(box);
-  if (stable !== undefined) return stable;
-  const badge = box.children[0]?.children[1]?.textContent;
-  if (badge === undefined) return undefined;
-  const baseClass = box.className
-    .split(/\s+/)
-    .filter((name) => name && name !== 'diff-has-edit' && name !== 'diff-has-new')
-    .join(' ');
-  return `${baseClass}|${badge}`;
-}
-function revealGroups(key: string | undefined): void {
-  if (key === undefined) return;
-  const boxes = collectElements(
-    el('content'),
-    (item) => item.tagName.toLowerCase() === 'details' && item.className.includes('content-block'),
-  );
-  for (const box of boxes) {
-    if (!groupCovers.get(box)?.(key)) continue;
-    (box as HTMLDetailsElement).open = true;
-    groupPopulate.get(box)?.();
-  }
 }
 // The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
 // (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
@@ -3470,7 +2954,7 @@ let contextJumpHistory:
   | undefined;
 
 function scrollToContextTarget(target: HTMLElement, left: number, top: number): void {
-  contextJumpHistory = { left, top, generation: appendGeneration, key: 'ArrowLeft' };
+  contextJumpHistory = { left, top, generation: appendState.generation, key: 'ArrowLeft' };
   target.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
@@ -3481,10 +2965,10 @@ async function jumpToTokenPath(path: string): Promise<void> {
     mode = 'conversation';
     render();
   }
-  const generation = appendGeneration;
+  const generation = appendState.generation;
   const index = /^messages\[(\d+)\]/.exec(path)?.[1];
   const content = el('content');
-  while (generation === appendGeneration) {
+  while (generation === appendState.generation) {
     revealGroups(index);
     const details = Array.from(content.querySelectorAll<HTMLElement>('details'));
     let target = details.find((item) => item.dataset.tokenPath === path);
@@ -3530,10 +3014,10 @@ async function jumpToTokenPath(path: string): Promise<void> {
       scrollToContextTarget(target, left, top);
       return;
     }
-    if (appendingGeneration !== generation) break;
+    if (appendState.appendingGeneration !== generation) break;
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   }
-  if (generation === appendGeneration)
+  if (generation === appendState.generation)
     setMetaText('无法在当前上下文中定位该内容，可能已被移除或修改。');
 }
 
@@ -3572,7 +3056,7 @@ function showPiCurrent(result: PiCurrentView): void {
   else drawPiCurrent(result);
 }
 function drawPiCurrent(result: PiCurrentView): void {
-  appendGeneration++;
+  appendState.generation++;
   const build = node('div', undefined, 'pi-current-view');
   const refresh = node('button', '刷新当前上下文');
   refresh.type = 'button';
@@ -3784,54 +3268,6 @@ async function renderPiCurrent(force = false): Promise<void> {
 }
 let requestComparison: RequestComparisonState | undefined;
 
-function renderComparison(body: HTMLElement, result: RequestComparison) {
-  if (result.status !== 'compared') {
-    const messages = {
-      'no-previous': '此会话没有更早的请求记录。',
-      'not-captured': '本次请求没有实际转发记录。',
-      'previous-not-captured': '上一条记录缺少实际转发请求，无法比较。',
-    };
-    body.replaceChildren(node('p', messages[result.status], 'muted'));
-    return;
-  }
-  const previous = new Date(result.previousCreatedAt).toLocaleString();
-  body.replaceChildren(node('p', `对比同会话上一条请求 · ${previous}`, 'muted'));
-  if (!result.changes.length) {
-    body.append(node('p', '两次实际转发请求的内容一致。', 'muted'));
-    return;
-  }
-  const legend = node('p', undefined, 'request-diff-legend');
-  legend.append(
-    node('mark', '末尾追加', 'request-diff-append'),
-    node('mark', '前文改动', 'request-diff-edit'),
-    node('del', '删除或被替换的旧内容', 'request-diff-edit'),
-  );
-  body.append(legend);
-  for (const change of result.changes) {
-    const row = node('div', undefined, 'request-diff-row');
-    row.append(node('code', change.path, 'request-diff-path'));
-    if (change.before !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node('del', change.before || '“”', 'request-diff-edit'),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    if (change.after !== undefined) {
-      const line = node('pre');
-      line.append(
-        change.prefix ?? '',
-        node('mark', change.after || '“”', `request-diff-${change.kind}`),
-        change.suffix ?? '',
-      );
-      row.append(line);
-    }
-    body.append(row);
-  }
-}
-
 async function loadRequestComparison(entry: RequestComparisonState, force = false): Promise<void> {
   if (entry.state === 'loading') return;
   if (entry.state === 'loaded' && !force) return;
@@ -3911,7 +3347,7 @@ let diffJumpSequence = 0;
 
 async function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit') {
   const jumpId = ++diffJumpSequence;
-  const generation = appendGeneration;
+  const generation = appendState.generation;
   const content = el('content');
   if (target.kind === 'tools' || target.kind === 'tool') {
     const toolsBox = findElement(content, (item) =>
@@ -3947,9 +3383,9 @@ async function jumpToDiffTarget(target: DiffJumpTarget, modeKind: 'new' | 'edit'
       : findElement(content, (item) => item.dataset.messageIndex === String(target.messageIndex));
   };
   let card = locateCard();
-  while (!card && appendingGeneration === generation && jumpId === diffJumpSequence) {
+  while (!card && appendState.appendingGeneration === generation && jumpId === diffJumpSequence) {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    if (jumpId !== diffJumpSequence || generation !== appendGeneration) return;
+    if (jumpId !== diffJumpSequence || generation !== appendState.generation) return;
     card = locateCard();
   }
   if (!card) return;
@@ -4525,7 +3961,7 @@ function renderContext(
   const remainder = contextRemainder(contextTotal, input);
   if (remainder) received.append(remainder);
   // 一轮长会话可能有几百个块：先插首屏，再按帧补齐，点击和输入不用排队等整棵 DOM。
-  const generation = ++appendGeneration;
+  const generation = ++appendState.generation;
   const parts = Array.from(received.children, (item) => item as HTMLElement);
   received.replaceChildren();
   content.append(received);
@@ -6524,7 +5960,7 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 // 摘要里已有时间、模型和用量：先显示这些，完整上下文到达后再替换。
 function renderPending(id: string) {
   if (requestComparison?.id !== id) requestComparison = undefined;
-  appendGeneration++;
+  appendState.generation++;
   el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty is-loading'));
   const summary = records.find((item) => item.id === id);
   if (summary) {
@@ -6628,7 +6064,7 @@ async function jumpToChartPoint(item: Summary) {
   // 目标可能还在等待分帧插入；每帧查一次，找到就滚动，不必等后面的轮次全部加载。
   const findWhenReady = async () => {
     let found = findTarget();
-    while (!found.target && appendingGeneration === appendGeneration) {
+    while (!found.target && appendState.appendingGeneration === appendState.generation) {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       if (!currentJump()) return undefined;
       found = findTarget();
@@ -7188,7 +6624,7 @@ async function renderPiHistory() {
       });
       parts.push(back);
     }
-    appendGeneration++;
+    appendState.generation++;
     el('token-map').replaceChildren();
     content.replaceChildren(...parts);
     return;
@@ -7594,7 +7030,7 @@ async function renderPiHistory() {
       if (old?.className === block.className) block.open = old.open;
     });
   }
-  const generation = ++appendGeneration;
+  const generation = ++appendState.generation;
   const roundsToAppend = Array.from(context.children, (item) => item as HTMLElement);
   context.replaceChildren();
   content.replaceChildren(...Array.from(build.children));
@@ -8807,7 +8243,7 @@ el('pi-current').addEventListener('click', () => {
   cancelPiDetails();
   piDetailKey = '';
   piCurrentKey = '';
-  appendGeneration++;
+  appendState.generation++;
   deleteButton.disabled = true;
   renderTabs();
   setMetaText('');
@@ -8938,7 +8374,7 @@ if (typeof document.addEventListener === 'function') {
   document.addEventListener('keydown', (event) => {
     const jump = contextJumpHistory;
     if (
-      jump?.generation !== appendGeneration ||
+      jump?.generation !== appendState.generation ||
       event.defaultPrevented ||
       event.key !== jump.key ||
       !event.altKey ||
