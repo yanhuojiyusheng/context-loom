@@ -4117,16 +4117,18 @@ function renderTokenMap(
     title.textContent = `上下文 Token 分布${kind ? ` · ${tokenMapLabels[kind]}` : ''}${expanded ? ` · ${baseLabel(expanded.label)}` : ''}`;
     if (kind === undefined) {
       for (const rect of tokenMapRects(categories, 0, 0, 1000, 440)) {
+        const sizeClass = sizeClasses(rect);
         const button = node(
           'button',
           undefined,
-          `token-map-category map-${rect.item.kind}${sizeClasses(rect)}`,
+          `token-map-category map-${rect.item.kind}${sizeClass}`,
         );
         button.type = 'button';
         button.dataset.kind = rect.item.kind;
         button.dataset.tokens = String(rect.item.tokens);
         button.title = `${tokenMapLabels[rect.item.kind]} · ${share(rect.item.tokens)}`;
-        button.setAttribute('aria-label', button.title);
+        if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
+        else button.setAttribute('aria-description', share(rect.item.tokens));
         button.append(
           node('strong', tokenMapLabels[rect.item.kind]),
           node('span', `≈${compactTokens(rect.item.tokens)}`),
@@ -4163,14 +4165,16 @@ function renderTokenMap(
     for (const rect of tokenMapRects<(typeof items)[number]>(items, 0, 0, 1000, 440)) {
       const { block, entry, label } = rect.item;
       const folder = !entry && grouping(block.kind);
-      const button = node('button', undefined, `token-map-tile map-${kind}${sizeClasses(rect)}`);
+      const sizeClass = sizeClasses(rect);
+      const button = node('button', undefined, `token-map-tile map-${kind}${sizeClass}`);
       button.type = 'button';
       button.dataset.kind = kind;
       button.dataset.tokens = String(rect.item.tokens);
       button.dataset.key = block.key;
       if (entry) button.dataset.entry = String(entry.index);
       button.title = `${label} · ${share(rect.item.tokens)}`;
-      button.setAttribute('aria-label', button.title);
+      if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
+      else button.setAttribute('aria-description', share(rect.item.tokens));
       if (!folder) button.setAttribute('aria-pressed', 'false');
       button.append(node('strong', label), node('span', `≈${compactTokens(rect.item.tokens)}`));
       if (folder) button.append(node('small', '点击展开', 'token-map-tile-hint'));
@@ -4184,7 +4188,12 @@ function renderTokenMap(
       });
       if (!folder) {
         button.title += ' · 双击定位上下文，Alt + ← 返回，Alt + → 前进';
-        button.setAttribute('aria-label', button.title);
+        if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
+        else
+          button.setAttribute(
+            'aria-description',
+            `${share(rect.item.tokens)} · 双击定位上下文，Alt + ← 返回，Alt + → 前进`,
+          );
         button.addEventListener('dblclick', () => {
           const path = entry?.key ?? entries(block)[0]?.key;
           if (path) void jumpToTokenPath(path);
