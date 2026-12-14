@@ -119,45 +119,45 @@
   --badge-sys-plugin-ink: #702d62;
   --badge-sys-memory-bg: #c8b6dc;
   --badge-sys-memory-ink: #49335f;
-  /* 图表分类色与轨道 */
-  --chart-1: #2f6f55;
-  --chart-2: #2b6cb0;
-  --chart-3: #c97a2b;
-  --chart-4: #7b5ea7;
-  --chart-5: #0f8b8d;
-  --chart-6: #c0566b;
-  --chart-7: #5b7282;
-  --chart-other: #b5beb8;
+  /* 图表分类色与轨道（兼顾红绿色盲可区分度） */
+  --chart-1: #246449;
+  --chart-2: #2563a8;
+  --chart-3: #d07a1d;
+  --chart-4: #7b4ea3;
+  --chart-5: #0e8588;
+  --chart-6: #c24c6b;
+  --chart-7: #586e7f;
+  --chart-other: #a9b3ad;
   --chart-hot: #eef3ef;
   --chart-track: #edf1ed;
-  /* Token 分布色板 */
+  /* Token 分布色板（全组对比度 ≥ 5.2:1，拉开模型思考与模型正文色差） */
   --map-system-bg: #dce8f8;
   --map-system-border: #9bb8df;
   --map-system-ink: #315781;
   --map-user-bg: #e0edd5;
   --map-user-border: #acc88e;
-  --map-user-ink: #486837;
+  --map-user-ink: #3f5d2f;
   --map-plugins-bg: #d8eee9;
   --map-plugins-border: #91c6bc;
-  --map-plugins-ink: #346b60;
+  --map-plugins-ink: #2c5f55;
   --map-tools-bg: #dceef3;
   --map-tools-border: #93c5d2;
-  --map-tools-ink: #356773;
+  --map-tools-ink: #2d5d68;
   --map-results-bg: #f6e4cc;
   --map-results-border: #dcb582;
-  --map-results-ink: #855f31;
-  --map-output-bg: #e7def4;
-  --map-output-border: #b7a1d1;
-  --map-output-ink: #665182;
-  --map-thinking-bg: #eee4f3;
-  --map-thinking-border: #c2a4d1;
-  --map-thinking-ink: #79518b;
+  --map-results-ink: #7b5526;
+  --map-output-bg: #dde1f8;
+  --map-output-border: #9ea9df;
+  --map-output-ink: #3b4785;
+  --map-thinking-bg: #f4e1ee;
+  --map-thinking-border: #d4a3c5;
+  --map-thinking-ink: #7c3d6a;
   --map-calls-bg: #f4eccf;
   --map-calls-border: #d5c17d;
-  --map-calls-ink: #7e692c;
-  --map-unattributed-bg: #f0f1f0;
+  --map-calls-ink: #735f24;
+  --map-unattributed-bg: #eef0ee;
   --map-unattributed-border: #c5cac6;
-  --map-unattributed-ink: #57605a;
+  --map-unattributed-ink: #525b55;
   --map-stripe-a: #f4f5f3;
   --map-stripe-b: #e9ece8;
   --tool-item-bg: #f7f6f1;
@@ -1026,7 +1026,6 @@ button:disabled:hover {
   font-size: var(--text-2xs);
   white-space: nowrap;
   text-overflow: ellipsis;
-  opacity: 0.85;
 }
 .token-map-small {
   gap: 2px;
@@ -1341,6 +1340,22 @@ button:disabled:hover {
 .model-chart-scroll {
   min-width: 0;
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.model-chart-scroll::-webkit-scrollbar,
+.model-chart-legend::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.model-chart-scroll::-webkit-scrollbar-thumb,
+.model-chart-legend::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-pill);
+  background: var(--line-strong);
+}
+.model-chart-scroll::-webkit-scrollbar-track,
+.model-chart-legend::-webkit-scrollbar-track {
+  background: transparent;
 }
 .model-chart-scroll svg {
   display: block;
@@ -1413,6 +1428,8 @@ button:disabled:hover {
   max-height: 248px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
 .model-chart-legend-heading {
   display: flex;

@@ -4042,9 +4042,9 @@ function renderTokenMap(
   };
   const sizeClasses = (rect: { width: number; height: number }) => {
     const classes: string[] = [];
-    if (rect.width < 115 || rect.height < 64) classes.push('token-map-small');
-    if (rect.width < 72 || rect.height < 42) classes.push('token-map-tiny');
-    if (rect.width < 32 || rect.height < 24) classes.push('token-map-micro');
+    if (rect.width < 115 || rect.height < 68) classes.push('token-map-small');
+    if (rect.width < 76 || rect.height < 46) classes.push('token-map-tiny');
+    if (rect.width < 36 || rect.height < 26) classes.push('token-map-micro');
     return classes.length ? ` ${classes.join(' ')}` : '';
   };
   let selectedKind: TokenMapKind | undefined;
@@ -5826,7 +5826,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
       bar.setAttribute('y', String(y));
       bar.setAttribute('width', String(barWidth));
       bar.setAttribute('height', String(height));
-      bar.setAttribute('rx', '1.5');
+      bar.setAttribute('rx', '2');
       bar.setAttribute('fill', seriesColor(id));
       const title = svg('title');
       title.textContent = `${day} UTC · ${titleName} · ${formatMetric(value)} · ${covered}/${count} 条有数据`;
@@ -5874,6 +5874,7 @@ function modelUsageChart(panel = node('section', undefined, 'model-chart')) {
     hit.setAttribute('width', String(slot));
     hit.setAttribute('height', '164');
     hit.setAttribute('tabindex', '0');
+    hit.setAttribute('role', 'button');
     hit.setAttribute('aria-label', `${day} UTC 用量明细`);
     const show = () => {
       clearTimeout(tooltipTimer);
