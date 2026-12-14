@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,46 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { localTransport } from '../src/local-fetch.ts';
 import { ensureService } from '../src/service.ts';
-import { coordinateServiceStart } from '../src/service-startup.ts';
+import {
+  coordinateServiceStart,
+  parseLinuxProcStat,
+  processAlive,
+  processStart,
+  sameAliveProcess,
+} from '../src/service-startup.ts';
+
+test('parseLinuxProcStat extracts state and start time even with spaces and parens in comm', () => {
+  const fields = (state: string, start: string) =>
+    [state, ...Array.from({ length: 18 }, (_, i) => String(i + 1)), start, '999'].join(' ');
+  assert.deepEqual(parseLinuxProcStat(`42 (node (loom worker)) ${fields('S', '123456')}`), {
+    state: 'S',
+    start: '123456',
+  });
+  assert.deepEqual(parseLinuxProcStat(`42 (loom) ${fields('Z', '7890')}`), {
+    state: 'Z',
+    start: '7890',
+  });
+  assert.deepEqual(parseLinuxProcStat(`42 (loom) ${fields('X', '7890')}`), {
+    state: 'X',
+    start: '7890',
+  });
+  assert.equal(parseLinuxProcStat('malformed'), undefined);
+  assert.equal(parseLinuxProcStat('42 (loom) S 1 2 3'), undefined);
+});
+
+test('processAlive and sameAliveProcess track live and invalid PIDs accurately', () => {
+  assert.equal(processAlive(process.pid), true);
+  assert.equal(processAlive(0), false);
+  assert.equal(processAlive(-1), false);
+  assert.equal(processAlive(1.5), false);
+  assert.equal(processAlive(Number.NaN), false);
+  if (process.platform === 'linux') {
+    const start = processStart(process.pid);
+    assert.ok(start);
+    assert.equal(sameAliveProcess(process.pid, start), true);
+    assert.equal(sameAliveProcess(process.pid, `${start}-different`), false);
+  }
+});
 
 test('startup coordination yields for SQLite extended busy and locked errors', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-startup-busy-'));
@@ -198,35 +237,18 @@ async function waitForFile(path: string): Promise<string> {
 
 async function waitForExit(pid: number | undefined): Promise<void> {
   if (!pid || !Number.isSafeInteger(pid) || pid < 1) return;
-  const isAlive = () => {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === 'EPERM';
-    }
-    if (process.platform === 'linux') {
-      try {
-        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-        const state = stat.slice(stat.lastIndexOf(')') + 2).trim()[0];
-        if (state === 'Z') return false;
-      } catch {
-        return false;
-      }
-    }
-    return true;
-  };
   const deadline = Date.now() + 3000;
-  while (Date.now() < deadline && isAlive()) {
+  while (Date.now() < deadline && processAlive(pid)) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  if (isAlive()) {
+  if (processAlive(pid)) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
       /* already exited */
     }
     const killDeadline = Date.now() + 1000;
-    while (Date.now() < killDeadline && isAlive()) {
+    while (Date.now() < killDeadline && processAlive(pid)) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }

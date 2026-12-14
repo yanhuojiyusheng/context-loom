@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { directoryKey } from '../src/diagnostic-log.ts';
 import { shortLine } from '../src/diagnostic-view.ts';
 import { findService, stopService } from '../src/service.ts';
+import { processAlive } from '../src/service-startup.ts';
 import { Storage, verifyBackup } from '../src/storage.ts';
 import { schema10Ddl } from './storage-migration-fixture.ts';
 
@@ -269,7 +270,7 @@ test('start, status, stop and restart manage one service process', async () => {
     assert.equal(stopped.code, 0, stopped.output);
     assert.match(stopped.output, new RegExp(`stopped · pid ${pid} · port ${port}`));
     assert.equal(await responds(port), false, 'service must stop listening');
-    assert.throws(() => process.kill(pid as number, 0), /ESRCH/);
+    assert.equal(processAlive(pid as number), false, 'stopped service process must not stay alive');
     pid = undefined;
 
     const stoppedAgain = await run(port, dir, 'stop');
@@ -427,7 +428,7 @@ test('restart stops the old process before starting a new one', async () => {
     assert.match(restarted.output, new RegExp(`stopped · pid ${first} · port ${port}`));
     assert.match(restarted.output, /restarted/);
     assert.notEqual(pid, first);
-    assert.throws(() => process.kill(first, 0), /ESRCH/);
+    assert.equal(processAlive(first), false, 'previous service process must not stay alive');
     assert.equal(await responds(port), true);
   } finally {
     await stopTestService(port, dir, pid);

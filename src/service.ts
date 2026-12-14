@@ -10,8 +10,10 @@ import { localFetch } from './local-fetch.ts';
 import {
   coordinateServiceStart,
   managedServiceProcess,
+  processAlive,
   processStart,
   releaseServiceStart,
+  sameAliveProcess,
 } from './service-startup.ts';
 import { defaultWriteQueueLimits } from './write-queue.ts';
 
@@ -420,7 +422,7 @@ async function ensureServiceReady(
     } catch (error) {
       if (!startup) throw error;
       if (childSignal) return { kind: 'none' };
-      if (!alive(startup.pid)) return { kind: 'none' };
+      if (!processAlive(startup.pid)) return { kind: 'none' };
       probeFailure = error;
       return { kind: 'none' };
     }
@@ -447,7 +449,7 @@ async function ensureServiceReady(
         sawStarting = true;
         if (result.pid !== undefined) startingPid = result.pid;
         deadline = Math.max(deadline, startedWall + startingTimeoutMs);
-      } else if (sawStarting && startingPid !== undefined && !alive(startingPid)) {
+      } else if (sawStarting && startingPid !== undefined && !processAlive(startingPid)) {
         break;
       }
       // The child already named its failure; no probe can improve on that evidence.
@@ -518,7 +520,7 @@ async function ensureServiceReady(
           trace.outputOffset = startup.logStart;
         }
       }
-      if (startup && !alive(startup.pid)) {
+      if (startup && !processAlive(startup.pid)) {
         // Read whatever the child managed to send before it exited.
         let ipcTimer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -542,7 +544,7 @@ async function ensureServiceReady(
     ? childSignal.stage
     : waitingForDirectory
       ? 'directory_locked'
-      : startup && !alive(startup.pid)
+      : startup && !processAlive(startup.pid)
         ? 'child_exited'
         : 'ready_timeout';
   let diagnostic = waitingForDirectory
@@ -602,15 +604,6 @@ function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
     ? String((error as { code?: unknown }).code)
     : undefined;
-}
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM 说明进程还在，只是不属于当前用户。
-    return errorCode(error) === 'EPERM';
-  }
 }
 type ShutdownReceipt =
   | { status: 'confirmed' | 'unconfirmed' }
@@ -695,8 +688,7 @@ export async function stopService(
     // A lost HTTP response may follow a valid shutdown. Track the original process and its receipt.
   }
   for (let attempt = 0; attempt < 650; attempt++) {
-    const currentStart = start === undefined ? undefined : processStart(pid);
-    if (!alive(pid) || (currentStart !== undefined && currentStart !== start)) {
+    if (!sameAliveProcess(pid, start)) {
       let cooldownWarning: string | undefined;
       try {
         releaseServiceStart(dataDir, baseUrl, pid);

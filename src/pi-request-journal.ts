@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { constants, readFileSync } from 'node:fs';
+import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { processStart, sameAliveProcess } from './service-startup.ts';
 import type { RequestBody } from './storage.ts';
 
 export const piRequestJournalMaxBytes = 512 * 1024 * 1024;
@@ -35,27 +36,8 @@ const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 export function validPiRequestId(value: unknown): value is string {
   return typeof value === 'string' && idPattern.test(value);
 }
-function processStart(pid: number): string | undefined {
-  try {
-    const value = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return value
-      .slice(value.lastIndexOf(')') + 2)
-      .trim()
-      .split(/\s+/)[19];
-  } catch {
-    return undefined;
-  }
-}
 function ownerAlive(owner: { pid?: number; start?: string }): boolean {
-  if (!Number.isSafeInteger(owner.pid) || !owner.pid || owner.pid < 1) return false;
-  try {
-    process.kill(owner.pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EPERM') return true;
-    return false;
-  }
-  const now = processStart(owner.pid);
-  return !now || !owner.start || now === owner.start;
+  return typeof owner.pid === 'number' && sameAliveProcess(owner.pid, owner.start);
 }
 
 /** Which step of a replay pass failed, so the caller can log the real operation. */

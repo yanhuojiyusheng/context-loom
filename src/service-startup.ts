@@ -8,23 +8,70 @@ interface Launch {
   logStart: number;
 }
 
-export function processStart(pid: number): string | undefined {
+const deadLinuxProcessStates = new Set(['Z', 'X', 'x']);
+
+/**
+ * Parse `/proc/<pid>/stat` per Linux `proc_pid_stat(5)`. Skipping past the last `)` handles
+ * process names (`comm`) containing spaces, newlines or parentheses.
+ */
+export function parseLinuxProcStat(stat: string): { state: string; start: string } | undefined {
+  const end = stat.lastIndexOf(')');
+  if (end === -1) return undefined;
+  const fields = stat
+    .slice(end + 1)
+    .trim()
+    .split(/\s+/);
+  const state = fields[0];
+  const start = fields[19];
+  if (!state || !start) return undefined;
+  return { state, start };
+}
+
+function readLinuxProcStat(
+  pid: number,
+): { kind: 'ok'; state: string; start: string } | { kind: 'gone' } | { kind: 'unknown' } {
+  if (process.platform !== 'linux') return { kind: 'unknown' };
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-  } catch {
-    return undefined;
+    const parsed = parseLinuxProcStat(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    return parsed ? { kind: 'ok', ...parsed } : { kind: 'unknown' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === 'ENOENT' || code === 'ESRCH' ? { kind: 'gone' } : { kind: 'unknown' };
   }
 }
 
-function sameProcess(pid: number, start: string | null): boolean {
+export function processStart(pid: number): string | undefined {
+  const info = readLinuxProcStat(pid);
+  if (info.kind !== 'ok' || deadLinuxProcessStates.has(info.state)) return undefined;
+  return info.start;
+}
+
+/**
+ * Check whether `pid` is still a live process (and, when `start` is given on Linux, matches that
+ * process's original start time). On Linux, `kill(pid, 0)` still succeeds on zombie (`Z`) and
+ * dead (`X`) entries waiting on a non-reaping PID 1 even though they have exited and released all
+ * sockets and file locks; `/proc/<pid>/stat` disambiguates those terminated states while falling
+ * back conservatively to alive if `/proc` cannot be read (e.g. `EACCES` under `hidepid`).
+ */
+export function sameAliveProcess(pid: number, start?: string | null): boolean {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try {
     process.kill(pid, 0);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
+    // EPERM means a process exists under another user.
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EPERM') return false;
   }
-  const current = processStart(pid);
-  return !start || !current || start === current;
+  const info = readLinuxProcStat(pid);
+  if (info.kind === 'gone') return false;
+  if (info.kind === 'ok') {
+    if (deadLinuxProcessStates.has(info.state)) return false;
+    return !start || info.start === start;
+  }
+  return true;
+}
+
+export function processAlive(pid: number): boolean {
+  return sameAliveProcess(pid);
 }
 
 /** Return the recorded managed identity only while that Linux process still exists. */
@@ -75,7 +122,7 @@ export async function coordinateServiceStart(
     `);
     const previous = db.prepare('SELECT * FROM starts WHERE base_url = ?').get(baseUrl);
     if (previous) {
-      if (sameProcess(Number(previous.pid), previous.process_start as string | null)) {
+      if (sameAliveProcess(Number(previous.pid), previous.process_start as string | null)) {
         db.exec('COMMIT');
         return { pid: Number(previous.pid), logStart: Number(previous.log_start) };
       }
