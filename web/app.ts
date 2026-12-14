@@ -6662,6 +6662,16 @@ function renderChart(retry = true) {
       if (widthChanged()) renderChart(false);
     });
 }
+const chartHoverDismissers = new Map<'cache' | 'context', () => void>();
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'scroll',
+    () => {
+      for (const hide of chartHoverDismissers.values()) hide();
+    },
+    { passive: true },
+  );
+}
 function renderMetricChart(
   metric: 'cache' | 'context',
   items: Summary[],
@@ -6803,17 +6813,37 @@ function renderMetricChart(
     return !previous || x(point.index) - x(previous.index) >= 10;
   });
   const showUnknownDots = count <= 1 || innerWidth / (count - 1) >= 10;
-  if (count < items.length) {
+  if (count < items.length || metric === 'context') {
     const defs = svg('defs');
-    const clip = svg('clipPath');
-    clip.setAttribute('id', `${metric}-chart-plot-clip`);
-    const rect = svg('rect');
-    rect.setAttribute('x', String(chartBox.left));
-    rect.setAttribute('y', String(chartBox.top));
-    rect.setAttribute('width', String(innerWidth));
-    rect.setAttribute('height', String(innerHeight));
-    clip.append(rect);
-    defs.append(clip);
+    if (count < items.length) {
+      const clip = svg('clipPath');
+      clip.setAttribute('id', `${metric}-chart-plot-clip`);
+      const rect = svg('rect');
+      rect.setAttribute('x', String(chartBox.left));
+      rect.setAttribute('y', String(chartBox.top));
+      rect.setAttribute('width', String(innerWidth));
+      rect.setAttribute('height', String(innerHeight));
+      clip.append(rect);
+      defs.append(clip);
+    }
+    if (metric === 'context') {
+      const grad = svg('linearGradient');
+      grad.setAttribute('id', 'context-chart-cache-grad');
+      grad.setAttribute('x1', '0');
+      grad.setAttribute('y1', '0');
+      grad.setAttribute('x2', '0');
+      grad.setAttribute('y2', '1');
+      const topStop = svg('stop');
+      topStop.setAttribute('offset', '0%');
+      topStop.setAttribute('stop-color', 'var(--accent)');
+      topStop.setAttribute('stop-opacity', '0.26');
+      const bottomStop = svg('stop');
+      bottomStop.setAttribute('offset', '100%');
+      bottomStop.setAttribute('stop-color', 'var(--accent)');
+      bottomStop.setAttribute('stop-opacity', '0.03');
+      grad.append(topStop, bottomStop);
+      defs.append(grad);
+    }
     chart.append(defs);
   }
   const clipLine = (line: SVGElement) => {
@@ -7009,18 +7039,96 @@ function renderMetricChart(
     const position = ((event.clientX - bounds.left) / bounds.width) * width;
     return Math.max(chartBox.left, Math.min(width - chartBox.right, position));
   };
+  const crosshair = svg('path');
+  crosshair.setAttribute('class', 'chart-crosshair');
+  crosshair.setAttribute('visibility', 'hidden');
+  chart.append(crosshair);
   const brush = svg('rect');
   brush.setAttribute('class', 'chart-brush');
   brush.setAttribute('visibility', 'hidden');
   brush.setAttribute('y', String(chartBox.top));
   brush.setAttribute('height', String(innerHeight));
   chart.append(brush);
+  const tooltip = node('div', undefined, 'chart-tooltip');
+  tooltip.hidden = true;
+  tooltip.setAttribute('role', 'tooltip');
+  let hoveredIndex = -1;
+  let dragging = false;
+  const hideHover = () => {
+    hoveredIndex = -1;
+    crosshair.setAttribute('visibility', 'hidden');
+    tooltip.hidden = true;
+  };
+  chartHoverDismissers.set(metric, hideHover);
+  chart.addEventListener('mousemove', (event) => {
+    if (dragging) return;
+    const pos = localX(event);
+    if (pos === undefined) {
+      hideHover();
+      return;
+    }
+    const rel = count <= 1 ? 0 : Math.round(((pos - chartBox.left) / innerWidth) * (count - 1));
+    const idx = Math.max(start, Math.min(end, start + rel));
+    const item = items[idx];
+    if (!item) {
+      hideHover();
+      return;
+    }
+    if (idx !== hoveredIndex) {
+      hoveredIndex = idx;
+      const cx = x(idx);
+      crosshair.setAttribute('d', `M${cx},${chartBox.top} V${chartBox.top + innerHeight}`);
+      crosshair.setAttribute('visibility', 'visible');
+      const s = stats[idx];
+      const model = item.responseModel || item.model || '未知模型';
+      const head = node('div', undefined, 'model-tooltip-heading');
+      const primary =
+        metric === 'cache'
+          ? s?.rate !== undefined
+            ? `${s.rate.toFixed(1)}%`
+            : '未知'
+          : tokenOrUnknown(s?.input);
+      head.append(
+        node('strong', `#${idx + 1} · ${clock(item.createdAt)}`),
+        node('strong', primary),
+      );
+      const sub = [model];
+      if (item.history) sub.push('Pi 历史');
+      if (!item.complete) sub.push('记录残缺');
+      const row = (label: string, val: string) => {
+        const line = node('div', undefined, 'model-tooltip-row');
+        line.append(node('span', label, 'muted'), node('strong', val));
+        return line;
+      };
+      tooltip.replaceChildren(
+        head,
+        node('p', sub.join(' · '), 'model-tooltip-count'),
+        row('输入 token', tokenOrUnknown(s?.input)),
+        row('缓存命中', tokenOrUnknown(s?.cached)),
+        row('命中率', s?.rate !== undefined ? `${s.rate.toFixed(1)}%` : '未知'),
+      );
+      tooltip.hidden = false;
+    }
+    const box = tooltip.getBoundingClientRect();
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 1200;
+    const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const left =
+      event.clientX + 16 + box.width > winW - 8
+        ? Math.max(8, event.clientX - box.width - 14)
+        : event.clientX + 16;
+    const top = Math.max(8, Math.min(event.clientY - 12, winH - box.height - 8));
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  });
+  chart.addEventListener('mouseleave', hideHover);
   chart.addEventListener('mousedown', (event) => {
     if (event.button !== 0 || count < 5) return;
     const origin = localX(event);
     if (origin === undefined) return;
     event.preventDefault();
     cancelChartDrag?.();
+    dragging = true;
+    hideHover();
     const move = (next: MouseEvent) => {
       const position = localX(next);
       if (position === undefined) return;
@@ -7029,6 +7137,7 @@ function renderMetricChart(
       brush.setAttribute('visibility', 'visible');
     };
     const cancel = () => {
+      dragging = false;
       document.removeEventListener('mousemove', move);
       document.removeEventListener('mouseup', finish);
       brush.setAttribute('visibility', 'hidden');
@@ -7067,7 +7176,7 @@ function renderMetricChart(
     status.append(reset);
     section.append(status);
   }
-  section.append(chart);
+  section.append(chart, tooltip);
   // 缺少数据或圆点密集隐藏属于状态提示，保持直显；常规读图说明收入折叠区。
   const statusNotices: string[] = [];
   if (metric === 'context' && !visiblePoints.length)
