@@ -6,6 +6,7 @@ import {
   dump,
   groupCovers,
   groupPopulate,
+  groupStateKeys,
   jsonOrPre,
   matchingPathChanges,
   parseDeletedMessage,
@@ -27,6 +28,7 @@ import {
   removeClass,
   setMetaText,
 } from './dom.js';
+import { getSelectableUnitsForIndexes } from './editor.js';
 import {
   blockTokenLabel,
   callDescription,
@@ -43,7 +45,10 @@ import {
 import type {
   BackendProfile,
   BlockDiffInfo,
+  BlockSelectUnit,
   ContextDiffIndex,
+  ContextEditPreviewItem,
+  ContextEditRenderHooks,
   DiffJumpTarget,
   JsonWrapState,
   RequestTextChange,
@@ -765,6 +770,7 @@ export function groupBlock(
   tags: HTMLElement[] = [],
 ): HTMLDetailsElement {
   const box = node('details', undefined, `content-block ${boxClass}`);
+  groupStateKeys.set(box, `${boxClass}|${label}`);
   box.open = opened;
   const summary = node('summary');
   const counts = blockTokenLabel(tokens);
@@ -810,6 +816,275 @@ export function groupBlock(
   return box;
 }
 
+function makeSelectCheckbox(
+  units: BlockSelectUnit[],
+  ariaLabel: string,
+  edit: ContextEditRenderHooks,
+  host?: HTMLElement,
+): HTMLInputElement {
+  const cb = node('input', undefined, 'edit-select-checkbox') as HTMLInputElement;
+  cb.type = 'checkbox';
+  cb.setAttribute('aria-label', ariaLabel);
+  cb.title = ariaLabel;
+  cb.addEventListener('click', (event) => {
+    event.stopPropagation();
+  });
+  cb.addEventListener('change', (event) => {
+    event.stopPropagation();
+    edit.toggleUnits(units, cb.checked);
+  });
+  edit.registerCheckbox(
+    units.map((u) => u.id),
+    cb,
+    host,
+  );
+  return cb;
+}
+
+function makeUndoButton(label: string, onClick: () => void): HTMLButtonElement {
+  const btn = node('button', label, 'editor-act-btn') as HTMLButtonElement;
+  btn.type = 'button';
+  btn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    onClick();
+  });
+  return btn;
+}
+
+function buildGroupEditState(
+  indexes: number[],
+  edit?: ContextEditRenderHooks,
+): {
+  tag: HTMLElement | null;
+  undoBtn: HTMLButtonElement | null;
+  allDeleted: boolean;
+  units: BlockSelectUnit[];
+} {
+  if (!edit?.itemsByIndex.size) {
+    return { tag: null, undoBtn: null, allDeleted: false, units: [] };
+  }
+  let changed = 0;
+  let deletedMsgs = 0;
+  let delta = 0;
+  for (const idx of indexes) {
+    const info = edit.itemsByIndex.get(idx);
+    if (!info) continue;
+    if (info.status === 'deleted' || info.status === 'paired-deleted') deletedMsgs++;
+    if (info.status === 'unchanged') continue;
+    changed++;
+    delta += info.effectiveTokens - info.originalTokens;
+  }
+  const allDeleted = indexes.length > 0 && deletedMsgs === indexes.length;
+  const deltaText =
+    delta < 0
+      ? ` · ≈${formatTokens(delta)} tok`
+      : delta > 0
+        ? ` · ≈+${formatTokens(delta)} tok`
+        : '';
+  const tag = allDeleted
+    ? node('span', `整轮已删除${deltaText}`, 'edit-tag is-deleted')
+    : changed > 0
+      ? node('span', `已删改 ${changed}${deltaText}`, 'edit-tag')
+      : null;
+  const undoBtn =
+    edit.active && changed > 0
+      ? makeUndoButton(allDeleted ? '撤销整轮删除' : '撤销本轮改动', () =>
+          edit.onAction({ kind: 'revert_round', messageIndexes: indexes }),
+        )
+      : null;
+  const units = edit.active ? getSelectableUnitsForIndexes(indexes) : [];
+  return { tag, undoBtn, allDeleted, units };
+}
+
+function editStatusTag(item: ContextEditPreviewItem): { text: string; cls: string } | null {
+  switch (item.status) {
+    case 'deleted':
+      return { text: '已删除', cls: 'is-danger' };
+    case 'paired-deleted':
+      return { text: '配对联动删除', cls: 'is-danger' };
+    case 'placeholder':
+      return {
+        text: item.source === 'preset' ? '预设 · 已清空输出' : '已清空输出',
+        cls: 'is-warn',
+      };
+    case 'modified':
+      return { text: '已部分删改', cls: 'is-accent' };
+    case 'reasoning-stripped':
+      return { text: '已删思考块', cls: 'is-warn' };
+    default:
+      return null;
+  }
+}
+
+function applyMessageEditUI(
+  item: HTMLElement,
+  heading: HTMLElement,
+  bodyNodes: HTMLElement[],
+  index: number,
+  edit: ContextEditRenderHooks,
+): void {
+  const preview = edit.itemsByIndex.get(index);
+  if (!preview) {
+    for (const child of bodyNodes) item.append(child);
+    return;
+  }
+
+  const msgUnits = getSelectableUnitsForIndexes([index]);
+  const isDeleted = preview.status === 'deleted' || preview.status === 'paired-deleted';
+
+  // Message-level tri-state checkbox (selects/deselects all blocks in this message).
+  if (edit.active && !isDeleted && msgUnits.length > 0) {
+    const cb = makeSelectCheckbox(msgUnits, `选择第 ${index + 1} 条消息`, edit, item);
+    heading.prepend(cb);
+  }
+
+  const badge = editStatusTag(preview);
+  if (badge) heading.append(node('span', badge.text, `editor-status-badge ${badge.cls}`));
+  if (preview.originalTokens !== preview.effectiveTokens) {
+    heading.append(
+      node(
+        'span',
+        `≈ ${formatTokens(preview.originalTokens)} → ${formatTokens(preview.effectiveTokens)} tok`,
+        'editor-token-badge mono',
+      ),
+    );
+  }
+
+  if (edit.active && preview.status !== 'unchanged') {
+    const actions = node('span', undefined, 'message-edit-actions');
+    if (preview.status === 'paired-deleted') {
+      actions.append(node('span', '随配对工具调用/结果自动联动删除', 'muted editor-paired-hint'));
+    }
+    actions.append(
+      makeUndoButton(isDeleted ? '撤销删除' : '恢复整条', () =>
+        edit.onAction({ kind: 'revert_message', messageIndex: index }),
+      ),
+    );
+    heading.append(actions);
+  }
+
+  const wrapOriginal = (summaryText: string): HTMLDetailsElement => {
+    const details = node('details', undefined, 'message-edit-original');
+    details.append(node('summary', summaryText));
+    const inner = node('div', undefined, 'message-edit-original-body');
+    for (const child of bodyNodes) inner.append(child);
+    details.append(inner);
+    return details;
+  };
+
+  if (isDeleted) {
+    addClass(item, 'message-edit-deleted');
+    item.append(
+      wrapOriginal(
+        preview.status === 'paired-deleted'
+          ? '已随配对工具调用/结果联动删除（点击展开查看原内容）'
+          : '已标记删除，发送时不包含此消息（点击展开查看原内容）',
+      ),
+    );
+    return;
+  }
+
+  if (preview.status === 'placeholder') {
+    addClass(item, 'message-edit-placeholder');
+    const eff = node('div', undefined, 'message-edit-effective');
+    eff.append(
+      node('div', '发送时将替换为占位文本：', 'message-edit-effective-label'),
+      node('pre', preview.effectiveText, 'message-edit-effective-text'),
+    );
+    item.append(eff, wrapOriginal('查看修改前原内容'));
+    return;
+  }
+
+  // Attach sub-block checkboxes and sub-block deleted indicators directly onto each <details.content-block>.
+  const deletedCalls = new Set(preview.deletedCallIds ?? []);
+  const unitByKind = (kind: BlockSelectUnit['kind']) => msgUnits.find((u) => u.kind === kind);
+  const singleWholeUnit =
+    msgUnits.length === 1 && msgUnits[0]?.kind === 'message' ? msgUnits[0] : undefined;
+
+  for (const child of bodyNodes) {
+    const sum = child.children[0] as HTMLElement | undefined;
+    const isContentBlock =
+      child.tagName.toLowerCase() === 'details' && sum && sum.tagName.toLowerCase() === 'summary';
+    if (!isContentBlock) {
+      item.append(child);
+      continue;
+    }
+
+    const bKind = child.dataset.blockKind ?? '';
+    const callId = child.dataset.callId;
+    const secStart = child.dataset.sectionStart;
+    const secEnd = child.dataset.sectionEnd;
+
+    if (bKind === 'thinking' && preview.reasoningStripped) {
+      if (edit.previewOnly) continue;
+      addClass(child, 'block-edit-deleted');
+      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      if (edit.active) {
+        sum.append(
+          makeUndoButton('撤销', () =>
+            edit.onAction({ kind: 'revert_thinking', messageIndex: index }),
+          ),
+        );
+      }
+      item.append(child);
+      continue;
+    }
+
+    if (bKind === 'call' && callId && deletedCalls.has(callId)) {
+      if (edit.previewOnly) continue;
+      addClass(child, 'block-edit-deleted');
+      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      if (edit.active) {
+        sum.append(
+          makeUndoButton('撤销', () =>
+            edit.onAction({ kind: 'revert_call', messageIndex: index, callId }),
+          ),
+        );
+      }
+      item.append(child);
+      continue;
+    }
+
+    if (bKind === 'text' && preview.textCleared) {
+      if (edit.previewOnly) continue;
+      addClass(child, 'block-edit-deleted');
+      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      if (edit.active) {
+        sum.append(
+          makeUndoButton('撤销', () => edit.onAction({ kind: 'revert_text', messageIndex: index })),
+        );
+      }
+      item.append(child);
+      continue;
+    }
+
+    if (edit.active) {
+      let targetUnit: BlockSelectUnit | undefined;
+      if (singleWholeUnit) {
+        targetUnit = singleWholeUnit;
+      } else if (bKind === 'thinking') {
+        targetUnit = unitByKind('thinking');
+      } else if (bKind === 'text') {
+        targetUnit = unitByKind('text');
+      } else if (bKind === 'call' && callId) {
+        targetUnit = msgUnits.find((u) => u.kind === 'call' && u.callId === callId);
+      } else if (secStart !== undefined && secEnd !== undefined) {
+        const s = Number(secStart);
+        const e = Number(secEnd);
+        targetUnit = msgUnits.find(
+          (u) => u.kind === 'system_section' && u.start === s && u.end === e,
+        );
+      }
+      if (targetUnit) {
+        const cb = makeSelectCheckbox([targetUnit], `选择块：${targetUnit.label}`, edit, child);
+        sum.prepend(cb);
+      }
+    }
+    item.append(child);
+  }
+}
+
 // The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
 // (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
 // prefix is one block on the page.
@@ -820,11 +1095,16 @@ export function instructionsBlock(
   tokens?: number,
   diff?: ContextDiffIndex,
   deleted: { index: number; change: RequestTextChange }[] = [],
+  edit?: ContextEditRenderHooks,
 ): HTMLDetailsElement {
   const chars = messages.reduce((total, message) => total + messageChars(message), 0);
   const hasEdit =
     deleted.length > 0 || messages.some((_, index) => diff?.editedMessages.has(index));
-  const tags = hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : [];
+  const tags: HTMLElement[] = hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : [];
+  const indexes = messages.map((_, idx) => idx);
+  const groupEdit = buildGroupEditState(indexes, edit);
+  if (groupEdit.tag) tags.push(groupEdit.tag);
+  if (groupEdit.undoBtn) tags.push(groupEdit.undoBtn);
   const box = groupBlock(
     'block-instructions',
     'badge-system',
@@ -833,7 +1113,11 @@ export function instructionsBlock(
     false,
     (body) => {
       messages.forEach((message, index) => {
-        body.append(renderMessage(message, index, calls, index === lastUser, false, diff));
+        const st = edit?.itemsByIndex.get(index)?.status;
+        if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) return;
+        body.append(
+          renderMessage(message, index, calls, index === lastUser, false, diff, false, false, edit),
+        );
       });
       for (const item of deleted) {
         body.append(deletedMessageCard(item.change, item.index, calls));
@@ -845,7 +1129,13 @@ export function instructionsBlock(
       deleted.some((item) => `del:${item.index}` === key),
     tags,
   );
+  if (edit?.active && !groupEdit.allDeleted && groupEdit.units.length > 0) {
+    const cb = makeSelectCheckbox(groupEdit.units, '选择整组系统指令', edit, box);
+    box.children[0]?.prepend(cb);
+  }
   if (hasEdit) addClass(box, 'diff-has-edit');
+  if (groupEdit.allDeleted) addClass(box, 'group-edit-deleted');
+  else if (groupEdit.tag) addClass(box, 'group-has-edit');
   return box;
 }
 
@@ -878,6 +1168,7 @@ export function roundBlock(
   tokens?: number,
   diff?: ContextDiffIndex,
   deleted: { index: number; change: RequestTextChange }[] = [],
+  edit?: ContextEditRenderHooks,
 ): HTMLDetailsElement {
   const first = messages[indexes[0] ?? 0] ?? {};
   const chars = indexes.reduce((total, index) => total + messageChars(messages[index] ?? {}), 0);
@@ -899,12 +1190,15 @@ export function roundBlock(
   const tags: HTMLElement[] = [];
   if (hasEdit) tags.push(node('span', '前文差异', 'diff-tag diff-tag-edit'));
   if (hasNew) tags.push(node('span', '最新收发', 'diff-tag diff-tag-new'));
+  const groupEdit = buildGroupEditState(indexes, edit);
+  if (groupEdit.tag) tags.push(groupEdit.tag);
+  if (groupEdit.undoBtn) tags.push(groupEdit.undoBtn);
   const box = groupBlock(
     'block-round',
     'badge-round',
     `第 ${number} 轮`,
     description,
-    opened,
+    opened && !groupEdit.allDeleted,
     (body) => {
       const deletedByPos = new Map<number, { index: number; change: RequestTextChange }[]>();
       const trailingDeleted: { index: number; change: RequestTextChange }[] = [];
@@ -918,6 +1212,8 @@ export function roundBlock(
         }
       }
       for (const index of indexes) {
+        const st = edit?.itemsByIndex.get(index)?.status;
+        if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) continue;
         for (const item of deletedByPos.get(index) ?? []) {
           body.append(deletedMessageCard(item.change, item.index, calls));
         }
@@ -932,6 +1228,7 @@ export function roundBlock(
             diff,
             false,
             initialNew,
+            edit,
           ),
         );
       }
@@ -955,8 +1252,14 @@ export function roundBlock(
       reply.some((_, position) => String(messages.length + position) === key),
     tags,
   );
+  if (edit?.active && !groupEdit.allDeleted && groupEdit.units.length > 0) {
+    const cb = makeSelectCheckbox(groupEdit.units, `选择第 ${number} 轮全部消息`, edit, box);
+    box.children[0]?.prepend(cb);
+  }
   if (hasEdit) addClass(box, 'diff-has-edit');
   if (hasNew) addClass(box, 'diff-has-new');
+  if (groupEdit.allDeleted) addClass(box, 'group-edit-deleted');
+  else if (groupEdit.tag) addClass(box, 'group-has-edit');
   return box;
 }
 
@@ -992,6 +1295,7 @@ export function renderMessage(
   diff?: ContextDiffIndex,
   isReply = false,
   initialNew = false,
+  edit?: ContextEditRenderHooks,
 ): HTMLElement {
   const role = String(message.role ?? 'unknown');
   // Raw role names only: pi sends OpenAI-style roles, and a developer message is shown as system.
@@ -1065,20 +1369,29 @@ export function renderMessage(
     rawValue: unknown = value,
     path?: string,
     sectionRange?: { start: number; end: number },
-  ) =>
-    bodyNodes.push(
-      block(
-        kind,
-        value,
-        description,
-        rawValue,
-        expanded,
-        excluded ? undefined : unitTokens(path),
-        path,
-        undefined,
-        !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
-      ),
+  ) => {
+    const built = block(
+      kind,
+      value,
+      description,
+      rawValue,
+      expanded,
+      excluded ? undefined : unitTokens(path),
+      path,
+      undefined,
+      !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
     );
+    built.dataset.blockKind = kind;
+    if (kind === 'call') {
+      const cid = object(rawValue)?.id;
+      if (typeof cid === 'string' && cid) built.dataset.callId = cid;
+    }
+    if (sectionRange) {
+      built.dataset.sectionStart = String(sectionRange.start);
+      built.dataset.sectionEnd = String(sectionRange.end);
+    }
+    bodyNodes.push(built);
+  };
   const addReasoning = (value: unknown, description: string, path: string | undefined) => {
     if (value == null || value === '') return;
     if (Array.isArray(value)) {
@@ -1199,7 +1512,14 @@ export function renderMessage(
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
-      if (value !== null) content(value, undefined, `${base}.content`);
+      const editItem = !isReply ? edit?.itemsByIndex.get(index) : undefined;
+      const effectiveContent =
+        editItem?.status === 'modified' &&
+        (role === 'system' || role === 'developer') &&
+        typeof value === 'string'
+          ? editItem.effectiveText
+          : value;
+      if (effectiveContent !== null) content(effectiveContent, undefined, `${base}.content`);
     } else if (key === 'output') {
       add('result', value, association, value, `${base}.${key}`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
@@ -1221,7 +1541,11 @@ export function renderMessage(
   if (unclaimed.length > 0) {
     item.append(renderUnclaimedMessageDiff(unclaimed, base));
   }
-  for (const child of bodyNodes) item.append(child);
+  if (edit && !isReply) {
+    applyMessageEditUI(item, heading, bodyNodes, index, edit);
+  } else {
+    for (const child of bodyNodes) item.append(child);
+  }
   return item;
 }
 
@@ -1446,9 +1770,10 @@ export function renderContext(
     input?: number | undefined;
     contextTotal?: number | undefined;
     diff?: ContextDiffIndex | undefined;
+    edit?: ContextEditRenderHooks | undefined;
   } = {},
 ): void {
-  const { title = '请求上下文', input, contextTotal, diff } = options;
+  const { title = '请求上下文', input, contextTotal, diff, edit } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -1619,10 +1944,13 @@ export function renderContext(
         tokens,
         diff,
         instructionsDeleted,
+        edit,
       ),
     );
   }
   for (const index of leading) {
+    const st = edit?.itemsByIndex.get(index)?.status;
+    if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) continue;
     received.append(
       renderMessage(
         messages[index] ?? {},
@@ -1631,6 +1959,9 @@ export function renderContext(
         index === lastUser || Boolean(diff?.appendedMessages.has(index)),
         false,
         diff,
+        false,
+        false,
+        edit,
       ),
     );
   }
@@ -1638,6 +1969,14 @@ export function renderContext(
     received.append(deletedMessageCard(item.change, item.index, calls));
   }
   rounds.forEach((indexes, position) => {
+    if (
+      edit?.previewOnly &&
+      indexes.every((idx) => {
+        const st = edit.itemsByIndex.get(idx)?.status;
+        return st === 'deleted' || st === 'paired-deleted';
+      })
+    )
+      return;
     const newest = position === rounds.length - 1;
     const tokens = messageTokens(indexes);
     received.append(
@@ -1652,9 +1991,22 @@ export function renderContext(
         tokens,
         diff,
         roundDeleted[position] ?? [],
+        edit,
       ),
     );
   });
+  if (edit) {
+    const tailInserts = edit.draftOps.filter((op) => op.op === 'insert_after');
+    for (const ins of tailInserts) {
+      if (ins.op !== 'insert_after') continue;
+      const card = node('article', undefined, 'message message-edit-inserted');
+      card.dataset.role = ins.role;
+      const h = node('h3', `+ 追加  ${ins.role === 'system' ? 'system 备忘' : 'user 备忘'}`);
+      h.append(node('span', '新增消息', 'editor-status-badge is-ok'));
+      card.append(h, node('pre', ins.text, 'message-edit-effective-text'));
+      received.append(card);
+    }
+  }
   for (const item of orphanDeleted) {
     received.append(deletedMessageCard(item.change, item.index, calls));
   }

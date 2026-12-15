@@ -21,11 +21,18 @@ import {
   newAbortController,
   node,
   readDeadline,
+  removeClass,
   scheduleUiReset,
   setMetaPills,
   setMetaText,
   showToast,
 } from './dom.js';
+import {
+  buildAppliedEditBanner,
+  clearEditSelection,
+  editorEnv,
+  loadSessionEditState,
+} from './editor.js';
 import {
   cacheStats,
   contextTitleCandidates,
@@ -74,12 +81,14 @@ import {
   piDetailCache,
   piEnv,
   piState,
+  redrawPiCurrentForEdit,
   refreshPi,
   renderPiBar,
   renderPiCurrent,
   renderPiHistory,
   showPiCurrent,
 } from './pi-views.js';
+import { closeSettingsPage, isSettingsOpen, openSettingsPage, settingsEnv } from './settings.js';
 import { buildTokenMap } from './token-map.js';
 import type {
   Detail,
@@ -315,6 +324,11 @@ function renderTabs() {
   el('raw').setAttribute('aria-pressed', String(mode === 'raw'));
   el('pi-current').setAttribute('aria-pressed', String(mode === 'pi-current'));
   deleteButton.hidden = mode === 'pi-current';
+  if (mode !== 'pi-current') {
+    clearEditSelection();
+    const sessionPage = document.getElementById('session-page');
+    if (sessionPage) removeClass(sessionPage, 'is-context-editing');
+  }
   syncToolbarNav();
 }
 let requestComparison: RequestComparisonState | undefined;
@@ -638,6 +652,8 @@ function render() {
       'note',
     ),
   );
+  const appliedBanner = buildAppliedEditBanner(detail.id, detail.forwardedSame, detail.contextEdit);
+  if (appliedBanner) content.append(appliedBanner);
   const comparison = ensureRequestComparison(
     detail.id,
     !reconstructed && !offline && !missingForwarded,
@@ -1208,6 +1224,37 @@ el('pi-current').addEventListener('click', () => {
     el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty is-loading'));
   }
   void renderPiCurrent();
+  if (sessionId !== null) void loadSessionEditState(sessionId, { silent: true });
+});
+settingsEnv.onClose = () => {
+  el('home').hidden = sessionId !== null;
+  el('session-page').hidden = sessionId === null;
+};
+settingsEnv.onSettingsChanged = () => {
+  if (sessionId !== null) {
+    void loadSessionEditState(sessionId, { silent: true });
+  }
+};
+editorEnv.onRedraw = () => {
+  redrawPiCurrentForEdit();
+};
+editorEnv.onExitToConversation = () => {
+  el('conversation').click();
+};
+editorEnv.onBadgeUpdate = ({ enabled, activeOps, draftDirty }) => {
+  const tab = document.getElementById('pi-current');
+  if (!tab) return;
+  if (enabled && activeOps > 0) {
+    tab.textContent = draftDirty ? '编辑模式 · 已启用*' : '编辑模式 · 已启用';
+  } else if (draftDirty) {
+    tab.textContent = '编辑模式 · 草稿';
+  } else {
+    tab.textContent = '编辑模式';
+  }
+};
+document.getElementById('settings-btn')?.addEventListener('click', () => {
+  if (isSettingsOpen()) closeSettingsPage();
+  else void openSettingsPage();
 });
 deleteButton.addEventListener('click', async () => {
   if (!detail || detail.id !== selected || deleteButton.disabled) return;
@@ -1371,4 +1418,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   });
 }
 void renderPiCurrent();
+if (sessionId !== null) {
+  void loadSessionEditState(sessionId, { silent: true, redraw: false });
+}
 poll();

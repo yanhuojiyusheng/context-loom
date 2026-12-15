@@ -19,6 +19,203 @@ export interface Summary {
   firstUser?: string | null;
   // pi-goal 的完成审核：按提示词里的 goal id 归属的会话。
   question?: { goalId: string; objective: string | null } | null;
+  contextEdit?: AppliedContextEditSummary;
+}
+
+export interface LoomSettings {
+  edit: {
+    defaultApplyMode: 'manual' | 'auto';
+    toolPlaceholderTemplate: string;
+  };
+  pi: {
+    writebackEnabled: boolean;
+    writebackMode: 'export-branch' | 'append-edit';
+  };
+}
+
+export interface LoomSettingsResponse {
+  settings: LoomSettings;
+  info?: {
+    dataDir: string;
+    piRoots: string[];
+    proxyBase: string;
+  };
+}
+
+export type ContextAnchor =
+  | { kind: 'system' }
+  | { kind: 'tool_result'; callId: string; toolName?: string }
+  | { kind: 'tool_call'; callId: string; toolName?: string }
+  | {
+      kind: 'message';
+      role: string;
+      contentHash: string;
+      occurrence: number;
+      piEntryId?: string;
+    };
+
+export type ContextEditOp =
+  | { id: string; op: 'delete'; anchor: ContextAnchor }
+  | { id: string; op: 'placeholder'; anchor: ContextAnchor; text?: string }
+  | { id: string; op: 'replace_text'; anchor: ContextAnchor; text: string }
+  | { id: string; op: 'strip_reasoning'; anchor: ContextAnchor }
+  | { id: string; op: 'keep'; anchor: ContextAnchor }
+  | {
+      id: string;
+      op: 'insert_after';
+      anchor: ContextAnchor | { kind: 'tail' };
+      role: 'user' | 'assistant' | 'system';
+      text: string;
+    };
+
+export interface ContextPresetRule {
+  kind: 'placeholder_old_tool_outputs' | 'strip_old_reasoning';
+  keepRecentTurns: number;
+  minTokens?: number;
+  placeholderTemplate?: string;
+}
+
+export interface ContextPreset {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  rules: ContextPresetRule[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ContextEditPlan {
+  ops: ContextEditOp[];
+  presetIds: string[];
+}
+
+export interface SessionContextEditState {
+  sessionId: string;
+  enabled: boolean;
+  draft: ContextEditPlan;
+  active: ContextEditPlan;
+  draftRevision: number;
+  activeRevision: number;
+  updatedAt: string | null;
+  appliedAt: string | null;
+}
+
+export interface AppliedContextEditSummary {
+  appliedRevision: number;
+  protocol: 'openai-chat' | 'anthropic' | 'openai-responses' | 'unsupported';
+  changed: boolean;
+  matchedOps: number;
+  unmatchedOps: number;
+  deletedCount: number;
+  modifiedCount: number;
+  placeholderCount: number;
+  strippedReasoningCount: number;
+  insertedCount: number;
+  earliestChangedIndex: number | null;
+  presetIds: string[];
+  skippedReason?: string;
+  error?: string;
+}
+
+export interface ContextEditPreviewItem {
+  index: number;
+  anchor: ContextAnchor;
+  role: string;
+  toolName?: string;
+  callId?: string;
+  hasReasoning: boolean;
+  hasToolCalls: boolean;
+  isToolResult: boolean;
+  originalText: string;
+  effectiveText: string;
+  originalTokens: number;
+  effectiveTokens: number;
+  status:
+    | 'unchanged'
+    | 'deleted'
+    | 'paired-deleted'
+    | 'placeholder'
+    | 'modified'
+    | 'reasoning-stripped';
+  opId?: string;
+  source?: 'manual' | 'preset';
+  pairedWithCallIds?: string[];
+  reasoningStripped?: boolean;
+  deletedCallIds?: string[];
+  textCleared?: boolean;
+}
+
+export interface ContextEditPreviewResult {
+  baselineSource: 'pi-current' | 'latest-request' | 'none';
+  baselineRecordId?: string;
+  totalOriginalTokens: number;
+  totalEffectiveTokens: number;
+  tokenDelta: number;
+  earliestChangedIndex: number | null;
+  changedCount: number;
+  deletedCount: number;
+  modifiedCount: number;
+  placeholderCount: number;
+  strippedReasoningCount: number;
+  unmatchedOps: number;
+  items: ContextEditPreviewItem[];
+}
+
+export interface SessionContextEditResponse {
+  state: SessionContextEditState;
+  settings: LoomSettings;
+  presets: ContextPreset[];
+  preview: ContextEditPreviewResult;
+  baselineMessages?: Record<string, unknown>[];
+  baselineModel?: string;
+  baselineTools?: unknown[];
+}
+
+export type BlockSelectUnit =
+  | { id: string; kind: 'message'; messageIndex: number; label: string; tokens: number }
+  | { id: string; kind: 'thinking'; messageIndex: number; label: string; tokens: number }
+  | { id: string; kind: 'text'; messageIndex: number; label: string; tokens: number }
+  | {
+      id: string;
+      kind: 'call';
+      messageIndex: number;
+      callId: string;
+      label: string;
+      tokens: number;
+    }
+  | {
+      id: string;
+      kind: 'system_section';
+      messageIndex: number;
+      start: number;
+      end: number;
+      label: string;
+      tokens: number;
+    };
+
+export type ContextEditCardAction =
+  | { kind: 'revert_message'; messageIndex: number }
+  | { kind: 'revert_round'; messageIndexes: number[] }
+  | { kind: 'revert_thinking'; messageIndex: number }
+  | { kind: 'revert_call'; messageIndex: number; callId: string }
+  | { kind: 'revert_text'; messageIndex: number };
+
+export interface ContextEditRenderHooks {
+  active: boolean;
+  previewOnly: boolean;
+  itemsByIndex: Map<number, ContextEditPreviewItem>;
+  draftOps: readonly ContextEditOp[];
+  isUnitSelected: (unitId: string) => boolean;
+  toggleUnits: (units: BlockSelectUnit[], select: boolean) => void;
+  registerCheckbox: (unitIds: string[], checkbox: HTMLInputElement, host?: HTMLElement) => void;
+  onAction: (action: ContextEditCardAction) => void;
+}
+
+export interface RequestEditDiffResponse {
+  changed: boolean;
+  changes: RequestTextChange[];
+  contextEdit: AppliedContextEditSummary | null;
 }
 
 export interface HomeWorkspaceSummary {

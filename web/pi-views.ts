@@ -8,16 +8,25 @@ import {
   preserveContentViews,
 } from './content-render.js';
 import {
+  addClass,
   api,
   confirmDialog,
   el,
   isAbort,
   newAbortController,
   node,
+  removeClass,
   setMetaPills,
   setMetaText,
   showToast,
 } from './dom.js';
+import {
+  buildPiCurrentEditPanel,
+  createContextEditRenderHooks,
+  getSessionEditData,
+  isInlineEditing,
+  loadSessionEditState,
+} from './editor.js';
 import {
   estimatedContextTokens,
   expandPiDetail,
@@ -224,6 +233,7 @@ export function cancelPiCurrent(): void {
 
 export function showPiCurrent(result: PiCurrentView): void {
   if (piEnv.getMode() !== 'pi-current') return;
+  if (isInlineEditing()) return;
   const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
   if (piState.currentKey === key) return;
   const preserve = piState.currentKey !== '';
@@ -232,17 +242,40 @@ export function showPiCurrent(result: PiCurrentView): void {
   else drawPiCurrent(result);
 }
 
+export function redrawPiCurrentForEdit(): void {
+  if (piEnv.getMode() !== 'pi-current') return;
+  const view = piState.currentView;
+  if (!view) return;
+  preserveContentViews(() => drawPiCurrent(view));
+}
+
 export function drawPiCurrent(result: PiCurrentView): void {
   appendState.generation++;
+  const sessionId = piEnv.getSessionId();
   const build = node('div', undefined, 'pi-current-view');
+  const snapshot = result.state === 'ready' ? piState.currentSnapshot : undefined;
+  const editData = getSessionEditData();
+  const fallbackMessages =
+    !snapshot && editData?.preview.baselineSource === 'latest-request'
+      ? (editData.baselineMessages ?? [])
+      : [];
+  const canEdit = sessionId !== null && (Boolean(snapshot) || fallbackMessages.length > 0);
+  const sessionPage = document.getElementById('session-page');
+  if (sessionPage) {
+    if (canEdit && editData) addClass(sessionPage, 'is-context-editing');
+    else removeClass(sessionPage, 'is-context-editing');
+  }
+  const head = node('div', undefined, 'pi-current-head');
   const refreshBtn = node('button', '刷新当前上下文');
   refreshBtn.type = 'button';
   refreshBtn.addEventListener('click', () => {
     cancelPiCurrent();
     piState.currentKey = '';
     void renderPiCurrent(true);
+    if (sessionId !== null) void loadSessionEditState(sessionId, { silent: true });
   });
-  build.append(node('h2', 'Pi 当前上下文'), refreshBtn);
+  head.append(node('h2', '编辑模式 · 当前上下文'), refreshBtn);
+  build.append(head);
   if (result.instances.length > 1) {
     const label = node('label', 'Pi 运行实例 ');
     const selectEl = node('select');
@@ -270,21 +303,61 @@ export function drawPiCurrent(result: PiCurrentView): void {
     label.append(selectEl);
     build.append(label);
   }
-  const snapshot = result.state === 'ready' ? piState.currentSnapshot : undefined;
   if (!snapshot) {
     el('token-map').replaceChildren();
-    const reason =
-      result.state === 'offline'
-        ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
-        : result.state === 'unsupported'
-          ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
-          : result.state === 'conflict'
-            ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
-            : result.state === 'error'
-              ? `当前上下文读取失败：${result.error ?? '未知错误'}`
-              : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
-    setMetaText('');
-    build.append(node('p', reason, result.state === 'waiting' ? 'note' : 'note note-warn'));
+    if (fallbackMessages.length > 0 && sessionId !== null) {
+      setMetaPills([
+        ...(editData?.baselineModel
+          ? [{ text: editData.baselineModel, tone: 'mono' as const }]
+          : []),
+        { text: '基于最新捕获请求 + 回复', tone: 'accent' },
+      ]);
+      build.append(
+        node(
+          'p',
+          '没有找到该会话的 Pi 本地记录；以下基于「最新捕获请求的原始上下文 + 模型回复」展示下一轮预期上下文，可直接进入编辑模式或套用预设。',
+          'note',
+        ),
+      );
+      const panel = buildPiCurrentEditPanel();
+      if (panel) build.append(panel);
+      tokenState.droppedThinking = {};
+      tokenState.backfilledTokens = {};
+      tokenState.inferredUserTokens = undefined;
+      tokenState.units = {};
+      tokenState.imageUnits = {};
+      tokenState.unknownImages = [];
+      tokenState.unknownReasoning = [];
+      tokenState.ready = false;
+      tokenState.base = undefined;
+      tokenState.baseMeasured = false;
+      renderContext(
+        build,
+        {
+          model: editData?.baselineModel,
+          messages: fallbackMessages,
+          ...(editData?.baselineTools ? { tools: editData.baselineTools } : {}),
+        },
+        [],
+        {
+          title: '下一轮预期上下文',
+          edit: createContextEditRenderHooks(fallbackMessages),
+        },
+      );
+    } else {
+      const reason =
+        result.state === 'offline'
+          ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
+          : result.state === 'unsupported'
+            ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
+            : result.state === 'conflict'
+              ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
+              : result.state === 'error'
+                ? `当前上下文读取失败：${result.error ?? '未知错误'}`
+                : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
+      setMetaText('');
+      build.append(node('p', reason, result.state === 'waiting' ? 'note' : 'note note-warn'));
+    }
   } else {
     setMetaPills([
       { text: new Date(snapshot.capturedAt).toLocaleString(), tone: 'muted' },
@@ -382,9 +455,13 @@ export function drawPiCurrent(result: PiCurrentView): void {
               ]),
       ),
     );
+    const normalizedMsgs = messages.map((m) => object(m) ?? {});
+    const editPanel = buildPiCurrentEditPanel();
+    if (editPanel) build.append(editPanel);
     renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
       title: '当前上下文',
       contextTotal: total,
+      edit: createContextEditRenderHooks(normalizedMsgs),
     });
   }
   el('pi-context-bar').hidden = true;
@@ -418,9 +495,13 @@ export async function renderPiCurrent(force = false): Promise<void> {
     if (version !== piState.currentVersion) return;
     piEnv.onClearOperationError('pi-current');
     if (result.state === 'ready' && result.snapshot) {
+      const changedSnapshot = piState.currentSnapshotId !== result.snapshotId;
       piState.currentSnapshot = result.snapshot;
       piState.currentTokens = result.tokens;
       piState.currentSnapshotId = result.snapshotId;
+      if (changedSnapshot && piEnv.getMode() === 'pi-current') {
+        void loadSessionEditState(sessionId, { silent: true });
+      }
     } else if (result.state !== 'ready') {
       piState.currentTokens = undefined;
       piState.currentSnapshot = undefined;
