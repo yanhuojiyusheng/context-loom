@@ -89,7 +89,20 @@ export function createPiRoutes(deps: PiRoutesDeps) {
   const piCurrentFiles = new PiCurrentFiles(roots);
   let piUploadBytes = 0;
 
-  return async (
+  const readCurrentRequest = async (
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ messages: Record<string, unknown>[] } | undefined> => {
+    const fileView = await piCurrentFiles.view(sessionId, undefined, false, signal);
+    const snapshot = fileView?.snapshot ?? piCurrent.cachedSnapshot(sessionId)?.snapshot;
+    if (!snapshot) return undefined;
+    const req = piCurrentRequest(snapshot);
+    return {
+      messages: Array.isArray(req.messages) ? req.messages.map((m) => object(m)) : [],
+    };
+  };
+
+  const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
     path: string,
@@ -779,4 +792,6 @@ export function createPiRoutes(deps: PiRoutesDeps) {
 
     return false;
   };
+
+  return { handle, readCurrentRequest };
 }

@@ -31,6 +31,17 @@ import {
   sessionCostPreparation as sessionCostPreparationImpl,
   snapshotSessionCostTotal as snapshotSessionCostTotalImpl,
 } from './storage-costs.ts';
+import {
+  applySessionContextEdit as applySessionContextEditImpl,
+  getActiveContextEditForProxy as getActiveContextEditForProxyImpl,
+  getLoomSettings as getLoomSettingsImpl,
+  getSessionContextEdit as getSessionContextEditImpl,
+  listContextPresets as listContextPresetsImpl,
+  resetSessionContextEditDraft as resetSessionContextEditDraftImpl,
+  saveSessionContextEditDraft as saveSessionContextEditDraftImpl,
+  setSessionContextEditEnabled as setSessionContextEditEnabledImpl,
+  updateLoomSettings as updateLoomSettingsImpl,
+} from './storage-edits.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 import {
   buildHomeRows as buildHomeRowsImpl,
@@ -1358,6 +1369,44 @@ export class Storage {
     if (mode !== 'wal') throw new Error(`Expected WAL journaling, got ${mode}`);
     const synchronous = Number(this.db.prepare('PRAGMA synchronous').get()?.synchronous);
     if (synchronous !== 2) throw new Error(`Expected synchronous=FULL, got ${synchronous}`);
+  }
+
+  getLoomSettings() {
+    return getLoomSettingsImpl(this.db);
+  }
+
+  updateLoomSettings(patch: unknown) {
+    return this.transaction(() => updateLoomSettingsImpl(this.db, patch));
+  }
+
+  getSessionContextEdit(sessionId: string) {
+    return getSessionContextEditImpl(this.db, sessionId);
+  }
+
+  saveSessionContextEditDraft(sessionId: string, plan: unknown, options?: { autoApply?: boolean }) {
+    return this.transaction(() =>
+      saveSessionContextEditDraftImpl(this.db, sessionId, plan, options),
+    );
+  }
+
+  applySessionContextEdit(sessionId: string) {
+    return this.transaction(() => applySessionContextEditImpl(this.db, sessionId));
+  }
+
+  setSessionContextEditEnabled(sessionId: string, enabled: boolean) {
+    return this.transaction(() => setSessionContextEditEnabledImpl(this.db, sessionId, enabled));
+  }
+
+  resetSessionContextEditDraft(sessionId: string, target: 'active' | 'empty') {
+    return this.transaction(() => resetSessionContextEditDraftImpl(this.db, sessionId, target));
+  }
+
+  listContextPresets() {
+    return listContextPresetsImpl(this.db);
+  }
+
+  getActiveContextEditForProxy(sessionId: string) {
+    return getActiveContextEditForProxyImpl(this.db, sessionId);
   }
 
   close(): void {

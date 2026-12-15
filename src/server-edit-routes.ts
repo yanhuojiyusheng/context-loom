@@ -1,0 +1,359 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { resolve } from 'node:path';
+import type { AsyncStorage } from './async-storage.ts';
+import {
+  type ContextPreset,
+  type LoomSettings,
+  previewContextEdit,
+  type SessionContextEditState,
+} from './context-edit.ts';
+import { object, requestContext } from './protocol.ts';
+import { compareContextText } from './request-diff.ts';
+import { ID, json, type RequestBodyReader } from './server-http.ts';
+
+export type CachedProxyEdit = {
+  state: SessionContextEditState;
+  settings: LoomSettings;
+  presets: ContextPreset[];
+};
+
+/**
+ * Lightweight in-memory cache of active context-edit state on the proxy hot path.
+ * Bounded to 256 sessions and invalidated synchronously on any edit/settings mutation.
+ */
+export class ContextEditRuntimeCache {
+  private readonly storage: AsyncStorage;
+  private readonly sessions = new Map<string, CachedProxyEdit>();
+  private readonly maxEntries = 256;
+
+  constructor(storage: AsyncStorage) {
+    this.storage = storage;
+  }
+
+  async getForProxy(sessionId: string): Promise<CachedProxyEdit | undefined> {
+    const cached = this.sessions.get(sessionId);
+    if (cached) return cached;
+    try {
+      const value = await Promise.race([
+        this.storage.getActiveContextEditForProxy(sessionId),
+        new Promise<undefined>((resolveTimeout) => {
+          const timer = setTimeout(() => resolveTimeout(undefined), 500);
+          timer.unref();
+        }),
+      ]);
+      if (!value) return undefined;
+      this.sessions.delete(sessionId);
+      this.sessions.set(sessionId, value);
+      while (this.sessions.size > this.maxEntries) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.sessions.delete(oldest);
+      }
+      return value;
+    } catch {
+      return undefined;
+    }
+  }
+
+  invalidateSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
+  }
+
+  invalidateAll(): void {
+    this.sessions.clear();
+  }
+}
+
+export type EditRoutesDeps = {
+  storage: AsyncStorage;
+  cache: ContextEditRuntimeCache;
+  dataDir: string;
+  roots: string[];
+  readRequestBody: RequestBodyReader;
+  sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
+  readCurrentRequest: (
+    sessionId: string,
+    signal?: AbortSignal,
+  ) => Promise<{ messages: Record<string, unknown>[] } | undefined>;
+};
+
+const EDIT_BODY_LIMIT = 4 * 1024 * 1024;
+const SMALL_BODY_LIMIT = 64 * 1024;
+
+function decodeSessionSegment(raw: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!decoded || decoded.length > 512) return undefined;
+    return decoded;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createEditRoutes(deps: EditRoutesDeps) {
+  const { storage, cache, dataDir, roots, readRequestBody, sendJson, readCurrentRequest } = deps;
+
+  const loadBaseline = async (
+    sessionId: string,
+    preferredSource: string | null,
+    signal?: AbortSignal,
+  ): Promise<{
+    baselineSource: 'pi-current' | 'latest-request' | 'none';
+    baselineRecordId?: string;
+    baselineModel?: string;
+    baselineTools?: unknown[];
+    messages: Record<string, unknown>[];
+  }> => {
+    if (preferredSource !== 'latest') {
+      try {
+        const current = await readCurrentRequest(sessionId, signal);
+        if (current && Array.isArray(current.messages) && current.messages.length > 0) {
+          return {
+            baselineSource: 'pi-current',
+            messages: current.messages,
+          };
+        }
+      } catch {
+        // Fall back to latest captured request if Pi current snapshot is unavailable.
+      }
+    }
+    const page = await storage.sessionRecordPage(sessionId, 1);
+    const latest = page.records[0];
+    if (!latest) {
+      return { baselineSource: 'none', messages: [] };
+    }
+    const detail = await storage.getDetail(latest.id);
+    if (!detail) {
+      return { baselineSource: 'none', messages: [] };
+    }
+    const normalized = requestContext(object(detail.request));
+    const reqMessages = Array.isArray(normalized.messages)
+      ? normalized.messages.map((m) => object(m))
+      : [];
+    const responseObj = object(detail.response);
+    const respMessages = Array.isArray(responseObj.messages)
+      ? responseObj.messages.map((m: unknown) => object(m))
+      : [];
+    return {
+      baselineSource: 'latest-request',
+      baselineRecordId: latest.id,
+      ...(typeof normalized.model === 'string' ? { baselineModel: normalized.model } : {}),
+      ...(Array.isArray(normalized.tools) ? { baselineTools: normalized.tools } : {}),
+      messages: [...reqMessages, ...respMessages],
+    };
+  };
+
+  const buildEditPayload = async (
+    sessionId: string,
+    state: SessionContextEditState,
+    preferredSource: string | null,
+    signal?: AbortSignal,
+  ) => {
+    const [settings, presets, baseline] = await Promise.all([
+      storage.getLoomSettings(),
+      storage.listContextPresets(),
+      loadBaseline(sessionId, preferredSource, signal),
+    ]);
+    const preview = previewContextEdit(baseline.messages, state.draft, {
+      settings,
+      presets,
+      baselineSource: baseline.baselineSource,
+      ...(baseline.baselineRecordId ? { baselineRecordId: baseline.baselineRecordId } : {}),
+    });
+    return {
+      state,
+      settings,
+      presets,
+      preview,
+      ...(baseline.baselineSource === 'latest-request'
+        ? {
+            baselineMessages: baseline.messages,
+            ...(baseline.baselineModel ? { baselineModel: baseline.baselineModel } : {}),
+            ...(baseline.baselineTools ? { baselineTools: baseline.baselineTools } : {}),
+          }
+        : {}),
+    };
+  };
+
+  return async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    host: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    // 1. Global settings
+    if (path === '/api/settings') {
+      if (req.method === 'GET') {
+        const settings = await storage.getLoomSettings();
+        await sendJson(res, 200, {
+          settings,
+          info: {
+            dataDir: resolve(dataDir),
+            piRoots: roots,
+            proxyBase: `http://${host || '127.0.0.1:8787'}/proxy/`,
+          },
+        });
+        return true;
+      }
+      if (req.method === 'PUT') {
+        const body = await readRequestBody(
+          req,
+          res,
+          SMALL_BODY_LIMIT,
+          'Settings payload too large',
+        );
+        if (!body) return true;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body.toString('utf8'));
+        } catch {
+          json(res, 400, { error: 'Invalid JSON body' });
+          return true;
+        }
+        try {
+          const settings = await storage.updateLoomSettings(parsed);
+          cache.invalidateAll();
+          await sendJson(res, 200, { settings });
+        } catch (error) {
+          json(res, 400, { error: error instanceof Error ? error.message : 'Invalid settings' });
+        }
+        return true;
+      }
+      json(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+
+    // 2. Context presets
+    if (path === '/api/context-presets' && req.method === 'GET') {
+      const presets = await storage.listContextPresets();
+      await sendJson(res, 200, { presets });
+      return true;
+    }
+
+    // 3. Single-record Original vs Forwarded Edit Diff
+    const editDiffMatch = /^\/api\/requests\/([^/]+)\/edit-diff$/.exec(path);
+    if (editDiffMatch && req.method === 'GET') {
+      const id = editDiffMatch[1] ?? '';
+      if (!ID.test(id)) {
+        json(res, 400, { error: 'Invalid record ID' });
+        return true;
+      }
+      const row = await storage.getDetail(id);
+      if (!row) {
+        json(res, 404, { error: 'Record not found' });
+        return true;
+      }
+      const contextEdit = row.summary?.contextEdit ?? null;
+      if (row.forwardedSame) {
+        await sendJson(res, 200, { changed: false, changes: [], contextEdit });
+        return true;
+      }
+      const before = requestContext(object(row.request));
+      const after = requestContext(object(row.forwardedRequest));
+      const changes = compareContextText(before, after);
+      await sendJson(res, 200, { changed: true, changes, contextEdit });
+      return true;
+    }
+
+    // 4. Session Context Edit endpoints
+    const sessionEditMatch =
+      /^\/api\/sessions\/([^/]+)\/context-edit(?:\/(apply|toggle|reset))?$/.exec(path);
+    if (!sessionEditMatch) return false;
+
+    const sessionId = decodeSessionSegment(sessionEditMatch[1] ?? '');
+    const action = sessionEditMatch[2];
+    if (!sessionId) {
+      json(res, 400, { error: 'Invalid session ID' });
+      return true;
+    }
+    const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+    const preferredSource = query.get('source');
+
+    if (!action && req.method === 'GET') {
+      const state = await storage.getSessionContextEdit(sessionId);
+      const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
+      await sendJson(res, 200, payload);
+      return true;
+    }
+
+    if (!action && req.method === 'PUT') {
+      const body = await readRequestBody(req, res, EDIT_BODY_LIMIT, 'Edit plan exceeds 4 MiB');
+      if (!body) return true;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = object(JSON.parse(body.toString('utf8')));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      try {
+        const settings = await storage.getLoomSettings();
+        const autoApply = parsed.apply === true || settings.edit.defaultApplyMode === 'auto';
+        const state = await storage.saveSessionContextEditDraft(sessionId, parsed.plan ?? parsed, {
+          autoApply,
+        });
+        cache.invalidateSession(sessionId);
+        const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
+        await sendJson(res, 200, payload);
+      } catch (error) {
+        json(res, 400, {
+          error: error instanceof Error ? error.message : 'Invalid context edit plan',
+        });
+      }
+      return true;
+    }
+
+    if (action === 'apply' && req.method === 'POST') {
+      const state = await storage.applySessionContextEdit(sessionId);
+      cache.invalidateSession(sessionId);
+      const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
+      await sendJson(res, 200, payload);
+      return true;
+    }
+
+    if (action === 'toggle' && req.method === 'POST') {
+      const body = await readRequestBody(req, res, SMALL_BODY_LIMIT, 'Payload too large');
+      if (!body) return true;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = object(JSON.parse(body.toString('utf8')));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      if (typeof parsed.enabled !== 'boolean') {
+        json(res, 400, { error: 'enabled must be a boolean' });
+        return true;
+      }
+      const state = await storage.setSessionContextEditEnabled(sessionId, parsed.enabled);
+      cache.invalidateSession(sessionId);
+      const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
+      await sendJson(res, 200, payload);
+      return true;
+    }
+
+    if (action === 'reset' && req.method === 'POST') {
+      const body = await readRequestBody(req, res, SMALL_BODY_LIMIT, 'Payload too large');
+      if (!body) return true;
+      let target: 'active' | 'empty' = 'active';
+      if (body.length > 0) {
+        try {
+          const parsed = object(JSON.parse(body.toString('utf8')));
+          if (parsed.target === 'empty' || parsed.target === 'active') target = parsed.target;
+        } catch {
+          json(res, 400, { error: 'Invalid JSON body' });
+          return true;
+        }
+      }
+      const state = await storage.resetSessionContextEditDraft(sessionId, target);
+      cache.invalidateSession(sessionId);
+      const payload = await buildEditPayload(sessionId, state, preferredSource, signal);
+      await sendJson(res, 200, payload);
+      return true;
+    }
+
+    json(res, 405, { error: 'Method not allowed' });
+    return true;
+  };
+}

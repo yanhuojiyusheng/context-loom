@@ -334,6 +334,38 @@ port.on(
         case 'getPiSyncState':
           result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
           break;
+        case 'getLoomSettings':
+          result = storage.getLoomSettings();
+          break;
+        case 'updateLoomSettings':
+          result = storage.updateLoomSettings(args[0]);
+          break;
+        case 'getSessionContextEdit':
+          result = storage.getSessionContextEdit(args[0] as string);
+          break;
+        case 'saveSessionContextEditDraft':
+          result = storage.saveSessionContextEditDraft(
+            ...(args as Parameters<Storage['saveSessionContextEditDraft']>),
+          );
+          break;
+        case 'applySessionContextEdit':
+          result = storage.applySessionContextEdit(args[0] as string);
+          break;
+        case 'setSessionContextEditEnabled':
+          result = storage.setSessionContextEditEnabled(args[0] as string, args[1] as boolean);
+          break;
+        case 'resetSessionContextEditDraft':
+          result = storage.resetSessionContextEditDraft(
+            args[0] as string,
+            args[1] as 'active' | 'empty',
+          );
+          break;
+        case 'listContextPresets':
+          result = storage.listContextPresets();
+          break;
+        case 'getActiveContextEditForProxy':
+          result = storage.getActiveContextEditForProxy(args[0] as string);
+          break;
         case 'close':
           storage.close();
           port.postMessage({ id: id ?? 0 });

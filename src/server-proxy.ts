@@ -9,12 +9,14 @@ import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import type { AsyncStorage } from './async-storage.ts';
 import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
+import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
 import type { DetailService } from './detail-service.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
 import type { PiPayloadStore } from './pi-payload.ts';
 import { isPiCapture, validPiRequestId } from './pi-request-journal.ts';
 import type { PiSync } from './pi-sync.ts';
 import { decodeResponse, object, requestContext } from './protocol.ts';
+import type { ContextEditRuntimeCache } from './server-edit-routes.ts';
 import {
   firstUserText,
   headersWithoutHop,
@@ -38,6 +40,7 @@ export type ProxyHandlerDeps = {
   queue: WriteQueue;
   details: DetailService;
   payloads: PiPayloadStore;
+  contextEdits?: ContextEditRuntimeCache;
   log: DiagnosticLog;
   active: Set<string>;
   sessionRequests: Map<string, number>;
@@ -55,6 +58,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
     queue,
     details,
     payloads,
+    contextEdits,
     log,
     active,
     sessionRequests,
@@ -236,6 +240,49 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         response: { raw: '', ...decodeResponse('', true) },
         error: null as string | null,
       };
+      let forwardedPayload: Record<string, unknown> | undefined = payload;
+      let forwardedBody: Buffer | undefined = body;
+      let forwardedBytes = requestBytes;
+      let appliedContextEdit: AppliedContextEditSummary | undefined;
+      if (contextEdits && !sessionId.startsWith('unassigned-')) {
+        const cached = await contextEdits.getForProxy(sessionId);
+        if (
+          cached?.state.enabled &&
+          (cached.state.active.ops.length > 0 || cached.state.active.presetIds.length > 0)
+        ) {
+          try {
+            const rewritten = rewriteRequestPayload(payload, cached.state.active, {
+              appliedRevision: cached.state.activeRevision,
+              settings: cached.settings,
+              presets: cached.presets,
+            });
+            appliedContextEdit = rewritten.summary;
+            if (rewritten.changed) {
+              forwardedPayload = rewritten.payload;
+              forwardedBody = Buffer.from(JSON.stringify(rewritten.payload), 'utf8');
+              forwardedBytes = forwardedBody.length;
+            }
+          } catch (error) {
+            warnError(`上下文编辑应用失败，已回退转发原始请求（${id}）`, error);
+            appliedContextEdit = {
+              appliedRevision: cached.state.activeRevision,
+              protocol: 'unsupported',
+              changed: false,
+              matchedOps: 0,
+              unmatchedOps: 0,
+              deletedCount: 0,
+              modifiedCount: 0,
+              placeholderCount: 0,
+              strippedReasoningCount: 0,
+              insertedCount: 0,
+              earliestChangedIndex: null,
+              presetIds: [...cached.state.active.presetIds],
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+      }
+      if (res.destroyed) return;
       const providerHeader = headerText(req.headers['x-loom-provider']);
       const cwdHeader = headerText(req.headers['x-loom-cwd']);
       const summary = {
@@ -252,6 +299,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         ...(piRequestId ? { piRequestId } : {}),
         ...(piCapture ? { piCapture } : {}),
         ...(auditBranchMissing ? { auditBranchMissing: true } : {}),
+        ...(appliedContextEdit ? { contextEdit: appliedContextEdit } : {}),
         ...(endpoint === '/messages'
           ? { requestProtocol: 'anthropic' }
           : endpoint === '/interactions' || endpoint === '/interactions:createPerUserQuota'
@@ -264,12 +312,14 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         branchId: record.branchId,
         createdAt: record.createdAt,
         request: payload,
-        forwardedRequest: payload,
+        forwardedRequest: forwardedPayload,
         summary,
         question,
       });
       // Allow the parsed request object graph (up to ~120 MiB) to be GC'd while streaming.
       payload = undefined;
+      forwardedPayload = undefined;
+      body = undefined;
       active.add(id);
       let reported = false;
       const reportFailure = (
@@ -322,7 +372,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
           typeof hopHeader === 'string' ? `${hopHeader},${proxyLoopId}` : proxyLoopId;
       }
       headers.host = upstream.host;
-      headers['content-length'] = String(requestBytes);
+      headers['content-length'] = String(forwardedBytes);
       headers['accept-encoding'] = 'identity';
       // Warm the dedicated decode worker while upstream runs so the first response (or a tight
       // shutdown interrupt) does not pay worker cold-boot latency.
@@ -514,8 +564,8 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         if (!res.writableFinished) disconnect('Client disconnected');
       });
       responseOwnsRequest = true;
-      outgoing.end(body);
-      body = undefined;
+      outgoing.end(forwardedBody);
+      forwardedBody = undefined;
     } finally {
       if (!responseOwnsRequest) releaseRequest();
     }

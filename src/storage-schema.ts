@@ -155,6 +155,30 @@ export function createStorageSchema(db: DatabaseSync): void {
     scope TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, summary TEXT NOT NULL,
     -- revision 记下算这笔总额时的输入；排序时对不上就当作未知，不用过期金额。
     revision TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS loom_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS context_edits (
+    session_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    draft_json TEXT NOT NULL,
+    active_json TEXT NOT NULL,
+    draft_revision INTEGER NOT NULL DEFAULT 0,
+    active_revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    applied_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS context_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    builtin INTEGER NOT NULL DEFAULT 0,
+    rules_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   );`);
   if (
     !db

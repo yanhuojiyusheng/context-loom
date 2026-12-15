@@ -1,0 +1,522 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  builtinContextPresets,
+  type ContextEditPlan,
+  defaultLoomSettings,
+  hashCanonicalText,
+  previewContextEdit,
+  rewriteRequestPayload,
+} from '../src/context-edit.ts';
+import { createLoomServer } from '../src/server.ts';
+
+async function listen(server: ReturnType<typeof createServer>) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+test('OpenAI Chat Completions rewriter handles placeholder, paired tool deletion, replace, strip reasoning, insert and preset keep', () => {
+  const bigOutput = 'error stack trace line '.repeat(450);
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'system', content: 'You are helpful.' },
+      { role: 'user', content: 'Run tests' },
+      {
+        role: 'assistant',
+        reasoning_content: 'Let me run bash.',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'bash', arguments: '{"cmd":"test"}' },
+          },
+          { id: 'call_2', type: 'function', function: { name: 'read', arguments: '{"p":"a.ts"}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_1', name: 'bash', content: bigOutput },
+      { role: 'tool', tool_call_id: 'call_2', name: 'read', content: 'short file' },
+      { role: 'user', content: 'Turn 2 question' },
+      { role: 'assistant', content: 'Turn 2 answer' },
+      { role: 'user', content: 'Turn 3 question' },
+    ],
+  };
+
+  // 1. Preset slims old large tool output, while manual `keep` on call_1 can exempt it.
+  const presetOnly = rewriteRequestPayload(
+    payload,
+    { ops: [], presetIds: ['builtin-slim-old-tools', 'builtin-strip-old-reasoning'] },
+    { appliedRevision: 1, settings: defaultLoomSettings(), presets: builtinContextPresets() },
+  );
+  assert.equal(presetOnly.changed, true);
+  assert.equal(presetOnly.summary.placeholderCount, 1);
+  assert.equal(presetOnly.summary.strippedReasoningCount, 1);
+  const presetMsgs = presetOnly.payload.messages as Record<string, unknown>[];
+  assert.match(String(presetMsgs[3]?.content), /已由 Context Loom 省略工具输出：bash/);
+  assert.equal(presetMsgs[4]?.content, 'short file');
+  assert.equal(presetMsgs[2]?.reasoning_content, undefined);
+
+  // Manual `keep` overrides preset on call_1.
+  const withKeep = rewriteRequestPayload(
+    payload,
+    {
+      ops: [{ id: 'k1', op: 'keep', anchor: { kind: 'tool_result', callId: 'call_1' } }],
+      presetIds: ['builtin-slim-old-tools'],
+    },
+    { appliedRevision: 2 },
+  );
+  assert.equal(withKeep.changed, false);
+
+  // 2. Deleting tool_result call_2 removes ONLY call_2 from assistant.tool_calls (preserving call_1!),
+  // replacing user text, and appending a tail note.
+  const plan: ContextEditPlan = {
+    ops: [
+      { id: 'd1', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_2' } },
+      {
+        id: 'r1',
+        op: 'replace_text',
+        anchor: {
+          kind: 'message',
+          role: 'user',
+          contentHash: hashCanonicalText('Turn 2 question'),
+          occurrence: 0,
+        },
+        text: 'Turn 2 refined',
+      },
+      {
+        id: 'i1',
+        op: 'insert_after',
+        anchor: { kind: 'tail' },
+        role: 'user',
+        text: 'Remember: do not edit schema',
+      },
+    ],
+    presetIds: [],
+  };
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 3 });
+  assert.equal(rewritten.changed, true);
+  const msgs = rewritten.payload.messages as Record<string, unknown>[];
+  assert.equal(msgs.length, 8); // 8 original - 1 deleted tool_result + 1 inserted tail
+  const assistantCalls = msgs[2]?.tool_calls as Array<{ id: string }>;
+  assert.deepEqual(
+    assistantCalls.map((c) => c.id),
+    ['call_1'],
+  );
+  assert.equal(msgs[4]?.content, 'Turn 2 refined');
+  assert.equal(msgs.at(-1)?.content, 'Remember: do not edit schema');
+
+  // 3. Deleting the assistant tool-call message removes BOTH paired tool outputs.
+  const dropAll = rewriteRequestPayload(
+    payload,
+    {
+      ops: [{ id: 'd2', op: 'delete', anchor: { kind: 'tool_call', callId: 'call_1' } }],
+      presetIds: [],
+    },
+    { appliedRevision: 4 },
+  );
+  const dropMsgs = dropAll.payload.messages as Record<string, unknown>[];
+  assert.equal(
+    dropMsgs.some((m) => m.role === 'tool'),
+    false,
+    'deleting tool_call assistant must remove all paired tool results',
+  );
+
+  // 4. Sub-block deletion: deleting ONLY a tool_call inside an assistant message that ALSO has text
+  // removes that tool_call and its paired tool output while preserving the assistant's visible text.
+  const mixedPayload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'Check it' },
+      {
+        role: 'assistant',
+        content: 'Checking now',
+        reasoning_content: 'hidden thought',
+        tool_calls: [
+          { id: 'c_only', type: 'function', function: { name: 'bash', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'c_only', name: 'bash', content: 'tool out' },
+    ],
+  };
+  const subBlockPlan: ContextEditPlan = {
+    ops: [{ id: 'tc1', op: 'delete', anchor: { kind: 'tool_call', callId: 'c_only' } }],
+    presetIds: [],
+  };
+  const subPreview = previewContextEdit(mixedPayload.messages, subBlockPlan, {
+    baselineSource: 'latest-request',
+  });
+  assert.deepEqual(subPreview.items[1]?.deletedCallIds, ['c_only']);
+  assert.equal(subPreview.items[2]?.status, 'paired-deleted');
+  const subRewritten = rewriteRequestPayload(mixedPayload, subBlockPlan, { appliedRevision: 5 });
+  assert.equal(subRewritten.changed, true);
+  const subMsgs = subRewritten.payload.messages as Record<string, unknown>[];
+  assert.equal(subMsgs.length, 2);
+  assert.equal(subMsgs[1]?.content, 'Checking now');
+  assert.equal(subMsgs[1]?.tool_calls, undefined);
+});
+
+test('Anthropic Messages rewriter handles block-level tool_result, thinking strip, paired cleanup, and adjacent role merging', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'Original system',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'First user' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'secret thought', signature: 'sig' },
+          { type: 'text', text: 'Calling tool' },
+          { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'x.ts' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'huge output' }],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Middle assistant' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Second user' }] },
+    ],
+  };
+
+  const plan: ContextEditPlan = {
+    ops: [
+      { id: 's1', op: 'replace_text', anchor: { kind: 'system' }, text: 'Updated system' },
+      {
+        id: 'p1',
+        op: 'placeholder',
+        anchor: { kind: 'tool_result', callId: 'toolu_1' },
+        text: '[slimmed]',
+      },
+      {
+        id: 't1',
+        op: 'strip_reasoning',
+        anchor: {
+          kind: 'message',
+          role: 'assistant',
+          contentHash: hashCanonicalText('Calling tool'),
+          occurrence: 0,
+        },
+      },
+      {
+        id: 'd1',
+        op: 'delete',
+        anchor: {
+          kind: 'message',
+          role: 'assistant',
+          contentHash: hashCanonicalText('Middle assistant'),
+          occurrence: 0,
+        },
+      },
+    ],
+    presetIds: [],
+  };
+
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  assert.equal(rewritten.summary.protocol, 'anthropic');
+  assert.equal(rewritten.payload.system, 'Updated system');
+  const msgs = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  // Messages 2 (user tool_result) and 4 (user Second user) were adjacent after deleting message 3,
+  // so they must be merged into a single user message for Anthropic compliance!
+  assert.equal(msgs.length, 3);
+  assert.deepEqual(
+    msgs.map((m) => m.role),
+    ['user', 'assistant', 'user'],
+  );
+  assert.equal(
+    msgs[1]?.content.some((b) => b.type === 'thinking'),
+    false,
+  );
+  assert.equal(msgs[2]?.content[0]?.content, '[slimmed]');
+  assert.equal(msgs[2]?.content[1]?.text, 'Second user');
+});
+
+test('OpenAI Responses rewriter handles function_call pairing and skips stateful previous_response_id', () => {
+  const stateful = rewriteRequestPayload(
+    {
+      model: 'gpt-5',
+      previous_response_id: 'resp_prev_1',
+      input: [{ type: 'message', role: 'user', content: 'hi' }],
+    },
+    {
+      ops: [
+        {
+          id: 'd1',
+          op: 'delete',
+          anchor: {
+            kind: 'message',
+            role: 'user',
+            contentHash: hashCanonicalText('hi'),
+            occurrence: 0,
+          },
+        },
+      ],
+      presetIds: [],
+    },
+    { appliedRevision: 1 },
+  );
+  assert.equal(stateful.changed, false);
+  assert.match(stateful.summary.skippedReason ?? '', /previous_response_id/);
+
+  const payload = {
+    model: 'gpt-5',
+    instructions: 'Old instructions',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect file' }] },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'thinking...' }] },
+      { type: 'function_call', call_id: 'fc_1', name: 'read', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'fc_1', output: 'very long output' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Now fix it' }] },
+    ],
+  };
+
+  const rewritten = rewriteRequestPayload(
+    payload,
+    {
+      ops: [{ id: 'd1', op: 'delete', anchor: { kind: 'tool_result', callId: 'fc_1' } }],
+      presetIds: ['builtin-strip-old-reasoning'],
+    },
+    { appliedRevision: 2 },
+  );
+  assert.equal(rewritten.changed, true);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(input.length, 2);
+  assert.equal(
+    input.some(
+      (i) =>
+        i.type === 'function_call' || i.type === 'function_call_output' || i.type === 'reasoning',
+    ),
+    false,
+  );
+});
+
+test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-vs-forwarded edit diff', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-context-edit-'));
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      receivedBodies.push(parsed);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `chatcmpl-${receivedBodies.length}`,
+          model: 'test-model',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: `reply-${receivedBodies.length}` },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        }),
+      );
+    });
+  });
+
+  const loom = createLoomServer({ dataDir: dir, piRoots: [] });
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    const loomBase = await listen(loom);
+
+    // 1. Settings default & update (Pi writeback defaults to false)
+    const initialSettingsRes = await fetch(`${loomBase}/api/settings`);
+    assert.equal(initialSettingsRes.status, 200);
+    const initialSettings = (await initialSettingsRes.json()) as {
+      settings: { edit: { defaultApplyMode: string }; pi: { writebackEnabled: boolean } };
+    };
+    assert.equal(initialSettings.settings.edit.defaultApplyMode, 'manual');
+    assert.equal(initialSettings.settings.pi.writebackEnabled, false);
+
+    const updatedSettingsRes = await fetch(`${loomBase}/api/settings`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pi: { writebackEnabled: true, writebackMode: 'export-branch' } }),
+    });
+    assert.equal(updatedSettingsRes.status, 200);
+    const updatedSettings = (await updatedSettingsRes.json()) as {
+      settings: { pi: { writebackEnabled: boolean; writebackMode: string } };
+    };
+    assert.equal(updatedSettings.settings.pi.writebackEnabled, true);
+
+    const sessionId = 'sess-edit-e2e';
+    const proxyUrl = `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/chat/completions`;
+    const sendTurn = async (messages: Record<string, unknown>[]) => {
+      const res = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-loom-session': sessionId,
+        },
+        body: JSON.stringify({ model: 'test-model', stream: false, messages }),
+      });
+      assert.equal(res.status, 200);
+      await res.json();
+      return res.headers.get('x-loom-record-id') ?? '';
+    };
+
+    const baseMessages = [
+      { role: 'system', content: 'Sys prompt' },
+      { role: 'user', content: 'Check logs' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'c_log', type: 'function', function: { name: 'bash', arguments: '{}' } },
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'c_log',
+        name: 'bash',
+        content: 'HUGE LOG OUTPUT '.repeat(100),
+      },
+    ];
+
+    // Turn 1: unmodified baseline
+    const r1 = await sendTurn(baseMessages);
+    assert.ok(r1);
+    const waitRecord = async (recordId: string) => {
+      for (let i = 0; i < 40; i++) {
+        const res = await fetch(`${loomBase}/api/requests/${recordId}`);
+        if (res.status === 200) return (await res.json()) as Record<string, unknown>;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for record ${recordId}`);
+    };
+    await waitRecord(r1);
+
+    // 2. Fetch edit state -> baseline should synthesize Turn 1 request + reply-1
+    const editGetRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(editGetRes.status, 200);
+    const editGet = (await editGetRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: { kind: string; callId?: string } }>;
+      };
+    };
+    assert.equal(editGet.preview.baselineSource, 'latest-request');
+    assert.equal(editGet.preview.items.length, 5); // 4 request messages + 1 assistant reply
+
+    // 3. Save draft ONLY (manual mode -> NOT active yet!)
+    const draftPlan: ContextEditPlan = {
+      ops: [
+        {
+          id: 'op-p',
+          op: 'placeholder',
+          anchor: { kind: 'tool_result', callId: 'c_log' },
+          text: '[log omitted]',
+        },
+        {
+          id: 'op-r',
+          op: 'replace_text',
+          anchor: {
+            kind: 'message',
+            role: 'user',
+            contentHash: hashCanonicalText('Check logs'),
+            occurrence: 0,
+          },
+          text: 'Check logs concisely',
+        },
+      ],
+      presetIds: [],
+    };
+    const saveDraftRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: draftPlan }),
+    });
+    assert.equal(saveDraftRes.status, 200);
+    const saveDraftBody = (await saveDraftRes.json()) as {
+      state: { enabled: boolean };
+      preview: { placeholderCount: number; modifiedCount: number; tokenDelta: number };
+    };
+    assert.equal(saveDraftBody.state.enabled, false);
+    assert.equal(saveDraftBody.preview.placeholderCount, 1);
+    assert.equal(saveDraftBody.preview.modifiedCount, 1);
+    assert.ok(saveDraftBody.preview.tokenDelta < 0);
+
+    // Turn 2 BEFORE apply: must still be sent unmodified!
+    await sendTurn([...baseMessages, { role: 'user', content: 'Follow-up before apply' }]);
+    const upstreamTurn2Msgs = receivedBodies[1]?.messages as Record<string, unknown>[];
+    assert.equal(upstreamTurn2Msgs[1]?.content, 'Check logs');
+    assert.match(String(upstreamTurn2Msgs[3]?.content), /HUGE LOG OUTPUT/);
+
+    // 4. Apply edits -> Turn 3 MUST be rewritten before reaching upstream!
+    const applyRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/apply`, {
+      method: 'POST',
+    });
+    assert.equal(applyRes.status, 200);
+
+    const r3 = await sendTurn([
+      ...baseMessages,
+      { role: 'user', content: 'Follow-up after apply' },
+    ]);
+    const upstreamTurn3Msgs = receivedBodies[2]?.messages as Record<string, unknown>[];
+    assert.equal(upstreamTurn3Msgs[1]?.content, 'Check logs concisely');
+    assert.equal(upstreamTurn3Msgs[3]?.content, '[log omitted]');
+
+    // Verify stored record preserves BOTH original and forwarded versions + edit diff API works!
+    const detail = (await waitRecord(r3)) as {
+      forwardedSame: boolean;
+      request: { messages: Record<string, unknown>[] };
+      forwardedRequest: { messages: Record<string, unknown>[] };
+      contextEdit: { appliedRevision: number; placeholderCount: number; modifiedCount: number };
+    };
+    assert.equal(detail.forwardedSame, false);
+    assert.equal(detail.request.messages[1]?.content, 'Check logs');
+    assert.equal(detail.forwardedRequest.messages[1]?.content, 'Check logs concisely');
+    assert.equal(detail.forwardedRequest.messages[3]?.content, '[log omitted]');
+    assert.equal(detail.contextEdit.appliedRevision, 1);
+    assert.equal(detail.contextEdit.placeholderCount, 1);
+    assert.equal(detail.contextEdit.modifiedCount, 1);
+
+    const diffRes = await fetch(`${loomBase}/api/requests/${r3}/edit-diff`);
+    assert.equal(diffRes.status, 200);
+    const diff = (await diffRes.json()) as { changed: boolean; changes: unknown[] };
+    assert.equal(diff.changed, true);
+    assert.ok(diff.changes.length >= 2);
+
+    // 5. Pause edits -> Turn 4 goes back to original unmodified!
+    const toggleRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleRes.status, 200);
+
+    await sendTurn([...baseMessages, { role: 'user', content: 'After pause' }]);
+    const upstreamTurn4Msgs = receivedBodies[3]?.messages as Record<string, unknown>[];
+    assert.equal(upstreamTurn4Msgs[1]?.content, 'Check logs');
+    assert.match(String(upstreamTurn4Msgs[3]?.content), /HUGE LOG OUTPUT/);
+
+    // Preview sanity check
+    const preview = previewContextEdit(baseMessages, draftPlan, {
+      baselineSource: 'latest-request',
+    });
+    assert.equal(preview.earliestChangedIndex, 1);
+  } finally {
+    loom.closeAllConnections();
+    await new Promise<void>((resolve) => loom.close(() => resolve()));
+    await loom.shutdown(5000);
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

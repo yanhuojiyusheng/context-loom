@@ -33,6 +33,7 @@ import {
   waitForRead,
 } from './read-deadline.ts';
 import { createStaticAssetHandler } from './server-assets.ts';
+import { ContextEditRuntimeCache, createEditRoutes } from './server-edit-routes.ts';
 import { createHomeRoutes } from './server-home-routes.ts';
 import {
   createRequestBodyReader,
@@ -261,7 +262,7 @@ export function createLoomServer({
     },
     isSyncStarted: () => syncStarted,
   });
-  const handlePiRoutes = createPiRoutes({
+  const piRoutes = createPiRoutes({
     storage,
     sync,
     details,
@@ -285,12 +286,23 @@ export function createLoomServer({
     },
     isSyncStarted: () => syncStarted,
   });
+  const contextEditCache = new ContextEditRuntimeCache(storage);
+  const handleEditRoutes = createEditRoutes({
+    storage,
+    cache: contextEditCache,
+    dataDir,
+    roots,
+    readRequestBody,
+    sendJson,
+    readCurrentRequest: piRoutes.readCurrentRequest,
+  });
   const proxyHandler = createProxyHandler({
     storage,
     sync,
     queue,
     details,
     payloads,
+    contextEdits: contextEditCache,
     log,
     active,
     sessionRequests,
@@ -506,7 +518,7 @@ export function createLoomServer({
         json(res, 200, {
           service: 'context-loom',
           protocolVersion: 1,
-          capabilities: ['pi-session-sync-v1'],
+          capabilities: ['pi-session-sync-v1', 'context-edit-v1'],
           pid: process.pid,
           dataDir: resolve(dataDir),
           warnings: [...warnings].map(
@@ -526,7 +538,8 @@ export function createLoomServer({
         });
         return;
       }
-      if (await handlePiRoutes(req, res, path, signal)) return;
+      if (await piRoutes.handle(req, res, path, signal)) return;
+      if (await handleEditRoutes(req, res, path, host, signal)) return;
       if (await homeRoutes.handle(req, res, path)) return;
       if (req.method === 'GET' && path === '/api/requests') {
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams;

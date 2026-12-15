@@ -877,6 +877,47 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
     return this.scopedRead('getPiSyncState', args, 'background');
   }
+  getLoomSettings(): Promise<ReturnType<Storage['getLoomSettings']>> {
+    return this.scopedRead('getLoomSettings', [], 'interactive');
+  }
+  updateLoomSettings(
+    ...args: Parameters<Storage['updateLoomSettings']>
+  ): Promise<ReturnType<Storage['updateLoomSettings']>> {
+    return this.call('updateLoomSettings', args, 'interactive');
+  }
+  getSessionContextEdit(sessionId: string): Promise<ReturnType<Storage['getSessionContextEdit']>> {
+    return this.scopedRead('getSessionContextEdit', [sessionId], 'interactive');
+  }
+  saveSessionContextEditDraft(
+    ...args: Parameters<Storage['saveSessionContextEditDraft']>
+  ): Promise<ReturnType<Storage['saveSessionContextEditDraft']>> {
+    return this.call('saveSessionContextEditDraft', args, 'interactive');
+  }
+  applySessionContextEdit(
+    sessionId: string,
+  ): Promise<ReturnType<Storage['applySessionContextEdit']>> {
+    return this.call('applySessionContextEdit', [sessionId], 'interactive');
+  }
+  setSessionContextEditEnabled(
+    sessionId: string,
+    enabled: boolean,
+  ): Promise<ReturnType<Storage['setSessionContextEditEnabled']>> {
+    return this.call('setSessionContextEditEnabled', [sessionId, enabled], 'interactive');
+  }
+  resetSessionContextEditDraft(
+    sessionId: string,
+    target: 'active' | 'empty',
+  ): Promise<ReturnType<Storage['resetSessionContextEditDraft']>> {
+    return this.call('resetSessionContextEditDraft', [sessionId, target], 'interactive');
+  }
+  listContextPresets(): Promise<ReturnType<Storage['listContextPresets']>> {
+    return this.scopedRead('listContextPresets', [], 'interactive');
+  }
+  getActiveContextEditForProxy(
+    sessionId: string,
+  ): Promise<ReturnType<Storage['getActiveContextEditForProxy']>> {
+    return this.call('getActiveContextEditForProxy', [sessionId], 'live');
+  }
   close(): Promise<void> {
     clearInterval(this.maintenanceTimer);
     this.closing = true;
