@@ -11,7 +11,7 @@ import {
   type SessionContextEditState,
   validateContextEditPlan,
   validateLoomSettingsPatch,
-} from './context-edit.ts';
+} from './context-edit-types.ts';
 
 function parsePlan(jsonText: unknown): ContextEditPlan {
   if (typeof jsonText !== 'string' || !jsonText) return emptyContextEditPlan();

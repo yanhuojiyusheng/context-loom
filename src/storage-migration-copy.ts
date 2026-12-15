@@ -99,6 +99,15 @@ const schema11Tables: readonly string[] = [
   'pi_entry_bodies',
 ].sort();
 
+/** Additive metadata tables introduced within schema 12; older v12 targets may lack them. */
+const additiveSchema12Tables = [
+  'deleted_requests',
+  'loom_settings',
+  'context_edits',
+  'context_presets',
+] as const;
+const additiveSchema12TableSet: ReadonlySet<string> = new Set(additiveSchema12Tables);
+
 const schema12Tables: readonly string[] = [
   ...schema11Tables,
   'content_objects',
@@ -106,7 +115,7 @@ const schema12Tables: readonly string[] = [
   'content_parts',
   'request_snapshots',
   'pi_payloads',
-  'deleted_requests',
+  ...additiveSchema12Tables,
 ].sort();
 
 type SqlValue = null | number | bigint | string | Uint8Array;
@@ -302,17 +311,18 @@ export function verifyStorageCopy(
       'source',
       sourceVersion,
     );
-    // Version 12 targets prepared by older releases lack this additive metadata table.
-    const deletionMarkers = Boolean(
-      target
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_requests'")
-        .get(),
+    // Version 12 targets prepared by older releases may lack newer additive metadata tables.
+    const presentAdditive = additiveSchema12Tables.filter((table) =>
+      Boolean(
+        target.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name = ?").get(table),
+      ),
     );
+    const presentAdditiveSet: ReadonlySet<string> = new Set(presentAdditive);
     expectTableSet(
       target,
-      deletionMarkers
-        ? schema12Tables
-        : schema12Tables.filter((table) => table !== 'deleted_requests'),
+      schema12Tables.filter(
+        (table) => !additiveSchema12TableSet.has(table) || presentAdditiveSet.has(table),
+      ),
       'target',
       storageSchemaVersion,
     );
@@ -328,10 +338,12 @@ export function verifyStorageCopy(
           `Migration target has ${violations.length} foreign key violation(s), first: ${JSON.stringify(violations[0])}`,
         );
 
-      if (deletionMarkers && countRows(target, 'deleted_requests') !== 0)
-        throw new Error(
-          'Migration target deleted_requests should be empty: legacy sources have no deletion markers',
-        );
+      for (const table of presentAdditive) {
+        if (countRows(target, table) !== 0)
+          throw new Error(
+            `Migration target ${table} should be empty: legacy sources have no ${table} rows`,
+          );
+      }
       const compared = emptyCounts();
       compared.units = verifyUnits(source, target, batchSize, options.onProgress);
       compared.records = verifyRecords(source, target, batchSize, options.onProgress);

@@ -1224,14 +1224,14 @@ el('pi-current').addEventListener('click', () => {
     el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty is-loading'));
   }
   void renderPiCurrent();
-  if (sessionId !== null) void loadSessionEditState(sessionId, { silent: true });
+  if (sessionId) void loadSessionEditState(sessionId, { silent: true });
 });
 settingsEnv.onClose = () => {
   el('home').hidden = sessionId !== null;
   el('session-page').hidden = sessionId === null;
 };
 settingsEnv.onSettingsChanged = () => {
-  if (sessionId !== null) {
+  if (sessionId && mode === 'pi-current') {
     void loadSessionEditState(sessionId, { silent: true });
   }
 };
@@ -1418,7 +1418,4 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   });
 }
 void renderPiCurrent();
-if (sessionId !== null) {
-  void loadSessionEditState(sessionId, { silent: true, redraw: false });
-}
 poll();
