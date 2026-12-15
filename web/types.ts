@@ -199,7 +199,9 @@ export type ContextEditCardAction =
   | { kind: 'revert_round'; messageIndexes: number[] }
   | { kind: 'revert_thinking'; messageIndex: number }
   | { kind: 'revert_call'; messageIndex: number; callId: string }
-  | { kind: 'revert_text'; messageIndex: number };
+  | { kind: 'revert_text'; messageIndex: number }
+  | { kind: 'replace_text'; messageIndex: number; text: string }
+  | { kind: 'replace_section'; messageIndex: number; start: number; end: number; text: string };
 
 export interface ContextEditRenderHooks {
   active: boolean;
@@ -209,7 +211,8 @@ export interface ContextEditRenderHooks {
   isUnitSelected: (unitId: string) => boolean;
   toggleUnits: (units: BlockSelectUnit[], select: boolean) => void;
   registerCheckbox: (unitIds: string[], checkbox: HTMLInputElement, host?: HTMLElement) => void;
-  onAction: (action: ContextEditCardAction) => void;
+  setInlineEditing: (editing: boolean) => void;
+  onAction: (action: ContextEditCardAction) => Promise<boolean>;
 }
 
 export interface RequestEditDiffResponse {

@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import {
+  builtinContextPresets,
+  type ContextEditPlan,
+  defaultLoomSettings,
+  previewContextEdit,
+} from '../src/context-edit.ts';
 import { countTokens, requestTokens } from '../src/tokens.ts';
 import { loadWebAppSource } from './load-web-app.ts';
 
@@ -57,11 +63,20 @@ class Element {
   focus() {
     this.focused = true;
   }
-  append(...children: Element[]) {
-    this.children.push(...children);
+  private toNode(item: Element | string): Element {
+    if (typeof item !== 'string') return item;
+    const text = new Element();
+    text.textContent = item;
+    return text;
   }
-  replaceChildren(...children: Element[]) {
-    this.children = children;
+  append(...children: (Element | string)[]) {
+    this.children.push(...children.map((item) => this.toNode(item)));
+  }
+  prepend(...children: (Element | string)[]) {
+    this.children.unshift(...children.map((item) => this.toNode(item)));
+  }
+  replaceChildren(...children: (Element | string)[]) {
+    this.children = children.map((item) => this.toNode(item));
   }
   setAttribute(name: string, value: string) {
     this.attributes[name] = value;
@@ -341,7 +356,7 @@ async function page(
       if (Object.hasOwn(initialResponses, path)) {
         const override = initialResponses[path];
         const value = await (typeof override === 'function'
-          ? override(options?.signal, method)
+          ? override(options?.signal, method, options?.body)
           : override);
         return value instanceof Response ? value : Response.json(value);
       }
@@ -1916,8 +1931,7 @@ test('encrypted reasoning stays inspectable without becoming visible thinking to
   assert.match(blocks[0]?.text() ?? '', /加密推理状态.*token 未知/s);
   assert.doesNotMatch(blocks[0]?.text() ?? '', /opaque-ciphertext/);
   const body = blocks[0]?.children[1];
-  body?.listeners.dblclick?.();
-  assert.match(body?.text() ?? '', /opaque-ciphertext/);
+  assert.equal(body?.listeners.dblclick, undefined);
   assert.match(blocks[1]?.text() ?? '', /Readable summary/);
 });
 
@@ -3832,15 +3846,14 @@ function messageBlock(content: Element, index: number, kind = 'text', position =
 function rawWrappedBlock(block: Element) {
   openBlock(block);
   const body = block.children.find((item) => item.className === 'block-body');
-  assert(body?.listeners.dblclick);
-  body.listeners.dblclick();
+  assert(body);
   const wrap = descendants([body]).find((item) => item.className === 'json-wrap');
   assert(wrap?.listeners.click);
   wrap.listeners.click();
 }
 function assertRawWrapped(block: Element) {
   assert.equal(block.open, true, 'the same content block remains expanded');
-  assert.equal(block.dataset.view, 'raw', 'the double-click raw view remains selected');
+  assert.equal(block.dataset.view, 'rendered');
   const json = descendants([block]).find((item) => item.className === 'json-view');
   assert.equal(json?.dataset.wrap, 'true', 'JSON wrapping remains selected');
 }
@@ -4021,8 +4034,8 @@ test('collapsed content keeps its wrap preference and tool raw views survive a r
   assert(tool);
   openBlock(tool);
   const body = tool.children.find((item) => item.className === 'tool-body');
-  assert(body?.listeners.dblclick);
-  body.listeners.dblclick();
+  assert(body);
+  assert.equal(body.listeners.dblclick, undefined);
   const wrap = descendants([body]).find((item) => item.className === 'json-wrap');
   wrap?.listeners.click?.();
   view.setRecords([{ ...fixture, state: 'updated' }]);
@@ -4227,9 +4240,9 @@ test('opening a sourced session shows the latest forwarded context including ACP
     element.className.split(' ').includes('block-text'),
   );
   const body = block?.children.find((element) => element.className === 'block-body');
-  assert(body?.listeners.dblclick);
-  body.listeners.dblclick();
-  assert.equal(body.children[0]?.textContent, forwardedText);
+  assert(body);
+  assert.equal(body.listeners.dblclick, undefined);
+  assert.match(body.text(), /m12345/);
 });
 
 test('a source arriving later selects the latest capture without requiring a click', async () => {
@@ -6017,28 +6030,21 @@ test('pi history renders thinking text and keeps the full original object on dou
   openBlock(blocks[0]);
   openBlock(blocks[1]);
   const body = blocks[0]?.children[1];
-  assert(body?.listeners.dblclick);
+  assert(body);
+  assert.equal(body.listeners.dblclick, undefined);
   assert.equal(body.dataset.view, 'rendered');
   assert.equal(body.text(), 'Updating image source rules');
   assert.doesNotMatch(blocks[0]?.text() ?? '', /token 未知/);
   assert.ok(all(body).some((item) => item.tagName === 'strong'));
   assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
   assert.doesNotMatch(blocks[0]?.children[0]?.text() ?? '', /thinkingSignature/);
-  body.listeners.dblclick();
-  assert.equal(body.dataset.view, 'raw');
-  assert.equal(body.text(), JSON.stringify(thinking, null, 2));
-  body.listeners.dblclick();
-  assert.equal(body.dataset.view, 'rendered');
-  assert.equal(body.text(), 'Updating image source rules');
   const hiddenBody = blocks[1]?.children[1];
   assert.equal(hiddenBody?.text(), '未提供可读思考文本。');
   assert.doesNotMatch(hiddenBody?.text() ?? '', /opaque/);
-  assert(hiddenBody?.listeners.dblclick);
-  hiddenBody.listeners.dblclick();
-  assert.equal(hiddenBody.text(), JSON.stringify(redacted, null, 2));
+  assert.equal(hiddenBody?.listeners.dblclick, undefined);
 });
 
-test('history raw blocks retain each saved system section and the original toolCall object', async () => {
+test('history blocks render each saved system section and toolCall without normal-mode dblclick', async () => {
   const view = await page('?session=session', []);
   const sections = { first: 'first section\n', second: '  second section\n' };
   const call = {
@@ -6066,16 +6072,17 @@ test('history raw blocks retain each saved system section and the original toolC
   const system = blocks.filter((item) => item.className === 'content-block block-system');
   assert.equal(system.length, 2);
   for (const [index, original] of Object.values(sections).entries()) {
+    openBlock(system[index]);
     const body = system[index]?.children[1];
-    assert(body?.listeners.dblclick);
-    body.listeners.dblclick();
-    assert.equal(body.text(), original);
+    assert(body);
+    assert.equal(body.listeners.dblclick, undefined);
+    assert.equal(body.text().trim(), original.trim());
   }
   const callBlock = blocks.find((item) => item.className === 'content-block block-call');
   openBlock(callBlock);
   const body = callBlock?.children[1];
-  assert(body?.listeners.dblclick);
-  body.listeners.dblclick();
+  assert(body);
+  assert.equal(body.listeners.dblclick, undefined);
   assert.equal(body.text(), JSON.stringify(call, null, 2));
   assert.match(view.el('content').text(), /历史来自 pi，不代表实际发送的完整请求/);
 });
@@ -8419,4 +8426,231 @@ test('clicking 其他 in the overview chart expands folded models and allows sel
   );
   assert.equal(otherToggle?.attributes['aria-expanded'], 'false');
   assert.doesNotMatch(app.el('home-overview').text(), /model-tail-9/);
+});
+
+test('edit mode supports double-click inline editing across user, tool, system section, and skill blocks', async () => {
+  const systemPrompt =
+    'core rules\n\n<skills>\n<skill><name>alpha</name><description>first</description><location>/a</location></skill>\n<skill><name>beta</name><description>second</description><location>/b</location></skill>\n</skills>';
+  const snapshotMessages = [
+    { role: 'user', content: 'original user question' },
+    {
+      role: 'assistant',
+      content: 'original assistant reply',
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_1', name: 'read', content: 'original tool output' },
+  ];
+  const canonicalMessages: Record<string, unknown>[] = [
+    { role: 'system', content: systemPrompt },
+    ...snapshotMessages,
+  ];
+  const settings = defaultLoomSettings();
+  const presets = builtinContextPresets();
+  let draftPlan: ContextEditPlan = { ops: [], presetIds: [] };
+  let draftRev = 0;
+
+  const buildEditResp = () => ({
+    state: {
+      sessionId: 'session',
+      enabled: false,
+      draft: draftPlan,
+      active: { ops: [], presetIds: [] },
+      draftRevision: draftRev,
+      activeRevision: 0,
+      updatedAt: draftRev > 0 ? '2026-01-01T00:00:00Z' : null,
+      appliedAt: null,
+    },
+    settings,
+    presets,
+    preview: previewContextEdit(canonicalMessages, draftPlan, {
+      settings,
+      presets,
+      baselineSource: 'pi-current',
+    }),
+  });
+
+  const current = {
+    ...nativeCurrent,
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      systemPrompt,
+      messages: snapshotMessages,
+    },
+  };
+
+  const view = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [],
+    {
+      '/api/sessions/session/context-edit': (_signal: unknown, method: string, body?: string) => {
+        if (method === 'PUT' && body) {
+          const parsed = JSON.parse(body) as { plan: ContextEditPlan };
+          draftPlan = parsed.plan;
+          draftRev++;
+        }
+        return buildEditResp();
+      },
+    },
+    undefined,
+    undefined,
+    current,
+  );
+
+  // 1. Normal mode: content block has NO dblclick handler.
+  const normalBlock = messageBlock(view.el('content'), 0);
+  const normalBody = normalBlock.children.find((c) => c.className === 'block-body');
+  assert.equal(normalBody?.listeners.dblclick, undefined);
+
+  // 2. Enter Edit Mode (#pi-current).
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+
+  const dblEvent = (target?: unknown) =>
+    ({
+      clientX: 0,
+      button: 0,
+      target,
+      preventDefault() {},
+      stopPropagation() {},
+    }) as TestMouseEvent & { stopPropagation(): void };
+
+  // 3. Double-click user message block -> enters inline editing and pauses polling.
+  const userBlock = messageBlock(view.el('content'), 1, 'text');
+  const userBody = userBlock.children.find((c) => c.className === 'block-body');
+  assert(userBody?.listeners.dblclick);
+  userBody.listeners.dblclick(dblEvent(userBody));
+  assert.equal(userBlock.dataset.view, 'editing');
+  const textarea = descendants([userBody]).find((el) => el.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, 'original user question');
+  assert.equal(textarea.focused, true);
+
+  // Polling while inline editor is open MUST NOT wipe out the open textarea.
+  view.setPiCurrent({ ...current, snapshotId: 'poll-during-edit' });
+  await view.poll();
+  await tick();
+  assert.equal(userBlock.dataset.view, 'editing');
+
+  // Press Esc -> cancels editing cleanly back to rendered view.
+  textarea.listeners.keydown?.({
+    clientX: 0,
+    button: 0,
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  } as unknown as TestMouseEvent);
+  assert.equal(userBlock.dataset.view, 'rendered');
+
+  // Re-enter by double-clicking summary, edit text, and save via button.
+  const userSummary = userBlock.children[0];
+  assert(userSummary?.listeners.dblclick);
+  userSummary.listeners.dblclick(dblEvent(userSummary));
+  assert.equal(userBlock.dataset.view, 'editing');
+  const ta2 = descendants([userBlock]).find((el) => el.tagName === 'textarea');
+  const saveBtn = descendants([userBlock]).find((el) =>
+    el.className.split(' ').includes('inline-edit-save'),
+  );
+  assert(ta2 && saveBtn?.listeners.click);
+  ta2.value = 'edited user question';
+  ta2.listeners.input?.();
+  saveBtn.listeners.click(dblEvent(saveBtn));
+  await tick();
+  await tick();
+
+  assert.equal(draftPlan.ops.length, 1);
+  assert.equal(draftPlan.ops[0]?.op, 'replace_text');
+  assert.equal(draftPlan.ops[0]?.text, 'edited user question');
+  const updatedUserBlock = messageBlock(view.el('content'), 1, 'text');
+  assert.equal(updatedUserBlock.dataset.view, 'rendered');
+  assert.match(updatedUserBlock.text(), /edited user question/);
+  assert.match(updatedUserBlock.text(), /已编辑/);
+
+  // 4. Double-click tool result block -> edits tool_result anchor directly.
+  const toolBlock = messageBlock(view.el('content'), 3, 'result');
+  const toolSummary = toolBlock.children[0];
+  assert(toolSummary?.listeners.dblclick);
+  toolSummary.listeners.dblclick(dblEvent(toolSummary));
+  assert.equal(toolBlock.dataset.view, 'editing');
+  const toolTa = descendants([toolBlock]).find((el) => el.tagName === 'textarea');
+  assert(toolTa);
+  assert.equal(toolTa.value, 'original tool output');
+  toolTa.value = 'trimmed tool output';
+  toolTa.listeners.keydown?.({
+    clientX: 0,
+    button: 0,
+    key: 'Enter',
+    ctrlKey: true,
+    preventDefault() {},
+    stopPropagation() {},
+  } as unknown as TestMouseEvent);
+  await tick();
+  await tick();
+  assert.ok(
+    draftPlan.ops.some(
+      (op) =>
+        op.op === 'replace_text' &&
+        op.anchor.kind === 'tool_result' &&
+        op.anchor.callId === 'call_1' &&
+        op.text === 'trimmed tool output',
+    ),
+  );
+  const updatedToolBlock = messageBlock(view.el('content'), 3, 'result');
+  openBlock(updatedToolBlock);
+  assert.match(updatedToolBlock.text(), /trimmed tool output/);
+
+  // 5. Double-click individual <skill> inside <skills> -> splices ONLY that skill entry.
+  openGroup(view.el('content'), 'block-instructions');
+  const skillsBlock = messageBlock(view.el('content'), 0, 'skills');
+  openBlock(skillsBlock);
+  const firstSkill = descendants([skillsBlock]).find((el) =>
+    el.className.split(' ').includes('tool-item'),
+  );
+  assert(firstSkill);
+  const skillSummary = firstSkill.children[0];
+  assert(skillSummary?.listeners.dblclick);
+  skillSummary.listeners.dblclick(dblEvent(skillSummary));
+  assert.equal(firstSkill.dataset.view, 'editing');
+  assert.equal(skillsBlock.dataset.view, 'rendered', 'outer skills block stays rendered');
+  const skillTa = descendants([firstSkill]).find((el) => el.tagName === 'textarea');
+  const skillSave = descendants([firstSkill]).find((el) =>
+    el.className.split(' ').includes('inline-edit-save'),
+  );
+  assert(skillTa && skillSave?.listeners.click);
+  assert.equal(
+    skillTa.value,
+    '<skill><name>alpha</name><description>first</description><location>/a</location></skill>',
+  );
+  skillTa.value =
+    '<skill><name>alpha</name><description>edited desc</description><location>/a</location></skill>';
+  skillSave.listeners.click(dblEvent(skillSave));
+  await tick();
+  await tick();
+  const sysOp = draftPlan.ops.find(
+    (op): op is Extract<typeof op, { op: 'replace_text' }> =>
+      op.op === 'replace_text' && op.anchor.kind === 'system',
+  );
+  assert(sysOp);
+  assert.match(sysOp.text, /<description>edited desc<\/description>/);
+  assert.match(sysOp.text, /<name>beta<\/name>/, 'sibling skill remains untouched');
+  assert.match(sysOp.text, /^core rules/, 'leading system rules remain untouched');
+
+  // 6. Editing user message back to exact original text removes the replace_text op cleanly.
+  const userBlockAgain = messageBlock(view.el('content'), 1, 'text');
+  userBlockAgain.children[0]?.listeners.dblclick?.(dblEvent(userBlockAgain.children[0]));
+  const revertTa = descendants([userBlockAgain]).find((el) => el.tagName === 'textarea');
+  const revertSave = descendants([userBlockAgain]).find((el) =>
+    el.className.split(' ').includes('inline-edit-save'),
+  );
+  assert(revertTa && revertSave?.listeners.click);
+  revertTa.value = 'original user question';
+  revertSave.listeners.click(dblEvent(revertSave));
+  await tick();
+  await tick();
+  assert.equal(
+    draftPlan.ops.some((op) => op.op === 'replace_text' && op.anchor.kind === 'message'),
+    false,
+  );
 });

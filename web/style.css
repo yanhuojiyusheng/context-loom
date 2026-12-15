@@ -3098,8 +3098,9 @@ details pre {
   border-radius: 6px;
   background: var(--tool-item-bg);
 }
-.tool-item[data-view="raw"] {
-  outline: 1px dashed var(--raw-line);
+.tool-item[data-view="editing"] {
+  outline: 1.5px dashed var(--accent);
+  background: var(--surface);
 }
 .tool-item > summary {
   padding: 6px 0;
@@ -3155,9 +3156,10 @@ details pre {
 .content-block[open] > summary {
   border-bottom: 1px solid var(--line-soft);
 }
-.content-block[data-view="raw"] {
+.content-block[data-view="editing"] {
   border-style: dashed;
-  border-color: var(--raw-line);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .block-body {
   padding: 8px 14px 4px;
@@ -4644,4 +4646,82 @@ p.request-metadata {
 .applied-edit-diff-body > p {
   margin: 0 0 8px;
   font-size: 12.5px;
+}
+
+/* ==================== 编辑模式行内双击编辑 ==================== */
+.content-block.block-editable:not([data-view="editing"]):hover {
+  border-color: var(--accent-line);
+}
+.content-block.block-editable > .block-body {
+  cursor: text;
+}
+.content-block.block-edit-modified {
+  border-left: 3px solid var(--accent);
+}
+.message-edit-effective.block-editable {
+  cursor: text;
+}
+.message-edit-effective[data-view="editing"] {
+  border: 1.5px dashed var(--accent);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 6px;
+}
+.inline-edit-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 112px;
+  max-height: 520px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+  tab-size: 2;
+}
+.inline-edit-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.inline-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.inline-edit-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.inline-edit-meta {
+  color: var(--ink-soft);
+}
+.inline-edit-hint {
+  font-size: 11.5px;
+}
+.inline-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.inline-edit-cancel,
+.inline-edit-save {
+  padding: 4px 12px;
+  font-size: 12.5px;
+  border-radius: 6px;
 }

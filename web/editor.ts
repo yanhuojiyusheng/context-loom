@@ -18,6 +18,7 @@ let editorData: SessionContextEditResponse | null = null;
 let previewOnly = false;
 let busy = false;
 let loadSeq = 0;
+let activeInlineEditors = 0;
 
 /** Currently checked selectable units (rounds/messages/sub-blocks). */
 const selectedUnits = new Map<string, BlockSelectUnit>();
@@ -77,13 +78,14 @@ function notifyBadge(data: SessionContextEditResponse | null): void {
   editorEnv.onBadgeUpdate({ enabled: state.enabled, activeOps, draftDirty });
 }
 
-/** Pause 2s Pi Current polling redraws while the user has active checkboxes selected. */
+/** Pause 2s Pi Current polling redraws while the user has active selections or an open inline editor. */
 export function isInlineEditing(): boolean {
-  return selectedUnits.size > 0;
+  return selectedUnits.size > 0 || activeInlineEditors > 0;
 }
 
 export function clearEditSelection(): void {
   selectedUnits.clear();
+  activeInlineEditors = 0;
   previewOnly = false;
 }
 
@@ -112,8 +114,8 @@ export async function loadSessionEditState(
   }
 }
 
-async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promise<void> {
-  if (!currentSessionId || busy) return;
+async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promise<boolean> {
+  if (!currentSessionId || busy) return false;
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
@@ -126,11 +128,14 @@ async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promi
     );
     editorData = data;
     selectedUnits.clear();
+    activeInlineEditors = 0;
     notifyBadge(data);
     editorEnv.onRedraw();
     if (toastText) showToast(toastText);
+    return true;
   } catch (error) {
     showToast(`保存草稿失败：${error instanceof Error ? error.message : String(error)}`);
+    return false;
   } finally {
     busy = false;
   }
@@ -348,7 +353,7 @@ function syncSelectionUI(): void {
   if (selectionSummaryEl) {
     selectionSummaryEl.textContent =
       count === 0
-        ? '勾选下方任意「轮次」或展开勾选里面的「消息 / 子块」，再点击右侧删除'
+        ? '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑'
         : `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok）`;
   }
   if (deleteSelectedBtnEl) {
@@ -462,8 +467,8 @@ function deleteSelectedUnits(): void {
   );
 }
 
-function handleCardAction(action: ContextEditCardAction): void {
-  if (!editorData) return;
+function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
+  if (!editorData) return Promise.resolve(false);
   const previewByIndex = new Map(editorData.preview.items.map((item) => [item.index, item]));
   const draft = editorData.state.draft;
 
@@ -487,12 +492,11 @@ function handleCardAction(action: ContextEditCardAction): void {
         return false;
       return true;
     });
-    void mutateDraft({ ...draft, ops: nextOps }, '已撤销该轮的全部删除');
-    return;
+    return mutateDraft({ ...draft, ops: nextOps }, '已撤销该轮的全部改动');
   }
 
   const preview = previewByIndex.get(action.messageIndex);
-  if (!preview) return;
+  if (!preview) return Promise.resolve(false);
   const aKey = anchorKey(preview.anchor);
 
   if (action.kind === 'revert_message') {
@@ -510,16 +514,14 @@ function handleCardAction(action: ContextEditCardAction): void {
         return false;
       return true;
     });
-    void mutateDraft({ ...draft, ops: nextOps }, '已恢复该消息');
-    return;
+    return mutateDraft({ ...draft, ops: nextOps }, '已恢复该消息');
   }
 
   if (action.kind === 'revert_thinking') {
     const nextOps = draft.ops.filter(
       (op) => !(op.op === 'strip_reasoning' && anchorKey(op.anchor) === aKey),
     );
-    void mutateDraft({ ...draft, ops: nextOps }, '已恢复思考块');
-    return;
+    return mutateDraft({ ...draft, ops: nextOps }, '已恢复思考块');
   }
 
   if (action.kind === 'revert_call') {
@@ -530,16 +532,49 @@ function handleCardAction(action: ContextEditCardAction): void {
         op.anchor.callId === action.callId
       );
     });
-    void mutateDraft({ ...draft, ops: nextOps }, '已恢复工具调用块');
-    return;
+    return mutateDraft({ ...draft, ops: nextOps }, '已恢复工具调用块');
   }
 
   if (action.kind === 'revert_text') {
     const nextOps = draft.ops.filter(
       (op) => !(op.op === 'replace_text' && anchorKey(op.anchor) === aKey),
     );
-    void mutateDraft({ ...draft, ops: nextOps }, '已恢复文本块');
+    return mutateDraft({ ...draft, ops: nextOps }, '已恢复文本块');
   }
+
+  if (action.kind === 'replace_text') {
+    const nextOps = draft.ops.filter(
+      (op) =>
+        !((op.op === 'replace_text' || op.op === 'placeholder') && anchorKey(op.anchor) === aKey),
+    );
+    if (action.text === preview.originalText) {
+      return mutateDraft({ ...draft, ops: nextOps }, '已恢复原内容');
+    }
+    nextOps.push({ id: makeOpId(), op: 'replace_text', anchor: preview.anchor, text: action.text });
+    return mutateDraft({ ...draft, ops: nextOps }, '已保存内容修改（草稿已保存）');
+  }
+
+  if (action.kind === 'replace_section') {
+    const baseText = preview.status === 'modified' ? preview.effectiveText : preview.originalText;
+    const s = Math.max(0, Math.min(action.start, baseText.length));
+    const e = Math.max(s, Math.min(action.end, baseText.length));
+    const nextText = baseText.slice(0, s) + action.text + baseText.slice(e);
+    let nextOps = draft.ops.filter(
+      (op) => !(op.op === 'replace_text' && anchorKey(op.anchor) === aKey),
+    );
+    if (nextText === preview.originalText) {
+      return mutateDraft({ ...draft, ops: nextOps }, '已恢复原内容');
+    }
+    if (!nextText.trim()) {
+      nextOps = nextOps.filter((op) => op.op === 'insert_after' || anchorKey(op.anchor) !== aKey);
+      nextOps.push({ id: makeOpId(), op: 'delete', anchor: preview.anchor });
+      return mutateDraft({ ...draft, ops: nextOps }, '已清空并删除该指令（草稿已保存）');
+    }
+    nextOps.push({ id: makeOpId(), op: 'replace_text', anchor: preview.anchor, text: nextText });
+    return mutateDraft({ ...draft, ops: nextOps }, '已保存内容修改（草稿已保存）');
+  }
+
+  return Promise.resolve(false);
 }
 
 /**
@@ -551,6 +586,7 @@ export function createContextEditRenderHooks(
 ): ContextEditRenderHooks | undefined {
   checkboxBindings = [];
   messageUnitIndex = new Map();
+  activeInlineEditors = 0;
   if (!editorData) return undefined;
   const { state, preview } = editorData;
   const itemsByIndex = new Map<number, ContextEditPreviewItem>();
@@ -579,6 +615,9 @@ export function createContextEditRenderHooks(
       const binding = { unitIds, checkbox, host };
       checkboxBindings.push(binding);
       syncCheckboxBinding(binding);
+    },
+    setInlineEditing: (editing) => {
+      activeInlineEditors = Math.max(0, activeInlineEditors + (editing ? 1 : -1));
     },
     onAction: handleCardAction,
   };
@@ -720,7 +759,7 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   const selectRow = node('div', undefined, 'editor-select-row');
   selectionSummaryEl = node(
     'span',
-    '勾选下方任意「轮次」或展开勾选里面的「消息 / 子块」，再点击右侧删除',
+    '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑',
     'editor-select-summary',
   );
 

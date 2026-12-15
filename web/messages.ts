@@ -244,7 +244,215 @@ const blockLabels: Record<string, string> = {
   tools: '工具定义',
 };
 
-export function skillsContent(text: string, path?: string): HTMLElement | null {
+interface InlineEditConfig {
+  canRevert?: boolean;
+  onEditingChange: (editing: boolean) => void;
+  onSave: (nextText: string) => Promise<boolean>;
+  onRevert?: () => Promise<boolean>;
+  onSaveSkillSlice?: (start: number, end: number, nextSkillText: string) => Promise<boolean>;
+}
+
+interface SkillInlineEditConfig {
+  onEditingChange: (editing: boolean) => void;
+  onSaveSlice: (start: number, end: number, nextSkillText: string) => Promise<boolean>;
+}
+
+function clearBrowserSelection(): void {
+  try {
+    globalThis.getSelection?.()?.removeAllRanges?.();
+  } catch {
+    // Non-browser test DOMs have no selection API.
+  }
+}
+
+function approxEditorTokens(text: string): number {
+  return text.length ? Math.max(1, Math.round(text.length / 4)) : 0;
+}
+
+function replaceMessageContentText(value: unknown, effectiveText: string): unknown {
+  if (typeof value === 'string') return effectiveText;
+  if (!Array.isArray(value)) return effectiveText;
+  const out: unknown[] = [];
+  let replaced = false;
+  for (const part of value) {
+    if (typeof part === 'string') {
+      if (!replaced) {
+        out.push(effectiveText);
+        replaced = true;
+      }
+      continue;
+    }
+    const obj = object(part);
+    const type = String(obj?.type ?? '');
+    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+      if (!replaced) {
+        out.push({ ...obj, text: effectiveText });
+        replaced = true;
+      }
+      continue;
+    }
+    if (type === 'tool_result') {
+      if (!replaced) {
+        out.push({ ...obj, content: replaceMessageContentText(obj?.content, effectiveText) });
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(part);
+  }
+  if (!replaced) out.unshift({ type: 'text', text: effectiveText });
+  return out;
+}
+
+function buildInlineBlockEditor(options: {
+  initialText: string;
+  canRevert?: boolean | undefined;
+  onSave: (nextText: string) => Promise<boolean>;
+  onRevert?: (() => Promise<boolean>) | undefined;
+  onCancel: () => void;
+}): { element: HTMLElement; isDirty: () => boolean; focus: () => void } {
+  const { initialText, canRevert, onSave, onRevert, onCancel } = options;
+  const wrap = node('div', undefined, 'inline-editor');
+  wrap.addEventListener('dblclick', (event) => event.stopPropagation());
+
+  const textarea = node('textarea', undefined, 'inline-edit-textarea') as HTMLTextAreaElement;
+  textarea.name = 'inline-edit-content';
+  textarea.value = initialText;
+  textarea.spellcheck = false;
+  textarea.setAttribute('aria-label', '编辑块内容');
+  const lineCount = initialText.split('\n').length;
+  textarea.rows = Math.min(22, Math.max(4, lineCount + 1));
+
+  const autoResize = () => {
+    const scrollHeight = textarea.scrollHeight;
+    if (typeof scrollHeight === 'number' && scrollHeight > 0) {
+      textarea.style.height = 'auto';
+      textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight + 4, 112), 520)}px`;
+    }
+  };
+
+  const origTok = approxEditorTokens(initialText);
+  const meta = node('span', undefined, 'inline-edit-meta mono');
+  const updateMeta = () => {
+    const val = textarea.value;
+    const curTok = approxEditorTokens(val);
+    const diff = curTok - origTok;
+    const diffPart =
+      val === initialText
+        ? '未修改'
+        : diff === 0
+          ? '已修改 · tok 不变'
+          : diff > 0
+            ? `≈ +${formatTokens(diff)} tok`
+            : `≈ ${formatTokens(diff)} tok`;
+    meta.textContent = `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart}）`;
+  };
+  updateMeta();
+
+  textarea.addEventListener('input', () => {
+    updateMeta();
+    autoResize();
+  });
+
+  const bar = node('div', undefined, 'inline-edit-bar');
+  const infoGroup = node('div', undefined, 'inline-edit-info');
+  infoGroup.append(meta, node('span', 'Ctrl/⌘+Enter 保存 · Esc 取消', 'inline-edit-hint muted'));
+
+  const actions = node('div', undefined, 'inline-edit-actions');
+  let saving = false;
+
+  const cancelBtn = node('button', '取消', 'inline-edit-cancel') as HTMLButtonElement;
+  cancelBtn.type = 'button';
+  cancelBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (saving) return;
+    onCancel();
+  });
+
+  const saveBtn = node('button', '保存草稿', 'btn-primary inline-edit-save') as HTMLButtonElement;
+  saveBtn.type = 'button';
+
+  const doSave = async () => {
+    if (saving) return;
+    const nextText = textarea.value;
+    if (nextText === initialText) {
+      onCancel();
+      return;
+    }
+    saving = true;
+    saveBtn.disabled = true;
+    cancelBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+    const ok = await onSave(nextText);
+    if (!ok) {
+      saving = false;
+      saveBtn.disabled = false;
+      cancelBtn.disabled = false;
+      saveBtn.textContent = '保存草稿';
+    }
+  };
+
+  saveBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    void doSave();
+  });
+
+  if (canRevert && onRevert) {
+    const revertBtn = node(
+      'button',
+      '恢复原内容',
+      'editor-act-btn inline-edit-revert',
+    ) as HTMLButtonElement;
+    revertBtn.type = 'button';
+    revertBtn.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      if (saving) return;
+      saving = true;
+      revertBtn.disabled = true;
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      const ok = await onRevert();
+      if (!ok) {
+        saving = false;
+        revertBtn.disabled = false;
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+    actions.append(revertBtn);
+  }
+
+  actions.append(cancelBtn, saveBtn);
+  bar.append(infoGroup, actions);
+
+  textarea.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) onCancel();
+    } else if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      void doSave();
+    }
+  });
+
+  wrap.append(textarea, bar);
+  return {
+    element: wrap,
+    isDirty: () => textarea.value !== initialText,
+    focus: () => {
+      autoResize();
+      textarea.focus?.();
+    },
+  };
+}
+
+export function skillsContent(
+  text: string,
+  path?: string,
+  inlineEdit?: SkillInlineEditConfig,
+): HTMLElement | null {
   const entries = Array.from(text.matchAll(/<skill>\s*<name>([^<]*)<\/name>[\s\S]*?<\/skill>/g));
   if (!entries.length) return null;
   const list = node('div', undefined, 'skill-list');
@@ -257,7 +465,7 @@ export function skillsContent(text: string, path?: string): HTMLElement | null {
       (_match, entity: string) =>
         ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[entity] ?? _match,
     );
-    const item = node('details', undefined, 'tool-item');
+    const item = node('details', undefined, inlineEdit ? 'tool-item block-editable' : 'tool-item');
     const summary = node('summary');
     const tokens = unitTokens(path === undefined ? undefined : `${path}.skills[${index}]`);
     summary.append(
@@ -266,54 +474,78 @@ export function skillsContent(text: string, path?: string): HTMLElement | null {
       node('span', blockTokenLabel(tokens), 'block-tokens'),
     );
     const body = node('div', undefined, 'tool-body');
-    body.tabIndex = 0;
-    let raw = false;
+    let editing = false;
+    let currentEditor: { isDirty: () => boolean; focus: () => void } | null = null;
+    const setEditing = (next: boolean) => {
+      if (editing === next) return;
+      editing = next;
+      inlineEdit?.onEditingChange(next);
+      render();
+    };
     const render = () => {
-      item.dataset.view = raw ? 'raw' : 'rendered';
+      item.dataset.view = editing ? 'editing' : 'rendered';
       body.dataset.view = item.dataset.view;
-      body.title = raw
-        ? '原文 · 双击或按 Enter 返回渲染内容'
-        : '渲染内容 · 双击或按 Enter 查看原文';
-      body.setAttribute('aria-label', body.title);
-      if (raw) {
-        body.replaceChildren(node('pre', entry[0]));
+      if (inlineEdit) {
+        const hint = editing ? '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消' : '双击编辑该 Skill';
+        body.title = hint;
+        body.setAttribute('aria-label', hint);
+        summary.title = hint;
+      }
+      if (editing && inlineEdit) {
+        const start = entry.index;
+        const end = entry.index + entry[0].length;
+        const editor = buildInlineBlockEditor({
+          initialText: entry[0],
+          onSave: (nextSkillText) => inlineEdit.onSaveSlice(start, end, nextSkillText),
+          onCancel: () => setEditing(false),
+        });
+        currentEditor = editor;
+        body.replaceChildren(editor.element);
+        editor.focus();
       } else {
+        currentEditor = null;
         const description = /<description>([\s\S]*?)<\/description>/.exec(entry[0])?.[1] ?? '';
         const location = /<location>([\s\S]*?)<\/location>/.exec(entry[0])?.[1] ?? '';
         body.replaceChildren(node('p', description, 'tool-description'), node('p', location));
       }
     };
-    const toggle = () => {
-      raw = !raw;
-      render();
-    };
-    // A collapsed block shows no content, so the dashed "raw" border would claim a state the page
-    // cannot show. Closing the block returns it to the rendered view.
-    item.addEventListener('toggle', () => {
-      if (item.open || !raw) return;
-      raw = false;
-      render();
-    });
-    item.addEventListener('dblclick', (event) => {
-      event.stopPropagation();
-      event.preventDefault();
-      item.open = true;
-      toggle();
-    });
-    body.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && event.target === body) {
-        event.preventDefault();
+    if (inlineEdit) {
+      body.tabIndex = 0;
+      item.addEventListener('toggle', () => {
+        if (!item.open && editing) setEditing(false);
+      });
+      const enterOrToggleEdit = (event: Event) => {
+        if (editing) {
+          event.stopPropagation();
+          if (event.currentTarget === summary && !currentEditor?.isDirty()) {
+            event.preventDefault();
+            setEditing(false);
+          } else {
+            currentEditor?.focus();
+          }
+          return;
+        }
         event.stopPropagation();
-        toggle();
-      }
-    });
+        event.preventDefault();
+        clearBrowserSelection();
+        item.open = true;
+        setEditing(true);
+      };
+      summary.addEventListener('dblclick', enterOrToggleEdit);
+      body.addEventListener('dblclick', enterOrToggleEdit);
+      body.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && event.target === body && !editing) {
+          event.preventDefault();
+          event.stopPropagation();
+          item.open = true;
+          setEditing(true);
+        }
+      });
+    }
     contentViewControls.set(item, {
       key: `skill:${index}:${name}`,
-      read: () => ({ raw }),
-      restore: (view) => {
-        raw = view.open && (view.raw ?? false);
-        render();
-      },
+      read: () => ({}),
+      restore: () => {},
     });
     render();
     item.append(summary, body);
@@ -371,10 +603,15 @@ export function block(
   path?: string,
   shareTitle?: string,
   diffInfo?: BlockDiffInfo,
+  inlineEdit?: InlineEditConfig,
 ): HTMLDetailsElement {
   let shownValue = value;
   let shownRaw = rawValue;
-  const box = node('details', undefined, `content-block block-${kind}`);
+  const box = node(
+    'details',
+    undefined,
+    `content-block block-${kind}${inlineEdit ? ' block-editable' : ''}`,
+  );
   if (path !== undefined) box.dataset.tokenPath = path;
   // Collapsed by default; only the newest answered turn is opened by render().
   box.open = expanded;
@@ -413,11 +650,18 @@ export function block(
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'block-body');
-  body.tabIndex = 0;
+  if (inlineEdit) body.tabIndex = 0;
   const jsonState: JsonWrapState = { wrapped: false };
-  let raw = false;
+  let editing = false;
+  let currentEditor: { isDirty: () => boolean; focus: () => void } | null = null;
   let remoteImageLoaded = false;
   let populated = false;
+  const setEditing = (next: boolean) => {
+    if (editing === next) return;
+    editing = next;
+    inlineEdit?.onEditingChange(next);
+    renderBody();
+  };
   // Compact current-context images arrive as path-addressed stubs; fetch the exact part on first
   // expansion and leave the legacy full-payload rendering untouched.
   let compactImageLoaded = false;
@@ -461,10 +705,28 @@ export function block(
   };
   const renderBody = () => {
     populated = true;
-    body.dataset.view = raw ? 'raw' : 'rendered';
+    body.dataset.view = editing ? 'editing' : 'rendered';
     box.dataset.view = body.dataset.view;
-    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
-    body.setAttribute('aria-label', body.title);
+    if (inlineEdit) {
+      const hint = editing ? '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消' : '双击编辑内容';
+      body.title = hint;
+      body.setAttribute('aria-label', hint);
+      summary.title = hint;
+    }
+    if (editing && inlineEdit) {
+      const editor = buildInlineBlockEditor({
+        initialText: textOfValue(),
+        canRevert: inlineEdit.canRevert,
+        onSave: inlineEdit.onSave,
+        onRevert: inlineEdit.onRevert,
+        onCancel: () => setEditing(false),
+      });
+      currentEditor = editor;
+      body.replaceChildren(editor.element);
+      editor.focus();
+      return;
+    }
+    currentEditor = null;
     const image = kind === 'image' ? object(shownValue) : undefined;
     const loom = object(image?.loom);
     const loomRef = typeof loom?.ref === 'string' ? loom.ref : undefined;
@@ -473,19 +735,17 @@ export function block(
         compactImageState = 'loading';
         void loadCompactImage(loomRef);
       }
-      if (!raw) {
-        if (compactImageState === 'error') {
-          const retry = node('button', '重新加载图片');
-          retry.type = 'button';
-          retry.addEventListener('click', () => {
-            compactImageState = 'idle';
-            compactImageError = '';
-            renderBody();
-          });
-          body.replaceChildren(node('p', `图片按需加载失败：${compactImageError}`, 'note'), retry);
-        } else body.replaceChildren(node('p', '正在加载图片…', 'muted'));
-        return;
-      }
+      if (compactImageState === 'error') {
+        const retry = node('button', '重新加载图片');
+        retry.type = 'button';
+        retry.addEventListener('click', () => {
+          compactImageState = 'idle';
+          compactImageError = '';
+          renderBody();
+        });
+        body.replaceChildren(node('p', `图片按需加载失败：${compactImageError}`, 'note'), retry);
+      } else body.replaceChildren(node('p', '正在加载图片…', 'muted'));
+      return;
     }
     const source = object(image?.source);
     const url =
@@ -498,7 +758,7 @@ export function block(
         : typeof data === 'string' && typeof mime === 'string'
           ? `data:${mime};base64,${data}`
           : '';
-    if (!raw && /^https?:\/\//i.test(src) && !remoteImageLoaded) {
+    if (/^https?:\/\//i.test(src) && !remoteImageLoaded) {
       const load = node('button', '加载外部图片');
       load.setAttribute('type', 'button');
       load.addEventListener('click', () => {
@@ -509,7 +769,7 @@ export function block(
       const wrap = node('div', undefined, 'remote-image-guard');
       wrap.append(load, urlText);
       body.replaceChildren(wrap);
-    } else if (!raw && /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
+    } else if (/^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
       const preview = node('img', undefined, 'image-preview');
       preview.setAttribute('referrerpolicy', 'no-referrer');
       preview.setAttribute('src', src);
@@ -517,16 +777,23 @@ export function block(
       preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));
       body.replaceChildren(preview);
     } else {
-      const textChanges =
-        !raw && typeof shownValue === 'string' ? (diffInfo?.textChanges ?? []) : [];
-      const extraChanges = !raw ? (diffInfo?.extraChanges ?? []) : [];
+      const textChanges = typeof shownValue === 'string' ? (diffInfo?.textChanges ?? []) : [];
+      const extraChanges = diffInfo?.extraChanges ?? [];
+      const skillEditHook =
+        kind === 'skills' && inlineEdit?.onSaveSkillSlice
+          ? {
+              onEditingChange: inlineEdit.onEditingChange,
+              onSaveSlice: inlineEdit.onSaveSkillSlice,
+            }
+          : undefined;
       const main =
         textChanges.length > 0
           ? renderDiffText(textOfValue(), textChanges)
-          : raw || typeof shownValue !== 'string'
+          : typeof shownValue !== 'string'
             ? jsonOrPre(textOfRaw(), false, jsonState)
             : kind === 'skills'
-              ? (skillsContent(textOfValue(), path) ?? renderedContent(textOfValue(), jsonState))
+              ? (skillsContent(textOfValue(), path, skillEditHook) ??
+                renderedContent(textOfValue(), jsonState))
               : renderedContent(textOfValue(), jsonState);
       if (extraChanges.length > 0) body.replaceChildren(renderInlineDiffList(extraChanges), main);
       else body.replaceChildren(main);
@@ -535,49 +802,61 @@ export function block(
   blockPopulate.set(box, () => {
     if (!populated) renderBody();
   });
-  const toggle = () => {
-    raw = !raw;
-    renderBody();
-  };
-  // Closing the block hides the content, so the dashed raw border must not survive it.
   box.addEventListener('toggle', () => {
-    // 第一次展开才建正文；已经建过就保持用户当前的视图。
+    // 第一次展开才建正文；折叠时退出行内编辑，避免悬挂未保存状态阻塞轮询。
     if (box.open) {
       if (!populated) renderBody();
       return;
     }
-    if (!raw) return;
-    raw = false;
-    renderBody();
+    if (editing) setEditing(false);
   });
-  summary.addEventListener('dblclick', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    // 折叠状态下双击标题：展开并切到原文，否则只能看到虚线边框却没有内容。
-    box.open = true;
-    raw = !raw;
-    renderBody();
-  });
-  body.addEventListener('dblclick', toggle);
-  body.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target === body) {
+  if (inlineEdit) {
+    const isInteractiveControl = (target: EventTarget | null) => {
+      const el = target as Element | null;
+      const tag = el?.tagName?.toLowerCase();
+      return tag === 'input' || tag === 'button' || tag === 'textarea';
+    };
+    summary.addEventListener('dblclick', (event) => {
+      if (isInteractiveControl(event.target)) return;
       event.preventDefault();
-      toggle();
-    }
-  });
-  // 折叠时也要能看出当前视图；正文节点等真正展开时再建。
+      event.stopPropagation();
+      clearBrowserSelection();
+      box.open = true;
+      if (!editing) {
+        setEditing(true);
+      } else if (!currentEditor?.isDirty()) {
+        setEditing(false);
+      } else {
+        currentEditor.focus();
+      }
+    });
+    body.addEventListener('dblclick', (event) => {
+      if (editing || isInteractiveControl(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearBrowserSelection();
+      box.open = true;
+      setEditing(true);
+    });
+    body.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && event.target === body && !editing) {
+        event.preventDefault();
+        box.open = true;
+        setEditing(true);
+      }
+    });
+    summary.title = '双击编辑内容';
+    body.title = '双击编辑内容';
+    body.setAttribute('aria-label', body.title);
+  }
   body.dataset.view = 'rendered';
   box.dataset.view = 'rendered';
-  body.title = '渲染内容 · 双击或按 Enter 查看原文';
-  body.setAttribute('aria-label', body.title);
   contentViewControls.set(box, {
     key: `block:${kind}:${path ?? description}`,
-    read: () => ({ raw, wrapped: jsonState.wrapped }),
+    read: () => ({ wrapped: jsonState.wrapped }),
     restore: (view) => {
-      const nextRaw = view.open && (view.raw ?? false);
       const wrapped = view.wrapped ?? false;
-      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
-      raw = nextRaw;
+      const changed = jsonState.wrapped !== wrapped;
       jsonState.wrapped = wrapped;
       if (view.open && (!populated || changed)) renderBody();
       else if (!view.open) populated = false;
@@ -632,9 +911,7 @@ export function toolEntry(
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-body');
-  body.tabIndex = 0;
   const jsonState: JsonWrapState = { wrapped: false };
-  let raw = false;
   let populated = false;
   const descPathA = `tools[${index}].function.description`;
   const descPathB = `tools[${index}].description`;
@@ -644,14 +921,8 @@ export function toolEntry(
   const otherEdits = (edits ?? []).filter((c) => !descChanges.includes(c));
   const renderBody = () => {
     populated = true;
-    body.dataset.view = raw ? 'raw' : 'rendered';
-    item.dataset.view = body.dataset.view;
-    body.title = raw ? '原文 · 双击或按 Enter 返回渲染内容' : '渲染内容 · 双击或按 Enter 查看原文';
-    body.setAttribute('aria-label', body.title);
-    if (raw) {
-      body.replaceChildren(jsonOrPre(textOf(tool), false, jsonState));
-      return;
-    }
+    body.dataset.view = 'rendered';
+    item.dataset.view = 'rendered';
     const parts: HTMLElement[] = [];
     if (otherEdits.length > 0) parts.push(renderInlineDiffList(otherEdits));
     if (descChanges.length > 0 && description) {
@@ -667,45 +938,20 @@ export function toolEntry(
   blockPopulate.set(item, () => {
     if (!populated) renderBody();
   });
-  const toggle = () => {
-    raw = !raw;
-    renderBody();
-  };
-  // Closing the block hides the content, so the dashed raw border must not survive it.
   item.addEventListener('toggle', () => {
-    if (item.open) {
+    if (item.open && !populated) {
       // 工具定义可能很大（几十个参数）：第一次展开才序列化。
-      if (!populated) renderBody();
-      return;
-    }
-    if (!raw) return;
-    raw = false;
-    renderBody();
-  });
-  summary.addEventListener('dblclick', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    item.open = true;
-    raw = !raw;
-    renderBody();
-  });
-  body.addEventListener('dblclick', toggle);
-  body.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target === body) {
-      event.preventDefault();
-      toggle();
+      renderBody();
     }
   });
   body.dataset.view = 'rendered';
   item.dataset.view = 'rendered';
   contentViewControls.set(item, {
     key: `tool:${index}:${name}`,
-    read: () => ({ raw, wrapped: jsonState.wrapped }),
+    read: () => ({ wrapped: jsonState.wrapped }),
     restore: (view) => {
-      const nextRaw = view.open && (view.raw ?? false);
       const wrapped = view.wrapped ?? false;
-      const changed = raw !== nextRaw || jsonState.wrapped !== wrapped;
-      raw = nextRaw;
+      const changed = jsonState.wrapped !== wrapped;
       jsonState.wrapped = wrapped;
       if (view.open && (!populated || changed)) renderBody();
       else if (!view.open) populated = false;
@@ -829,6 +1075,9 @@ function makeSelectCheckbox(
   cb.addEventListener('click', (event) => {
     event.stopPropagation();
   });
+  cb.addEventListener('dblclick', (event) => {
+    event.stopPropagation();
+  });
   cb.addEventListener('change', (event) => {
     event.stopPropagation();
     edit.toggleUnits(units, cb.checked);
@@ -848,6 +1097,9 @@ function makeUndoButton(label: string, onClick: () => void): HTMLButtonElement {
     event.stopPropagation();
     event.preventDefault();
     onClick();
+  });
+  btn.addEventListener('dblclick', (event) => {
+    event.stopPropagation();
   });
   return btn;
 }
@@ -908,8 +1160,11 @@ function editStatusTag(item: ContextEditPreviewItem): { text: string; cls: strin
         text: item.source === 'preset' ? '预设 · 已清空输出' : '已清空输出',
         cls: 'is-warn',
       };
-    case 'modified':
-      return { text: '已部分删改', cls: 'is-accent' };
+    case 'modified': {
+      const hasSubDeletes =
+        item.textCleared || item.reasoningStripped || (item.deletedCallIds?.length ?? 0) > 0;
+      return { text: hasSubDeletes ? '已部分删改' : '已编辑', cls: 'is-accent' };
+    }
     case 'reasoning-stripped':
       return { text: '已删思考块', cls: 'is-warn' };
     default:
@@ -987,11 +1242,51 @@ function applyMessageEditUI(
 
   if (preview.status === 'placeholder') {
     addClass(item, 'message-edit-placeholder');
-    const eff = node('div', undefined, 'message-edit-effective');
-    eff.append(
-      node('div', '发送时将替换为占位文本：', 'message-edit-effective-label'),
-      node('pre', preview.effectiveText, 'message-edit-effective-text'),
+    const eff = node(
+      'div',
+      undefined,
+      edit.active ? 'message-edit-effective block-editable' : 'message-edit-effective',
     );
+    const renderPlaceholderView = () => {
+      eff.dataset.view = 'rendered';
+      eff.title = edit.active ? '双击编辑占位文本' : '';
+      eff.replaceChildren(
+        node(
+          'div',
+          edit.active ? '发送时将替换为占位文本（双击可编辑）：' : '发送时将替换为占位文本：',
+          'message-edit-effective-label',
+        ),
+        node('pre', preview.effectiveText, 'message-edit-effective-text'),
+      );
+    };
+    renderPlaceholderView();
+    if (edit.active) {
+      let phEditing = false;
+      eff.addEventListener('dblclick', (event) => {
+        if (phEditing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        clearBrowserSelection();
+        phEditing = true;
+        edit.setInlineEditing(true);
+        eff.dataset.view = 'editing';
+        const editor = buildInlineBlockEditor({
+          initialText: preview.effectiveText,
+          canRevert: true,
+          onSave: (nextText) =>
+            edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
+          onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+          onCancel: () => {
+            if (!phEditing) return;
+            phEditing = false;
+            edit.setInlineEditing(false);
+            renderPlaceholderView();
+          },
+        });
+        eff.replaceChildren(editor.element);
+        editor.focus();
+      });
+    }
     item.append(eff, wrapOriginal('查看修改前原内容'));
     return;
   }
@@ -1046,10 +1341,10 @@ function applyMessageEditUI(
       continue;
     }
 
-    if (bKind === 'text' && preview.textCleared) {
+    if ((bKind === 'text' || bKind === 'result') && preview.textCleared) {
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
-      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      sum.append(node('span', '已清空', 'editor-status-badge is-danger'));
       if (edit.active) {
         sum.append(
           makeUndoButton('撤销', () => edit.onAction({ kind: 'revert_text', messageIndex: index })),
@@ -1057,6 +1352,15 @@ function applyMessageEditUI(
       }
       item.append(child);
       continue;
+    }
+
+    if (
+      preview.status === 'modified' &&
+      !preview.textCleared &&
+      (bKind === 'text' || bKind === 'result')
+    ) {
+      addClass(child, 'block-edit-modified');
+      sum.append(node('span', '已编辑', 'editor-status-badge is-accent'));
     }
 
     if (edit.active) {
@@ -1362,6 +1666,13 @@ export function renderMessage(
       ),
     );
   }
+  const editItem = !isReply ? edit?.itemsByIndex.get(index) : undefined;
+  const canEditBlocks =
+    Boolean(edit?.active) &&
+    Boolean(editItem) &&
+    editItem?.status !== 'deleted' &&
+    editItem?.status !== 'paired-deleted' &&
+    !editItem?.textCleared;
   const add = (
     kind: string,
     value: unknown,
@@ -1370,6 +1681,55 @@ export function renderMessage(
     path?: string,
     sectionRange?: { start: number; end: number },
   ) => {
+    let inlineEdit: InlineEditConfig | undefined;
+    if (canEditBlocks && edit && editItem && typeof value === 'string') {
+      if (['system', 'memory', 'skills', 'mcp', 'plugin'].includes(kind)) {
+        if (sectionRange) {
+          const { start, end } = sectionRange;
+          inlineEdit = {
+            canRevert: editItem.status === 'modified',
+            onEditingChange: edit.setInlineEditing,
+            onSave: (nextText) =>
+              edit.onAction({
+                kind: 'replace_section',
+                messageIndex: index,
+                start,
+                end,
+                text: nextText,
+              }),
+            onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+            ...(kind === 'skills'
+              ? {
+                  onSaveSkillSlice: (sliceStart: number, sliceEnd: number, nextSkill: string) =>
+                    edit.onAction({
+                      kind: 'replace_section',
+                      messageIndex: index,
+                      start: start + sliceStart,
+                      end: start + sliceEnd,
+                      text: nextSkill,
+                    }),
+                }
+              : {}),
+          };
+        } else {
+          inlineEdit = {
+            canRevert: editItem.status === 'modified',
+            onEditingChange: edit.setInlineEditing,
+            onSave: (nextText) =>
+              edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
+            onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+          };
+        }
+      } else if (kind === 'text' || kind === 'result') {
+        inlineEdit = {
+          canRevert: editItem.status === 'modified',
+          onEditingChange: edit.setInlineEditing,
+          onSave: (nextText) =>
+            edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
+          onRevert: () => edit.onAction({ kind: 'revert_text', messageIndex: index }),
+        };
+      }
+    }
     const built = block(
       kind,
       value,
@@ -1380,6 +1740,7 @@ export function renderMessage(
       path,
       undefined,
       !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
+      inlineEdit,
     );
     built.dataset.blockKind = kind;
     if (kind === 'call') {
@@ -1529,16 +1890,15 @@ export function renderMessage(
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
-      const editItem = !isReply ? edit?.itemsByIndex.get(index) : undefined;
       const effectiveContent =
-        editItem?.status === 'modified' &&
-        (role === 'system' || role === 'developer') &&
-        typeof value === 'string'
-          ? editItem.effectiveText
+        editItem?.status === 'modified' && !editItem.textCleared
+          ? replaceMessageContentText(value, editItem.effectiveText)
           : value;
       if (effectiveContent !== null) content(effectiveContent, undefined, `${base}.content`);
     } else if (key === 'output') {
-      add('result', value, association, value, `${base}.${key}`);
+      const effectiveOutput =
+        editItem?.status === 'modified' && !editItem.textCleared ? editItem.effectiveText : value;
+      add('result', effectiveOutput, association, effectiveOutput, `${base}.${key}`);
     } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
       addReasoning(value, key, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {

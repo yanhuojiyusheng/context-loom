@@ -520,3 +520,75 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Anthropic replace_text preserves images in tool_result and drops empty text alongside tool_use', () => {
+  const payload = {
+    model: 'claude-sonnet-4-5',
+    system: 'rules',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'inspect screen' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Let me capture it' },
+          { type: 'tool_use', id: 'tu_1', name: 'screenshot', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: [
+              { type: 'text', text: 'verbose metadata log' },
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const assistantHash = previewContextEdit(
+    [
+      { role: 'system', content: 'rules' },
+      { role: 'user', content: 'inspect screen' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Let me capture it' },
+          { type: 'tool_use', id: 'tu_1', name: 'screenshot', input: {} },
+        ],
+      },
+    ],
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  ).items[2]?.anchor;
+  assert(assistantHash);
+
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'op-clear-text', op: 'replace_text', anchor: assistantHash, text: '' },
+      {
+        id: 'op-edit-tr',
+        op: 'replace_text',
+        anchor: { kind: 'tool_result', callId: 'tu_1' },
+        text: 'short caption',
+      },
+    ],
+  };
+
+  const res = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(res.changed, true);
+  const msgs = res.payload.messages as Record<string, unknown>[];
+  const assistantBlocks = msgs[1]?.content as Record<string, unknown>[];
+  assert.equal(assistantBlocks.length, 1);
+  assert.equal(assistantBlocks[0]?.type, 'tool_use');
+  const toolResultBlock = (msgs[2]?.content as Record<string, unknown>[] | undefined)?.[0];
+  const toolResultParts = toolResultBlock?.content as Record<string, unknown>[];
+  assert.equal(toolResultParts.length, 2);
+  assert.deepEqual(toolResultParts[0], { type: 'text', text: 'short caption' });
+  assert.equal(toolResultParts[1]?.type, 'image');
+});

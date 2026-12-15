@@ -710,7 +710,7 @@ test('request body size follows cache rate in both views and distinguishes recon
   }
 });
 
-test('blocks render Markdown and independently toggle exact raw text on double click', async () => {
+test('blocks render Markdown and ignore double click in normal mode', async () => {
   const { element, pending } = await page();
   const source =
     '# Title\n**bold** and `code`\n```ts\nconst x = 1;\n```\n<script>unsafe()</script>';
@@ -739,22 +739,12 @@ test('blocks render Markdown and independently toggle exact raw text on double c
     descendants(body).some((item) => item.tagName === 'script'),
     false,
   );
-  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(body.dataset.view, 'raw');
-  assert.equal(boxes[0]?.dataset.view, 'raw');
-  assert.equal(body.text(), source);
-  assert.equal(bodies[1]?.dataset.view, 'rendered');
-  assert.equal(boxes[1]?.dataset.view, 'rendered');
-  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
+  assert.equal(body.listeners.get('dblclick')?.length ?? 0, 0);
+  assert.equal(boxes[0]?.children[0]?.listeners.get('dblclick')?.length ?? 0, 0);
   assert.equal(body.dataset.view, 'rendered');
   assert.equal(boxes[0]?.dataset.view, 'rendered');
   assert.doesNotMatch(element('content').text(), /当前为上下文的原文/);
   assert.doesNotMatch(element('content').text(), /消息原文/);
-  assert.equal(
-    descendants(element('content')).some((item) => item.className === 'view-flag'),
-    false,
-    'raw view is marked by the dashed border only, without a label',
-  );
 });
 
 function descendants(element: Element): Element[] {
@@ -791,7 +781,7 @@ function leafBlocks(element: Element): Element[] {
   );
 }
 
-test('JSON content blocks are highlighted and pretty-printed while raw keeps original text', async () => {
+test('JSON content blocks are highlighted and pretty-printed in rendered view', async () => {
   const { element, pending } = await page();
   const raw = '{"alpha":1,"nested":{"ok":true,"none":null},"items":["x",2]}';
   pending.resolve(
@@ -822,9 +812,8 @@ test('JSON content blocks are highlighted and pretty-printed while raw keeps ori
       descendants(view).some((item) => item.className === className),
       className,
     );
-  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(body.dataset.view, 'raw');
-  assert.equal(body.text(), raw);
+  assert.equal(body.dataset.view, 'rendered');
+  assert.equal(body.listeners.get('dblclick')?.length ?? 0, 0);
 });
 
 test('JSON blocks toggle automatic wrapping without leaving the rendered view', async () => {
@@ -856,24 +845,16 @@ test('JSON blocks toggle automatic wrapping without leaving the rendered view', 
   assert.equal(button.title, '取消自动换行');
   assert.equal(view.dataset.wrap, 'true');
   assert.equal(body.dataset.view, 'rendered');
-  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(body.dataset.view, 'raw');
-  const rawButton = descendants(body).find((item) => item.className === 'json-wrap');
-  assert(rawButton);
-  assert.equal(rawButton.attributes['aria-pressed'], 'true');
-  await rawButton.click();
-  assert.equal(body.dataset.view, 'raw');
-  assert.equal(
-    descendants(body).find((item) => item.className === 'json-view')?.dataset.wrap,
-    'false',
-  );
+  await button.click();
+  assert.equal(button.attributes['aria-pressed'], 'false');
+  assert.equal(view.dataset.wrap, 'false');
   assert.equal(
     descendants(bodies[1] as Element).some((item) => item.className === 'json-wrap'),
     false,
   );
 });
 
-test('image blocks preview image data and URLs and toggle their original content', async () => {
+test('image blocks preview image data and URLs with remote load guard', async () => {
   const { element, pending } = await page();
   const parts = [
     { type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } },
@@ -906,15 +887,12 @@ test('image blocks preview image data and URLs and toggle their original content
     assert(image);
     assert.equal(image.attributes.src, url);
     assert.equal(image.attributes.referrerpolicy, 'no-referrer');
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-    assert.equal(body.text(), JSON.stringify(parts[index], null, 2));
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-    assert.ok(descendants(body).some((item) => item.tagName === 'img'));
+    assert.equal(body.listeners.get('dblclick')?.length ?? 0, 0);
   }
   assert.equal(bodies[3]?.text(), JSON.stringify(parts[3], null, 2));
 });
 
-test('raw view shows text content without its part envelope and preserves image JSON', async () => {
+test('rendered view shows text content without its part envelope and guards remote images', async () => {
   const { element, pending } = await page();
   const parts = [
     { type: 'text', text: '你好（括号）' },
@@ -929,20 +907,14 @@ test('raw view shows text content without its part envelope and preserves image 
   await settle();
   const bodies = descendants(element('content')).filter((item) => item.className === 'block-body');
   assert.equal(bodies.length, 2);
-  for (const [index, body] of bodies.entries()) {
-    for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
-    assert.equal(body?.dataset.view, 'raw');
-    assert.equal(
-      body?.text(),
-      index === 0 ? '你好（括号）' : JSON.stringify(parts[index], null, 2),
-    );
-  }
   for (const body of bodies) {
-    for (const toggle of body?.listeners.get('dblclick') ?? []) toggle();
+    assert.equal(body?.dataset.view, 'rendered');
+    assert.equal(body?.listeners.get('dblclick')?.length ?? 0, 0);
   }
   const text = element('content').text();
   assert.match(text, /你好（括号）/);
   assert.doesNotMatch(text, /"type": "text"/);
+  assert.match(bodies[1]?.text() ?? '', /加载外部图片/);
 });
 
 test('conversation blocks show the actual forwarded request while raw mode preserves both versions', async () => {
@@ -966,8 +938,8 @@ test('conversation blocks show the actual forwarded request while raw mode prese
   assert.match(element('meta').text(), /forwarded-model/);
   const body = descendants(element('content')).find((item) => item.className === 'block-body');
   assert(body);
-  for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(body.text(), forwarded.messages[0]?.content);
+  assert.match(body.text(), /forwarded text/);
+  assert.match(body.text(), /unchanged/);
   await element('raw').click();
   assert.match(element('content').text(), /收到的原始请求/);
   assert.match(element('content').text(), /实际转发的请求/);
@@ -1059,10 +1031,11 @@ test('structured instruction parts show original text without their JSON envelop
   assert.equal(blocks.length, 3);
   assert.match(blocks[0]?.text() ?? '', /7 token/);
   for (const [index, part] of [system, developer, user].entries()) {
+    openBlock(blocks[index]);
     const body = blocks[index]?.children[1];
     assert(body);
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-    assert.equal(body.text(), part.text);
+    assert.doesNotMatch(body.text(), /"type": "text"/);
+    assert.ok(body.text().includes(part.text.split('\n')[0] ?? part.text));
   }
   await element('raw').click();
   for (const section of element('content').children.filter((item) => item.tagName === 'details'))
@@ -1102,10 +1075,9 @@ test('empty text placeholders do not create blocks, but whitespace and JSON text
   const blocks = leafBlocks(element('content'));
   assert.equal(blocks.length, 3);
   assert.match(blocks[0]?.text() ?? '', /空白字符/);
-  for (const [index, expected] of ['  ', '{"a":1}'].entries()) {
+  for (const [index, expected] of ['  ', '{\n  "a": 1\n}'].entries()) {
     const body = blocks[index]?.children[1];
     assert(body);
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
     assert.equal(body.text(), expected);
   }
   assert.match(blocks[2]?.text() ?? '', /工具调用.*read/s);
@@ -1142,23 +1114,19 @@ test('structured thinking in a captured request renders text and preserves the o
   const blocks = leafBlocks(element('content'));
   assert.equal(blocks.length, 3);
   for (const block of blocks) openBlock(block);
-  for (const [index, original] of [thinking, reasoning].entries()) {
+  for (const [index] of [thinking, reasoning].entries()) {
     const body = blocks[index]?.children[1];
     assert(body);
     assert.equal(body.dataset.view, 'rendered');
     assert.ok(descendants(body).some((item) => item.tagName === 'strong'));
     assert.equal(body.text(), index === 0 ? 'think first' : 'think next');
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-    assert.equal(body.text(), JSON.stringify(original, null, 2));
-    for (const toggle of body.listeners.get('dblclick') ?? []) toggle();
-    assert.equal(body.text(), index === 0 ? 'think first' : 'think next');
+    assert.equal(body.listeners.get('dblclick')?.length ?? 0, 0);
   }
   assert.match(blocks[0]?.children[0]?.text() ?? '', /21 token/);
   const hidden = blocks[2]?.children[1];
   assert.equal(hidden?.text(), '未提供可读思考文本。');
   assert(hidden);
-  for (const toggle of hidden.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(hidden.text(), JSON.stringify(redacted, null, 2));
+  assert.equal(hidden.listeners.get('dblclick')?.length ?? 0, 0);
 });
 
 test('context displays typed blocks in page order: tools, instructions, then messages', async () => {
@@ -1317,7 +1285,7 @@ test('request fields that never become context are chips and tools still precede
   assert.equal(header >= 0 && usage > header && context > usage, true, 'chips sit above usage');
 });
 
-test('tool definitions render one entry per tool in request order with a raw toggle', async () => {
+test('tool definitions render one entry per tool in request order without normal-mode dblclick', async () => {
   const { element, pending } = await page();
   const read = {
     type: 'function',
@@ -1356,14 +1324,9 @@ test('tool definitions render one entry per tool in request order with a raw tog
   assert.equal(bodies[0]?.text(), '');
   openBlock(items[0]);
   assert.match(bodies[0]?.text() ?? '', /Read a file.*"path": "string"/s);
-  for (const listener of bodies[0]?.listeners.get('dblclick') ?? []) listener();
-  assert.equal(bodies[0]?.dataset.view, 'raw');
-  assert.equal(bodies[0]?.text(), JSON.stringify(read, null, 2));
-  assert.equal(
-    descendants(box).some((item) => item.className === 'view-flag'),
-    false,
-    'tool entries switch to raw without an extra label',
-  );
+  assert.equal(bodies[0]?.dataset.view, 'rendered');
+  assert.equal(bodies[0]?.listeners.get('dblclick')?.length ?? 0, 0);
+  assert.equal(items[0]?.children[0]?.listeners.get('dblclick')?.length ?? 0, 0);
 });
 
 test('skills list shows named entries in order and retains the exact raw section', async () => {
@@ -1417,38 +1380,19 @@ test('skills list shows named entries in order and retains the exact raw section
   assert.ok(entries[0]?.text().includes('first'));
   const first = entries[0];
   assert(first);
-  let stopped = false;
-  const event = {
-    stopPropagation: () => {
-      stopped = true;
-    },
-    preventDefault: () => {},
-  };
-  for (const listener of first.listeners.get('dblclick') ?? [])
-    (listener as unknown as (e: { stopPropagation(): void; preventDefault(): void }) => void)(
-      event,
-    );
-  assert.ok(stopped);
-  assert.equal(first.dataset.view, 'raw');
-  assert.equal(first.open, true);
-  assert.equal(
-    first.children[1]?.children[0]?.textContent,
-    '<skill><name>alpha &amp; beta</name><description>first</description><location>/a</location></skill>',
-  );
+  assert.equal(first.dataset.view, 'rendered');
+  assert.equal(first.listeners.get('dblclick')?.length ?? 0, 0);
+  assert.equal(first.children[0]?.listeners.get('dblclick')?.length ?? 0, 0);
+  assert.equal(first.children[1]?.listeners.get('dblclick')?.length ?? 0, 0);
   assert.equal(box.dataset.view, 'rendered');
   assert.equal(entries[1]?.dataset.view, 'rendered');
-  for (const listener of first.listeners.get('dblclick') ?? [])
-    (listener as unknown as (e: { stopPropagation(): void; preventDefault(): void }) => void)(
-      event,
-    );
-  assert.equal(first.dataset.view, 'rendered');
   const body = findClass(box, 'block-body');
   assert(body);
-  for (const listener of body.listeners.get('dblclick') ?? []) listener();
-  assert.equal(body.children[0]?.textContent, skills);
+  assert.equal(body.listeners.get('dblclick')?.length ?? 0, 0);
+  assert.match(first.children[1]?.text() ?? '', /first.*\/a/s);
 });
 
-test('collapsed content and tool headings toggle raw independently', async () => {
+test('collapsed content and tool headings ignore double click in normal mode', async () => {
   const { element, pending } = await page();
   const value = record('B');
   pending.resolve(
@@ -1465,23 +1409,11 @@ test('collapsed content and tool headings toggle raw independently', async () =>
   const system = findClass(element('content'), 'block-system');
   const tool = findClass(element('content'), 'tool-item');
   assert(system && tool);
-  const event = { preventDefault() {}, stopPropagation() {} };
   for (const item of [system, tool]) {
     assert.equal(item.open, false);
-    const summary = item.children[0];
-    assert(summary);
-    const listener = summary.listeners.get('dblclick')?.[0] as unknown as (e: typeof event) => void;
-    assert(listener);
-    listener(event);
-    assert.equal(item.dataset.view, 'raw');
-    assert.equal(item.open, true);
-    item.open = false;
-    for (const callback of item.listeners.get('toggle') ?? []) callback();
     assert.equal(item.dataset.view, 'rendered');
-    listener(event);
-    assert.equal(item.dataset.view, 'raw');
-    listener(event);
-    assert.equal(item.dataset.view, 'rendered');
+    assert.equal(item.children[0]?.listeners.get('dblclick')?.length ?? 0, 0);
+    assert.equal(item.children[1]?.listeners.get('dblclick')?.length ?? 0, 0);
   }
 });
 
@@ -1507,16 +1439,15 @@ test('system sections distinguish Skills, MCP and plugin messages and skip white
       'content-block block-system',
     ],
   );
-  for (const item of blocks)
-    for (const toggle of item.children[1]?.listeners.get('dblclick') ?? []) toggle();
+  for (const item of blocks) openBlock(item);
   assert.deepEqual(
     blocks.map((item) => item.children[1]?.text()),
     [
-      'core rules\n',
+      'core rules',
       '<skills>skill list</skills>',
       '<mcp_servers>server tools</mcp_servers>',
       '<plugin_reference name="demo">plugin rules</plugin_reference>',
-      '\nMCP and plugins mentioned in ordinary prose',
+      'MCP and plugins mentioned in ordinary prose',
     ],
   );
   assert.ok(blocks[0]?.text().includes('系统提示词'));
@@ -1559,13 +1490,16 @@ test('pi markers split instructions in place without classifying ordinary chat o
       'content-block block-system',
     ],
   );
-  for (const item of blocks(articles[0]))
-    for (const toggle of item.children[1]?.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(
-    blocks(articles[0])
-      .map((item) => item.children[1]?.text())
-      .join(''),
-    prompt,
+  for (const item of blocks(articles[0])) openBlock(item);
+  assert.deepEqual(
+    blocks(articles[0]).map((item) => item.children[1]?.text()),
+    [
+      'prefix',
+      '<skills><available_skills>skill-list</available_skills></skills>',
+      'middle',
+      '<project_context><project_instructions path="/a/AGENTS.md">rules</project_instructions></project_context>',
+      'suffix',
+    ],
   );
   assert.equal(blocks(articles[1]).length, 1);
   assert.equal(blocks(articles[1])[0]?.className, 'content-block block-text');

@@ -570,15 +570,17 @@ function replaceTextInContent(content: unknown, newText: string, textPartType = 
     const part = object(item);
     const type = String(part.type ?? '');
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
-      if (!replaced) {
+      if (!replaced && newText.length > 0) {
         preserved.push({ ...part, text: newText });
-        replaced = true;
       }
+      replaced = true;
       continue;
     }
     preserved.push(item);
   }
-  if (!replaced) preserved.unshift({ type: textPartType, text: newText });
+  if (!replaced && (newText.length > 0 || preserved.length === 0)) {
+    preserved.unshift({ type: textPartType, text: newText });
+  }
   return preserved;
 }
 
@@ -1397,7 +1399,7 @@ function rewriteAnthropic(
               blockHandled = true;
               markChange(i + indexOffset);
             } else if (op.op === 'replace_text') {
-              entry.content = op.text;
+              entry.content = replaceTextInContent(entry.content, op.text, 'text');
               modifiedCount++;
               blocksChanged = true;
               blockHandled = true;
