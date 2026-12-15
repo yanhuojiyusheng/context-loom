@@ -99,11 +99,18 @@ function tokenMapValue(request: Record<string, unknown>, path: string): unknown 
         /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
       let offset = 0;
       for (const match of value.matchAll(markers)) {
-        if (match.index > offset) sections.push(value.slice(offset, match.index));
+        if (match.index > offset) {
+          const between = value.slice(offset, match.index);
+          if (between.trim().length > 0) sections.push(between);
+        }
         sections.push(match[0]);
         offset = match.index + match[0].length;
       }
-      if (offset < value.length || !value.length) sections.push(value.slice(offset));
+      if (offset < value.length) {
+        const tail = value.slice(offset);
+        if (tail.trim().length > 0) sections.push(tail);
+      }
+      if (sections.length === 0) sections.push(value);
       value = sections[Number(keys[++i])];
     } else if (Array.isArray(value)) value = value[Number(key)];
     else value = object(value)?.[key];

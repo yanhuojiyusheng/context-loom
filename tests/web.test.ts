@@ -1485,10 +1485,10 @@ test('collapsed content and tool headings toggle raw independently', async () =>
   }
 });
 
-test('system sections distinguish Skills, MCP and plugin messages without losing order or text', async () => {
+test('system sections distinguish Skills, MCP and plugin messages and skip whitespace-only gaps', async () => {
   const { element, pending } = await page();
   const prompt =
-    'core rules\n<skills>skill list</skills>\n<mcp_servers>server tools</mcp_servers>\n<plugin_reference name="demo">plugin rules</plugin_reference>\nMCP and plugins mentioned in ordinary prose';
+    'core rules\n<skills>skill list</skills>\n\n<mcp_servers>server tools</mcp_servers>\n<plugin_reference name="demo">plugin rules</plugin_reference>\nMCP and plugins mentioned in ordinary prose';
   pending.resolve(
     Response.json({ ...record('B'), request: { messages: [{ role: 'system', content: prompt }] } }),
   );
@@ -1502,19 +1502,26 @@ test('system sections distinguish Skills, MCP and plugin messages without losing
     [
       'content-block block-system',
       'content-block block-skills',
-      'content-block block-system',
       'content-block block-mcp',
-      'content-block block-system',
       'content-block block-plugin',
       'content-block block-system',
     ],
   );
   for (const item of blocks)
     for (const toggle of item.children[1]?.listeners.get('dblclick') ?? []) toggle();
-  assert.equal(blocks.map((item) => item.children[1]?.text()).join(''), prompt);
+  assert.deepEqual(
+    blocks.map((item) => item.children[1]?.text()),
+    [
+      'core rules\n',
+      '<skills>skill list</skills>',
+      '<mcp_servers>server tools</mcp_servers>',
+      '<plugin_reference name="demo">plugin rules</plugin_reference>',
+      '\nMCP and plugins mentioned in ordinary prose',
+    ],
+  );
   assert.ok(blocks[0]?.text().includes('系统提示词'));
-  assert.ok(blocks[3]?.text().includes('MCP'));
-  assert.ok(blocks[5]?.text().includes('插件消息'));
+  assert.ok(blocks[2]?.text().includes('MCP'));
+  assert.ok(blocks[3]?.text().includes('插件消息'));
 });
 
 test('pi markers split instructions in place without classifying ordinary chat or losing text', async () => {

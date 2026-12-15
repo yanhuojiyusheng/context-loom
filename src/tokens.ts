@@ -49,16 +49,23 @@ export function countTokens(text: string): number {
   return text ? encode(text).length : 0;
 }
 
-// 系统提示词里显式标记切出的段落，顺序与网页上的分块一致。
+// 系统提示词里显式标记切出的段落，顺序与网页上的分块一致；仅含空白的标记间分隔不单独拆块。
 export function sectionSpans(value: string): string[] {
   const spans: string[] = [];
   let offset = 0;
   for (const match of value.matchAll(MARKER)) {
-    if (match.index > offset) spans.push(value.slice(offset, match.index));
+    if (match.index > offset) {
+      const between = value.slice(offset, match.index);
+      if (between.trim().length > 0) spans.push(between);
+    }
     spans.push(match[0]);
     offset = match.index + match[0].length;
   }
-  if (offset < value.length || !value.length) spans.push(value.slice(offset));
+  if (offset < value.length) {
+    const tail = value.slice(offset);
+    if (tail.trim().length > 0) spans.push(tail);
+  }
+  if (spans.length === 0) spans.push(value);
   return spans;
 }
 

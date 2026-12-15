@@ -1440,14 +1440,20 @@ export function renderMessage(
           /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
         let offset = 0;
         let section = 0;
+        let addedCount = 0;
         const sectionPath = () =>
           path === undefined ? undefined : `${path}.sections[${section++}]`;
         for (const match of value.matchAll(markers)) {
-          if (match.index > offset)
-            add('system', value.slice(offset, match.index), '', undefined, sectionPath(), {
-              start: offset,
-              end: match.index,
-            });
+          if (match.index > offset) {
+            const between = value.slice(offset, match.index);
+            if (between.trim().length > 0) {
+              add('system', between, '', undefined, sectionPath(), {
+                start: offset,
+                end: match.index,
+              });
+              addedCount++;
+            }
+          }
           const tag = match[1] ?? '';
           const kind = ['skills', 'available_skills'].includes(tag)
             ? 'skills'
@@ -1460,11 +1466,22 @@ export function renderMessage(
             start: match.index,
             end: match.index + match[0].length,
           });
+          addedCount++;
           offset = match.index + match[0].length;
         }
-        if (offset < value.length || !value.length)
-          add('system', value.slice(offset), '', undefined, sectionPath(), {
-            start: offset,
+        if (offset < value.length) {
+          const tail = value.slice(offset);
+          if (tail.trim().length > 0) {
+            add('system', tail, '', undefined, sectionPath(), {
+              start: offset,
+              end: value.length,
+            });
+            addedCount++;
+          }
+        }
+        if (addedCount === 0)
+          add('system', value, '', undefined, sectionPath(), {
+            start: 0,
             end: value.length,
           });
       } else add(result ? 'result' : 'text', value, association, undefined, path);

@@ -137,7 +137,12 @@ test('instruction sections split on the same delimiters the page uses', () => {
   // A marker at the very start leaves no empty leading span, and empty text stays one span so the
   // page can still render (and edit) something.
   assert.deepEqual(sectionSpans('<mcp>m</mcp>tail'), ['<mcp>m</mcp>', 'tail']);
+  assert.deepEqual(sectionSpans('<project_context>p</project_context>\n\n<skills>s</skills>\n'), [
+    '<project_context>p</project_context>',
+    '<skills>s</skills>',
+  ]);
   assert.deepEqual(sectionSpans(''), ['']);
+  assert.deepEqual(sectionSpans('  \n'), ['  \n']);
 });
 
 test('blocks are keyed by the JSON path the page renders', () => {
