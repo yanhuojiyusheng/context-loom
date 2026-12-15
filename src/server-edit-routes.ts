@@ -74,7 +74,7 @@ export type EditRoutesDeps = {
   readCurrentRequest: (
     sessionId: string,
     signal?: AbortSignal,
-  ) => Promise<{ messages: Record<string, unknown>[] } | undefined>;
+  ) => Promise<{ messages: Record<string, unknown>[]; modelCandidates?: string[] } | undefined>;
 };
 
 const EDIT_BODY_LIMIT = 4 * 1024 * 1024;
@@ -102,14 +102,33 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     baselineRecordId?: string;
     baselineModel?: string;
     baselineTools?: unknown[];
+    modelCandidates: string[];
     messages: Record<string, unknown>[];
   }> => {
+    const latestPage = await storage.sessionRecordPage(sessionId, 1);
+    const latest = latestPage.records[0];
+    const latestModels: string[] = [];
+    const pushUnique = (list: string[], value: unknown) => {
+      if (typeof value === 'string' && value.trim() && !list.includes(value.trim())) {
+        list.push(value.trim());
+      }
+    };
+    if (latest) {
+      pushUnique(latestModels, latest.summary.responseModel);
+      pushUnique(latestModels, latest.summary.model);
+    }
+
     if (preferredSource !== 'latest') {
       try {
         const current = await readCurrentRequest(sessionId, signal);
         if (current && Array.isArray(current.messages) && current.messages.length > 0) {
+          const modelCandidates = [...latestModels];
+          for (const candidate of current.modelCandidates ?? []) {
+            pushUnique(modelCandidates, candidate);
+          }
           return {
             baselineSource: 'pi-current',
+            modelCandidates,
             messages: current.messages,
           };
         }
@@ -117,14 +136,12 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         // Fall back to latest captured request if Pi current snapshot is unavailable.
       }
     }
-    const page = await storage.sessionRecordPage(sessionId, 1);
-    const latest = page.records[0];
     if (!latest) {
-      return { baselineSource: 'none', messages: [] };
+      return { baselineSource: 'none', modelCandidates: [], messages: [] };
     }
     const detail = await storage.getDetail(latest.id);
     if (!detail) {
-      return { baselineSource: 'none', messages: [] };
+      return { baselineSource: 'none', modelCandidates: latestModels, messages: [] };
     }
     const normalized = requestContext(object(detail.request));
     const reqMessages = Array.isArray(normalized.messages)
@@ -134,11 +151,15 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     const respMessages = Array.isArray(responseObj.messages)
       ? responseObj.messages.map((m: unknown) => object(m))
       : [];
+    const modelCandidates = [...latestModels];
+    pushUnique(modelCandidates, responseObj.model);
+    pushUnique(modelCandidates, normalized.model);
     return {
       baselineSource: 'latest-request',
       baselineRecordId: latest.id,
       ...(typeof normalized.model === 'string' ? { baselineModel: normalized.model } : {}),
       ...(Array.isArray(normalized.tools) ? { baselineTools: normalized.tools } : {}),
+      modelCandidates,
       messages: [...reqMessages, ...respMessages],
     };
   };
@@ -159,6 +180,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       presets,
       baselineSource: baseline.baselineSource,
       ...(baseline.baselineRecordId ? { baselineRecordId: baseline.baselineRecordId } : {}),
+      modelCandidates: baseline.modelCandidates,
     });
     return {
       state,

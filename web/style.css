@@ -4725,3 +4725,35 @@ p.request-metadata {
   font-size: 12.5px;
   border-radius: 6px;
 }
+
+/* ==================== 缓存损失与回本轮次提示条 ==================== */
+.editor-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line-soft);
+  font-size: 12.5px;
+}
+.editor-cache-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.editor-cache-detail {
+  color: var(--ink);
+}
+.editor-cache-basis {
+  font-size: 11.5px;
+  cursor: help;
+}
+.editor-pill.is-danger {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  border: 1px solid var(--danger-line);
+}

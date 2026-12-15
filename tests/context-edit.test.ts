@@ -395,7 +395,10 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     const waitRecord = async (recordId: string) => {
       for (let i = 0; i < 40; i++) {
         const res = await fetch(`${loomBase}/api/requests/${recordId}`);
-        if (res.status === 200) return (await res.json()) as Record<string, unknown>;
+        if (res.status === 200) {
+          const data = (await res.json()) as Record<string, unknown>;
+          if (data.complete === true) return data;
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
       throw new Error(`Timed out waiting for record ${recordId}`);
@@ -591,4 +594,199 @@ test('Anthropic replace_text preserves images in tool_result and drops empty tex
   assert.equal(toolResultParts.length, 2);
   assert.deepEqual(toolResultParts[0], { type: 'text', text: 'short caption' });
   assert.equal(toolResultParts[1]?.type, 'image');
+});
+
+test('previewContextEdit computes prompt cache invalidation and break-even turns accurately', () => {
+  const words = (count: number, word: string) => ` ${word}`.repeat(count);
+  const messages: Record<string, unknown>[] = [
+    { role: 'system', content: words(1000, 'system') }, // exact 1000 BPE tokens
+    { role: 'user', content: words(1000, 'alpha') }, // exact 1000 BPE tokens
+    { role: 'assistant', content: words(2000, 'beta') }, // exact 2000 BPE tokens
+    { role: 'user', content: words(1000, 'gamma') }, // exact 1000 BPE tokens
+    { role: 'assistant', content: words(2000, 'delta') }, // exact 2000 BPE tokens
+  ];
+  const basePreview = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  );
+  assert.equal(basePreview.cacheImpact.status, 'no-change');
+  assert.equal(basePreview.cacheImpact.pricingSource, 'model');
+  assert.equal(basePreview.cacheImpact.rebuildToReadRatio, 12.5);
+  const tok = basePreview.items.map((item) => item.originalTokens);
+
+  // 1. Delete middle message (index 2) on Anthropic (ratio 12.5x):
+  const midAnchor = basePreview.items[2]?.anchor;
+  assert(midAnchor);
+  const midPreview = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-mid', op: 'delete', anchor: midAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  );
+  const midImpact = midPreview.cacheImpact;
+  const expectedPrefix = (tok[0] ?? 0) + (tok[1] ?? 0);
+  const expectedInvalidated = (tok[3] ?? 0) + (tok[4] ?? 0);
+  const expectedSaved = tok[2] ?? 0;
+  assert.equal(midImpact.status, 'payback');
+  assert.equal(midImpact.preservedPrefixTokens, expectedPrefix);
+  assert.equal(midImpact.invalidatedTokens, expectedInvalidated);
+  assert.equal(midImpact.savedTokensPerTurn, expectedSaved);
+  assert.equal(midImpact.breakEvenTurns, Math.ceil((expectedInvalidated * 11.5) / expectedSaved));
+  assert(midImpact.nextTurnNetExtraUsd !== null && midImpact.nextTurnNetExtraUsd > 0);
+  assert(midImpact.savingPerTurnUsd !== null && midImpact.savingPerTurnUsd > 0);
+
+  // 2. Delete very last message (index 4) -> zero cache invalidation, saves immediately (0 turns).
+  const tailAnchor = basePreview.items[4]?.anchor;
+  assert(tailAnchor);
+  const tailPreview = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-tail', op: 'delete', anchor: tailAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  );
+  assert.equal(tailPreview.cacheImpact.status, 'no-cache-loss');
+  assert.equal(tailPreview.cacheImpact.invalidatedTokens, 0);
+  assert.equal(tailPreview.cacheImpact.breakEvenTurns, 0);
+
+  // 3. Delete huge message near end with tiny suffix -> instant gain on Turn 1 (1 turn).
+  const instantMessages: Record<string, unknown>[] = [
+    { role: 'system', content: words(1000, 'system') },
+    { role: 'user', content: words(10000, 'alpha') },
+    { role: 'assistant', content: words(100, 'beta') },
+  ];
+  const instantAnchor = previewContextEdit(
+    instantMessages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'pi-current' },
+  ).items[1]?.anchor;
+  assert(instantAnchor);
+  const instantPreview = previewContextEdit(
+    instantMessages,
+    { ops: [{ id: 'del-big', op: 'delete', anchor: instantAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  );
+  assert.equal(instantPreview.cacheImpact.status, 'instant-gain');
+  assert.equal(instantPreview.cacheImpact.breakEvenTurns, 1);
+  assert(
+    instantPreview.cacheImpact.nextTurnNetExtraUsd !== null &&
+      instantPreview.cacheImpact.nextTurnNetExtraUsd < 0,
+  );
+
+  // 4. DeepSeek peak vs off-peak: off-peak halves USD costs while keeping the same 50x ratio.
+  const dsPeak = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-mid', op: 'delete', anchor: midAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['deepseek/deepseek-flash'],
+      timestamp: '2026-12-15T02:00:00Z', // 10:00 Beijing Tuesday (peak)
+    },
+  ).cacheImpact;
+  const dsOffPeak = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-mid', op: 'delete', anchor: midAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['deepseek/deepseek-flash'],
+      timestamp: '2026-12-15T15:00:00Z', // 23:00 Beijing Tuesday (off-peak)
+    },
+  ).cacheImpact;
+  assert.equal(dsPeak.period, 'peak');
+  assert.equal(dsOffPeak.period, 'off-peak');
+  assert.equal(dsPeak.rebuildToReadRatio, 50);
+  assert.equal(dsPeak.breakEvenTurns, dsOffPeak.breakEvenTurns);
+  assert.equal(dsPeak.breakEvenTurns, Math.ceil((expectedInvalidated * 49) / expectedSaved));
+  assert(
+    dsPeak.cacheMissPenaltyUsd !== null &&
+      dsOffPeak.cacheMissPenaltyUsd !== null &&
+      Math.abs(dsPeak.cacheMissPenaltyUsd / 2 - dsOffPeak.cacheMissPenaltyUsd) < 1e-9,
+  );
+
+  // 5. Known non-caching model (gpt-4, cacheRead = 0) -> no cache invalidation penalty.
+  const noCacheImpact = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-mid', op: 'delete', anchor: midAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['openai/gpt-4'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  ).cacheImpact;
+  assert.equal(noCacheImpact.status, 'no-cache-loss');
+  assert.equal(noCacheImpact.invalidatedTokens, 0);
+  assert.equal(noCacheImpact.breakEvenTurns, 0);
+
+  // 6. Unknown model falls back to assumed 90% discount (10x ratio) without fake USD prices.
+  const assumedImpact = previewContextEdit(
+    messages,
+    { ops: [{ id: 'del-mid', op: 'delete', anchor: midAnchor }], presetIds: [] },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['custom/unknown-model'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  ).cacheImpact;
+  assert.equal(assumedImpact.pricingSource, 'assumed');
+  assert.equal(assumedImpact.rebuildToReadRatio, 10);
+  assert.equal(assumedImpact.cacheMissPenaltyUsd, null);
+  assert.equal(assumedImpact.breakEvenTurns, Math.ceil((expectedInvalidated * 9) / expectedSaved));
+
+  // 7. Growing text cannot pay back via subsequent turns -> status 'never'.
+  const growImpact = previewContextEdit(
+    messages,
+    {
+      ops: [{ id: 'grow-mid', op: 'replace_text', anchor: midAnchor, text: words(3000, 'zeta') }],
+      presetIds: [],
+    },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  ).cacheImpact;
+  assert.equal(growImpact.status, 'never');
+  assert.equal(growImpact.breakEvenTurns, null);
+
+  // 8. Editing only the tail of system prompt preserves the unchanged prefix tokens.
+  const sysPrefix = words(800, 'prefix');
+  const sysTail = words(200, 'suffix');
+  const sysMessages: Record<string, unknown>[] = [
+    { role: 'system', content: `${sysPrefix}${sysTail}` },
+    { role: 'user', content: words(100, 'user') },
+  ];
+  const sysBase = previewContextEdit(
+    sysMessages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const sysTailEdit = previewContextEdit(
+    sysMessages,
+    {
+      ops: [{ id: 'trim-sys', op: 'replace_text', anchor: { kind: 'system' }, text: sysPrefix }],
+      presetIds: [],
+    },
+    {
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    },
+  ).cacheImpact;
+  const userTok = sysBase.items[1]?.originalTokens ?? 0;
+  assert.equal(sysTailEdit.preservedPrefixTokens, 800);
+  assert.equal(sysTailEdit.invalidatedTokens, userTok);
 });

@@ -249,12 +249,15 @@ interface InlineEditConfig {
   onEditingChange: (editing: boolean) => void;
   onSave: (nextText: string) => Promise<boolean>;
   onRevert?: () => Promise<boolean>;
+  estimateCacheHint?: (nextText: string) => string;
   onSaveSkillSlice?: (start: number, end: number, nextSkillText: string) => Promise<boolean>;
+  estimateSkillCacheHint?: (start: number, end: number, nextSkillText: string) => string;
 }
 
 interface SkillInlineEditConfig {
   onEditingChange: (editing: boolean) => void;
   onSaveSlice: (start: number, end: number, nextSkillText: string) => Promise<boolean>;
+  estimateSliceCacheHint?: (start: number, end: number, nextSkillText: string) => string;
 }
 
 function clearBrowserSelection(): void {
@@ -309,9 +312,10 @@ function buildInlineBlockEditor(options: {
   canRevert?: boolean | undefined;
   onSave: (nextText: string) => Promise<boolean>;
   onRevert?: (() => Promise<boolean>) | undefined;
+  estimateCacheHint?: ((nextText: string) => string) | undefined;
   onCancel: () => void;
 }): { element: HTMLElement; isDirty: () => boolean; focus: () => void } {
-  const { initialText, canRevert, onSave, onRevert, onCancel } = options;
+  const { initialText, canRevert, onSave, onRevert, estimateCacheHint, onCancel } = options;
   const wrap = node('div', undefined, 'inline-editor');
   wrap.addEventListener('dblclick', (event) => event.stopPropagation());
 
@@ -345,7 +349,10 @@ function buildInlineBlockEditor(options: {
           : diff > 0
             ? `≈ +${formatTokens(diff)} tok`
             : `≈ ${formatTokens(diff)} tok`;
-    meta.textContent = `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart}）`;
+    const cacheHint = val !== initialText && estimateCacheHint ? estimateCacheHint(val) : '';
+    meta.textContent = cacheHint
+      ? `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart} · ${cacheHint}）`
+      : `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart}）`;
   };
   updateMeta();
 
@@ -497,6 +504,10 @@ export function skillsContent(
         const editor = buildInlineBlockEditor({
           initialText: entry[0],
           onSave: (nextSkillText) => inlineEdit.onSaveSlice(start, end, nextSkillText),
+          estimateCacheHint: inlineEdit.estimateSliceCacheHint
+            ? (nextSkillText) =>
+                inlineEdit.estimateSliceCacheHint?.(start, end, nextSkillText) ?? ''
+            : undefined,
           onCancel: () => setEditing(false),
         });
         currentEditor = editor;
@@ -719,6 +730,7 @@ export function block(
         canRevert: inlineEdit.canRevert,
         onSave: inlineEdit.onSave,
         onRevert: inlineEdit.onRevert,
+        estimateCacheHint: inlineEdit.estimateCacheHint,
         onCancel: () => setEditing(false),
       });
       currentEditor = editor;
@@ -784,6 +796,9 @@ export function block(
           ? {
               onEditingChange: inlineEdit.onEditingChange,
               onSaveSlice: inlineEdit.onSaveSkillSlice,
+              ...(inlineEdit.estimateSkillCacheHint
+                ? { estimateSliceCacheHint: inlineEdit.estimateSkillCacheHint }
+                : {}),
             }
           : undefined;
       const main =
@@ -1698,6 +1713,12 @@ export function renderMessage(
                 text: nextText,
               }),
             onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+            ...(edit.estimateInlineCacheHint
+              ? {
+                  estimateCacheHint: (nextText: string) =>
+                    edit.estimateInlineCacheHint?.(index, nextText, { start, end }) ?? '',
+                }
+              : {}),
             ...(kind === 'skills'
               ? {
                   onSaveSkillSlice: (sliceStart: number, sliceEnd: number, nextSkill: string) =>
@@ -1708,6 +1729,19 @@ export function renderMessage(
                       end: start + sliceEnd,
                       text: nextSkill,
                     }),
+                  ...(edit.estimateInlineCacheHint
+                    ? {
+                        estimateSkillCacheHint: (
+                          sliceStart: number,
+                          sliceEnd: number,
+                          nextSkill: string,
+                        ) =>
+                          edit.estimateInlineCacheHint?.(index, nextSkill, {
+                            start: start + sliceStart,
+                            end: start + sliceEnd,
+                          }) ?? '',
+                      }
+                    : {}),
                 }
               : {}),
           };
@@ -1718,6 +1752,12 @@ export function renderMessage(
             onSave: (nextText) =>
               edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
             onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+            ...(edit.estimateInlineCacheHint
+              ? {
+                  estimateCacheHint: (nextText: string) =>
+                    edit.estimateInlineCacheHint?.(index, nextText) ?? '',
+                }
+              : {}),
           };
         }
       } else if (kind === 'text' || kind === 'result') {
@@ -1727,6 +1767,12 @@ export function renderMessage(
           onSave: (nextText) =>
             edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
           onRevert: () => edit.onAction({ kind: 'revert_text', messageIndex: index }),
+          ...(edit.estimateInlineCacheHint
+            ? {
+                estimateCacheHint: (nextText: string) =>
+                  edit.estimateInlineCacheHint?.(index, nextText) ?? '',
+              }
+            : {}),
         };
       }
     }

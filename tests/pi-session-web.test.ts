@@ -8654,3 +8654,139 @@ test('edit mode supports double-click inline editing across user, tool, system s
     false,
   );
 });
+
+test('edit mode shows live cache loss and break-even turns on selection, typing, and saved edits', async () => {
+  const mk = (len: number, ch: string) => ch.repeat(len);
+  const systemPrompt = mk(4000, 's');
+  const snapshotMessages = [
+    { role: 'user', content: mk(4000, 'a') },
+    { role: 'assistant', content: mk(8000, 'b') },
+    { role: 'user', content: mk(4000, 'c') },
+    { role: 'assistant', content: mk(8000, 'd') },
+  ];
+  const canonicalMessages: Record<string, unknown>[] = [
+    { role: 'system', content: systemPrompt },
+    ...snapshotMessages,
+  ];
+  const settings = defaultLoomSettings();
+  const presets = builtinContextPresets();
+  let draftPlan: ContextEditPlan = { ops: [], presetIds: [] };
+  let draftRev = 0;
+
+  const buildEditResp = () => ({
+    state: {
+      sessionId: 'session',
+      enabled: false,
+      draft: draftPlan,
+      active: { ops: [], presetIds: [] },
+      draftRevision: draftRev,
+      activeRevision: 0,
+      updatedAt: draftRev > 0 ? '2026-12-15T10:00:00Z' : null,
+      appliedAt: null,
+    },
+    settings,
+    presets,
+    preview: previewContextEdit(canonicalMessages, draftPlan, {
+      settings,
+      presets,
+      baselineSource: 'pi-current',
+      modelCandidates: ['anthropic/claude-fable-5'],
+      timestamp: '2026-12-15T10:00:00Z',
+    }),
+  });
+
+  const current = {
+    ...nativeCurrent,
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      systemPrompt,
+      messages: snapshotMessages,
+    },
+  };
+
+  const view = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [],
+    {
+      '/api/sessions/session/context-edit': (_signal: unknown, method: string, body?: string) => {
+        if (method === 'PUT' && body) {
+          const parsed = JSON.parse(body) as { plan: ContextEditPlan };
+          draftPlan = parsed.plan;
+          draftRev++;
+        }
+        return buildEditResp();
+      },
+    },
+    undefined,
+    undefined,
+    current,
+  );
+
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+
+  // No edits yet -> cache impact row is hidden.
+  assert.equal(
+    descendants([view.el('content')]).find((el) => el.className === 'editor-cache-row'),
+    undefined,
+  );
+
+  // 1. Checking message #2 (assistant, 2000 tok, with 3000 tok after) shows live break-even BEFORE deleting.
+  openBlock(view.el('content').querySelectorAll('.block-round')[0]);
+  const msg2Block = messageBlock(view.el('content'), 2, 'text');
+  const cb = descendants([msg2Block]).find((el) =>
+    el.className.split(' ').includes('edit-select-checkbox'),
+  );
+  assert(cb?.listeners.change);
+  cb.checked = true;
+  cb.listeners.change({
+    clientX: 0,
+    button: 0,
+    preventDefault() {},
+    stopPropagation() {},
+  } as TestMouseEvent & { stopPropagation(): void });
+  const selectSummary = descendants([view.el('content')]).find(
+    (el) => el.className === 'editor-select-summary',
+  );
+  assert.match(selectSummary?.text() ?? '', /删后预计：缓存失效 ≈3,000 tok/);
+  assert.match(selectSummary?.text() ?? '', /约 18 轮赚回/);
+
+  // 2. Click delete -> server preview renders .editor-cache-row with exact USD & 18-turn payback.
+  const delBtn = descendants([view.el('content')]).find((el) =>
+    el.className.split(' ').includes('editor-delete-selected'),
+  );
+  assert(delBtn?.listeners.click);
+  delBtn.listeners.click();
+  await tick();
+  await tick();
+
+  const cacheRow = descendants([view.el('content')]).find(
+    (el) => el.className === 'editor-cache-row',
+  );
+  assert(cacheRow);
+  assert.match(cacheRow.text(), /约 18 轮赚回/);
+  assert.match(cacheRow.text(), /缓存失效 ≈3,000 tok/);
+  assert.match(cacheRow.text(), /\$0\.0325/); // 3000*(12.5-1)/1e6 - 2000*1/1e6 = 0.0345 - 0.002 = 0.0325
+  assert.match(cacheRow.text(), /claude-fable-5 · 写入\/命中 12\.5×/);
+
+  // 3. Typing inside an inline editor shows live cache impact in .inline-edit-meta before saving.
+  const msg4Block = messageBlock(view.el('content'), 4, 'text');
+  msg4Block.children[0]?.listeners.dblclick?.({
+    clientX: 0,
+    button: 0,
+    target: msg4Block.children[0],
+    preventDefault() {},
+    stopPropagation() {},
+  } as TestMouseEvent & { stopPropagation(): void });
+  const ta = descendants([msg4Block]).find((el) => el.tagName === 'textarea');
+  const meta = descendants([msg4Block]).find((el) =>
+    el.className.split(' ').includes('inline-edit-meta'),
+  );
+  assert(ta && meta);
+  ta.value = 'short';
+  ta.listeners.input?.();
+  assert.match(meta.text(), /约 \d+ 轮赚回/);
+});

@@ -146,6 +146,36 @@ export interface ContextEditPreviewItem {
   textCleared?: boolean;
 }
 
+export type CachePaybackStatus =
+  | 'no-change'
+  | 'no-cache-loss'
+  | 'instant-gain'
+  | 'payback'
+  | 'never';
+
+export interface ContextCacheImpact {
+  status: CachePaybackStatus;
+  preservedPrefixTokens: number;
+  invalidatedTokens: number;
+  savedTokensPerTurn: number;
+  pricingSource: 'model' | 'assumed';
+  model: string | null;
+  provider: string | null;
+  period: string | null;
+  rates: {
+    input: number;
+    cacheRead: number;
+    cacheWrite: number;
+    rebuild: number;
+  } | null;
+  rebuildToReadRatio: number;
+  cacheMissPenaltyUsd: number | null;
+  nextTurnNetExtraUsd: number | null;
+  savingPerTurnUsd: number | null;
+  nextTurnExtraCacheReadEqTokens: number;
+  breakEvenTurns: number | null;
+}
+
 export interface ContextEditPreviewResult {
   baselineSource: 'pi-current' | 'latest-request' | 'none';
   baselineRecordId?: string;
@@ -159,6 +189,7 @@ export interface ContextEditPreviewResult {
   placeholderCount: number;
   strippedReasoningCount: number;
   unmatchedOps: number;
+  cacheImpact?: ContextCacheImpact;
   items: ContextEditPreviewItem[];
 }
 
@@ -212,6 +243,11 @@ export interface ContextEditRenderHooks {
   toggleUnits: (units: BlockSelectUnit[], select: boolean) => void;
   registerCheckbox: (unitIds: string[], checkbox: HTMLInputElement, host?: HTMLElement) => void;
   setInlineEditing: (editing: boolean) => void;
+  estimateInlineCacheHint?: (
+    messageIndex: number,
+    nextText: string,
+    sectionRange?: { start: number; end: number },
+  ) => string;
   onAction: (action: ContextEditCardAction) => Promise<boolean>;
 }
 

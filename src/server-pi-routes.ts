@@ -92,13 +92,43 @@ export function createPiRoutes(deps: PiRoutesDeps) {
   const readCurrentRequest = async (
     sessionId: string,
     signal?: AbortSignal,
-  ): Promise<{ messages: Record<string, unknown>[] } | undefined> => {
+  ): Promise<{ messages: Record<string, unknown>[]; modelCandidates: string[] } | undefined> => {
     const fileView = await piCurrentFiles.view(sessionId, undefined, false, signal);
     const snapshot = fileView?.snapshot ?? piCurrent.cachedSnapshot(sessionId)?.snapshot;
     if (!snapshot) return undefined;
     const req = piCurrentRequest(snapshot);
+    const modelCandidates: string[] = [];
+    const pushModel = (value: unknown) => {
+      if (typeof value === 'string' && value.trim() && !modelCandidates.includes(value.trim())) {
+        modelCandidates.push(value.trim());
+      }
+    };
+    for (let i = snapshot.messages.length - 1; i >= 0; i--) {
+      const msg = object(snapshot.messages[i]);
+      if (msg.role !== 'assistant') continue;
+      if (typeof msg.responseModel === 'string' && msg.responseModel.trim()) {
+        pushModel(msg.responseModel);
+        break;
+      }
+    }
+    if (snapshot.model?.id) {
+      if (snapshot.model.provider) pushModel(`${snapshot.model.provider}/${snapshot.model.id}`);
+      pushModel(snapshot.model.id);
+    }
+    for (let i = snapshot.messages.length - 1; i >= 0; i--) {
+      const msg = object(snapshot.messages[i]);
+      if (msg.role !== 'assistant') continue;
+      if (typeof msg.model === 'string' && msg.model.trim()) {
+        if (typeof msg.provider === 'string' && msg.provider.trim()) {
+          pushModel(`${msg.provider.trim()}/${msg.model.trim()}`);
+        }
+        pushModel(msg.model);
+        break;
+      }
+    }
     return {
       messages: Array.isArray(req.messages) ? req.messages.map((m) => object(m)) : [],
+      modelCandidates,
     };
   };
 

@@ -3,7 +3,9 @@ import { formatTokens, object } from './format.js';
 import type {
   AppliedContextEditSummary,
   BlockSelectUnit,
+  CachePaybackStatus,
   ContextAnchor,
+  ContextCacheImpact,
   ContextEditCardAction,
   ContextEditOp,
   ContextEditPlan,
@@ -339,6 +341,383 @@ function syncCheckboxBinding(binding: {
   }
 }
 
+function formatUsdShort(amount: number): string {
+  const abs = Math.abs(amount);
+  if (abs === 0) return '$0';
+  if (abs < 0.0001) return '<$0.0001';
+  if (abs < 0.01) return `$${abs.toFixed(4)}`;
+  return `$${abs.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+}
+
+function formatRatio(ratio: number): string {
+  return Number.isInteger(ratio) ? `${ratio}×` : `${ratio.toFixed(1)}×`;
+}
+
+function commonPrefixLen(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+function approxTokensClient(text: string): number {
+  return text.length ? Math.max(1, Math.round(text.length / 4)) : 0;
+}
+
+interface SimulatedCacheResult {
+  status: CachePaybackStatus;
+  invalidatedTokens: number;
+  savedTokensPerTurn: number;
+  nextTurnNetExtraUsd: number | null;
+  savingPerTurnUsd: number | null;
+  breakEvenTurns: number | null;
+}
+
+function evaluateCacheFormula(
+  baseImpact: ContextCacheImpact | undefined,
+  invalidatedTokens: number,
+  savedTokensPerTurn: number,
+  hasChange: boolean,
+): SimulatedCacheResult {
+  if (!hasChange) {
+    return {
+      status: 'no-change',
+      invalidatedTokens: 0,
+      savedTokensPerTurn: 0,
+      nextTurnNetExtraUsd: null,
+      savingPerTurnUsd: null,
+      breakEvenTurns: null,
+    };
+  }
+  const rates = baseImpact?.rates ?? null;
+  const ratio = baseImpact?.rebuildToReadRatio ?? 10;
+  const noCacheModel = baseImpact?.pricingSource === 'model' && ratio <= 1;
+  if (noCacheModel && rates) {
+    const savingPerTurnUsd = (savedTokensPerTurn * rates.input) / 1_000_000;
+    return {
+      status: savedTokensPerTurn > 0 ? 'no-cache-loss' : 'never',
+      invalidatedTokens: 0,
+      savedTokensPerTurn,
+      nextTurnNetExtraUsd: -savingPerTurnUsd,
+      savingPerTurnUsd,
+      breakEvenTurns: savedTokensPerTurn > 0 ? 0 : null,
+    };
+  }
+  const cacheMissPenaltyUsd =
+    rates !== null ? (invalidatedTokens * (rates.rebuild - rates.cacheRead)) / 1_000_000 : null;
+  const savingPerTurnUsd =
+    rates !== null ? (savedTokensPerTurn * rates.cacheRead) / 1_000_000 : null;
+  const nextTurnNetExtraUsd =
+    cacheMissPenaltyUsd !== null && savingPerTurnUsd !== null
+      ? cacheMissPenaltyUsd - savingPerTurnUsd
+      : null;
+  const extraReadEq = invalidatedTokens * (ratio - 1) - savedTokensPerTurn;
+
+  if (savedTokensPerTurn <= 0) {
+    return {
+      status: 'never',
+      invalidatedTokens,
+      savedTokensPerTurn,
+      nextTurnNetExtraUsd,
+      savingPerTurnUsd,
+      breakEvenTurns: null,
+    };
+  }
+  if (invalidatedTokens === 0) {
+    return {
+      status: 'no-cache-loss',
+      invalidatedTokens: 0,
+      savedTokensPerTurn,
+      nextTurnNetExtraUsd,
+      savingPerTurnUsd,
+      breakEvenTurns: 0,
+    };
+  }
+  if (extraReadEq <= 1e-9) {
+    return {
+      status: 'instant-gain',
+      invalidatedTokens,
+      savedTokensPerTurn,
+      nextTurnNetExtraUsd,
+      savingPerTurnUsd,
+      breakEvenTurns: 1,
+    };
+  }
+  const exactTurns = (invalidatedTokens * (ratio - 1)) / savedTokensPerTurn;
+  return {
+    status: 'payback',
+    invalidatedTokens,
+    savedTokensPerTurn,
+    nextTurnNetExtraUsd,
+    savingPerTurnUsd,
+    breakEvenTurns: Math.max(2, Math.ceil(exactTurns - 1e-9)),
+  };
+}
+
+function formatCompactSimulation(sim: SimulatedCacheResult): string {
+  if (sim.status === 'no-change') return '';
+  if (sim.status === 'no-cache-loss') {
+    const savePart =
+      sim.savingPerTurnUsd !== null && sim.savingPerTurnUsd > 0
+        ? `（每轮省 ${formatUsdShort(sim.savingPerTurnUsd)}）`
+        : '';
+    return `无缓存损失，下轮即省钱${savePart}`;
+  }
+  if (sim.status === 'instant-gain') {
+    const netPart =
+      sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd < 0
+        ? `下轮净省 ${formatUsdShort(sim.nextTurnNetExtraUsd)}`
+        : '下 1 轮即赚回';
+    return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok · ${netPart}`;
+  }
+  if (sim.status === 'payback' && sim.breakEvenTurns !== null) {
+    const lossPart =
+      sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd > 0
+        ? `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`
+        : '';
+    return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 约 ${sim.breakEvenTurns} 轮赚回`;
+  }
+  const lossPart =
+    sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd > 0
+      ? `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`
+      : '';
+  return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 净增体积，无法通过轮次回本`;
+}
+
+function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
+  if (!editorData || selectedUnits.size === 0) return null;
+  const { preview } = editorData;
+  const items = preview.items;
+  if (!items.length) return null;
+
+  const byMsg = new Map<number, BlockSelectUnit[]>();
+  const pairedCallIds = new Set<string>();
+  for (const unit of selectedUnits.values()) {
+    const list = byMsg.get(unit.messageIndex) ?? [];
+    list.push(unit);
+    byMsg.set(unit.messageIndex, list);
+    const item = items[unit.messageIndex];
+    if (unit.kind === 'call') pairedCallIds.add(unit.callId);
+    else if (unit.kind === 'message' && item) {
+      if (item.callId) pairedCallIds.add(item.callId);
+      for (const cid of item.pairedWithCallIds ?? []) pairedCallIds.add(cid);
+    }
+  }
+
+  let earliest: number | null = preview.earliestChangedIndex;
+  let totalOrig = 0;
+  let totalEff = 0;
+  const effByIndex: number[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item) {
+      effByIndex.push(0);
+      continue;
+    }
+    totalOrig += item.originalTokens;
+    let eff = item.effectiveTokens;
+    let changedHere = item.status !== 'unchanged';
+    const chosen = byMsg.get(i) ?? [];
+    const allUnits = messageUnitIndex.get(i) ?? [];
+    const wholeMsg =
+      chosen.some((u) => u.kind === 'message') ||
+      (allUnits.length > 0 &&
+        chosen.length > 0 &&
+        allUnits.every((u) => chosen.some((c) => c.id === u.id)));
+    const pairedDropped =
+      Boolean(item.callId && pairedCallIds.has(item.callId)) ||
+      (item.pairedWithCallIds !== undefined &&
+        item.pairedWithCallIds.length > 0 &&
+        !item.effectiveText.trim() &&
+        item.pairedWithCallIds.every((cid) => pairedCallIds.has(cid)));
+
+    if (wholeMsg || pairedDropped) {
+      eff = 0;
+      changedHere = true;
+    } else if (chosen.length > 0) {
+      const removedTok = chosen.reduce((sum, u) => sum + u.tokens, 0);
+      eff = Math.max(0, eff - removedTok);
+      changedHere = true;
+    }
+    if (changedHere && (earliest === null || i < earliest)) earliest = i;
+    effByIndex.push(eff);
+    totalEff += eff;
+  }
+
+  let invalidated = 0;
+  if (earliest !== null) {
+    for (let i = earliest; i < effByIndex.length; i++) {
+      invalidated += effByIndex[i] ?? 0;
+    }
+  }
+  const saved = totalOrig - totalEff;
+  return evaluateCacheFormula(preview.cacheImpact, invalidated, saved, earliest !== null);
+}
+
+function estimateInlineCacheHint(
+  messageIndex: number,
+  nextBlockText: string,
+  sectionRange?: { start: number; end: number },
+): string {
+  if (!editorData) return '';
+  const { preview } = editorData;
+  const items = preview.items;
+  const target = items[messageIndex];
+  if (!target) return '';
+
+  let nextFullText = nextBlockText;
+  if (sectionRange) {
+    const baseText = target.status === 'modified' ? target.effectiveText : target.originalText;
+    const s = Math.max(0, Math.min(sectionRange.start, baseText.length));
+    const e = Math.max(s, Math.min(sectionRange.end, baseText.length));
+    nextFullText = baseText.slice(0, s) + nextBlockText + baseText.slice(e);
+  }
+
+  const origBlockTextTok = approxTokensClient(target.originalText);
+  const nonTextTok = Math.max(0, target.originalTokens - origBlockTextTok);
+  const nextTargetEff = approxTokensClient(nextFullText) + nonTextTok;
+  const targetChanged = nextFullText !== target.originalText;
+
+  let earliest: number | null = null;
+  let totalOrig = 0;
+  let totalEff = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    totalOrig += item.originalTokens;
+    const isTarget = i === messageIndex;
+    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
+    const changed = isTarget ? targetChanged : item.status !== 'unchanged';
+    if (changed && earliest === null) earliest = i;
+    totalEff += eff;
+  }
+
+  if (earliest === null) return '';
+  let invalidated = 0;
+  for (let i = earliest; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    const isTarget = i === messageIndex;
+    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
+    if (i === earliest) {
+      const effText = isTarget ? nextFullText : item.effectiveText;
+      const prefixLen = commonPrefixLen(item.originalText, effText);
+      const samePrefixTok =
+        prefixLen > 0
+          ? Math.min(
+              item.originalTokens,
+              eff,
+              approxTokensClient(item.originalText.slice(0, prefixLen)),
+            )
+          : 0;
+      invalidated += Math.max(0, eff - samePrefixTok);
+    } else {
+      invalidated += eff;
+    }
+  }
+  const sim = evaluateCacheFormula(preview.cacheImpact, invalidated, totalOrig - totalEff, true);
+  return formatCompactSimulation(sim);
+}
+
+function buildCacheImpactRow(
+  impact: ContextCacheImpact | undefined,
+  earliestChangedIndex: number | null,
+): HTMLElement | null {
+  if (!impact || impact.status === 'no-change') return null;
+  const row = node('div', undefined, 'editor-cache-row');
+
+  const main = node('div', undefined, 'editor-cache-main');
+  let badgeText = '';
+  let badgeCls = 'editor-pill is-accent';
+  let detailText = '';
+
+  const invTok = formatTokens(impact.invalidatedTokens);
+  const saveTok = formatTokens(Math.abs(impact.savedTokensPerTurn));
+  const startLabel =
+    earliestChangedIndex !== null ? ` · 改动起点：第 ${earliestChangedIndex + 1} 条` : '';
+
+  if (impact.status === 'no-cache-loss') {
+    badgeText = '无缓存损失 · 立即省钱';
+    badgeCls = 'editor-pill is-ok';
+    const saveUsd =
+      impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
+        ? `（每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}）`
+        : '';
+    detailText = `保留前缀 ≈${formatTokens(impact.preservedPrefixTokens)} tok · 此后每轮省 ≈${saveTok} tok${saveUsd}`;
+  } else if (impact.status === 'instant-gain') {
+    badgeText = '下 1 轮即赚回';
+    badgeCls = 'editor-pill is-ok';
+    const netUsd =
+      impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd < 0
+        ? `，下轮即净省 ${formatUsdShort(impact.nextTurnNetExtraUsd)}`
+        : '';
+    const turnUsd =
+      impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
+        ? ` · 此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}`
+        : ` · 此后每轮省 ≈${saveTok} tok`;
+    detailText = `预计下轮缓存失效 ≈${invTok} tok${netUsd}${turnUsd}${startLabel}`;
+  } else if (impact.status === 'payback' && impact.breakEvenTurns !== null) {
+    badgeText = `约 ${impact.breakEvenTurns} 轮赚回`;
+    badgeCls =
+      impact.breakEvenTurns <= 5
+        ? 'editor-pill is-ok'
+        : impact.breakEvenTurns <= 20
+          ? 'editor-pill is-warn'
+          : 'editor-pill is-danger';
+    const lossUsd =
+      impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd > 0
+        ? `（下轮净多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`
+        : '';
+    const turnSave =
+      impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
+        ? `此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}（≈${saveTok} tok）`
+        : `此后每轮省 ≈${saveTok} tok`;
+    detailText = `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${turnSave}${startLabel}`;
+  } else {
+    badgeText = '无法通过轮次回本';
+    badgeCls = 'editor-pill is-warn';
+    const lossUsd =
+      impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd > 0
+        ? `（下轮多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`
+        : '';
+    const growPart = impact.savedTokensPerTurn < 0 ? `正文净增 +${saveTok} tok` : '正文体积未缩减';
+    detailText = `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${growPart}，仅用于改善上下文质量${startLabel}`;
+  }
+
+  main.append(node('span', badgeText, badgeCls), node('span', detailText, 'editor-cache-detail'));
+
+  const basisLabel =
+    impact.pricingSource === 'model' && impact.rates
+      ? impact.rebuildToReadRatio <= 1
+        ? `${impact.model ?? '当前模型'} · 无缓存折扣`
+        : `${impact.model ?? '当前模型'}${impact.period === 'off-peak' ? '（闲时）' : ''} · ${impact.rates.cacheWrite > 0 ? '写入' : '重算'}/命中 ${formatRatio(impact.rebuildToReadRatio)}`
+      : `${impact.model ? `${impact.model} · ` : ''}参考 90% 缓存折扣估算`;
+
+  const tooltipLines: string[] = [];
+  if (impact.pricingSource === 'model' && impact.rates) {
+    tooltipLines.push(
+      `模型单价：输入 $${impact.rates.input}/M · 缓存读 $${impact.rates.cacheRead}/M · ${impact.rates.cacheWrite > 0 ? `缓存写 $${impact.rates.cacheWrite}/M` : `未命中重算 $${impact.rates.rebuild}/M`}`,
+    );
+  } else {
+    tooltipLines.push('未匹配官方单价表，按常见 90% 缓存折扣（重算/命中 = 10×）估算回本轮次');
+  }
+  tooltipLines.push(`保留命中前缀：≈${formatTokens(impact.preservedPrefixTokens)} tok`);
+  tooltipLines.push(`预计失效重算：≈${invTok} tok`);
+  if (impact.cacheMissPenaltyUsd !== null && impact.savingPerTurnUsd !== null) {
+    tooltipLines.push(
+      `下 1 轮纯重算额外成本：${formatUsdShort(impact.cacheMissPenaltyUsd)}，扣除本轮少发节省 ${formatUsdShort(Math.max(0, impact.savingPerTurnUsd))}`,
+    );
+  }
+  tooltipLines.push('注：按当前上下文前缀处于缓存命中态估算；若上游缓存已过期，则无额外缓存损失。');
+
+  const basis = node('span', basisLabel, 'editor-cache-basis muted');
+  basis.title = tooltipLines.join('\n');
+  row.title = tooltipLines.join('\n');
+  row.append(main, basis);
+  return row;
+}
+
 function syncSelectionUI(): void {
   for (const binding of checkboxBindings) {
     syncCheckboxBinding(binding);
@@ -351,10 +730,16 @@ function syncSelectionUI(): void {
     estTokens += unit.tokens;
   }
   if (selectionSummaryEl) {
-    selectionSummaryEl.textContent =
-      count === 0
-        ? '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑'
+    if (count === 0) {
+      selectionSummaryEl.textContent =
+        '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑';
+    } else {
+      const sim = simulateSelectionCacheImpact();
+      const simHint = sim ? formatCompactSimulation(sim) : '';
+      selectionSummaryEl.textContent = simHint
+        ? `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok） · 删后预计：${simHint}`
         : `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok）`;
+    }
   }
   if (deleteSelectedBtnEl) {
     deleteSelectedBtnEl.disabled = count === 0;
@@ -619,6 +1004,7 @@ export function createContextEditRenderHooks(
     setInlineEditing: (editing) => {
       activeInlineEditors = Math.max(0, activeInlineEditors + (editing ? 1 : -1));
     },
+    estimateInlineCacheHint,
     onAction: handleCardAction,
   };
 }
@@ -688,15 +1074,6 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   );
   statusGroup.append(tokenMetric);
 
-  if (preview.earliestChangedIndex !== null) {
-    statusGroup.append(
-      node(
-        'span',
-        `缓存前缀变动起点：第 ${preview.earliestChangedIndex + 1} 条`,
-        'editor-metric editor-cache-hint',
-      ),
-    );
-  }
   if (settings.pi.writebackEnabled) {
     statusGroup.append(
       node(
@@ -754,6 +1131,10 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   actions.append(exitBtn);
   topRow.append(statusGroup, actions);
   bar.append(topRow);
+
+  // Row 1.5: Live Prompt-Cache Invalidation & Payback Estimate
+  const cacheRow = buildCacheImpactRow(preview.cacheImpact, preview.earliestChangedIndex);
+  if (cacheRow) bar.append(cacheRow);
 
   // Row 2: Dedicated Selection & Batch Delete bar
   const selectRow = node('div', undefined, 'editor-select-row');

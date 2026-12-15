@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { resolveEffectiveRates } from './cost.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import { object } from './protocol.ts';
 import { countTokens } from './tokens.ts';
@@ -206,6 +207,52 @@ export interface ContextEditPreviewItem {
   textCleared?: boolean;
 }
 
+export type CachePaybackStatus =
+  | 'no-change'
+  | 'no-cache-loss'
+  | 'instant-gain'
+  | 'payback'
+  | 'never';
+
+export interface ContextCacheImpact {
+  status: CachePaybackStatus;
+  /** Unchanged prefix tokens before the earliest modification point. */
+  preservedPrefixTokens: number;
+  /** Remaining tokens at/after the modification point that miss prompt cache on the next request. */
+  invalidatedTokens: number;
+  /** Net token reduction per subsequent request (>0 saves tokens, <0 grows context). */
+  savedTokensPerTurn: number;
+  pricingSource: 'model' | 'assumed';
+  model: string | null;
+  provider: string | null;
+  period: string | null;
+  /** USD per 1M tokens when matched in official price catalog; null when using assumed discount. */
+  rates: {
+    input: number;
+    cacheRead: number;
+    cacheWrite: number;
+    rebuild: number;
+  } | null;
+  /** Ratio of cache-miss/rebuild rate to cache-read rate (e.g. 12.5 for Anthropic, 10 assumed). */
+  rebuildToReadRatio: number;
+  /** Extra USD paid on the next request purely for re-processing/re-writing invalidated cache. */
+  cacheMissPenaltyUsd: number | null;
+  /** Net extra USD on the very next request (penalty minus Turn 1 savings; negative means immediate saving). */
+  nextTurnNetExtraUsd: number | null;
+  /** USD saved on every subsequent cached request after the new prefix is warmed. */
+  savingPerTurnUsd: number | null;
+  /** Equivalent cache-read tokens of net extra cost on the next request (helpful when price is unknown). */
+  nextTurnExtraCacheReadEqTokens: number;
+  /**
+   * Subsequent requests (including the next cache-rebuild request) needed to break even cumulatively:
+   * - 0: zero cache loss, saves immediately
+   * - 1: minor cache loss already offset on the very next request
+   * - >= 2: breaks even after N subsequent requests
+   * - null: no change or net context did not shrink (cannot earn back via subsequent turns)
+   */
+  breakEvenTurns: number | null;
+}
+
 export interface ContextEditPreviewResult {
   baselineSource: 'pi-current' | 'latest-request' | 'none';
   baselineRecordId?: string;
@@ -219,6 +266,7 @@ export interface ContextEditPreviewResult {
   placeholderCount: number;
   strippedReasoningCount: number;
   unmatchedOps: number;
+  cacheImpact: ContextCacheImpact;
   items: ContextEditPreviewItem[];
 }
 
@@ -673,12 +721,14 @@ export function previewContextEdit(
     presets?: readonly ContextPreset[];
     baselineSource: 'pi-current' | 'latest-request' | 'none';
     baselineRecordId?: string;
+    modelCandidates?: readonly (string | null | undefined)[];
+    timestamp?: string;
   },
 ): ContextEditPreviewResult {
   const settings = options.settings ?? defaultLoomSettings();
   const presets = options.presets ?? builtinContextPresets();
   const rules = resolveActiveRules(plan, presets);
-  const { byAnchor } = indexManualOps(plan.ops);
+  const { byAnchor, inserts } = indexManualOps(plan.ops);
 
   const toolNameByCallId = new Map<string, string>();
   for (const msg of canonicalMessages) {
@@ -961,6 +1011,45 @@ export function previewContextEdit(
     };
   });
 
+  let insertedTotalTokens = 0;
+  let insertedInvalidatedTokens = 0;
+  let earliestInsertBreak: number | null = null;
+  for (let i = 0; i < anchors.length; i++) {
+    const afterList = inserts.get(anchorKey(anchors[i] as ContextAnchor));
+    if (!afterList) continue;
+    for (const ins of afterList) {
+      const tok = approxTokens(ins.text);
+      insertedTotalTokens += tok;
+      if (i + 1 < anchors.length) {
+        if (earliestInsertBreak === null || i + 1 < earliestInsertBreak) {
+          earliestInsertBreak = i + 1;
+        }
+        insertedInvalidatedTokens += tok;
+      }
+    }
+  }
+  for (const ins of inserts.get('tail') ?? []) {
+    insertedTotalTokens += approxTokens(ins.text);
+  }
+  totalEffectiveTokens += insertedTotalTokens;
+  if (
+    earliestInsertBreak !== null &&
+    (earliestChangedIndex === null || earliestInsertBreak < earliestChangedIndex)
+  ) {
+    earliestChangedIndex = earliestInsertBreak;
+  }
+
+  const cacheImpact = computeCacheImpact({
+    items,
+    totalOriginalTokens,
+    totalEffectiveTokens,
+    earliestChangedIndex,
+    insertedInvalidatedTokens,
+    insertedTotalTokens,
+    modelCandidates: options.modelCandidates,
+    timestamp: options.timestamp,
+  });
+
   const nonInsertOps = plan.ops.filter((op) => op.op !== 'insert_after');
   const unmatchedOps = nonInsertOps.filter((op) => !matchedOpIds.has(op.id)).length;
   const changedCount = deletedCount + modifiedCount + placeholderCount + strippedReasoningCount;
@@ -978,7 +1067,229 @@ export function previewContextEdit(
     placeholderCount,
     strippedReasoningCount,
     unmatchedOps,
+    cacheImpact,
     items,
+  };
+}
+
+const DEFAULT_ASSUMED_CACHE_RATIO = 10;
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+/**
+ * Estimate prompt-cache invalidation penalty on the next request and how many subsequent requests
+ * are needed for per-turn token savings to earn back that penalty.
+ */
+export function computeCacheImpact(input: {
+  items: readonly ContextEditPreviewItem[];
+  totalOriginalTokens: number;
+  totalEffectiveTokens: number;
+  earliestChangedIndex: number | null;
+  insertedInvalidatedTokens?: number;
+  insertedTotalTokens?: number;
+  modelCandidates?: readonly (string | null | undefined)[] | undefined;
+  timestamp?: string | undefined;
+}): ContextCacheImpact {
+  const {
+    items,
+    totalOriginalTokens,
+    totalEffectiveTokens,
+    earliestChangedIndex,
+    insertedInvalidatedTokens = 0,
+    insertedTotalTokens = 0,
+    modelCandidates,
+    timestamp = new Date().toISOString(),
+  } = input;
+
+  let resolved: ReturnType<typeof resolveEffectiveRates> = null;
+  let fallbackModel: string | null = null;
+  if (modelCandidates) {
+    const seenModels = new Set<string>();
+    for (const raw of modelCandidates) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seenModels.has(trimmed)) continue;
+      seenModels.add(trimmed);
+      if (!fallbackModel) fallbackModel = trimmed;
+      const candidate = resolveEffectiveRates(trimmed, timestamp, totalOriginalTokens);
+      if (candidate) {
+        resolved = candidate;
+        break;
+      }
+    }
+  }
+
+  const pricingSource: 'model' | 'assumed' = resolved ? 'model' : 'assumed';
+  const model = resolved ? resolved.model : fallbackModel;
+  const provider = resolved ? resolved.provider : null;
+  const period = resolved ? resolved.period : null;
+
+  const modelInputRate = resolved ? resolved.rates.input : null;
+  const modelCacheReadRate = resolved ? resolved.rates.cacheRead : null;
+  const modelCacheWriteRate = resolved ? resolved.rates.cacheWrite : null;
+  const modelRebuildRate =
+    resolved && modelInputRate !== null && modelCacheWriteRate !== null
+      ? modelCacheWriteRate > 0
+        ? modelCacheWriteRate
+        : modelInputRate
+      : null;
+  const modelSupportsCache =
+    modelCacheReadRate !== null &&
+    modelRebuildRate !== null &&
+    modelCacheReadRate > 0 &&
+    modelCacheReadRate < modelRebuildRate;
+
+  const rates =
+    resolved &&
+    modelInputRate !== null &&
+    modelCacheReadRate !== null &&
+    modelCacheWriteRate !== null &&
+    modelRebuildRate !== null
+      ? {
+          input: modelInputRate,
+          cacheRead: modelCacheReadRate,
+          cacheWrite: modelCacheWriteRate,
+          rebuild: modelRebuildRate,
+        }
+      : null;
+
+  const ratio =
+    pricingSource === 'model'
+      ? modelSupportsCache && modelRebuildRate !== null && modelCacheReadRate !== null
+        ? modelRebuildRate / modelCacheReadRate
+        : 1
+      : DEFAULT_ASSUMED_CACHE_RATIO;
+
+  const hasAnyChange = earliestChangedIndex !== null || insertedTotalTokens > 0;
+  if (!hasAnyChange) {
+    return {
+      status: 'no-change',
+      preservedPrefixTokens: totalOriginalTokens,
+      invalidatedTokens: 0,
+      savedTokensPerTurn: 0,
+      pricingSource,
+      model,
+      provider,
+      period,
+      rates,
+      rebuildToReadRatio: ratio,
+      cacheMissPenaltyUsd: pricingSource === 'model' ? 0 : null,
+      nextTurnNetExtraUsd: pricingSource === 'model' ? 0 : null,
+      savingPerTurnUsd: pricingSource === 'model' ? 0 : null,
+      nextTurnExtraCacheReadEqTokens: 0,
+      breakEvenTurns: null,
+    };
+  }
+
+  const savedTokensPerTurn = totalOriginalTokens - totalEffectiveTokens;
+  let preservedPrefixTokens = 0;
+  let invalidatedTokens = 0;
+
+  if (earliestChangedIndex === null) {
+    preservedPrefixTokens = totalOriginalTokens;
+    invalidatedTokens = 0;
+  } else {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      if (i < earliestChangedIndex) {
+        preservedPrefixTokens += item.originalTokens;
+      } else if (i === earliestChangedIndex) {
+        let samePrefixTok = 0;
+        if (
+          item.status === 'modified' &&
+          !item.reasoningStripped &&
+          !(item.deletedCallIds && item.deletedCallIds.length > 0)
+        ) {
+          const prefixLen = commonPrefixLength(item.originalText, item.effectiveText);
+          if (prefixLen > 0) {
+            samePrefixTok = Math.min(
+              item.originalTokens,
+              item.effectiveTokens,
+              approxTokens(item.originalText.slice(0, prefixLen)),
+            );
+          }
+        }
+        preservedPrefixTokens += samePrefixTok;
+        invalidatedTokens += Math.max(0, item.effectiveTokens - samePrefixTok);
+      } else {
+        invalidatedTokens += item.effectiveTokens;
+      }
+    }
+    invalidatedTokens += insertedInvalidatedTokens;
+  }
+
+  // Known model without prompt caching discount: every token bills full input rate each turn.
+  if (pricingSource === 'model' && !modelSupportsCache && modelInputRate !== null) {
+    const savingPerTurnUsd = (savedTokensPerTurn * modelInputRate) / 1_000_000;
+    return {
+      status: savedTokensPerTurn > 0 ? 'no-cache-loss' : 'never',
+      preservedPrefixTokens: totalOriginalTokens,
+      invalidatedTokens: 0,
+      savedTokensPerTurn,
+      pricingSource,
+      model,
+      provider,
+      period,
+      rates,
+      rebuildToReadRatio: 1,
+      cacheMissPenaltyUsd: 0,
+      nextTurnNetExtraUsd: -savingPerTurnUsd,
+      savingPerTurnUsd,
+      nextTurnExtraCacheReadEqTokens: -savedTokensPerTurn,
+      breakEvenTurns: savedTokensPerTurn > 0 ? 0 : null,
+    };
+  }
+
+  const cacheMissPenaltyUsd =
+    rates !== null ? (invalidatedTokens * (rates.rebuild - rates.cacheRead)) / 1_000_000 : null;
+  const savingPerTurnUsd =
+    rates !== null ? (savedTokensPerTurn * rates.cacheRead) / 1_000_000 : null;
+  const nextTurnNetExtraUsd =
+    cacheMissPenaltyUsd !== null && savingPerTurnUsd !== null
+      ? cacheMissPenaltyUsd - savingPerTurnUsd
+      : null;
+  const extraReadEqExact = invalidatedTokens * (ratio - 1) - savedTokensPerTurn;
+  const nextTurnExtraCacheReadEqTokens = Math.round(extraReadEqExact);
+
+  let status: CachePaybackStatus;
+  let breakEvenTurns: number | null;
+  if (savedTokensPerTurn <= 0) {
+    status = 'never';
+    breakEvenTurns = null;
+  } else if (invalidatedTokens === 0) {
+    status = 'no-cache-loss';
+    breakEvenTurns = 0;
+  } else if (extraReadEqExact <= 1e-9) {
+    status = 'instant-gain';
+    breakEvenTurns = 1;
+  } else {
+    status = 'payback';
+    const exactTurns = (invalidatedTokens * (ratio - 1)) / savedTokensPerTurn;
+    breakEvenTurns = Math.max(2, Math.ceil(exactTurns - 1e-9));
+  }
+
+  return {
+    status,
+    preservedPrefixTokens,
+    invalidatedTokens,
+    savedTokensPerTurn,
+    pricingSource,
+    model,
+    provider,
+    period,
+    rates,
+    rebuildToReadRatio: ratio,
+    cacheMissPenaltyUsd,
+    nextTurnNetExtraUsd,
+    savingPerTurnUsd,
+    nextTurnExtraCacheReadEqTokens,
+    breakEvenTurns,
   };
 }
 

@@ -272,12 +272,19 @@ function googleRatesForTime(model: string, base: CostRates, time: number): CostR
   return base;
 }
 
-export function makeCostSnapshot(
+export interface ResolvedModelRates {
+  model: string;
+  provider: string;
+  version: string;
+  period: string;
+  rates: CostRates;
+}
+
+function resolveBaseModelRates(
   model: string,
   timestamp: string,
-  usage: CostUsage,
   holiday?: boolean,
-): CostSnapshot | null {
+): ResolvedModelRates | null {
   const price = officialPrice(model);
   const time = Date.parse(timestamp);
   if (!price || !Number.isFinite(time)) return null;
@@ -310,19 +317,64 @@ export function makeCostSnapshot(
   const rates = scale(
     price.provider === 'google' ? googleRatesForTime(price.model, price.rates, time) : price.rates,
   );
+  return {
+    model: price.model,
+    provider: price.provider,
+    version: price.version,
+    period,
+    rates,
+  };
+}
+
+/** Pick active tiered rates for a given total input token size. */
+export function selectRateTier(prices: CostRates, totalInputTokens: number): CostRates {
+  const valid = (value: number) => Number.isFinite(value) && value >= 0;
+  const tier = prices.tiers
+    ?.filter((item) => valid(item.inputTokensAbove) && totalInputTokens > item.inputTokensAbove)
+    .reduce<(CostRates & { inputTokensAbove: number }) | undefined>(
+      (best, item) => (!best || item.inputTokensAbove > best.inputTokensAbove ? item : best),
+      undefined,
+    );
+  return tier ?? prices;
+}
+
+/** Resolve active USD / 1M-token rates for a model at a timestamp and context size. */
+export function resolveEffectiveRates(
+  model: string,
+  timestamp: string,
+  totalInputTokens = 0,
+  holiday?: boolean,
+): ResolvedModelRates | null {
+  const resolved = resolveBaseModelRates(model, timestamp, holiday);
+  if (!resolved) return null;
+  return {
+    ...resolved,
+    rates: selectRateTier(resolved.rates, totalInputTokens),
+  };
+}
+
+export function makeCostSnapshot(
+  model: string,
+  timestamp: string,
+  usage: CostUsage,
+  holiday?: boolean,
+): CostSnapshot | null {
+  const resolved = resolveBaseModelRates(model, timestamp, holiday);
+  if (!resolved) return null;
+  const { provider, rates, period, version } = resolved;
   const amount = estimateCost(usage, rates);
   return amount === null
     ? null
     : {
-        model: price.model,
-        provider: price.provider,
+        model: resolved.model,
+        provider,
         timestamp,
         priceVersion:
-          price.provider === 'deepseek'
-            ? `${price.version}:deepseek-calendar-2026-2027-v2`
-            : price.provider === 'google'
-              ? `${price.version}:google-pricing-2026-11-18-v1`
-              : price.version,
+          provider === 'deepseek'
+            ? `${version}:deepseek-calendar-2026-2027-v2`
+            : provider === 'google'
+              ? `${version}:google-pricing-2026-11-18-v1`
+              : version,
         rates,
         amount,
         period,
@@ -413,13 +465,7 @@ export function estimateCost(usage: CostUsage, prices: CostRates): number | null
   if (![input, output, cacheRead, cacheWrite, longWrite].every(valid) || longWrite > cacheWrite)
     return null;
   const totalInput = input + cacheRead + cacheWrite;
-  const tier = prices.tiers
-    ?.filter((item) => valid(item.inputTokensAbove) && totalInput > item.inputTokensAbove)
-    .reduce<(CostRates & { inputTokensAbove: number }) | undefined>(
-      (best, item) => (!best || item.inputTokensAbove > best.inputTokensAbove ? item : best),
-      undefined,
-    );
-  const rates = tier ?? prices;
+  const rates = selectRateTier(prices, totalInput);
   if (![rates.input, rates.output, rates.cacheRead, rates.cacheWrite].every(valid)) return null;
   return (
     (input * rates.input +
