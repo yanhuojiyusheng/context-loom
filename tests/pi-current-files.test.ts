@@ -176,7 +176,40 @@ test('file current contexts larger than the previous 32 MiB limit remain intact'
     );
     await assert.rejects(
       new PiCurrentFiles([dir], { maxBytes: 1024 }).view('session'),
-      /exceeds|上限/,
+      /超过 1 KiB 上限（当前 33 MiB）/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('file current view honors maxFileBytes separately from projected snapshot maxBytes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-file-max-bytes-'));
+  const path = join(dir, 'session.jsonl');
+  const content = jsonl(
+    header,
+    entry('old', null, { role: 'user', content: 'x'.repeat(2048) }),
+    {
+      type: 'compaction',
+      id: 'comp',
+      parentId: 'old',
+      firstKeptEntryId: 'comp',
+      summary: 'short summary',
+      timestamp: '2026-12-20T00:00:00.000Z',
+    },
+    entry('latest', 'comp', { role: 'user', content: 'hi' }),
+  );
+  await writeFile(path, content);
+  try {
+    // Source file is > 2 KiB, but the projected post-compaction snapshot is < 1 KiB.
+    const view = await new PiCurrentFiles([dir], { maxFileBytes: 8192, maxBytes: 1024 }).view(
+      'session',
+    );
+    assert.ok(view?.snapshot);
+    assert.equal(view.snapshot.messages.length, 2);
+    await assert.rejects(
+      new PiCurrentFiles([dir], { maxFileBytes: 1024, maxBytes: 8192 }).view('session'),
+      /超过 1 KiB 上限/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -50,6 +50,7 @@ export type PiRoutesDeps = {
   log: DiagnosticLog;
   roots: string[];
   piUploadMaxBytes: number;
+  piMaxFileBytes?: number;
   requestBodyTimeoutMs: number;
   readRequestBody: RequestBodyReader;
   sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
@@ -72,6 +73,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     log,
     roots,
     piUploadMaxBytes,
+    piMaxFileBytes,
     requestBodyTimeoutMs,
     readRequestBody,
     sendJson,
@@ -86,7 +88,9 @@ export function createPiRoutes(deps: PiRoutesDeps) {
   } = deps;
 
   const piCurrent = new PiCurrentBroker();
-  const piCurrentFiles = new PiCurrentFiles(roots);
+  const piCurrentFiles = new PiCurrentFiles(roots, {
+    ...(piMaxFileBytes !== undefined ? { maxFileBytes: piMaxFileBytes } : {}),
+  });
   let piUploadBytes = 0;
 
   const readCurrentRequest = async (

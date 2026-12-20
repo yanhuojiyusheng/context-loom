@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PiCurrentView, PiNativeContext } from './pi-current.ts';
-import { piCurrentMaxBytes } from './pi-current-limits.ts';
+import { defaultPiMaxFileBytes, formatByteSize, piCurrentMaxBytes } from './pi-current-limits.ts';
 import {
   PiHistoryParser,
   type PiRecord,
@@ -68,9 +68,12 @@ export async function readPiRecordedSource(
   const { handle, stat: before } = await openVerifiedPiFile(source);
   try {
     const size = options.limitBytes ?? before.size;
-    const maxBytes = options.maxBytes ?? piCurrentMaxBytes;
-    if (size > maxBytes || size < 0 || size > before.size)
-      throw new Error('Pi record exceeds its byte limit or was truncated');
+    const maxBytes = options.maxBytes ?? defaultPiMaxFileBytes;
+    if (size < 0 || size > before.size) throw new Error('Pi record was truncated before reading');
+    if (size > maxBytes)
+      throw new Error(
+        `Pi record exceeds byte limit (${formatByteSize(size)} > ${formatByteSize(maxBytes)})`,
+      );
     const parser = new PiHistoryParser();
     const digest = createHash('sha256');
     const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(1, size)));
@@ -115,6 +118,7 @@ export async function readPiRecordedSource(
 export class PiCurrentFiles {
   private readonly roots: readonly string[];
   private readonly maxBytes: number;
+  private readonly maxFileBytes: number;
   private readonly now: () => number;
   private indexedAt = -Infinity;
   private indexing: Promise<void> | undefined;
@@ -128,10 +132,16 @@ export class PiCurrentFiles {
   private readonly viewWaiters: Array<() => void> = [];
   constructor(
     roots: readonly string[],
-    options: { maxBytes?: number; cacheMaxBytes?: number; now?: () => number } = {},
+    options: {
+      maxBytes?: number;
+      maxFileBytes?: number;
+      cacheMaxBytes?: number;
+      now?: () => number;
+    } = {},
   ) {
     this.roots = roots;
     this.maxBytes = options.maxBytes ?? piCurrentMaxBytes;
+    this.maxFileBytes = options.maxFileBytes ?? options.maxBytes ?? defaultPiMaxFileBytes;
     this.cacheMaxBytes = options.cacheMaxBytes ?? piCurrentMaxBytes;
     this.now = options.now ?? (() => performance.now());
   }
@@ -306,8 +316,10 @@ export class PiCurrentFiles {
     try {
       handle = await this.opened(source);
       const before = await handle.stat();
-      if (before.size > this.maxBytes)
-        throw new Error(`Pi 会话记录超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
+      if (before.size > this.maxFileBytes)
+        throw new Error(
+          `Pi 会话记录超过 ${formatByteSize(this.maxFileBytes)} 上限（当前 ${formatByteSize(before.size)}）`,
+        );
       const key = `${source.path}:${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`;
       const cache = this.cached.get(sessionId);
       if (!refresh && cache?.key === key) {
@@ -387,7 +399,7 @@ export class PiCurrentFiles {
       };
       const bytes = Buffer.byteLength(JSON.stringify(snapshot));
       if (bytes > this.maxBytes)
-        throw new Error(`Pi 当前上下文超过 ${this.maxBytes / 1024 / 1024} MiB 上限`);
+        throw new Error(`Pi 当前上下文超过 ${formatByteSize(this.maxBytes)} 上限`);
       const view: PiCurrentView = {
         state: 'ready',
         sessionId,

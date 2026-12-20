@@ -12,6 +12,7 @@ import {
   workerData,
 } from 'node:worker_threads';
 import type { AsyncStorage } from './async-storage.ts';
+import { defaultPiMaxFileBytes, formatByteSize } from './pi-current-limits.ts';
 import {
   hydratePiEntries,
   type PiHistoryEntry,
@@ -173,8 +174,11 @@ async function snapshot(
 ): Promise<Snapshot> {
   if (isCancelled?.()) throw new Error('Snapshot job disconnected');
   const before = await lstat(job.path);
-  if (!before.isFile() || before.size > job.maxBytes)
-    throw new Error('File exceeds limit or is not regular');
+  if (!before.isFile()) throw new Error('File is not a regular file');
+  if (before.size > job.maxBytes)
+    throw new Error(
+      `File exceeds limit (${formatByteSize(before.size)} > ${formatByteSize(job.maxBytes)})`,
+    );
   const handle = await open(job.path, openFlags);
   let parser = new PiHistoryParser(undefined, { rawOnly: true });
   const buffer = Buffer.allocUnsafe(Math.min(readChunk, Math.max(1, before.size)));
@@ -678,7 +682,7 @@ export class PiSync {
   constructor(storage: Store, options: PiSyncOptions) {
     this.storage = storage;
     this.options = options;
-    this.maxFileBytes = options.maxFileBytes ?? 512 * 1024 * 1024;
+    this.maxFileBytes = options.maxFileBytes ?? defaultPiMaxFileBytes;
     this.batchEntries = options.batchEntries ?? 256;
     this.maxFiles = options.maxFiles ?? 10000;
     if (
@@ -1338,12 +1342,13 @@ export class PiSync {
                 active?.checkpoint?.header?.version === 3;
               const job = { path, root, maxBytes: this.maxFileBytes, metadataOnly: true };
               const before = await lstat(path);
-              if (
-                !before.isFile() ||
-                before.size > this.maxFileBytes ||
-                !isInsideSyncRoot(root, await realpath(path))
-              )
-                throw new Error('File exceeds limit or is outside sync root');
+              if (!before.isFile()) throw new Error('File is not a regular file');
+              if (before.size > this.maxFileBytes)
+                throw new Error(
+                  `File exceeds limit (${formatByteSize(before.size)} > ${formatByteSize(this.maxFileBytes)})`,
+                );
+              if (!isInsideSyncRoot(root, await realpath(path)))
+                throw new Error('File is outside sync root');
               const signature = {
                 identity: identity(before),
                 size: before.size,

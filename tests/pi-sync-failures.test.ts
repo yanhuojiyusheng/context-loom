@@ -4,6 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import {
+  configuredPiMaxFileBytes,
+  defaultPiMaxFileBytes,
+  formatByteSize,
+} from '../src/pi-current-limits.ts';
 import { PiSync } from '../src/pi-sync.ts';
 import { ReadDeadlineError, readScope } from '../src/read-deadline.ts';
 
@@ -259,6 +264,46 @@ test('sync skips all-NUL crash-hole lines, warns, and imports surrounding valid 
     assert.equal(records.length, 1);
   } finally {
     await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('configuredPiMaxFileBytes defaults to 2 GiB, accepts LOOM_PI_MAX_FILE_BYTES, and rejects invalid values', () => {
+  assert.equal(defaultPiMaxFileBytes, 2 * 1024 * 1024 * 1024);
+  assert.equal(configuredPiMaxFileBytes({}), defaultPiMaxFileBytes);
+  assert.equal(configuredPiMaxFileBytes({ LOOM_PI_MAX_FILE_BYTES: '' }), defaultPiMaxFileBytes);
+  assert.equal(configuredPiMaxFileBytes({ LOOM_PI_MAX_FILE_BYTES: '1048576' }), 1048576);
+  assert.equal(formatByteSize(defaultPiMaxFileBytes), '2 GiB');
+  assert.equal(formatByteSize(512 * 1024 * 1024), '512 MiB');
+  for (const raw of ['0', '-10', '1.5', 'abc', '9007199254740992']) {
+    assert.throws(
+      () => configuredPiMaxFileBytes({ LOOM_PI_MAX_FILE_BYTES: raw }),
+      /LOOM_PI_MAX_FILE_BYTES/,
+    );
+  }
+});
+
+test('sync reports an explicit size-limit failure distinct from outside-sync-root errors', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-size-limit-')));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const path = join(root, 'big.jsonl');
+  await writeFile(path, session('big'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const strict = new PiSync(storage, { roots: [root], maxFileBytes: 32 });
+  const relaxed = new PiSync(storage, { roots: [root], maxFileBytes: 4096 });
+  try {
+    await strict.scan();
+    const failure = (await storage.getPiSyncState())?.failures?.[0];
+    assert.equal(failure?.path, path);
+    assert.match(failure?.error ?? '', /File exceeds limit \(.*> 32 B\)/);
+    assert.doesNotMatch(failure?.error ?? '', /outside sync root/);
+    await relaxed.scan();
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+  } finally {
+    await strict.stop();
+    await relaxed.stop();
     await storage.close();
     await rm(dir, { recursive: true, force: true });
   }

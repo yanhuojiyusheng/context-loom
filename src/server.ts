@@ -7,7 +7,7 @@ import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { piContextRequest } from './pi-current-context.ts';
-import { piCurrentMaxBytes } from './pi-current-limits.ts';
+import { configuredPiMaxFileBytes, piCurrentMaxBytes } from './pi-current-limits.ts';
 import type { PiRecord } from './pi-history.ts';
 import { PiPayloadStore } from './pi-payload.ts';
 import { canonicalPiMessage } from './pi-reconstructed.ts';
@@ -67,6 +67,7 @@ export function createLoomServer({
   readTimeoutMs = defaultReadTimeoutMs,
   overviewTimeoutMs = defaultOverviewTimeoutMs,
   piUploadMaxBytes = Math.max(piCurrentMaxBytes, piRequestJournalMaxBytes),
+  piMaxFileBytes = configuredPiMaxFileBytes(),
   webRoot = projectRoot,
   encode,
 }: {
@@ -81,6 +82,7 @@ export function createLoomServer({
   /** Independent deadline for background full-database overview refreshes. */
   overviewTimeoutMs?: number;
   piUploadMaxBytes?: number;
+  piMaxFileBytes?: number;
   webRoot?: string;
   /** Slice sizes for read-response encoding; tests inject a yield to observe hand-offs. */
   encode?: EncodeOptions;
@@ -118,6 +120,7 @@ export function createLoomServer({
   const sync = new PiSync(storage, {
     roots,
     storageFormat: piStorageFormat,
+    maxFileBytes: piMaxFileBytes,
     onWarning: (message) => warn(message),
   });
   let piMutation = false;
@@ -274,6 +277,7 @@ export function createLoomServer({
     log,
     roots,
     piUploadMaxBytes,
+    piMaxFileBytes,
     requestBodyTimeoutMs,
     readRequestBody,
     sendJson,
