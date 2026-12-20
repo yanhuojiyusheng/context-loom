@@ -1552,7 +1552,11 @@ export class PiSync {
                   snapshot: value,
                   checkedAt: fast && verified ? verified.checkedAt : Date.now(),
                 });
-                if (value.skippedNullLines) {
+                const alreadySyncedUnchanged =
+                  active !== undefined &&
+                  active.offset === value.offset &&
+                  active.checkpoint?.hash === value.hash;
+                if (value.skippedNullLines && !alreadySyncedUnchanged) {
                   const sample = value.skippedNullLines.lines.join(', ');
                   const suffix =
                     value.skippedNullLines.count > value.skippedNullLines.lines.length ? ' 等' : '';

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -264,6 +264,131 @@ test('sync skips all-NUL crash-hole lines, warns, and imports surrounding valid 
     assert.equal(records.length, 1);
   } finally {
     await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('unchanged synced files do not re-emit skipped-NUL warnings on full re-verification, while newly appended NUL lines warn again', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-nul-dedup-')));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const legacyPath = join(root, 'legacy-nul.jsonl');
+  const modernPath = join(root, 'modern-nul.jsonl');
+  await writeFile(
+    legacyPath,
+    Buffer.concat([
+      Buffer.from(`${JSON.stringify({ type: 'session', version: 1, id: 'legacy-nul' })}\n`),
+      Buffer.from(
+        `${JSON.stringify({ type: 'message', message: { role: 'user', content: 'hi' } })}\n`,
+      ),
+      Buffer.alloc(128, 0),
+      Buffer.from(
+        `\n${JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'assistant',
+            provider: 'openai',
+            model: 'gpt-5',
+            content: [{ type: 'text', text: 'ok' }],
+          },
+        })}\n`,
+      ),
+    ]),
+  );
+  await writeFile(
+    modernPath,
+    Buffer.concat([
+      Buffer.from(`${JSON.stringify({ type: 'session', version: 3, id: 'modern-nul' })}\n`),
+      Buffer.from(
+        `${JSON.stringify({
+          type: 'message',
+          id: 'u1',
+          parentId: null,
+          timestamp: '2026-12-19T13:36:58.000Z',
+          message: { role: 'user', content: 'hi' },
+        })}\n`,
+      ),
+      Buffer.alloc(128, 0),
+      Buffer.from(
+        `\n${JSON.stringify({
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: '2026-12-19T13:37:00.000Z',
+          message: {
+            role: 'assistant',
+            provider: 'openai',
+            model: 'gpt-5',
+            content: [{ type: 'text', text: 'ok' }],
+          },
+        })}\n`,
+      ),
+    ]),
+  );
+  const warnings: string[] = [];
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const firstSync = new PiSync(storage, {
+    roots: [root],
+    onWarning: (message) => warnings.push(message),
+  });
+  let secondSync: PiSync | undefined;
+  try {
+    await firstSync.scan();
+    assert.equal(warnings.length, 2);
+    assert.ok(
+      warnings.some((item) => item.includes('legacy-nul.jsonl') && item.includes('第 3 行')),
+    );
+    assert.ok(
+      warnings.some((item) => item.includes('modern-nul.jsonl') && item.includes('第 3 行')),
+    );
+
+    // Bump mtime without changing bytes and start a fresh PiSync to force full re-verification.
+    const bumped = new Date(Date.now() + 60_000);
+    await utimes(legacyPath, bumped, bumped);
+    await utimes(modernPath, bumped, bumped);
+    warnings.length = 0;
+    secondSync = new PiSync(storage, {
+      roots: [root],
+      onWarning: (message) => warnings.push(message),
+    });
+    await secondSync.scan();
+    assert.deepEqual(warnings, []);
+
+    // Appending a new NUL crash line + valid turn must still emit a fresh warning for the new line.
+    await appendFile(
+      modernPath,
+      Buffer.concat([
+        Buffer.alloc(64, 0),
+        Buffer.from(
+          `\n${JSON.stringify({
+            type: 'message',
+            id: 'u2',
+            parentId: 'a1',
+            timestamp: '2026-12-19T13:38:00.000Z',
+            message: { role: 'user', content: 'again' },
+          })}\n${JSON.stringify({
+            type: 'message',
+            id: 'a2',
+            parentId: 'u2',
+            timestamp: '2026-12-19T13:38:05.000Z',
+            message: {
+              role: 'assistant',
+              provider: 'openai',
+              model: 'gpt-5',
+              content: [{ type: 'text', text: 'ok2' }],
+            },
+          })}\n`,
+        ),
+      ]),
+    );
+    await secondSync.scan();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? '', /第 5 行/);
+    assert.match(warnings[0] ?? '', /modern-nul\.jsonl/);
+  } finally {
+    await secondSync?.stop();
+    await firstSync.stop();
     await storage.close();
     await rm(dir, { recursive: true, force: true });
   }
