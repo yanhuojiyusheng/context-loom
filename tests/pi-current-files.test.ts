@@ -127,8 +127,18 @@ test('file context retains complete lines during appends and reports malformed r
     assert.equal((await files.view('session'))?.snapshot?.partial, true);
     await writeFile(path, prefix + jsonl(entry('b', 'a', { role: 'assistant', content: [] })));
     assert.equal((await files.view('session'))?.snapshot?.partial, false);
+    await writeFile(
+      path,
+      Buffer.concat([
+        Buffer.from(prefix),
+        Buffer.alloc(64, 0),
+        Buffer.from('\n'),
+        Buffer.from(jsonl(entry('b', 'a', { role: 'assistant', content: [] }))),
+      ]),
+    );
+    assert.equal((await files.view('session', undefined, true))?.snapshot?.messages.length, 2);
     await writeFile(path, `${prefix}{broken}\n`);
-    await assert.rejects(files.view('session'), /invalid-json|损坏/);
+    await assert.rejects(files.view('session', undefined, true), /invalid-json|损坏/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

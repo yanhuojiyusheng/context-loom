@@ -484,3 +484,70 @@ test('hydratePiEntries aligns v1 firstKeptEntryIndex and hookMessage migration w
   assert.equal(projection.diagnostics.length, 0);
   assert.equal(projection.messages[1]?.role, 'custom');
 });
+
+test('skips all-NUL crash-hole complete lines after header while keeping offsets and strict JSON validation', () => {
+  const header = { type: 'session', id: 's', version: 3 };
+  const first = {
+    type: 'message',
+    id: 'a',
+    parentId: null,
+    message: { role: 'user', content: 'hi' },
+  };
+  const second = {
+    type: 'message',
+    id: 'b',
+    parentId: 'a',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+  };
+  const nulLine = Buffer.concat([Buffer.alloc(2803, 0), Buffer.from('\n')]);
+  const nulCrLfLine = Buffer.concat([Buffer.alloc(16, 0), Buffer.from('\r\n')]);
+  const trailingNul = Buffer.alloc(64, 0);
+  const content = Buffer.concat([
+    jsonl(header, first),
+    nulLine,
+    nulCrLfLine,
+    jsonl(second),
+    trailingNul,
+  ]);
+  const whole = parsePiHistory(content);
+  assert.deepEqual(whole.diagnostics, []);
+  assert.deepEqual(whole.skippedNullLines, { count: 2, lines: [3, 4] });
+  assert.deepEqual(
+    whole.entries.map((item) => ({ id: item.id, line: item.line })),
+    [
+      { id: 'a', line: 2 },
+      { id: 'b', line: 5 },
+    ],
+  );
+  assert.equal(whole.committedBytes, content.length - trailingNul.length);
+  assert.equal(
+    whole.entries[1]?.offset,
+    jsonl(header, first).length + nulLine.length + nulCrLfLine.length,
+  );
+
+  // Chunked streaming across 1-byte boundaries matches whole-buffer parsing.
+  const streamed = new PiHistoryParser();
+  for (let offset = 0; offset < content.length; offset += 7)
+    streamed.push(content.subarray(offset, offset + 7));
+  assert.deepEqual(streamed.finish(), whole);
+
+  // Checkpoint resume right before the NUL line keeps line numbers and offsets aligned.
+  const prefix = jsonl(header, first);
+  const resumed = new PiHistoryParser({ header, offset: prefix.length, line: 2 });
+  resumed.push(content.subarray(prefix.length));
+  assert.deepEqual(resumed.finish(), { ...whole, entries: whole.entries.slice(1) });
+
+  // All-NUL lines before the session header are still rejected.
+  const nulHeader = parsePiHistory(
+    Buffer.concat([Buffer.alloc(32, 0), Buffer.from('\n'), jsonl(header)]),
+  );
+  assert.equal(nulHeader.diagnostics[0]?.code, 'invalid-json');
+  assert.equal(nulHeader.diagnostics[0]?.line, 1);
+
+  // Mixed NUL and non-NUL garbage on a complete line is still rejected strictly.
+  const mixed = parsePiHistory(
+    Buffer.concat([jsonl(header), Buffer.from('\0\0{"type":"message"}\n')]),
+  );
+  assert.equal(mixed.diagnostics[0]?.code, 'invalid-json');
+  assert.equal(mixed.diagnostics[0]?.line, 2);
+});

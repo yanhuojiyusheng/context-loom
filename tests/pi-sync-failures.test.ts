@@ -205,3 +205,61 @@ test('a page request abort during a priority scan does not become a sync failure
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('sync skips all-NUL crash-hole lines, warns, and imports surrounding valid turns', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-nul-line-')));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const filePath = join(root, 'crashed.jsonl');
+  const header = JSON.stringify({ type: 'session', version: 3, id: 'nul-session' });
+  const user = JSON.stringify({
+    type: 'message',
+    id: 'u1',
+    parentId: null,
+    timestamp: '2026-12-19T13:36:58.000Z',
+    message: { role: 'user', content: 'hello' },
+  });
+  const assistant = JSON.stringify({
+    type: 'message',
+    id: 'a1',
+    parentId: 'u1',
+    timestamp: '2026-12-19T15:14:16.000Z',
+    message: {
+      role: 'assistant',
+      provider: 'openai',
+      model: 'gpt-5',
+      content: [{ type: 'text', text: 'recovered' }],
+    },
+  });
+  await writeFile(
+    filePath,
+    Buffer.concat([
+      Buffer.from(`${header}\n${user}\n`),
+      Buffer.alloc(1396, 0),
+      Buffer.from(`\n${assistant}\n`),
+      Buffer.alloc(128, 0),
+    ]),
+  );
+  const warnings: string[] = [];
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, {
+    roots: [root],
+    onWarning: (message) => warnings.push(message),
+  });
+  try {
+    await sync.scan();
+    const state = await storage.getPiSyncState();
+    assert.equal(state?.phase, 'idle');
+    assert.equal(state?.failed, 0);
+    assert.equal(state?.error, null);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? '', /第 3 行/);
+    assert.match(warnings[0] ?? '', /crashed\.jsonl/);
+    const records = await storage.list(['nul-session']);
+    assert.equal(records.length, 1);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

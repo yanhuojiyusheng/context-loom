@@ -95,12 +95,6 @@ export function createLoomServer({
       .filter(Boolean)
       .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
   ];
-  const sync = new PiSync(storage, { roots, storageFormat: piStorageFormat });
-  let piMutation = false;
-  let syncStarted = false;
-  const sessionRequests = new Map<string, number>();
-  // Shared with the storage worker: 0 accepts arrivals, 1 cancels cleanup, 2 seals commit.
-  let cleanupActivity: CleanupActivity | undefined;
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -121,6 +115,16 @@ export function createLoomServer({
     }
     if (printedMessage !== false) console.error(`[loom] ${printedMessage}`);
   };
+  const sync = new PiSync(storage, {
+    roots,
+    storageFormat: piStorageFormat,
+    onWarning: (message) => warn(message),
+  });
+  let piMutation = false;
+  let syncStarted = false;
+  const sessionRequests = new Map<string, number>();
+  // Shared with the storage worker: 0 accepts arrivals, 1 cancels cleanup, 2 seals commit.
+  let cleanupActivity: CleanupActivity | undefined;
   const warnError = (message: string, error: unknown) => {
     const details = diagnosticError(error);
     const printed = Object.keys(details).length ? `${message} ${JSON.stringify(details)}` : message;

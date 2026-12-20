@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   isMainThread,
@@ -17,6 +17,7 @@ import {
   type PiHistoryEntry,
   PiHistoryParser,
   type PiRecord,
+  type PiSkippedNullLines,
 } from './pi-history.ts';
 import {
   appendSegment,
@@ -56,6 +57,7 @@ type Snapshot = {
   fullHash: string | undefined;
   segments?: IntegritySegment[];
   segmentsValid?: boolean;
+  skippedNullLines?: PiSkippedNullLines;
 };
 type Job = {
   path: string;
@@ -275,7 +277,8 @@ async function snapshot(
       }
       parser.drain();
     }
-    const diagnostics = parser.finish().diagnostics;
+    const finished = parser.finish();
+    const diagnostics = finished.diagnostics;
     if (diagnostics.length)
       throw new Error(
         `Invalid session: ${diagnostics
@@ -316,7 +319,7 @@ async function snapshot(
       : undefined;
     const after = await handle.stat();
     const sessionId = parser.sessionId;
-    const header = parser.finish().header;
+    const header = finished.header;
     if (
       !sessionId ||
       !header ||
@@ -341,6 +344,7 @@ async function snapshot(
       fullHash,
       ...(segments ? { segments } : {}),
       ...(segmentsValid !== undefined ? { segmentsValid } : {}),
+      ...(finished.skippedNullLines ? { skippedNullLines: finished.skippedNullLines } : {}),
     };
   } finally {
     await handle.close();
@@ -599,6 +603,7 @@ export type PiSyncOptions = {
   maxFileBytes?: number;
   batchEntries?: number;
   maxFiles?: number;
+  onWarning?: (message: string) => void;
 };
 
 /** Explicit roots only. Does not start until start() or scan() is called. */
@@ -1475,6 +1480,14 @@ export class PiSync {
                   snapshot: value,
                   checkedAt: fast && verified ? verified.checkedAt : Date.now(),
                 });
+                if (value.skippedNullLines) {
+                  const sample = value.skippedNullLines.lines.join(', ');
+                  const suffix =
+                    value.skippedNullLines.count > value.skippedNullLines.lines.length ? ' 等' : '';
+                  this.options.onWarning?.(
+                    `Pi 历史文件含 ${value.skippedNullLines.count} 行全 NUL 损坏空洞（第 ${sample}${suffix} 行），已跳过并同步其余内容：${basename(path)}`,
+                  );
+                }
               }
               if (!seen.has(value.identity)) {
                 seen.add(value.identity);

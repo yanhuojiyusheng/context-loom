@@ -20,16 +20,38 @@ export interface PiHistoryDiagnostic {
   message: string;
 }
 
+export interface PiSkippedNullLines {
+  count: number;
+  lines: number[];
+}
+
 export interface PiHistoryParseResult {
   header: PiRecord | null;
   entries: PiHistoryEntry[];
   /** Bytes through the last valid complete line; retain the rest for retry. */
   committedBytes: number;
   diagnostics: PiHistoryDiagnostic[];
+  /** Complete lines made solely of 0x00 bytes (ext4/crash holes after pi appended '\n'). */
+  skippedNullLines?: PiSkippedNullLines;
 }
 
 function isRecord(value: unknown): value is PiRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * True when a complete line consists exclusively of NUL (0x00) bytes (optionally ending in CR).
+ * Filesystem crashes without fsync can leave zero-filled extents at the tail of an appended JSONL
+ * file, and pi's loader appends `\n` on resume while skipping malformed lines.
+ */
+function isAllNullLine(line: Buffer): boolean {
+  let end = line.length;
+  if (end > 0 && line[end - 1] === 13) end--;
+  if (end === 0) return false;
+  for (let index = 0; index < end; index++) {
+    if (line[index] !== 0) return false;
+  }
+  return true;
 }
 
 /** Parse a snapshot from byte zero, without accessing or modifying the source file. */
@@ -55,6 +77,8 @@ export class PiHistoryParser {
   private readonly entries: PiHistoryEntry[] = [];
   private readonly legacyIds: string[] = [];
   private readonly diagnostics: PiHistoryDiagnostic[] = [];
+  private skippedNullLineCount = 0;
+  private readonly skippedNullLines: number[] = [];
   private committedBytes = 0;
   private halted = false;
   private readonly rawOnly: boolean;
@@ -148,12 +172,26 @@ export class PiHistoryParser {
       entries: this.entries,
       committedBytes: this.committedBytes,
       diagnostics: this.diagnostics,
+      ...(this.skippedNullLineCount > 0
+        ? {
+            skippedNullLines: {
+              count: this.skippedNullLineCount,
+              lines: [...this.skippedNullLines],
+            },
+          }
+        : {}),
     };
   }
 
   private accept(line: Buffer): boolean {
     this.line++;
     const bytes = line.length + 1;
+    if (this.header && isAllNullLine(line)) {
+      this.skippedNullLineCount++;
+      if (this.skippedNullLines.length < 10) this.skippedNullLines.push(this.line);
+      this.committedBytes += bytes;
+      return true;
+    }
     let content: string;
     try {
       content = this.decoder.decode(line).trim();
