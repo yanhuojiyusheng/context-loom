@@ -409,6 +409,78 @@ function entryMessages(entry: PiHistoryEntry, diagnostics: PiHistoryDiagnostic[]
   return [];
 }
 
+function applyContextEdits(
+  contextEntries: readonly PiHistoryEntry[],
+  diagnostics: PiHistoryDiagnostic[],
+  emit: (sourceEntry: PiHistoryEntry, messages: PiRecord[]) => void,
+  editedMessageCache?: WeakMap<PiHistoryEntry, WeakMap<PiRecord, PiRecord>>,
+): void {
+  const edits = new Map<string, PiHistoryEntry>();
+  for (const entry of contextEntries) {
+    if (entry.type === 'context_edit' && typeof entry.data.targetId === 'string')
+      edits.set(entry.data.targetId, entry);
+  }
+  for (let i = 0; i < contextEntries.length; i++) {
+    const sourceEntry = contextEntries[i];
+    if (!sourceEntry) continue;
+    let messages =
+      sourceEntry.type === 'compaction' && i > 0 ? [] : entryMessages(sourceEntry, diagnostics);
+    const edit = edits.get(sourceEntry.id);
+    if (edit) {
+      const replacement = edit.data.replacement;
+      if (replacement === null) messages = [];
+      else if (isRecord(replacement) && 'content' in replacement) {
+        let perEdit = editedMessageCache?.get(edit);
+        if (editedMessageCache && !perEdit) {
+          perEdit = new WeakMap<PiRecord, PiRecord>();
+          editedMessageCache.set(edit, perEdit);
+        }
+        messages = messages.map((message) => {
+          if (
+            typeof message.role !== 'string' ||
+            !['user', 'assistant', 'toolResult', 'custom'].includes(message.role)
+          )
+            return message;
+          const cached = perEdit?.get(message);
+          if (cached) return cached;
+          const content =
+            (message.role === 'assistant' || message.role === 'toolResult') &&
+            typeof replacement.content === 'string'
+              ? [{ type: 'text', text: replacement.content }]
+              : replacement.content;
+          const edited = { ...message, content };
+          perEdit?.set(message, edited);
+          return edited;
+        });
+      } else
+        diagnostics.push({
+          code: 'invalid-context-edit',
+          entryId: edit.id,
+          message: 'Context edit has invalid replacement',
+        });
+    }
+    emit(sourceEntry, messages);
+  }
+}
+
+/** Project an already-resolved compaction/context entry slice without building wrapper objects. */
+export function projectPiContextMessages(
+  contextEntries: readonly PiHistoryEntry[],
+  diagnostics: PiHistoryDiagnostic[] = [],
+  editedMessageCache?: WeakMap<PiHistoryEntry, WeakMap<PiRecord, PiRecord>>,
+): PiRecord[] {
+  const messages: PiRecord[] = [];
+  applyContextEdits(
+    contextEntries,
+    diagnostics,
+    (_sourceEntry, projected) => {
+      for (const message of projected) messages.push(message);
+    },
+    editedMessageCache,
+  );
+  return messages;
+}
+
 /** Project source entries; this does not claim to reconstruct an actual model request. */
 export function projectPiBranch(
   entries: readonly PiHistoryEntry[],
@@ -485,44 +557,10 @@ export function projectPiBranch(
       ...result.path.slice(index + 1),
     ];
   }
-  const edits = new Map<string, PiHistoryEntry>();
-  for (const entry of result.contextEntries) {
-    if (entry.type === 'context_edit' && typeof entry.data.targetId === 'string')
-      edits.set(entry.data.targetId, entry);
-  }
-  result.projectedEntries = result.contextEntries.map((sourceEntry, i) => {
-    let messages =
-      sourceEntry.type === 'compaction' && i > 0
-        ? []
-        : entryMessages(sourceEntry, result.diagnostics);
-    const edit = edits.get(sourceEntry.id);
-    if (edit) {
-      const replacement = edit.data.replacement;
-      if (replacement === null) messages = [];
-      else if (isRecord(replacement) && 'content' in replacement) {
-        messages = messages.map((message) => {
-          if (
-            typeof message.role !== 'string' ||
-            !['user', 'assistant', 'toolResult', 'custom'].includes(message.role)
-          )
-            return message;
-          const content =
-            (message.role === 'assistant' || message.role === 'toolResult') &&
-            typeof replacement.content === 'string'
-              ? [{ type: 'text', text: replacement.content }]
-              : replacement.content;
-          return { ...message, content };
-        });
-      } else
-        result.diagnostics.push({
-          code: 'invalid-context-edit',
-          entryId: edit.id,
-          message: 'Context edit has invalid replacement',
-        });
-    }
-    return { sourceEntry, messages };
+  applyContextEdits(result.contextEntries, result.diagnostics, (sourceEntry, messages) => {
+    result.projectedEntries.push({ sourceEntry, messages });
+    for (const message of messages) result.messages.push(message);
   });
-  result.messages = result.projectedEntries.flatMap((entry) => entry.messages);
   return result;
 }
 

@@ -5,6 +5,7 @@ import {
   piHistorySystemPrompt,
   piHistoryTools,
   projectPiBranch,
+  projectPiContextMessages,
 } from './pi-history.ts';
 import { object } from './protocol.ts';
 import type { PiSource, RequestBody } from './storage.ts';
@@ -254,6 +255,8 @@ export function* reconstructPiRequests(
   entries: readonly PiHistoryEntry[],
   minOffset = 0,
 ): Generator<PiRequestImport> {
+  const isRecord = (value: unknown): value is PiRecord =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
   const index = new Map(entries.map((entry) => [entry.id, entry]));
   type Unit = { value: PiRecord; hash: string; bytes: number };
   const hashed = (value: PiRecord): Unit => {
@@ -264,35 +267,174 @@ export function* reconstructPiRequests(
       bytes: Buffer.byteLength(text),
     };
   };
-  const converted = new WeakMap<PiRecord, Unit>();
+  // Keep unit hashes/sizes for all seen messages (tiny), and cache converted payloads only for
+  // small messages (<= 64 KiB, bounded at 64 MiB total). Large base64 image messages stay out of
+  // the value cache so they never pin flattened data-URL copies or thrash small-message hits;
+  // re-wrapping them via canonicalPiMessage only allocates a tiny ConsString while unitMeta avoids
+  // re-serializing or re-hashing them.
+  const maxSingleCachedValueBytes = 64 * 1024;
+  const maxCachedValueBytes = 64 * 1024 * 1024;
+  const unitMeta = new WeakMap<PiRecord, { hash: string; bytes: number }>();
+  const unitValues = new Map<PiRecord, { value: PiRecord; bytes: number }>();
+  const editedMessageCache = new WeakMap<PiHistoryEntry, WeakMap<PiRecord, PiRecord>>();
+  let cachedValueBytes = 0;
   const tools = new WeakMap<PiRecord, Unit>();
   const systems = new Map<string, Unit>();
   const messageUnit = (message: PiRecord): Unit => {
-    let unit = converted.get(message);
-    if (!unit) {
-      unit = hashed(canonicalPiMessage(message));
-      converted.set(message, unit);
+    const meta = unitMeta.get(message);
+    const cached = unitValues.get(message);
+    if (meta && cached) return { value: cached.value, hash: meta.hash, bytes: meta.bytes };
+    const value = canonicalPiMessage(message);
+    let resolved = meta;
+    if (!resolved) {
+      const text = JSON.stringify(value);
+      resolved = {
+        hash: createHash('sha256').update(text).digest('hex'),
+        bytes: Buffer.byteLength(text),
+      };
+      unitMeta.set(message, resolved);
     }
-    return unit;
+    if (resolved.bytes <= maxSingleCachedValueBytes) {
+      unitValues.set(message, { value, bytes: resolved.bytes });
+      cachedValueBytes += resolved.bytes;
+      while (cachedValueBytes > maxCachedValueBytes) {
+        const oldest = unitValues.entries().next().value;
+        if (!oldest) break;
+        unitValues.delete(oldest[0]);
+        cachedValueBytes -= oldest[1].bytes;
+      }
+    }
+    return { value, hash: resolved.hash, bytes: resolved.bytes };
   };
   const responses = entries.filter(
     (entry) => entry.type === 'message' && object(entry.data.message).role === 'assistant',
   );
-  // Validate every selected input before exposing the first import, caching each branch
-  // projection once so sibling replies and the emission pass do not project the same branch twice.
-  const projections = new Map<string, ReturnType<typeof projectPiBranch>>();
+  // Pre-validate every response branch before yielding the first import in O(N) memory instead of
+  // retaining O(N²) full branch projections across thousands of assistant turns.
+  let hasSuspectEntry = false;
+  for (const entry of entries) {
+    if (entry.type === 'message') {
+      if (!isRecord(entry.data.message)) {
+        hasSuspectEntry = true;
+        break;
+      }
+    } else if (entry.type === 'context_edit' && typeof entry.data.targetId === 'string') {
+      const replacement = entry.data.replacement;
+      if (replacement !== null && !(isRecord(replacement) && 'content' in replacement)) {
+        hasSuspectEntry = true;
+        break;
+      }
+    }
+  }
+  const validatedChain = new Set<string>();
+  const lastCompaction = new Map<string, PiHistoryEntry | null>();
+  const lastModelProvider = new Map<string, string | null>();
+  const compactionKeptEntries = new Map<string, PiHistoryEntry[] | null>();
+  const validatedSuspectParents = new Set<string>();
+  const projectionError = (response: PiHistoryEntry): Error => {
+    const projection = projectPiBranch(entries, response.parentId, index);
+    return new Error(
+      `Unable to reconstruct Pi request ${response.id}: ${projection.diagnostics.map((value) => value.code).join(', ')}`,
+    );
+  };
   for (const response of responses) {
     if (response.parentId === null) continue;
-    let projection = projections.get(response.parentId);
-    if (!projection) {
-      projection = projectPiBranch(entries, response.parentId, index);
-      projections.set(response.parentId, projection);
+    if (!validatedChain.has(response.parentId)) {
+      const chain: PiHistoryEntry[] = [];
+      const visiting = new Set<string>();
+      let cursor: string | null = response.parentId;
+      let baseCompaction: PiHistoryEntry | null = null;
+      let baseProvider: string | null = null;
+      while (cursor !== null) {
+        if (validatedChain.has(cursor)) {
+          baseCompaction = lastCompaction.get(cursor) ?? null;
+          baseProvider = lastModelProvider.get(cursor) ?? null;
+          break;
+        }
+        if (visiting.has(cursor)) throw projectionError(response);
+        const node = index.get(cursor);
+        if (!node) throw projectionError(response);
+        visiting.add(cursor);
+        chain.push(node);
+        cursor = node.parentId;
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const node = chain[i];
+        if (!node) continue;
+        validatedChain.add(node.id);
+        if (node.type === 'compaction') baseCompaction = node;
+        lastCompaction.set(node.id, baseCompaction);
+        if (
+          node.type === 'model_change' &&
+          typeof node.data.provider === 'string' &&
+          node.data.provider.trim()
+        ) {
+          baseProvider = node.data.provider.trim();
+        }
+        lastModelProvider.set(node.id, baseProvider);
+      }
     }
-    if (projection.diagnostics.length)
-      throw new Error(
-        `Unable to reconstruct Pi request ${response.id}: ${projection.diagnostics.map((value) => value.code).join(', ')}`,
-      );
+    const comp = lastCompaction.get(response.parentId) ?? null;
+    if (comp) {
+      let kept = compactionKeptEntries.get(comp.id);
+      if (kept === undefined) {
+        if (comp.data.firstKeptEntryId === comp.id) {
+          kept = [];
+        } else {
+          const reversed: PiHistoryEntry[] = [];
+          let walk: string | null = comp.parentId;
+          let found = false;
+          while (walk !== null) {
+            const node = index.get(walk);
+            if (!node) break;
+            const message = node.data.message;
+            if (!(node.type === 'message' && isRecord(message) && message.role === 'system'))
+              reversed.push(node);
+            if (node.id === comp.data.firstKeptEntryId) {
+              found = true;
+              break;
+            }
+            walk = node.parentId;
+          }
+          kept = found ? reversed.reverse() : null;
+        }
+        compactionKeptEntries.set(comp.id, kept);
+      }
+      if (kept === null) throw projectionError(response);
+    }
+    if (hasSuspectEntry && !validatedSuspectParents.has(response.parentId)) {
+      const projection = projectPiBranch(entries, response.parentId, index);
+      if (projection.diagnostics.length)
+        throw new Error(
+          `Unable to reconstruct Pi request ${response.id}: ${projection.diagnostics.map((value) => value.code).join(', ')}`,
+        );
+      validatedSuspectParents.add(response.parentId);
+    }
   }
+  const contextEntriesFor = (leafId: string): PiHistoryEntry[] => {
+    const comp = lastCompaction.get(leafId) ?? null;
+    if (!comp) {
+      const path: PiHistoryEntry[] = [];
+      let cursor: string | null = leafId;
+      while (cursor !== null) {
+        const node = index.get(cursor);
+        if (!node) break;
+        path.push(node);
+        cursor = node.parentId;
+      }
+      return path.reverse();
+    }
+    const tail: PiHistoryEntry[] = [];
+    let cursor: string | null = leafId;
+    while (cursor !== null && cursor !== comp.id) {
+      const node = index.get(cursor);
+      if (!node) break;
+      tail.push(node);
+      cursor = node.parentId;
+    }
+    tail.reverse();
+    return [comp, ...(compactionKeptEntries.get(comp.id) ?? []), ...tail];
+  };
   const ambiguous = new Set<string>();
   const siblings = new Map<string | null, PiHistoryEntry[]>();
   for (const response of responses) {
@@ -330,24 +472,30 @@ export function* reconstructPiRequests(
       }
     }
   }
+  let lastProjected: { parentId: string; messages: PiRecord[] } | undefined;
   for (const entry of responses) {
     if (entry.offset < minOffset) continue;
-    const projection = entry.parentId === null ? null : (projections.get(entry.parentId) ?? null);
-    const messages = projection?.messages ?? [];
+    let messages: PiRecord[];
+    if (entry.parentId === null) {
+      messages = [];
+    } else if (lastProjected?.parentId === entry.parentId) {
+      messages = lastProjected.messages;
+    } else {
+      messages = projectPiContextMessages(
+        contextEntriesFor(entry.parentId),
+        undefined,
+        editedMessageCache,
+      );
+      lastProjected = { parentId: entry.parentId, messages };
+    }
     const assistant = object(entry.data.message);
     const model = typeof assistant.model === 'string' ? assistant.model : null;
     const provider =
       typeof assistant.provider === 'string' && assistant.provider.trim()
         ? assistant.provider.trim()
-        : (projection?.path.reduce<string | null>(
-            (current, item) =>
-              item.type === 'model_change' &&
-              typeof item.data.provider === 'string' &&
-              item.data.provider.trim()
-                ? item.data.provider.trim()
-                : current,
-            null,
-          ) ?? null);
+        : entry.parentId === null
+          ? null
+          : (lastModelProvider.get(entry.parentId) ?? null);
     const responseId = typeof assistant.responseId === 'string' ? assistant.responseId : null;
     const system = piHistorySystemPrompt(messages);
     const contextMessages = messages.filter((message) => message.role !== 'system');

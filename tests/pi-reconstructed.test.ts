@@ -444,3 +444,159 @@ test('missing native usage remains unknown rather than a measured zero', () => {
     storage.close();
   }
 });
+
+test('streaming reconstruction pre-validates later broken branches before yielding and handles large uncached units', () => {
+  const jsonl = (...items: unknown[]) =>
+    parsePiHistory(Buffer.from(`${items.map((item) => JSON.stringify(item)).join('\n')}\n`));
+  const header = { type: 'session', version: 3, id: source.sessionId };
+  const validPrefix = [
+    header,
+    { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'q1' } },
+    {
+      type: 'message',
+      id: 'a1',
+      parentId: 'u1',
+      timestamp: '2026-12-20T00:00:00Z',
+      message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'ok' }] },
+    },
+  ];
+  // Broken later branches must throw before yielding a1.
+  for (const [label, extra, expected] of [
+    [
+      'missing-parent',
+      [
+        {
+          type: 'message',
+          id: 'a2',
+          parentId: 'missing',
+          message: { role: 'assistant', model: 'm', content: [] },
+        },
+      ],
+      /Unable to reconstruct Pi request a2: missing-leaf/,
+    ],
+    [
+      'missing-compaction-boundary',
+      [
+        {
+          type: 'compaction',
+          id: 'c1',
+          parentId: 'a1',
+          firstKeptEntryId: 'no-such-id',
+          summary: 'sum',
+          timestamp: '2026-12-20T00:01:00Z',
+        },
+        {
+          type: 'message',
+          id: 'a2',
+          parentId: 'c1',
+          message: { role: 'assistant', model: 'm', content: [] },
+        },
+      ],
+      /Unable to reconstruct Pi request a2: missing-compaction-boundary/,
+    ],
+    [
+      'invalid-context-edit',
+      [
+        {
+          type: 'context_edit',
+          id: 'e1',
+          parentId: 'a1',
+          targetId: 'u1',
+          replacement: { bad: true },
+        },
+        {
+          type: 'message',
+          id: 'a2',
+          parentId: 'e1',
+          message: { role: 'assistant', model: 'm', content: [] },
+        },
+      ],
+      /Unable to reconstruct Pi request a2: invalid-context-edit/,
+    ],
+  ] as const) {
+    const gen = reconstructPiRequests(source, jsonl(...validPrefix, ...extra).entries);
+    assert.throws(() => gen.next(), expected, `expected pre-validation failure for ${label}`);
+  }
+
+  // Large (>64 KiB) image toolResult + context_edit + compaction across multiple turns stays exact.
+  const bigImage = 'A'.repeat(96 * 1024);
+  const parsed = jsonl(
+    header,
+    { type: 'model_change', id: 'mc1', parentId: null, provider: 'openai', modelId: 'gpt-5' },
+    {
+      type: 'message',
+      id: 'sys1',
+      parentId: 'mc1',
+      message: { role: 'system', content: 'old system' },
+    },
+    {
+      type: 'message',
+      id: 'u1',
+      parentId: 'sys1',
+      message: { role: 'user', content: 'inspect image' },
+    },
+    {
+      type: 'message',
+      id: 'tr1',
+      parentId: 'u1',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call-1',
+        toolName: 'read',
+        content: [{ type: 'image', mimeType: 'image/png', data: bigImage }],
+      },
+    },
+    {
+      type: 'compaction',
+      id: 'c1',
+      parentId: 'tr1',
+      firstKeptEntryId: 'sys1',
+      summary: 'kept',
+      timestamp: '2026-12-20T00:01:00Z',
+    },
+    {
+      type: 'context_edit',
+      id: 'ed1',
+      parentId: 'c1',
+      targetId: 'u1',
+      replacement: { content: 'edited question' },
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      parentId: 'ed1',
+      timestamp: '2026-12-20T00:02:00Z',
+      message: { role: 'assistant', model: 'gpt-5', content: [{ type: 'text', text: 'r1' }] },
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      parentId: 'a1',
+      message: { role: 'user', content: 'follow-up' },
+    },
+    {
+      type: 'message',
+      id: 'a2',
+      parentId: 'u2',
+      timestamp: '2026-12-20T00:03:00Z',
+      message: { role: 'assistant', model: 'gpt-5', content: [{ type: 'text', text: 'r2' }] },
+    },
+  );
+  const items = [...reconstructPiRequests(source, parsed.entries)];
+  assert.equal(items.length, 2);
+  const [first, second] = items;
+  assert.ok(first);
+  assert.ok(second);
+  assert.equal(first.summary.provider, 'openai');
+  assert.equal(second.summary.provider, 'openai');
+  // Pre-compaction system message at firstKeptEntryId is filtered out just like projectPiBranch.
+  const firstMessages = first.request.messages as Array<{ role: string; content: unknown }>;
+  assert.deepEqual(
+    firstMessages.map((m) => m.role),
+    ['user', 'user', 'tool'],
+  );
+  assert.equal(firstMessages[1]?.content, 'edited question');
+  // Same large image & edited message produce identical unit hashes across turns.
+  assert.equal(first.unitHashes.messages[1], second.unitHashes.messages[1]);
+  assert.equal(first.unitHashes.messages[2], second.unitHashes.messages[2]);
+});
