@@ -3450,7 +3450,36 @@ summary:focus-visible {
   line-height: 1.7;
 }
 #warning {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+#warning[hidden] {
+  display: none;
+}
+.warning-body {
   white-space: pre-wrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.warning-clear {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  cursor: pointer;
+}
+.warning-clear:hover:not(:disabled) {
+  background: var(--surface);
+}
+.warning-clear:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 /* 内容区里的阅读说明只是提示，用中性色；真正的异常或残缺提醒用暖色突出。 */
 #content .note {

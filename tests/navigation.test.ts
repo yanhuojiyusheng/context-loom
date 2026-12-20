@@ -260,7 +260,7 @@ test('polling continues while historical sources are blocked', async () => {
 test('connection status is visible while the request list is still loading', async () => {
   const { el } = await page('', [], { warnings: ['存储繁忙'] }, [], [], true);
   assert.match(el('connection').textContent, /本地已连接/u);
-  assert.match(el('warning').textContent, /存储繁忙/u);
+  assert.match(el('warning').text(), /存储繁忙/u);
 });
 
 test('sync button appears while requests and historical sources are loading', async () => {
@@ -680,4 +680,80 @@ test('interrupted and legacy incomplete requests are identified as incomplete', 
   };
   const old = await page('?session=first', [legacy]);
   assert.match(old.el('content').text(), /记录不完整/);
+});
+
+test('warning banner can clear server warnings while keeping live storage notices', async () => {
+  const elements = new Map<string, Element>();
+  const el = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id) as Element;
+  };
+  let status: {
+    warnings: string[];
+    warningsOmitted: number;
+    storage: { pending: number; pendingBytes: number; error: string | null; missing: number };
+  } = {
+    warnings: ['2026-12-20T04:31:47.213Z 跳过全 NUL 空洞行'],
+    warningsOmitted: 0,
+    storage: { pending: 0, pendingBytes: 0, error: null, missing: 0 },
+  };
+  const requests: Array<{ path: string; method: string }> = [];
+  let poll: (() => void) | undefined;
+  runInNewContext(source, {
+    AbortSignal,
+    location: { search: '?session=first' },
+    URLSearchParams,
+    document: {
+      getElementById: el,
+      createElement: () => new Element(),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+    },
+    setTimeout: (callback: () => void) => {
+      poll = callback;
+    },
+    fetch: async (path: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      requests.push({ path, method });
+      if (path === '/api/status') return Response.json(status);
+      if (path === '/api/status/warnings/clear' && method === 'POST') {
+        status = { ...status, warnings: [], warningsOmitted: 0 };
+        return Response.json({ cleared: true });
+      }
+      if (path.startsWith('/api/requests?session=')) return Response.json([]);
+      if (path.startsWith('/api/pi/sessions?session='))
+        return Response.json({ sources: [], next: null });
+      if (path === '/api/pi/sessions?after=') return Response.json({ sources: [], next: null });
+      if (path === '/api/pi/sync')
+        return Response.json({ phase: 'idle', completed: 0, failed: 0, error: null });
+      throw new Error(`Unexpected fetch ${method} ${path}`);
+    },
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(el('warning').hidden, false);
+  assert.match(el('warning').text(), /跳过全 NUL 空洞行/u);
+  const clearButton = el('warning').children.find((child) => child.className === 'warning-clear');
+  assert(clearButton, 'expected a clear button for server warnings');
+  clearButton.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(
+    requests.some((req) => req.path === '/api/status/warnings/clear' && req.method === 'POST'),
+  );
+  assert.equal(el('warning').hidden, true);
+  assert.equal(el('warning').text(), '');
+
+  status = {
+    warnings: [],
+    warningsOmitted: 0,
+    storage: { pending: 2, pendingBytes: 512, error: null, missing: 0 },
+  };
+  assert(poll);
+  poll();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(el('warning').hidden, false);
+  assert.match(el('warning').text(), /待写入：2 条/u);
+  assert.equal(
+    el('warning').children.find((child) => child.className === 'warning-clear'),
+    undefined,
+    'live-only storage warnings should not show a clear button',
+  );
 });

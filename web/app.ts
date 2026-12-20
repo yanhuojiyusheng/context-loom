@@ -1042,15 +1042,63 @@ function renderList() {
 }
 const operationErrors = new Map<string, string>();
 const pendingRequestDeletes = new Set<string>();
-let statusWarnings: string[] = [];
+let statusServerWarnings: string[] = [];
+let statusLiveWarnings: string[] = [];
+let hasServerWarnings = false;
+let clearingWarnings = false;
+let statusEpoch = 0;
+let lastWarningRenderKey = '';
 let statusConnected = false;
+async function clearWarnings() {
+  if (clearingWarnings) return;
+  const shouldClearServer = hasServerWarnings;
+  operationErrors.clear();
+  if (!shouldClearServer) {
+    renderWarnings();
+    return;
+  }
+  clearingWarnings = true;
+  statusEpoch++;
+  renderWarnings();
+  try {
+    await api('/api/status/warnings/clear', { method: 'POST' });
+    statusServerWarnings = [];
+    hasServerWarnings = false;
+  } catch (error) {
+    showError(error, 'action:clear-warnings', '清空警告');
+  } finally {
+    clearingWarnings = false;
+    renderWarnings();
+  }
+}
 function renderWarnings() {
-  const messages = [...operationErrors.values(), ...statusWarnings];
+  const messages = [...operationErrors.values(), ...statusServerWarnings, ...statusLiveWarnings];
   const warning = el('warning');
   const nextHidden = messages.length === 0;
   const nextText = messages.join('\n');
+  const canClear = operationErrors.size > 0 || hasServerWarnings;
+  const renderKey = `${nextHidden ? '1' : '0'}:${canClear ? '1' : '0'}:${clearingWarnings ? '1' : '0'}:${nextText}`;
   if (warning.hidden !== nextHidden) warning.hidden = nextHidden;
-  if (warning.textContent !== nextText) warning.textContent = nextText;
+  if (renderKey !== lastWarningRenderKey) {
+    lastWarningRenderKey = renderKey;
+    if (nextHidden) {
+      warning.replaceChildren();
+    } else {
+      const body = node('div', nextText, 'warning-body');
+      if (canClear) {
+        const dismiss = node('button', clearingWarnings ? '清空中…' : '清空提示', 'warning-clear');
+        dismiss.type = 'button';
+        dismiss.disabled = clearingWarnings;
+        dismiss.setAttribute('aria-label', '清空当前警告提示');
+        dismiss.addEventListener('click', () => {
+          void clearWarnings();
+        });
+        warning.replaceChildren(body, dismiss);
+      } else {
+        warning.replaceChildren(body);
+      }
+    }
+  }
   const connection = el('connection');
   // data-state 只驱动状态标签的颜色圆点，文字仍是唯一的信息来源。
   if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:'))) {
@@ -1316,6 +1364,7 @@ function poll() {
   }
   if (!statusPending) {
     statusPending = true;
+    const epoch = statusEpoch;
     void api<{
       warnings?: string[];
       warningsOmitted?: number;
@@ -1335,25 +1384,33 @@ function poll() {
       };
     }>('/api/status')
       .then((status) => {
+        if (epoch !== statusEpoch) return;
         statusConnected = true;
-        const messages = [...(status.warnings ?? [])];
+        const serverMessages = [...(status.warnings ?? [])];
+        const liveMessages: string[] = [];
         const storage = status.storage;
         if (storage?.pending)
-          messages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
-        if (storage?.retrying) messages.push(`正在重试写入：${storage.retrying} 条`);
-        if (storage?.timedOut) messages.push(`写入超时放弃：${storage.timedOut} 条`);
-        if (storage?.failed) messages.push(`写入失败：${storage.failed} 条`);
-        if (storage?.rejectedFull) messages.push(`队列已满未写入：${storage.rejectedFull} 条`);
+          liveMessages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
+        if (storage?.retrying) liveMessages.push(`正在重试写入：${storage.retrying} 条`);
+        if (storage?.timedOut) liveMessages.push(`写入超时放弃：${storage.timedOut} 条`);
+        if (storage?.failed) liveMessages.push(`写入失败：${storage.failed} 条`);
+        if (storage?.rejectedFull) liveMessages.push(`队列已满未写入：${storage.rejectedFull} 条`);
         if (storage?.maintenance?.checkpoint.busy)
-          messages.push(`历史读取尚未结束，日志暂未回收：${storage.maintenance.walBytes} 字节`);
-        if (storage?.maintenanceError) messages.push(`日志维护失败：${storage.maintenanceError}`);
-        if (storage?.error) messages.push(`存储失败：${storage.error}`);
-        if (storage?.missing) messages.push(`记录可能缺失：${storage.missing} 条`);
+          liveMessages.push(`历史读取尚未结束，日志暂未回收：${storage.maintenance.walBytes} 字节`);
+        if (storage?.maintenanceError)
+          liveMessages.push(`日志维护失败：${storage.maintenanceError}`);
+        if (storage?.error) liveMessages.push(`存储失败：${storage.error}`);
+        if (storage?.missing) liveMessages.push(`记录可能缺失：${storage.missing} 条`);
         if (status.warningsOmitted)
-          messages.push(`当前窗口省略 ${status.warningsOmitted} 次较早的警告。`);
-        if (status.diagnostics?.path && (storage?.missing || status.warningsOmitted))
-          messages.push(`在终端运行 loom logs 查看诊断。保存日志位于 ${status.diagnostics.path}。`);
-        statusWarnings = messages;
+          serverMessages.push(`当前窗口省略 ${status.warningsOmitted} 次较早的警告。`);
+        if (status.diagnostics?.path && (storage?.missing || status.warningsOmitted)) {
+          const hint = `在终端运行 loom logs 查看诊断。保存日志位于 ${status.diagnostics.path}。`;
+          if (storage?.missing) liveMessages.push(hint);
+          else serverMessages.push(hint);
+        }
+        hasServerWarnings = Boolean(status.warnings?.length || status.warningsOmitted);
+        statusServerWarnings = serverMessages;
+        statusLiveWarnings = liveMessages;
         clearOperationError('status');
         renderWarnings();
       })

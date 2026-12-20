@@ -51,4 +51,4 @@
 - 启动失败只记一条可核实原因的事件：前置探针遇到外来服务记 `stage=probe / reason=port_occupied`；绑定失败记 `stage=bind / reason=port_occupied`；目录锁占用记 `stage=directory_locked / reason=directory_locked`（错误码 `LOOM_DIRECTORY_LOCKED`）；读取 `LOOM_PORT`/`LOOM_URL` 非法记 `stage=configuration`（`invalid_port` / `invalid_address`）。
 - 托管子进程通过独立 IPC 仅报告绑定和目录锁失败；回环 TCP 探测超时时仍允许子进程尝试实际绑定，失败记录附带 `listenProbe`。
 - Pi 扩展因服务未就绪或本地连接被拒绝改走直连时，写一条 `request_bypassed`（`source=transport`，带 `piRequestId` 与原因）并在终端即时提示。
-- 网页保留最近 20 种告警及淘汰计数，记录可能缺失时提示 `loom logs` 命令与日志路径。
+- 网页保留最近 20 种告警及淘汰计数，支持在顶部警告横幅手动「清空提示」（清空当前累积告警而不影响 `service.log` 和仍在进行中的存储状态告警）；记录可能缺失时提示 `loom logs` 命令与日志路径。

@@ -668,6 +668,50 @@ test('status exposes omitted warnings while durable diagnostics preserve each at
   }
 });
 
+test('POST /api/status/warnings/clear clears accumulated warnings without clearing live storage status', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-warning-clear-'));
+  const upstream = createServer((_req, res) => res.end('{"choices":[]}'));
+  const upstreamUrl = await listen(upstream);
+  const loom = createLoomServer({ dataDir: dir, queueOptions: { maxItems: 0 } });
+  const base = await listen(loom);
+  try {
+    for (let index = 0; index < 21; index++) {
+      const response = await fetch(
+        `${base}/proxy/${encodeURIComponent(upstreamUrl)}/chat/completions`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ model: 'test', messages: [] }),
+        },
+      );
+      assert.equal(response.status, 200);
+      await response.json();
+    }
+    const before = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(before.warnings.length, 20);
+    assert.equal(before.warningsOmitted, 1);
+    assert.equal(before.storage.missing, 21);
+
+    const rejected = await fetch(`${base}/api/status/warnings/clear`, {
+      method: 'POST',
+      headers: { Origin: 'http://evil.example' },
+    });
+    assert.equal(rejected.status, 403);
+
+    const cleared = await fetch(`${base}/api/status/warnings/clear`, { method: 'POST' });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(await cleared.json(), { cleared: true });
+
+    const after = await (await fetch(`${base}/api/status`)).json();
+    assert.deepEqual(after.warnings, []);
+    assert.equal(after.warningsOmitted, 0);
+    assert.equal(after.storage.missing, 21);
+  } finally {
+    if (loom.listening) await close(loom);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('storage read failure keeps its reason in status and only a safe code on stderr', async (t) => {
   const stderr = t.mock.method(console, 'error', () => {});
   const dir = await mkdtemp(join(tmpdir(), 'loom-reason-'));

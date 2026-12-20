@@ -546,6 +546,12 @@ export function createLoomServer({
         });
         return;
       }
+      if (req.method === 'POST' && path === '/api/status/warnings/clear') {
+        warnings.clear();
+        warningsOmitted = 0;
+        json(res, 200, { cleared: true });
+        return;
+      }
       if (await piRoutes.handle(req, res, path, signal)) return;
       if (await handleEditRoutes(req, res, path, host, signal)) return;
       if (await homeRoutes.handle(req, res, path)) return;
