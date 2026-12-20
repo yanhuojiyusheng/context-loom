@@ -150,6 +150,7 @@ export function importPiFileRequests(
   signal: AbortSignal,
   saveBatch?: (inputs: readonly PiRequestImport[]) => Promise<unknown>,
   openPort?: (job: ImportJob, batch: boolean) => MessagePort,
+  onDisconnect?: () => Promise<Error | undefined> | Error | undefined,
 ): Promise<number> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -218,7 +219,19 @@ export function importPiFileRequests(
     if (worker instanceof Worker) {
       worker.once('exit', (code) => finish(new Error(`Pi request import worker exited (${code})`)));
     } else {
-      worker.once('close', () => finish(new Error('Pi request import worker disconnected')));
+      worker.once('close', () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', abort);
+        void Promise.resolve(onDisconnect?.())
+          .catch(() => undefined)
+          .then((reason) => {
+            const error = signal.aborted
+              ? new Error('Sync stopped')
+              : (reason ?? new Error('Pi request import worker disconnected'));
+            return pending.then(() => reject(error), reject);
+          });
+      });
     }
   });
 }

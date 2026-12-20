@@ -232,3 +232,25 @@ test('canonical worker resends full units when concurrent request deletion colle
     storage.close();
   }
 });
+
+test('importPiFileRequests surfaces the underlying worker crash reason reported by onDisconnect', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const outcome = importPiFileRequests(
+    job([128]),
+    async () => {},
+    new AbortController().signal,
+    async () => {},
+    () => port1,
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return new Error('Worker terminated due to reaching memory limit');
+    },
+  );
+  port2.close();
+  try {
+    await assert.rejects(outcome, /Worker terminated due to reaching memory limit/);
+  } finally {
+    port1.close();
+    port2.close();
+  }
+});

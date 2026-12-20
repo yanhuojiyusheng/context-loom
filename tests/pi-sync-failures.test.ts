@@ -308,3 +308,71 @@ test('sync reports an explicit size-limit failure distinct from outside-sync-roo
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a shared file worker crash surfaces the exit reason and does not cascade to the next source', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-worker-crash-')));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const makeSession = (id: string) =>
+    `${JSON.stringify({ type: 'session', version: 3, id })}\n${JSON.stringify({
+      type: 'message',
+      id: 'u1',
+      parentId: null,
+      timestamp: '2026-12-20T00:00:00.000Z',
+      message: { role: 'user', content: 'hi' },
+    })}\n${JSON.stringify({
+      type: 'message',
+      id: 'a1',
+      parentId: 'u1',
+      timestamp: '2026-12-20T00:00:01.000Z',
+      message: {
+        role: 'assistant',
+        provider: 'openai',
+        model: 'gpt-5',
+        content: [{ type: 'text', text: 'ok' }],
+      },
+    })}\n`;
+  const first = join(root, 'a-first.jsonl');
+  const second = join(root, 'b-second.jsonl');
+  await writeFile(first, makeSession('first-session'));
+  await writeFile(second, makeSession('second-session'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  const originalImport = storage.importPiRequests.bind(storage);
+  let crashedOnce = false;
+  try {
+    // Kill the shared file worker mid-import on the first candidate, simulating an OOM exit.
+    storage.importPiRequests = async (inputs) => {
+      if (!crashedOnce) {
+        crashedOnce = true;
+        const worker = (
+          sync as unknown as {
+            fileWorker?: { worker: import('node:worker_threads').Worker };
+          }
+        ).fileWorker?.worker;
+        assert.ok(worker, 'expected shared file worker to be active');
+        await worker.terminate();
+      }
+      return originalImport(inputs);
+    };
+    await sync.scan();
+    const state = await storage.getPiSyncState();
+    assert.equal(state?.failed, 1, `only the crashed source should fail: ${JSON.stringify(state)}`);
+    assert.equal(state?.completed, 1, 'the subsequent source must succeed on a fresh worker');
+    assert.match(state?.failures?.[0]?.error ?? '', /Pi sync file worker exited/);
+    // Retrying the failed source now succeeds cleanly.
+    await sync.scan('failed');
+    const recovered = await storage.getPiSyncState();
+    assert.equal(recovered?.failed, 0);
+    assert.equal(recovered?.phase, 'idle');
+    assert.deepEqual((await storage.listPiSourceRefs()).map((item) => item.sessionId).sort(), [
+      'first-session',
+      'second-session',
+    ]);
+  } finally {
+    storage.importPiRequests = originalImport;
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

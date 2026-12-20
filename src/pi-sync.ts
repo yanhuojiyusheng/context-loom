@@ -502,7 +502,7 @@ function readSnapshot(
   onBatch?: (batch: EntryBatch) => Promise<void>,
   signal?: AbortSignal,
   openPort?: () => MessagePort,
-  getWorkerError?: () => Error | undefined,
+  onDisconnect?: () => Promise<Error | undefined> | Error | undefined,
 ): Promise<Snapshot> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -569,9 +569,19 @@ function readSnapshot(
     if (worker instanceof Worker) {
       worker.once('exit', (code) => disconnected(new Error(`Snapshot worker exited (${code})`)));
     } else {
-      worker.once('close', () =>
-        disconnected(getWorkerError?.() ?? new Error('Snapshot worker disconnected')),
-      );
+      worker.once('close', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void Promise.resolve(onDisconnect?.())
+          .catch(() => undefined)
+          .then((reason) => {
+            const error = signal?.aborted
+              ? new Error('Sync stopped')
+              : (reason ?? new Error('Snapshot worker disconnected'));
+            return batchPending.then(() => reject(error), reject);
+          });
+      });
     }
   });
 }
@@ -622,44 +632,89 @@ export class PiSync {
   private prioritySession: string | undefined;
   private readonly pendingPrioritySessions = new Set<string>();
   private controller = new AbortController();
-  private fileWorker: Worker | undefined;
-  private lastFileWorkerError: Error | undefined;
+  private fileWorker:
+    | {
+        worker: Worker;
+        error?: Error;
+        failed: Promise<Error>;
+      }
+    | undefined;
   private readonly fileJobs = new Set<MessagePort>();
 
-  private openFileJob(job: FileJob): MessagePort {
+  private openFileJob(job: FileJob): {
+    port: MessagePort;
+    onDisconnect: () => Promise<Error | undefined>;
+  } {
     if (!this.fileWorker) {
-      this.lastFileWorkerError = undefined;
       const worker = new Worker(new URL(import.meta.url), {
         workerData: { piSyncFileJobs: true },
       });
-      this.fileWorker = worker;
-      const forget = (reason?: Error) => {
-        if (this.fileWorker !== worker) return;
-        if (reason) this.lastFileWorkerError = reason;
-        this.closeFileWorker();
+      const failed = Promise.withResolvers<Error>();
+      const state: NonNullable<PiSync['fileWorker']> = { worker, failed: failed.promise };
+      this.fileWorker = state;
+      const forget = (reason: Error) => {
+        if (!state.error) {
+          state.error = reason;
+          failed.resolve(reason);
+        }
+        if (this.fileWorker === state) this.closeFileWorker();
       };
       worker.once('error', (error) => forget(error));
       worker.once('exit', (code) => forget(new Error(`Pi sync file worker exited (${code})`)));
     }
+    const state = this.fileWorker;
     const { port1, port2 } = new MessageChannel();
     try {
-      this.fileWorker.postMessage({ job, port: port2 }, [port2]);
+      state.worker.postMessage({ job, port: port2 }, [port2]);
     } catch (error) {
       port1.close();
       port2.close();
+      if (this.fileWorker === state) this.closeFileWorker();
       throw error;
     }
     this.fileJobs.add(port1);
     port1.once('close', () => this.fileJobs.delete(port1));
-    return port1;
+    return {
+      port: port1,
+      onDisconnect: () => this.recoverFileWorker(state),
+    };
+  }
+
+  private async recoverFileWorker(
+    state: NonNullable<PiSync['fileWorker']>,
+  ): Promise<Error | undefined> {
+    if (this.stopped) return new Error('Sync stopped');
+    // Detach this worker immediately so the next candidate spawns a fresh worker instead of
+    // posting onto a worker whose port has already collapsed.
+    if (this.fileWorker === state) {
+      this.fileWorker = undefined;
+      for (const port of this.fileJobs) port.close();
+      this.fileJobs.clear();
+    }
+    if (state.error) return state.error;
+    // On OOM or abrupt exit, MessagePort 'close' often arrives just before Worker 'error'/'exit'.
+    // Wait briefly for the real crash reason before forcing termination.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reason = await Promise.race([
+        state.failed,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 250).unref();
+        }),
+      ]);
+      return reason ?? state.error;
+    } finally {
+      clearTimeout(timer);
+      void state.worker.terminate().catch(() => {});
+    }
   }
 
   private closeFileWorker(): void {
-    const worker = this.fileWorker;
+    const state = this.fileWorker;
     this.fileWorker = undefined;
     for (const port of this.fileJobs) port.close();
     this.fileJobs.clear();
-    if (worker) void worker.terminate().catch(() => {});
+    if (state) void state.worker.terminate().catch(() => {});
   }
   private readonly storage: Store;
   private readonly options: PiSyncOptions;
@@ -985,6 +1040,7 @@ export class PiSync {
           active.checkpoint?.header as Record<string, unknown> | undefined,
         );
         if (!entries.length || this.stopped) continue;
+        let disconnect: (() => Promise<Error | undefined>) | undefined;
         await importPiFileRequests(
           {
             source: {
@@ -1003,7 +1059,12 @@ export class PiSync {
           save,
           this.controller.signal,
           (inputs) => this.savePiRequests(inputs),
-          (job, batch) => this.openFileJob({ import: job, batch }),
+          (job, batch) => {
+            const opened = this.openFileJob({ import: job, batch });
+            disconnect = opened.onDisconnect;
+            return opened.port;
+          },
+          () => disconnect?.(),
         );
         while (
           !this.stopped &&
@@ -1090,14 +1151,20 @@ export class PiSync {
       failures,
     };
     const canonical = this.options.storageFormat !== 'entries';
-    const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) =>
-      readSnapshot(
+    const read = (job: Job, onBatch?: (batch: EntryBatch) => Promise<void>) => {
+      let disconnect: (() => Promise<Error | undefined>) | undefined;
+      return readSnapshot(
         job,
         onBatch,
         this.controller.signal,
-        () => this.openFileJob({ snapshot: job }),
-        () => this.lastFileWorkerError,
+        () => {
+          const opened = this.openFileJob({ snapshot: job });
+          disconnect = opened.onDisconnect;
+          return opened.port;
+        },
+        () => disconnect?.(),
       );
+    };
     let lastPhase: PiSyncState['phase'] | undefined;
     let nextProgressAt = 0;
     const update = async (force = false) => {
@@ -1927,6 +1994,7 @@ export class PiSync {
                 ? active.offset
                 : undefined;
             const importMinOffset = hidden ? baselineOffset : verifiedAppendOffset;
+            let disconnect: (() => Promise<Error | undefined>) | undefined;
             await importPiFileRequests(
               {
                 source: {
@@ -1954,7 +2022,12 @@ export class PiSync {
                 requestIds.push(...inputs.map((input) => input.id));
                 return result;
               },
-              (job, batch) => this.openFileJob({ import: job, batch }),
+              (job, batch) => {
+                const opened = this.openFileJob({ import: job, batch });
+                disconnect = opened.onDisconnect;
+                return opened.port;
+              },
+              () => disconnect?.(),
             );
             while (
               !this.stopped &&
