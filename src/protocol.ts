@@ -12,6 +12,41 @@ export function object(value: unknown): Record<string, unknown> {
     : {};
 }
 
+const reasoningAliasKeys = ['reasoning_content', 'reasoning', 'reasoning_text'] as const;
+
+/**
+ * Some OpenAI-compatible gateways mirror identical thinking text across both
+ * `reasoning` and `reasoning_content` (or `reasoning_text`) for client compatibility.
+ * Drop identical duplicate aliases while keeping distinct values and raw bodies untouched.
+ */
+export function dedupeReasoningAliases(message: Record<string, unknown>): Record<string, unknown> {
+  const present = reasoningAliasKeys.filter(
+    (key) => typeof message[key] === 'string' && message[key] !== '',
+  );
+  if (present.length < 2) return message;
+  const seen = new Set<string>();
+  const drop = new Set<string>();
+  for (const key of present) {
+    const value = message[key] as string;
+    if (seen.has(value)) drop.add(key);
+    else seen.add(value);
+  }
+  if (drop.size === 0) return message;
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(message)) {
+    if (!drop.has(key)) result[key] = value;
+  }
+  return result;
+}
+
+export function normalizeResponseMessages(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((item) => {
+    const message = object(item);
+    return message.role === 'assistant' ? dedupeReasoningAliases(message) : item;
+  });
+}
+
 export function decodeResponse(raw: string, streaming: boolean) {
   const text = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
   const messages: Record<string, unknown>[] = [];
@@ -57,7 +92,10 @@ export function decodeResponse(raw: string, streaming: boolean) {
         if (choice.finish_reason === 'error') {
           upstreamError ??= 'Upstream error: choice finish_reason is error';
         }
-        if (choice.message) messages.push(object(choice.message));
+        if (choice.message) {
+          const message = object(choice.message);
+          messages.push(message.role === 'assistant' ? dedupeReasoningAliases(message) : message);
+        }
       }
       complete = true;
       return;
@@ -132,7 +170,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
       const calls = tools.get(index);
       if (calls)
         message.tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, value]) => value);
-      messages.push(message);
+      messages.push(dedupeReasoningAliases(message));
     }
   } else {
     try {

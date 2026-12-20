@@ -1150,6 +1150,116 @@ test('restores reasoning missing from older captures without changing stored tex
   assert.equal(restoreReasoning(messages, 'not a stream'), undefined);
 });
 
+test('decodeResponse deduplicates identical reasoning and reasoning_content aliases while preserving distinct values', () => {
+  const streamedMirrored = [
+    {
+      choices: [
+        {
+          index: 0,
+          delta: { reasoning: 'Let me ', reasoning_content: 'Let me ' },
+        },
+      ],
+    },
+    {
+      choices: [
+        {
+          index: 0,
+          delta: { reasoning: 'check.', reasoning_content: 'check.' },
+        },
+      ],
+    },
+    { choices: [{ index: 0, delta: { content: 'Done' } }] },
+  ]
+    .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+    .join('');
+  const streamedMessage = decodeResponse(streamedMirrored, true).messages[0] ?? {};
+  assert.deepEqual(Object.keys(streamedMessage), ['role', 'reasoning_content', 'content']);
+  assert.equal(streamedMessage.reasoning_content, 'Let me check.');
+  assert.equal(streamedMessage.content, 'Done');
+
+  const nonStreamedMirrored = JSON.stringify({
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: 'assistant',
+          reasoning: 'same thought',
+          reasoning_content: 'same thought',
+          content: 'answer',
+        },
+      },
+    ],
+  });
+  const jsonMessage = decodeResponse(nonStreamedMirrored, false).messages[0] ?? {};
+  assert.deepEqual(Object.keys(jsonMessage), ['role', 'reasoning_content', 'content']);
+  assert.equal(jsonMessage.reasoning_content, 'same thought');
+
+  const distinct = [
+    { choices: [{ index: 0, delta: { reasoning: 'summary', reasoning_content: 'full chain' } }] },
+    { choices: [{ index: 0, delta: { content: 'answer' } }] },
+  ]
+    .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+    .join('');
+  const distinctMessage = decodeResponse(distinct, true).messages[0] ?? {};
+  assert.equal(distinctMessage.reasoning, 'summary');
+  assert.equal(distinctMessage.reasoning_content, 'full chain');
+});
+
+test('GET /api/requests/:id deduplicates mirrored reasoning fields in previously stored responses while keeping raw untouched', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-dedupe-stored-reasoning-'));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const loom = createLoomServer({ dataDir: dir, storage });
+  const base = await listen(loom);
+  try {
+    const id = 'd4fbf05a-7b76-477e-93b7-62dec34320f6';
+    const raw = `data: ${JSON.stringify({
+      choices: [{ index: 0, delta: { reasoning: 'same', reasoning_content: 'same' } }],
+    })}\n\n`;
+    await storage.create({
+      id,
+      sessionId: 'session-1',
+      branchId: 'branch-1',
+      createdAt: '2026-12-20T01:47:14.318Z',
+      request: { messages: [{ role: 'user', content: 'hi' }] },
+      forwardedRequest: { messages: [{ role: 'user', content: 'hi' }] },
+      summary: { model: 'group/general', provider: 'magpie' },
+    });
+    await storage.complete(id, {
+      status: 'complete',
+      response: {
+        raw,
+        messages: [
+          {
+            role: 'assistant',
+            reasoning: 'same',
+            reasoning_content: 'same',
+            content: 'ok',
+          },
+        ],
+        complete: true,
+        parseError: false,
+        upstreamError: null,
+        usage: null,
+        model: 'opendesign/deepseek-v4.1-flash-1214',
+        responseId: 'chatcmpl-1',
+      },
+    });
+    const response = await fetch(`${base}/api/requests/${id}`);
+    assert.equal(response.status, 200);
+    const detail = await response.json();
+    assert.deepEqual(Object.keys(detail.response.messages[0]), [
+      'role',
+      'reasoning_content',
+      'content',
+    ]);
+    assert.equal(detail.response.messages[0].reasoning_content, 'same');
+    assert.equal(detail.response.raw, raw);
+  } finally {
+    await close(loom);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('LF, CRLF, single CR and mixed SSE line endings decode identically', () => {
   const chunk = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
     choices: [{ index: 0, delta }],

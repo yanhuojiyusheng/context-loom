@@ -1923,6 +1923,16 @@ export function renderMessage(
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
   // so show it first even when an upstream serialized `content` ahead of `reasoning_content`.
   const reasoning = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
+  const duplicateReplyReasoningKeys = new Set<string>();
+  if (isReply) {
+    const seenReasoning = new Set<string>();
+    for (const key of ['reasoning_content', 'reasoning', 'reasoning_text']) {
+      const value = message[key];
+      if (typeof value !== 'string' || !value) continue;
+      if (seenReasoning.has(value)) duplicateReplyReasoningKeys.add(key);
+      else seenReasoning.add(value);
+    }
+  }
   const rank = (key: string) =>
     reasoning.includes(key)
       ? 0
@@ -1933,6 +1943,7 @@ export function renderMessage(
           : 3;
   for (const [key, value] of Object.entries(message).sort(([a], [b]) => rank(a) - rank(b))) {
     if (key === 'role' || value === undefined) continue;
+    if (duplicateReplyReasoningKeys.has(key)) continue;
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {

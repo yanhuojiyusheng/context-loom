@@ -2407,3 +2407,56 @@ test('请求差异异步加载后新增 diff 高亮类不丢失用户已展开�
   assert.match(roundsAfter[0]?.className ?? '', /diff-has-edit/);
   assert.equal(roundsAfter[0]?.open, true, 'expanded round should remain open after diff loads');
 });
+
+test('reply view deduplicates identical reasoning and reasoning_content blocks while keeping distinct ones', async () => {
+  const { element, pending } = await page();
+  pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: 'check commits' }] },
+      response: {
+        ...record('B').response,
+        messages: [
+          {
+            role: 'assistant',
+            reasoning: 'Let me check the commits.',
+            reasoning_content: 'Let me check the commits.',
+            content: 'Checked.',
+          },
+        ],
+      },
+    }),
+  );
+  await settle();
+  revealGroups(element('content'));
+  const thinkingBlocks = descendants(element('content')).filter(
+    (item) => item.dataset.blockKind === 'thinking',
+  );
+  assert.equal(thinkingBlocks.length, 1);
+  assert.match(thinkingBlocks[0]?.text() ?? '', /reasoning_content.*Let me check the commits\./s);
+
+  const distinctPage = await page();
+  distinctPage.pending.resolve(
+    Response.json({
+      ...record('B'),
+      request: { messages: [{ role: 'user', content: 'check commits' }] },
+      response: {
+        ...record('B').response,
+        messages: [
+          {
+            role: 'assistant',
+            reasoning: 'Short summary',
+            reasoning_content: 'Detailed chain of thought',
+            content: 'Checked.',
+          },
+        ],
+      },
+    }),
+  );
+  await settle();
+  revealGroups(distinctPage.element('content'));
+  const distinctThinking = descendants(distinctPage.element('content')).filter(
+    (item) => item.dataset.blockKind === 'thinking',
+  );
+  assert.equal(distinctThinking.length, 2);
+});

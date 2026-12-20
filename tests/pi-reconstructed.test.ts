@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parsePiHistory } from '../src/pi-history.ts';
-import { reconstructPiRequests } from '../src/pi-reconstructed.ts';
+import { reconstructPiRequests, samePiRecordedReply } from '../src/pi-reconstructed.ts';
 import { Storage } from '../src/storage.ts';
 
 const source = {
@@ -104,6 +104,21 @@ test('Pi history becomes one canonical request per response, with each original 
   assert.equal(
     (requests[0].response.messages[0] as Record<string, unknown>).reasoning_content,
     'reason',
+  );
+  assert.equal(
+    samePiRecordedReply(
+      {
+        model: 'test-model',
+        messages: [
+          { role: 'assistant', reasoning: 'reason', reasoning_content: 'reason', content: 'ok' },
+        ],
+      },
+      {
+        model: 'test-model',
+        messages: [{ role: 'assistant', reasoning_content: 'reason', content: 'ok' }],
+      },
+    ),
+    true,
   );
   assert.equal(requests[1]?.summary.usage?.prompt_tokens, 33);
   assert.equal(requests[1]?.summary.source, 'pi-history');

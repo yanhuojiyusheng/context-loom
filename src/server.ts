@@ -24,7 +24,13 @@ import {
   requestThinking,
   thinkingDigest,
 } from './pi-thinking.ts';
-import { decodeResponse, object, requestContext, restoreReasoning } from './protocol.ts';
+import {
+  decodeResponse,
+  normalizeResponseMessages,
+  object,
+  requestContext,
+  restoreReasoning,
+} from './protocol.ts';
 import {
   checkReadDeadline,
   defaultReadTimeoutMs,
@@ -327,7 +333,7 @@ export function createLoomServer({
     const restored = restoreReasoning(response.messages, response.raw);
     const derived = row.summary.source === 'pi-history';
     const offline = row.summary.source === 'pi-offline';
-    const messages = restored ?? response.messages;
+    const messages = normalizeResponseMessages(restored ?? response.messages);
     // 转发体与收到的请求逐字节相同时只转换一份；非流式响应仍照旧下发两份供原生查看。
     const shared = row.forwardedSame && !offline;
     const request = derived ? piContextRequest(row.request) : requestContext(row.request);

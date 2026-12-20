@@ -7,7 +7,7 @@ import {
   projectPiBranch,
   projectPiContextMessages,
 } from './pi-history.ts';
-import { object } from './protocol.ts';
+import { dedupeReasoningAliases, object } from './protocol.ts';
 import type { PiSource, RequestBody } from './storage.ts';
 
 export type PiRequestImport = {
@@ -234,7 +234,7 @@ function recordedReplySignature(value: unknown): string | undefined {
       })
     )
       payload.content = content.map((part) => String(object(part).text)).join('');
-    messages.push(payload);
+    messages.push(dedupeReasoningAliases(payload));
   }
   return JSON.stringify({ model, messages }, (_key, item: unknown) =>
     item !== null && typeof item === 'object' && !Array.isArray(item)
