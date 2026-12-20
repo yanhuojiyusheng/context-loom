@@ -89,10 +89,11 @@ type ProbeResult =
   | { kind: 'none' };
 
 async function probeState(baseUrl: string, timeout = 700): Promise<ProbeResult> {
+  const timeoutMs = Math.max(1, Math.floor(timeout));
   let response: Response;
   try {
     response = await localFetch(`${baseUrl}/api/status`, {
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
       headers: { 'x-loom-probe': '1' },
     });
@@ -179,7 +180,13 @@ async function openServiceOutput(path: string) {
   return open(path, 'a', 0o600);
 }
 
-type LaunchOptions = { baseUrl: string; cliPath: string; dataDir?: string };
+type LaunchOptions = {
+  baseUrl: string;
+  cliPath: string;
+  dataDir?: string;
+  /** Override pre-bind readiness timeout in ms (defaults to 8000ms). */
+  initialTimeoutMs?: number;
+};
 type LaunchTrace = {
   stage: string;
   port?: number;
@@ -405,12 +412,17 @@ async function ensureServiceReady(
     }
     spawned = undefined;
   };
-  const startedWall = Date.now();
-  const initialTimeoutMs = 4000;
+  const startedAt = performance.now();
+  const initialTimeoutMs =
+    options.initialTimeoutMs !== undefined &&
+    Number.isFinite(options.initialTimeoutMs) &&
+    options.initialTimeoutMs > 0
+      ? options.initialTimeoutMs
+      : 8000;
   // Once a live Context Loom process has bound the port and answered `starting: true`, storage
-  // recovery or index creation on a large database may legitimately take longer than 4s.
+  // recovery or index creation on a large database may legitimately take longer than initialTimeoutMs.
   const startingTimeoutMs = 60_000;
-  let deadline = startedWall + initialTimeoutMs;
+  let deadline = startedAt + initialTimeoutMs;
   let sawStarting = false;
   let startingPid: number | undefined;
   // A probe can fail because an external listener answered first, or because our own child lost
@@ -418,7 +430,10 @@ async function ensureServiceReady(
   // waiting for its IPC report instead of blaming the transient foreign answer.
   const probeOrChildEvidence = async (): Promise<ProbeResult> => {
     try {
-      return await probeState(address.origin, Math.min(2000, Math.max(1, deadline - Date.now())));
+      return await probeState(
+        address.origin,
+        Math.min(2000, Math.max(1, Math.floor(deadline - performance.now()))),
+      );
     } catch (error) {
       if (!startup) throw error;
       if (childSignal) return { kind: 'none' };
@@ -428,7 +443,7 @@ async function ensureServiceReady(
     }
   };
   try {
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       if (spawnError) {
         trace.stage = 'spawn';
         throw spawnError;
@@ -448,7 +463,7 @@ async function ensureServiceReady(
         }
         sawStarting = true;
         if (result.pid !== undefined) startingPid = result.pid;
-        deadline = Math.max(deadline, startedWall + startingTimeoutMs);
+        deadline = Math.max(deadline, startedAt + startingTimeoutMs);
       } else if (sawStarting && startingPid !== undefined && !processAlive(startingPid)) {
         break;
       }
@@ -550,7 +565,7 @@ async function ensureServiceReady(
   let diagnostic = waitingForDirectory
     ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
     : sawStarting
-      ? `Service is still initializing storage after ${Math.round((Date.now() - startedWall) / 1000)}s${startingPid ? ` (pid ${startingPid})` : ''}`
+      ? `Service is still initializing storage after ${Math.round((performance.now() - startedAt) / 1000)}s${startingPid ? ` (pid ${startingPid})` : ''}`
       : '';
   if (!diagnostic && probeFailure && !childSignal)
     diagnostic = probeFailure instanceof Error ? probeFailure.message : String(probeFailure);

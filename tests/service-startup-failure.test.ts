@@ -136,13 +136,18 @@ test('a child that never becomes ready is reported as a timeout with its launch 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert(address && typeof address !== 'string');
-  const started = Date.now();
+  const started = performance.now();
   try {
     await assert.rejects(
-      ensureService({ baseUrl: `http://127.0.0.1:${address.port}`, cliPath, dataDir: dir }),
+      ensureService({
+        baseUrl: `http://127.0.0.1:${address.port}`,
+        cliPath,
+        dataDir: dir,
+        initialTimeoutMs: 1200,
+      }),
       /did not become ready/,
     );
-    assert.ok(Date.now() - started >= 3000, 'the readiness deadline must actually pass');
+    assert.ok(performance.now() - started >= 1100, 'the readiness deadline must actually pass');
     const lines = (await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim().split('\n');
     assert.equal(lines.length, 1, `one event per attempt: ${lines.length}`);
     const log = JSON.parse(lines[0] ?? '{}');
@@ -199,7 +204,7 @@ test('Pi records a startup configuration failure before Loom can launch', async 
   }
 });
 
-test('a service actively answering starting: true past 4s still succeeds once ready', async () => {
+test('a service actively answering starting: true past initial timeout still succeeds once ready', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-slow-storage-ready-'));
   let ready = false;
   const server = createServer((_req, res) => {
@@ -232,17 +237,67 @@ test('a service actively answering starting: true past 4s still succeeds once re
   assert(address && typeof address !== 'string');
   const timer = setTimeout(() => {
     ready = true;
-  }, 4300);
+  }, 1500);
   try {
     const info = await ensureService({
       baseUrl: `http://127.0.0.1:${address.port}`,
       cliPath: join(dir, 'unused.mjs'),
       dataDir: dir,
+      initialTimeoutMs: 800,
     });
     assert.equal(info.pid, process.pid);
     assert.equal(info.dataDir, dir);
   } finally {
     clearTimeout(timer);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('readiness deadline uses monotonic clock and ignores forward Date.now() jumps', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-clock-jump-'));
+  let ready = false;
+  const server = createServer((_req, res) => {
+    if (!ready) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        service: 'context-loom',
+        protocolVersion: 1,
+        pid: process.pid,
+        dataDir: dir,
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const realNow = Date.now;
+  let calls = 0;
+  const mockNow = t.mock.method(Date, 'now', () => {
+    calls++;
+    // Simulate a sudden +120s NTP/WSL2 wall-clock step while waiting for startup.
+    return realNow() + (calls > 1 ? 120_000 : 0);
+  });
+  const timer = setTimeout(() => {
+    ready = true;
+  }, 500);
+  try {
+    const info = await ensureService({
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      cliPath: join(dir, 'unused.mjs'),
+      dataDir: dir,
+      initialTimeoutMs: 2500,
+    });
+    assert.equal(info.pid, process.pid);
+    assert.equal(info.dataDir, dir);
+  } finally {
+    clearTimeout(timer);
+    mockNow.mock.restore();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });

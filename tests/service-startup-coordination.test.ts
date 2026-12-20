@@ -349,6 +349,43 @@ async function freePortPort(): Promise<number> {
   return port;
 }
 
+test('startup coordination ignores a future started_at timestamp after a backward clock step', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-startup-clock-back-'));
+  const baseUrl = 'http://127.0.0.1:18999';
+  const realNow = Date.now;
+  try {
+    // Record a dead PID with a started_at timestamp 60s in the future.
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dir, '.service-start.sqlite'));
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS starts (
+          base_url TEXT PRIMARY KEY, pid INTEGER NOT NULL, process_start TEXT,
+          started_at INTEGER NOT NULL, log_start INTEGER NOT NULL
+        );
+      `);
+      db.prepare('INSERT INTO starts VALUES (?, ?, ?, ?, ?)').run(
+        baseUrl,
+        999999999,
+        null,
+        realNow() + 60_000,
+        0,
+      );
+    } finally {
+      db.close();
+    }
+    let launched = false;
+    const result = await coordinateServiceStart(dir, baseUrl, async () => {
+      launched = true;
+      return { pid: process.pid, logStart: 42 };
+    });
+    assert.equal(launched, true);
+    assert.deepEqual(result, { pid: process.pid, logStart: 42 });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 async function listenOn(server: Server, port: number): Promise<void> {
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
 }

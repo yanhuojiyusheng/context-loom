@@ -126,7 +126,8 @@ export async function coordinateServiceStart(
         db.exec('COMMIT');
         return { pid: Number(previous.pid), logStart: Number(previous.log_start) };
       }
-      if (Date.now() - Number(previous.started_at) < 4000) {
+      const age = Date.now() - Number(previous.started_at);
+      if (age >= 0 && age < 4000) {
         // Previous starter already exited during cooldown: yield without returning a dead PID
         // so the caller retries cleanly instead of misreporting a `child_exited` failure.
         db.exec('COMMIT');
