@@ -533,7 +533,10 @@ export function previewContextEdit(
       deletedCount++;
     } else if (act.status === 'placeholder') {
       effectiveText = act.effectiveText ?? '';
-      effectiveTokens = approxTokens(effectiveText);
+      effectiveTokens =
+        approxTokens(effectiveText) +
+        (strippedReasoning ? 0 : reasoningTokens) +
+        remainingCallTokens;
       placeholderCount++;
     } else if (act.status === 'modified') {
       effectiveText = act.effectiveText ?? '';

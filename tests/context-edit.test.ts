@@ -496,6 +496,50 @@ test('preview unmatchedOps counts unmatched insert_after and matched inserts as 
   assert.equal(rewritten.summary.unmatchedOps, 1);
 });
 
+test('preview placeholder keeps reasoning and tool call tokens', () => {
+  const messages = [
+    { role: 'user', content: 'question' },
+    {
+      role: 'assistant',
+      content: 'Visible answer',
+      reasoning_content: 'R'.repeat(120),
+      tool_calls: [
+        {
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'read_file', arguments: '{"path":"src/context-edit.ts"}' },
+        },
+      ],
+    },
+  ];
+  const baseline = previewContextEdit(messages, { ops: [], presetIds: [] }, {
+    baselineSource: 'latest-request',
+  });
+  const anchor = baseline.items[1]?.anchor;
+  assert(anchor);
+  const placeholderPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'p1', op: 'placeholder', anchor, text: '[omitted]' }],
+  };
+  const placeholderPreview = previewContextEdit(messages, placeholderPlan, {
+    baselineSource: 'latest-request',
+  });
+  const replacePreview = previewContextEdit(
+    messages,
+    {
+      presetIds: [],
+      ops: [{ id: 'r1', op: 'replace_text', anchor, text: '[omitted]' }],
+    },
+    { baselineSource: 'latest-request' },
+  );
+  const placeholderItem = placeholderPreview.items[1];
+  assert(placeholderItem);
+  assert.equal(placeholderItem.status, 'placeholder');
+  assert.equal(placeholderItem.effectiveText, '[omitted]');
+  assert.equal(placeholderItem.effectiveTokens, replacePreview.items[1]?.effectiveTokens);
+  assert.equal(placeholderPreview.totalEffectiveTokens, replacePreview.totalEffectiveTokens);
+});
+
 test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-vs-forwarded edit diff', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-context-edit-'));
   const receivedBodies: Record<string, unknown>[] = [];
