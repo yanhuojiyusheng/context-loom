@@ -81,14 +81,16 @@ export class PiCurrentReporter {
     this.controller?.abort();
     this.controller = undefined;
     this.ctx = undefined;
+    this.inFlight = undefined;
   }
   poll(): Promise<void> {
     if (!this.ctx) return Promise.resolve();
     if (this.inFlight) return this.inFlight;
-    this.inFlight = this.run().finally(() => {
-      this.inFlight = undefined;
+    const task = this.run().finally(() => {
+      if (this.inFlight === task) this.inFlight = undefined;
     });
-    return this.inFlight;
+    this.inFlight = task;
+    return task;
   }
   private async run(): Promise<void> {
     const ctx = this.ctx;
