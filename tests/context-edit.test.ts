@@ -14,6 +14,7 @@ import {
   previewContextEdit,
   rewriteRequestPayload,
 } from '../src/context-edit.ts';
+import { requestContext } from '../src/protocol.ts';
 import { responsesRequest } from '../src/responses.ts';
 import { createLoomServer } from '../src/server.ts';
 
@@ -243,6 +244,60 @@ test('Anthropic Messages rewriter handles block-level tool_result, thinking stri
   );
   assert.equal(msgs[2]?.content[0]?.content, '[slimmed]');
   assert.equal(msgs[2]?.content[1]?.text, 'Second user');
+});
+
+test('Anthropic strip-old-reasoning preview matches rewrite when tool-only user messages are present', () => {
+  const buildPayload = (withLaterUserTurn: boolean) => ({
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run read' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'secret thought', signature: 'sig' },
+          { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'x.ts' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'output' }],
+      },
+      ...(withLaterUserTurn
+        ? [
+            { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Next turn' }] },
+          ]
+        : []),
+    ],
+  });
+  const plan: ContextEditPlan = { ops: [], presetIds: ['builtin-strip-old-reasoning'] };
+
+  // Tool-only user message must not count as a new user turn in preview or apply.
+  const latestPayload = buildPayload(false);
+  const latestPreview = previewContextEdit(
+    requestContext(latestPayload).messages as Record<string, unknown>[],
+    plan,
+    { baselineSource: 'latest-request' },
+  );
+  const latestRewrite = rewriteRequestPayload(latestPayload, plan, { appliedRevision: 1 });
+  assert.equal(latestPreview.strippedReasoningCount, 0);
+  assert.equal(latestPreview.changedCount, 0);
+  assert.equal(latestRewrite.changed, false);
+  assert.equal(latestRewrite.summary.strippedReasoningCount, 0);
+
+  // Older reasoning is still stripped consistently when a later real user turn exists.
+  const olderPayload = buildPayload(true);
+  const olderPreview = previewContextEdit(
+    requestContext(olderPayload).messages as Record<string, unknown>[],
+    plan,
+    { baselineSource: 'latest-request' },
+  );
+  const olderRewrite = rewriteRequestPayload(olderPayload, plan, { appliedRevision: 1 });
+  assert.equal(olderPreview.strippedReasoningCount, 1);
+  assert.equal(olderRewrite.changed, true);
+  assert.equal(olderRewrite.summary.strippedReasoningCount, 1);
+  assert.equal(olderPreview.strippedReasoningCount, olderRewrite.summary.strippedReasoningCount);
 });
 
 test('OpenAI Responses rewriter handles function_call pairing and skips stateful previous_response_id', () => {

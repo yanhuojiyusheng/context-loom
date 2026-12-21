@@ -318,14 +318,12 @@ export function previewContextEdit(
   for (const msg of canonicalMessages) {
     const role = String(msg.role ?? 'assistant');
     if (leadingSystem && role !== 'system' && role !== 'developer') leadingSystem = false;
-    const isRealUser =
+    const isToolOnlyUser =
       role === 'user' &&
-      !(
-        Array.isArray(msg.content) &&
-        msg.content.length > 0 &&
-        msg.content.every((b) => object(b).type === 'tool_result')
-      );
-    roles.push(isRealUser ? 'user' : role);
+      Array.isArray(msg.content) &&
+      msg.content.length > 0 &&
+      msg.content.every((b) => object(b).type === 'tool_result');
+    roles.push(isToolOnlyUser ? 'tool' : role);
     anchors.push(canonicalMessageAnchor(msg, leadingSystem, seen, toolNameByCallId));
   }
   const { turnOf, totalTurns } = computeTurnNumbers(roles);
