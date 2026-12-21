@@ -384,7 +384,12 @@ export function responseModel(raw: string, streaming: boolean): string | null {
   };
   const notePayload = (parsed: unknown) => {
     const record = object(parsed);
-    note(record.model ?? object(record.response).model ?? object(record.message).model);
+    note(
+      record.model ??
+        object(record.response).model ??
+        object(record.message).model ??
+        object(record.interaction).model,
+    );
   };
   if (!streaming) {
     try {

@@ -339,4 +339,10 @@ test('responseModel decodes CRLF/CR SSE streams and nested Responses/Anthropic m
     responseModel(JSON.stringify({ message: { model: 'claude-opus-4-6' } }), false),
     'claude-opus-4-6',
   );
+  const googleSse = `data: ${JSON.stringify({ event_type: 'interaction.start', interaction: { id: 'inter-1', model: 'gemini-4-hydrogen' } })}\n\n`;
+  assert.equal(responseModel(googleSse, true), 'gemini-4-hydrogen');
+  assert.equal(
+    responseModel(JSON.stringify({ interaction: { model: 'gemini-4-pro' } }), false),
+    'gemini-4-pro',
+  );
 });
