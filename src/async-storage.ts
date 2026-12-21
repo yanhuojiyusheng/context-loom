@@ -24,6 +24,8 @@ import {
 } from './storage-errors.ts';
 
 export type StoragePriority = 'live' | 'payload' | 'interactive' | 'background' | 'overview';
+/** Extra time after a job's budget before a silent worker is terminated and restarted. */
+const workerWatchdogGraceMs = 1000;
 type Job = {
   id: number;
   method: string;
@@ -60,6 +62,7 @@ export class AsyncStorage {
   private costBatchId = 0;
   private failure: Error | undefined;
   private inFlight: number | undefined;
+  private inFlightWatchdog: ReturnType<typeof setTimeout> | undefined;
   private closing = false;
   private closed: Promise<void> | undefined;
   private readonly live: Job[] = [];
@@ -110,6 +113,7 @@ export class AsyncStorage {
     void this.ready.catch(() => {});
     const fail = (error: Error) => {
       if (this.worker !== worker) return;
+      this.clearInFlightWatchdog();
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
       this.live.length = 0;
@@ -158,6 +162,7 @@ export class AsyncStorage {
           if (!entry) return;
           this.pending.delete(message.id);
           this.inFlight = undefined;
+          this.clearInFlightWatchdog();
           if (message.error) entry.reject(storageError(message.error));
           else entry.resolve(message.result);
           // Let completion writes queued by the caller run before another history batch.
@@ -174,6 +179,11 @@ export class AsyncStorage {
   async waitUntilReady(): Promise<void> {
     await this.ready;
     if (this.failure) throw this.failure;
+  }
+  private clearInFlightWatchdog(): void {
+    if (this.inFlightWatchdog === undefined) return;
+    clearTimeout(this.inFlightWatchdog);
+    this.inFlightWatchdog = undefined;
   }
   private pump(): void {
     if (this.inFlight !== undefined || this.failure) return;
@@ -215,7 +225,19 @@ export class AsyncStorage {
       )
         throw new StorageDeadlineError();
       const args = remaining === undefined ? job.args : [...job.args, Math.max(0, remaining)];
+      const dispatchedWorker = this.worker;
       this.worker.postMessage({ id: job.id, method: job.method, args });
+      if (job.budget) {
+        const delay = Math.max(0, remaining ?? 0) + workerWatchdogGraceMs;
+        this.inFlightWatchdog = setTimeout(() => {
+          this.inFlightWatchdog = undefined;
+          if (this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
+          const error = new StorageDeadlineError();
+          error.message = 'Storage write deadline expired while running; worker restarted';
+          this.fail(error);
+          void dispatchedWorker.terminate().catch(() => {});
+        }, delay).unref();
+      }
       if (job.priority === 'payload') this.recordTurns = 0;
       else if (job.priority === 'live') this.recordTurns = Math.min(this.recordTurns + 1, 2);
     } catch (error) {
@@ -936,6 +958,7 @@ export class AsyncStorage {
         await closeAux();
         if (!this.failure) await this.call('close', []);
       } finally {
+        this.clearInFlightWatchdog();
         await Promise.all([closeAux(), this.worker.terminate()]);
       }
     })();

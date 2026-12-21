@@ -450,6 +450,48 @@ test('an expired worker job is never dispatched even if the database unlocks bef
   }
 });
 
+test('a dispatched write past its budget and grace is terminated and the writer restarts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-watchdog-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  try {
+    await store.waitUntilReady();
+    const worker = (store as unknown as { worker: Worker }).worker;
+    const target = worker as unknown as {
+      postMessage: (message: unknown) => void;
+      terminate: () => Promise<number>;
+    };
+    const post = target.postMessage.bind(worker);
+    const terminate = target.terminate.bind(worker);
+    let swallowed = false;
+    let terminated = false;
+    target.postMessage = (message) => {
+      if (!swallowed && (message as { method: string }).method === 'create') {
+        swallowed = true;
+        return;
+      }
+      post(message);
+    };
+    target.terminate = () => {
+      terminated = true;
+      return terminate();
+    };
+    const started = performance.now();
+    await assert.rejects(
+      store.create({ id: 'hung', createdAt: 'now', request: {} }, 50),
+      (error: Error) => error.name === 'StorageDeadlineError',
+    );
+    assert.ok(performance.now() - started >= 50, 'the job budget is respected before termination');
+    assert.equal(terminated, true, 'the watchdog terminates the stuck worker');
+    await store.create({ id: 'after-restart', createdAt: 'now', request: {} });
+    assert.equal((await store.get('after-restart'))?.id, 'after-restart');
+    assert.equal(await store.get('hung'), undefined);
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a cold home index worker can inspect an initialized database during a write transaction', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-open-'));
   const path = join(dir, 'loom.sqlite');
