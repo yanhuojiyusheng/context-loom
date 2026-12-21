@@ -384,6 +384,7 @@ function consume(
       return;
     }
     const lineStart = cursor.partial.length ? cursor.partialStart : absolute;
+    const lineLength = cursor.partial.length + index;
     const line = cursor.partial.length
       ? Buffer.concat([cursor.partial, data.subarray(0, index)])
       : data.subarray(0, index);
@@ -391,6 +392,13 @@ function consume(
     absolute += index + 1;
     data = data.subarray(index + 1);
     cursor.partialStart = absolute;
+    if (lineLength > maxLineBytes) {
+      if (!reported.corrupt) {
+        reported.corrupt = true;
+        noteGap(`跳过超过 ${maxLineBytes} 字节的过长记录`);
+      }
+      continue;
+    }
     const event = toEvent(line, order, lineStart);
     if (event) events.push(event);
   }

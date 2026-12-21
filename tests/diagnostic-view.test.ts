@@ -423,6 +423,25 @@ test('skips an oversized line and keeps reading later records', async () => {
   });
 });
 
+test('skips an oversized line whose newline arrives in a later read chunk', async () => {
+  const fixture = await directory();
+  const path = join(fixture.dataDir, 'startup.jsonl');
+  const oversized = event({
+    event: 'startup_failed',
+    reason: 'port_occupied',
+    port: 19999,
+    padding: 'x'.repeat(70 * 1024),
+  });
+  await writeFile(path, `${oversized}${event({ event: 'startup_ready' })}`);
+  const sink = gatedSink('本地服务已就绪');
+  await follow(fixture, { mode: 'short' }, sink, async (stop) => {
+    await sink.reached;
+    assert.equal(sink.lines.length, 1);
+    assert.doesNotMatch(sink.lines[0] ?? '', /19999/u);
+    stop(new Error('fixture stopped'));
+  });
+});
+
 test('windowed summary folds repeats, splits on reason, and expires without new events', () => {
   const bypass = { event: 'request_bypassed', reason: 'service_not_ready' };
   assert.notEqual(
