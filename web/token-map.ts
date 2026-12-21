@@ -693,8 +693,7 @@ export function buildTokenMap(
           const path = entry?.key ?? entries(block)[0]?.key;
           if (path) onJumpToPath(path);
         };
-        button.title +=
-          ' · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进';
+        button.title += ' · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进';
         if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
         else
           button.setAttribute(

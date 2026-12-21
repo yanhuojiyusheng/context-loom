@@ -8991,9 +8991,7 @@ test('chart dots are focusable and locate context from the keyboard', async () =
   assert.match(messages[2].className, /chart-jump-highlight/);
 
   const proxy = await page('?session=session');
-  const proxyChart = proxy.el('context-chart').children.find(
-    (child) => child.tagName === 'svg',
-  );
+  const proxyChart = proxy.el('context-chart').children.find((child) => child.tagName === 'svg');
   const proxyDot = proxyChart?.children.find((child) => child.dataset.id === 'request-1');
   assert(proxyDot?.listeners.keydown, 'proxy dot keeps a keyboard locate action');
   proxyDot.listeners.keydown({
@@ -9042,14 +9040,16 @@ test('clicking a model legend item keeps focus on that item', async () => {
   await view.poll();
   clickIn(view.el('home-overview'), '所有');
   clickIn(view.el('home-overview'), '模型');
-  const legends = view.el('home-overview')
+  const legends = view
+    .el('home-overview')
     .querySelectorAll('button')
     .filter((button) => button.className === 'model-chart-legend-item');
   assert.equal(legends.length, 2);
   const second = legends[1];
   assert(second?.dataset.chartModel);
   second.listeners.click?.();
-  const after = view.el('home-overview')
+  const after = view
+    .el('home-overview')
     .querySelectorAll('button')
     .filter((button) => button.className === 'model-chart-legend-item');
   assert.deepEqual(
@@ -9059,7 +9059,8 @@ test('clicking a model legend item keeps focus on that item', async () => {
   );
   // 再次点击同一项取消筛选，两项图例都重新出现时焦点仍应留在被点击的模型上。
   second.listeners.click?.();
-  const restored = view.el('home-overview')
+  const restored = view
+    .el('home-overview')
     .querySelectorAll('button')
     .filter((button) => button.className === 'model-chart-legend-item');
   assert.equal(restored.length, 2);
