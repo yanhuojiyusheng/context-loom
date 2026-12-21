@@ -1,7 +1,8 @@
 {
   "name": "context-loom",
   "version": "0.1.0",
-  "description": "Local HTTP proxy and web inspector/editor for AI agent model contexts",
+  "description": "Local HTTP proxy, real-time context inspector, and proxy-side context editor for Pi coding agent",
+  "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/yanhuojiyusheng/context-loom#readme",
   "bugs": {
@@ -27,7 +28,8 @@
   "pi": {
     "extensions": [
       "./extensions/pi.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png"
   },
   "files": [
     "bin/",
