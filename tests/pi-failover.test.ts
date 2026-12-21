@@ -292,6 +292,98 @@ test('a provider that never calls onPayload still routes through the proxy when 
   }
 });
 
+test('a provider that never calls onPayload still reports one bypass when capture is direct', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-direct-no-onpayload-'));
+  const savedDataDir = process.env.LOOM_DATA_DIR;
+  process.env.LOOM_DATA_DIR = dir;
+  const seen: { url: string; headers: Headers }[] = [];
+  const captureFetch: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    seen.push({ url: request.url, headers: request.headers });
+    return new Response('{}');
+  };
+  const previousFetch = globalThis.fetch;
+  const previousLocalFetch = localTransport.fetch;
+  globalThis.fetch = captureFetch;
+  localTransport.fetch = captureFetch;
+  const customProvider: PiProvider = {
+    id: 'test',
+    streamSimple(target, _value, options) {
+      const result = (async () => {
+        await fetch(`${target.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: options?.headers as HeadersInit,
+          body: '{}',
+        });
+        return { role: 'assistant', content: [] };
+      })();
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'done', message: await result };
+        },
+        result: () => result,
+      };
+    },
+  };
+  const warnings: string[] = [];
+  const previousError = console.error;
+  console.error = (...values: unknown[]) => {
+    warnings.push(values.join(' '));
+  };
+  const fixture = piProviderFixture({
+    context: {
+      model: {
+        id: 'chat',
+        provider: 'test',
+        api: 'openai-completions',
+        baseUrl: 'https://upstream.example/v1',
+      },
+      modelRegistry: { getProvider: () => customProvider },
+      sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
+    },
+    providerState: { current: customProvider },
+    check: async () => false,
+    ensure: async () => {
+      throw new Error('service unavailable');
+    },
+  });
+  try {
+    await fixture.start();
+    await fixture.request({ messages: [] });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.url, 'https://upstream.example/v1/chat/completions');
+    assert.equal(seen[0]?.headers.get('x-loom-request-id'), null);
+    const deadline = Date.now() + 5000;
+    let events: Record<string, unknown>[] = [];
+    while (Date.now() < deadline) {
+      events = (await readFile(join(dir, 'startup.jsonl'), 'utf8').catch(() => ''))
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      if (events.some(({ event }) => event === 'request_bypassed')) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const bypasses = events.filter(({ event }) => event === 'request_bypassed');
+    assert.equal(bypasses.length, 1, JSON.stringify(events));
+    assert.equal(bypasses[0]?.reason, 'service_not_ready');
+    assert.match(String(bypasses[0]?.piRequestId), /^[0-9a-f-]{36}$/u);
+    assert.equal(bypasses[0]?.source, 'transport');
+    assert.equal(bypasses[0]?.level, 'warn');
+    assert.equal(typeof bypasses[0]?.directoryKey, 'string');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? '', /直连/);
+  } finally {
+    await fixture.shutdown();
+    globalThis.fetch = previousFetch;
+    localTransport.fetch = previousLocalFetch;
+    console.error = previousError;
+    if (savedDataDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = savedDataDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('shared recovery wakes sibling sessions in the same process', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-shared-recovery-'));
   const previousDir = process.env.LOOM_DATA_DIR;

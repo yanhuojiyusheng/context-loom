@@ -501,6 +501,7 @@ export function createPiProxyExtension(
     // providers that never call onPayload would otherwise always fall back to direct.
     const state = { ready: !direct, bypassed: false };
     attempts.set(request.id, state);
+    if (direct && !stopped) reportBypass(request.id, 'service_not_ready');
     const headers = {
       ...options?.headers,
       'x-loom-session': sessionId,
