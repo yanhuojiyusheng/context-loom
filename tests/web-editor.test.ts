@@ -535,3 +535,32 @@ test('设置保存失败：提示并回滚控件', async () => {
   assert.equal(settingsModule.getCachedSettings()?.edit.defaultApplyMode, 'manual');
   assert.equal(page.findById('setting-default-apply-mode')?.value, 'manual');
 });
+
+test('保存中的重复编辑操作：给出提示而不是静默丢弃', async () => {
+  const { editor, toastRegion, setFetch } = await loadEditor();
+  let release!: (value: unknown) => void;
+  let putCount = 0;
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') {
+      putCount += 1;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    }
+    return Promise.resolve(ok(editResponse('session-s', [previewItem(0, 'user', 'hello')])));
+  });
+  await editor.loadSessionEditState('session-s', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks([{ role: 'user', content: 'hello' }]);
+  assert.ok(hooks);
+
+  const first = hooks.onAction({ kind: 'revert_message', messageIndex: 0 });
+  await settle();
+  const second = hooks.onAction({ kind: 'revert_message', messageIndex: 0 });
+  await settle();
+  assert.match(toastRegion.text(), /正在保存上一次编辑操作/);
+  assert.equal(await second, false);
+
+  release(ok(editResponse('session-s', [previewItem(0, 'user', 'hello')])));
+  assert.equal(await first, true);
+  assert.equal(putCount, 1);
+});

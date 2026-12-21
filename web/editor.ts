@@ -140,8 +140,16 @@ export async function loadSessionEditState(
   }
 }
 
+function notifyBusyMutation(): void {
+  showToast('正在保存上一次编辑操作，请稍候');
+}
+
 async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promise<boolean> {
-  if (!currentSessionId || busy) return false;
+  if (busy) {
+    notifyBusyMutation();
+    return false;
+  }
+  if (!currentSessionId) return false;
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
@@ -172,7 +180,11 @@ async function runEditAction(
   body?: Record<string, unknown>,
   toastText?: string,
 ): Promise<void> {
-  if (!currentSessionId || busy) return;
+  if (busy) {
+    notifyBusyMutation();
+    return;
+  }
+  if (!currentSessionId) return;
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
