@@ -268,6 +268,8 @@ test('a provider that never calls onPayload still routes through the proxy when 
         api: 'openai-completions',
         baseUrl: 'https://upstream.example/v1',
       },
+      modelRegistry: { getProvider: () => customProvider },
+      sessionManager: { getSessionId: () => 'session', getLeafId: () => null },
     },
     providerState: { current: customProvider },
     check: async () => true,
