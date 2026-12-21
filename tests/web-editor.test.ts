@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type {
   BlockSelectUnit,
   ContextEditPreviewItem,
@@ -343,10 +344,11 @@ async function loadPiViews() {
   );
   const piViews = sandbox.__piViews as typeof import('../web/pi-views.ts');
   const editor = sandbox.__require as (id: string) => typeof import('../web/editor.ts');
+  const editorPath = fileURLToPath(new URL('../web/editor.ts', import.meta.url));
   return {
     piViews,
-    editorPath: new URL('../web/editor.ts', import.meta.url).pathname,
-    getEditor: () => editor(new URL('../web/editor.ts', import.meta.url).pathname),
+    editorPath,
+    getEditor: () => editor(editorPath),
     requests,
     setFetch(stub: FetchStub) {
       fetchStub = stub;
