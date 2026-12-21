@@ -120,7 +120,13 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         json(res, 403, { error: 'Blocked upstream host' });
         return;
       }
-      const reqPort = host.includes(':') ? Number(host.split(':')[1]) : 80;
+      let reqPort = 80;
+      try {
+        const port = new URL(`http://${host}`).port;
+        if (port) reqPort = Number(port);
+      } catch {
+        // Malformed Host header: keep the default port.
+      }
       const upstreamPort = upstream.port
         ? Number(upstream.port)
         : upstream.protocol === 'https:'

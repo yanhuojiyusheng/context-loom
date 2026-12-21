@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +14,7 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse, restoreReasoning } from '../src/protocol.ts';
+import { createProxyHandler, type ProxyHandlerDeps } from '../src/server-proxy.ts';
 import { createLoomServer } from '../src/server.ts';
 import { defaultWriteQueueLimits } from '../src/write-queue.ts';
 
@@ -1593,6 +1600,35 @@ test('failed response persistence is shown as missing rather than in progress', 
   assert.equal(log.recordId, recordId);
   assert.deepEqual(log.error, { code: 'ERR_SQLITE_ERROR', sqliteCode: 13 });
   assert.doesNotMatch(text, /private-message-fragment/);
+});
+
+test('proxy loop detection parses ports from IPv6 Host headers', async () => {
+  const handler = createProxyHandler({ readRequestBody: async () => null } as unknown as ProxyHandlerDeps);
+  try {
+    let status = 0;
+    let body = '';
+    const res = {
+      destroyed: false,
+      writableEnded: false,
+      writeHead(code: number) {
+        status = code;
+      },
+      end(chunk?: string) {
+        body = chunk ?? '';
+      },
+    } as unknown as ServerResponse;
+    const req = { method: 'POST', headers: {} } as unknown as IncomingMessage;
+    await handler.handle(
+      req,
+      res,
+      '[::1]:4321',
+      `/proxy/${encodeURIComponent('http://127.0.0.1:4321/proxy/inner')}/chat/completions`,
+    );
+    assert.equal(status, 508);
+    assert.match(body, /Proxy loop detected/);
+  } finally {
+    handler.destroyAgents();
+  }
 });
 
 test('proxy blocks self-loops, link-local metadata hosts, and strips ambient browser headers', async () => {
