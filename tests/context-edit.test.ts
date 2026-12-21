@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   builtinContextPresets,
+  type ContextAnchor,
   type ContextEditPlan,
   defaultLoomSettings,
   hashCanonicalText,
@@ -441,11 +442,9 @@ test('preview strip_reasoning ignores messages without reasoning', () => {
   assert.equal(preview.items[1]?.reasoningStripped, undefined);
   assert.equal(preview.earliestChangedIndex, null);
   assert.equal(preview.cacheImpact.status, 'no-change');
-  const rewritten = rewriteRequestPayload(
-    { model: 'gpt-test', messages },
-    plan,
-    { appliedRevision: 1 },
-  );
+  const rewritten = rewriteRequestPayload({ model: 'gpt-test', messages }, plan, {
+    appliedRevision: 1,
+  });
   assert.equal(rewritten.changed, false);
 });
 
@@ -488,11 +487,9 @@ test('preview unmatchedOps counts unmatched insert_after and matched inserts as 
     baselineSource: 'latest-request',
   });
   assert.equal(unmatchedPreview.unmatchedOps, 1);
-  const rewritten = rewriteRequestPayload(
-    { model: 'gpt-test', messages },
-    unmatchedPlan,
-    { appliedRevision: 1 },
-  );
+  const rewritten = rewriteRequestPayload({ model: 'gpt-test', messages }, unmatchedPlan, {
+    appliedRevision: 1,
+  });
   assert.equal(rewritten.summary.unmatchedOps, 1);
 });
 
@@ -512,9 +509,13 @@ test('preview placeholder keeps reasoning and tool call tokens', () => {
       ],
     },
   ];
-  const baseline = previewContextEdit(messages, { ops: [], presetIds: [] }, {
-    baselineSource: 'latest-request',
-  });
+  const baseline = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
   const anchor = baseline.items[1]?.anchor;
   assert(anchor);
   const placeholderPlan: ContextEditPlan = {
