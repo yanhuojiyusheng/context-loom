@@ -929,6 +929,85 @@ test('Anthropic replace_text preserves images in tool_result and drops empty tex
   assert.equal(toolResultParts[1]?.type, 'image');
 });
 
+test('Anthropic message-level text insertion keeps leading tool_result blocks first', () => {
+  const payload = {
+    model: 'claude-sonnet-4-5',
+    messages: [
+      { role: 'user', content: 'check tools' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'a', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'b', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: 'result a' },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: 'result b' },
+        ],
+      },
+    ],
+  };
+  const anchor: ContextAnchor = {
+    kind: 'message',
+    role: 'user',
+    contentHash: hashCanonicalText('result a\nresult b'),
+    occurrence: 0,
+  };
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'op-tr', op: 'replace_text', anchor, text: 'summarized results' }],
+  };
+  const res = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(res.changed, true);
+  const msgs = res.payload.messages as Record<string, unknown>[];
+  const blocks = msgs[2]?.content as Record<string, unknown>[];
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0]?.type, 'tool_result');
+  assert.equal(blocks[0]?.tool_use_id, 'tu_a');
+  assert.equal(blocks[1]?.type, 'tool_result');
+  assert.equal(blocks[1]?.tool_use_id, 'tu_b');
+  assert.deepEqual(blocks[2], { type: 'text', text: 'summarized results' });
+});
+
+test('Anthropic message-level text insertion keeps leading thinking blocks first', () => {
+  const payload = {
+    model: 'claude-sonnet-4-5',
+    messages: [
+      { role: 'user', content: 'question' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'reasoning trace', signature: 'sig' },
+          { type: 'redacted_thinking', data: 'opaque' },
+        ],
+      },
+    ],
+  };
+  const anchor: ContextAnchor = {
+    kind: 'message',
+    role: 'assistant',
+    contentHash: hashCanonicalText('reasoning trace'),
+    occurrence: 0,
+  };
+  for (const op of ['replace_text', 'placeholder'] as const) {
+    const plan: ContextEditPlan = {
+      presetIds: [],
+      ops: [{ id: `op-${op}`, op, anchor, text: 'edited answer' }],
+    };
+    const res = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+    assert.equal(res.changed, true);
+    const msgs = res.payload.messages as Record<string, unknown>[];
+    const blocks = msgs[1]?.content as Record<string, unknown>[];
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0]?.type, 'thinking');
+    assert.equal(blocks[1]?.type, 'redacted_thinking');
+    assert.deepEqual(blocks[2], { type: 'text', text: 'edited answer' });
+  }
+});
+
 test('previewContextEdit computes prompt cache invalidation and break-even turns accurately', () => {
   const words = (count: number, word: string) => ` ${word}`.repeat(count);
   const messages: Record<string, unknown>[] = [

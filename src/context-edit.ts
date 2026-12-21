@@ -201,7 +201,18 @@ function replaceTextInContent(content: unknown, newText: string, textPartType = 
     preserved.push(item);
   }
   if (!replaced && (newText.length > 0 || preserved.length === 0)) {
-    preserved.unshift({ type: textPartType, text: newText });
+    // Anthropic Messages requires leading tool_result (user) and thinking/redacted_thinking
+    // (assistant) blocks to stay first; insert new text after any leading constrained blocks.
+    let insertAt = 0;
+    while (insertAt < preserved.length) {
+      const type = String(object(preserved[insertAt]).type ?? '');
+      if (type === 'thinking' || type === 'redacted_thinking' || type === 'tool_result') {
+        insertAt++;
+      } else {
+        break;
+      }
+    }
+    preserved.splice(insertAt, 0, { type: textPartType, text: newText });
   }
   return preserved;
 }
