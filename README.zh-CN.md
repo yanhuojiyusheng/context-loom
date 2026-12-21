@@ -8,6 +8,8 @@
 
 **面向 [Pi](https://pi.dev) Coding Agent 的本地 HTTP 代理、实时上下文透视与代理侧上下文编辑工具。**
 
+Status: **v0.1.0** — 本地回环代理（OpenAI Chat / Responses、Anthropic Messages、Google Interactions）、实时 Token 与缓存命中分析、Pi 历史只读同步，以及带缓存回本预览的代理侧上下文编辑。
+
 Context Loom 通过本地回环 HTTP 代理透明转发模型请求：完整保留流式输出，将每次请求的**真实上下文、实际转发内容、原始响应、Token 分布、前缀缓存命中率与费用**持久化到本机 SQLite，并提供网页端**草稿编辑、缓存影响预览与代理侧生效**——绝不修改你的任何 Pi 本地会话文件。
 
 ![Context Loom 首页总览与用量分布](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
@@ -202,11 +204,14 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 全栈（服务端、浏览器交互、Pi 扩展、测试）均使用 TypeScript，无服务端或前端框架；运行时依赖仅 `gpt-tokenizer` 与 `image-size`。修改 `web/` 下 TS 后需运行 `pnpm build`。
 
 ```sh
-pnpm start       # 编译网页并启动服务
-pnpm typecheck   # 类型检查（服务端 + 网页）
-pnpm lint        # Biome 格式与代码检查
-pnpm test        # 并行运行全部测试（默认精简输出，加 `-- -v` 查看详细日志）
-pnpm test:pi     # 真实 Pi 端到端验收（需联网安装固定版本 Pi，或设置 PI_CLI）
+pnpm start         # 编译网页并启动服务
+pnpm typecheck     # 类型检查（服务端 + 网页）
+pnpm lint          # Biome 格式与代码检查
+pnpm version:show  # 查看 package.json 版本并核对 README 是否同步
+pnpm version:sync  # 将 package.json 版本同步到 README.md 与 README.zh-CN.md
+pnpm version patch # 升级版本号、自动同步双语 README 并生成提交与标签（同样支持 minor/major）
+pnpm test          # 并行运行全部测试（默认精简输出，加 `-- -v` 查看详细日志）
+pnpm test:pi       # 真实 Pi 端到端验收（需联网安装固定版本 Pi，或设置 PI_CLI）
 ```
 
 常规测试均使用本地模拟上游，不需要真实模型或 API Key。

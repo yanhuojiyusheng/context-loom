@@ -48,13 +48,17 @@
   "scripts": {
     "start": "pnpm build && node src/cli.ts",
     "build": "tsc -p tsconfig.web.json",
-    "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm build",
+    "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm version:check && pnpm build",
     "test": "node scripts/test.ts",
     "test:pi": "pnpm build && node scripts/check-pi.ts",
     "test:coverage": "node scripts/test.ts --coverage",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "biome check --error-on-warnings .",
-    "fix": "biome check --write ."
+    "fix": "biome check --write .",
+    "version": "node scripts/sync-version.ts && git add README.md README.zh-CN.md",
+    "version:show": "node scripts/sync-version.ts --show",
+    "version:sync": "node scripts/sync-version.ts",
+    "version:check": "node scripts/sync-version.ts --check"
   },
   "bin": {
     "loom": "bin/loom.js"

@@ -8,6 +8,8 @@
 
 **Local HTTP proxy, real-time context inspector, and proxy-side context editor for the [Pi](https://pi.dev) coding agent.**
 
+Status: **v0.1.0** — local loopback proxy (OpenAI Chat / Responses, Anthropic Messages, Google Interactions), real-time token & prompt-cache analytics, read-only Pi history sync, and proxy-side context editing with cache break-even preview.
+
 Context Loom sits on `127.0.0.1` as a transparent local proxy for Pi's model traffic. It preserves streaming responses while persisting every request's exact context, forwarded payload, raw response, token distribution, prompt-cache hit rate, and estimated cost to a local SQLite database — and lets you inspect diffs or edit upcoming context in a browser **without ever modifying your Pi local session files**.
 
 ![Context Loom Overview Dashboard](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
@@ -202,11 +204,14 @@ Available when `loom` is installed globally (offline database commands require `
 Everything (server, browser UI, Pi extension, and tests) is written in TypeScript with zero web or backend frameworks and only two runtime dependencies (`gpt-tokenizer` and `image-size`). Run `pnpm build` after editing files in `web/`.
 
 ```sh
-pnpm start       # Build web assets and start the service
-pnpm typecheck   # Type-check server + browser TypeScript
-pnpm lint        # Biome lint and formatting check
-pnpm test        # Run the full test suite in parallel (pass `-- -v` for verbose output)
-pnpm test:pi     # End-to-end check against real Pi CLI
+pnpm start         # Build web assets and start the service
+pnpm typecheck     # Type-check server + browser TypeScript
+pnpm lint          # Biome lint and formatting check
+pnpm version:show  # Show package.json version and check README sync
+pnpm version:sync  # Sync package.json version into README.md and README.zh-CN.md
+pnpm version patch # Bump patch version, sync READMEs, commit, and tag (minor/major also supported)
+pnpm test          # Run the full test suite in parallel (pass `-- -v` for verbose output)
+pnpm test:pi       # End-to-end check against real Pi CLI
 ```
 
 Regular tests run against local mock upstreams and require no real models or API keys.
