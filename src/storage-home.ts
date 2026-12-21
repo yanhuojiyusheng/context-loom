@@ -1035,11 +1035,12 @@ export function homeSessionPage(
     model: `COALESCE(c.model, ${sourceModel})`,
   };
   const order = direction === 'asc' ? 'ASC' : 'DESC';
-  const sorted = ctx.db
-    .prepare(
+  const pageQuery = (tail: string) =>
+    ctx.db.prepare(
       `${cte} SELECT * FROM (
           SELECT rows.sessionId, rows.sourceId, rows.conflict,
             c.updated AS capturedUpdated, ${sortKeys[sort]} AS sortKey,
+            t.scope AS costScope,
             COUNT(*) OVER () AS total
           FROM rows
           LEFT JOIN captured c ON rows.conflict = 0 AND c.session_id = rows.sessionId
@@ -1050,13 +1051,71 @@ export function homeSessionPage(
             AND t.revision = rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
               CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END
         ) ORDER BY (sortKey IS NULL) ASC, sortKey ${order}, capturedUpdated DESC, sessionId, sourceId
-        LIMIT ? OFFSET ?`,
-    )
-    .all(limit, page * limit);
-  const first = sorted[0];
-  const total = first
-    ? Number(first.total)
-    : Number(ctx.db.prepare(`${cte} SELECT COUNT(*) AS total FROM rows`).get()?.total ?? 0);
+        ${tail}`,
+    );
+  type PageRow = {
+    sessionId: string;
+    sourceId: string | null;
+    conflict: number;
+    capturedUpdated: string | null;
+    sortKey: number | string | null;
+    costScope: string | null;
+    total: number;
+  };
+  let sorted: PageRow[];
+  let total: number;
+  if (sort === 'cost') {
+    const rows = pageQuery('').all() as unknown as PageRow[];
+    const fallback = new Map<string, number | null>();
+    for (const row of rows) {
+      if (row.sortKey !== null || row.costScope !== null) continue;
+      const sessionId = String(row.sessionId);
+      const sourceId = typeof row.sourceId === 'string' ? row.sourceId : null;
+      const conflict = Number(row.conflict) === 1;
+      const key = conflict ? `source:${String(sourceId)}` : `session:${sessionId}`;
+      let amount = fallback.get(key);
+      if (amount === undefined) {
+        // clone 参与来源只写 clones:group 缓存，单行排序需要按行回退计算。
+        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
+        amount = snapshot.covered > 0 ? snapshot.amount : null;
+        fallback.set(key, amount);
+      }
+      row.sortKey = amount;
+    }
+    rows.sort((a, b) => {
+      const aNull = a.sortKey === null;
+      const bNull = b.sortKey === null;
+      if (aNull !== bNull) return aNull ? 1 : -1;
+      if (!aNull) {
+        const diff = Number(a.sortKey) - Number(b.sortKey);
+        if (diff !== 0) return direction === 'asc' ? diff : -diff;
+      }
+      const aUpdated = typeof a.capturedUpdated === 'string' ? a.capturedUpdated : null;
+      const bUpdated = typeof b.capturedUpdated === 'string' ? b.capturedUpdated : null;
+      if (aUpdated !== bUpdated) {
+        if (aUpdated === null) return 1;
+        if (bUpdated === null) return -1;
+        return aUpdated < bUpdated ? 1 : -1;
+      }
+      const aSession = String(a.sessionId);
+      const bSession = String(b.sessionId);
+      if (aSession !== bSession) return aSession < bSession ? -1 : 1;
+      const aSource = typeof a.sourceId === 'string' ? a.sourceId : null;
+      const bSource = typeof b.sourceId === 'string' ? b.sourceId : null;
+      if (aSource === bSource) return 0;
+      if (aSource === null) return -1;
+      if (bSource === null) return 1;
+      return aSource < bSource ? -1 : 1;
+    });
+    total = rows.length;
+    sorted = rows.slice(page * limit, page * limit + limit);
+  } else {
+    sorted = pageQuery('LIMIT ? OFFSET ?').all(limit, page * limit) as unknown as PageRow[];
+    const first = sorted[0];
+    total = first
+      ? Number(first.total)
+      : Number(ctx.db.prepare(`${cte} SELECT COUNT(*) AS total FROM rows`).get()?.total ?? 0);
+  }
   // 只有分页出现的少量行需要合并来源的最近回复时间。
   const sourceIds = sorted.flatMap((row) =>
     typeof row.sourceId === 'string' ? [row.sourceId] : [],

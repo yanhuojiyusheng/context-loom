@@ -1618,3 +1618,64 @@ test('pi_entries projects provider, inherits model_change provider, and backfill
     storage.close();
   }
 });
+
+test('legacy home cost sorting orders clone participant sessions by their own cost', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const message = (input: number) => ({
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input },
+      },
+    });
+    for (const [id, path, parent, input, entryId] of [
+      ['p', '/a', undefined, 2_000_000, 'parent-entry'],
+      ['c', '/b', '/a', 1_000_000, 'child-entry'],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: {
+          hash: id,
+          header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+        },
+        entries: [
+          {
+            id: entryId,
+            parentId: null,
+            type: 'message',
+            timestamp,
+            offset: 0,
+            raw: message(input),
+          },
+        ],
+      });
+    }
+    storage.listSessionCostTotals();
+    const desc = storage.homeSessionPage(0, 10, 'cost', 'desc');
+    assert.deepEqual(
+      desc.rows.map((row) => row.sessionId),
+      ['p', 'c'],
+    );
+    const asc = storage.homeSessionPage(0, 10, 'cost', 'asc');
+    assert.deepEqual(
+      asc.rows.map((row) => row.sessionId),
+      ['c', 'p'],
+    );
+  } finally {
+    storage.close();
+  }
+});
