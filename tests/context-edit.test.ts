@@ -1580,9 +1580,29 @@ test('preview earliestChangedIndex matches rewrite for after-message and tail in
   });
   const afterRewrite = rewriteRequestPayload(anthropic, afterPlan, { appliedRevision: 1 });
   assert.equal(afterPreview.unmatchedOps, 0);
-  assert.equal(afterPreview.earliestChangedIndex, 1);
+  // Inserting after message 1 leaves messages 0 and 1 intact; invalidation starts at index 2.
+  assert.equal(afterPreview.earliestChangedIndex, 2);
   assert.equal(afterRewrite.summary.earliestChangedIndex, afterPreview.earliestChangedIndex);
   assert.equal(afterRewrite.summary.unmatchedOps, 0);
+  assert.equal(
+    afterPreview.cacheImpact.preservedPrefixTokens,
+    (afterPreview.items[0]?.originalTokens ?? 0) + (afterPreview.items[1]?.originalTokens ?? 0),
+  );
+
+  // Inserting after the last message has the same cache impact as tail insertion (no prefix loss).
+  const lastAnchor = baseline.items[2]?.anchor;
+  assert(lastAnchor);
+  const afterLastPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'a2', op: 'insert_after', anchor: lastAnchor, role: 'user', text: 'tail' }],
+  };
+  const afterLastPreview = previewContextEdit(canonical, afterLastPlan, {
+    baselineSource: 'latest-request',
+  });
+  const afterLastRewrite = rewriteRequestPayload(anthropic, afterLastPlan, { appliedRevision: 2 });
+  assert.equal(afterLastPreview.earliestChangedIndex, 3);
+  assert.equal(afterLastRewrite.summary.earliestChangedIndex, 3);
+  assert.equal(afterLastPreview.cacheImpact.invalidatedTokens, 0);
 
   const tailPlan: ContextEditPlan = {
     presetIds: [],
@@ -1594,6 +1614,7 @@ test('preview earliestChangedIndex matches rewrite for after-message and tail in
   const tailRewrite = rewriteRequestPayload(anthropic, tailPlan, { appliedRevision: 2 });
   assert.equal(tailPreview.earliestChangedIndex, 3);
   assert.equal(tailRewrite.summary.earliestChangedIndex, tailPreview.earliestChangedIndex);
+  assert.equal(tailPreview.cacheImpact.invalidatedTokens, 0);
 });
 
 test('preview accumulates strippedReasoningCount alongside placeholder and replace_text', () => {
@@ -1854,25 +1875,14 @@ test('OpenAI Chat removing one call from assistant.tool_calls matches preview co
     const payload = buildPayload(singleCall);
     const plan: ContextEditPlan = {
       presetIds: [],
-      ops: [
-        { id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_a' } },
-        ...(singleCall
-          ? []
-          : [
-              {
-                id: 'del-b',
-                op: 'delete' as const,
-                anchor: { kind: 'tool_result' as const, callId: 'call_b' },
-              },
-            ]),
-      ],
+      ops: [{ id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_a' } }],
     };
     const preview = previewContextEdit(payload.messages, plan, {
       baselineSource: 'latest-request',
     });
     const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
     assertCountsMatch(preview, rewritten.summary);
-    assert.equal(preview.deletedCount, singleCall ? 1 : 2);
+    assert.equal(preview.deletedCount, 1);
     assert.equal(preview.modifiedCount, 1);
     assert.equal(preview.placeholderCount, 0);
     assert.equal(preview.strippedReasoningCount, 0);
@@ -1880,5 +1890,290 @@ test('OpenAI Chat removing one call from assistant.tool_calls matches preview co
     assert(assistant);
     assert.equal(assistant.status, 'modified');
     assert.equal(assistant.effectiveText, 'Checking now');
+    const rewrittenMessages = rewritten.payload.messages as Array<Record<string, unknown>>;
+    const rewrittenAssistant = rewrittenMessages[1];
+    assert(rewrittenAssistant);
+    if (singleCall) {
+      assert.equal(rewrittenAssistant.tool_calls, undefined);
+    } else {
+      assert.equal((rewrittenAssistant.tool_calls as Array<{ id: string }>).length, 1);
+      assert.equal((rewrittenAssistant.tool_calls as Array<{ id: string }>)[0]?.id, 'call_b');
+    }
   }
+});
+
+test('Anthropic thinking-only assistant with paired tool_use deletion is dropped cleanly in preview and rewrite', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'Rules',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run read' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'Need to read file', signature: 'sig_1' },
+          { type: 'tool_use', id: 'tu_1', name: 'read', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'contents' }],
+      },
+    ],
+  };
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'd1', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_1' } }],
+  };
+  const preview = previewContextEdit(anthropicMessages(payload), plan, {
+    baselineSource: 'latest-request',
+  });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertCountsMatch(preview, rewritten.summary);
+  assert.equal(preview.deletedCount, 2);
+  assert.equal(preview.modifiedCount, 0);
+  const msgs = rewritten.payload.messages as Array<{ role: string; content: unknown[] }>;
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]?.role, 'user');
+});
+
+test('system-anchored ops stay unmatched when Anthropic system or Responses instructions are absent', () => {
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'sys-p', op: 'placeholder', anchor: { kind: 'system' }, text: '[sys]' }],
+  };
+  const anthropic = {
+    model: 'claude-test',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+  };
+  const anthropicPreview = previewContextEdit(anthropicMessages(anthropic), plan, {
+    baselineSource: 'latest-request',
+  });
+  const anthropicRewritten = rewriteRequestPayload(anthropic, plan, { appliedRevision: 1 });
+  assertCountsMatch(anthropicPreview, anthropicRewritten.summary);
+  assert.equal(anthropicRewritten.changed, false);
+  assert.equal(anthropicRewritten.payload.system, undefined);
+  assert.equal(anthropicRewritten.summary.unmatchedOps, 1);
+
+  const responses = {
+    model: 'gpt-test',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hi' }] }],
+  };
+  const responsesPreview = previewContextEdit(
+    requestContext(responses).messages as Record<string, unknown>[],
+    plan,
+    { baselineSource: 'latest-request' },
+  );
+  const responsesRewritten = rewriteRequestPayload(responses, plan, { appliedRevision: 1 });
+  assertCountsMatch(responsesPreview, responsesRewritten.summary);
+  assert.equal(responsesRewritten.changed, false);
+  assert.equal(responsesRewritten.payload.instructions, undefined);
+  assert.equal(responsesRewritten.summary.unmatchedOps, 1);
+
+  // When instructions is absent and input[0] is a developer message, system anchor edits input[0].
+  const responsesWithDev = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Rules' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hi' }] },
+    ],
+  };
+  const devPreview = previewContextEdit(
+    requestContext(responsesWithDev).messages as Record<string, unknown>[],
+    plan,
+    { baselineSource: 'latest-request' },
+  );
+  const devRewritten = rewriteRequestPayload(responsesWithDev, plan, { appliedRevision: 1 });
+  assertCountsMatch(devPreview, devRewritten.summary);
+  assert.equal(devRewritten.payload.instructions, undefined);
+  assert.equal(
+    (devRewritten.payload.input as Array<{ content: Array<{ text: string }> }>)[0]?.content[0]
+      ?.text,
+    '[sys]',
+  );
+});
+
+test('Responses reasoning placeholder survives strip_reasoning and replace_text emits valid message', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Q1' }] },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Deep thought' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Q2' }] },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    canonical,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const reasoningAnchor = base.items[1]?.anchor;
+  assert(reasoningAnchor);
+  const plan: ContextEditPlan = {
+    presetIds: ['builtin-strip-old-reasoning'],
+    ops: [{ id: 'p1', op: 'placeholder', anchor: reasoningAnchor, text: '[kept note]' }],
+  };
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.summary.placeholderCount, 1);
+  assert.equal(rewritten.summary.strippedReasoningCount, 1);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(
+    input.some((item) => item.type === 'reasoning'),
+    false,
+  );
+  assert.equal(
+    input.some((item) => item.type === 'message' && item.content === '[kept note]'),
+    true,
+  );
+});
+
+test('Anthropic block-delete emptying a multi-tool_result message skips message-level ops and drops stale preset placeholder counts', () => {
+  const big = 'output '.repeat(400);
+  const payload = {
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Running tools' },
+          { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: big },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: 'small' },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 2' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 2' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 3' }] },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+
+  // Deleting tool_call tu_a triggers paired deletion of preset-placeholdered tu_a without leaking placeholderCount.
+  const pairedPlan: ContextEditPlan = {
+    presetIds: ['builtin-slim-old-tools'],
+    ops: [{ id: 'del-call', op: 'delete', anchor: { kind: 'tool_call', callId: 'tu_a' } }],
+  };
+  const pairedPreview = previewContextEdit(canonical, pairedPlan, {
+    baselineSource: 'latest-request',
+  });
+  const pairedRewrite = rewriteRequestPayload(payload, pairedPlan, { appliedRevision: 1 });
+  assertCountsMatch(pairedPreview, pairedRewrite.summary);
+  assert.equal(pairedPreview.placeholderCount, 0);
+  assert.equal(pairedPreview.items[2]?.status, 'modified');
+
+  // Deleting both blocks plus a message-level op must keep the message deleted in both preview and rewrite.
+  const base = previewContextEdit(
+    canonical,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const msgAnchor = base.items[2]?.anchor;
+  assert(msgAnchor);
+  const emptyPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'd-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_a' } },
+      { id: 'd-b', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_b' } },
+      { id: 'm-r', op: 'replace_text', anchor: msgAnchor, text: 'revive' },
+    ],
+  };
+  const emptyPreview = previewContextEdit(canonical, emptyPlan, {
+    baselineSource: 'latest-request',
+  });
+  const emptyRewrite = rewriteRequestPayload(payload, emptyPlan, { appliedRevision: 1 });
+  assertCountsMatch(emptyPreview, emptyRewrite.summary);
+  assert.equal(emptyPreview.items[2]?.status, 'deleted');
+});
+
+test('Anthropic adjacent merge keeps leading thinking and tool_result blocks first and Chat placeholder preserves images', () => {
+  const anthropic = {
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Ask' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'tu_1', name: 'read', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'result' }],
+      },
+    ],
+  };
+  const canonical = anthropicMessages(anthropic);
+  const base = previewContextEdit(
+    canonical,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const assistantAnchor = base.items[1]?.anchor;
+  assert(assistantAnchor);
+  const mergePlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'ins',
+        op: 'insert_after',
+        anchor: assistantAnchor,
+        role: 'user',
+        text: 'Extra note',
+      },
+    ],
+  };
+  const merged = rewriteRequestPayload(anthropic, mergePlan, { appliedRevision: 1 });
+  const mergedUser = (
+    merged.payload.messages as Array<{ role: string; content: Array<{ type: string }> }>
+  )[2];
+  assert.equal(mergedUser?.role, 'user');
+  assert.deepEqual(
+    mergedUser?.content.map((b) => b.type),
+    ['tool_result', 'text'],
+  );
+
+  // OpenAI Chat multimodal placeholder keeps image_url blocks.
+  const chat = {
+    model: 'gpt-test',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Describe this image' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } },
+        ],
+      },
+    ],
+  };
+  const chatBase = previewContextEdit(
+    chat.messages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const imgAnchor = chatBase.items[0]?.anchor;
+  assert(imgAnchor);
+  const chatRewrite = rewriteRequestPayload(
+    chat,
+    {
+      presetIds: [],
+      ops: [{ id: 'p-img', op: 'placeholder', anchor: imgAnchor, text: '[omitted]' }],
+    },
+    { appliedRevision: 1 },
+  );
+  const parts = (
+    chatRewrite.payload.messages as Array<{ content: Array<{ type: string; text?: string }> }>
+  )[0]?.content;
+  assert.equal(Array.isArray(parts), true);
+  assert.deepEqual(
+    parts?.map((p) => p.type),
+    ['text', 'image_url'],
+  );
+  assert.equal(parts?.[0]?.text, '[omitted]');
 });
