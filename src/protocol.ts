@@ -109,7 +109,7 @@ export function decodeResponse(raw: string, streaming: boolean) {
       const delta = object(choice.delta);
       const message = choices.get(index) ?? { role: 'assistant' };
       choices.set(index, message);
-      for (const key of ['reasoning', 'reasoning_content', 'content', 'refusal']) {
+      for (const key of ['reasoning', 'reasoning_content', 'reasoning_text', 'content', 'refusal']) {
         if (typeof delta[key] !== 'string') continue;
         // Some upstreams open with an empty `content` placeholder; it carries no output.
         if (!delta[key] && !Object.hasOwn(message, key)) continue;
@@ -203,7 +203,7 @@ export function restoreReasoning(messages: unknown, raw: unknown) {
   const missing = messages.some((value) => {
     const message = object(value);
     if (message.role !== 'assistant') return false;
-    return !['reasoning', 'reasoning_content'].some(
+    return !['reasoning', 'reasoning_content', 'reasoning_text'].some(
       (name) => typeof message[name] === 'string' && message[name] !== '',
     );
   });
@@ -216,7 +216,7 @@ export function restoreReasoning(messages: unknown, raw: unknown) {
     const message = object(value);
     const recovered = object(decoded.messages[index]);
     if (message.role !== 'assistant' || recovered.role !== 'assistant') return message;
-    const key = ['reasoning', 'reasoning_content'].find(
+    const key = ['reasoning', 'reasoning_content', 'reasoning_text'].find(
       (name) =>
         typeof recovered[name] === 'string' &&
         recovered[name] !== '' &&

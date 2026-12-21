@@ -157,6 +157,14 @@ test('native protocol requests normalize before token estimation', () => {
   }
 });
 
+test('reasoning_text aliases count as reasoning units', () => {
+  const estimate = requestTokens(
+    { messages: [{ role: 'assistant', content: 'answer', reasoning_text: 'hidden thought' }] },
+    null,
+  );
+  assert.equal(estimate.units['messages[0].reasoning_text'], countTokens('hidden thought'));
+});
+
 test('the local tokenizer counts latin and CJK text', () => {
   assert.equal(countTokens(''), 0);
   assert.equal(countTokens('hello world'), 2);

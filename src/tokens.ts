@@ -39,7 +39,13 @@ function profileForBackend(backend: string | null): BackendProfile {
   }
   return UNMEASURED;
 }
-const reasoningKeys = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
+const reasoningKeys = [
+  'reasoning',
+  'reasoning_content',
+  'reasoning_text',
+  'thinking',
+  'reasoning_details',
+];
 // pi 把插件内容按显式标记塞进系统提示词；标记内外分别计数，才能看出编辑哪一段最贵。
 // 边界规则必须与 web/app.ts 的分块一致，否则分块与合计对不上（tests/tokens.test.ts 钉住）。
 const MARKER =

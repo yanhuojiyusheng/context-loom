@@ -1150,6 +1150,23 @@ test('restores reasoning missing from older captures without changing stored tex
   assert.equal(restoreReasoning(messages, 'not a stream'), undefined);
 });
 
+test('keeps and restores reasoning_text aliases from Chat SSE streams', () => {
+  const raw = [
+    { choices: [{ index: 0, delta: { reasoning_text: 'think-' } }] },
+    { choices: [{ index: 0, delta: { reasoning_text: 'second' } }] },
+    { choices: [{ index: 0, delta: { content: 'answer' } }] },
+  ]
+    .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+    .join('');
+  const message = decodeResponse(raw, true).messages[0] ?? {};
+  assert.deepEqual(Object.keys(message), ['role', 'reasoning_text', 'content']);
+  assert.equal(message.reasoning_text, 'think-second');
+  assert.equal(message.content, 'answer');
+  assert.deepEqual(restoreReasoning([{ role: 'assistant', content: 'answer' }], raw), [
+    { role: 'assistant', reasoning_text: 'think-second', content: 'answer' },
+  ]);
+});
+
 test('decodeResponse deduplicates identical reasoning and reasoning_content aliases while preserving distinct values', () => {
   const streamedMirrored = [
     {
