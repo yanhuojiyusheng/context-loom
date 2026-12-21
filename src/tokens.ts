@@ -155,7 +155,10 @@ function reasoningUnits(
       opaque = true;
       return;
     }
-    const signature = item.type === 'reasoning.signature' ? item.signature : item.thinkingSignature;
+    const signature =
+      item.type === 'reasoning.signature'
+        ? item.signature
+        : (item.thinkingSignature ?? (item.type === 'thinking' ? item.signature : undefined));
     // Pi also stores plain-text field names in this slot; these are not opaque state.
     if (
       typeof signature === 'string' &&

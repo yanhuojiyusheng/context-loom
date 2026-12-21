@@ -89,6 +89,24 @@ test('encrypted reasoning is retained as unknown rather than tokenized as cipher
   assert.equal(JSON.stringify(payload), before);
 });
 
+test('native thinking signature fields are retained as unknown reasoning', () => {
+  const result = requestTokens(
+    {
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'readable thought', signature: 'opaque'.repeat(800) },
+          ],
+        },
+      ],
+    },
+    null,
+  );
+  assert.equal(result.units['messages[0].content[0]'], countTokens('readable thought'));
+  assert.deepEqual(result.unknownReasoning, ['messages[0].content[0]']);
+});
+
 test('thinking blocks count readable text without signatures and retain redacted uncertainty', () => {
   const result = requestTokens(
     {
