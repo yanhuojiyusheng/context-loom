@@ -105,6 +105,45 @@ test('eviction uses the configured aggregate snapshot budget', () => {
   assert.deepEqual(broker.view('third').snapshot, snapshot);
 });
 
+test('client and demand caches evict the least recently used entries', () => {
+  const broker = new PiCurrentBroker({ now: () => 0 });
+  const clients = Array.from({ length: 64 }, (_, index) => ({
+    ...hello,
+    instanceId: `instance-${index}`,
+  }));
+  for (const client of clients) {
+    broker.view('session', client.instanceId);
+    const { requestId } = broker.poll(client);
+    assert.ok(requestId);
+    broker.publish({ ...client, requestId, snapshot });
+  }
+  assert.equal(broker.poll(clients[0]!).wanted, false, 'touch keeps the first client recent');
+  const extra = { ...hello, instanceId: 'instance-64' };
+  broker.view('session', extra.instanceId);
+  const demand = broker.poll(extra);
+  assert.ok(demand.requestId);
+  broker.publish({ ...extra, requestId: demand.requestId, snapshot });
+  assert.deepEqual(broker.cachedSnapshot('session', 'instance-0')?.snapshot, snapshot);
+  assert.equal(broker.cachedSnapshot('session', 'instance-1'), undefined);
+
+  const demandBroker = new PiCurrentBroker({ now: () => 0 });
+  for (let index = 0; index < 32; index++) {
+    demandBroker.view(`session-${index}`);
+    demandBroker.poll({ ...hello, sessionId: `session-${index}`, instanceId: `instance-${index}` });
+  }
+  demandBroker.view('session-0');
+  demandBroker.view('session-32');
+  demandBroker.poll({ ...hello, sessionId: 'session-32', instanceId: 'instance-32' });
+  assert.equal(
+    demandBroker.poll({ ...hello, sessionId: 'session-0', instanceId: 'instance-0' }).wanted,
+    true,
+  );
+  assert.equal(
+    demandBroker.poll({ ...hello, sessionId: 'session-1', instanceId: 'instance-1' }).wanted,
+    false,
+  );
+});
+
 test('unsupported clients, size limits and explicit refresh have truthful states', () => {
   const broker = new PiCurrentBroker({ maxBytes: 1024 });
   broker.poll({ ...hello, supported: false });

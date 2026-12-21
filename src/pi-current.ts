@@ -110,6 +110,9 @@ export class PiCurrentBroker {
       client.branchId = data.branchId as string | null;
       client.supported = data.supported;
       client.seen = this.now();
+      // Reinsert on activity so the bounded map evicts the least recently seen client.
+      this.clients.delete(instanceId);
+      this.clients.set(instanceId, client);
     }
     while (this.clients.size > 64) this.clients.delete(this.clients.keys().next().value ?? '');
     const demand = this.demands.get(sessionId);
@@ -127,8 +130,10 @@ export class PiCurrentBroker {
     let demand = this.demands.get(sessionId);
     if (!demand || refresh || demand.until < this.now() || demand.instanceId !== instanceId) {
       demand = { id: randomUUID(), until: this.now() + 5000, instanceId };
-      this.demands.set(sessionId, demand);
     } else demand.until = this.now() + 5000;
+    // Reinsert on use so the bounded map evicts the least recently viewed demand.
+    this.demands.delete(sessionId);
+    this.demands.set(sessionId, demand);
     while (this.demands.size > 32) this.demands.delete(this.demands.keys().next().value ?? '');
     const base = {
       sessionId,
