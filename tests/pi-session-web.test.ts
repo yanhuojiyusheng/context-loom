@@ -8233,6 +8233,90 @@ test('clicking a specific model in the overview chart filters home sessions and 
   assert.equal(app.el('sessions').children.length, 2);
 });
 
+test('select-all and delete scope label include model filter', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const gptOpenaiPath = `${basePath}&model=gpt-5&provider=openai`;
+  const rowGpt = {
+    key: 'session:s-gpt',
+    sessionId: 's-gpt',
+    sourceId: null,
+    source: null,
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 500,
+    tokenCount: 2,
+    cost: { amount: 0.01, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-02T00:00:00.000Z',
+    sessionName: '含 GPT-5 会话',
+    firstUser: '含 GPT-5 会话',
+  };
+  const summary = (total: number) => ({
+    format: 'summary',
+    total,
+    trashTotal: 0,
+    selectableTotal: total,
+    selectablePiTotal: 0,
+    selectableLoomTotal: total,
+    workspaces: [],
+    stale: false,
+    pending: 0,
+    hidden: [],
+    rows: [rowGpt],
+  });
+  const app = await page('', [], undefined, [], {
+    [basePath]: () => summary(2),
+    [gptOpenaiPath]: () => summary(25),
+    '/api/home/overview': () => ({
+      ready: true,
+      stale: false,
+      generatedAt: '2026-04-02T00:00:00.000Z',
+      totals: [
+        {
+          amount: 0.01,
+          covered: 2,
+          count: 2,
+          modelUsage: [
+            {
+              day: '2026-04-02',
+              provider: 'openai',
+              model: 'gpt-5',
+              tokens: 500,
+              tokenCount: 2,
+              amount: 0.01,
+              costCount: 2,
+              count: 2,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  clickIn(app.el('home-overview'), '所有');
+  const providerBtn = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-legend-item' && node.text().includes('OpenAI'),
+  );
+  providerBtn?.listeners.click?.();
+  await tick();
+  const drillModelBtn = descendants([app.el('home-overview')]).find(
+    (node) => node.className === 'model-chart-legend-item' && node.text().includes('gpt-5'),
+  );
+  drillModelBtn?.listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('session-model-filter').hidden, false);
+  const selectAll = app.el('select-all-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.match(selectAll.title, /已选当前页 \(1\)，再次点击选择全部匹配 \(25\)/);
+  assert.match(selectAll.attributes['aria-label'] ?? '', /全部匹配/);
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  assert.match(selectAll.title, /已选择全部匹配 \(25\)/);
+  assert.equal(app.el('delete-sessions').textContent, '删除全部匹配 (25)');
+});
+
 test('model chart preserves legend and horizontal scroll position across overview and session refreshes', async () => {
   let overviewTick = 1;
   const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';

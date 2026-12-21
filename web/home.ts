@@ -417,7 +417,10 @@ function syncHomeSelectionControls(): void {
     !selectAllMatching && pageSelected > 0 && pageSelected < pageTotal;
   if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
   else removeClass(selectAllSessions, 'is-select-all-matching');
-  const scopeLabel = sessionQuery || sessionWorkspace ? '全部匹配' : '全部';
+  const scopeLabel =
+    sessionQuery || sessionWorkspace || sessionModelFilter || sessionProviderFilter
+      ? '全部匹配'
+      : '全部';
   const selectAllLabel = selectAllMatching
     ? `已选择${scopeLabel} (${allTotal})，再次点击取消全选`
     : pageTotal === 0 && allTotal > 0
