@@ -273,9 +273,14 @@ export function createPiProxyExtension(
       warnJournal(`pass|${reason}`, `临时存档尚未补录，文件已保留：${reason}`);
       return;
     }
+    const seen = new Set<string>();
     for (const failure of failures) {
       if (cancelled(failure.cause)) continue;
       const reason = reasonOf(failure.cause);
+      const kind = `${failure.stage}|${reason}`;
+      // One replay reports every failing archive; count each kind once per replay.
+      if (seen.has(kind)) continue;
+      seen.add(kind);
       const text =
         failure.stage === 'cleanup'
           ? `补录已确认，临时文件清理失败，将在下次扫描重试：${reason}`
@@ -284,7 +289,7 @@ export function createPiProxyExtension(
             : failure.stage === 'directory'
               ? `临时存档目录读取失败，文件已保留：${reason}`
               : `临时存档读取失败，文件已保留：${reason}`;
-      warnJournal(`${failure.stage}|${reason}`, text);
+      warnJournal(kind, text);
     }
   };
   const reportJournalWriteError = (error: unknown) => {
