@@ -297,7 +297,32 @@ export function listPiSources(
   // correlated parent/entry lookups inside every aggregate made clone-heavy lists expensive.
   const inherited = "e.role = 'assistant' AND pe.id IS NOT NULL";
   const sources = ctx.db
-    .prepare(`SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
+    .prepare(`WITH RECURSIVE
+      active(source_id, generation) AS (
+        SELECT s.id, s.active_generation FROM pi_sources s
+        ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
+      ),
+      branch(source_id, generation, id, parent_id, type, role, first_text, offset) AS (
+        SELECT a.source_id, a.generation, e.id, e.parent_id, e.type, e.role, e.first_text, e.offset
+        FROM active a
+        JOIN pi_entries e ON e.source_id = a.source_id AND e.generation = a.generation
+        WHERE e.offset = (SELECT MAX(x.offset) FROM pi_entries x
+          WHERE x.source_id = a.source_id AND x.generation = a.generation)
+        UNION
+        SELECT b.source_id, b.generation, p.id, p.parent_id, p.type, p.role, p.first_text, p.offset
+        FROM branch b
+        JOIN pi_entries p ON p.source_id = b.source_id AND p.generation = b.generation
+          AND p.id = b.parent_id
+      ),
+      titles AS (
+        SELECT source_id, first_text FROM (
+          SELECT source_id, first_text,
+            ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY offset) AS rn
+          FROM branch
+          WHERE type = 'message' AND role = 'user' AND first_text IS NOT NULL
+        ) WHERE rn = 1
+      )
+      SELECT s.id, s.session_id AS sessionId, s.path, s.root, s.identity, s.status,
       json_extract(g.checkpoint, '$.header.parentSession') AS parentPath,
       json_extract(g.checkpoint, '$.header.cwd') AS workspaceCwd,
       CASE WHEN json_extract(g.checkpoint, '$.header.parentSession') IS NOT NULL THEN p.id IS NOT NULL
@@ -311,10 +336,7 @@ export function listPiSources(
       COALESCE((SELECT e.name FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'session_info'
         ORDER BY e.offset DESC LIMIT 1), json_extract(g.checkpoint, '$.sessionName')) AS sessionName,
-      (SELECT e.first_text FROM pi_entries e
-        WHERE e.source_id = s.id AND e.generation = s.active_generation AND e.type = 'message'
-          AND e.role = 'user' AND e.first_text IS NOT NULL
-        ORDER BY e.offset LIMIT 1) AS firstUser,
+      t.first_text AS firstUser,
       (SELECT COALESCE(NULLIF(e.response_model, ''), NULLIF(e.model, ''))
         FROM pi_entries e
         WHERE e.source_id = s.id AND e.generation = s.active_generation
@@ -341,9 +363,10 @@ export function listPiSources(
         ON e.source_id = s.id AND e.generation = s.active_generation
       LEFT JOIN pi_entries pe ON pe.source_id = p.id AND pe.generation = p.active_generation
         AND pe.id = e.id AND pe.hash = e.hash
+      LEFT JOIN titles t ON t.source_id = s.id
       ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
       GROUP BY s.id ORDER BY s.id`)
-    .all(...(ids === null ? [] : [filterArg]))
+    .all(...(ids === null ? [] : [filterArg, filterArg]))
     .map(
       ({ workspaceCwd, ...source }): Record<string, unknown> => ({
         ...source,

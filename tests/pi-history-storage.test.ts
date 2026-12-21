@@ -790,3 +790,43 @@ test('a staged append with a reused entry id is rejected and leaves the active r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('listPiSources takes the title from the active branch after a rewind', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-pi-rewind-title-'));
+  const path = join(dir, 'db.sqlite');
+  const message = (
+    id: string,
+    parentId: string | null,
+    role: string,
+    content: string,
+    offset: number,
+  ) => ({
+    id,
+    parentId,
+    type: 'message',
+    timestamp: null,
+    offset,
+    raw: { id, type: 'message', message: { role, content } },
+  });
+  try {
+    const storage = new AsyncStorage(path);
+    await storage.putPiSource(source);
+    await storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 100,
+      entries: [
+        message('u1', null, 'user', '旧分支问题', 0),
+        message('a1', 'u1', 'assistant', '旧回答', 40),
+        message('u2', null, 'user', '活跃分支问题', 70),
+      ],
+      checkpoint: { hash: 'prefix-100' },
+    });
+    const [row] = await storage.listPiSources(source.id);
+    await storage.close();
+    assert.equal(row?.firstUser, '活跃分支问题');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
