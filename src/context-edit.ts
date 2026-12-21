@@ -1571,10 +1571,20 @@ function rewriteOpenAiResponses(
       });
       logicalRoles.push('assistant');
     } else if (item.type === 'reasoning') {
-      const summaryText = Array.isArray(item.summary)
-        ? item.summary.map((s) => String(object(s).text ?? '')).join('\n')
-        : '';
-      const contentHash = hashCanonicalText(summaryText);
+      const extractParts = (parts: unknown) =>
+        Array.isArray(parts)
+          ? parts
+              .map((s) => object(s).text)
+              .filter((text): text is string => typeof text === 'string' && text.length > 0)
+              .join('\n')
+          : '';
+      const summaryText = extractParts(item.summary);
+      const contentText = extractParts(item.content);
+      const reasoningText =
+        summaryText && contentText && summaryText !== contentText
+          ? `${summaryText}\n${contentText}`
+          : summaryText || contentText;
+      const contentHash = hashCanonicalText(reasoningText);
       const key = `assistant:${contentHash}`;
       const occurrence = seen.get(key) ?? 0;
       seen.set(key, occurrence + 1);

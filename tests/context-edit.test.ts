@@ -13,6 +13,7 @@ import {
   previewContextEdit,
   rewriteRequestPayload,
 } from '../src/context-edit.ts';
+import { responsesRequest } from '../src/responses.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function listen(server: ReturnType<typeof createServer>) {
@@ -298,6 +299,43 @@ test('OpenAI Responses rewriter handles function_call pairing and skips stateful
       (i) =>
         i.type === 'function_call' || i.type === 'function_call_output' || i.type === 'reasoning',
     ),
+    false,
+  );
+});
+
+test('Responses reasoning anchor matches preview when summary and content are both present', () => {
+  const payload = {
+    model: 'gpt-5',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'question' }] },
+      {
+        type: 'reasoning',
+        summary: [{ type: 'summary_text', text: 'sum' }],
+        content: [{ type: 'reasoning_text', text: 'detail' }],
+      },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }] },
+    ],
+  };
+  const baseline = responsesRequest(payload).messages as Record<string, unknown>[];
+  const preview = previewContextEdit(
+    baseline,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = preview.items[1]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'd1', op: 'delete', anchor }],
+  };
+  const previewAfter = previewContextEdit(baseline, plan, { baselineSource: 'latest-request' });
+  assert.equal(previewAfter.unmatchedOps, 0);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  assert.equal(rewritten.summary.matchedOps, 1);
+  assert.equal(rewritten.summary.unmatchedOps, 0);
+  assert.equal(
+    (rewritten.payload.input as Record<string, unknown>[]).some((i) => i.type === 'reasoning'),
     false,
   );
 });
