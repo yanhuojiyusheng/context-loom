@@ -2001,7 +2001,10 @@ export async function jumpToTokenPath(path: string): Promise<void> {
     for (const card of collectElements(content, (item) =>
       item.className.split(' ').includes('message-diff-deleted'),
     )) {
-      for (const detail of collectElements(card, (item) => item.tagName.toLowerCase() === 'details'))
+      for (const detail of collectElements(
+        card,
+        (item) => item.tagName.toLowerCase() === 'details',
+      ))
         deletedDetails.add(detail);
     }
     const details = Array.from(content.querySelectorAll<HTMLElement>('details')).filter(
