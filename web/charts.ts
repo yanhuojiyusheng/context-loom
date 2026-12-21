@@ -813,7 +813,13 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
           }
         }
         modelUsageChart(panel);
-        focusChartButton(panel, (candidate) => candidate.dataset.chartModel === entry.id);
+        focusChartButton(
+          panel,
+          (candidate) =>
+            candidate.dataset.chartModel === entry.id ||
+            // 供应商图例点击后进入模型下钻，原供应商行被模型行替换，退回聚焦首个图例项。
+            (effectiveSplit === 'provider' && candidate.dataset.chartModel !== undefined),
+        );
         chartEnv.onSyncHomeModelFilter();
       });
     } else {
