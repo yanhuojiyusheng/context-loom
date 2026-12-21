@@ -144,6 +144,18 @@ test('group/* is treated as a routing group rather than a provider, and 3-layer 
     modelLabel({ model: 'relay/opendesign/deepseek-v4.1-flash-eco' }),
     'deepseek-v4.1-flash-eco',
   );
+  assert.equal(
+    modelLabel({ responseModel: 'group/sol', cost: { model: 'gpt-6.1-terra' } }),
+    'gpt-6.1-terra',
+  );
+  assert.equal(
+    modelLabel({ responseModel: 'router-alias', cost: { model: 'gpt-6.1-terra' } }),
+    'gpt-6.1-terra',
+  );
+  assert.equal(
+    modelLabel({ responseModel: 'gpt-6.1-terra', cost: { model: 'deepseek-flash' } }),
+    'gpt-6.1-terra',
+  );
 });
 
 test('provider attribution prefers explicit pi provider, inherits on reconcile, and splits same model by provider', () => {

@@ -263,7 +263,12 @@ export function modelLabel(record: CostRecord): string {
   const responseModel = nonEmptyString(record.responseModel);
   const requestModel = nonEmptyString(record.model);
   const costModel = nonEmptyString(object(record.cost).model);
-  if (responseModel) return splitQualifiedModel(responseModel).model;
+  if (responseModel) {
+    const parsed = splitQualifiedModel(responseModel);
+    if (costModel && (parsed.routingGroup || !officialPrice(responseModel)))
+      return splitQualifiedModel(costModel).model;
+    return parsed.model;
+  }
   if (requestModel) {
     const parsed = splitQualifiedModel(requestModel);
     // 路由组（如 group/sol）或未定价别名在费用快照已有具体模型时，使用已解析的模型名。
