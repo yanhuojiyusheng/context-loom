@@ -1751,7 +1751,8 @@ export function renderMetricChart(
     dot.setAttribute('cy', String(cy));
     dot.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
     dot.dataset.id = item.id;
-    if (!item.history) dot.setAttribute('tabindex', '0');
+    dot.setAttribute('tabindex', '0');
+    dot.setAttribute('role', 'button');
     const title = svg('title');
     const pointStats = stats[index];
     const cachedShare =
@@ -1765,11 +1766,9 @@ export function renderMetricChart(
         : '';
     title.textContent = `${index + 1}. ${item.createdAt ? new Date(item.createdAt).toLocaleString() : '时间未知'} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
     dot.append(title);
-    if (!item.history) {
-      dot.setAttribute('role', 'button');
-      dot.setAttribute('aria-label', title.textContent);
-      dot.setAttribute('aria-pressed', String(item.id === selected));
-    }
+    dot.setAttribute('aria-label', title.textContent);
+    if (!item.history) dot.setAttribute('aria-pressed', String(item.id === selected));
+    else dot.setAttribute('aria-label', `${title.textContent} · 按 Enter 定位上下文`);
     chartDots.push({ element: dot, item, dip, unknown });
     if (!item.history) {
       dot.addEventListener('click', () => {
@@ -1779,7 +1778,14 @@ export function renderMetricChart(
       dot.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
-        chartEnv.onSelectRequest(item.id);
+        if (event.ctrlKey || event.metaKey) chartEnv.onJumpToChartPoint(item);
+        else chartEnv.onSelectRequest(item.id);
+      });
+    } else {
+      dot.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        chartEnv.onJumpToChartPoint(item);
       });
     }
     dot.addEventListener('dblclick', () => chartEnv.onJumpToChartPoint(item));
@@ -1951,10 +1957,10 @@ export function renderMetricChart(
       metric === 'cache'
         ? `按住鼠标拖动图表可放大选中范围。${
             hasHistory
-              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击代理请求圆点查看对应快照，历史圆点定位 pi 历史。'
-              : '折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击圆点查看请求，双击定位该请求的上下文；残缺记录的圆点用虚线边框。'
+              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击或 Ctrl+Enter 查看代理请求圆点对应快照，聚焦历史圆点按 Enter 定位 pi 历史。'
+              : '折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击或按 Enter 查看请求，双击或 Ctrl+Enter 定位该请求的上下文；残缺记录的圆点用虚线边框。'
           }`
-        : '每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击查看请求、双击定位上下文，历史圆点可双击定位。',
+        : '每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击或按 Enter 查看请求、双击或 Ctrl+Enter 定位上下文，历史圆点可双击或聚焦后按 Enter 定位。',
       'muted chart-hint',
     ),
   );

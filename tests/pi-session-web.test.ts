@@ -8926,3 +8926,75 @@ test('token map leaves can locate context from the keyboard', async () => {
   await tick();
   assert.equal(view.scroll.y, 1400);
 });
+
+test('chart dots are focusable and locate context from the keyboard', async () => {
+  const view = await page('?session=session', []);
+  const message = {
+    role: 'assistant',
+    content: 'answer',
+    usage: { input: 10, cacheRead: 90, cacheWrite: 0 },
+  };
+  view.setProjection({
+    ...detail,
+    projection: {
+      messages: [
+        { role: 'user', content: 'question' },
+        { role: 'assistant', content: 'earlier reply' },
+        message,
+        { role: 'user', content: 'later question' },
+      ],
+      diagnostics: [],
+      projectedEntries: [
+        { sourceEntry: { id: 'question' }, messages: [{ role: 'user', content: 'question' }] },
+        {
+          sourceEntry: { id: 'earlier' },
+          messages: [{ role: 'assistant', content: 'earlier reply' }],
+        },
+        { sourceEntry: { id: 'answer' }, messages: [message] },
+        { sourceEntry: { id: 'later' }, messages: [{ role: 'user', content: 'later question' }] },
+      ],
+      path: [{ id: 'answer', type: 'message', data: { message } }],
+    },
+  });
+  await view.poll();
+  const chart = view.el('cache-chart').children.find((child) => child.tagName === 'svg');
+  const dot = chart?.children.find((child) => child.dataset.id === 'answer');
+  assert.equal(dot?.attributes.tabindex, '0', 'history dot is focusable');
+  assert.equal(dot?.attributes.role, 'button');
+  assert.match(dot?.attributes['aria-label'] ?? '', /命中率 90\.0%.*按 Enter 定位上下文/);
+  assert(dot?.listeners.keydown, 'history dot has a keyboard action');
+  let prevented = false;
+  dot.listeners.keydown({
+    key: 'Enter',
+    clientX: 0,
+    button: 0,
+    preventDefault: () => {
+      prevented = true;
+    },
+  } as unknown as TestMouseEvent);
+  assert.equal(prevented, true);
+  await tick();
+  const rounds = view.el('content').querySelectorAll('.block-round');
+  const messages = rounds[0]?.querySelectorAll('.message') ?? [];
+  assert(messages[2]?.scrolled);
+  assert.match(messages[2].className, /chart-jump-highlight/);
+
+  const proxy = await page('?session=session');
+  const proxyChart = proxy.el('context-chart').children.find(
+    (child) => child.tagName === 'svg',
+  );
+  const proxyDot = proxyChart?.children.find((child) => child.dataset.id === 'request-1');
+  assert(proxyDot?.listeners.keydown, 'proxy dot keeps a keyboard locate action');
+  proxyDot.listeners.keydown({
+    key: 'Enter',
+    ctrlKey: true,
+    clientX: 0,
+    button: 0,
+    preventDefault() {},
+  } as unknown as TestMouseEvent);
+  await tick();
+  const proxyRound = proxy.el('content').querySelectorAll('.block-round').at(-1);
+  const proxyMessages = proxyRound?.querySelectorAll('.message') ?? [];
+  assert(proxyMessages[0]?.scrolled);
+  assert.match(proxyMessages[0].className, /chart-jump-highlight/);
+});
