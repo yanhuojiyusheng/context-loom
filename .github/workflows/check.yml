@@ -6,8 +6,7 @@ jobs:
       fail-fast: false
       matrix:
         # Windows and macOS are first-class: the sync code must not depend on procfs.
-        # Restore windows-latest and macos-latest when cross-platform CI is re-enabled.
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +27,6 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
 
   arm:
-    if: ${{ false }} # Temporarily disable ARM64 CI.
     # Linux ARM64 catches 32/64-bit assumptions in the SQLite and hashing paths.
     runs-on: ubuntu-24.04-arm
     steps:
