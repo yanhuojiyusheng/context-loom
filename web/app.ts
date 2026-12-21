@@ -1052,8 +1052,8 @@ let statusConnected = false;
 async function clearWarnings() {
   if (clearingWarnings) return;
   const shouldClearServer = hasServerWarnings;
-  operationErrors.clear();
   if (!shouldClearServer) {
+    operationErrors.clear();
     renderWarnings();
     return;
   }
@@ -1062,6 +1062,7 @@ async function clearWarnings() {
   renderWarnings();
   try {
     await api('/api/status/warnings/clear', { method: 'POST' });
+    operationErrors.clear();
     statusServerWarnings = [];
     hasServerWarnings = false;
   } catch (error) {

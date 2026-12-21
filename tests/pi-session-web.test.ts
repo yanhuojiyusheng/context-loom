@@ -9207,6 +9207,46 @@ test('write requests use a deadline and keep the caller signal', async () => {
   await assert.rejects(pending, (error: unknown) => (error as Error).name === 'AbortError');
 });
 
+test('clearing warnings keeps local operation errors until the server confirms', async () => {
+  const clearPath = '/api/status/warnings/clear';
+  const deletePath = '/api/requests/request-1';
+  const deleteFailure = Promise.withResolvers<Response>();
+  let clearStatus = 503;
+  const app = await page('?session=session', [request], undefined, [], {
+    '/api/status': { warnings: ['服务器警告'] },
+    [clearPath]: () => Response.json({}, { status: clearStatus }),
+    [deletePath]: (_signal: AbortSignal | undefined, method: string) =>
+      method === 'DELETE' ? deleteFailure.promise : request,
+  });
+  await app.poll();
+  assert.match(app.el('warning').text(), /服务器警告/);
+  const deleteButton = app.el('delete');
+  assert(deleteButton.listeners.click);
+  deleteButton.listeners.click();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  deleteFailure.resolve(Response.json({}, { status: 503 }));
+  await tick();
+  assert.match(app.el('warning').text(), /删除请求失败（503）/);
+
+  const clickClear = () => {
+    const button = app.el('warning').children.find((child) => child.className === 'warning-clear');
+    assert(button?.listeners.click);
+    button.listeners.click();
+  };
+  clickClear();
+  await tick();
+  const failedText = app.el('warning').text();
+  assert.match(failedText, /清空警告失败（503）/);
+  assert.match(failedText, /删除请求失败（503）/, 'failed clear keeps local operation errors');
+
+  clearStatus = 200;
+  clickClear();
+  await tick();
+  assert.equal(app.el('warning').hidden, true);
+  assert.equal(app.el('warning').text(), '');
+});
+
 test('token map leaves can locate context from the keyboard', async () => {
   const captured = {
     ...request,
