@@ -2,20 +2,51 @@
   "name": "context-loom",
   "version": "0.1.0",
   "description": "Local HTTP proxy and web inspector/editor for AI agent model contexts",
-  "private": true,
   "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://github.com/yanhuojiyusheng/context-loom#readme",
+  "bugs": {
+    "url": "https://github.com/yanhuojiyusheng/context-loom/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/yanhuojiyusheng/context-loom.git"
   },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "context-loom",
+    "ai-agent",
+    "llm-proxy",
+    "context-editor"
+  ],
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {
     "node": ">=24.0.0"
   },
+  "pi": {
+    "extensions": [
+      "./extensions/pi.ts"
+    ]
+  },
+  "files": [
+    "bin/",
+    "dist/web/",
+    "extensions/",
+    "src/",
+    "web/index.html",
+    "web/style.css",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "start": "pnpm build && node src/cli.ts",
     "build": "tsc -p tsconfig.web.json",
+    "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm build",
     "test": "node scripts/test.ts",
     "test:pi": "pnpm build && node scripts/check-pi.ts",
     "test:coverage": "node scripts/test.ts --coverage",
