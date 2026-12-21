@@ -319,6 +319,7 @@ export function drawPiCurrent(result: PiCurrentView): void {
           'note',
         ),
       );
+      const editHooks = createContextEditRenderHooks(fallbackMessages);
       const panel = buildPiCurrentEditPanel();
       if (panel) build.append(panel);
       tokenState.droppedThinking = {};
@@ -341,7 +342,7 @@ export function drawPiCurrent(result: PiCurrentView): void {
         [],
         {
           title: '下一轮预期上下文',
-          edit: createContextEditRenderHooks(fallbackMessages),
+          edit: editHooks,
         },
       );
     } else {
@@ -456,12 +457,13 @@ export function drawPiCurrent(result: PiCurrentView): void {
       ),
     );
     const normalizedMsgs = messages.map((m) => object(m) ?? {});
+    const editHooks = createContextEditRenderHooks(normalizedMsgs);
     const editPanel = buildPiCurrentEditPanel();
     if (editPanel) build.append(editPanel);
     renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
       title: '当前上下文',
       contextTotal: total,
-      edit: createContextEditRenderHooks(normalizedMsgs),
+      edit: editHooks,
     });
   }
   el('pi-context-bar').hidden = true;

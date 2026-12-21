@@ -1,20 +1,82 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { SessionContextEditResponse } from '../web/types.ts';
+import type {
+  BlockSelectUnit,
+  ContextEditPreviewItem,
+  LoomSettings,
+  SessionContextEditResponse,
+} from '../web/types.ts';
 import { loadWebAppSource, runWebApp } from './load-web-app.ts';
 
 class FakeElement {
   textContent = '';
   className = '';
+  disabled = false;
+  hidden = false;
+  type = '';
   children: FakeElement[] = [];
   replaceChildren(...children: FakeElement[]) {
     this.children = children;
     this.textContent = '';
   }
-  addEventListener(_name: string, _listener: () => unknown) {}
+  addEventListener(name: string, listener: () => unknown) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]);
+  }
+  append(...children: (FakeElement | string)[]) {
+    for (const child of children) {
+      if (typeof child !== 'string') {
+        this.children.push(child);
+        continue;
+      }
+      const text = new FakeElement();
+      text.textContent = child;
+      this.children.push(text);
+    }
+  }
+  click() {
+    if (this.disabled) return;
+    for (const listener of this.listeners.get('click') ?? []) void listener();
+  }
+  private listeners = new Map<string, Array<() => unknown>>();
+  text(): string {
+    return this.textContent + this.children.map((child) => child.text()).join('');
+  }
+  findByText(text: string): FakeElement | undefined {
+    if (this.textContent.includes(text)) return this;
+    for (const child of this.children) {
+      const found = child.findByText(text);
+      if (found) return found;
+    }
+    return undefined;
+  }
 }
 
-function editResponse(sessionId: string): SessionContextEditResponse {
+const settings: LoomSettings = {
+  edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+  pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+};
+
+function previewItem(index: number, role: string, content: string): ContextEditPreviewItem {
+  return {
+    index,
+    anchor: { kind: 'message', role, contentHash: `hash-${index}`, occurrence: 0 },
+    role,
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: content,
+    effectiveText: content,
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'unchanged',
+  };
+}
+
+function editResponse(
+  sessionId: string,
+  items: ContextEditPreviewItem[] = [],
+): SessionContextEditResponse {
+  const tokens = items.reduce((sum, item) => sum + item.originalTokens, 0);
   return {
     state: {
       sessionId,
@@ -22,15 +84,36 @@ function editResponse(sessionId: string): SessionContextEditResponse {
       draft: { ops: [], presetIds: [] },
       active: { ops: [], presetIds: [] },
       draftRevision: 0,
+      activeRevision: 0,
+      updatedAt: null,
+      appliedAt: null,
     },
-  } as unknown as SessionContextEditResponse;
+    settings,
+    presets: [],
+    preview: {
+      baselineSource: 'pi-current',
+      totalOriginalTokens: tokens,
+      totalEffectiveTokens: tokens,
+      tokenDelta: 0,
+      earliestChangedIndex: null,
+      changedCount: 0,
+      deletedCount: 0,
+      modifiedCount: 0,
+      placeholderCount: 0,
+      strippedReasoningCount: 0,
+      unmatchedOps: 0,
+      items,
+    },
+  };
 }
 
-type FetchStub = (input: string) => Promise<unknown>;
+type FetchInit = { method?: string; body?: string; headers?: Record<string, string> };
+type FetchStub = (input: string, init?: FetchInit) => Promise<unknown>;
 
 async function loadEditor() {
   const source = await loadWebAppSource(new URL('../web/editor.ts', import.meta.url));
   const toastRegion = new FakeElement();
+  const requests: Array<{ input: string; init?: FetchInit | undefined }> = [];
   let fetchStub: FetchStub = async () => editResponse('session');
   const sandbox: Record<string, unknown> = {
     AbortSignal,
@@ -38,13 +121,17 @@ async function loadEditor() {
       getElementById: (id: string) => (id === 'toast-region' ? toastRegion : null),
       createElement: () => new FakeElement(),
     },
-    fetch: (input: string) => fetchStub(input),
+    fetch: (input: string, init?: FetchInit) => {
+      requests.push({ input, init });
+      return fetchStub(input, init);
+    },
   };
   runWebApp(`${source}\nglobalThis.__editor = __exports;`, sandbox);
   const editor = sandbox.__editor as typeof import('../web/editor.ts');
   return {
     editor,
     toastRegion,
+    requests,
     setFetch(stub: FetchStub) {
       fetchStub = stub;
     },
@@ -56,6 +143,8 @@ const ok = (body: unknown) => ({
   status: 200,
   json: async () => body,
 });
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test('切换会话后加载失败：清空旧会话编辑态并提示', async () => {
   const { editor, toastRegion, setFetch } = await loadEditor();
@@ -100,4 +189,89 @@ test('慢请求在切换会话后才返回：旧会话状态不得落地', async
   await pendingA;
 
   assert.equal(editor.getSessionEditData(), null);
+});
+
+test('预览条数与展示消息不一致：禁用勾选并拒绝删除写入', async () => {
+  const { editor, toastRegion, requests, setFetch } = await loadEditor();
+  setFetch(async () =>
+    ok(
+      editResponse('session-a', [
+        previewItem(0, 'user', 'hello'),
+        previewItem(1, 'assistant', 'world'),
+      ]),
+    ),
+  );
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const messages = [{ role: 'user', content: 'hello' }];
+  const hooks = editor.createContextEditRenderHooks(messages);
+  const panel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(hooks);
+  assert.ok(panel);
+  assert.equal(hooks.itemsByIndex.size, 0);
+  assert.ok(panel.findByText('展示消息与编辑基线不一致'));
+
+  const units = editor.getSelectableUnitsForIndexes([0]);
+  assert.equal(units.length, 0);
+  hooks.toggleUnits(
+    [
+      {
+        id: 'm:0:whole',
+        kind: 'message',
+        messageIndex: 0,
+        label: '消息',
+        tokens: 3,
+      } satisfies BlockSelectUnit,
+    ],
+    true,
+  );
+  const deleteBtn = panel.findByText('删除所选');
+  assert.ok(deleteBtn);
+  deleteBtn.click();
+  await settle();
+
+  assert.match(toastRegion.children[0]?.textContent ?? '', /已禁用勾选和删除操作/);
+  assert.equal(
+    requests.filter((request) => request.init?.method === 'PUT').length,
+    0,
+    '不应发出草稿写入',
+  );
+});
+
+test('预览与展示消息角色错位：同样禁用索引写入', async () => {
+  const { editor, setFetch } = await loadEditor();
+  setFetch(async () => ok(editResponse('session-a', [previewItem(0, 'assistant', 'hi')])));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks([{ role: 'user', content: 'hi' }]);
+  assert.ok(hooks);
+  assert.equal(hooks.itemsByIndex.size, 0);
+});
+
+test('对齐时勾选整个消息可正常写入删除草稿', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const response = editResponse('session-a', [previewItem(0, 'user', 'hello')]);
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks([{ role: 'user', content: 'hello' }]);
+  const panel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(hooks);
+  assert.ok(panel);
+  assert.equal(hooks.itemsByIndex.size, 1);
+
+  const units = editor.getSelectableUnitsForIndexes([0]);
+  assert.equal(units.length, 1);
+  const unit = units[0];
+  assert.ok(unit);
+  hooks.toggleUnits([unit], true);
+  const deleteBtn = panel.findByText('删除所选');
+  assert.ok(deleteBtn);
+  assert.notEqual(deleteBtn.disabled, true);
+  deleteBtn.click();
+  await settle();
+
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as {
+    plan: { ops: Array<{ op: string }> };
+  };
+  assert.equal(body.plan.ops[0]?.op, 'delete');
 });

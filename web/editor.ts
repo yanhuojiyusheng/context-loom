@@ -21,6 +21,8 @@ let previewOnly = false;
 let busy = false;
 let loadSeq = 0;
 let activeInlineEditors = 0;
+/** Whether the rendered messages can be safely mapped onto the edit preview by index. */
+let editAlignmentMismatch = false;
 
 /** Currently checked selectable units (rounds/messages/sub-blocks). */
 const selectedUnits = new Map<string, BlockSelectUnit>();
@@ -213,6 +215,30 @@ function extractToolCalls(message: Record<string, unknown>): Array<{ id: string;
     }
   }
   return calls;
+}
+
+function normalizedEditRole(value: unknown): string {
+  const role = String(value ?? 'assistant').toLowerCase();
+  if (role === 'toolresult' || role === 'tool_result') return 'tool';
+  if (role === 'developer') return 'system';
+  return role;
+}
+
+/** Length/index/role alignment between displayed messages and preview items. */
+function previewAlignsWithMessages(messages: readonly Record<string, unknown>[]): boolean {
+  if (!editorData || editorData.preview.items.length !== messages.length) return false;
+  return editorData.preview.items.every((item, i) => {
+    if (item.index !== i) return false;
+    return normalizedEditRole(item.role) === normalizedEditRole(messages[i]?.role);
+  });
+}
+
+function editIndexWriteAllowed(notify = false): boolean {
+  if (!editAlignmentMismatch) return true;
+  if (notify) {
+    showToast('当前展示的消息与编辑基线不一致，已禁用勾选和删除操作');
+  }
+  return false;
 }
 
 /**
@@ -507,7 +533,7 @@ function formatCompactSimulation(sim: SimulatedCacheResult): string {
 }
 
 function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
-  if (!editorData || selectedUnits.size === 0) return null;
+  if (!editorData || selectedUnits.size === 0 || !editIndexWriteAllowed()) return null;
   const { preview } = editorData;
   const items = preview.items;
   if (!items.length) return null;
@@ -582,7 +608,7 @@ function estimateInlineCacheHint(
   nextBlockText: string,
   sectionRange?: { start: number; end: number },
 ): string {
-  if (!editorData) return '';
+  if (!editorData || !editIndexWriteAllowed()) return '';
   const { preview } = editorData;
   const items = preview.items;
   const target = items[messageIndex];
@@ -781,7 +807,7 @@ function toggleUnits(units: BlockSelectUnit[], select: boolean): void {
 }
 
 function deleteSelectedUnits(): void {
-  if (!editorData || selectedUnits.size === 0) return;
+  if (!editorData || selectedUnits.size === 0 || !editIndexWriteAllowed(true)) return;
   const byMessage = new Map<number, BlockSelectUnit[]>();
   for (const unit of selectedUnits.values()) {
     const list = byMessage.get(unit.messageIndex) ?? [];
@@ -875,7 +901,7 @@ function deleteSelectedUnits(): void {
 }
 
 function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
-  if (!editorData) return Promise.resolve(false);
+  if (!editorData || !editIndexWriteAllowed(true)) return Promise.resolve(false);
   const previewByIndex = new Map(editorData.preview.items.map((item) => [item.index, item]));
   const draft = editorData.state.draft;
 
@@ -994,11 +1020,14 @@ export function createContextEditRenderHooks(
   checkboxBindings = [];
   messageUnitIndex = new Map();
   activeInlineEditors = 0;
+  editAlignmentMismatch = false;
   if (!editorData || !editStateMatchesCurrentSession()) return undefined;
   const { state, preview } = editorData;
   const itemsByIndex = new Map<number, ContextEditPreviewItem>();
-  if (preview.items.length === messages.length) {
+  if (previewAlignsWithMessages(messages)) {
     for (const item of preview.items) itemsByIndex.set(item.index, item);
+  } else {
+    editAlignmentMismatch = true;
   }
   const validUnitIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
@@ -1077,6 +1106,11 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
       ? 'editor-pill is-warn'
       : 'editor-pill is-accent';
   statusGroup.append(node('span', statusText, statusCls));
+  if (editAlignmentMismatch) {
+    statusGroup.append(
+      node('span', '展示消息与编辑基线不一致，已禁用勾选/删除', 'editor-pill is-warn'),
+    );
+  }
 
   const deltaSign = preview.tokenDelta > 0 ? '+' : '';
   const deltaCls =
