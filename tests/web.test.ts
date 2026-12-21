@@ -117,6 +117,7 @@ async function page(
     return result;
   };
   const pending = Promise.withResolvers<Response>();
+  let detailPayload: Promise<{ status: number; text: string; json?: unknown }> | undefined;
   const deleted: string[] = [];
   let confirmations = 0;
   let loadedA = false;
@@ -160,7 +161,22 @@ async function page(
         return Response.json(record('A'));
       }
       if (path === `/api/requests/${target}?compare=previous` && comparison) return comparison();
-      if (path === `/api/requests/${target}`) return pending.promise;
+      if (path === `/api/requests/${target}`) {
+        detailPayload ??= pending.promise.then(async (response) => {
+          const text = await response.text();
+          let json: unknown;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = undefined;
+          }
+          return { status: response.status, text, ...(json === undefined ? {} : { json }) };
+        });
+        const payload = await detailPayload;
+        return payload.json === undefined
+          ? new Response(payload.text, { status: payload.status })
+          : Response.json(payload.json, { status: payload.status });
+      }
       const extra = extraFetch?.(path);
       if (extra) return extra;
       throw new Error(`Unexpected request: ${path}`);
@@ -393,6 +409,20 @@ test('context view highlights new sent/received messages in green, earlier edits
   await newBtn.click();
   assert.match(newBtn.text(), /最新收发 2\/2/);
   assert(greenMessages[1]?.className.includes('diff-jump-focus'));
+
+  // 同一请求重绘后保留两个跳转游标，下一次点击继续按序遍历而不是从 1 开始。
+  const dotB = findById(element('cache-chart'), 'B');
+  assert(dotB);
+  await dotB.click();
+  await settle();
+  const rerenderedBar = findClass(element('content'), 'diff-jump-bar');
+  const rerenderedNew = rerenderedBar && findClass(rerenderedBar, 'diff-jump-new');
+  const rerenderedEdit = rerenderedBar && findClass(rerenderedBar, 'diff-jump-edit');
+  assert(rerenderedNew && rerenderedEdit);
+  assert.match(rerenderedNew.text(), /最新收发 2\/2/);
+  assert.match(rerenderedEdit.text(), /前文差异 1\/1/);
+  await rerenderedNew.click();
+  assert.match(rerenderedNew.text(), /最新收发 1\/2/);
 });
 
 test('deleted history messages render as formatted message blocks instead of raw JSON', async () => {

@@ -664,6 +664,7 @@ function render() {
     input,
     contextTotal,
     diff: comparison.diff,
+    requestKey: detail.id,
   });
 }
 function replaceSessionRecords(next: Summary[]) {

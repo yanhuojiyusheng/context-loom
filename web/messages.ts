@@ -2166,21 +2166,39 @@ export async function jumpToDiffTarget(
   highlightJumpFocus(preferred ?? card);
 }
 
+let diffJumpState: { key: string; newCursor: number; editCursor: number } = {
+  key: '',
+  newCursor: -1,
+  editCursor: -1,
+};
+
+const diffTargetsKey = (targets: DiffJumpTarget[]) =>
+  targets.map((target) => JSON.stringify(target)).join('\n');
+
 export function renderDiffJumpBar(
   newTargets: DiffJumpTarget[],
   editTargets: DiffJumpTarget[],
   loading: boolean,
+  requestKey = '',
 ): HTMLElement {
   const bar = node('div', undefined, 'diff-jump-bar');
   bar.setAttribute('role', 'region');
   bar.setAttribute('aria-label', '快速跳转到高亮区域');
 
-  let newCursor = -1;
-  let editCursor = -1;
+  const key = `${requestKey}\n${diffTargetsKey(newTargets)}\n${diffTargetsKey(editTargets)}`;
+  if (diffJumpState.key !== key) {
+    diffJumpState = { key, newCursor: -1, editCursor: -1 };
+  }
+  const newCursor = () => diffJumpState.newCursor;
+  const editCursor = () => diffJumpState.editCursor;
 
   const newBtn = node('button', undefined, 'diff-jump-btn diff-jump-new') as HTMLButtonElement;
   newBtn.type = 'button';
-  const newLabel = node('span', `最新收发 (${newTargets.length})`, 'diff-jump-label');
+  const newLabelText = () =>
+    newCursor() >= 0
+      ? `最新收发 ${newCursor() + 1}/${newTargets.length}`
+      : `最新收发 (${newTargets.length})`;
+  const newLabel = node('span', newLabelText(), 'diff-jump-label');
   newBtn.append(node('span', undefined, 'diff-swatch diff-swatch-new'), newLabel);
   newBtn.disabled = newTargets.length === 0;
   newBtn.title = newTargets.length
@@ -2188,9 +2206,9 @@ export function renderDiffJumpBar(
     : '当前请求没有可跳转的最新收发消息';
   newBtn.addEventListener('click', () => {
     if (!newTargets.length) return;
-    newCursor = (newCursor + 1) % newTargets.length;
-    newLabel.textContent = `最新收发 ${newCursor + 1}/${newTargets.length}`;
-    const target = newTargets[newCursor];
+    diffJumpState.newCursor = (diffJumpState.newCursor + 1) % newTargets.length;
+    newLabel.textContent = `最新收发 ${diffJumpState.newCursor + 1}/${newTargets.length}`;
+    const target = newTargets[diffJumpState.newCursor];
     if (target) void jumpToDiffTarget(target, 'new');
   });
 
@@ -2198,7 +2216,11 @@ export function renderDiffJumpBar(
   editBtn.type = 'button';
   const editLabel = node(
     'span',
-    loading ? '前文差异 …' : `前文差异 (${editTargets.length})`,
+    loading
+      ? '前文差异 …'
+      : editCursor() >= 0
+        ? `前文差异 ${editCursor() + 1}/${editTargets.length}`
+        : `前文差异 (${editTargets.length})`,
     'diff-jump-label',
   );
   editBtn.append(node('span', undefined, 'diff-swatch diff-swatch-edit'), editLabel);
@@ -2210,9 +2232,9 @@ export function renderDiffJumpBar(
       : '前文与上一次请求无差异';
   editBtn.addEventListener('click', () => {
     if (!editTargets.length) return;
-    editCursor = (editCursor + 1) % editTargets.length;
-    editLabel.textContent = `前文差异 ${editCursor + 1}/${editTargets.length}`;
-    const target = editTargets[editCursor];
+    diffJumpState.editCursor = (diffJumpState.editCursor + 1) % editTargets.length;
+    editLabel.textContent = `前文差异 ${diffJumpState.editCursor + 1}/${editTargets.length}`;
+    const target = editTargets[diffJumpState.editCursor];
     if (target) void jumpToDiffTarget(target, 'edit');
   });
 
@@ -2230,9 +2252,10 @@ export function renderContext(
     contextTotal?: number | undefined;
     diff?: ContextDiffIndex | undefined;
     edit?: ContextEditRenderHooks | undefined;
+    requestKey?: string | undefined;
   } = {},
 ): void {
-  const { title = '请求上下文', input, contextTotal, diff, edit } = options;
+  const { title = '请求上下文', input, contextTotal, diff, edit, requestKey } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -2416,7 +2439,9 @@ export function renderContext(
     ),
   );
   if (diff) {
-    content.append(renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading'));
+    content.append(
+      renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading', requestKey),
+    );
   }
   if (request.tools !== undefined) received.append(toolsBlock(request.tools, diff));
   // The leading instruction run is one foldable block; a system message further down stays in place.
