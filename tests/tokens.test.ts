@@ -124,6 +124,39 @@ test('thinking blocks count readable text without signatures and retain redacted
   assert.equal(result.estimated, countTokens('readable thought') + countTokens('A summary'));
 });
 
+test('native protocol requests normalize before token estimation', () => {
+  const system = 'Be precise';
+  const user = 'hello';
+  const expected = countTokens(system) + countTokens(user);
+  const estimates = [
+    requestTokens(
+      { model: 'claude', system, messages: [{ role: 'user', content: user }] },
+      null,
+    ),
+    requestTokens(
+      {
+        model: 'gpt',
+        instructions: system,
+        input: [{ role: 'user', content: [{ type: 'input_text', text: user }] }],
+      },
+      null,
+    ),
+    requestTokens(
+      {
+        model: 'gemini',
+        system_instruction: system,
+        input: [{ type: 'user_input', content: [{ type: 'text', text: user }] }],
+      },
+      null,
+    ),
+  ];
+  for (const estimate of estimates) {
+    assert.equal(estimate.units['messages[0].content.sections[0]'], countTokens(system));
+    assert.equal(estimate.units['messages[1].content'], countTokens(user));
+    assert.equal(estimate.estimated, expected);
+  }
+});
+
 test('the local tokenizer counts latin and CJK text', () => {
   assert.equal(countTokens(''), 0);
   assert.equal(countTokens('hello world'), 2);

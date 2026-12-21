@@ -1,6 +1,6 @@
 import { encode } from 'gpt-tokenizer/encoding/o200k_base';
 import { imageSize } from 'image-size';
-import { object } from './protocol.ts';
+import { object, requestContext } from './protocol.ts';
 
 // 本地分词器只能近似上游：同一份内容在 group/sol 路由到的不同后端实测能差到 1.5 倍
 // （同一份请求体：gpt-6.1-terra 9,736、deepseek-flash 6,890、glm-5.3-flash 6,534）。
@@ -323,7 +323,7 @@ export function requestTokens(
   backend: string | null,
   backfilled?: ReadonlyMap<number, string>,
 ): TokenEstimate {
-  const payload = object(request);
+  const payload = requestContext(object(request));
   const units: Record<string, number> = {};
   const imageUnits: Record<string, number> = {};
   const unknownImages: string[] = [];
