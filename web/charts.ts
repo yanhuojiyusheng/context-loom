@@ -472,6 +472,12 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
           ? '<$0.0001'
           : `$${value.toFixed(4)}`
         : `${value.toLocaleString('en-US')} 次`;
+  // 小费用刻度按步长选择小数位，避免所有刻度都四舍五入成 $0.00。
+  const amountStep = axisTop / 4;
+  let amountAxisDigits = 2;
+  while (amountAxisDigits < 8 && amountStep > 0 && amountStep < 10 ** -amountAxisDigits) {
+    amountAxisDigits += 1;
+  }
   const formatAxis = (value: number) =>
     modelChartMetric === 'tokens'
       ? formatAxisTokens(value, axisTop)
@@ -480,7 +486,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
           ? '$0'
           : value >= 10
             ? `$${value.toFixed(0)}`
-            : `$${value.toFixed(2)}`
+            : `$${value.toFixed(amountAxisDigits)}`
         : formatAxisTokens(value, axisTop);
   const formatCompactCost = (amount: number) =>
     amount > 0 && amount < 0.0001 ? '<$0.0001' : `$${amount.toFixed(4)}`;

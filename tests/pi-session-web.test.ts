@@ -9122,3 +9122,32 @@ test('confirm modal traps Tab and rejects concurrent dialogs', async () => {
   assert.equal(app.el('confirm-modal').hidden, true);
   assert.equal(app.documentListening('keydown'), false);
 });
+
+test('small amount axis ticks keep meaningful precision', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 0.004,
+      covered: 1,
+      count: 1,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'tiny',
+          tokens: 10,
+          tokenCount: 1,
+          amount: 0.004,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  clickIn(view.el('home-overview'), '所有');
+  clickIn(view.el('home-overview'), '费用');
+  const labels = descendants([view.el('home-overview')])
+    .filter((item) => item.tagName === 'text' && item.attributes.class === 'chart-axis-label')
+    .map((item) => item.text());
+  assert.deepEqual(labels.slice(0, 5), ['$0', '$0.001', '$0.002', '$0.003', '$0.004']);
+});
