@@ -441,6 +441,55 @@ test('deleted history messages render as formatted message blocks instead of raw
   assert(findClass(deletedCard, 'content-block'));
 });
 
+test('deleted message shifted by earlier removals stays in its previous-request turn', async () => {
+  const deletedJson = JSON.stringify(
+    { role: 'assistant', content: 'removed assistant reply' },
+    null,
+    2,
+  );
+  const { element, pending } = await page('B', undefined, undefined, () =>
+    Response.json({
+      status: 'compared',
+      previousId: 'A',
+      previousCreatedAt: '2026-01-01T00:00:00Z',
+      changes: [{ path: 'messages[2]', kind: 'edit', before: deletedJson }],
+      contextChanges: [{ path: 'messages[2]', kind: 'edit', before: deletedJson }],
+    }),
+  );
+  const value = record('B');
+  pending.resolve(
+    Response.json({
+      ...value,
+      forwardedSame: true,
+      request: {
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'user-one' },
+          { role: 'user', content: 'user-two' },
+          { role: 'assistant', content: 'assistant-two' },
+        ],
+      },
+      response: { ...value.response, messages: [] },
+    }),
+  );
+  await settle();
+  const content = element('content');
+  revealGroups(content);
+  const roundBlocks: Element[] = [];
+  const visit = (item: Element) => {
+    if (item.className.split(' ').includes('block-round')) roundBlocks.push(item);
+    item.children.forEach(visit);
+  };
+  visit(content);
+  assert.equal(roundBlocks.length, 2);
+  assert(findClass(roundBlocks[0]!, 'message-diff-deleted'));
+  assert.equal(findClass(roundBlocks[1]!, 'message-diff-deleted'), undefined);
+  assert.match(
+    findClass(roundBlocks[0]!, 'message-diff-deleted')!.text(),
+    /removed assistant reply/,
+  );
+});
+
 test('assistant tool-call message with removed hidden field shows exact unclaimed diff in card', async () => {
   const { element, pending } = await page('B', undefined, undefined, () =>
     Response.json({

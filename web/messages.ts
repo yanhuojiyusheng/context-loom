@@ -1486,7 +1486,7 @@ export function roundBlock(
   reply: Record<string, unknown>[] = [],
   tokens?: number,
   diff?: ContextDiffIndex,
-  deleted: { index: number; change: RequestTextChange }[] = [],
+  deleted: { index: number; change: RequestTextChange; anchor?: number | null }[] = [],
   edit?: ContextEditRenderHooks,
 ): HTMLDetailsElement {
   const first = messages[indexes[0] ?? 0] ?? {};
@@ -1519,10 +1519,22 @@ export function roundBlock(
     description,
     opened && !groupEdit.allDeleted,
     (body) => {
-      const deletedByPos = new Map<number, { index: number; change: RequestTextChange }[]>();
-      const trailingDeleted: { index: number; change: RequestTextChange }[] = [];
+      const deletedByPos = new Map<
+        number,
+        { index: number; change: RequestTextChange; anchor?: number | null }[]
+      >();
+      const trailingDeleted: {
+        index: number;
+        change: RequestTextChange;
+        anchor?: number | null;
+      }[] = [];
       for (const item of deleted) {
-        const anchor = indexes.find((idx) => idx >= item.index);
+        const position = item.anchor === undefined ? item.index : item.anchor;
+        if (position === null) {
+          trailingDeleted.push(item);
+          continue;
+        }
+        const anchor = indexes.find((idx) => idx >= position);
         if (anchor === undefined) trailingDeleted.push(item);
         else {
           const list = deletedByPos.get(anchor) ?? [];
@@ -2266,17 +2278,44 @@ export function renderContext(
   );
 
   // 将被删除的历史消息归属到最接近的区块，方便在上下文中展示并跳转。
+  // diff 中删除项的下标属于上一次请求的布局，先换算成当前消息的插入位置。
+  const deletedOldIndexes = [
+    ...new Set((diff?.deletedMessages ?? []).map((item) => item.index)),
+  ].sort((a, b) => a - b);
+  const wholeAdded = new Set<number>();
+  for (const change of diff?.allChanges ?? []) {
+    const match = /^messages\[(\d+)\]$/.exec(change.path);
+    if (match && change.before === undefined && change.after !== undefined)
+      wholeAdded.add(Number(match[1]));
+  }
+  const survivingCurrent: number[] = [];
+  for (let index = 0; index < messages.length; index++) {
+    if (!wholeAdded.has(index)) survivingCurrent.push(index);
+  }
+  const anchorOfDeleted = (oldIndex: number): number => {
+    let removedBefore = 0;
+    for (const index of deletedOldIndexes) {
+      if (index >= oldIndex) break;
+      removedBefore += 1;
+    }
+    return survivingCurrent[oldIndex - removedBefore] ?? messages.length;
+  };
   const instructionsDeleted: { index: number; change: RequestTextChange }[] = [];
   const leadingDeleted: { index: number; change: RequestTextChange }[] = [];
-  const roundDeleted: { index: number; change: RequestTextChange }[][] = rounds.map(() => []);
+  const roundDeleted: {
+    index: number;
+    change: RequestTextChange;
+    anchor?: number | null;
+  }[][] = rounds.map(() => []);
   const orphanDeleted: { index: number; change: RequestTextChange }[] = [];
   for (const item of diff?.deletedMessages ?? []) {
-    if (split > 0 && item.index < split) {
+    const anchor = anchorOfDeleted(item.index);
+    if (split > 0 && anchor < split) {
       instructionsDeleted.push(item);
       continue;
     }
     const leadingEnd = leading.length ? (leading[leading.length - 1] ?? split) + 1 : split;
-    if (leading.length > 0 && item.index < leadingEnd) {
+    if (leading.length > 0 && anchor < leadingEnd) {
       leadingDeleted.push(item);
       continue;
     }
@@ -2284,19 +2323,19 @@ export function renderContext(
       let placed = false;
       for (let i = 0; i < rounds.length; i++) {
         const round = rounds[i] ?? [];
-        const nextStart = rounds[i + 1]?.[0];
-        if (nextStart === undefined || item.index < nextStart) {
-          roundDeleted[i]?.push(item);
-          placed = true;
-          break;
+        const start = round[0];
+        const end = round[round.length - 1];
+        if (start === undefined || end === undefined || anchor > end) continue;
+        if (anchor <= start) {
+          if (i === 0) roundDeleted[0]?.push({ ...item, anchor: start });
+          else roundDeleted[i - 1]?.push({ ...item, anchor: null });
+        } else {
+          roundDeleted[i]?.push({ ...item, anchor });
         }
-        if (round.length && item.index <= (round[round.length - 1] ?? 0)) {
-          roundDeleted[i]?.push(item);
-          placed = true;
-          break;
-        }
+        placed = true;
+        break;
       }
-      if (!placed) roundDeleted[rounds.length - 1]?.push(item);
+      if (!placed) roundDeleted[rounds.length - 1]?.push({ ...item, anchor: null });
     } else {
       orphanDeleted.push(item);
     }

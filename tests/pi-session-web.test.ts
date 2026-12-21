@@ -2449,6 +2449,9 @@ test('token map jump skips deleted message cards', async () => {
     },
   });
   const content = view.el('content');
+  for (const round of content.querySelectorAll('.block-round')) {
+    if (!round.open) openBlock(round);
+  }
   const deletedCard = descendants([content]).find((item) =>
     item.className.split(' ').includes('message-diff-deleted'),
   );
