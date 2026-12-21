@@ -104,16 +104,15 @@ export class PiCurrentBroker {
         supported: data.supported,
         seen: this.now(),
       };
-      this.clients.set(instanceId, client);
     } else {
       client.revision = Number(data.revision);
       client.branchId = data.branchId as string | null;
       client.supported = data.supported;
       client.seen = this.now();
-      // Reinsert on activity so the bounded map evicts the least recently seen client.
-      this.clients.delete(instanceId);
-      this.clients.set(instanceId, client);
     }
+    // Reinsert on activity (including session switches) so the bounded map evicts the least recently seen client.
+    this.clients.delete(instanceId);
+    this.clients.set(instanceId, client);
     while (this.clients.size > 64) this.clients.delete(this.clients.keys().next().value ?? '');
     const demand = this.demands.get(sessionId);
     if (!client.supported || !demand || demand.until < this.now()) return { wanted: false };

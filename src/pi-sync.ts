@@ -1843,16 +1843,22 @@ export class PiSync {
           ) {
             while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
               await new Promise<void>((resolve) => setImmediate(resolve));
+            const activeHash = current.checkpoint?.hash ?? metadata.hash;
             this.committed.set(id, {
-              hash: metadata.hash,
+              hash: activeHash,
               path: candidate.path,
               root: candidate.root,
             });
             const verified = this.verifiedFiles.get(candidate.path);
-            if (verified && verified.snapshot.hash === metadata.hash)
+            if (verified && verified.snapshot.hash === metadata.hash) {
+              const verifiedForActive =
+                activeHash === metadata.hash
+                  ? verified
+                  : { ...verified, snapshot: { ...verified.snapshot, hash: activeHash } };
               await this.storage
-                .savePiVerifiedFile(id, current.generation, metadata.hash, verified)
+                .savePiVerifiedFile(id, current.generation, activeHash, verifiedForActive)
                 .catch(() => {});
+            }
             state.completed++;
             completeSource();
             await update();

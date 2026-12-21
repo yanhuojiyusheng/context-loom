@@ -56,6 +56,11 @@ test('localHttpFetch streams SSE incrementally and forwards headers, body, error
       res.end();
       return;
     }
+    if (req.url === '/not-modified') {
+      res.writeHead(304, { etag: '"v1"' });
+      res.end();
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -86,10 +91,15 @@ test('localHttpFetch streams SSE incrementally and forwards headers, body, error
     assert.equal(decoder.decode(second.value), 'data: second\n\n');
     assert.equal((await reader.read()).done, true);
 
-    // 204 returns a null body without throwing.
+    // 204 and 304 return a null body without throwing or being rejected as redirects.
     const empty = await localHttpFetch(`${baseUrl}/no-content`);
     assert.equal(empty.status, 204);
     assert.equal(await empty.text(), '');
+
+    const notModified = await localHttpFetch(`${baseUrl}/not-modified`);
+    assert.equal(notModified.status, 304);
+    assert.equal(notModified.headers.get('etag'), '"v1"');
+    assert.equal(await notModified.text(), '');
 
     // redirect: 'error' rejects on 3xx responses.
     await assert.rejects(

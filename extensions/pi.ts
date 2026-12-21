@@ -381,8 +381,12 @@ export function createPiProxyExtension(
     owns: (id) => attempts.has(id),
     ready: (id) => attempts.get(id)?.ready === true,
     bypass: ({ piRequestId, reason }) => {
-      ready = false;
-      current.stop();
+      if (lastCtx) setReady(false, lastCtx);
+      else {
+        ready = false;
+        current.stop();
+        for (const member of coord.members) if (member !== selfMember) member.setReady(false);
+      }
       const attempt = attempts.get(piRequestId);
       if (attempt) attempt.ready = false;
       reportBypass(piRequestId, reason);

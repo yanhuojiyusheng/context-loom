@@ -126,6 +126,29 @@ test('client and demand caches evict the least recently used entries', () => {
   assert.deepEqual(broker.cachedSnapshot('session', 'instance-0')?.snapshot, snapshot);
   assert.equal(broker.cachedSnapshot('session', 'instance-1'), undefined);
 
+  // Switching sessionId on an existing instanceId must also refresh its LRU position.
+  broker.view('session-switched', 'instance-2');
+  const switched = broker.poll({
+    ...hello,
+    instanceId: 'instance-2',
+    sessionId: 'session-switched',
+  });
+  assert.ok(switched.requestId);
+  broker.publish({
+    ...hello,
+    instanceId: 'instance-2',
+    sessionId: 'session-switched',
+    requestId: switched.requestId,
+    snapshot,
+  });
+  const extra2 = { ...hello, instanceId: 'instance-65' };
+  broker.view('session', extra2.instanceId);
+  const demand2 = broker.poll(extra2);
+  assert.ok(demand2.requestId);
+  broker.publish({ ...extra2, requestId: demand2.requestId, snapshot });
+  assert.deepEqual(broker.cachedSnapshot('session-switched', 'instance-2')?.snapshot, snapshot);
+  assert.equal(broker.cachedSnapshot('session', 'instance-3'), undefined);
+
   const demandBroker = new PiCurrentBroker({ now: () => 0 });
   for (let index = 0; index < 32; index++) {
     demandBroker.view(`session-${index}`);

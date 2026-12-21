@@ -208,8 +208,11 @@ export async function localHttpFetch(
       settled = true;
       cleanupPreResponse();
       const status = res.statusCode ?? 500;
-      if (status >= 300 && status < 400 && redirect !== 'manual') {
+      const isRedirect =
+        status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+      if (isRedirect && redirect !== 'manual') {
         res.destroy();
+        stopBody();
         const cause =
           redirect === 'follow'
             ? new Error('redirect follow is not supported by localHttpFetch')
