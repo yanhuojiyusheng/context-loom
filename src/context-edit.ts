@@ -1186,6 +1186,17 @@ function rewriteAnthropic(
       systemChanged = true;
       deletedCount++;
       markChange(0);
+    } else if (op.op === 'placeholder') {
+      const text =
+        op.text !== undefined
+          ? op.text
+          : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+              tokens: approxTokens(extractVisibleText(payload.system)),
+            });
+      nextSystem = replaceTextInContent(payload.system, text, 'text');
+      systemChanged = true;
+      placeholderCount++;
+      markChange(0);
     }
   }
 
@@ -1359,6 +1370,17 @@ function rewriteAnthropic(
         msg.content = replaceTextInContent(msg.content, op.text, 'text');
         modifiedCount++;
         markChange(i + indexOffset);
+      } else if (op.op === 'placeholder') {
+        const text =
+          op.text !== undefined
+            ? op.text
+            : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+                name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+                tokens: approxTokens(extractVisibleText(msg.content)),
+              });
+        msg.content = replaceTextInContent(msg.content, text, 'text');
+        placeholderCount++;
+        markChange(i + indexOffset);
       } else if (op.op === 'strip_reasoning') {
         if (Array.isArray(msg.content) && hasReasoningBlock(msg)) {
           msg.content = msg.content.filter((b) => {
@@ -1528,6 +1550,16 @@ function rewriteOpenAiResponses(
       instructionsChanged = true;
       deletedCount++;
       markChange(0);
+    } else if (op.op === 'placeholder') {
+      nextInstructions =
+        op.text !== undefined
+          ? op.text
+          : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+              tokens: approxTokens(extractVisibleText(payload.instructions)),
+            });
+      instructionsChanged = true;
+      placeholderCount++;
+      markChange(0);
     }
   }
 
@@ -1605,6 +1637,7 @@ function rewriteOpenAiResponses(
 
   const deletedIndices = new Set<number>();
   const dropCallIds = new Set<string>();
+  const placeholderMessages = new Map<number, string>();
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i] as Record<string, unknown>;
@@ -1659,17 +1692,28 @@ function rewriteOpenAiResponses(
         if (anchor.kind === 'tool_result' || anchor.kind === 'tool_call')
           dropCallIds.add(anchor.callId);
         markChange(i + indexOffset);
-      } else if (op.op === 'placeholder' && item.type === 'function_call_output') {
+      } else if (op.op === 'placeholder') {
+        const visibleText =
+          item.type === 'function_call_output'
+            ? typeof item.output === 'string'
+              ? item.output
+              : extractVisibleText(item.output)
+            : extractVisibleText(item.content);
         const text =
-          typeof item.output === 'string' ? item.output : extractVisibleText(item.output);
-        const tokens = approxTokens(text);
-        item.output =
           op.text !== undefined
             ? op.text
             : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
                 name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
-                tokens,
+                tokens: approxTokens(visibleText),
               });
+        if (item.type === 'function_call_output') {
+          item.output = text;
+        } else if (item.type === 'reasoning' || item.type === 'function_call') {
+          placeholderMessages.set(i, text);
+        } else {
+          const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
+          item.content = replaceTextInContent(item.content, text, partType);
+        }
         placeholderCount++;
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
@@ -1708,7 +1752,13 @@ function rewriteOpenAiResponses(
 
   const nextInput: Record<string, unknown>[] = [];
   for (let i = 0; i < items.length; i++) {
-    if (!deletedIndices.has(i)) nextInput.push(items[i] as Record<string, unknown>);
+    if (!deletedIndices.has(i)) {
+      nextInput.push(items[i] as Record<string, unknown>);
+      const placeholderMessage = placeholderMessages.get(i);
+      if (placeholderMessage !== undefined) {
+        nextInput.push({ type: 'message', role: 'assistant', content: placeholderMessage });
+      }
+    }
     const afterInserts = inserts.get(anchorKey(anchors[i] as ContextAnchor));
     if (afterInserts) {
       for (const ins of afterInserts) {

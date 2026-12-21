@@ -340,6 +340,80 @@ test('Responses reasoning anchor matches preview when summary and content are bo
   );
 });
 
+test('placeholder ops apply on system and message anchors across Anthropic and Responses', () => {
+  const anthropic = {
+    model: 'claude-test',
+    system: 'Original system',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Hello there' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply text' }] },
+    ],
+  };
+  const anthropicPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'ps', op: 'placeholder', anchor: { kind: 'system' }, text: '[sys omitted]' },
+      {
+        id: 'pm',
+        op: 'placeholder',
+        anchor: {
+          kind: 'message',
+          role: 'user',
+          contentHash: hashCanonicalText('Hello there'),
+          occurrence: 0,
+        },
+        text: '[msg omitted]',
+      },
+    ],
+  };
+  const anthropicRes = rewriteRequestPayload(anthropic, anthropicPlan, { appliedRevision: 1 });
+  assert.equal(anthropicRes.changed, true);
+  assert.equal(anthropicRes.summary.placeholderCount, 2);
+  assert.equal(anthropicRes.summary.matchedOps, 2);
+  assert.equal(anthropicRes.summary.unmatchedOps, 0);
+  assert.equal(anthropicRes.payload.system, '[sys omitted]');
+  const anthropicMsgs = anthropicRes.payload.messages as Array<{
+    content: Array<{ type: string; text: string }>;
+  }>;
+  assert.equal(anthropicMsgs[0]?.content[0]?.text, '[msg omitted]');
+
+  const responses = {
+    model: 'gpt-5',
+    instructions: 'Rules',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hello' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Reply' }] },
+    ],
+  };
+  const responsesPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'ps2', op: 'placeholder', anchor: { kind: 'system' }, text: '[resp sys]' },
+      {
+        id: 'pm2',
+        op: 'placeholder',
+        anchor: {
+          kind: 'message',
+          role: 'user',
+          contentHash: hashCanonicalText('Hello'),
+          occurrence: 0,
+        },
+        text: '[resp msg]',
+      },
+    ],
+  };
+  const responsesRes = rewriteRequestPayload(responses, responsesPlan, { appliedRevision: 1 });
+  assert.equal(responsesRes.changed, true);
+  assert.equal(responsesRes.summary.placeholderCount, 2);
+  assert.equal(responsesRes.summary.matchedOps, 2);
+  assert.equal(responsesRes.summary.unmatchedOps, 0);
+  assert.equal(responsesRes.payload.instructions, '[resp sys]');
+  const responsesInput = responsesRes.payload.input as Array<{
+    content: Array<{ type: string; text: string }>;
+  }>;
+  assert.equal(responsesInput[0]?.content[0]?.text, '[resp msg]');
+});
+
 test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-vs-forwarded edit diff', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-context-edit-'));
   const receivedBodies: Record<string, unknown>[] = [];
