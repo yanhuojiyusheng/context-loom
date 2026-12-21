@@ -813,11 +813,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
           }
         }
         modelUsageChart(panel);
-        focusChartButton(
-          panel,
-          (candidate) =>
-            candidate.dataset.chartModel === entry.id || candidate.dataset.chartModel !== undefined,
-        );
+        focusChartButton(panel, (candidate) => candidate.dataset.chartModel === entry.id);
         chartEnv.onSyncHomeModelFilter();
       });
     } else {

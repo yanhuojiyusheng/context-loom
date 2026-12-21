@@ -8998,3 +8998,63 @@ test('chart dots are focusable and locate context from the keyboard', async () =
   assert(proxyMessages[0]?.scrolled);
   assert.match(proxyMessages[0].className, /chart-jump-highlight/);
 });
+
+test('clicking a model legend item keeps focus on that item', async () => {
+  const view = await page('', []);
+  view.setCostTotals([
+    {
+      amount: 2,
+      covered: 2,
+      count: 2,
+      modelUsage: [
+        {
+          day: '2026-01-01',
+          model: 'model-a',
+          tokens: 10,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+        {
+          day: '2026-01-01',
+          model: 'model-b',
+          tokens: 20,
+          tokenCount: 1,
+          amount: 1,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ]);
+  await view.poll();
+  clickIn(view.el('home-overview'), '所有');
+  clickIn(view.el('home-overview'), '模型');
+  const legends = view.el('home-overview')
+    .querySelectorAll('button')
+    .filter((button) => button.className === 'model-chart-legend-item');
+  assert.equal(legends.length, 2);
+  const second = legends[1];
+  assert(second?.dataset.chartModel);
+  second.listeners.click?.();
+  const after = view.el('home-overview')
+    .querySelectorAll('button')
+    .filter((button) => button.className === 'model-chart-legend-item');
+  assert.deepEqual(
+    after.filter((button) => button.focused).map((button) => button.dataset.chartModel),
+    [second.dataset.chartModel],
+    'focus stays on the clicked model',
+  );
+  // 再次点击同一项取消筛选，两项图例都重新出现时焦点仍应留在被点击的模型上。
+  second.listeners.click?.();
+  const restored = view.el('home-overview')
+    .querySelectorAll('button')
+    .filter((button) => button.className === 'model-chart-legend-item');
+  assert.equal(restored.length, 2);
+  assert.deepEqual(
+    restored.filter((button) => button.focused).map((button) => button.dataset.chartModel),
+    [second.dataset.chartModel],
+    'focus stays on the toggled model when other legends return',
+  );
+});
