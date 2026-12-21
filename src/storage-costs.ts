@@ -731,7 +731,6 @@ export function snapshotSessionCostTotal(
   sessionId: string,
   sourceId: string | null,
   isConflictRow: boolean,
-  persist = true,
 ): SessionCostTotal {
   if (!isConflictRow) {
     const sourceInfo = sourceId
@@ -764,7 +763,7 @@ export function snapshotSessionCostTotal(
   }
   const actual = isConflictRow
     ? []
-    : ctx.list([sessionId], persist).map((record) => ({
+    : ctx.list([sessionId], !ctx.deferCostWrites).map((record) => ({
         ...record.summary,
         branchId: record.branchId,
         createdAt: record.createdAt,

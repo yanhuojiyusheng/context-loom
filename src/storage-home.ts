@@ -49,7 +49,6 @@ export type StorageHomeContext = {
     sessionId: string,
     sourceId: string | null,
     isConflictRow: boolean,
-    persist?: boolean,
   ): SessionCostTotal;
   list(sessionIds?: string[], persist?: boolean, limit?: number): RecordSummary[];
   listPiSources(filter?: string | string[]): Array<Record<string, unknown>>;
@@ -1077,8 +1076,8 @@ export function homeSessionPage(
       let amount = fallback.get(key);
       if (amount === undefined) {
         // clone 参与来源只写 clones:group 缓存，单行排序需要按行回退计算。
-        // 首页排序可能跑在只读 read worker 上，回退计算不能顺手写 request_costs 缓存。
-        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict, false);
+        // 首页排序可能跑在只读 read worker 上，快照按 deferCostWrites 走只读计算。
+        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
         amount = snapshot.covered > 0 ? snapshot.amount : null;
         fallback.set(key, amount);
       }
