@@ -254,90 +254,113 @@ async function waitForExit(pid: number | undefined): Promise<void> {
   }
 }
 
+const maxPortRaceAttempts = 5;
+
+function isAddressInUse(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE';
+}
+
 test('a managed child that loses the bind race reports bind, not a generic probe failure', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-bind-'));
-  const dataDir = join(dir, 'data');
-  const port = await freePortPort();
-  const { cliPath, spawned, go } = await gatedServerFixture(dir);
-  let foreign: Server | undefined;
-  let childPid: number | undefined;
-  const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
-  void pending.catch(() => undefined);
-  try {
-    childPid = Number((await waitForFile(spawned)).trim());
-    // The child passed its own pre-checks; only now does another program take the port. Its probe
-    // will therefore see a foreign identity, while the child knows the real EADDRINUSE.
-    foreign = createServer((_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ service: 'something-else' }));
-    });
-    await listenOn(foreign, port);
-    await writeFile(go, 'go');
-    await assert.rejects(pending, /did not become ready/u);
-    const events = (await readFile(join(dataDir, 'startup.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    assert.equal(events.length, 1, JSON.stringify(events));
-    const [event] = events;
-    assert.equal(event?.event, 'startup_failed');
-    assert.equal(event?.stage, 'bind');
-    assert.equal(event?.reason, 'port_occupied');
-    assert.equal(event?.childPid, childPid);
-    assert.equal(typeof event?.outputOffset, 'number');
-    assert.deepEqual(event?.error, { code: 'EADDRINUSE' });
-    // The child never got as far as storage; the startup coordinator may have left its own file.
-    assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
-    assert.equal(existsSync(join(dataDir, '.loom-lock.sqlite')), false);
-  } finally {
-    // End the lifetime of this fixture before releasing the contested port.
-    await rm(cliPath, { force: true });
-    await pending.catch(() => undefined);
-    await waitForExit(childPid);
-    if (foreign?.listening) await close(foreign);
-    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  for (let attempt = 1; ; attempt += 1) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-bind-'));
+    const dataDir = join(dir, 'data');
+    const { cliPath, spawned, go } = await gatedServerFixture(dir);
+    let foreign: Server | undefined;
+    let childPid: number | undefined;
+    let pending: ReturnType<typeof ensureService> | undefined;
+    try {
+      const port = await freePortPort();
+      pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+      void pending.catch(() => undefined);
+      childPid = Number((await waitForFile(spawned)).trim());
+      // The child passed its own pre-checks; only now does another program take the port. Its probe
+      // will therefore see a foreign identity, while the child knows the real EADDRINUSE.
+      foreign = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ service: 'something-else' }));
+      });
+      await listenOn(foreign, port);
+      await writeFile(go, 'go');
+      await assert.rejects(pending, /did not become ready/u);
+      const events = (await readFile(join(dataDir, 'startup.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      assert.equal(events.length, 1, JSON.stringify(events));
+      const [event] = events;
+      assert.equal(event?.event, 'startup_failed');
+      assert.equal(event?.stage, 'bind');
+      assert.equal(event?.reason, 'port_occupied');
+      assert.equal(event?.childPid, childPid);
+      assert.equal(typeof event?.outputOffset, 'number');
+      assert.deepEqual(event?.error, { code: 'EADDRINUSE' });
+      // The child never got as far as storage; the startup coordinator may have left its own file.
+      assert.equal(existsSync(join(dataDir, 'loom.sqlite')), false);
+      assert.equal(existsSync(join(dataDir, '.loom-lock.sqlite')), false);
+      return;
+    } catch (error) {
+      // The port returned by freePortPort can be claimed by a concurrent test before listenOn.
+      if (attempt < maxPortRaceAttempts && isAddressInUse(error)) continue;
+      throw error;
+    } finally {
+      // End the lifetime of this fixture before releasing the contested port.
+      await rm(cliPath, { force: true });
+      await pending?.catch(() => undefined);
+      await waitForExit(childPid);
+      if (foreign?.listening) await close(foreign);
+      await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
   }
 });
 
 test('a healthy matching listener that wins the race is reused without a spawned-ready event', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-reuse-'));
-  const dataDir = join(dir, 'data');
-  const port = await freePortPort();
-  const { cliPath, spawned, go } = await gatedServerFixture(dir);
-  let winner: Server | undefined;
-  let childPid: number | undefined;
-  const pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
-  void pending.catch(() => undefined);
-  try {
-    childPid = Number((await waitForFile(spawned)).trim());
-    winner = createServer((_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 4242, dataDir }));
-    });
-    await listenOn(winner, port);
-    await writeFile(go, 'go');
-    const info = await pending;
-    assert.equal(info.pid, 4242);
-    // The winner is not the child this call spawned, so it must not be claimed as our ready.
-    const log = join(dataDir, 'startup.jsonl');
-    const events = existsSync(log)
-      ? (await readFile(log, 'utf8'))
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as Record<string, unknown>)
-      : [];
-    assert.equal(
-      events.filter((event) => event.event === 'startup_ready').length,
-      0,
-      JSON.stringify(events),
-    );
-  } finally {
-    await rm(cliPath, { force: true });
-    await pending.catch(() => undefined);
-    await waitForExit(childPid);
-    if (winner?.listening) await close(winner);
-    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  for (let attempt = 1; ; attempt += 1) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-ipc-reuse-'));
+    const dataDir = join(dir, 'data');
+    const { cliPath, spawned, go } = await gatedServerFixture(dir);
+    let winner: Server | undefined;
+    let childPid: number | undefined;
+    let pending: ReturnType<typeof ensureService> | undefined;
+    try {
+      const port = await freePortPort();
+      pending = ensureService({ baseUrl: `http://127.0.0.1:${port}`, dataDir, cliPath });
+      void pending.catch(() => undefined);
+      childPid = Number((await waitForFile(spawned)).trim());
+      winner = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({ service: 'context-loom', protocolVersion: 1, pid: 4242, dataDir }),
+        );
+      });
+      await listenOn(winner, port);
+      await writeFile(go, 'go');
+      const info = await pending;
+      assert.equal(info.pid, 4242);
+      // The winner is not the child this call spawned, so it must not be claimed as our ready.
+      const log = join(dataDir, 'startup.jsonl');
+      const events = existsSync(log)
+        ? (await readFile(log, 'utf8'))
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as Record<string, unknown>)
+        : [];
+      assert.equal(
+        events.filter((event) => event.event === 'startup_ready').length,
+        0,
+        JSON.stringify(events),
+      );
+      return;
+    } catch (error) {
+      if (attempt < maxPortRaceAttempts && isAddressInUse(error)) continue;
+      throw error;
+    } finally {
+      await rm(cliPath, { force: true });
+      await pending?.catch(() => undefined);
+      await waitForExit(childPid);
+      if (winner?.listening) await close(winner);
+      await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
   }
 });
 
@@ -387,5 +410,12 @@ test('startup coordination ignores a future started_at timestamp after a backwar
 });
 
 async function listenOn(server: Server, port: number): Promise<void> {
-  await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error) => reject(error);
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', onError);
+      resolve();
+    });
+  });
 }

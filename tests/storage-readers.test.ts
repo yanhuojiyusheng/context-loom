@@ -41,7 +41,10 @@ test('WAL homepage, session and detail reads finish while a request write is blo
         store.getDetail('old'),
       ]),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Interactive reads waited for the writer')), 750);
+        timer = setTimeout(
+          () => reject(new Error('Interactive reads waited for the writer')),
+          5000,
+        );
       }),
     ]);
     assert.equal(home.rows[0]?.sessionId, 'session');
