@@ -292,7 +292,6 @@ test('a provider that never calls onPayload still routes through the proxy when 
   }
 });
 
-
 test('shared recovery wakes sibling sessions in the same process', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-shared-recovery-'));
   const previousDir = process.env.LOOM_DATA_DIR;
@@ -411,7 +410,6 @@ test('shared recovery wakes sibling sessions in the same process', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
-
 
 test('repeated journal warnings reset their count after each reporting window', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-warning-window-'));
