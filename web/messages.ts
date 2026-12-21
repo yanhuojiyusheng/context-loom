@@ -1783,7 +1783,7 @@ export function renderMessage(
       rawValue,
       expanded,
       excluded ? undefined : unitTokens(path),
-      path,
+      excluded ? undefined : path,
       undefined,
       !isReply && diff ? matchingPathChanges(diff, path, sectionRange, claimed) : undefined,
       inlineEdit,
@@ -1997,7 +1997,16 @@ export async function jumpToTokenPath(path: string): Promise<void> {
   const content = el('content');
   while (generation === appendState.generation) {
     revealGroups(index);
-    const details = Array.from(content.querySelectorAll<HTMLElement>('details'));
+    const deletedDetails = new Set<HTMLElement>();
+    for (const card of collectElements(content, (item) =>
+      item.className.split(' ').includes('message-diff-deleted'),
+    )) {
+      for (const detail of collectElements(card, (item) => item.tagName.toLowerCase() === 'details'))
+        deletedDetails.add(detail);
+    }
+    const details = Array.from(content.querySelectorAll<HTMLElement>('details')).filter(
+      (item) => !deletedDetails.has(item),
+    );
     let target = details.find((item) => item.dataset.tokenPath === path);
     if (!target && index !== undefined) {
       const message = Array.from(content.querySelectorAll<HTMLElement>('.message')).find(

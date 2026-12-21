@@ -2421,6 +2421,57 @@ test('Alt+Left and Alt+Right switch between a token map leaf and its context', a
   assert.deepEqual(view.scroll, { x: 12, y: 380 });
 });
 
+test('token map jump skips deleted message cards', async () => {
+  const deletedJson = JSON.stringify({ role: 'assistant', content: '旧回复' });
+  const captured = {
+    ...request,
+    forwardedSame: true,
+    request: {
+      messages: [
+        { role: 'user', content: 'First' },
+        { role: 'user', content: 'Second' },
+      ],
+    },
+    tokens: {
+      units: { 'messages[0].content': 10, 'messages[1].content': 20 },
+      estimated: 30,
+      scale: 1,
+    },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+    '/api/requests/request-1?compare=previous': {
+      status: 'compared',
+      previousId: 'previous',
+      previousCreatedAt: '2025-12-31T00:00:00Z',
+      changes: [{ path: 'messages[1]', kind: 'edit', before: deletedJson }],
+      contextChanges: [{ path: 'messages[1]', kind: 'edit', before: deletedJson }],
+    },
+  });
+  const content = view.el('content');
+  const deletedCard = descendants([content]).find((item) =>
+    item.className.split(' ').includes('message-diff-deleted'),
+  );
+  assert(deletedCard);
+  assert(
+    !descendants([deletedCard]).some((item) => item.dataset.tokenPath === 'messages[1].content'),
+    'deleted card must not expose a token path',
+  );
+  openTokenMapCategory(view, 'user');
+  const tile = tokenMapElements(view, 'token-map-tile').find(
+    (item) => item.dataset.key === 'user:messages[1]',
+  );
+  assert(tile?.listeners.dblclick);
+  tile.listeners.dblclick();
+  await tick();
+  const matches = descendants([content]).filter(
+    (item) => item.dataset.tokenPath === 'messages[1].content',
+  );
+  assert.equal(matches.length, 1);
+  assert.match(matches[0]?.className ?? '', /chart-jump-highlight/);
+  assert(!descendants([deletedCard]).includes(matches[0]));
+});
+
 function pressJumpBack(view: Awaited<ReturnType<typeof page>>, ctrlKey = false, key = 'ArrowLeft') {
   let prevented = false;
   const event = {
