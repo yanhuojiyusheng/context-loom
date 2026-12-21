@@ -505,7 +505,9 @@ export function buildTokenMap(
   if (hiddenBaseline !== null) summaryParts.push(`标定基线 ≈${formatTokens(hiddenBaseline)} token`);
   if (unattributed > 0)
     summaryParts.push(`未归因用量 ${formatTokens(Math.round(unattributed))} token`);
-  summaryParts.push('画布按已知内容占比绘制 · 逐层点开查看内容 · 双击最底层块定位上下文');
+  summaryParts.push(
+    '画布按已知内容占比绘制 · 逐层点开查看内容 · 双击最底层块（或 Ctrl+Enter）定位上下文',
+  );
   const summary = node('p', summaryParts.join(' · '), 'token-map-summary');
   section.append(summary);
   const categories = [...new Set(blocks.map((block) => block.kind))]
@@ -687,16 +689,23 @@ export function buildTokenMap(
         }
       });
       if (!folder) {
-        button.title += ' · 双击定位上下文，Alt + ← 返回，Alt + → 前进';
+        const locate = () => {
+          const path = entry?.key ?? entries(block)[0]?.key;
+          if (path) onJumpToPath(path);
+        };
+        button.title +=
+          ' · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进';
         if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
         else
           button.setAttribute(
             'aria-description',
-            `${share(rect.item.tokens)} · 双击定位上下文，Alt + ← 返回，Alt + → 前进`,
+            `${share(rect.item.tokens)} · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进`,
           );
-        button.addEventListener('dblclick', () => {
-          const path = entry?.key ?? entries(block)[0]?.key;
-          if (path) onJumpToPath(path);
+        button.addEventListener('dblclick', locate);
+        button.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+          event.preventDefault();
+          locate();
         });
       }
       tiles.push(button);

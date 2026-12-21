@@ -8873,3 +8873,56 @@ test('write requests use a deadline and keep the caller signal', async () => {
   caller.abort(new DOMException('caller cancelled', 'AbortError'));
   await assert.rejects(pending, (error: unknown) => (error as Error).name === 'AbortError');
 });
+
+test('token map leaves can locate context from the keyboard', async () => {
+  const captured = {
+    ...request,
+    request: {
+      messages: [
+        { role: 'user', content: 'First' },
+        { role: 'user', content: 'Second' },
+      ],
+    },
+    tokens: {
+      units: { 'messages[0].content': 10, 'messages[1].content': 20 },
+      estimated: 30,
+      scale: 1,
+    },
+  };
+  const view = await page('?session=session', [captured], undefined, [], {
+    '/api/requests/request-1': captured,
+  });
+  openTokenMapCategory(view, 'user');
+  const leaf = tokenMapElements(view, 'token-map-tile')[0];
+  assert(leaf?.listeners.keydown, 'leaf has a keyboard locate action');
+  const description = leaf.attributes['aria-description'] ?? leaf.title;
+  assert.match(description, /Ctrl\+Enter/);
+  Object.assign(view.scroll, { x: 0, y: 200 });
+  let prevented = false;
+  leaf.listeners.keydown?.({
+    key: 'Enter',
+    ctrlKey: true,
+    clientX: 0,
+    button: 0,
+    preventDefault: () => {
+      prevented = true;
+    },
+  } as unknown as TestMouseEvent);
+  assert.equal(prevented, true);
+  await tick();
+  const target = descendants([view.el('content')]).find(
+    (item) => item.dataset.tokenPath === 'messages[0].content',
+  );
+  assert(target?.scrolled);
+  assert.match(target.className, /chart-jump-highlight/);
+  Object.assign(view.scroll, { x: 0, y: 1400 });
+  leaf.listeners.keydown?.({
+    key: 'Enter',
+    ctrlKey: false,
+    clientX: 0,
+    button: 0,
+    preventDefault() {},
+  } as unknown as TestMouseEvent);
+  await tick();
+  assert.equal(view.scroll.y, 1400);
+});
