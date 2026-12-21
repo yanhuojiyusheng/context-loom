@@ -1224,8 +1224,12 @@ el('conversation').addEventListener('click', () => {
   deleteButton.disabled = true;
   setMetaText('');
   piState.detailKey = '';
-  if (currentPiSource()) void renderPiHistory();
-  else el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
+  const source = currentPiSource();
+  if (source && !source.hidden) void renderPiHistory();
+  else {
+    el('token-map').replaceChildren();
+    el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
+  }
 });
 el('raw').addEventListener('click', () => {
   const fromCurrent = mode === 'pi-current';

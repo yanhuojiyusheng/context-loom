@@ -8790,3 +8790,43 @@ test('edit mode shows live cache loss and break-even turns on selection, typing,
   ta.listeners.input?.();
   assert.match(meta.text(), /约 \d+ 轮赚回/);
 });
+
+test('switching from edit mode to context without requests clears the token map', async () => {
+  const view = await page(
+    '?session=session',
+    [],
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    nativeCurrent,
+  );
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(view.el('token-map').children.length, 1, 'edit mode renders a token map');
+  view.el('conversation').listeners.click?.();
+  await tick();
+  assert.equal(view.el('token-map').children.length, 0);
+  assert.match(view.el('content').text(), /此会话暂无请求记录/);
+
+  const hidden = await page(
+    '?session=session',
+    [],
+    undefined,
+    [{ ...piSource, hidden: true }],
+    undefined,
+    undefined,
+    undefined,
+    nativeCurrent,
+  );
+  hidden.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(hidden.el('token-map').children.length, 1);
+  hidden.el('conversation').listeners.click?.();
+  await tick();
+  assert.equal(hidden.el('token-map').children.length, 0);
+  assert.match(hidden.el('content').text(), /此会话暂无请求记录/);
+});
