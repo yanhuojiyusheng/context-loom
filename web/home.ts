@@ -101,6 +101,7 @@ export const homeEnv: {
 
 const sessionsPerPage = 20;
 let sessionPage = 0;
+let sessionPageRequestPending = false;
 let homeView: HomeView = 'active';
 let homeRenderedView: HomeView = 'active';
 let sessionWorkspace = '';
@@ -1104,6 +1105,23 @@ export function refreshSessionTimes(): void {
   }
 }
 
+function requestSessionPage(next: number): void {
+  if (sessionPageRequestPending) return;
+  const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
+  sessionPage = Math.max(0, Math.min(pages - 1, next));
+  sessionPageRequestPending = true;
+  try {
+    void Promise.resolve(homeEnv.onRefresh())
+      .catch(() => {})
+      .finally(() => {
+        sessionPageRequestPending = false;
+      });
+  } catch (error) {
+    sessionPageRequestPending = false;
+    throw error;
+  }
+}
+
 function renderSessionPagination(): void {
   const pages = Math.max(1, Math.ceil(homeSessionTotal / sessionsPerPage));
   const pagination = el('session-pagination');
@@ -1113,29 +1131,25 @@ function renderSessionPagination(): void {
     first.type = 'button';
     first.disabled = sessionPage === 0;
     first.addEventListener('click', () => {
-      sessionPage = 0;
-      void homeEnv.onRefresh();
+      requestSessionPage(0);
     });
     const previous = node('button', '上一页');
     previous.type = 'button';
     previous.disabled = sessionPage === 0;
     previous.addEventListener('click', () => {
-      sessionPage--;
-      void homeEnv.onRefresh();
+      requestSessionPage(sessionPage - 1);
     });
     const next = node('button', '下一页');
     next.type = 'button';
     next.disabled = sessionPage === pages - 1;
     next.addEventListener('click', () => {
-      sessionPage++;
-      void homeEnv.onRefresh();
+      requestSessionPage(sessionPage + 1);
     });
     const last = node('button', '尾页');
     last.type = 'button';
     last.disabled = sessionPage === pages - 1;
     last.addEventListener('click', () => {
-      sessionPage = pages - 1;
-      void homeEnv.onRefresh();
+      requestSessionPage(pages - 1);
     });
     const label = node('label', '跳至 ');
     const input = node('input');
@@ -1155,8 +1169,7 @@ function renderSessionPagination(): void {
         error.textContent = `请输入 1 到 ${pages} 的整数页码`;
         return;
       }
-      sessionPage = page - 1;
-      void homeEnv.onRefresh();
+      requestSessionPage(page - 1);
     };
     jump.addEventListener('click', go);
     input.addEventListener('keydown', (event) => {

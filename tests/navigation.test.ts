@@ -70,7 +70,9 @@ async function page(
   blockedDetail = false,
   blockedCosts = false,
   snapshot: object[] | null = null,
+  holdSessionPage: (pageIndex: number, requestIndex: number) => boolean = () => false,
 ) {
+  let sessionRequestIndex = 0;
   const elements = new Map<string, Element>();
   const el = (id: string) => {
     let item = elements.get(id);
@@ -123,6 +125,8 @@ async function page(
         if (blockedRequests || blockedSources) return new Promise<Response>(() => {});
         const params = new URLSearchParams(path.split('?')[1]);
         const pageIndex = Number(params.get('page'));
+        if (holdSessionPage(pageIndex, sessionRequestIndex++))
+          return new Promise<Response>(() => {});
         const limit = Number(params.get('limit'));
         const ids = [
           ...new Set([
@@ -454,6 +458,64 @@ test('home pagination jumps to first, last and a specified page', async () => {
   controls()[6]?.listeners.click?.();
   assert.equal(firstTitle(), 's40');
   assert.match(controls()[7]?.textContent ?? '', /1.*4/);
+});
+
+test('home pagination clamps and ignores repeated previous clicks while pending', async () => {
+  const items = Array.from({ length: 61 }, (_, index) => record(`r${index}`, `s${index}`));
+  const { el, requested } = await page(
+    '',
+    items,
+    { warnings: [] },
+    [],
+    [],
+    false,
+    false,
+    false,
+    false,
+    false,
+    null,
+    (pageIndex, requestIndex) => pageIndex === 0 && requestIndex > 0,
+  );
+  const controls = () => el('session-pagination').children;
+  const sessionPages = () =>
+    requested
+      .filter((path) => path.startsWith('/api/home/sessions?'))
+      .map((path) => new URL(path, 'http://localhost').searchParams.get('page'));
+  assert.deepEqual(sessionPages(), ['0']);
+  controls()[3]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(sessionPages(), ['0', '1']);
+  controls()[1]?.listeners.click?.();
+  controls()[1]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(sessionPages(), ['0', '1', '0']);
+});
+
+test('home pagination ignores repeated next clicks while pending', async () => {
+  const items = Array.from({ length: 61 }, (_, index) => record(`r${index}`, `s${index}`));
+  const { el, requested } = await page(
+    '',
+    items,
+    { warnings: [] },
+    [],
+    [],
+    false,
+    false,
+    false,
+    false,
+    false,
+    null,
+    (pageIndex) => pageIndex > 0,
+  );
+  const controls = () => el('session-pagination').children;
+  const sessionPages = () =>
+    requested
+      .filter((path) => path.startsWith('/api/home/sessions?'))
+      .map((path) => new URL(path, 'http://localhost').searchParams.get('page'));
+  controls()[3]?.listeners.click?.();
+  controls()[3]?.listeners.click?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(sessionPages(), ['0', '1']);
 });
 
 test('home overview includes all sessions across pages and reports partial usage', async () => {
