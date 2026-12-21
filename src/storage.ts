@@ -890,8 +890,8 @@ export class Storage {
         this.overviewRevision++;
       },
       releaseRecordBodies: (records) => this.releaseRecordBodies(records),
-      snapshotSessionCostTotal: (key, sessionId, sourceId, isConflictRow) =>
-        this.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow),
+      snapshotSessionCostTotal: (key, sessionId, sourceId, isConflictRow, persist) =>
+        this.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow, persist),
       list: (sessionIds, persist, limit) => this.list(sessionIds, persist, limit),
       listPiSources: (filter) => this.listPiSources(filter),
       restore: (snapshot) => this.restore(snapshot),
@@ -1227,6 +1227,7 @@ export class Storage {
     sessionId: string,
     sourceId: string | null,
     isConflictRow: boolean,
+    persist?: boolean,
   ): SessionCostTotal {
     return snapshotSessionCostTotalImpl(
       this.costContext(),
@@ -1234,6 +1235,7 @@ export class Storage {
       sessionId,
       sourceId,
       isConflictRow,
+      persist,
     );
   }
 

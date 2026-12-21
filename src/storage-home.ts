@@ -49,6 +49,7 @@ export type StorageHomeContext = {
     sessionId: string,
     sourceId: string | null,
     isConflictRow: boolean,
+    persist?: boolean,
   ): SessionCostTotal;
   list(sessionIds?: string[], persist?: boolean, limit?: number): RecordSummary[];
   listPiSources(filter?: string | string[]): Array<Record<string, unknown>>;
@@ -1030,7 +1031,10 @@ export function homeSessionPage(
     updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
     requests: `MAX(COALESCE(c.requests, 0), COALESCE(${sourceReplies}, 0))`,
     tokens: `CASE WHEN COALESCE(c.tokenCount, 0) > 0 THEN c.tokens ELSE NULLIF(${sourceTokens}, 0) END`,
-    cost: `CASE WHEN COALESCE(json_extract(t.summary, '$.covered'), 0) > 0
+    // 缓存总额只在算它的输入没变时可信：source 看 generation/offset，session 再看条数与最后时间。
+    cost: `CASE WHEN t.revision = rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
+          CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END
+        AND COALESCE(json_extract(t.summary, '$.covered'), 0) > 0
         THEN json_extract(t.summary, '$.amount') ELSE NULL END`,
     model: `COALESCE(c.model, ${sourceModel})`,
   };
@@ -1047,9 +1051,6 @@ export function homeSessionPage(
           LEFT JOIN session_cost_totals t ON t.scope = CASE
             WHEN rows.conflict = 1 OR rows.requests = 0 THEN 'source:' || rows.sourceId
             ELSE 'session:' || rows.sessionId END
-            -- 缓存总额只在算它的输入没变时可信：source 看 generation/offset，session 再看条数与最后时间。
-            AND t.revision = rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
-              CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END
         ) ORDER BY (sortKey IS NULL) ASC, sortKey ${order}, capturedUpdated DESC, sessionId, sourceId
         ${tail}`,
     );
@@ -1076,7 +1077,8 @@ export function homeSessionPage(
       let amount = fallback.get(key);
       if (amount === undefined) {
         // clone 参与来源只写 clones:group 缓存，单行排序需要按行回退计算。
-        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
+        // 首页排序可能跑在只读 read worker 上，回退计算不能顺手写 request_costs 缓存。
+        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict, false);
         amount = snapshot.covered > 0 ? snapshot.amount : null;
         fallback.set(key, amount);
       }
