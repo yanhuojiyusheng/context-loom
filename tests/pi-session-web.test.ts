@@ -551,13 +551,14 @@ async function page(
     },
   };
   const application = runInNewContext(
-    `${source}\n({ refresh, getPiDetail,
+    `${source}\n({ refresh, getPiDetail, api,
       historySize: () => piDetailCache.size, historyRequests: () => pendingPiDetails.size +
         (typeof piDetailRequestSeq === 'undefined' ? 0 : piDetailRequestSeq.size) })`,
     sandbox,
   ) as {
     refresh(): Promise<void>;
     getPiDetail(path: string, revision: string): Promise<unknown>;
+    api<T>(path: string, options?: RequestInit): Promise<T>;
     historySize(): number;
     historyRequests(): number;
   };
@@ -8829,4 +8830,46 @@ test('switching from edit mode to context without requests clears the token map'
   await tick();
   assert.equal(hidden.el('token-map').children.length, 0);
   assert.match(hidden.el('content').text(), /此会话暂无请求记录/);
+});
+
+test('write requests use a deadline and keep the caller signal', async () => {
+  const deadlines: AbortController[] = [];
+  const clearPath = '/api/status/warnings/clear';
+  const hang = (signal?: AbortSignal) =>
+    new Promise<Response>((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  const app = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [],
+    { '/api/status': { warnings: ['服务器警告'] }, [clearPath]: hang },
+    undefined,
+    undefined,
+    undefined,
+    deadlines,
+  );
+  await app.poll();
+  const clearButton = app
+    .el('warning')
+    .children.find((child) => child.className === 'warning-clear');
+  assert(clearButton?.listeners.click);
+  const before = deadlines.length;
+  clearButton.listeners.click();
+  await tick();
+  assert.equal(deadlines.length, before + 1, 'write request gets its own deadline');
+  assert(app.signals.get(clearPath), 'write request receives a combined signal');
+  const deadline = deadlines.at(-1);
+  assert(deadline);
+  deadline.abort(new DOMException('fixture deadline', 'TimeoutError'));
+  await tick();
+  assert.match(app.el('warning').text(), /清空警告失败：读取超时/);
+  const retry = app.el('warning').children.find((child) => child.className === 'warning-clear');
+  assert.equal(retry?.disabled, false);
+
+  const caller = new AbortController();
+  const pending = app.api(clearPath, { method: 'POST', signal: caller.signal });
+  caller.abort(new DOMException('caller cancelled', 'AbortError'));
+  await assert.rejects(pending, (error: unknown) => (error as Error).name === 'AbortError');
 });
