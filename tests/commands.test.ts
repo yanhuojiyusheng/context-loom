@@ -802,6 +802,24 @@ test('prune previews the deletion count without rewriting the database and rejec
   }
 });
 
+test('prune preview refuses an interrupted migration like the confirm path', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-prune-migration-'));
+  const port = await freePort();
+  try {
+    await seedOffline(dir);
+    const marker = join(dir, '.loom-migration.json');
+    await writeFile(marker, '{}');
+    const preview = await run(port, dir, 'prune', '--keep', '1');
+    assert.equal(preview.code, 1, preview.output);
+    assert.match(preview.output, /Incomplete storage migration.*storage recover/i);
+    const confirmed = await run(port, dir, 'prune', '--keep', '1', '--confirm');
+    assert.equal(confirmed.code, 1, confirmed.output);
+    assert.match(confirmed.output, /Incomplete storage migration.*storage recover/i);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('prune keeps the newest and unfinished records, pi sources and fresh cost caches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-prune-ok-'));
   const port = await freePort();

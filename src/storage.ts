@@ -756,6 +756,7 @@ export class Storage {
 
   /** Count the same selection as pruneRecords without opening a writable database. */
   static previewPrune(path: string, policy: PrunePolicy): PruneResult {
+    assertNoPendingMigration(path);
     using db = new DatabaseSync(path, { readOnly: true });
     const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
     if (version > storageSchemaVersion) throw new Error(`Unsupported database version ${version}`);
