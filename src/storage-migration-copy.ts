@@ -940,7 +940,11 @@ function verifyPiEntries(
   const projection = source.prepare(
     `SELECT ${projectionSelect},
       migration_text_preview(${firstTextExpr}) AS first_text_value,
-      json_type(raw, '$.message.usage.cacheWrite1h') AS has_cache_write_1h_type
+      json_type(raw, '$.message.usage.cacheWrite1h') AS has_cache_write_1h_type,
+      json_type(raw, '$.message.provider') AS message_provider_type,
+      json_extract(raw, '$.message.provider') AS message_provider_value,
+      json_type(raw, '$.provider') AS provider_type,
+      json_extract(raw, '$.provider') AS provider_value
     FROM (SELECT ? AS raw)`,
   );
   // A flattened source-11 subquery would inflate its BLOB once per projection expression.
@@ -961,6 +965,7 @@ function verifyPiEntries(
   const targetColumns = [
     ...piProjectionColumns.map((column) => `e.${column}`),
     ...piProjectionColumns.map((column) => `typeof(e.${column}) AS ${column}_class`),
+    'e.provider',
     'b.body',
   ];
   const lookup = target.prepare(
@@ -1027,6 +1032,13 @@ function verifyPiEntries(
       }
       expectSameValue(label, 'first_text', targetRow.first_text, projected.first_text_value);
       expectSameValue(label, 'preview', targetRow.preview, projected.first_text_value);
+      const providerCandidate =
+        projected.message_provider_type === 'text'
+          ? String(projected.message_provider_value)
+          : projected.provider_type === 'text'
+            ? String(projected.provider_value)
+            : '';
+      expectSameValue(label, 'provider', targetRow.provider, providerCandidate.trim());
       const hasCacheWrite1h = projected.has_cache_write_1h_type === null ? 0 : 1;
       expectSameValue(label, 'has_cache_write_1h', targetRow.has_cache_write_1h, hasCacheWrite1h);
       const textFields = ['role', 'model', 'response_model', 'response_id'].reduce(

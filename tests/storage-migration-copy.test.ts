@@ -788,6 +788,16 @@ test('验证器逐条比对，不放过目标里的任何正文或投影改动',
       /pi_entries src\/0\/a1: input_tokens differs/,
     ],
     [
+      'pi provider',
+      (db: DatabaseSync) =>
+        db
+          .prepare(
+            'UPDATE pi_entries SET provider = ? WHERE source_id = ? AND generation = ? AND id = ?',
+          )
+          .run('tampered', 'src', 0, 'a1'),
+      /pi_entries src\/0\/a1: provider differs/,
+    ],
+    [
       'pi preview',
       (db: DatabaseSync) =>
         db
