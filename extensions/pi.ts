@@ -55,10 +55,14 @@ type CaptureTurn = (
 const turnOwnersKey = Symbol.for('context-loom.pi.turn-owners');
 const serviceCoordKey = Symbol.for('context-loom.pi.service-coord');
 const sharedJournalsKey = Symbol.for('context-loom.pi.shared-journals');
+type SharedCoordMember = {
+  setReady(value: boolean): void;
+};
 type ServiceCoordState = {
   probing: Promise<boolean> | undefined;
   recovering: boolean;
   retryAt: number;
+  members: Set<SharedCoordMember>;
 };
 type SharedJournalMember = {
   ready(): boolean;
@@ -380,7 +384,7 @@ export function createPiProxyExtension(
       if (reason === 'connection_refused' && lastCtx) recoverService(lastCtx);
     },
   });
-  const setReady = (value: boolean, ctx: PiExtensionContext) => {
+  const applyReady = (value: boolean, ctx: PiExtensionContext) => {
     if (stopped || ready === value) return;
     ready = value;
     if (!ready) current.stop();
@@ -392,18 +396,28 @@ export function createPiProxyExtension(
       }
     }
   };
+  const selfMember: SharedCoordMember = {
+    setReady: (value) => {
+      if (lastCtx) applyReady(value, lastCtx);
+    },
+  };
+  const setReady = (value: boolean, ctx: PiExtensionContext) => {
+    applyReady(value, ctx);
+    for (const member of coord.members) if (member !== selfMember) member.setReady(value);
+  };
   const getSharedCoord = (): ServiceCoordState => {
     let entry = serviceCoords.get(coordKey);
     if (!entry) {
-      entry = { probing: undefined, recovering: false, retryAt: 0 };
+      entry = { probing: undefined, recovering: false, retryAt: 0, members: new Set() };
       serviceCoords.set(coordKey, entry);
     }
     return entry;
   };
   const coord: ServiceCoordState =
     options.check || customEnsure
-      ? { probing: undefined, recovering: false, retryAt: 0 }
+      ? { probing: undefined, recovering: false, retryAt: 0, members: new Set() }
       : getSharedCoord();
+  coord.members.add(selfMember);
   const probe =
     options.check ??
     (async () => {
@@ -732,8 +746,9 @@ export function createPiProxyExtension(
   };
   pi.on('session_shutdown', async (_event, ctx) => {
     if (stopped) return;
-    setReady(false, ctx);
+    applyReady(false, ctx);
     stopped = true;
+    coord.members.delete(selfMember);
     if (attempts.size === 0) stopTransport();
     for (const state of attempts.values()) state.ready = false;
     let stopJournal: Promise<void> | undefined;

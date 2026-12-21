@@ -4,6 +4,12 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import {
+  createPiProxyExtension,
+  type PiExtensionApi,
+  type PiExtensionContext,
+  type PiProvider,
+} from '../extensions/pi.ts';
 import { localTransport } from '../src/local-fetch.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
@@ -279,6 +285,126 @@ test('a provider that never calls onPayload still routes through the proxy when 
     console.error = previousError;
     if (savedDataDir === undefined) delete process.env.LOOM_DATA_DIR;
     else process.env.LOOM_DATA_DIR = savedDataDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('shared recovery wakes sibling sessions in the same process', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-shared-recovery-'));
+  const previousDir = process.env.LOOM_DATA_DIR;
+  const previousUrl = process.env.LOOM_URL;
+  const originalLocalFetch = localTransport.fetch;
+  const originalFetch = globalThis.fetch;
+  process.env.LOOM_DATA_DIR = dir;
+  process.env.LOOM_URL = 'http://127.0.0.1:19877';
+  let healthy = false;
+  const directCalls: string[] = [];
+  const proxyCalls: { url: string; session: string | null }[] = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    directCalls.push(request.url);
+    return new Response('{}');
+  };
+  localTransport.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url.endsWith('/api/status')) {
+      return new Response(
+        JSON.stringify(
+          healthy
+            ? { service: 'context-loom', protocolVersion: 1, pid: 1, dataDir: dir }
+            : { service: 'context-loom', protocolVersion: 1, starting: true, dataDir: dir },
+        ),
+      );
+    }
+    if (request.url.includes('/proxy/')) {
+      proxyCalls.push({ url: request.url, session: request.headers.get('x-loom-session') });
+      return new Response('{}');
+    }
+    return new Response('{}');
+  };
+  const makeSession = (sessionId: string) => {
+    const handlers = new Map<string, Parameters<PiExtensionApi['on']>[1]>();
+    let currentProvider: PiProvider = {
+      id: 'shared',
+      streamSimple(target, _value, callOptions) {
+        const result = (async () => {
+          await fetch(`${target.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: callOptions?.headers as HeadersInit,
+            body: '{}',
+          });
+          return { role: 'assistant', content: [] };
+        })();
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'done', message: await result };
+          },
+          result: () => result,
+        };
+      },
+    };
+    const signal = new AbortController().signal;
+    const ctx: PiExtensionContext = {
+      model: { provider: 'shared', api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1' },
+      signal,
+      sessionManager: { getSessionId: () => sessionId, getLeafId: () => null },
+      modelRegistry: { getProvider: () => currentProvider },
+    };
+    createPiProxyExtension(
+      {
+        registerProvider: (next) => {
+          currentProvider = next;
+        },
+        on: (event, handler) => {
+          handlers.set(event, handler);
+        },
+      },
+      undefined,
+      { journal: false },
+    );
+    return {
+      start: () => handlers.get('session_start')?.({}, ctx),
+      shutdown: () => handlers.get('session_shutdown')?.({}, ctx),
+      run: () =>
+        currentProvider
+          .streamSimple(
+            ctx.model!,
+            { payload: { messages: [] }, assistant: { role: 'assistant', content: [] } },
+            { sessionId, signal },
+          )
+          .result(),
+    };
+  };
+  const first = makeSession('sess-a');
+  const second = makeSession('sess-b');
+  try {
+    await first.start();
+    await second.start();
+    healthy = true;
+    let recovered = false;
+    for (let n = 0; n < 200 && !recovered; n++) {
+      await first.run();
+      recovered = proxyCalls.some((call) => call.session === 'sess-a');
+      if (!recovered) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(recovered, true, 'the triggering session should recover through the proxy');
+    await second.run();
+    assert.equal(
+      proxyCalls.filter((call) => call.session === 'sess-b').length,
+      1,
+      'the sibling session must share the recovered readiness',
+    );
+    assert.ok(directCalls.length > 0, 'requests before recovery should go direct');
+  } finally {
+    await second.shutdown();
+    await first.shutdown();
+    globalThis.fetch = originalFetch;
+    localTransport.fetch = originalLocalFetch;
+    if (previousDir === undefined) delete process.env.LOOM_DATA_DIR;
+    else process.env.LOOM_DATA_DIR = previousDir;
+    if (previousUrl === undefined) delete process.env.LOOM_URL;
+    else process.env.LOOM_URL = previousUrl;
     await rm(dir, { recursive: true, force: true });
   }
 });
