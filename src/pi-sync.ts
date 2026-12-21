@@ -72,6 +72,8 @@ type Job = {
   resumeLine?: number;
   /** Caller must have verified this checkpoint and file identity within its allowed window. */
   fastCheckpoint?: { segments: IntegritySegment[]; fingerprint: string };
+  /** Segmented checkpoint to verify while hashing the resumed prefix. */
+  resumeSegments?: IntegritySegment[];
   verifyCheckpoint?: { segments: IntegritySegment[]; offset: number };
   /** Header from discovery; resumed candidates are activated only after their full hash matches. */
   header?: PiRecord;
@@ -166,6 +168,48 @@ async function digestRange(
   return digestOf(hash);
 }
 
+// Hashes the resumed prefix while checking its recorded segments in the same pass.
+async function digestSegmentedRange(
+  handle: Awaited<ReturnType<typeof open>>,
+  length: number,
+  segments: readonly IntegritySegment[],
+  inspect?: (chunk: Buffer) => void,
+): Promise<{ hash: string; fingerprint?: string }> {
+  let fingerprint: string;
+  try {
+    fingerprint = segmentFingerprint(segments, length);
+  } catch {
+    return { hash: await digestRange(handle, length, inspect) };
+  }
+  let index = 0;
+  let within = 0;
+  let valid = true;
+  let current = createHash('sha256');
+  const hash = await digestRange(handle, length, (chunk) => {
+    inspect?.(chunk);
+    let cursor = 0;
+    while (cursor < chunk.length && index < segments.length) {
+      const segment = segments[index];
+      if (!segment) break;
+      const take = Math.min(chunk.length - cursor, segment.length - within);
+      current.update(chunk.subarray(cursor, cursor + take));
+      within += take;
+      cursor += take;
+      if (within === segment.length) {
+        if (digestOf(current) !== segment.hash) valid = false;
+        index++;
+        within = 0;
+        current = createHash('sha256');
+      }
+    }
+    if (cursor < chunk.length) valid = false;
+  });
+  return {
+    hash,
+    ...(valid && index === segments.length && within === 0 ? { fingerprint } : {}),
+  };
+}
+
 // Reads are chunked so a large history never has to fit in one buffer.
 async function snapshot(
   job: Job,
@@ -222,11 +266,23 @@ async function snapshot(
       let lastByte: number | undefined;
       if (!job.fastCheckpoint) {
         // Old checkpoints lack a line count, so count while hashing their prefix.
-        resumePrefixHash = await digestRange(handle, resumeOffset, (chunk) => {
+        const inspectPrefix = (chunk: Buffer) => {
           readHash.update(chunk);
           if (savedLine === undefined) for (const byte of chunk) if (byte === 10) line++;
           lastByte = chunk.at(-1);
-        });
+        };
+        if (job.resumeSegments !== undefined) {
+          const verified = await digestSegmentedRange(
+            handle,
+            resumeOffset,
+            job.resumeSegments,
+            inspectPrefix,
+          );
+          resumePrefixHash =
+            verified.fingerprint === undefined ? verified.hash : `segments:${verified.fingerprint}`;
+        } else {
+          resumePrefixHash = await digestRange(handle, resumeOffset, inspectPrefix);
+        }
         if (lastByte !== 10) throw new Error('Resume offset is not a complete-line boundary');
       }
       parser = new PiHistoryParser(
@@ -312,10 +368,10 @@ async function snapshot(
     const prefixHash =
       job.prefixLength === undefined
         ? undefined
-        : job.prefixLength === size
-          ? whole
-          : job.prefixLength === resumeOffset && resumePrefixHash !== undefined
-            ? resumePrefixHash
+        : job.prefixLength === resumeOffset && resumePrefixHash !== undefined
+          ? resumePrefixHash
+          : job.prefixLength === size
+            ? whole
             : await digestRange(handle, job.prefixLength);
     const fullHash = job.prefixLength === undefined ? undefined : whole;
     const segmentsValid = job.verifyCheckpoint
@@ -1514,6 +1570,9 @@ export class PiSync {
                     ...job,
                     header: checkpoint.header,
                     resumeOffset: active.offset,
+                    ...(checkpoint.segments && checkpoint.hash.startsWith('segments:')
+                      ? { resumeSegments: checkpoint.segments }
+                      : {}),
                     ...(checkpoint.line !== undefined ? { resumeLine: checkpoint.line } : {}),
                     ...(typeof checkpoint.sessionName === 'string'
                       ? { sessionName: checkpoint.sessionName }
@@ -1555,7 +1614,8 @@ export class PiSync {
                 const alreadySyncedUnchanged =
                   active !== undefined &&
                   active.offset === value.offset &&
-                  active.checkpoint?.hash === value.hash;
+                  (active.checkpoint?.hash === value.hash ||
+                    active.checkpoint?.hash === value.prefixHash);
                 if (value.skippedNullLines && !alreadySyncedUnchanged) {
                   const sample = value.skippedNullLines.lines.join(', ');
                   const suffix =
@@ -1778,7 +1838,8 @@ export class PiSync {
             !pendingHidden &&
             !restoreHistory &&
             current?.offset === metadata.offset &&
-            current.checkpoint?.hash === metadata.hash
+            (current.checkpoint?.hash === metadata.hash ||
+              current.checkpoint?.hash === metadata.prefixHash)
           ) {
             while (!this.stopped && (await this.storage.prunePiGenerations(id, this.batchEntries)))
               await new Promise<void>((resolve) => setImmediate(resolve));

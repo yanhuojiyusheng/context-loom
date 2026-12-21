@@ -658,6 +658,89 @@ test('restart fully verifies a previously segmented checkpoint', async () => {
   }
 });
 
+test('restart resumes a segmented checkpoint and imports only the appended tail', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-restart-segment-append-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  let sync = new PiSync(store, { roots: [root] });
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    assert.match(
+      (await store.listPiGenerations(id)).find((item) => item.active)!.checkpoint!.hash,
+      /^segments:/,
+    );
+    await sync.stop();
+    await appendFile(file, entry('c', 'b'));
+    const committed: string[] = [];
+    const commit = store.commitPiBatch.bind(store);
+    store.commitPiBatch = async (batch) => {
+      committed.push(...batch.entries.map((item) => item.id));
+      return commit(batch);
+    };
+    sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    assert.deepEqual(committed, ['c']);
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b', 'c'],
+    );
+  } finally {
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('restart keeps an unchanged segmented checkpoint without staging a generation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-restart-segment-unchanged-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'session.jsonl');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  let sync = new PiSync(store, { roots: [root] });
+  const originalNow = Date.now;
+  let now = originalNow();
+  Date.now = () => now;
+  try {
+    await writeFile(file, header('s') + entry('a'));
+    await sync.scan();
+    const id = String((await store.listPiSourceRefs())[0]!.id);
+    await appendFile(file, entry('b', 'a'));
+    await sync.scan();
+    const before = (await store.listPiGenerations(id)).find((item) => item.active)!;
+    assert.match(before.checkpoint!.hash, /^segments:/);
+    await sync.stop();
+    now += 24 * 60 * 60 * 1000;
+    const committed: string[] = [];
+    const commit = store.commitPiBatch.bind(store);
+    store.commitPiBatch = async (batch) => {
+      committed.push(...batch.entries.map((item) => item.id));
+      return commit(batch);
+    };
+    sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    assert.deepEqual(committed, []);
+    const generations = await store.listPiGenerations(id);
+    assert.equal(generations.length, 1);
+    assert.equal(generations[0]!.checkpoint!.hash, before.checkpoint!.hash);
+    assert.deepEqual(
+      (await store.listPiEntries(id)).map((item) => item.id),
+      ['a', 'b'],
+    );
+  } finally {
+    Date.now = originalNow;
+    await sync.stop();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 const header = (id: string) => `${JSON.stringify({ type: 'session', id, version: 3 })}\n`;
 const entry = (id: string, parentId: string | null = null) =>
   `${JSON.stringify({ type: 'message', id, parentId, message: { role: 'user', content: id } })}\n`;
