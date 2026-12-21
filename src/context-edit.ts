@@ -413,9 +413,15 @@ export function previewContextEdit(
     kept?: boolean;
   }> = canonicalMessages.map(() => ({ status: 'unchanged' }));
   const workingContents: unknown[] = canonicalMessages.map((msg) => cloneContent(msg.content));
-  const blockPlaceholderCounts = new Map<number, number>();
-  const blockModifiedCounts = new Map<number, number>();
+  const placeholderContribs = new Map<number, number>();
+  const modifiedContribs = new Map<number, number>();
   const blockChanged = new Set<number>();
+  const addPlaceholder = (i: number, count: number) => {
+    if (count > 0) placeholderContribs.set(i, (placeholderContribs.get(i) ?? 0) + count);
+  };
+  const addModified = (i: number, count: number) => {
+    if (count > 0) modifiedContribs.set(i, (modifiedContribs.get(i) ?? 0) + count);
+  };
 
   // Pass 1: apply presets (if not exempted by a manual `keep` op).
   for (let i = 0; i < canonicalMessages.length; i++) {
@@ -489,6 +495,7 @@ export function previewContextEdit(
               source: 'preset',
               effectiveText: formatPlaceholderText(tpl, { name: anchor.toolName, tokens }),
             };
+            addPlaceholder(i, 1);
           }
         }
       } else if (
@@ -506,7 +513,7 @@ export function previewContextEdit(
       }
     }
     if (presetPlaceholders > 0) {
-      blockPlaceholderCounts.set(i, presetPlaceholders);
+      addPlaceholder(i, presetPlaceholders);
       blockChanged.add(i);
       itemActions[i] = {
         status: 'placeholder',
@@ -579,7 +586,6 @@ export function previewContextEdit(
               status: 'placeholder',
               opId: op.id,
               source: 'manual',
-              effectiveText: '',
             };
           } else if (op.op === 'replace_text') {
             entry.content = replaceTextInContent(entry.content, op.text, 'text');
@@ -588,7 +594,6 @@ export function previewContextEdit(
               status: 'modified',
               opId: op.id,
               source: 'manual',
-              effectiveText: '',
             };
           }
         }
@@ -602,22 +607,26 @@ export function previewContextEdit(
             source: 'manual',
             effectiveText: '',
           };
-        } else if (itemActions[i]?.status === 'deleted') {
-          itemActions[i] = { status: 'modified', source: 'manual', effectiveText: '' };
-        } else if (itemActions[i]?.status === 'unchanged') {
-          itemActions[i] = {
-            status: 'modified',
-            ...(blockDeleteOpId ? { opId: blockDeleteOpId } : {}),
-            source: 'manual',
-            effectiveText: '',
-          };
+        } else {
+          if (
+            !itemActions[i] ||
+            itemActions[i]?.status === 'unchanged' ||
+            itemActions[i]?.status === 'deleted'
+          ) {
+            itemActions[i] = {
+              status: 'modified',
+              ...(blockDeleteOpId ? { opId: blockDeleteOpId } : {}),
+              source: 'manual',
+            };
+          }
+          addModified(i, 1);
         }
         workingContents[i] = nextBlocks;
         blockChanged.add(i);
       }
       if (blockPlaceholderAdds > 0 || blockModifiedAdds > 0) {
-        blockPlaceholderCounts.set(i, (blockPlaceholderCounts.get(i) ?? 0) + blockPlaceholderAdds);
-        blockModifiedCounts.set(i, (blockModifiedCounts.get(i) ?? 0) + blockModifiedAdds);
+        addPlaceholder(i, blockPlaceholderAdds);
+        addModified(i, blockModifiedAdds);
         blockChanged.add(i);
         if (!itemActions[i] || itemActions[i]?.status === 'unchanged') {
           itemActions[i] = {
@@ -625,8 +634,12 @@ export function previewContextEdit(
             source: 'manual',
           };
         }
+      }
+      if (blocksRemoved > 0 || blockPlaceholderAdds > 0 || blockModifiedAdds > 0) {
         const action = itemActions[i];
-        if (action) action.effectiveText = extractVisibleText(workingContents[i]);
+        if (action && action.status !== 'deleted') {
+          action.effectiveText = extractVisibleText(workingContents[i]);
+        }
       }
     }
 
@@ -654,10 +667,7 @@ export function previewContextEdit(
             toolNameByCallId,
           );
           workingContents[i] = res.content;
-          blockPlaceholderCounts.set(
-            i,
-            (blockPlaceholderCounts.get(i) ?? 0) + res.placeholderCount,
-          );
+          addPlaceholder(i, res.placeholderCount);
           blockChanged.add(i);
           itemActions[i] = {
             status: 'placeholder',
@@ -676,6 +686,7 @@ export function previewContextEdit(
                   tokens,
                 });
           workingContents[i] = replaceTextInContent(contentNow, text, 'text');
+          addPlaceholder(i, 1);
           blockChanged.add(i);
           itemActions[i] = {
             status: 'placeholder',
@@ -686,6 +697,7 @@ export function previewContextEdit(
         }
       } else if (op.op === 'replace_text') {
         workingContents[i] = replaceTextInContent(workingContents[i], op.text, 'text');
+        addModified(i, 1);
         blockChanged.add(i);
         itemActions[i] = {
           status: 'modified',
@@ -732,6 +744,7 @@ export function previewContextEdit(
       const msg = canonicalMessages[i] as Record<string, unknown>;
       const anchor = anchors[i] as ContextAnchor;
       const content = workingContents[i];
+      let cleanupModified = false;
       if (Array.isArray(content)) {
         const remaining = content.filter((block) => {
           if (!isToolResultBlock(block)) return true;
@@ -744,6 +757,7 @@ export function previewContextEdit(
             itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
             continue;
           }
+          cleanupModified = true;
           if (act.status === 'unchanged' || act.status === 'reasoning-stripped') {
             itemActions[i] = {
               status: 'modified',
@@ -771,14 +785,16 @@ export function previewContextEdit(
           deletedCallsByMsg.set(i, set);
         }
         for (const c of droppedHere) set.add(c.id);
-        const effectiveTextNow =
-          act.status === 'modified' || blockChanged.has(i)
-            ? extractVisibleText(workingContents[i])
-            : extractVisibleText(msg.content);
+        const effectiveTextNow = blockChanged.has(i)
+          ? extractVisibleText(workingContents[i])
+          : extractVisibleText(msg.content);
         if (droppedHere.length === calls.length && !effectiveTextNow.trim()) {
           itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
+          continue;
         }
+        cleanupModified = true;
       }
+      if (cleanupModified) addModified(i, 1);
     }
   }
 
@@ -818,6 +834,8 @@ export function previewContextEdit(
     const textTokens = approxTokens(origText);
     const reasoningTokens = approxTokens(reasoningText);
     const originalTokens = textTokens + reasoningTokens + callTokens;
+    const placeholderContrib = placeholderContribs.get(i) ?? 0;
+    const modifiedContrib = modifiedContribs.get(i) ?? 0;
     const workingChanged = blockChanged.has(i);
     const computedEffectiveText = workingChanged
       ? extractVisibleText(workingContents[i])
@@ -825,46 +843,48 @@ export function previewContextEdit(
     let effectiveText = origText;
     let effectiveTokens = originalTokens;
     let effectiveStatus = act.status;
-    const textCleared =
-      act.status === 'modified' && origText.trim().length > 0 && !(act.effectiveText ?? '').trim();
 
     if (act.status === 'deleted' || act.status === 'paired-deleted') {
       effectiveText = '';
       effectiveTokens = 0;
       deletedCount++;
-    } else if (act.status === 'placeholder') {
-      effectiveText = act.effectiveText ?? computedEffectiveText;
-      effectiveTokens =
-        approxTokens(effectiveText) +
-        (strippedReasoning ? 0 : reasoningTokens) +
-        remainingCallTokens;
-      placeholderCount += blockPlaceholderCounts.get(i) ?? 1;
+    } else {
+      effectiveText = workingChanged
+        ? computedEffectiveText
+        : (act.effectiveText ?? computedEffectiveText);
+      const hasVisibleChange =
+        act.status === 'placeholder' ||
+        act.status === 'modified' ||
+        act.status === 'reasoning-stripped' ||
+        strippedReasoning ||
+        deletedCallIds.length > 0 ||
+        workingChanged ||
+        placeholderContrib > 0 ||
+        modifiedContrib > 0;
+      if (hasVisibleChange) {
+        effectiveTokens =
+          approxTokens(effectiveText) +
+          (strippedReasoning ? 0 : reasoningTokens) +
+          remainingCallTokens;
+      }
+      placeholderCount += placeholderContrib;
+      modifiedCount += modifiedContrib;
       if (strippedReasoning) strippedReasoningCount++;
-    } else if (act.status === 'modified') {
-      effectiveText = act.effectiveText ?? computedEffectiveText;
-      effectiveTokens =
-        approxTokens(effectiveText) +
-        (strippedReasoning ? 0 : reasoningTokens) +
-        remainingCallTokens;
-      modifiedCount += blockModifiedCounts.get(i) ?? 1;
-      if (strippedReasoning) strippedReasoningCount++;
-    } else if (
-      act.status === 'reasoning-stripped' ||
-      strippedReasoning ||
-      deletedCallIds.length > 0 ||
-      workingChanged
-    ) {
-      effectiveText = computedEffectiveText;
-      effectiveTokens =
-        approxTokens(effectiveText) +
-        (strippedReasoning ? 0 : reasoningTokens) +
-        remainingCallTokens;
-      if (strippedReasoning) strippedReasoningCount++;
-      if ((deletedCallIds.length > 0 || workingChanged) && effectiveStatus === 'unchanged') {
+      if (
+        effectiveStatus === 'unchanged' &&
+        (deletedCallIds.length > 0 || workingChanged || modifiedContrib > 0)
+      ) {
         effectiveStatus = 'modified';
-        modifiedCount++;
+      }
+      if (effectiveStatus === 'unchanged' && placeholderContrib > 0) {
+        effectiveStatus = 'placeholder';
+      }
+      if (effectiveStatus === 'unchanged' && strippedReasoning) {
+        effectiveStatus = 'reasoning-stripped';
       }
     }
+    const textCleared =
+      effectiveStatus === 'modified' && origText.trim().length > 0 && !effectiveText.trim();
 
     if (effectiveStatus !== 'unchanged' && earliestChangedIndex === null) {
       earliestChangedIndex = i;
@@ -1285,10 +1305,19 @@ function rewriteOpenAiChat(
   const deletedIndices = new Set<number>();
   const dropCallIds = new Set<string>();
   let earliestChangedIndex: number | null = null;
-  let modifiedCount = 0;
-  let placeholderCount = 0;
-  let strippedReasoningCount = 0;
   let insertedCount = 0;
+  const messagePlaceholder = new Map<number, number>();
+  const messageModified = new Map<number, number>();
+  const messageStripped = new Map<number, number>();
+  const addPlaceholder = (i: number, count: number) => {
+    if (count > 0) messagePlaceholder.set(i, (messagePlaceholder.get(i) ?? 0) + count);
+  };
+  const addModified = (i: number, count: number) => {
+    if (count > 0) messageModified.set(i, (messageModified.get(i) ?? 0) + count);
+  };
+  const addStripped = (i: number, count: number) => {
+    if (count > 0) messageStripped.set(i, (messageStripped.get(i) ?? 0) + count);
+  };
   const markChange = (index: number) => {
     if (earliestChangedIndex === null || index < earliestChangedIndex) earliestChangedIndex = index;
   };
@@ -1320,7 +1349,7 @@ function rewriteOpenAiChat(
           if (tokens >= (rule.minTokens ?? 1000)) {
             const tpl = rule.placeholderTemplate || settings.edit.toolPlaceholderTemplate;
             msg.content = formatPlaceholderText(tpl, { name: anchor.toolName, tokens });
-            placeholderCount++;
+            addPlaceholder(i, 1);
             markChange(i);
           }
         } else if (
@@ -1332,7 +1361,7 @@ function rewriteOpenAiChat(
           delete msg.reasoning;
           delete msg.reasoning_content;
           delete msg.reasoning_details;
-          strippedReasoningCount++;
+          addStripped(i, 1);
           markChange(i);
         }
       }
@@ -1357,18 +1386,18 @@ function rewriteOpenAiChat(
                 name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
                 tokens,
               });
-        placeholderCount++;
+        addPlaceholder(i, 1);
         markChange(i);
       } else if (op.op === 'replace_text') {
         msg.content = replaceTextInContent(msg.content, op.text, 'text');
-        modifiedCount++;
+        addModified(i, 1);
         markChange(i);
       } else if (op.op === 'strip_reasoning') {
         if (hasReasoningBlock(msg)) {
           delete msg.reasoning;
           delete msg.reasoning_content;
           delete msg.reasoning_details;
-          strippedReasoningCount++;
+          addStripped(i, 1);
           markChange(i);
         }
       }
@@ -1408,10 +1437,13 @@ function rewriteOpenAiChat(
           markChange(i);
           if (remaining.length > 0) {
             msg.tool_calls = remaining;
+            addModified(i, 1);
           } else {
             delete msg.tool_calls;
             if (!extractVisibleText(msg.content).trim()) {
               deletedIndices.add(i);
+            } else {
+              addModified(i, 1);
             }
           }
         }
@@ -1445,6 +1477,15 @@ function rewriteOpenAiChat(
   }
 
   const deletedCount = deletedIndices.size;
+  let modifiedCount = 0;
+  let placeholderCount = 0;
+  let strippedReasoningCount = 0;
+  for (let i = 0; i < messages.length; i++) {
+    if (deletedIndices.has(i)) continue;
+    modifiedCount += messageModified.get(i) ?? 0;
+    placeholderCount += messagePlaceholder.get(i) ?? 0;
+    strippedReasoningCount += messageStripped.get(i) ?? 0;
+  }
   const changed =
     deletedCount > 0 ||
     modifiedCount > 0 ||
@@ -1481,11 +1522,22 @@ function rewriteAnthropic(
   const { byAnchor, inserts } = indexManualOps(plan.ops);
   const matchedOpIds = new Set<string>();
   let earliestChangedIndex: number | null = null;
-  let deletedCount = 0;
-  let modifiedCount = 0;
-  let placeholderCount = 0;
-  let strippedReasoningCount = 0;
   let insertedCount = 0;
+  let systemDeletedCount = 0;
+  let systemModifiedCount = 0;
+  let systemPlaceholderCount = 0;
+  const messagePlaceholder = new Map<number, number>();
+  const messageModified = new Map<number, number>();
+  const messageStripped = new Map<number, number>();
+  const addPlaceholder = (i: number, count: number) => {
+    if (count > 0) messagePlaceholder.set(i, (messagePlaceholder.get(i) ?? 0) + count);
+  };
+  const addModified = (i: number, count: number) => {
+    if (count > 0) messageModified.set(i, (messageModified.get(i) ?? 0) + count);
+  };
+  const addStripped = (i: number, count: number) => {
+    if (count > 0) messageStripped.set(i, (messageStripped.get(i) ?? 0) + count);
+  };
   const markChange = (index: number) => {
     if (earliestChangedIndex === null || index < earliestChangedIndex) earliestChangedIndex = index;
   };
@@ -1498,12 +1550,12 @@ function rewriteAnthropic(
     if (op.op === 'replace_text') {
       nextSystem = replaceTextInContent(payload.system, op.text, 'text');
       systemChanged = true;
-      modifiedCount++;
+      systemModifiedCount++;
       markChange(0);
     } else if (op.op === 'delete') {
       nextSystem = undefined;
       systemChanged = true;
-      deletedCount++;
+      systemDeletedCount++;
       markChange(0);
     } else if (op.op === 'placeholder') {
       const text =
@@ -1514,7 +1566,7 @@ function rewriteAnthropic(
             });
       nextSystem = replaceTextInContent(payload.system, text, 'text');
       systemChanged = true;
-      placeholderCount++;
+      systemPlaceholderCount++;
       markChange(0);
     }
   }
@@ -1624,13 +1676,13 @@ function rewriteAnthropic(
                       name: toolName,
                       tokens,
                     });
-              placeholderCount++;
+              addPlaceholder(i, 1);
               blocksChanged = true;
               blockHandled = true;
               markChange(i + indexOffset);
             } else if (op.op === 'replace_text') {
               entry.content = replaceTextInContent(entry.content, op.text, 'text');
-              modifiedCount++;
+              addModified(i, 1);
               blocksChanged = true;
               blockHandled = true;
               markChange(i + indexOffset);
@@ -1644,7 +1696,7 @@ function rewriteAnthropic(
                 if (tokens >= (rule.minTokens ?? 1000)) {
                   const tpl = rule.placeholderTemplate || settings.edit.toolPlaceholderTemplate;
                   entry.content = formatPlaceholderText(tpl, { name: toolName, tokens });
-                  placeholderCount++;
+                  addPlaceholder(i, 1);
                   blocksChanged = true;
                   markChange(i + indexOffset);
                 }
@@ -1660,10 +1712,9 @@ function rewriteAnthropic(
         msg.content = nextBlocks;
         if (nextBlocks.length === 0) {
           deletedMessages.add(i);
-          deletedCount++;
           continue;
         }
-        if (removedBlocks > 0) modifiedCount++;
+        if (removedBlocks > 0) addModified(i, 1);
       }
     }
 
@@ -1687,7 +1738,7 @@ function rewriteAnthropic(
               const type = object(b).type;
               return type !== 'thinking' && type !== 'redacted_thinking';
             });
-            strippedReasoningCount++;
+            addStripped(i, 1);
             markChange(i + indexOffset);
           }
         }
@@ -1699,13 +1750,12 @@ function rewriteAnthropic(
       if (op.op === 'keep') continue;
       if (op.op === 'delete') {
         deletedMessages.add(i);
-        deletedCount++;
         for (const callId of toolResultBlockIds(msg.content)) dropCallIds.add(callId);
         for (const call of extractToolCallIds(msg)) dropCallIds.add(call.id);
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
         msg.content = replaceTextInContent(msg.content, op.text, 'text');
-        modifiedCount++;
+        addModified(i, 1);
         markChange(i + indexOffset);
       } else if (op.op === 'placeholder') {
         if (hasToolResultContent(msg.content)) {
@@ -1716,7 +1766,7 @@ function rewriteAnthropic(
             toolNameByCallId,
           );
           msg.content = res.content;
-          placeholderCount += res.placeholderCount;
+          addPlaceholder(i, res.placeholderCount);
         } else {
           const text =
             op.text !== undefined
@@ -1726,7 +1776,7 @@ function rewriteAnthropic(
                   tokens: approxTokens(extractVisibleText(msg.content)),
                 });
           msg.content = replaceTextInContent(msg.content, text, 'text');
-          placeholderCount++;
+          addPlaceholder(i, 1);
         }
         markChange(i + indexOffset);
       } else if (op.op === 'strip_reasoning') {
@@ -1735,7 +1785,7 @@ function rewriteAnthropic(
             const type = object(b).type;
             return type !== 'thinking' && type !== 'redacted_thinking';
           });
-          strippedReasoningCount++;
+          addStripped(i, 1);
           markChange(i + indexOffset);
         }
       }
@@ -1779,10 +1829,9 @@ function rewriteAnthropic(
         markChange(i + indexOffset);
         if (remaining.length === 0) {
           deletedMessages.add(i);
-          deletedCount++;
         } else {
           msg.content = remaining;
-          modifiedCount++;
+          addModified(i, 1);
         }
       }
     }
@@ -1836,6 +1885,21 @@ function rewriteAnthropic(
     }
   }
 
+  const systemDeleted = systemDeletedCount > 0;
+  let deletedCount = systemDeletedCount;
+  let modifiedCount = systemDeleted ? 0 : systemModifiedCount;
+  let placeholderCount = systemDeleted ? 0 : systemPlaceholderCount;
+  let strippedReasoningCount = 0;
+  for (let i = 0; i < messages.length; i++) {
+    if (deletedMessages.has(i)) {
+      deletedCount++;
+      continue;
+    }
+    modifiedCount += messageModified.get(i) ?? 0;
+    placeholderCount += messagePlaceholder.get(i) ?? 0;
+    strippedReasoningCount += messageStripped.get(i) ?? 0;
+  }
+
   const changed =
     systemChanged ||
     deletedCount > 0 ||
@@ -1877,11 +1941,22 @@ function rewriteOpenAiResponses(
   const { byAnchor, inserts } = indexManualOps(plan.ops);
   const matchedOpIds = new Set<string>();
   let earliestChangedIndex: number | null = null;
-  let deletedCount = 0;
-  let modifiedCount = 0;
-  let placeholderCount = 0;
-  let strippedReasoningCount = 0;
   let insertedCount = 0;
+  let systemDeletedCount = 0;
+  let systemModifiedCount = 0;
+  let systemPlaceholderCount = 0;
+  const messagePlaceholder = new Map<number, number>();
+  const messageModified = new Map<number, number>();
+  const messageStripped = new Map<number, number>();
+  const addPlaceholder = (i: number, count: number) => {
+    if (count > 0) messagePlaceholder.set(i, (messagePlaceholder.get(i) ?? 0) + count);
+  };
+  const addModified = (i: number, count: number) => {
+    if (count > 0) messageModified.set(i, (messageModified.get(i) ?? 0) + count);
+  };
+  const addStripped = (i: number, count: number) => {
+    if (count > 0) messageStripped.set(i, (messageStripped.get(i) ?? 0) + count);
+  };
   const markChange = (index: number) => {
     if (earliestChangedIndex === null || index < earliestChangedIndex) earliestChangedIndex = index;
   };
@@ -1893,12 +1968,12 @@ function rewriteOpenAiResponses(
     if (op.op === 'replace_text') {
       nextInstructions = op.text;
       instructionsChanged = true;
-      modifiedCount++;
+      systemModifiedCount++;
       markChange(0);
     } else if (op.op === 'delete') {
       nextInstructions = undefined;
       instructionsChanged = true;
-      deletedCount++;
+      systemDeletedCount++;
       markChange(0);
     } else if (op.op === 'placeholder') {
       nextInstructions =
@@ -1908,7 +1983,7 @@ function rewriteOpenAiResponses(
               tokens: approxTokens(extractVisibleText(payload.instructions)),
             });
       instructionsChanged = true;
-      placeholderCount++;
+      systemPlaceholderCount++;
       markChange(0);
     }
   }
@@ -1986,6 +2061,7 @@ function rewriteOpenAiResponses(
   const { turnOf, totalTurns } = computeTurnNumbers(logicalRoles);
 
   const deletedIndices = new Set<number>();
+  const strippedIndices = new Set<number>();
   const dropCallIds = new Set<string>();
   const placeholderMessages = new Map<number, string>();
 
@@ -2017,7 +2093,7 @@ function rewriteOpenAiResponses(
           if (tokens >= (rule.minTokens ?? 1000)) {
             const tpl = rule.placeholderTemplate || settings.edit.toolPlaceholderTemplate;
             item.output = formatPlaceholderText(tpl, { name: anchor.toolName, tokens });
-            placeholderCount++;
+            addPlaceholder(i, 1);
             markChange(i + indexOffset);
           }
         } else if (
@@ -2026,8 +2102,8 @@ function rewriteOpenAiResponses(
           age >= rule.keepRecentTurns &&
           !manualList.some((op) => op.op === 'delete' || op.op === 'strip_reasoning')
         ) {
-          deletedIndices.add(i);
-          strippedReasoningCount++;
+          strippedIndices.add(i);
+          addStripped(i, 1);
           markChange(i + indexOffset);
         }
       }
@@ -2038,7 +2114,6 @@ function rewriteOpenAiResponses(
       if (op.op === 'keep') continue;
       if (op.op === 'delete') {
         deletedIndices.add(i);
-        deletedCount++;
         if (anchor.kind === 'tool_result' || anchor.kind === 'tool_call')
           dropCallIds.add(anchor.callId);
         markChange(i + indexOffset);
@@ -2064,7 +2139,7 @@ function rewriteOpenAiResponses(
           const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
           item.content = replaceTextInContent(item.content, text, partType);
         }
-        placeholderCount++;
+        addPlaceholder(i, 1);
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
         if (item.type === 'function_call_output') {
@@ -2073,11 +2148,11 @@ function rewriteOpenAiResponses(
           const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
           item.content = replaceTextInContent(item.content, op.text, partType);
         }
-        modifiedCount++;
+        addModified(i, 1);
         markChange(i + indexOffset);
       } else if (op.op === 'strip_reasoning' && item.type === 'reasoning') {
-        deletedIndices.add(i);
-        strippedReasoningCount++;
+        strippedIndices.add(i);
+        addStripped(i, 1);
         markChange(i + indexOffset);
       }
     }
@@ -2086,7 +2161,7 @@ function rewriteOpenAiResponses(
   // Paired function_call <-> function_call_output cleanup.
   if (dropCallIds.size > 0) {
     for (let i = 0; i < items.length; i++) {
-      if (deletedIndices.has(i)) continue;
+      if (deletedIndices.has(i) || strippedIndices.has(i)) continue;
       const item = items[i] as Record<string, unknown>;
       if (
         (item.type === 'function_call' || item.type === 'function_call_output') &&
@@ -2094,7 +2169,6 @@ function rewriteOpenAiResponses(
         dropCallIds.has(item.call_id)
       ) {
         deletedIndices.add(i);
-        deletedCount++;
         markChange(i + indexOffset);
       }
     }
@@ -2102,7 +2176,7 @@ function rewriteOpenAiResponses(
 
   const nextInput: Record<string, unknown>[] = [];
   for (let i = 0; i < items.length; i++) {
-    if (!deletedIndices.has(i)) {
+    if (!deletedIndices.has(i) && !strippedIndices.has(i)) {
       nextInput.push(items[i] as Record<string, unknown>);
       const placeholderMessage = placeholderMessages.get(i);
       if (placeholderMessage !== undefined) {
@@ -2127,6 +2201,18 @@ function rewriteOpenAiResponses(
       insertedCount++;
       markChange(items.length + indexOffset);
     }
+  }
+
+  const systemDeleted = systemDeletedCount > 0;
+  const deletedCount = systemDeletedCount + deletedIndices.size;
+  let modifiedCount = systemDeleted ? 0 : systemModifiedCount;
+  let placeholderCount = systemDeleted ? 0 : systemPlaceholderCount;
+  let strippedReasoningCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (deletedIndices.has(i)) continue;
+    modifiedCount += messageModified.get(i) ?? 0;
+    placeholderCount += messagePlaceholder.get(i) ?? 0;
+    strippedReasoningCount += messageStripped.get(i) ?? 0;
   }
 
   const changed =

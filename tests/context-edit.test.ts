@@ -31,6 +31,26 @@ function anthropicMessages(payload: Record<string, unknown>): Record<string, unk
   return requestContext(payload).messages as Record<string, unknown>[];
 }
 
+function assertCountsMatch(
+  preview: {
+    deletedCount: number;
+    modifiedCount: number;
+    placeholderCount: number;
+    strippedReasoningCount: number;
+  },
+  summary: {
+    deletedCount: number;
+    modifiedCount: number;
+    placeholderCount: number;
+    strippedReasoningCount: number;
+  },
+) {
+  assert.equal(preview.deletedCount, summary.deletedCount);
+  assert.equal(preview.modifiedCount, summary.modifiedCount);
+  assert.equal(preview.placeholderCount, summary.placeholderCount);
+  assert.equal(preview.strippedReasoningCount, summary.strippedReasoningCount);
+}
+
 test('OpenAI Chat Completions rewriter handles placeholder, paired tool deletion, replace, strip reasoning, insert and preset keep', () => {
   const bigOutput = 'error stack trace line '.repeat(450);
   const payload = {
@@ -1623,5 +1643,242 @@ test('preview accumulates strippedReasoningCount alongside placeholder and repla
       false,
     );
     assert.equal(preview.items[1]?.effectiveText, extractVisibleText(msgs[1]?.content));
+  }
+});
+
+test('Anthropic block delete on a multi-block message refreshes preview effective text and tokens', () => {
+  const bigA = 'alpha tool output line '.repeat(300);
+  const bigB = 'beta tool output line '.repeat(300);
+  const payload = {
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run both' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'read', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'grep', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: bigA },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: bigB },
+          { type: 'text', text: 'see results' },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_a' } }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const msgs = rewritten.payload.messages as Array<{ content: Array<Record<string, unknown>> }>;
+  const userBlocks = msgs[2]?.content ?? [];
+  const userItem = preview.items[2];
+  assert(userItem);
+  assert.equal(userItem.effectiveText, extractVisibleText(userBlocks));
+  assert.match(userItem.effectiveText, /beta tool output line/);
+  assert.match(userItem.effectiveText, /see results/);
+  assert.equal(userItem.effectiveText.includes('alpha tool output line'), false);
+  assert.equal(userItem.textCleared, undefined);
+  assert.equal(userItem.effectiveTokens > 0, true);
+  assert.equal(userItem.effectiveTokens < userItem.originalTokens, true);
+  const sumOriginal = preview.items.reduce((sum, item) => sum + item.originalTokens, 0);
+  const sumEffective = preview.items.reduce((sum, item) => sum + item.effectiveTokens, 0);
+  assert.equal(preview.totalOriginalTokens, sumOriginal);
+  assert.equal(preview.totalEffectiveTokens, sumEffective);
+  assert.equal(preview.tokenDelta, sumEffective - sumOriginal);
+  assert.equal(preview.tokenDelta < 0, true);
+  assert.equal(preview.cacheImpact.savedTokensPerTurn, sumOriginal - sumEffective);
+  const earliest = preview.earliestChangedIndex;
+  assert.notEqual(earliest, null);
+  const expectedInvalidated = preview.items
+    .slice(earliest as number)
+    .reduce((sum, item) => sum + item.effectiveTokens, 0);
+  assert.equal(preview.cacheImpact.invalidatedTokens, expectedInvalidated);
+  assert.equal(preview.cacheImpact.status === 'no-change', false);
+  assertCountsMatch(preview, rewritten.summary);
+  assert.equal(preview.modifiedCount, 2);
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.placeholderCount, 0);
+  assert.equal(preview.strippedReasoningCount, 0);
+});
+
+test('Anthropic block-level delete/replace with preset or message-level placeholder keep preview and rewrite counts aligned', () => {
+  const bigA = 'alpha tool output line '.repeat(500);
+  const bigB = 'beta tool output line '.repeat(500);
+  const buildPayload = () => ({
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run both' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'read', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'grep', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: bigA },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: bigB },
+          { type: 'text', text: 'see results' },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 2' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Answer 2' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 3' }] },
+    ],
+  });
+  const baselinePayload = buildPayload();
+  const baseline = previewContextEdit(
+    anthropicMessages(baselinePayload),
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const targetAnchor = baseline.items[2]?.anchor;
+  assert(targetAnchor);
+  const cases: Array<{
+    name: string;
+    plan: ContextEditPlan;
+    expected: { modified: number; placeholder: number; deleted: number; stripped: number };
+  }> = [
+    {
+      name: 'preset + block delete',
+      plan: {
+        presetIds: ['builtin-slim-old-tools'],
+        ops: [{ id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_a' } }],
+      },
+      expected: { modified: 2, placeholder: 1, deleted: 0, stripped: 0 },
+    },
+    {
+      name: 'block delete + block placeholder',
+      plan: {
+        presetIds: [],
+        ops: [
+          { id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_a' } },
+          {
+            id: 'ph-b',
+            op: 'placeholder',
+            anchor: { kind: 'tool_result', callId: 'tu_b' },
+            text: '[gone]',
+          },
+        ],
+      },
+      expected: { modified: 2, placeholder: 1, deleted: 0, stripped: 0 },
+    },
+    {
+      name: 'preset + block replace_text',
+      plan: {
+        presetIds: ['builtin-slim-old-tools'],
+        ops: [
+          {
+            id: 'rt-a',
+            op: 'replace_text',
+            anchor: { kind: 'tool_result', callId: 'tu_a' },
+            text: 'R',
+          },
+        ],
+      },
+      expected: { modified: 1, placeholder: 1, deleted: 0, stripped: 0 },
+    },
+    {
+      name: 'block delete + message placeholder',
+      plan: {
+        presetIds: [],
+        ops: [
+          { id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'tu_a' } },
+          { id: 'ph-msg', op: 'placeholder', anchor: targetAnchor, text: '[msg gone]' },
+        ],
+      },
+      expected: { modified: 2, placeholder: 1, deleted: 0, stripped: 0 },
+    },
+  ];
+  for (const item of cases) {
+    const payload = buildPayload();
+    const canonical = anthropicMessages(payload);
+    const preview = previewContextEdit(canonical, item.plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, item.plan, { appliedRevision: 1 });
+    assertCountsMatch(preview, rewritten.summary);
+    assert.equal(preview.modifiedCount, item.expected.modified, item.name);
+    assert.equal(preview.placeholderCount, item.expected.placeholder, item.name);
+    assert.equal(preview.deletedCount, item.expected.deleted, item.name);
+    assert.equal(preview.strippedReasoningCount, item.expected.stripped, item.name);
+    assert.equal(preview.unmatchedOps, rewritten.summary.unmatchedOps, item.name);
+    assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex, item.name);
+  }
+});
+
+test('OpenAI Chat removing one call from assistant.tool_calls matches preview counts', () => {
+  const buildPayload = (singleCall: boolean) => ({
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'Run' },
+      {
+        role: 'assistant',
+        content: 'Checking now',
+        tool_calls: singleCall
+          ? [
+              {
+                id: 'call_a',
+                type: 'function',
+                function: { name: 'read', arguments: '{}' },
+              },
+            ]
+          : [
+              {
+                id: 'call_a',
+                type: 'function',
+                function: { name: 'read', arguments: '{}' },
+              },
+              {
+                id: 'call_b',
+                type: 'function',
+                function: { name: 'grep', arguments: '{}' },
+              },
+            ],
+      },
+      { role: 'tool', tool_call_id: 'call_a', name: 'read', content: 'a' },
+      ...(singleCall ? [] : [{ role: 'tool', tool_call_id: 'call_b', name: 'grep', content: 'b' }]),
+    ],
+  });
+  for (const singleCall of [true, false]) {
+    const payload = buildPayload(singleCall);
+    const plan: ContextEditPlan = {
+      presetIds: [],
+      ops: [
+        { id: 'del-a', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_a' } },
+        ...(singleCall
+          ? []
+          : [
+              {
+                id: 'del-b',
+                op: 'delete' as const,
+                anchor: { kind: 'tool_result' as const, callId: 'call_b' },
+              },
+            ]),
+      ],
+    };
+    const preview = previewContextEdit(payload.messages, plan, {
+      baselineSource: 'latest-request',
+    });
+    const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+    assertCountsMatch(preview, rewritten.summary);
+    assert.equal(preview.deletedCount, singleCall ? 1 : 2);
+    assert.equal(preview.modifiedCount, 1);
+    assert.equal(preview.placeholderCount, 0);
+    assert.equal(preview.strippedReasoningCount, 0);
+    const assistant = preview.items[1];
+    assert(assistant);
+    assert.equal(assistant.status, 'modified');
+    assert.equal(assistant.effectiveText, 'Checking now');
   }
 });
