@@ -96,6 +96,26 @@ test('并行请求按调用 ID 认领原始副本，重试可以复用同一副�
   }
 });
 
+test('不匹配的旧协议认领不会清空待认领队列', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
+  try {
+    const store = new PiPayloadStore(dir);
+    const body = { model: 'model-a', messages: [{ role: 'user', content: '保留的请求' }] };
+    const key = await store.put('session-a', JSON.stringify(body));
+    assert.equal(store.take('session-a', { ...body, model: 'model-b' }), undefined);
+    assert.equal(
+      store.take('session-a', {
+        model: 'model-a',
+        messages: [{ role: 'user', content: '不相关的请求' }],
+      }),
+      undefined,
+    );
+    assert.equal(store.take('session-a', body), key);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('较新的匹配请求不会被未到达代理的旧请求顶替', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-'));
   try {

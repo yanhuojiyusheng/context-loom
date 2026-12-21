@@ -180,16 +180,25 @@ export class PiPayloadStore {
     const model = received?.model;
     const users = Array.isArray(received?.messages) ? userTexts(received.messages) : null;
     const live = queued.filter((item) => now - item.at <= CLAIM_TTL_MS);
+    if (!live.length) {
+      this.pending.delete(sessionId);
+      return undefined;
+    }
     // 新一次捕获可能在旧请求未到达代理后入队；优先认领最新匹配项，避免旧条目错位。
     const match = live.findLast(
       (item) =>
         (item.model === undefined || model === undefined || item.model === model) &&
         (item.tail === null || users === null || users.has(item.tail)),
     );
-    const remaining = match ? live.slice(live.indexOf(match) + 1) : [];
+    // 不匹配的请求不会消耗待认领捕获，保留队列等真正对应的请求来认领。
+    if (!match) {
+      this.pending.set(sessionId, live);
+      return undefined;
+    }
+    const remaining = live.slice(live.indexOf(match) + 1);
     if (remaining.length) this.pending.set(sessionId, remaining);
     else this.pending.delete(sessionId);
-    return match?.key;
+    return match.key;
   }
 
   async read(key: string, signal?: AbortSignal): Promise<string | undefined> {
