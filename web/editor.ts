@@ -95,24 +95,46 @@ export function getSessionEditData(): SessionContextEditResponse | null {
   return editorData;
 }
 
+/** Edit state is only usable while it belongs to the session currently on screen. */
+function editStateMatchesCurrentSession(): boolean {
+  return Boolean(editorData && currentSessionId && editorData.state.sessionId === currentSessionId);
+}
+
 export async function loadSessionEditState(
   sessionId: string,
   options: { silent?: boolean; redraw?: boolean } = {},
 ): Promise<void> {
+  const sessionChanged = currentSessionId !== sessionId;
   currentSessionId = sessionId;
+  // Never keep the previous session's state around while the new request is in flight:
+  // a failed load must not leave A's anchors usable in B's edit UI.
+  editorData = null;
+  if (sessionChanged) {
+    selectedUnits.clear();
+    activeInlineEditors = 0;
+  }
+  notifyBadge(null);
   const seq = ++loadSeq;
+  if (options.redraw !== false) editorEnv.onRedraw();
   try {
     const data = await api<SessionContextEditResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/context-edit`,
     );
     if (seq !== loadSeq || currentSessionId !== sessionId) return;
+    if (!data?.state || data.state.sessionId !== sessionId) {
+      throw new Error('返回的编辑状态与当前会话不一致');
+    }
     editorData = data;
     notifyBadge(data);
     if (options.redraw !== false) editorEnv.onRedraw();
   } catch (error) {
-    if (!options.silent) {
-      showToast(`读取编辑状态失败：${error instanceof Error ? error.message : String(error)}`);
-    }
+    if (seq !== loadSeq || currentSessionId !== sessionId) return;
+    editorData = null;
+    notifyBadge(null);
+    if (options.redraw !== false) editorEnv.onRedraw();
+    // Load failures make edit mode silently unusable, so surface them even for
+    // background ("silent") loads instead of leaving stale/absent state.
+    showToast(`读取编辑状态失败：${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -972,7 +994,7 @@ export function createContextEditRenderHooks(
   checkboxBindings = [];
   messageUnitIndex = new Map();
   activeInlineEditors = 0;
-  if (!editorData) return undefined;
+  if (!editorData || !editStateMatchesCurrentSession()) return undefined;
   const { state, preview } = editorData;
   const itemsByIndex = new Map<number, ContextEditPreviewItem>();
   if (preview.items.length === messages.length) {
@@ -1026,7 +1048,7 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   deleteSelectedBtnEl = null;
   clearSelectionBtnEl = null;
 
-  if (!editorData) return null;
+  if (!editorData || !editStateMatchesCurrentSession()) return null;
   const { state, settings, preview } = editorData;
   const draft = state.draft;
   const draftDirty = !plansEqual(state.draft, state.active);
