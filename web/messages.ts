@@ -2166,7 +2166,13 @@ export async function jumpToDiffTarget(
   highlightJumpFocus(preferred ?? card);
 }
 
-let diffJumpState: { key: string; newCursor: number; editCursor: number } = {
+let diffJumpState: {
+  source: ContextDiffIndex | undefined;
+  key: string;
+  newCursor: number;
+  editCursor: number;
+} = {
+  source: undefined,
   key: '',
   newCursor: -1,
   editCursor: -1,
@@ -2179,15 +2185,15 @@ export function renderDiffJumpBar(
   newTargets: DiffJumpTarget[],
   editTargets: DiffJumpTarget[],
   loading: boolean,
-  requestKey = '',
+  source?: ContextDiffIndex,
 ): HTMLElement {
   const bar = node('div', undefined, 'diff-jump-bar');
   bar.setAttribute('role', 'region');
   bar.setAttribute('aria-label', '快速跳转到高亮区域');
 
-  const key = `${requestKey}\n${diffTargetsKey(newTargets)}\n${diffTargetsKey(editTargets)}`;
-  if (diffJumpState.key !== key) {
-    diffJumpState = { key, newCursor: -1, editCursor: -1 };
+  const key = `${diffTargetsKey(newTargets)}\n${diffTargetsKey(editTargets)}`;
+  if (diffJumpState.source !== source || diffJumpState.key !== key) {
+    diffJumpState = { source, key, newCursor: -1, editCursor: -1 };
   }
   const newCursor = () => diffJumpState.newCursor;
   const editCursor = () => diffJumpState.editCursor;
@@ -2252,10 +2258,9 @@ export function renderContext(
     contextTotal?: number | undefined;
     diff?: ContextDiffIndex | undefined;
     edit?: ContextEditRenderHooks | undefined;
-    requestKey?: string | undefined;
   } = {},
 ): void {
-  const { title = '请求上下文', input, contextTotal, diff, edit, requestKey } = options;
+  const { title = '请求上下文', input, contextTotal, diff, edit } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -2439,9 +2444,7 @@ export function renderContext(
     ),
   );
   if (diff) {
-    content.append(
-      renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading', requestKey),
-    );
+    content.append(renderDiffJumpBar(newTargets, editTargets, diff.status === 'loading', diff));
   }
   if (request.tools !== undefined) received.append(toolsBlock(request.tools, diff));
   // The leading instruction run is one foldable block; a system message further down stays in place.
