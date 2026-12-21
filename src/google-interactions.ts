@@ -72,6 +72,22 @@ function stringifyArguments(value: unknown): string {
   }
 }
 
+function isPlaceholderArguments(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '{}') return true;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Object.keys(parsed).length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function convertStepToMessage(value: unknown): RecordValue {
   const step = record(value);
   const type = typeof step.type === 'string' ? step.type : '';
@@ -310,12 +326,13 @@ export class GoogleInteractionsResponse {
         text: typeof step.text === 'string' ? step.text : '',
       });
     } else if (type === 'function_call') {
-      const initialArgs =
+      const rawInitialArgs =
         typeof step.arguments === 'string'
           ? step.arguments
           : step.arguments && typeof step.arguments === 'object'
             ? stringifyArguments(step.arguments)
             : '';
+      const initialArgs = isPlaceholderArguments(rawInitialArgs) ? '' : rawInitialArgs;
       const existing = this.steps.get(index);
       const priorArgs = existing?.kind === 'tool_call' ? existing.arguments : '';
       const id =

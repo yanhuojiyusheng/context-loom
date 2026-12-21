@@ -342,6 +342,100 @@ test('Google Interactions incomplete status is not marked complete', () => {
   assert.equal(requiresAction.complete, true);
 });
 
+test('Google Interactions treats placeholder initial arguments as empty before deltas', () => {
+  const placeholder = decodeResponse(
+    sse([
+      {
+        event_type: 'step.start',
+        index: 0,
+        step: { type: 'function_call', id: 'call_3', name: 'read', arguments: {} },
+      },
+      {
+        event_type: 'step.delta',
+        index: 0,
+        delta: { type: 'arguments_delta', arguments: '{"path":"a"}' },
+      },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-placeholder', status: 'completed' },
+      },
+    ]),
+    true,
+  );
+  const placeholderArgs = placeholder.messages[0]?.tool_calls;
+  assert.ok(Array.isArray(placeholderArgs));
+  const firstPlaceholder = object(placeholderArgs[0]);
+  assert.equal(object(firstPlaceholder.function).arguments, '{"path":"a"}');
+  assert.deepEqual(JSON.parse(String(object(firstPlaceholder.function).arguments)), {
+    path: 'a',
+  });
+
+  const noArguments = decodeResponse(
+    sse([
+      {
+        event_type: 'step.start',
+        index: 0,
+        step: { type: 'function_call', id: 'call_4', name: 'read' },
+      },
+      {
+        event_type: 'step.delta',
+        index: 0,
+        delta: { type: 'arguments_delta', arguments: '{"path":"b"}' },
+      },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-noargs', status: 'completed' },
+      },
+    ]),
+    true,
+  );
+  assert.deepEqual(noArguments.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [
+        {
+          id: 'call_4',
+          type: 'function',
+          function: { name: 'read', arguments: '{"path":"b"}' },
+        },
+      ],
+    },
+  ]);
+
+  const partialInitial = decodeResponse(
+    sse([
+      {
+        event_type: 'step.start',
+        index: 0,
+        step: {
+          type: 'function_call',
+          id: 'call_5',
+          name: 'read',
+          arguments: '{"a":',
+        },
+      },
+      { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '1}' } },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-partial', status: 'completed' },
+      },
+    ]),
+    true,
+  );
+  assert.deepEqual(partialInitial.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [
+        {
+          id: 'call_5',
+          type: 'function',
+          function: { name: 'read', arguments: '{"a":1}' },
+        },
+      ],
+    },
+  ]);
+});
+
 test('Google Interactions keeps argument deltas without step.start and accepts call_id', () => {
   const orphan = decodeResponse(
     sse([
