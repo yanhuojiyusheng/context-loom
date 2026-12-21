@@ -449,6 +449,53 @@ test('preview strip_reasoning ignores messages without reasoning', () => {
   assert.equal(rewritten.changed, false);
 });
 
+test('preview unmatchedOps counts unmatched insert_after and matched inserts as matched', () => {
+  const messages = [{ role: 'user', content: 'hi' }];
+  const matchedAnchor: ContextAnchor = {
+    kind: 'message',
+    role: 'user',
+    contentHash: hashCanonicalText('hi'),
+    occurrence: 0,
+  };
+  const matchedPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'i1', op: 'insert_after', anchor: matchedAnchor, role: 'user', text: 'extra' }],
+  };
+  const matchedPreview = previewContextEdit(messages, matchedPlan, {
+    baselineSource: 'latest-request',
+  });
+  assert.equal(matchedPreview.unmatchedOps, 0);
+  assert.equal(matchedPreview.totalEffectiveTokens > matchedPreview.totalOriginalTokens, true);
+
+  const unmatchedPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'i2',
+        op: 'insert_after',
+        anchor: {
+          kind: 'message',
+          role: 'user',
+          contentHash: 'missing-hash',
+          occurrence: 0,
+        },
+        role: 'user',
+        text: 'never inserted',
+      },
+    ],
+  };
+  const unmatchedPreview = previewContextEdit(messages, unmatchedPlan, {
+    baselineSource: 'latest-request',
+  });
+  assert.equal(unmatchedPreview.unmatchedOps, 1);
+  const rewritten = rewriteRequestPayload(
+    { model: 'gpt-test', messages },
+    unmatchedPlan,
+    { appliedRevision: 1 },
+  );
+  assert.equal(rewritten.summary.unmatchedOps, 1);
+});
+
 test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-vs-forwarded edit diff', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-context-edit-'));
   const receivedBodies: Record<string, unknown>[] = [];

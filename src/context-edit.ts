@@ -594,6 +594,7 @@ export function previewContextEdit(
     const afterList = inserts.get(anchorKey(anchors[i] as ContextAnchor));
     if (!afterList) continue;
     for (const ins of afterList) {
+      matchedOpIds.add(ins.id);
       const tok = approxTokens(ins.text);
       insertedTotalTokens += tok;
       if (i + 1 < anchors.length) {
@@ -605,6 +606,7 @@ export function previewContextEdit(
     }
   }
   for (const ins of inserts.get('tail') ?? []) {
+    matchedOpIds.add(ins.id);
     insertedTotalTokens += approxTokens(ins.text);
   }
   totalEffectiveTokens += insertedTotalTokens;
@@ -626,8 +628,7 @@ export function previewContextEdit(
     timestamp: options.timestamp,
   });
 
-  const nonInsertOps = plan.ops.filter((op) => op.op !== 'insert_after');
-  const unmatchedOps = nonInsertOps.filter((op) => !matchedOpIds.has(op.id)).length;
+  const unmatchedOps = plan.ops.filter((op) => !matchedOpIds.has(op.id)).length;
   const changedCount = deletedCount + modifiedCount + placeholderCount + strippedReasoningCount;
 
   return {
