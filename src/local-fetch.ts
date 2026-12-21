@@ -208,9 +208,13 @@ export async function localHttpFetch(
       settled = true;
       cleanupPreResponse();
       const status = res.statusCode ?? 500;
-      if (status >= 300 && status < 400 && redirect === 'error') {
+      if (status >= 300 && status < 400 && redirect !== 'manual') {
         res.destroy();
-        reject(new TypeError('fetch failed', { cause: new Error('unexpected redirect') }));
+        const cause =
+          redirect === 'follow'
+            ? new Error('redirect follow is not supported by localHttpFetch')
+            : new Error('unexpected redirect');
+        reject(new TypeError('fetch failed', { cause }));
         return;
       }
       const responseHeaders = new Headers();

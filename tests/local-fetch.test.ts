@@ -121,6 +121,32 @@ test('localHttpFetch streams SSE incrementally and forwards headers, body, error
   });
 });
 
+test('localHttpFetch rejects redirect follow instead of returning 3xx and returns manual responses', async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(302, { location: '/final' });
+    res.end('redirect');
+  });
+  const { baseUrl } = await listen(server);
+  try {
+    await assert.rejects(localHttpFetch(`${baseUrl}/redirect`), (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.equal(error.message, 'fetch failed');
+      assert.match(String((error.cause as Error | undefined)?.message), /follow is not supported/);
+      return true;
+    });
+    await assert.rejects(
+      localHttpFetch(`${baseUrl}/redirect`, { redirect: 'follow' }),
+      /fetch failed/,
+    );
+    const manual = await localHttpFetch(`${baseUrl}/redirect`, { redirect: 'manual' });
+    assert.equal(manual.status, 302);
+    assert.equal(manual.headers.get('location'), '/final');
+    assert.equal(await manual.text(), 'redirect');
+  } finally {
+    await closeServer(server);
+  }
+});
+
 test('localFetch and findService bypass HTTP_PROXY when NO_PROXY uses Windows-style 127.* wildcard', async () => {
   let proxyHits = 0;
   const badProxy = createServer((_req, res) => {
