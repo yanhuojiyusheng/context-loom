@@ -4,6 +4,7 @@ import type {
   BlockSelectUnit,
   ContextEditPreviewItem,
   LoomSettings,
+  LoomSettingsResponse,
   SessionContextEditResponse,
 } from '../web/types.ts';
 import { loadWebAppSource, runWebApp } from './load-web-app.ts';
@@ -14,7 +15,16 @@ class FakeElement {
   disabled = false;
   hidden = false;
   type = '';
+  value = '';
+  checked = false;
+  id = '';
+  name = '';
+  maxLength = 0;
   children: FakeElement[] = [];
+  private attrs = new Map<string, string>();
+  setAttribute(name: string, value: string) {
+    this.attrs.set(name, value);
+  }
   replaceChildren(...children: FakeElement[]) {
     this.children = children;
     this.textContent = '';
@@ -35,7 +45,18 @@ class FakeElement {
   }
   click() {
     if (this.disabled) return;
-    for (const listener of this.listeners.get('click') ?? []) void listener();
+    this.fire('click');
+  }
+  fire(name: string) {
+    for (const listener of this.listeners.get(name) ?? []) void listener();
+  }
+  findById(id: string): FakeElement | undefined {
+    if (this.id === id) return this;
+    for (const child of this.children) {
+      const found = child.findById(id);
+      if (found) return found;
+    }
+    return undefined;
   }
   private listeners = new Map<string, Array<() => unknown>>();
   text(): string {
@@ -107,7 +128,12 @@ function editResponse(
   };
 }
 
-type FetchInit = { method?: string; body?: string; headers?: Record<string, string> };
+type FetchInit = {
+  method?: string;
+  body?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+};
 type FetchStub = (input: string, init?: FetchInit) => Promise<unknown>;
 
 async function loadEditor() {
@@ -379,4 +405,133 @@ test('行内编辑期间快照变化不重载编辑状态（避免重建 DOM）'
     1,
     '仅初始加载，不应在编辑期间再次读取编辑状态',
   );
+});
+
+function settingsResponse(value: LoomSettings = settings): LoomSettingsResponse {
+  return { settings: { edit: { ...value.edit }, pi: { ...value.pi } } };
+}
+
+async function loadSettingsPageModule() {
+  const source = await loadWebAppSource(new URL('../web/settings.ts', import.meta.url));
+  const elements = new Map<string, FakeElement>();
+  let request = 0;
+  let fetchStub: FetchStub = async () => ok(settingsResponse());
+  const documentStub = {
+    getElementById(id: string) {
+      let element = elements.get(id);
+      if (!element) {
+        element = new FakeElement();
+        elements.set(id, element);
+      }
+      return element;
+    },
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    visibilityState: 'visible',
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: documentStub,
+    fetch: (input: string, init?: FetchInit) => {
+      request += 1;
+      return fetchStub(input, init);
+    },
+  };
+  runWebApp(`${source}\nglobalThis.__settings = __exports;`, sandbox);
+  const settingsModule = sandbox.__settings as typeof import('../web/settings.ts');
+  return {
+    settingsModule,
+    elements,
+    get request() {
+      return request;
+    },
+    setFetch(stub: FetchStub) {
+      fetchStub = stub;
+    },
+  };
+}
+
+test('PUT 请求默认携带超时信号', async () => {
+  const source = await loadWebAppSource(new URL('../web/dom.ts', import.meta.url));
+  let captured: FetchInit | undefined;
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    fetch: async (_input: string, init?: FetchInit) => {
+      captured = init;
+      return ok({});
+    },
+  };
+  runWebApp(`${source}\nglobalThis.__dom = __exports;`, sandbox);
+  const dom = sandbox.__dom as typeof import('../web/dom.ts');
+  await dom.api('/api/settings', { method: 'PUT', body: '{}' });
+  assert.ok(captured?.signal, '事件写请求（PUT）必须带 AbortSignal 超时');
+  assert.equal(captured.signal?.aborted, false);
+});
+
+test('设置保存并发：立即提示并回滚未保存的控件值', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  let releaseFirst!: (value: unknown) => void;
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') {
+      return new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    return Promise.resolve(ok(settingsResponse()));
+  });
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+
+  const applySelect = page.findById('setting-default-apply-mode');
+  const templateInput = page.findById('setting-placeholder-template');
+  assert.ok(applySelect && templateInput);
+  applySelect.value = 'auto';
+  applySelect.fire('change');
+
+  templateInput.value = '新模板';
+  const saveTemplate = page.findByText('保存模板');
+  assert.ok(saveTemplate);
+  saveTemplate.click();
+  await settle();
+  assert.match(elements.get('toast-region')?.text() ?? '', /正在保存上一项设置/);
+  assert.ok(page.findById('setting-default-apply-mode')?.value === 'manual');
+
+  releaseFirst(
+    ok(
+      settingsResponse({
+        edit: { defaultApplyMode: 'auto', toolPlaceholderTemplate: '' },
+        pi: settings.pi,
+      }),
+    ),
+  );
+  await settle();
+  await settle();
+  assert.equal(settingsModule.getCachedSettings()?.edit.defaultApplyMode, 'auto');
+  assert.equal(settingsModule.getCachedSettings()?.edit.toolPlaceholderTemplate, '');
+  assert.equal(page.findById('setting-default-apply-mode')?.value, 'auto');
+});
+
+test('设置保存失败：提示并回滚控件', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') return Promise.reject(new Error('disk full'));
+    return Promise.resolve(ok(settingsResponse()));
+  });
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  const applySelect = page.findById('setting-default-apply-mode');
+  assert.ok(applySelect);
+  applySelect.value = 'auto';
+  applySelect.fire('change');
+  await settle();
+  await settle();
+
+  assert.match(elements.get('toast-region')?.text() ?? '', /保存失败.*disk full/);
+  assert.equal(settingsModule.getCachedSettings()?.edit.defaultApplyMode, 'manual');
+  assert.equal(page.findById('setting-default-apply-mode')?.value, 'manual');
 });

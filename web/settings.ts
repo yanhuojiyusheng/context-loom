@@ -72,7 +72,11 @@ export async function loadSettingsPage(): Promise<void> {
 }
 
 async function savePatch(patch: Partial<LoomSettings>, successMessage: string): Promise<boolean> {
-  if (savingSettings) return false;
+  if (savingSettings) {
+    showToast('正在保存上一项设置，请稍候');
+    if (settingsOpen) renderSettingsPage();
+    return false;
+  }
   savingSettings = true;
   try {
     const result = await api<{ settings: LoomSettings }>('/api/settings', {
@@ -87,6 +91,8 @@ async function savePatch(patch: Partial<LoomSettings>, successMessage: string): 
     return true;
   } catch (error) {
     showToast(`保存失败：${error instanceof Error ? error.message : String(error)}`);
+    // Re-rendering from currentData reverts every control that optimistically changed.
+    if (settingsOpen) renderSettingsPage();
     return false;
   } finally {
     savingSettings = false;

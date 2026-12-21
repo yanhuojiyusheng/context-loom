@@ -73,9 +73,15 @@ export function readDeadline(signal?: AbortSignal | null): AbortSignal {
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
+/** Writes can wait a little longer (batch imports/sync), but must never hang forever. */
+export function writeDeadline(signal?: AbortSignal | null): AbortSignal {
+  const deadline = AbortSignal.timeout(60_000);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const method = options?.method?.toUpperCase() ?? 'GET';
-  const signal = method === 'GET' ? readDeadline(options?.signal) : undefined;
+  const signal = method === 'GET' ? readDeadline(options?.signal) : writeDeadline(options?.signal);
   try {
     const response = await fetch(path, signal ? { ...options, signal } : options);
     if (!response.ok) throw new ApiResponseError(response.status);
