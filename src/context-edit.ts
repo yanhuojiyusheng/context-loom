@@ -426,9 +426,11 @@ export function previewContextEdit(
           effectiveText: op.text,
         };
       } else if (op.op === 'strip_reasoning') {
-        reasoningStrippedByMsg.add(i);
-        if (itemActions[i]?.status === 'unchanged') {
-          itemActions[i] = { status: 'reasoning-stripped', opId: op.id, source: 'manual' };
+        if (hasReasoningBlock(msg)) {
+          reasoningStrippedByMsg.add(i);
+          if (itemActions[i]?.status === 'unchanged') {
+            itemActions[i] = { status: 'reasoning-stripped', opId: op.id, source: 'manual' };
+          }
         }
       }
     }

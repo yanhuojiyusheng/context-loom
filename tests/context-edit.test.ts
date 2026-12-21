@@ -414,6 +414,41 @@ test('placeholder ops apply on system and message anchors across Anthropic and R
   assert.equal(responsesInput[0]?.content[0]?.text, '[resp msg]');
 });
 
+test('preview strip_reasoning ignores messages without reasoning', () => {
+  const messages = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'plain reply' },
+  ];
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 's1',
+        op: 'strip_reasoning',
+        anchor: {
+          kind: 'message',
+          role: 'assistant',
+          contentHash: hashCanonicalText('plain reply'),
+          occurrence: 0,
+        },
+      },
+    ],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.strippedReasoningCount, 0);
+  assert.equal(preview.changedCount, 0);
+  assert.equal(preview.items[1]?.status, 'unchanged');
+  assert.equal(preview.items[1]?.reasoningStripped, undefined);
+  assert.equal(preview.earliestChangedIndex, null);
+  assert.equal(preview.cacheImpact.status, 'no-change');
+  const rewritten = rewriteRequestPayload(
+    { model: 'gpt-test', messages },
+    plan,
+    { appliedRevision: 1 },
+  );
+  assert.equal(rewritten.changed, false);
+});
+
 test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-vs-forwarded edit diff', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-context-edit-'));
   const receivedBodies: Record<string, unknown>[] = [];
