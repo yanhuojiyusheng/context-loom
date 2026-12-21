@@ -8,7 +8,7 @@
 
 **Local HTTP proxy, real-time context inspector, and proxy-side context editor for the [Pi](https://pi.dev) coding agent.**
 
-Status: **v0.1.0** — local loopback proxy (OpenAI Chat / Responses, Anthropic Messages, Google Interactions), real-time token & prompt-cache analytics, read-only Pi history sync, and proxy-side context editing with cache break-even preview.
+Status: **v0.1.1** — local loopback proxy (OpenAI Chat / Responses, Anthropic Messages, Google Interactions), real-time token & prompt-cache analytics, read-only Pi history sync, and proxy-side context editing with cache break-even preview.
 
 Context Loom sits on `127.0.0.1` as a transparent local proxy for Pi's model traffic. It preserves streaming responses while persisting every request's exact context, forwarded payload, raw response, token distribution, prompt-cache hit rate, and estimated cost to a local SQLite database — and lets you inspect diffs or edit upcoming context in a browser **without ever modifying your Pi local session files**.
 
