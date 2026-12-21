@@ -7,6 +7,7 @@ let settingsOpen = false;
 let currentData: LoomSettingsResponse | null = null;
 let loadingSettings = false;
 let savingSettings = false;
+let templateDraftValue: string | null = null;
 
 export const settingsEnv = {
   onClose: (): void => {},
@@ -26,6 +27,7 @@ export async function openSettingsPage(): Promise<void> {
   const btn = document.getElementById('settings-btn');
   if (!page) return;
   settingsOpen = true;
+  templateDraftValue = null;
   if (btn) btn.setAttribute('aria-pressed', 'true');
   const home = document.getElementById('home');
   const sessionPage = document.getElementById('session-page');
@@ -74,7 +76,7 @@ export async function loadSettingsPage(): Promise<void> {
 async function savePatch(patch: Partial<LoomSettings>, successMessage: string): Promise<boolean> {
   if (savingSettings) {
     showToast('正在保存上一项设置，请稍候');
-    if (settingsOpen) renderSettingsPage();
+    if (settingsOpen) renderSettingsPage(true);
     return false;
   }
   savingSettings = true;
@@ -85,23 +87,27 @@ async function savePatch(patch: Partial<LoomSettings>, successMessage: string): 
       body: JSON.stringify(patch),
     });
     currentData = { ...(currentData ?? { settings: result.settings }), settings: result.settings };
+    if (patch.edit?.toolPlaceholderTemplate !== undefined) templateDraftValue = null;
     settingsEnv.onSettingsChanged(result.settings);
-    if (settingsOpen) renderSettingsPage();
+    if (settingsOpen) renderSettingsPage(patch.edit?.toolPlaceholderTemplate === undefined);
     showToast(successMessage);
     return true;
   } catch (error) {
     showToast(`保存失败：${error instanceof Error ? error.message : String(error)}`);
-    // Re-rendering from currentData reverts every control that optimistically changed.
-    if (settingsOpen) renderSettingsPage();
+    // Re-rendering from currentData reverts toggle/select controls while keeping unsaved template text.
+    if (settingsOpen) renderSettingsPage(true);
     return false;
   } finally {
     savingSettings = false;
   }
 }
 
-function renderSettingsPage(): void {
+function renderSettingsPage(preserveTemplateDraft = false): void {
   const page = document.getElementById('settings-page');
   if (!page || !currentData) return;
+  const preservedTemplateValue = preserveTemplateDraft
+    ? (templateDraftValue ?? undefined)
+    : undefined;
   const { settings, info } = currentData;
 
   const container = node('div', undefined, 'settings-shell');
@@ -182,7 +188,7 @@ function renderSettingsPage(): void {
   tplInput.name = 'toolPlaceholderTemplate';
   tplInput.type = 'text';
   tplInput.maxLength = 500;
-  tplInput.value = settings.edit.toolPlaceholderTemplate;
+  tplInput.value = preservedTemplateValue ?? settings.edit.toolPlaceholderTemplate;
   tplInput.setAttribute('aria-label', '工具输出清空占位模板');
   const tplPreview = node(
     'div',
@@ -190,12 +196,14 @@ function renderSettingsPage(): void {
     'settings-preview mono',
   );
   tplInput.addEventListener('input', () => {
+    templateDraftValue = tplInput.value;
     tplPreview.textContent = `预览：${tplInput.value.replaceAll('{name}', 'bash').replaceAll('{tokens}', '14,200')}`;
   });
   const tplBtns = node('div', undefined, 'settings-btn-group');
   const saveTplBtn = node('button', '保存模板', 'btn-primary') as HTMLButtonElement;
   saveTplBtn.type = 'button';
   saveTplBtn.addEventListener('click', () => {
+    templateDraftValue = tplInput.value;
     const val = tplInput.value.trim();
     if (!val) {
       showToast('占位模板不能为空');
@@ -206,6 +214,7 @@ function renderSettingsPage(): void {
   const resetTplBtn = node('button', '恢复默认') as HTMLButtonElement;
   resetTplBtn.type = 'button';
   resetTplBtn.addEventListener('click', () => {
+    templateDraftValue = DEFAULT_PLACEHOLDER;
     tplInput.value = DEFAULT_PLACEHOLDER;
     tplPreview.textContent = `预览：${DEFAULT_PLACEHOLDER.replaceAll('{name}', 'bash').replaceAll('{tokens}', '14,200')}`;
     void savePatch(

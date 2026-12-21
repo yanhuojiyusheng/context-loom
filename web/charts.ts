@@ -1787,7 +1787,10 @@ export function renderMetricChart(
         if (event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
         if (event.ctrlKey || event.metaKey) chartEnv.onJumpToChartPoint(item);
-        else chartEnv.onSelectRequest(item.id);
+        else {
+          chartEnv.onSelectRequest(item.id, false);
+          refreshChartDots();
+        }
       });
     } else {
       dot.addEventListener('keydown', (event) => {

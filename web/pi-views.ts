@@ -22,8 +22,10 @@ import {
 } from './dom.js';
 import {
   buildPiCurrentEditPanel,
+  clearEditSelection,
   createContextEditRenderHooks,
   getSessionEditData,
+  hasActiveInlineEditor,
   isInlineEditing,
   loadSessionEditState,
 } from './editor.js';
@@ -250,10 +252,15 @@ export function showPiCurrent(result: PiCurrentView): void {
   else drawPiCurrent(result);
 }
 
-export function redrawPiCurrentForEdit(): void {
-  if (piEnv.getMode() !== 'pi-current' || isInlineEditing()) return;
+export function redrawPiCurrentForEdit(options?: { force?: boolean; synced?: boolean }): void {
+  if (piEnv.getMode() !== 'pi-current') return;
+  if (!options?.force && hasActiveInlineEditor()) return;
   const view = piState.currentView;
   if (!view) return;
+  if (options?.synced && piState.pendingEditReload === piEnv.getSessionId()) {
+    piState.pendingEditReload = undefined;
+  }
+  piState.currentKey = JSON.stringify([view.state, view.snapshotId, view.instances, view.error]);
   preserveContentViews(() => drawPiCurrent(view));
 }
 
@@ -277,10 +284,11 @@ export function drawPiCurrent(result: PiCurrentView): void {
   const refreshBtn = node('button', '刷新当前上下文');
   refreshBtn.type = 'button';
   refreshBtn.addEventListener('click', () => {
-    if (isInlineEditing()) {
+    if (hasActiveInlineEditor()) {
       showToast('有未保存的行内编辑，请先保存或取消');
       return;
     }
+    clearEditSelection();
     cancelPiCurrent();
     piState.currentKey = '';
     void renderPiCurrent(true);

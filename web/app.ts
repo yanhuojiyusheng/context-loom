@@ -1288,8 +1288,8 @@ settingsEnv.onSettingsChanged = () => {
     void loadSessionEditState(sessionId, { silent: true });
   }
 };
-editorEnv.onRedraw = () => {
-  redrawPiCurrentForEdit();
+editorEnv.onRedraw = (options) => {
+  redrawPiCurrentForEdit(options);
 };
 editorEnv.onExitToConversation = () => {
   el('conversation').click();

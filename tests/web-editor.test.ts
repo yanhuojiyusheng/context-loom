@@ -564,3 +564,71 @@ test('保存中的重复编辑操作：给出提示而不是静默丢弃', async
   assert.equal(await first, true);
   assert.equal(putCount, 1);
 });
+
+test('设置保存失败：保留模板输入框中未保存的文本', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') return Promise.reject(new Error('disk full'));
+    return Promise.resolve(ok(settingsResponse()));
+  });
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  const templateInput = page.findById('setting-placeholder-template');
+  const saveTemplate = page.findByText('保存模板');
+  assert.ok(templateInput && saveTemplate);
+  templateInput.value = '自定义占位 {name}';
+  saveTemplate.click();
+  await settle();
+  await settle();
+  assert.match(elements.get('toast-region')?.text() ?? '', /保存失败.*disk full/);
+  assert.equal(page.findById('setting-placeholder-template')?.value, '自定义占位 {name}');
+});
+
+test('勾选消息后点击仅看保留内容与打开行内编辑时点击应用均能触发重绘', async () => {
+  const { editor, setFetch } = await loadEditor();
+  let redraws = 0;
+  const forceFlags: boolean[] = [];
+  editor.editorEnv.onRedraw = (options) => {
+    redraws += 1;
+    forceFlags.push(options?.force === true);
+  };
+  const dirty = editResponse('session-r', [previewItem(0, 'user', 'hello')]);
+  dirty.state.draft.ops = [
+    { id: 'op-1', op: 'delete', anchor: previewItem(0, 'user', 'hello').anchor },
+  ];
+  setFetch((_input, init) => {
+    if (init?.method === 'POST') {
+      return Promise.resolve(ok(editResponse('session-r', [previewItem(0, 'user', 'hello')])));
+    }
+    return Promise.resolve(ok(dirty));
+  });
+  await editor.loadSessionEditState('session-r', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks([{ role: 'user', content: 'hello' }]);
+  assert.ok(hooks);
+
+  const panel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(panel);
+  const unit = editor.getSelectableUnitsForIndexes([0])[0];
+  assert.ok(unit);
+  hooks.toggleUnits([unit], true);
+  assert.equal(editor.isInlineEditing(), true);
+  assert.equal(editor.hasActiveInlineEditor(), false);
+
+  const filterBtn = panel.findByText('仅看保留内容');
+  assert.ok(filterBtn);
+  filterBtn.click();
+  assert.equal(redraws, 1);
+  assert.equal(forceFlags[0], true);
+
+  hooks.setInlineEditing(true);
+  assert.equal(editor.hasActiveInlineEditor(), true);
+  const applyBtn = panel.findByText('应用到下一次请求');
+  assert.ok(applyBtn);
+  applyBtn.click();
+  await settle();
+  await settle();
+  assert.equal(editor.hasActiveInlineEditor(), false);
+  assert.equal(redraws, 2);
+  assert.equal(forceFlags[1], true);
+});

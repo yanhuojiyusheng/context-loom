@@ -41,7 +41,7 @@ let clearSelectionBtnEl: HTMLButtonElement | null = null;
 
 export const editorEnv = {
   onBadgeUpdate: (_info: { enabled: boolean; activeOps: number; draftDirty: boolean }): void => {},
-  onRedraw: (): void => {},
+  onRedraw: (_options?: { force?: boolean; synced?: boolean }): void => {},
   onExitToConversation: (): void => {},
 };
 
@@ -85,6 +85,11 @@ function notifyBadge(data: SessionContextEditResponse | null): void {
 /** Pause 2s Pi Current polling redraws while the user has active selections or an open inline editor. */
 export function isInlineEditing(): boolean {
   return selectedUnits.size > 0 || activeInlineEditors > 0;
+}
+
+/** True only while an inline text editor with unsaved changes is currently open. */
+export function hasActiveInlineEditor(): boolean {
+  return activeInlineEditors > 0;
 }
 
 export function clearEditSelection(): void {
@@ -149,22 +154,25 @@ async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promi
     notifyBusyMutation();
     return false;
   }
-  if (!currentSessionId) return false;
+  const sessionId = currentSessionId;
+  if (!sessionId) return false;
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
-      `/api/sessions/${encodeURIComponent(currentSessionId)}/context-edit`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/context-edit`,
       {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ plan: nextPlan }),
       },
     );
+    if (currentSessionId !== sessionId) return false;
+    loadSeq++;
     editorData = data;
     selectedUnits.clear();
     activeInlineEditors = 0;
     notifyBadge(data);
-    editorEnv.onRedraw();
+    editorEnv.onRedraw({ force: true, synced: true });
     if (toastText) showToast(toastText);
     return true;
   } catch (error) {
@@ -184,21 +192,25 @@ async function runEditAction(
     notifyBusyMutation();
     return;
   }
-  if (!currentSessionId) return;
+  const sessionId = currentSessionId;
+  if (!sessionId) return;
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
-      `/api/sessions/${encodeURIComponent(currentSessionId)}/context-edit/${action}`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/context-edit/${action}`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body ?? {}),
       },
     );
+    if (currentSessionId !== sessionId) return;
+    loadSeq++;
     editorData = data;
     selectedUnits.clear();
+    activeInlineEditors = 0;
     notifyBadge(data);
-    editorEnv.onRedraw();
+    editorEnv.onRedraw({ force: true, synced: true });
     if (toastText) showToast(toastText);
   } catch (error) {
     showToast(`操作失败：${error instanceof Error ? error.message : String(error)}`);
@@ -1240,7 +1252,7 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   filterBtn.type = 'button';
   filterBtn.addEventListener('click', () => {
     previewOnly = !previewOnly;
-    editorEnv.onRedraw();
+    editorEnv.onRedraw({ force: true });
   });
 
   selectActions.append(deleteSelectedBtnEl, clearSelectionBtnEl, filterBtn);
