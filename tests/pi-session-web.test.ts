@@ -8805,6 +8805,101 @@ test('edit mode supports double-click inline editing across user, tool, system s
   );
 });
 
+test('deleting only a tool call does not mark the untouched assistant text as edited', async () => {
+  const snapshotMessages = [
+    { role: 'system', content: 'system rules' },
+    { role: 'user', content: 'user question' },
+    {
+      role: 'assistant',
+      content: 'assistant text kept',
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+    },
+  ];
+  const canonicalMessages: Record<string, unknown>[] = snapshotMessages;
+  const settings = defaultLoomSettings();
+  const presets = builtinContextPresets();
+  let draftPlan: ContextEditPlan = { ops: [], presetIds: [] };
+  let draftRev = 0;
+  const buildEditResp = () => ({
+    state: {
+      sessionId: 'session',
+      enabled: false,
+      draft: draftPlan,
+      active: { ops: [], presetIds: [] },
+      draftRevision: draftRev,
+      activeRevision: 0,
+      updatedAt: draftRev > 0 ? '2026-01-01T00:00:00Z' : null,
+      appliedAt: null,
+    },
+    settings,
+    presets,
+    preview: previewContextEdit(canonicalMessages, draftPlan, {
+      settings,
+      presets,
+      baselineSource: 'pi-current',
+    }),
+  });
+  const current = {
+    ...nativeCurrent,
+    snapshot: {
+      ...nativeCurrent.snapshot,
+      contextFormat: 'request',
+      systemPrompt: 'system rules',
+      messages: snapshotMessages,
+    },
+  };
+  const view = await page(
+    '?session=session',
+    [request],
+    undefined,
+    [],
+    {
+      '/api/sessions/session/context-edit': (_signal: unknown, method: string, body?: string) => {
+        if (method === 'PUT' && body) {
+          const parsed = JSON.parse(body) as { plan: ContextEditPlan };
+          draftPlan = parsed.plan;
+          draftRev++;
+        }
+        return buildEditResp();
+      },
+    },
+    undefined,
+    undefined,
+    current,
+  );
+  view.el('pi-current').listeners.click?.();
+  await tick();
+  await tick();
+
+  const callBlock = messageBlock(view.el('content'), 2, 'call');
+  const cb = descendants([callBlock]).find((el) =>
+    el.className.split(' ').includes('edit-select-checkbox'),
+  );
+  assert(cb?.listeners.change);
+  cb.checked = true;
+  cb.listeners.change({
+    clientX: 0,
+    button: 0,
+    preventDefault() {},
+    stopPropagation() {},
+  } as TestMouseEvent & { stopPropagation(): void });
+  const delBtn = descendants([view.el('content')]).find((el) =>
+    el.className.split(' ').includes('editor-delete-selected'),
+  );
+  assert(delBtn?.listeners.click);
+  delBtn.listeners.click();
+  await tick();
+  await tick();
+
+  const updatedCall = messageBlock(view.el('content'), 2, 'call');
+  assert.ok(updatedCall.className.split(' ').includes('block-edit-deleted'));
+  assert.match(updatedCall.text(), /已删除/);
+  const updatedText = messageBlock(view.el('content'), 2, 'text');
+  assert.match(updatedText.text(), /assistant text kept/);
+  assert.ok(!updatedText.className.split(' ').includes('block-edit-modified'));
+  assert.doesNotMatch(updatedText.text(), /已编辑/);
+});
+
 test('edit mode shows live cache loss and break-even turns on selection, typing, and saved edits', async () => {
   const mk = (len: number, ch: string) => ch.repeat(len);
   const systemPrompt = mk(4000, 's');

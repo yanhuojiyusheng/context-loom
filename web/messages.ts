@@ -1372,6 +1372,7 @@ function applyMessageEditUI(
     if (
       preview.status === 'modified' &&
       !preview.textCleared &&
+      preview.effectiveText !== preview.originalText &&
       (bKind === 'text' || bKind === 'result')
     ) {
       addClass(child, 'block-edit-modified');
