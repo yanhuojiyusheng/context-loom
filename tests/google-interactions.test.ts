@@ -345,9 +345,16 @@ test('Google Interactions incomplete status is not marked complete', () => {
 test('Google Interactions keeps argument deltas without step.start and accepts call_id', () => {
   const orphan = decodeResponse(
     sse([
-      { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '{"a":' } },
+      {
+        event_type: 'step.delta',
+        index: 0,
+        delta: { type: 'arguments_delta', arguments: '{"a":' },
+      },
       { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '1}' } },
-      { event_type: 'interaction.completed', interaction: { id: 'inter-orphan', status: 'completed' } },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-orphan', status: 'completed' },
+      },
     ]),
     true,
   );
@@ -366,7 +373,10 @@ test('Google Interactions keeps argument deltas without step.start and accepts c
         step: { type: 'function_call', call_id: 'call_9', name: 'read' },
       },
       { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '{}' } },
-      { event_type: 'interaction.completed', interaction: { id: 'inter-call', status: 'completed' } },
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-call', status: 'completed' },
+      },
     ]),
     true,
   );

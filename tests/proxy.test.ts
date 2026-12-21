@@ -14,8 +14,8 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { decodeResponse, restoreReasoning } from '../src/protocol.ts';
-import { createProxyHandler, type ProxyHandlerDeps } from '../src/server-proxy.ts';
 import { createLoomServer } from '../src/server.ts';
+import { createProxyHandler, type ProxyHandlerDeps } from '../src/server-proxy.ts';
 import { defaultWriteQueueLimits } from '../src/write-queue.ts';
 
 async function listen(server: Server) {
@@ -1603,7 +1603,9 @@ test('failed response persistence is shown as missing rather than in progress', 
 });
 
 test('proxy loop detection parses ports from IPv6 Host headers', async () => {
-  const handler = createProxyHandler({ readRequestBody: async () => null } as unknown as ProxyHandlerDeps);
+  const handler = createProxyHandler({
+    readRequestBody: async () => null,
+  } as unknown as ProxyHandlerDeps);
   try {
     let status = 0;
     let body = '';

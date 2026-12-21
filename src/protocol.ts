@@ -109,7 +109,13 @@ export function decodeResponse(raw: string, streaming: boolean) {
       const delta = object(choice.delta);
       const message = choices.get(index) ?? { role: 'assistant' };
       choices.set(index, message);
-      for (const key of ['reasoning', 'reasoning_content', 'reasoning_text', 'content', 'refusal']) {
+      for (const key of [
+        'reasoning',
+        'reasoning_content',
+        'reasoning_text',
+        'content',
+        'refusal',
+      ]) {
         if (typeof delta[key] !== 'string') continue;
         // Some upstreams open with an empty `content` placeholder; it carries no output.
         if (!delta[key] && !Object.hasOwn(message, key)) continue;

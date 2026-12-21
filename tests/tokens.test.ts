@@ -147,10 +147,7 @@ test('native protocol requests normalize before token estimation', () => {
   const user = 'hello';
   const expected = countTokens(system) + countTokens(user);
   const estimates = [
-    requestTokens(
-      { model: 'claude', system, messages: [{ role: 'user', content: user }] },
-      null,
-    ),
+    requestTokens({ model: 'claude', system, messages: [{ role: 'user', content: user }] }, null),
     requestTokens(
       {
         model: 'gpt',

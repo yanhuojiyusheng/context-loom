@@ -282,7 +282,8 @@ export class GoogleInteractionsResponse {
       } else if (deltaType === 'arguments_delta') {
         const args = typeof delta.arguments === 'string' ? delta.arguments : '';
         if (existing?.kind === 'tool_call') existing.arguments += args;
-        else if (!existing) this.steps.set(index, { kind: 'tool_call', id: '', name: '', arguments: args });
+        else if (!existing)
+          this.steps.set(index, { kind: 'tool_call', id: '', name: '', arguments: args });
       }
       return true;
     }
