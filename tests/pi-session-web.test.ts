@@ -7740,7 +7740,7 @@ test('workspace path switcher filters home sessions and scopes select-all deleti
   select.listeners.change?.();
   await tick();
   await tick();
-  assert.equal(app.el('session-count').textContent, '2 个会话');
+  assert.equal(app.el('session-count').textContent, '找到 2 个匹配会话');
   assert.match(app.el('sessions').text(), /Alpha 会话/);
   const titleCell = app.el('sessions').children[0]?.children[1];
   assert.equal(titleCell?.children[1]?.className, 'session-workspace-badge');
@@ -7784,6 +7784,7 @@ test('workspace path switcher filters home sessions and scopes select-all deleti
     cwd: '/work/alpha',
   });
   assert.match(app.el('sessions').text(), /该路径下暂无会话/);
+  assert.equal(app.el('session-count').textContent, '找到 0 个匹配会话');
 
   // Switch back to all workspaces -> omits cwd query param.
   select.value = '';

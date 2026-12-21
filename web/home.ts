@@ -1212,13 +1212,15 @@ function renderHomeSummary(): void {
   renderWorkspaceOptions();
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? '（更新中）' : '';
-  const hasSearchOrModelFilter = Boolean(sessionQuery || sessionModelFilter);
+  const hasActiveFilter = Boolean(
+    sessionQuery || sessionModelFilter || sessionProviderFilter || sessionWorkspace,
+  );
   el('session-count').textContent =
     homeView === 'trash'
-      ? hasSearchOrModelFilter
+      ? hasActiveFilter
         ? `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
         : `回收站 ${homeSessionTotal} 个会话${staleSuffix}`
-      : hasSearchOrModelFilter
+      : hasActiveFilter
         ? `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
         : `${homeSessionTotal} 个会话${staleSuffix}`;
   const list = el('sessions');
@@ -1405,29 +1407,44 @@ function renderHomeSummary(): void {
     const modelLabelText = sessionModelFilter
       ? formatSessionModelLabel(sessionModelFilter, sessionProviderFilter)
       : '';
+    const workspaceLabelText = sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
+    const modelWorkspaceScope =
+      modelLabelText && workspaceLabelText
+        ? `位于路径「${workspaceLabelText}」且使用过模型「${modelLabelText}」`
+        : '';
+    const pendingSuffix = '（会话列表仍在更新，稍后会自动刷新）';
+    const activeEmptyText = sessionQuery
+      ? homeState.rowsPending
+        ? `未找到匹配会话${pendingSuffix}。`
+        : '未找到匹配该标题的会话。'
+      : modelWorkspaceScope
+        ? homeState.rowsPending
+          ? `未找到${modelWorkspaceScope}的会话${pendingSuffix}。`
+          : `未找到${modelWorkspaceScope}的会话。`
+        : modelLabelText
+          ? homeState.rowsPending
+            ? `未找到使用过模型「${modelLabelText}」的会话${pendingSuffix}。`
+            : `未找到使用过模型「${modelLabelText}」的会话。`
+          : workspaceLabelText
+            ? homeState.rowsPending
+              ? `该路径下暂无会话${pendingSuffix}。`
+              : '该路径下暂无会话。'
+            : homeState.rowsPending
+              ? '正在准备会话列表，稍后会自动更新。'
+              : '暂无会话。';
     const cell = node(
       'td',
       homeView === 'trash'
         ? sessionQuery
           ? '回收站中未找到匹配该标题的会话。'
-          : modelLabelText
-            ? `回收站中未找到使用过模型「${modelLabelText}」的会话。`
-            : sessionWorkspace
-              ? '回收站该路径下暂无会话。'
-              : '回收站为空。'
-        : sessionQuery
-          ? homeState.rowsPending
-            ? '未找到匹配会话（会话列表仍在更新，稍后会自动刷新）。'
-            : '未找到匹配该标题的会话。'
-          : modelLabelText
-            ? homeState.rowsPending
-              ? `未找到使用过模型「${modelLabelText}」的会话（会话列表仍在更新，稍后会自动刷新）。`
-              : `未找到使用过模型「${modelLabelText}」的会话。`
-            : homeState.rowsPending
-              ? '正在准备会话列表，稍后会自动更新。'
-              : sessionWorkspace
-                ? '该路径下暂无会话。'
-                : '暂无会话。',
+          : modelWorkspaceScope
+            ? `回收站中未找到${modelWorkspaceScope}的会话。`
+            : modelLabelText
+              ? `回收站中未找到使用过模型「${modelLabelText}」的会话。`
+              : workspaceLabelText
+                ? '回收站该路径下暂无会话。'
+                : '回收站为空。'
+        : activeEmptyText,
       'empty',
     );
     cell.setAttribute('colspan', '7');
