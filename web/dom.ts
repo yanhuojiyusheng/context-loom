@@ -186,6 +186,7 @@ interface ConfirmModalElements {
   details: HTMLElement;
   cancel: HTMLButtonElement;
   ok: HTMLButtonElement;
+  optionInputs: HTMLInputElement[];
 }
 
 let confirmEls: ConfirmModalElements | null = null;
@@ -222,6 +223,8 @@ function renderActiveConfirmStep(preserveOptions = false): void {
   confirmEls.message.textContent = step.message;
   if (!preserveOptions) {
     const options = step.options ?? [];
+    const optionInputs: HTMLInputElement[] = [];
+    confirmEls.optionInputs = optionInputs;
     if (options.length) {
       confirmEls.options.hidden = false;
       const children: HTMLElement[] = [];
@@ -236,6 +239,7 @@ function renderActiveConfirmStep(preserveOptions = false): void {
         checkbox.checked = option.checked;
         checkbox.value = option.id;
         checkbox.dataset.optionId = option.id;
+        optionInputs.push(checkbox);
         checkbox.addEventListener('change', () => {
           step.onOptionToggle?.(option.id, checkbox.checked);
           renderActiveConfirmStep(true);
@@ -286,6 +290,7 @@ function closeConfirmDialog(accepted: boolean): void {
   confirmEls.modal.hidden = true;
   confirmEls.options.hidden = true;
   confirmEls.options.replaceChildren();
+  confirmEls.optionInputs = [];
   confirmEls.ok.disabled = false;
   if (typeof document.removeEventListener === 'function') {
     document.removeEventListener('keydown', onConfirmModalKeydown);
@@ -296,11 +301,44 @@ function closeConfirmDialog(accepted: boolean): void {
   current.resolve(accepted);
 }
 
+function confirmFocusables(): HTMLElement[] {
+  if (!confirmEls || confirmEls.modal.hidden) return [];
+  const { cancel, ok, options, optionInputs } = confirmEls;
+  const controls: HTMLElement[] = [];
+  if (!options.hidden) {
+    for (const input of optionInputs) {
+      if (!input.disabled) controls.push(input);
+    }
+  }
+  if (!cancel.disabled) controls.push(cancel);
+  if (!ok.disabled) controls.push(ok);
+  return controls;
+}
+
 function onConfirmModalKeydown(event: KeyboardEvent): void {
   if (!activeConfirmDialog) return;
   if (event.key === 'Escape') {
     event.preventDefault();
     closeConfirmDialog(false);
+    return;
+  }
+  if (event.key === 'Tab') {
+    const controls = confirmFocusables();
+    if (!controls.length) return;
+    event.preventDefault();
+    const activeElement =
+      typeof document !== 'undefined' && 'activeElement' in document
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const current = activeElement ? controls.indexOf(activeElement) : -1;
+    const next = event.shiftKey
+      ? current <= 0
+        ? controls.length - 1
+        : current - 1
+      : current < 0 || current === controls.length - 1
+        ? 0
+        : current + 1;
+    controls[next]?.focus();
   }
 }
 
@@ -315,6 +353,7 @@ export function initConfirmModal(): void {
     details: el('confirm-modal-details'),
     cancel: el('confirm-modal-cancel') as HTMLButtonElement,
     ok: el('confirm-modal-ok') as HTMLButtonElement,
+    optionInputs: [],
   };
   elements.modal.hidden = true;
   elements.options.hidden = true;
@@ -336,6 +375,9 @@ export function initConfirmModal(): void {
   confirmEls = elements;
 }
 
+/**
+ * 打开确认弹窗；已有弹窗尚未关闭时，并发调用立即解析为 false，不改变当前弹窗。
+ */
 export function confirmDialog(
   input: ConfirmDialogStepInput | ConfirmDialogStepInput[],
 ): Promise<boolean> {

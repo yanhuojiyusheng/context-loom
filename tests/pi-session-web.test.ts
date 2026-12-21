@@ -42,6 +42,7 @@ class Element {
   style: Record<string, string> = {};
   scrolled = false;
   focused = false;
+  static focusHook: ((element: Element) => void) | null = null;
   classList = {
     toggle: () => {},
     add: (name: string) => {
@@ -62,6 +63,7 @@ class Element {
   }
   focus() {
     this.focused = true;
+    Element.focusHook?.(this);
   }
   private toNode(item: Element | string): Element {
     if (typeof item !== 'string') return item;
@@ -267,9 +269,16 @@ async function page(
   const windowListeners = new Map<string, () => void>();
   const scroll = { x: 0, y: 0 };
   const documentListeners = new Map<string, (event: TestMouseEvent) => void>();
+  let focusedElement: Element | null = null;
+  Element.focusHook = (element) => {
+    focusedElement = element;
+  };
   const calls: { path: string; method: string; body?: string }[] = [];
   const document = {
     title: '',
+    get activeElement() {
+      return focusedElement;
+    },
     addEventListener: (name: string, listener: (event: TestMouseEvent) => void) =>
       documentListeners.set(name, listener),
     removeEventListener: (name: string, listener: (event: TestMouseEvent) => void) => {
@@ -551,7 +560,7 @@ async function page(
     },
   };
   const application = runInNewContext(
-    `${source}\n({ refresh, getPiDetail, api,
+    `${source}\n({ refresh, getPiDetail, api, confirmDialog,
       historySize: () => piDetailCache.size, historyRequests: () => pendingPiDetails.size +
         (typeof piDetailRequestSeq === 'undefined' ? 0 : piDetailRequestSeq.size) })`,
     sandbox,
@@ -559,6 +568,7 @@ async function page(
     refresh(): Promise<void>;
     getPiDetail(path: string, revision: string): Promise<unknown>;
     api<T>(path: string, options?: RequestInit): Promise<T>;
+    confirmDialog(input: unknown): Promise<boolean>;
     historySize(): number;
     historyRequests(): number;
   };
@@ -574,6 +584,7 @@ async function page(
     pageShow: () => windowListeners.get('pageshow')?.(),
     dispatchDocument: (name: string, event: TestMouseEvent) => documentListeners.get(name)?.(event),
     documentListening: (name: string) => documentListeners.has(name),
+    activeElement: () => focusedElement,
     navigations,
     setRecords: (next: unknown[]) => {
       records = next;
@@ -9057,4 +9068,57 @@ test('clicking a model legend item keeps focus on that item', async () => {
     [second.dataset.chartModel],
     'focus stays on the toggled model when other legends return',
   );
+});
+
+test('confirm modal traps Tab and rejects concurrent dialogs', async () => {
+  const app = await page('', [], undefined, [], {});
+  const opened = app.confirmDialog({
+    title: '选择来源',
+    message: '确认选择？',
+    options: [
+      { id: 'a', label: '来源 A', checked: true },
+      { id: 'b', label: '来源 B', checked: false },
+    ],
+  });
+  assert.equal(app.el('confirm-modal').hidden, false);
+  const inputs = descendants([app.el('confirm-modal-options')]).filter(
+    (node) => node.tagName === 'input',
+  );
+  assert.equal(inputs.length, 2);
+  const cancel = app.el('confirm-modal-cancel');
+  const ok = app.el('confirm-modal-ok');
+  assert.equal(app.activeElement(), ok);
+  const pressTab = (shiftKey = false) => {
+    let prevented = false;
+    app.dispatchDocument('keydown', {
+      key: 'Tab',
+      shiftKey,
+      preventDefault: () => {
+        prevented = true;
+      },
+    } as unknown as TestMouseEvent);
+    assert.equal(prevented, true, 'modal handles Tab itself');
+  };
+  pressTab();
+  assert.equal(app.activeElement(), inputs[0]);
+  pressTab();
+  assert.equal(app.activeElement(), inputs[1]);
+  pressTab();
+  assert.equal(app.activeElement(), cancel);
+  pressTab();
+  assert.equal(app.activeElement(), ok);
+  pressTab(true);
+  assert.equal(app.activeElement(), cancel);
+  pressTab(true);
+  assert.equal(app.activeElement(), inputs[1]);
+
+  const concurrent = app.confirmDialog({ title: '另一个弹窗', message: '不应显示' });
+  assert.equal(await concurrent, false);
+  assert.equal(app.el('confirm-modal-title').textContent, '选择来源');
+  assert.equal(app.el('confirm-modal').hidden, false);
+
+  ok.listeners.click?.();
+  assert.equal(await opened, true);
+  assert.equal(app.el('confirm-modal').hidden, true);
+  assert.equal(app.documentListening('keydown'), false);
 });
