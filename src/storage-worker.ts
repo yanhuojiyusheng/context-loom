@@ -8,14 +8,14 @@ if (!parentPort) throw new Error('Storage worker requires a parent');
 const port = parentPort;
 const options =
   typeof workerData === 'string'
-    ? { path: workerData, readOnly: false, home: false }
-    : (workerData as { path: string; readOnly: boolean; home?: boolean });
+    ? { path: workerData, readOnly: false, home: false, restarted: false }
+    : (workerData as { path: string; readOnly: boolean; home?: boolean; restarted?: boolean });
 let storage: Storage;
 try {
   if (!options.readOnly) mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
   storage = new Storage(options.path, { readOnly: options.readOnly, home: options.home === true });
   if (!options.readOnly && !options.home) {
-    storage.recover();
+    if (!options.restarted) storage.recover();
     storage.homeSummaryPage(0, 1);
   }
   port.postMessage({

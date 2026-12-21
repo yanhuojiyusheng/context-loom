@@ -302,14 +302,16 @@ export function listPiSources(
         SELECT s.id, s.active_generation FROM pi_sources s
         ${ids === null ? '' : 'WHERE s.id IN (SELECT value FROM json_each(?))'}
       ),
-      branch(source_id, generation, id, parent_id, type, role, first_text, offset) AS (
-        SELECT a.source_id, a.generation, e.id, e.parent_id, e.type, e.role, e.first_text, e.offset
+      anchors(source_id, generation, offset) AS (
+        SELECT x.source_id, x.generation, MAX(x.offset)
         FROM active a
-        JOIN (
-          SELECT source_id, generation, MAX(offset) AS offset
-          FROM pi_entries GROUP BY source_id, generation
-        ) m ON m.source_id = a.source_id AND m.generation = a.generation
-        JOIN pi_entries e ON e.source_id = a.source_id AND e.generation = a.generation
+        JOIN pi_entries x ON x.source_id = a.source_id AND x.generation = a.generation
+        GROUP BY x.source_id, x.generation
+      ),
+      branch(source_id, generation, id, parent_id, type, role, first_text, offset) AS (
+        SELECT m.source_id, m.generation, e.id, e.parent_id, e.type, e.role, e.first_text, e.offset
+        FROM anchors m
+        JOIN pi_entries e ON e.source_id = m.source_id AND e.generation = m.generation
           AND e.offset = m.offset
         UNION
         SELECT b.source_id, b.generation, p.id, p.parent_id, p.type, p.role, p.first_text, p.offset

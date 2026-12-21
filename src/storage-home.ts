@@ -987,10 +987,13 @@ export function homeSessionPage(
   const cte = `WITH source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
-      SELECT s.id, s.session_id, c.n, s.active_generation AS generation,
-        (SELECT g.offset FROM pi_generations g
-          WHERE g.source_id = s.id AND g.generation = s.active_generation) AS offset
-      FROM pi_sources s JOIN source_counts c ON c.session_id=s.session_id WHERE s.status <> 'cleaned'
+      SELECT s.id, s.session_id, s.path, c.n, s.active_generation AS generation,
+        g.offset AS offset,
+        json_extract(g.checkpoint, '$.header.parentSession') AS parentPath
+      FROM pi_sources s JOIN source_counts c ON c.session_id=s.session_id
+      LEFT JOIN pi_generations g
+        ON g.source_id = s.id AND g.generation = s.active_generation
+      WHERE s.status <> 'cleaned'
     ), captured AS (
       SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
       FROM records WHERE session_id IS NOT NULL GROUP BY session_id
@@ -1000,12 +1003,20 @@ export function homeSessionPage(
       SELECT n.session_id AS sessionId, s.id AS sourceId, 0 AS conflict,
         COALESCE(c.updated, '') AS updated,
         COALESCE(s.generation, '') AS generation, COALESCE(s.offset, '') AS offset,
-        COALESCE(c.requests, 0) AS requests
+        COALESCE(c.requests, 0) AS requests,
+        CASE WHEN s.id IS NOT NULL AND (
+          s.parentPath IS NOT NULL
+          OR EXISTS (SELECT 1 FROM source_rows cs WHERE cs.parentPath = s.path)
+        ) THEN 1 ELSE 0 END AS cloneParticipant
       FROM normal_ids n LEFT JOIN source_rows s ON s.session_id=n.session_id AND s.n=1
       LEFT JOIN captured c ON c.session_id=n.session_id
       WHERE NOT (s.id IS NOT NULL AND EXISTS (SELECT 1 FROM pi_hidden h WHERE h.session_id=n.session_id))
       UNION ALL
-      SELECT s.session_id, s.id, 1, '', s.generation, s.offset, 0 FROM source_rows s WHERE s.n>1
+      SELECT s.session_id, s.id, 1, '', s.generation, s.offset, 0,
+        CASE WHEN s.parentPath IS NOT NULL
+          OR EXISTS (SELECT 1 FROM source_rows cs WHERE cs.parentPath = s.path)
+        THEN 1 ELSE 0 END
+      FROM source_rows s WHERE s.n>1
     )`;
   const sourceUpdated = `(SELECT MAX(e.timestamp) FROM pi_entries e
       WHERE e.source_id = rows.sourceId
@@ -1026,13 +1037,14 @@ export function homeSessionPage(
         AND e.type = 'message' AND e.role = 'assistant'
         AND (NULLIF(e.response_model, '') IS NOT NULL OR NULLIF(e.model, '') IS NOT NULL)
       ORDER BY e.offset DESC LIMIT 1)`;
+  const costRevisionExpr = `rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
+          CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END`;
   const sortKeys: Record<HomeSessionSort, string> = {
     updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
     requests: `MAX(COALESCE(c.requests, 0), COALESCE(${sourceReplies}, 0))`,
     tokens: `CASE WHEN COALESCE(c.tokenCount, 0) > 0 THEN c.tokens ELSE NULLIF(${sourceTokens}, 0) END`,
     // 缓存总额只在算它的输入没变时可信：source 看 generation/offset，session 再看条数与最后时间。
-    cost: `CASE WHEN t.revision = rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
-          CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END
+    cost: `CASE WHEN t.revision = ${costRevisionExpr}
         AND COALESCE(json_extract(t.summary, '$.covered'), 0) > 0
         THEN json_extract(t.summary, '$.amount') ELSE NULL END`,
     model: `COALESCE(c.model, ${sourceModel})`,
@@ -1041,7 +1053,8 @@ export function homeSessionPage(
   const pageQuery = (tail: string) =>
     ctx.db.prepare(
       `${cte} SELECT * FROM (
-          SELECT rows.sessionId, rows.sourceId, rows.conflict,
+          SELECT rows.sessionId, rows.sourceId, rows.conflict, rows.requests AS capturedRequests,
+            rows.cloneParticipant AS cloneParticipant,
             c.updated AS capturedUpdated, ${sortKeys[sort]} AS sortKey,
             t.scope AS costScope,
             COUNT(*) OVER () AS total
@@ -1057,6 +1070,8 @@ export function homeSessionPage(
     sessionId: string;
     sourceId: string | null;
     conflict: number;
+    capturedRequests: number;
+    cloneParticipant: number;
     capturedUpdated: string | null;
     sortKey: number | string | null;
     costScope: string | null;
@@ -1068,14 +1083,16 @@ export function homeSessionPage(
     const rows = pageQuery('').all() as unknown as PageRow[];
     const fallback = new Map<string, number | null>();
     for (const row of rows) {
-      if (row.sortKey !== null || row.costScope !== null) continue;
+      if (row.sortKey !== null || (row.costScope !== null && Number(row.cloneParticipant) !== 1))
+        continue;
       const sessionId = String(row.sessionId);
       const sourceId = typeof row.sourceId === 'string' ? row.sourceId : null;
       const conflict = Number(row.conflict) === 1;
-      const key = conflict ? `source:${String(sourceId)}` : `session:${sessionId}`;
+      const useSourceScope = conflict || (sourceId !== null && Number(row.capturedRequests) === 0);
+      const key = useSourceScope ? `source:${String(sourceId)}` : `session:${sessionId}`;
       let amount = fallback.get(key);
       if (amount === undefined) {
-        // clone 参与来源只写 clones:group 缓存，单行排序需要按行回退计算。
+        // clone 参与来源只写 clones:group 缓存，或原有单行缓存失效时，按行只读回退计算。
         // 首页排序可能跑在只读 read worker 上，快照按 deferCostWrites 走只读计算。
         const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
         amount = snapshot.covered > 0 ? snapshot.amount : null;

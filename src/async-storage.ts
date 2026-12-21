@@ -50,7 +50,10 @@ export class AsyncStorage {
   private homePending: Promise<void> | undefined;
   private homeWorker: Worker | undefined;
   private readonly terminatingHomeWorkers = new Set<Promise<number>>();
-  private fail!: (error: Error) => void;
+  private readonly retiringWriters = new Set<Promise<number>>();
+  private fail!: (error: Error, retired?: Promise<number>) => void;
+  private workerGeneration = 0;
+  private workerActive = false;
   private initializedOnce = false;
   private writerRestarts = 0;
   private pendingHomeTitles: Promise<void> | undefined;
@@ -98,21 +101,49 @@ export class AsyncStorage {
     this.spawnMainWorker();
   }
 
-  private spawnMainWorker(): void {
+  private canRestartWriter(): boolean {
+    return (
+      !this.readOnly &&
+      !this.closing &&
+      this.initializedOnce &&
+      this.path !== ':memory:' &&
+      this.writerRestarts < 3
+    );
+  }
+
+  private spawnMainWorker(
+    restarted = false,
+    deferredReady?: {
+      promise: Promise<void>;
+      resolve: () => void;
+      reject: (error: Error) => void;
+    },
+  ): void {
     const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
-      workerData: this.readOnly ? { path: this.path, readOnly: this.readOnly } : this.path,
+      workerData:
+        this.readOnly || restarted
+          ? { path: this.path, readOnly: this.readOnly, ...(restarted ? { restarted: true } : {}) }
+          : this.path,
     });
+    const generation = ++this.workerGeneration;
     this.worker = worker;
+    this.workerActive = true;
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
-    this.ready = new Promise<void>((resolve, reject) => {
-      readyResolve = resolve;
-      readyReject = reject;
-    });
-    // Initialization may fail before the first operation observes it.
-    void this.ready.catch(() => {});
-    const fail = (error: Error) => {
-      if (this.worker !== worker) return;
+    if (deferredReady) {
+      this.ready = deferredReady.promise;
+      readyResolve = deferredReady.resolve;
+      readyReject = deferredReady.reject;
+    } else {
+      this.ready = new Promise<void>((resolve, reject) => {
+        readyResolve = resolve;
+        readyReject = reject;
+      });
+      // Initialization may fail before the first operation observes it.
+      void this.ready.catch(() => {});
+    }
+    const fail = (error: Error, retired?: Promise<number>) => {
+      if (this.workerGeneration !== generation) return;
       this.clearInFlightWatchdog();
       for (const entry of this.pending.values()) entry.reject(error);
       this.pending.clear();
@@ -122,17 +153,29 @@ export class AsyncStorage {
       this.background.length = 0;
       this.overview.length = 0;
       this.inFlight = undefined;
-      if (
-        !this.readOnly &&
-        !this.closing &&
-        this.initializedOnce &&
-        this.path !== ':memory:' &&
-        this.writerRestarts < 3
-      ) {
+      this.workerActive = false;
+      if (this.canRestartWriter()) {
         this.writerRestarts++;
         this.failure = undefined;
+        // Invalidate the retired worker before waiting for it to exit so its late events are ignored.
+        this.workerGeneration++;
         readyReject(error);
-        this.spawnMainWorker();
+        if (retired) {
+          const nextReady = Promise.withResolvers<void>();
+          void nextReady.promise.catch(() => {});
+          this.ready = nextReady.promise;
+          void retired.finally(() => {
+            if (this.closing) {
+              const closingError = new Error('Storage is closing');
+              this.failure = closingError;
+              nextReady.reject(closingError);
+              return;
+            }
+            this.spawnMainWorker(true, nextReady);
+          });
+        } else {
+          this.spawnMainWorker(true);
+        }
         return;
       }
       this.failure = error;
@@ -148,7 +191,7 @@ export class AsyncStorage {
         error?: StorageErrorInfo | string;
         maintenance?: StorageMaintenance;
       }) => {
-        if (this.worker !== worker) return;
+        if (this.workerGeneration !== generation) return;
         if (message.ready !== undefined) {
           if (message.ready) {
             this.initializedOnce = true;
@@ -164,15 +207,18 @@ export class AsyncStorage {
           this.inFlight = undefined;
           this.clearInFlightWatchdog();
           if (message.error) entry.reject(storageError(message.error));
-          else entry.resolve(message.result);
+          else {
+            this.writerRestarts = 0;
+            entry.resolve(message.result);
+          }
           // Let completion writes queued by the caller run before another history batch.
           setImmediate(() => this.pump());
         }
       },
     );
-    worker.on('error', fail);
+    worker.on('error', (error) => fail(error));
     worker.on('exit', (code) => {
-      if (this.worker !== worker) return;
+      if (this.workerGeneration !== generation) return;
       if (!this.closing || this.pending.size) fail(new Error(`Storage worker exited (${code})`));
     });
   }
@@ -186,7 +232,7 @@ export class AsyncStorage {
     this.inFlightWatchdog = undefined;
   }
   private pump(): void {
-    if (this.inFlight !== undefined || this.failure) return;
+    if (this.inFlight !== undefined || this.failure || !this.workerActive) return;
     // One proxy request can produce two record writes. Leave room for both while
     // giving Pi a turn before it would otherwise have to wait for the record queue to drain.
     const payloadTurn = this.recordTurns >= 2;
@@ -228,14 +274,22 @@ export class AsyncStorage {
       const dispatchedWorker = this.worker;
       this.worker.postMessage({ id: job.id, method: job.method, args });
       if (job.budget) {
-        const delay = Math.max(0, remaining ?? 0) + workerWatchdogGraceMs;
+        const delay = Math.min(0x7fffffff, Math.max(0, remaining ?? 0) + workerWatchdogGraceMs);
         this.inFlightWatchdog = setTimeout(() => {
           this.inFlightWatchdog = undefined;
-          if (this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
+          if (this.closing || this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
           const error = new StorageDeadlineError();
-          error.message = 'Storage write deadline expired while running; worker restarted';
-          this.fail(error);
-          void dispatchedWorker.terminate().catch(() => {});
+          error.message = this.canRestartWriter()
+            ? 'Storage write deadline expired while running; worker restarted'
+            : 'Storage write deadline expired while running';
+          const terminating = dispatchedWorker
+            .terminate()
+            .catch(() => 0)
+            .finally(() => {
+              this.retiringWriters.delete(terminating);
+            });
+          this.retiringWriters.add(terminating);
+          this.fail(error, terminating);
         }, delay).unref();
       }
       if (job.priority === 'payload') this.recordTurns = 0;
@@ -948,6 +1002,7 @@ export class AsyncStorage {
         Promise.all([
           ...this.readers.splice(0).map((reader) => reader.close()),
           ...[...this.retiringReaders].map((p) => p.catch(() => {})),
+          ...[...this.retiringWriters].map((p) => p.catch(() => {})),
           this.homeWorker?.terminate(),
           ...this.terminatingHomeWorkers,
         ]);
@@ -956,7 +1011,7 @@ export class AsyncStorage {
         // Close read-only pool and home auxiliary workers before the writer's final WAL TRUNCATE
         // checkpoint so our own child connections never block the shutdown checkpoint.
         await closeAux();
-        if (!this.failure) await this.call('close', []);
+        if (!this.failure && this.workerActive) await this.call('close', []);
       } finally {
         this.clearInFlightWatchdog();
         await Promise.all([closeAux(), this.worker.terminate()]);

@@ -492,6 +492,38 @@ test('a dispatched write past its budget and grace is terminated and the writer 
   }
 });
 
+test('watchdog restart does not mark other in-progress requests as interrupted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-watchdog-live-'));
+  const path = join(dir, 'loom.sqlite');
+  const store = new AsyncStorage(path);
+  try {
+    await store.waitUntilReady();
+    await store.create({ id: 'live-stream', createdAt: 'now', request: {} });
+    assert.equal(await store.recordStatus('live-stream'), 'in_progress');
+    const worker = (store as unknown as { worker: Worker }).worker;
+    const target = worker as unknown as { postMessage: (message: unknown) => void };
+    const post = target.postMessage.bind(worker);
+    let swallowed = false;
+    target.postMessage = (message) => {
+      if (!swallowed && (message as { method: string }).method === 'create') {
+        swallowed = true;
+        return;
+      }
+      post(message);
+    };
+    await assert.rejects(
+      store.create({ id: 'hung-2', createdAt: 'now', request: {} }, 50),
+      (error: Error) => error.name === 'StorageDeadlineError',
+    );
+    assert.equal(await store.recordStatus('live-stream'), 'in_progress');
+    await store.complete('live-stream', { status: 'complete', response: {}, rawResponse: '' });
+    assert.equal(await store.recordStatus('live-stream'), 'complete');
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a cold home index worker can inspect an initialized database during a write transaction', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-open-'));
   const path = join(dir, 'loom.sqlite');

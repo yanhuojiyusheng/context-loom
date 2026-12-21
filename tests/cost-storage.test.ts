@@ -1679,3 +1679,99 @@ test('legacy home cost sorting orders clone participant sessions by their own co
     storage.close();
   }
 });
+
+test('legacy home cost sorting keeps a parent session ranked after it becomes a clone parent', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const message = (input: number) => ({
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input },
+      },
+    });
+    // First index p and other as standalone sessions so p gets a cached source:p row.
+    for (const [id, path, input] of [
+      ['p', '/a', 1_000_000],
+      ['other', '/o', 1_500_000],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: { hash: id, header: { type: 'session', id, version: 3 } },
+        entries: [
+          {
+            id: `${id}-1`,
+            parentId: null,
+            type: 'message',
+            timestamp,
+            offset: 0,
+            raw: message(input),
+          },
+        ],
+      });
+    }
+    storage.listSessionCostTotals();
+
+    // Now clone p into c and append more usage to p so source:p becomes stale while totals track clones:group.
+    storage.putPiSource({
+      id: 'c',
+      sessionId: 'c',
+      path: '/b',
+      root: '/',
+      identity: 'c',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'c',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      checkpoint: {
+        hash: 'c',
+        header: { type: 'session', id: 'c', version: 3, parentSession: '/a' },
+      },
+      entries: [
+        { id: 'c-1', parentId: null, type: 'message', timestamp, offset: 0, raw: message(500_000) },
+      ],
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 1,
+      offset: 2,
+      checkpoint: { hash: 'p2', header: { type: 'session', id: 'p', version: 3 } },
+      entries: [
+        {
+          id: 'p-2',
+          parentId: 'p-1',
+          type: 'message',
+          timestamp,
+          offset: 1,
+          raw: message(2_000_000),
+        },
+      ],
+    });
+    storage.listSessionCostTotals();
+
+    const desc = storage.homeSessionPage(0, 10, 'cost', 'desc');
+    assert.deepEqual(
+      desc.rows.map((row) => row.sessionId),
+      ['p', 'other', 'c'],
+    );
+  } finally {
+    storage.close();
+  }
+});

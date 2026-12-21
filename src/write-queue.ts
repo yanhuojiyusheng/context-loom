@@ -367,6 +367,12 @@ export class WriteQueue {
         for (const job of writes) this.finish(job, success);
         return [];
       } catch (error) {
+        if ((error as Error)?.name === 'StorageDeadlineError') {
+          // A deadline error may mean the batch timed out after dispatch; do not replay the
+          // same batch individually and risk duplicate inserts or partial dependency failures.
+          for (const job of writes) this.finish(job, this.timedOutResult());
+          return [];
+        }
         if (attempt === 0 && isTransientStorageError(error) && !this.timedOut) {
           const left = Math.min(...writes.map((job) => job.deadline)) - performance.now();
           const pause = Math.min(this.retryDelayMs, Math.floor(left / 2));

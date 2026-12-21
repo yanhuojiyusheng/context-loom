@@ -733,32 +733,40 @@ export function snapshotSessionCostTotal(
   isConflictRow: boolean,
 ): SessionCostTotal {
   if (!isConflictRow) {
-    const sourceInfo = sourceId
-      ? (ctx.db
-          .prepare(
-            `SELECT s.id, s.active_generation AS generation, g.offset
-              FROM pi_sources s LEFT JOIN pi_generations g
-              ON g.source_id = s.id AND g.generation = s.active_generation
-              WHERE s.id = ?`,
-          )
-          .get(sourceId) as { id?: string; generation?: number; offset?: number } | undefined)
-      : undefined;
-    const fingerprint = createHash('sha256')
-      .update(
-        JSON.stringify([
-          sessionTotalsVersion,
-          sourceInfo?.id,
-          sourceInfo?.generation,
-          sourceInfo?.offset,
-          ctx.home().revision(sessionId),
-        ]),
-      )
-      .digest('hex');
-    const cached = ctx.db
-      .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
-      .get(key);
-    if (cached?.fingerprint === fingerprint) {
-      return JSON.parse(String(cached.summary)) as SessionCostTotal;
+    let revision: string | undefined;
+    try {
+      revision = ctx.home().revision(sessionId);
+    } catch {
+      revision = undefined;
+    }
+    if (revision !== undefined) {
+      const sourceInfo = sourceId
+        ? (ctx.db
+            .prepare(
+              `SELECT s.id, s.active_generation AS generation, g.offset
+                FROM pi_sources s LEFT JOIN pi_generations g
+                ON g.source_id = s.id AND g.generation = s.active_generation
+                WHERE s.id = ?`,
+            )
+            .get(sourceId) as { id?: string; generation?: number; offset?: number } | undefined)
+        : undefined;
+      const fingerprint = createHash('sha256')
+        .update(
+          JSON.stringify([
+            sessionTotalsVersion,
+            sourceInfo?.id,
+            sourceInfo?.generation,
+            sourceInfo?.offset,
+            revision,
+          ]),
+        )
+        .digest('hex');
+      const cached = ctx.db
+        .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
+        .get(key);
+      if (cached?.fingerprint === fingerprint) {
+        return JSON.parse(String(cached.summary)) as SessionCostTotal;
+      }
     }
   }
   const actual = isConflictRow

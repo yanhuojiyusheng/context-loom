@@ -820,6 +820,39 @@ test('listPiSources resolves active branch anchors without correlated scalar sub
     assert.ok(
       plan.slice(step).some((detail) => detail.includes('(source_id=? AND generation=? AND id=?)')),
     );
+
+    // Filtered single-source query must scope the anchor lookup to the requested source instead of scanning all entries.
+    let filteredSql = '';
+    db.prepare = ((statement: string) => {
+      if (statement.includes('WITH RECURSIVE')) filteredSql = statement;
+      return prepare(statement);
+    }) as typeof db.prepare;
+    try {
+      storage.listPiSources(['s1']);
+    } finally {
+      db.prepare = prepare;
+    }
+    const filteredPlan = prepare(`EXPLAIN QUERY PLAN ${filteredSql}`)
+      .all()
+      .map((row) => String(row.detail));
+    const filteredStep = filteredPlan.findIndex((detail) => detail.includes('RECURSIVE STEP'));
+    assert.ok(filteredStep > 0);
+    const filteredAnchor = filteredPlan.slice(0, filteredStep);
+    assert.ok(!filteredAnchor.some((detail) => detail.includes('CORRELATED SCALAR SUBQUERY')));
+    assert.ok(
+      !filteredAnchor.some(
+        (detail) => detail.includes('SCAN pi_entries') || detail.includes('SCAN x'),
+      ),
+      filteredAnchor.join('\n'),
+    );
+    assert.ok(
+      filteredAnchor.some((detail) =>
+        detail.includes(
+          'SEARCH x USING COVERING INDEX sqlite_autoindex_pi_entries_2 (source_id=? AND generation=?)',
+        ),
+      ),
+      filteredAnchor.join('\n'),
+    );
   } finally {
     storage.close();
   }
