@@ -524,6 +524,34 @@ test('an unreadable archive is reported as read while other archives still repla
   }
 });
 
+test('every failure in the same stage is reported instead of only the first', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-journal-failures-'));
+  const first = input();
+  const second = input();
+  const journal = new PiRequestJournal(dir, async () => false);
+  try {
+    await journal.begin(first);
+    await journal.finish(first.id, assistant, { replay: false });
+    await journal.begin(second);
+    await journal.finish(second.id, assistant, { replay: false });
+    await writeFile(join(dir, `${first.id}.response.json`), '{"role":');
+    await writeFile(join(dir, `${second.id}.response.json`), '{"role":');
+    await assert.rejects(journal.replay(), (error: unknown) => {
+      assert.ok(error instanceof PiJournalReplayError);
+      const read = error.failures.filter((failure) => failure.stage === 'read');
+      assert.deepEqual(
+        read.map((failure) => failure.piRequestId).sort(),
+        [first.id, second.id].sort(),
+      );
+      assert.ok(read.every((failure) => failure.cause instanceof SyntaxError));
+      return true;
+    });
+  } finally {
+    await journal.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a full archive whose storage write fails is reported as send and kept for a retry', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-journal-send-'));
   const saved = input();

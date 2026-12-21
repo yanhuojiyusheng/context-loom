@@ -47,8 +47,8 @@ export type PiJournalStage = 'directory' | 'read' | 'send' | 'cleanup';
 export type PiJournalFailure = { stage: PiJournalStage; piRequestId?: string; cause: unknown };
 
 /**
- * A failed replay pass. It keeps the original error (Pi still shows that message) and records the
- * first failure of every stage, so one unreadable archive cannot hide a storage or cleanup error.
+ * A failed replay pass. It keeps the original error (Pi still shows that message) and records
+ * every failure in the pass, so one unreadable archive cannot hide a storage or cleanup error.
  */
 export class PiJournalReplayError extends Error {
   readonly stage: PiJournalStage;
@@ -275,10 +275,10 @@ export class PiRequestJournal {
       }
       throw new PiJournalReplayError([{ stage: 'directory', cause: error }]);
     }
-    const failures = new Map<PiJournalStage, PiJournalFailure>();
+    const failures: PiJournalFailure[] = [];
     const fail = (stage: PiJournalStage, error: unknown, piRequestId: string) => {
       if (stage !== 'send' && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
-      if (!failures.has(stage)) failures.set(stage, { stage, piRequestId, cause: error });
+      failures.push({ stage, piRequestId, cause: error });
     };
     // Remove files for IDs that already persisted. No request read and no second upload.
     let processed = 0;
@@ -387,7 +387,7 @@ export class PiRequestJournal {
         fail(stage, error, id);
       }
     }
-    if (failures.size) throw new PiJournalReplayError([...failures.values()]);
+    if (failures.length) throw new PiJournalReplayError(failures);
   }
   private async removeFiles(id: string): Promise<void> {
     this.ended.delete(id);
