@@ -1,7 +1,13 @@
 {
   "name": "context-loom",
   "version": "0.1.0",
+  "description": "Local HTTP proxy and web inspector/editor for AI agent model contexts",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yanhuojiyusheng/context-loom.git"
+  },
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {
