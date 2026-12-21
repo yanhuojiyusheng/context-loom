@@ -93,25 +93,98 @@ export function readSourceTitle(source: Record<string, unknown> | undefined): st
       realpathSync.native(source.path) !== path
     )
       return null;
-    const buffer = Buffer.alloc(256 * 1024);
-    const length = readSync(fd, buffer, 0, buffer.length, 0);
-    const end = buffer.lastIndexOf(10, length - 1);
-    if (end < 0) return null;
-    const lines = buffer.subarray(0, end).toString('utf8').split('\n');
-    const header = JSON.parse(lines.shift() ?? '');
-    if (header.type !== 'session' || header.id !== source.sessionId) return null;
+    const maxPrefixBytes = 1024 * 1024;
+    const chunk = Buffer.allocUnsafe(64 * 1024);
     const messages: unknown[] = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const entry = JSON.parse(line);
-      if (entry.type === 'message' && entry.message?.role === 'user') messages.push(entry.message);
+    let validHeader = false;
+    let headerSeen = false;
+    let offset = 0;
+    let pending: Buffer[] = [];
+    let done = false;
+    const handleLine = (line: Buffer): boolean => {
+      const text = line.toString('utf8').trim();
+      if (!headerSeen) {
+        headerSeen = true;
+        try {
+          const header = JSON.parse(text);
+          if (header.type === 'session' && header.id === source.sessionId) {
+            validHeader = true;
+            return false;
+          }
+        } catch {
+          // An unreadable header cannot validate the session identity.
+        }
+        return true;
+      }
+      if (!text) return false;
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(text);
+      } catch {
+        // A crash can leave NUL holes or malformed lines; skip them and keep reading.
+        return false;
+      }
+      if (entry?.type !== 'message') return false;
+      const message = entry.message;
+      if (!message || typeof message !== 'object') return false;
+      const typed = message as { role?: unknown; content?: unknown };
+      if (typed.role !== 'user') return false;
+      messages.push(message);
+      const raw = userMessageRaw(message);
+      const title = titlePreview(raw ?? '');
+      return Boolean(title && !isTitleContinuation(title));
+    };
+    while (!done && offset < maxPrefixBytes) {
+      const bytesRead = readSync(
+        fd,
+        chunk,
+        0,
+        Math.min(chunk.length, maxPrefixBytes - offset),
+        offset,
+      );
+      if (!bytesRead) break;
+      offset += bytesRead;
+      let start = 0;
+      while (start < bytesRead) {
+        const newline = chunk.indexOf(10, start);
+        if (newline < 0 || newline >= bytesRead) break;
+        const piece = chunk.subarray(start, newline);
+        const line = pending.length ? Buffer.concat([...pending, piece]) : piece;
+        pending = [];
+        done = handleLine(line);
+        start = newline + 1;
+        if (done) break;
+      }
+      if (!done && start < bytesRead) pending.push(Buffer.from(chunk.subarray(start, bytesRead)));
     }
+    if (!validHeader) return null;
     return firstUserTitle(messages);
   } catch {
     return null;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function userMessageRaw(message: unknown): string | null {
+  if (!message || typeof message !== 'object') return null;
+  const typed = message as { role?: unknown; content?: unknown };
+  if (typed.role !== 'user') return null;
+  const content = typed.content;
+  return typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? content
+          .filter(
+            (part) =>
+              part &&
+              typeof part === 'object' &&
+              ['text', 'input_text'].includes(part.type) &&
+              typeof part.text === 'string',
+          )
+          .map((part) => part.text.slice(0, 2000))
+          .join(' ')
+      : '';
 }
 
 export function firstUserTitle(messages: unknown): string | null {
@@ -122,23 +195,8 @@ export function firstUserTitle(messages: unknown): string | null {
   const shorten = (text: string | null) =>
     text && (text.length > 120 ? `${text.slice(0, 120)}…` : text);
   for (const message of messages) {
-    if (!message || typeof message !== 'object' || message.role !== 'user') continue;
-    const content: unknown = message.content;
-    const raw =
-      typeof content === 'string'
-        ? content
-        : Array.isArray(content)
-          ? content
-              .filter(
-                (part) =>
-                  part &&
-                  typeof part === 'object' &&
-                  ['text', 'input_text'].includes(part.type) &&
-                  typeof part.text === 'string',
-              )
-              .map((part) => part.text.slice(0, 2000))
-              .join(' ')
-          : '';
+    const raw = userMessageRaw(message);
+    if (raw === null) continue;
     const text = titlePreview(raw);
     if (text && !isTitleContinuation(text)) return shorten(text);
     if (text) continuation ??= text;

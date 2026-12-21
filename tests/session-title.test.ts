@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { firstUserText } from '../src/server.ts';
-import { readSourceTitle, titlePreview } from '../src/session-title.ts';
+import { firstUserTitle, readSourceTitle, titlePreview } from '../src/session-title.ts';
 
 test('old Pi source titles use only a bounded validated file prefix', () => {
   const root = mkdtempSync(join(tmpdir(), 'loom-title-prefix-'));
@@ -196,6 +196,37 @@ test('a pi source title recovers the steward objective from the file itself', ()
       ].join('\n')}\n`,
     );
     assert.equal(readSourceTitle({ root, path, sessionId: 'steward' }), objective);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('session title reading skips malformed lines and handles a long first message line', () => {
+  const root = mkdtempSync(join(tmpdir(), 'loom-title-tolerant-'));
+  try {
+    const path = join(root, 'session.jsonl');
+    const title = '容错提取标题';
+    writeFileSync(
+      path,
+      `${[
+        JSON.stringify({ type: 'session', id: 'session' }),
+        String.fromCharCode(0).repeat(64),
+        JSON.stringify({ type: 'message', message: { role: 'user', content: title } }),
+      ].join('\n')}\n`,
+    );
+    assert.equal(readSourceTitle({ root, path, sessionId: 'session' }), title);
+    const long = {
+      type: 'message',
+      message: { role: 'user', content: `超长首行${'x'.repeat(300 * 1024)}` },
+    };
+    writeFileSync(
+      path,
+      `${JSON.stringify({ type: 'session', id: 'session' })}\n${JSON.stringify(long)}\n`,
+    );
+    assert.equal(
+      readSourceTitle({ root, path, sessionId: 'session' }),
+      firstUserTitle([long.message]),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
