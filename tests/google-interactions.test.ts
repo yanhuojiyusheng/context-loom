@@ -342,6 +342,42 @@ test('Google Interactions incomplete status is not marked complete', () => {
   assert.equal(requiresAction.complete, true);
 });
 
+test('Google Interactions keeps argument deltas without step.start and accepts call_id', () => {
+  const orphan = decodeResponse(
+    sse([
+      { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '{"a":' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '1}' } },
+      { event_type: 'interaction.completed', interaction: { id: 'inter-orphan', status: 'completed' } },
+    ]),
+    true,
+  );
+  assert.deepEqual(orphan.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [{ id: '', type: 'function', function: { name: '', arguments: '{"a":1}' } }],
+    },
+  ]);
+
+  const callId = decodeResponse(
+    sse([
+      {
+        event_type: 'step.start',
+        index: 0,
+        step: { type: 'function_call', call_id: 'call_9', name: 'read' },
+      },
+      { event_type: 'step.delta', index: 0, delta: { type: 'arguments_delta', arguments: '{}' } },
+      { event_type: 'interaction.completed', interaction: { id: 'inter-call', status: 'completed' } },
+    ]),
+    true,
+  );
+  assert.deepEqual(callId.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [{ id: 'call_9', type: 'function', function: { name: 'read', arguments: '{}' } }],
+    },
+  ]);
+});
+
 test('pi routes Google Interactions calls through Loom proxy while leaving unsupported APIs untouched', async (t) => {
   t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   const model = {

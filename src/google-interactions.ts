@@ -282,6 +282,7 @@ export class GoogleInteractionsResponse {
       } else if (deltaType === 'arguments_delta') {
         const args = typeof delta.arguments === 'string' ? delta.arguments : '';
         if (existing?.kind === 'tool_call') existing.arguments += args;
+        else if (!existing) this.steps.set(index, { kind: 'tool_call', id: '', name: '', arguments: args });
       }
       return true;
     }
@@ -314,11 +315,19 @@ export class GoogleInteractionsResponse {
           : step.arguments && typeof step.arguments === 'object'
             ? stringifyArguments(step.arguments)
             : '';
+      const existing = this.steps.get(index);
+      const priorArgs = existing?.kind === 'tool_call' ? existing.arguments : '';
+      const id =
+        typeof step.id === 'string' && step.id
+          ? step.id
+          : typeof step.call_id === 'string'
+            ? step.call_id
+            : '';
       this.steps.set(index, {
         kind: 'tool_call',
-        id: typeof step.id === 'string' ? step.id : '',
+        id,
         name: typeof step.name === 'string' ? step.name : '',
-        arguments: initialArgs,
+        arguments: initialArgs || priorArgs,
       });
     } else if (Object.keys(step).length > 0) {
       this.steps.set(index, { kind: 'raw', value: step });
