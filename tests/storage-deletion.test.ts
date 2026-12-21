@@ -168,3 +168,54 @@ test('pruned records cannot return through replay and in-progress requests remai
     storage.close();
   }
 });
+
+test('cleaning one conflicting Pi source keeps accepting new records for the session', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 's1',
+      sessionId: 'session',
+      path: '/a',
+      root: '/',
+      identity: 's1',
+      status: 'available',
+    });
+    storage.putPiSource({
+      id: 's2',
+      sessionId: 'session',
+      path: '/b',
+      root: '/',
+      identity: 's2',
+      status: 'available',
+    });
+    const deleted = storage.deleteHomeSessions([
+      { sessionId: 'session', sourceId: 's1', key: 'source:s1' },
+    ]);
+    assert.deepEqual(
+      deleted.purged.map((item) => item.sourceId),
+      ['s1'],
+    );
+    storage.create(record());
+    assert.equal(storage.list().length, 1);
+  } finally {
+    storage.close();
+  }
+});
+
+test('records are rejected once every Pi source of the session is cleaned', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 's1',
+      sessionId: 'session',
+      path: '/a',
+      root: '/',
+      identity: 's1',
+      status: 'available',
+    });
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'session:session' }]);
+    assert.throws(() => storage.create(record()), /Pi session was cleaned/);
+  } finally {
+    storage.close();
+  }
+});

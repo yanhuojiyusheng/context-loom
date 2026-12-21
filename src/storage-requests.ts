@@ -93,8 +93,13 @@ export function createRecord(
     if (
       input.sessionId &&
       ctx.db
-        .prepare("SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
-        .get(input.sessionId)
+        .prepare(
+          `SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'
+            AND NOT EXISTS (
+              SELECT 1 FROM pi_sources WHERE session_id = ? AND status <> 'cleaned'
+            )`,
+        )
+        .get(input.sessionId, input.sessionId)
     )
       throw new Error('Pi session was cleaned');
     // A separate prefix prevents a session identifier from colliding with an anonymous request.
