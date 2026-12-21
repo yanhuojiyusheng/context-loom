@@ -217,6 +217,68 @@ function replaceTextInContent(content: unknown, newText: string, textPartType = 
   return preserved;
 }
 
+function cloneContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  return content.map((item) =>
+    typeof item === 'object' && item !== null ? { ...object(item) } : item,
+  );
+}
+
+function isToolResultBlock(block: unknown): boolean {
+  const entry = object(block);
+  return (
+    entry.type === 'tool_result' &&
+    typeof entry.tool_use_id === 'string' &&
+    entry.tool_use_id.length > 0
+  );
+}
+
+function toolResultBlockIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const ids: string[] = [];
+  for (const block of content) {
+    if (isToolResultBlock(block)) ids.push(String(object(block).tool_use_id));
+  }
+  return ids;
+}
+
+function hasToolResultContent(content: unknown): boolean {
+  return Array.isArray(content) && content.some(isToolResultBlock);
+}
+
+function placeholderToolResultBlocks(
+  content: readonly unknown[],
+  explicitText: string | undefined,
+  template: string,
+  toolNameByCallId: Map<string, string>,
+): { content: unknown[]; placeholderCount: number } {
+  const next: unknown[] = [];
+  let placeholderCount = 0;
+  for (const item of content) {
+    const entry = object(item);
+    if (isToolResultBlock(item)) {
+      const callId = String(entry.tool_use_id);
+      const text =
+        explicitText !== undefined
+          ? explicitText
+          : formatPlaceholderText(template, {
+              name: toolNameByCallId.get(callId),
+              tokens: approxTokens(extractVisibleText(entry.content)),
+            });
+      next.push({ ...entry, content: text });
+      placeholderCount++;
+    } else if (
+      entry.type === 'text' ||
+      entry.type === 'input_text' ||
+      entry.type === 'output_text'
+    ) {
+    } else {
+      next.push(item);
+    }
+  }
+  return { content: next, placeholderCount };
+}
+
 function detectProtocol(
   payload: Record<string, unknown>,
 ): 'openai-chat' | 'anthropic' | 'openai-responses' | 'unsupported' {
@@ -350,6 +412,10 @@ export function previewContextEdit(
     effectiveText?: string;
     kept?: boolean;
   }> = canonicalMessages.map(() => ({ status: 'unchanged' }));
+  const workingContents: unknown[] = canonicalMessages.map((msg) => cloneContent(msg.content));
+  const blockPlaceholderCounts = new Map<number, number>();
+  const blockModifiedCounts = new Map<number, number>();
+  const blockChanged = new Set<number>();
 
   // Pass 1: apply presets (if not exempted by a manual `keep` op).
   for (let i = 0; i < canonicalMessages.length; i++) {
@@ -364,21 +430,66 @@ export function previewContextEdit(
     }
     const turn = turnOf[i] ?? -1;
     const ageFromLatestTurn = turn < 0 ? 0 : totalTurns - 1 - turn;
+    const content = workingContents[i];
+    const resultBlockIndexes: number[] = [];
+    if (Array.isArray(content)) {
+      content.forEach((block, idx) => {
+        if (isToolResultBlock(block)) resultBlockIndexes.push(idx);
+      });
+    }
+    const messageOps = anchor.kind === 'tool_result' ? [] : manualList;
+    const messageOverridesBlockPreset = messageOps.some(
+      (op) =>
+        op.op === 'keep' ||
+        op.op === 'delete' ||
+        op.op === 'placeholder' ||
+        op.op === 'replace_text',
+    );
+    let presetPlaceholders = 0;
     for (const rule of rules) {
-      if (
-        rule.kind === 'placeholder_old_tool_outputs' &&
-        anchor.kind === 'tool_result' &&
-        ageFromLatestTurn >= rule.keepRecentTurns
-      ) {
-        const text = extractVisibleText(msg.content);
-        const tokens = approxTokens(text);
-        if (tokens >= (rule.minTokens ?? 1000)) {
+      if (rule.kind === 'placeholder_old_tool_outputs') {
+        if (resultBlockIndexes.length > 0) {
+          if (messageOverridesBlockPreset || ageFromLatestTurn < rule.keepRecentTurns) continue;
           const tpl = rule.placeholderTemplate || settings.edit.toolPlaceholderTemplate;
-          itemActions[i] = {
-            status: 'placeholder',
-            source: 'preset',
-            effectiveText: formatPlaceholderText(tpl, { name: anchor.toolName, tokens }),
-          };
+          for (const idx of resultBlockIndexes) {
+            const entry = object((content as unknown[])[idx]);
+            const callId = String(entry.tool_use_id);
+            const toolName =
+              toolNameByCallId.get(callId) ??
+              (anchor.kind === 'tool_result' ? anchor.toolName : undefined);
+            const blockAnchor: ContextAnchor = {
+              kind: 'tool_result',
+              callId,
+              ...(toolName ? { toolName } : {}),
+            };
+            if ((byAnchor.get(anchorKey(blockAnchor)) ?? []).length > 0) continue;
+            const text = extractVisibleText(entry.content);
+            const tokens = approxTokens(text);
+            if (tokens < (rule.minTokens ?? 1000)) continue;
+            (content as unknown[])[idx] = {
+              ...entry,
+              content: formatPlaceholderText(tpl, { name: toolName, tokens }),
+            };
+            presetPlaceholders++;
+          }
+        } else if (anchor.kind === 'tool_result' && ageFromLatestTurn >= rule.keepRecentTurns) {
+          if (
+            manualList.some(
+              (op) => op.op === 'delete' || op.op === 'placeholder' || op.op === 'replace_text',
+            )
+          ) {
+            continue;
+          }
+          const text = extractVisibleText(msg.content);
+          const tokens = approxTokens(text);
+          if (tokens >= (rule.minTokens ?? 1000)) {
+            const tpl = rule.placeholderTemplate || settings.edit.toolPlaceholderTemplate;
+            itemActions[i] = {
+              status: 'placeholder',
+              source: 'preset',
+              effectiveText: formatPlaceholderText(tpl, { name: anchor.toolName, tokens }),
+            };
+          }
         }
       } else if (
         rule.kind === 'strip_old_reasoning' &&
@@ -394,6 +505,15 @@ export function previewContextEdit(
         }
       }
     }
+    if (presetPlaceholders > 0) {
+      blockPlaceholderCounts.set(i, presetPlaceholders);
+      blockChanged.add(i);
+      itemActions[i] = {
+        status: 'placeholder',
+        source: 'preset',
+        effectiveText: extractVisibleText(workingContents[i]),
+      };
+    }
   }
 
   // Pass 2: manual ops override presets (supporting both whole-message and sub-block ops).
@@ -402,7 +522,117 @@ export function previewContextEdit(
     const anchor = anchors[i] as ContextAnchor;
     const calls = extractToolCallIds(msg);
     const manualList = byAnchor.get(anchorKey(anchor)) ?? [];
-    for (const op of manualList) {
+    const messageAnchorKey = anchorKey(anchor);
+    const blockOpsHandledAnchor = new Set<string>();
+
+    // 2a. Block-level ops for tool_result blocks inside content arrays.
+    const content = workingContents[i];
+    if (Array.isArray(content)) {
+      const nextBlocks: unknown[] = [];
+      let blocksRemoved = 0;
+      let blockPlaceholderAdds = 0;
+      let blockModifiedAdds = 0;
+      let blockDeleteOpId: string | undefined;
+      for (const block of content) {
+        if (!isToolResultBlock(block)) {
+          nextBlocks.push(block);
+          continue;
+        }
+        const entry = object(block);
+        const callId = String(entry.tool_use_id);
+        const toolName =
+          toolNameByCallId.get(callId) ??
+          (anchor.kind === 'tool_result' ? anchor.toolName : undefined);
+        const blockAnchor: ContextAnchor = {
+          kind: 'tool_result',
+          callId,
+          ...(toolName ? { toolName } : {}),
+        };
+        const blockKey = anchorKey(blockAnchor);
+        const blockOps = byAnchor.get(blockKey) ?? [];
+        if (blockOps.length === 0) {
+          nextBlocks.push(block);
+          continue;
+        }
+        if (blockKey === messageAnchorKey) blockOpsHandledAnchor.add(blockKey);
+        let removed = false;
+        for (const op of blockOps) {
+          matchedOpIds.add(op.id);
+          if (op.op === 'keep') {
+          } else if (op.op === 'delete') {
+            pairedDeleteCallIds.add(callId);
+            removed = true;
+            blocksRemoved++;
+            blockDeleteOpId = op.id;
+          } else if (op.op === 'placeholder') {
+            const blockText = extractVisibleText(entry.content);
+            const text =
+              op.text !== undefined
+                ? op.text
+                : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+                    name: toolName,
+                    tokens: approxTokens(blockText),
+                  });
+            entry.content = text;
+            blockPlaceholderAdds++;
+            itemActions[i] = {
+              status: 'placeholder',
+              opId: op.id,
+              source: 'manual',
+              effectiveText: '',
+            };
+          } else if (op.op === 'replace_text') {
+            entry.content = replaceTextInContent(entry.content, op.text, 'text');
+            blockModifiedAdds++;
+            itemActions[i] = {
+              status: 'modified',
+              opId: op.id,
+              source: 'manual',
+              effectiveText: '',
+            };
+          }
+        }
+        if (!removed) nextBlocks.push(entry);
+      }
+      if (blocksRemoved > 0) {
+        if (nextBlocks.length === 0) {
+          itemActions[i] = {
+            status: 'deleted',
+            ...(blockDeleteOpId ? { opId: blockDeleteOpId } : {}),
+            source: 'manual',
+            effectiveText: '',
+          };
+        } else if (itemActions[i]?.status === 'deleted') {
+          itemActions[i] = { status: 'modified', source: 'manual', effectiveText: '' };
+        } else if (itemActions[i]?.status === 'unchanged') {
+          itemActions[i] = {
+            status: 'modified',
+            ...(blockDeleteOpId ? { opId: blockDeleteOpId } : {}),
+            source: 'manual',
+            effectiveText: '',
+          };
+        }
+        workingContents[i] = nextBlocks;
+        blockChanged.add(i);
+      }
+      if (blockPlaceholderAdds > 0 || blockModifiedAdds > 0) {
+        blockPlaceholderCounts.set(i, (blockPlaceholderCounts.get(i) ?? 0) + blockPlaceholderAdds);
+        blockModifiedCounts.set(i, (blockModifiedCounts.get(i) ?? 0) + blockModifiedAdds);
+        blockChanged.add(i);
+        if (!itemActions[i] || itemActions[i]?.status === 'unchanged') {
+          itemActions[i] = {
+            status: blockPlaceholderAdds > 0 ? 'placeholder' : 'modified',
+            source: 'manual',
+          };
+        }
+        const action = itemActions[i];
+        if (action) action.effectiveText = extractVisibleText(workingContents[i]);
+      }
+    }
+
+    // 2b. Message-level ops (skip when anchor already resolved as a tool_result block op).
+    const messageManualList = blockOpsHandledAnchor.has(messageAnchorKey) ? [] : manualList;
+    for (const op of messageManualList) {
       matchedOpIds.add(op.id);
       if (op.op === 'keep') {
         reasoningStrippedByMsg.delete(i);
@@ -410,29 +640,58 @@ export function previewContextEdit(
       } else if (op.op === 'delete') {
         itemActions[i] = { status: 'deleted', opId: op.id, source: 'manual', effectiveText: '' };
         if (anchor.kind === 'tool_result') pairedDeleteCallIds.add(anchor.callId);
+        for (const callId of toolResultBlockIds(msg.content)) pairedDeleteCallIds.add(callId);
+        for (const callId of toolResultBlockIds(workingContents[i]))
+          pairedDeleteCallIds.add(callId);
         for (const call of calls) pairedDeleteCallIds.add(call.id);
       } else if (op.op === 'placeholder') {
-        const origText = extractVisibleText(msg.content);
-        const tokens = approxTokens(origText);
-        const text =
-          op.text !== undefined
-            ? op.text
-            : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
-                tokens,
-              });
-        itemActions[i] = {
-          status: 'placeholder',
-          opId: op.id,
-          source: 'manual',
-          effectiveText: text,
-        };
+        const contentNow = workingContents[i];
+        if (hasToolResultContent(contentNow)) {
+          const res = placeholderToolResultBlocks(
+            contentNow as readonly unknown[],
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallId,
+          );
+          workingContents[i] = res.content;
+          blockPlaceholderCounts.set(
+            i,
+            (blockPlaceholderCounts.get(i) ?? 0) + res.placeholderCount,
+          );
+          blockChanged.add(i);
+          itemActions[i] = {
+            status: 'placeholder',
+            opId: op.id,
+            source: 'manual',
+            effectiveText: extractVisibleText(workingContents[i]),
+          };
+        } else {
+          const origText = extractVisibleText(msg.content);
+          const tokens = approxTokens(origText);
+          const text =
+            op.text !== undefined
+              ? op.text
+              : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+                  name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+                  tokens,
+                });
+          workingContents[i] = replaceTextInContent(contentNow, text, 'text');
+          blockChanged.add(i);
+          itemActions[i] = {
+            status: 'placeholder',
+            opId: op.id,
+            source: 'manual',
+            effectiveText: extractVisibleText(workingContents[i]),
+          };
+        }
       } else if (op.op === 'replace_text') {
+        workingContents[i] = replaceTextInContent(workingContents[i], op.text, 'text');
+        blockChanged.add(i);
         itemActions[i] = {
           status: 'modified',
           opId: op.id,
           source: 'manual',
-          effectiveText: op.text,
+          effectiveText: extractVisibleText(workingContents[i]),
         };
       } else if (op.op === 'strip_reasoning') {
         if (hasReasoningBlock(msg)) {
@@ -472,23 +731,52 @@ export function previewContextEdit(
       if (!act || act.status === 'deleted') continue;
       const msg = canonicalMessages[i] as Record<string, unknown>;
       const anchor = anchors[i] as ContextAnchor;
-      if (anchor.kind === 'tool_result' && pairedDeleteCallIds.has(anchor.callId)) {
-        itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
-      } else {
-        const calls = extractToolCallIds(msg);
-        const droppedHere = calls.filter((c) => pairedDeleteCallIds.has(c.id));
-        if (droppedHere.length > 0) {
-          let set = deletedCallsByMsg.get(i);
-          if (!set) {
-            set = new Set();
-            deletedCallsByMsg.set(i, set);
-          }
-          for (const c of droppedHere) set.add(c.id);
-          const effectiveTextNow =
-            act.status === 'modified' ? (act.effectiveText ?? '') : extractVisibleText(msg.content);
-          if (droppedHere.length === calls.length && !effectiveTextNow.trim()) {
+      const content = workingContents[i];
+      if (Array.isArray(content)) {
+        const remaining = content.filter((block) => {
+          if (!isToolResultBlock(block)) return true;
+          return !pairedDeleteCallIds.has(String(object(block).tool_use_id));
+        });
+        if (remaining.length !== content.length) {
+          workingContents[i] = remaining;
+          blockChanged.add(i);
+          if (remaining.length === 0) {
             itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
+            continue;
           }
+          if (act.status === 'unchanged' || act.status === 'reasoning-stripped') {
+            itemActions[i] = {
+              status: 'modified',
+              ...(act.opId ? { opId: act.opId } : {}),
+              source: act.source ?? 'manual',
+              effectiveText: extractVisibleText(remaining),
+            };
+          } else {
+            act.effectiveText = extractVisibleText(remaining);
+          }
+        } else if (anchor.kind === 'tool_result' && pairedDeleteCallIds.has(anchor.callId)) {
+          itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
+          continue;
+        }
+      } else if (anchor.kind === 'tool_result' && pairedDeleteCallIds.has(anchor.callId)) {
+        itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
+        continue;
+      }
+      const calls = extractToolCallIds(msg);
+      const droppedHere = calls.filter((c) => pairedDeleteCallIds.has(c.id));
+      if (droppedHere.length > 0) {
+        let set = deletedCallsByMsg.get(i);
+        if (!set) {
+          set = new Set();
+          deletedCallsByMsg.set(i, set);
+        }
+        for (const c of droppedHere) set.add(c.id);
+        const effectiveTextNow =
+          act.status === 'modified' || blockChanged.has(i)
+            ? extractVisibleText(workingContents[i])
+            : extractVisibleText(msg.content);
+        if (droppedHere.length === calls.length && !effectiveTextNow.trim()) {
+          itemActions[i] = { status: 'paired-deleted', source: 'manual', effectiveText: '' };
         }
       }
     }
@@ -530,6 +818,10 @@ export function previewContextEdit(
     const textTokens = approxTokens(origText);
     const reasoningTokens = approxTokens(reasoningText);
     const originalTokens = textTokens + reasoningTokens + callTokens;
+    const workingChanged = blockChanged.has(i);
+    const computedEffectiveText = workingChanged
+      ? extractVisibleText(workingContents[i])
+      : origText;
     let effectiveText = origText;
     let effectiveTokens = originalTokens;
     let effectiveStatus = act.status;
@@ -541,29 +833,34 @@ export function previewContextEdit(
       effectiveTokens = 0;
       deletedCount++;
     } else if (act.status === 'placeholder') {
-      effectiveText = act.effectiveText ?? '';
+      effectiveText = act.effectiveText ?? computedEffectiveText;
       effectiveTokens =
         approxTokens(effectiveText) +
         (strippedReasoning ? 0 : reasoningTokens) +
         remainingCallTokens;
-      placeholderCount++;
+      placeholderCount += blockPlaceholderCounts.get(i) ?? 1;
+      if (strippedReasoning) strippedReasoningCount++;
     } else if (act.status === 'modified') {
-      effectiveText = act.effectiveText ?? '';
+      effectiveText = act.effectiveText ?? computedEffectiveText;
       effectiveTokens =
         approxTokens(effectiveText) +
         (strippedReasoning ? 0 : reasoningTokens) +
         remainingCallTokens;
-      modifiedCount++;
+      modifiedCount += blockModifiedCounts.get(i) ?? 1;
       if (strippedReasoning) strippedReasoningCount++;
     } else if (
       act.status === 'reasoning-stripped' ||
       strippedReasoning ||
-      deletedCallIds.length > 0
+      deletedCallIds.length > 0 ||
+      workingChanged
     ) {
+      effectiveText = computedEffectiveText;
       effectiveTokens =
-        textTokens + (strippedReasoning ? 0 : reasoningTokens) + remainingCallTokens;
+        approxTokens(effectiveText) +
+        (strippedReasoning ? 0 : reasoningTokens) +
+        remainingCallTokens;
       if (strippedReasoning) strippedReasoningCount++;
-      if (deletedCallIds.length > 0 && effectiveStatus === 'unchanged') {
+      if ((deletedCallIds.length > 0 || workingChanged) && effectiveStatus === 'unchanged') {
         effectiveStatus = 'modified';
         modifiedCount++;
       }
@@ -601,32 +898,38 @@ export function previewContextEdit(
 
   let insertedTotalTokens = 0;
   let insertedInvalidatedTokens = 0;
-  let earliestInsertBreak: number | null = null;
+  let earliestInsertChange: number | null = null;
   for (let i = 0; i < anchors.length; i++) {
-    const afterList = inserts.get(anchorKey(anchors[i] as ContextAnchor));
+    const anchor = anchors[i] as ContextAnchor;
+    // System-anchored inserts are not consumed by any protocol rewriter.
+    if (anchor.kind === 'system') continue;
+    const afterList = inserts.get(anchorKey(anchor));
     if (!afterList) continue;
     for (const ins of afterList) {
       matchedOpIds.add(ins.id);
       const tok = approxTokens(ins.text);
       insertedTotalTokens += tok;
       if (i + 1 < anchors.length) {
-        if (earliestInsertBreak === null || i + 1 < earliestInsertBreak) {
-          earliestInsertBreak = i + 1;
-        }
         insertedInvalidatedTokens += tok;
+      }
+      if (earliestInsertChange === null || i < earliestInsertChange) {
+        earliestInsertChange = i;
       }
     }
   }
   for (const ins of inserts.get('tail') ?? []) {
     matchedOpIds.add(ins.id);
     insertedTotalTokens += approxTokens(ins.text);
+    if (earliestInsertChange === null || anchors.length < earliestInsertChange) {
+      earliestInsertChange = anchors.length;
+    }
   }
   totalEffectiveTokens += insertedTotalTokens;
   if (
-    earliestInsertBreak !== null &&
-    (earliestChangedIndex === null || earliestInsertBreak < earliestChangedIndex)
+    earliestInsertChange !== null &&
+    (earliestChangedIndex === null || earliestInsertChange < earliestChangedIndex)
   ) {
-    earliestChangedIndex = earliestInsertBreak;
+    earliestChangedIndex = earliestInsertChange;
   }
 
   const cacheImpact = computeCacheImpact({
@@ -1120,7 +1423,8 @@ function rewriteOpenAiChat(
   for (let i = 0; i < messages.length; i++) {
     const anchor = anchors[i] as ContextAnchor;
     if (!deletedIndices.has(i)) nextMessages.push(messages[i] as Record<string, unknown>);
-    const afterInserts = inserts.get(anchorKey(anchor));
+    // System-anchored inserts are not consumed by the protocol rewriters.
+    const afterInserts = anchor.kind === 'system' ? undefined : inserts.get(anchorKey(anchor));
     if (afterInserts) {
       for (const ins of afterInserts) {
         matchedOpIds.add(ins.id);
@@ -1266,11 +1570,21 @@ function rewriteAnthropic(
     const anchor = msgAnchors[i] as ContextAnchor;
     const turn = turnOf[i] ?? -1;
     const age = turn < 0 ? 0 : totalTurns - 1 - turn;
+    const messageManualList =
+      anchor.kind === 'tool_result' ? [] : (byAnchor.get(anchorKey(anchor)) ?? []);
+    const messageOverridesBlockPreset = messageManualList.some(
+      (op) =>
+        op.op === 'keep' ||
+        op.op === 'delete' ||
+        op.op === 'placeholder' ||
+        op.op === 'replace_text',
+    );
 
     // 1. Block-level tool_result handling inside Anthropic user messages.
     if (Array.isArray(msg.content)) {
       const nextBlocks: unknown[] = [];
       let blocksChanged = false;
+      let removedBlocks = 0;
       for (const block of msg.content) {
         const entry = object(block);
         if (
@@ -1295,8 +1609,8 @@ function rewriteAnthropic(
               blockHandled = true;
             } else if (op.op === 'delete') {
               dropCallIds.add(callId);
-              deletedCount++;
               removed = true;
+              removedBlocks++;
               blocksChanged = true;
               blockHandled = true;
               markChange(i + indexOffset);
@@ -1322,7 +1636,7 @@ function rewriteAnthropic(
               markChange(i + indexOffset);
             }
           }
-          if (!kept && !blockHandled) {
+          if (!kept && !blockHandled && !messageOverridesBlockPreset) {
             for (const rule of rules) {
               if (rule.kind === 'placeholder_old_tool_outputs' && age >= rule.keepRecentTurns) {
                 const text = extractVisibleText(entry.content);
@@ -1346,13 +1660,15 @@ function rewriteAnthropic(
         msg.content = nextBlocks;
         if (nextBlocks.length === 0) {
           deletedMessages.add(i);
+          deletedCount++;
           continue;
         }
+        if (removedBlocks > 0) modifiedCount++;
       }
     }
 
     // 2. Message-level ops (skip if anchor was already handled as single tool_result block).
-    const manualList = anchor.kind === 'tool_result' ? [] : (byAnchor.get(anchorKey(anchor)) ?? []);
+    const manualList = messageManualList;
     const kept = manualList.some((op) => op.op === 'keep');
     if (kept) {
       for (const op of manualList) if (op.op === 'keep') matchedOpIds.add(op.id);
@@ -1384,6 +1700,7 @@ function rewriteAnthropic(
       if (op.op === 'delete') {
         deletedMessages.add(i);
         deletedCount++;
+        for (const callId of toolResultBlockIds(msg.content)) dropCallIds.add(callId);
         for (const call of extractToolCallIds(msg)) dropCallIds.add(call.id);
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
@@ -1391,15 +1708,26 @@ function rewriteAnthropic(
         modifiedCount++;
         markChange(i + indexOffset);
       } else if (op.op === 'placeholder') {
-        const text =
-          op.text !== undefined
-            ? op.text
-            : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
-                tokens: approxTokens(extractVisibleText(msg.content)),
-              });
-        msg.content = replaceTextInContent(msg.content, text, 'text');
-        placeholderCount++;
+        if (hasToolResultContent(msg.content)) {
+          const res = placeholderToolResultBlocks(
+            msg.content as readonly unknown[],
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallId,
+          );
+          msg.content = res.content;
+          placeholderCount += res.placeholderCount;
+        } else {
+          const text =
+            op.text !== undefined
+              ? op.text
+              : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+                  name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+                  tokens: approxTokens(extractVisibleText(msg.content)),
+                });
+          msg.content = replaceTextInContent(msg.content, text, 'text');
+          placeholderCount++;
+        }
         markChange(i + indexOffset);
       } else if (op.op === 'strip_reasoning') {
         if (Array.isArray(msg.content) && hasReasoningBlock(msg)) {
@@ -1451,8 +1779,10 @@ function rewriteAnthropic(
         markChange(i + indexOffset);
         if (remaining.length === 0) {
           deletedMessages.add(i);
+          deletedCount++;
         } else {
           msg.content = remaining;
+          modifiedCount++;
         }
       }
     }
