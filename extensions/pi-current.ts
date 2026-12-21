@@ -9,9 +9,10 @@ export function nativePiContext(pi: PiExtensionApi, ctx: PiExtensionContext): Pi
   if (!ctx.sessionManager.buildSessionProjection || !ctx.getSystemPrompt)
     throw new Error('当前 Pi 版本未提供原生上下文投影，请更新 Pi 并重新加载扩展。');
   const projection = ctx.sessionManager.buildSessionProjection();
-  const active = new Set(pi.getActiveTools?.() ?? []);
+  const activeList = pi.getActiveTools?.();
+  const active = activeList ? new Set(activeList) : undefined;
   const tools = (pi.getAllTools?.() ?? [])
-    .filter((tool) => active.has(tool.name))
+    .filter((tool) => !active || active.has(tool.name))
     .map((tool) => ({
       name: tool.name,
       description: tool.description,
