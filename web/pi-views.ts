@@ -80,6 +80,8 @@ export const piState: {
   currentTokens: TokenEstimate | undefined;
   currentKey: string;
   currentView: PiCurrentView | undefined;
+  /** Snapshot changed while an inline edit was open; reload edit state once editing ends. */
+  pendingEditReload: string | undefined;
   inferredUserTokens: Record<string, number>;
   barKey: string;
   syncKey: string;
@@ -110,6 +112,7 @@ export const piState: {
   currentTokens: undefined,
   currentKey: '',
   currentView: undefined,
+  pendingEditReload: undefined,
   inferredUserTokens: {},
   barKey: '',
   syncKey: '',
@@ -234,6 +237,11 @@ export function cancelPiCurrent(): void {
 export function showPiCurrent(result: PiCurrentView): void {
   if (piEnv.getMode() !== 'pi-current') return;
   if (isInlineEditing()) return;
+  if (piState.pendingEditReload === piEnv.getSessionId()) {
+    const sessionId = piState.pendingEditReload;
+    piState.pendingEditReload = undefined;
+    if (sessionId) void loadSessionEditState(sessionId, { silent: true });
+  }
   const key = JSON.stringify([result.state, result.snapshotId, result.instances, result.error]);
   if (piState.currentKey === key) return;
   const preserve = piState.currentKey !== '';
@@ -243,7 +251,7 @@ export function showPiCurrent(result: PiCurrentView): void {
 }
 
 export function redrawPiCurrentForEdit(): void {
-  if (piEnv.getMode() !== 'pi-current') return;
+  if (piEnv.getMode() !== 'pi-current' || isInlineEditing()) return;
   const view = piState.currentView;
   if (!view) return;
   preserveContentViews(() => drawPiCurrent(view));
@@ -269,6 +277,10 @@ export function drawPiCurrent(result: PiCurrentView): void {
   const refreshBtn = node('button', '刷新当前上下文');
   refreshBtn.type = 'button';
   refreshBtn.addEventListener('click', () => {
+    if (isInlineEditing()) {
+      showToast('有未保存的行内编辑，请先保存或取消');
+      return;
+    }
     cancelPiCurrent();
     piState.currentKey = '';
     void renderPiCurrent(true);
@@ -502,7 +514,12 @@ export async function renderPiCurrent(force = false): Promise<void> {
       piState.currentTokens = result.tokens;
       piState.currentSnapshotId = result.snapshotId;
       if (changedSnapshot && piEnv.getMode() === 'pi-current') {
-        void loadSessionEditState(sessionId, { silent: true });
+        if (isInlineEditing()) {
+          // Keep the open editor's DOM and draft untouched until editing ends.
+          piState.pendingEditReload = sessionId;
+        } else {
+          void loadSessionEditState(sessionId, { silent: true });
+        }
       }
     } else if (result.state !== 'ready') {
       piState.currentTokens = undefined;

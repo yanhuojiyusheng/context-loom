@@ -275,3 +275,108 @@ test('对齐时勾选整个消息可正常写入删除草稿', async () => {
   };
   assert.equal(body.plan.ops[0]?.op, 'delete');
 });
+
+type ElementById = {
+  getElementById(id: string): FakeElement;
+  createElement(): FakeElement;
+  createElementNS(): FakeElement;
+  visibilityState: 'visible';
+};
+
+async function loadPiViews() {
+  const source = await loadWebAppSource(new URL('../web/pi-views.ts', import.meta.url));
+  const requests: string[] = [];
+  const elements = new Map<string, FakeElement>();
+  let fetchStub: FetchStub = async () => editResponse('session');
+  const documentStub: ElementById = {
+    getElementById(id: string) {
+      let element = elements.get(id);
+      if (!element) {
+        element = new FakeElement();
+        elements.set(id, element);
+      }
+      return element;
+    },
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    visibilityState: 'visible',
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: documentStub,
+    fetch: (input: string, init?: FetchInit) => {
+      requests.push(input);
+      return fetchStub(input, init);
+    },
+  };
+  runWebApp(
+    `${source}\nglobalThis.__piViews = __exports;\nglobalThis.__require = __require;`,
+    sandbox,
+  );
+  const piViews = sandbox.__piViews as typeof import('../web/pi-views.ts');
+  const editor = sandbox.__require as (id: string) => typeof import('../web/editor.ts');
+  return {
+    piViews,
+    editorPath: new URL('../web/editor.ts', import.meta.url).pathname,
+    getEditor: () => editor(new URL('../web/editor.ts', import.meta.url).pathname),
+    requests,
+    setFetch(stub: FetchStub) {
+      fetchStub = stub;
+    },
+  };
+}
+
+test('行内编辑期间快照变化不重载编辑状态（避免重建 DOM）', async () => {
+  const { piViews, getEditor, requests, setFetch } = await loadPiViews();
+  const editor = getEditor();
+  const response = editResponse('session-s', [previewItem(0, 'user', 'hello')]);
+  const snapshotId = 'snap-new';
+  setFetch(async (input) => {
+    if (input.startsWith('/api/pi/current')) {
+      return ok({
+        state: 'ready',
+        instances: [],
+        snapshotId,
+        snapshot: {
+          capturedAt: '2026-01-01T00:00:00Z',
+          branchId: null,
+          systemPrompt: '',
+          messages: [],
+          tools: [],
+          model: null,
+          thinkingLevel: null,
+        },
+      });
+    }
+    return ok(response);
+  });
+
+  await editor.loadSessionEditState('session-s', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks([{ role: 'user', content: 'hello' }]);
+  assert.ok(hooks);
+  const units = editor.getSelectableUnitsForIndexes([0]);
+  const unit = units[0];
+  assert.ok(unit);
+  hooks.toggleUnits([unit], true);
+  assert.equal(editor.isInlineEditing(), true);
+
+  Object.assign(piViews.piEnv, {
+    getSessionId: () => 'session-s',
+    getMode: () => 'pi-current',
+    isPageSuspended: () => false,
+  });
+  piViews.piState.currentSnapshotId = 'snap-old';
+  piViews.piState.currentView = undefined;
+
+  await piViews.renderPiCurrent(true);
+
+  assert.equal(piViews.piState.currentSnapshotId, snapshotId);
+  assert.equal(piViews.piState.pendingEditReload, 'session-s');
+  assert.equal(
+    requests.filter((input) => input.includes('/context-edit')).length,
+    1,
+    '仅初始加载，不应在编辑期间再次读取编辑状态',
+  );
+});
