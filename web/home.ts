@@ -143,6 +143,7 @@ const pendingTrashPurges = new Map<string, { trashKind: 'loom' | 'pi' }>();
 const pendingPurgeAllOps: Array<{
   filterKey: string;
   kind: HomeSessionDeleteKind;
+  count: number | null;
 }> = [];
 let selectAllMatching = false;
 let homeDeleteQueue: Promise<void> = Promise.resolve();
@@ -340,8 +341,15 @@ function applyPendingHomeDeletes(
     };
   }
   const purgingTrash = pendingKindsFor(pendingPurgeAllOps, filterKey);
-  const adjustedTrashTotal =
-    purgingTrash.loom && purgingTrash.pi ? 0 : Math.max(0, trashTotal - pendingTrashPurges.size);
+  const purgedAllCount = pendingPurgeAllOps
+    .filter((op) => op.filterKey === filterKey)
+    .reduce((sum, op) => sum + (op.count ?? 0), 0);
+  const adjustedTrashTotal = Math.max(
+    0,
+    trashTotal -
+      (purgingTrash.loom && purgingTrash.pi && purgedAllCount === 0 ? trashTotal : purgedAllCount) -
+      pendingTrashPurges.size,
+  );
   const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
   const deletingAll = deleting.loom && deleting.pi;
   if (!pendingHomeDeletes.size && !deleting.loom && !deleting.pi) {
@@ -672,7 +680,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const actionView = homeView;
   selectAllMatching = false;
   selectedHomeSessions.clear();
-  const pendingPurgeOp = isTrashPurge && isAllMatching ? { filterKey, kind: selectedKind } : null;
+  const pendingPurgeOp =
+    isTrashPurge && isAllMatching
+      ? { filterKey, kind: selectedKind, count: finalState.selectedCount }
+      : null;
   const pendingDeleteOp =
     !isTrashPurge && isAllMatching ? { filterKey, kind: selectedKind, expiresAt } : null;
   if (isTrashPurge) {

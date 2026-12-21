@@ -8112,6 +8112,92 @@ test('delete and purge modals support selecting Loom-only or Pi-history category
   });
 });
 
+test('pending single-kind purge reduces trash count shown in active view', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath = `${activePath}&view=trash`;
+  const purgeGate = Promise.withResolvers<Response>();
+  const trashRow = (kind: 'loom' | 'pi') => ({
+    key: `session:trash-${kind}`,
+    sessionId: `trash-${kind}`,
+    sourceId: kind === 'pi' ? 'src-trash-pi' : null,
+    source: null,
+    conflict: false,
+    requests: 0,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 0,
+    cost: { amount: 0, covered: 0, count: 0 },
+    model: 'gpt-5',
+    updated: '2026-04-01T00:00:00.000Z',
+    sessionName: `回收站 ${kind}`,
+    firstUser: `回收站 ${kind}`,
+    loomDeleted: true,
+    trashKind: kind,
+    expiresAt: '2026-04-10T00:00:00.000Z',
+  });
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 0,
+      trashTotal: 4,
+      selectableTotal: 0,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [],
+    }),
+    [trashPath]: () => ({
+      format: 'summary',
+      total: 4,
+      trashTotal: 4,
+      selectableTotal: 4,
+      selectablePiTotal: 2,
+      selectableLoomTotal: 2,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [trashRow('loom'), trashRow('pi')],
+    }),
+    '/api/home/sessions/purge': () => purgeGate.promise,
+  });
+
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  await tick();
+  const selectAll = app.el('select-all-sessions');
+  const deleteBtn = app.el('delete-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  selectAll.checked = false;
+  selectAll.listeners.change?.();
+  deleteBtn.listeners.click?.();
+  const optionInputs = descendants([app.el('confirm-modal-options')]).filter(
+    (node) => node.tagName === 'input',
+  );
+  const piBox = optionInputs.find((node) => node.dataset.optionId === 'pi');
+  assert(piBox);
+  piBox.checked = false;
+  piBox.listeners.change?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await Promise.resolve();
+  assert.equal(app.el('home-view-trash').textContent, '回收站 (2)');
+
+  // Switching back to active while the single-kind purge is still in flight must not
+  // restore the stale trash total returned by the server.
+  app.el('home-view-active').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('home-view-trash').textContent, '回收站 (2)');
+  purgeGate.resolve(Response.json({ ok: true, purged: ['session:trash-loom'], blocked: [] }));
+  await tick();
+  await tick();
+});
+
 test('clicking a specific model in the overview chart filters home sessions and syncs clearing', async () => {
   const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
   const gptOpenaiPath = `${basePath}&model=gpt-5&provider=openai`;
