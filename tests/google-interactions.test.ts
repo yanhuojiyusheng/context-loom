@@ -313,6 +313,35 @@ test('Google Interactions SSE and JSON decode thoughts, text, tool calls, usage 
   assert.match(failedStatus.upstreamError ?? '', /backend failed/);
 });
 
+test('Google Interactions incomplete status is not marked complete', () => {
+  for (const [body, streaming] of [
+    [
+      sse([
+        {
+          event_type: 'interaction.completed',
+          interaction: { id: 'inter-incomplete', status: 'incomplete' },
+        },
+      ]),
+      true,
+    ],
+    [JSON.stringify({ id: 'inter-incomplete', status: 'incomplete', outputs: [] }), false],
+  ] as const) {
+    const decoded = decodeResponse(body, streaming);
+    assert.equal(decoded.complete, false);
+    assert.match(decoded.upstreamError ?? '', /incomplete/);
+  }
+  const requiresAction = decodeResponse(
+    sse([
+      {
+        event_type: 'interaction.completed',
+        interaction: { id: 'inter-action', status: 'requires_action' },
+      },
+    ]),
+    true,
+  );
+  assert.equal(requiresAction.complete, true);
+});
+
 test('pi routes Google Interactions calls through Loom proxy while leaving unsupported APIs untouched', async (t) => {
   t.mock.method(localTransport, 'fetch', async () => new Response('{}'));
   const model = {

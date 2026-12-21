@@ -341,7 +341,7 @@ export class GoogleInteractionsResponse {
       });
     }
     const status = typeof interaction.status === 'string' ? interaction.status : '';
-    if (status === 'completed' || status === 'requires_action' || status === 'incomplete') {
+    if (status === 'completed' || status === 'requires_action') {
       this.complete = true;
     } else if (status) {
       this.complete = false;
