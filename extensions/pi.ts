@@ -478,7 +478,9 @@ export function createPiProxyExtension(
     };
     const direct = !ready;
     if (direct) recoverService(ctx);
-    const state = { ready: false, bypassed: false };
+    // Treat a request as ready up front when the service was reachable at capture time:
+    // providers that never call onPayload would otherwise always fall back to direct.
+    const state = { ready: !direct, bypassed: false };
     attempts.set(request.id, state);
     const headers = {
       ...options?.headers,
