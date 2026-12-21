@@ -310,7 +310,7 @@ export class PiPayloadStore {
       await unlink(target).catch(() => {});
     }
     const removed = new Set(remove);
-    const expired = saved.filter((item) => removed.has(item.key));
+    const expired = saved.filter((item) => removed.has(item.key) && !liveKeys.has(item.key));
     if (this.backend && expired.length) await this.backend.deletePiPayloads(expired);
   }
 }

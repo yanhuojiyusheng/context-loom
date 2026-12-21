@@ -62,6 +62,37 @@ test('新旧缓存合并限制为最近 200 份，旧内容的最后引用释放
   }
 });
 
+test('后台清理保留仍待认领的 live 缓存', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-payload-live-'));
+  const storage = new AsyncStorage(':memory:');
+  try {
+    const payloads = new PiPayloadStore(dir, storage);
+    const liveBody = JSON.stringify({
+      model: 'live-model',
+      messages: [{ role: 'user', content: 'live request' }],
+    });
+    const liveKey = await payloads.put('live', liveBody);
+    const base = Date.now() + 60_000;
+    const seedKey = (index: number) => (0xa000 + index).toString(16).padStart(16, '0');
+    for (let i = 0; i < 220; i++) await storage.putPiPayload(seedKey(i), `seed ${i}`, base + i);
+    for (let i = 1; i < 20; i++)
+      await payloads.put(
+        `dummy-${i}`,
+        JSON.stringify({ messages: [{ role: 'user', content: `d${i}` }] }),
+      );
+    for (let i = 0; i < 200; i++) {
+      if ((await storage.readPiPayload(seedKey(0))) === undefined) break;
+      await setTimeout(5);
+    }
+    assert.equal(await storage.readPiPayload(seedKey(0)), undefined);
+    assert.equal(await payloads.read(liveKey), liveBody);
+    assert.equal(payloads.take('live', JSON.parse(liveBody)), liveKey);
+  } finally {
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('后台清理不能删除清单读取后重新捕获的缓存，包含同毫秒时间戳', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-payload-refresh-'));
   const storage = new AsyncStorage(':memory:');
