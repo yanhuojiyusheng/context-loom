@@ -249,7 +249,7 @@ export function createPiProxyExtension(
       return;
     }
     journalWarnings.delete(kind);
-    journalWarnings.set(kind, { count, reportedAt: now });
+    journalWarnings.set(kind, { count: 1, reportedAt: now });
     while (journalWarnings.size > 64) {
       const oldest = journalWarnings.keys().next().value;
       if (oldest === undefined) break;

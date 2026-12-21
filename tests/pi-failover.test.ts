@@ -11,6 +11,7 @@ import {
   type PiProvider,
 } from '../extensions/pi.ts';
 import { localTransport } from '../src/local-fetch.ts';
+import { PiRequestJournal } from '../src/pi-request-journal.ts';
 import { piProviderFixture } from './pi-provider-fixture.ts';
 
 async function listen(server: Server) {
@@ -405,6 +406,51 @@ test('shared recovery wakes sibling sessions in the same process', async () => {
     else process.env.LOOM_DATA_DIR = previousDir;
     if (previousUrl === undefined) delete process.env.LOOM_URL;
     else process.env.LOOM_URL = previousUrl;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('repeated journal warnings reset their count after each reporting window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-warning-window-'));
+  const fetch = localTransport.fetch;
+  const error = console.error;
+  const clock = Date.now;
+  let now = 200_000;
+  const warnings: string[] = [];
+  localTransport.fetch = async () => new Response('{}');
+  console.error = (...args) => {
+    warnings.push(args.join(' '));
+  };
+  Date.now = () => now;
+  const journal = new PiRequestJournal(dir, async () => {
+    throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  });
+  const fixture = piProviderFixture({ journal: { journal } });
+  const attempt = async () => {
+    await fixture.request(
+      { messages: [{ role: 'user', content: 'Preserve this request' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Answer' }], stopReason: 'stop' },
+    );
+    await journal.replay().catch(() => undefined);
+  };
+  try {
+    await fixture.start();
+    for (let n = 0; n < 3; n++) await attempt();
+    assert.equal(warnings.length, 1);
+    now += 30_001;
+    await attempt();
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[1] ?? '', /累计 4 次/);
+    now += 30_001;
+    await attempt();
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[2] ?? '', /累计 2 次/);
+  } finally {
+    await fixture.shutdown();
+    localTransport.fetch = fetch;
+    console.error = error;
+    Date.now = clock;
     await rm(dir, { recursive: true, force: true });
   }
 });
