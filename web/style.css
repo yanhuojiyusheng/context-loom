@@ -4015,6 +4015,10 @@ p.request-metadata {
   border-color: var(--accent);
   color: var(--on-accent);
 }
+.lang-toggle {
+  min-width: 48px;
+  text-align: center;
+}
 
 .settings-page {
   max-width: 860px;

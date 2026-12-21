@@ -6202,7 +6202,7 @@ test('home list shows elapsed update times and refreshes them while polling', as
     '23h',
     '1d',
     '7d',
-    new Date(clock.now - 604801000).toLocaleString(),
+    new Date(clock.now - 604801000).toLocaleString('zh-CN'),
   ]);
   clock.now += 2000;
   await view.poll();
@@ -6234,7 +6234,10 @@ test('home list orders all session sources by their newest update', async () => 
     rows.map((row) => row.children[1]?.children[0]?.title),
     ['conflict', 'combined', 'history', 'proxy', 'old', 'unknown'],
   );
-  assert.equal(rows[1]?.children[6]?.title, new Date('2026-01-05T00:00:00Z').toLocaleString());
+  assert.equal(
+    rows[1]?.children[6]?.title,
+    new Date('2026-01-05T00:00:00Z').toLocaleString('zh-CN'),
+  );
   assert.equal(rows[5]?.children[6]?.text(), '—');
 });
 

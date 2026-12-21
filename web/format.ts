@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 import type {
   BackendProfile,
   CacheStats,
@@ -123,13 +124,13 @@ export function compactWorkspacePath(cwd: string): string {
 }
 
 export function piCaptureLabel(kind: Summary['piCapture']): string {
-  if (kind === 'memory') return '内存会话';
-  if (kind === 'standalone') return 'Pi 独立调用';
+  if (kind === 'memory') return t('内存会话', 'In-Memory');
+  if (kind === 'standalone') return t('Pi 独立调用', 'Pi Standalone');
   return '';
 }
 
 export function workspaceFilterLabel(cwd: string): string {
-  return cwd === noWorkspaceFilter ? '未记录路径' : cwd;
+  return cwd === noWorkspaceFilter ? t('未记录路径', 'No Workspace') : cwd;
 }
 
 export function formatTrashBadge(data: HomeSessionRow): string {
@@ -137,9 +138,13 @@ export function formatTrashBadge(data: HomeSessionRow): string {
   const daysLeft = Number.isFinite(expiresMs)
     ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 86_400_000))
     : trashRetentionDays;
-  const expiryText = daysLeft > 0 ? `剩余 ${daysLeft} 天` : '即将清理';
-  const action = data.trashKind === 'pi' ? '双击从 Pi 恢复' : '双击恢复';
-  return ` · ${expiryText}（${action}）`;
+  const expiryText =
+    daysLeft > 0 ? t(`剩余 ${daysLeft} 天`, `${daysLeft}d left`) : t('即将清理', 'Expiring soon');
+  const action =
+    data.trashKind === 'pi'
+      ? t('双击从 Pi 恢复', 'double-click to restore from Pi')
+      : t('双击恢复', 'double-click to restore');
+  return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }
 
 export function allFilterKey(query: string, workspace: string, model = '', provider = ''): string {
@@ -163,8 +168,10 @@ export function previewOf(text: string): string {
     ' ',
   );
   const snippet = `${clipped.slice(0, 120)}${clipped.length > 120 ? '…' : ''}`;
-  if (clipped) return `${snippet} · ${text.length} 字符`;
-  return text.length ? `空白字符 · ${text.length} 字符` : '';
+  if (clipped) return t(`${snippet} · ${text.length} 字符`, `${snippet} · ${text.length} chars`);
+  return text.length
+    ? t(`空白字符 · ${text.length} 字符`, `Whitespace · ${text.length} chars`)
+    : '';
 }
 
 // 分组标题里的字符数只要数量级：递归累加字符串长度，不必对每条消息做一遍 JSON 序列化。
@@ -244,7 +251,7 @@ export function formatAxisTokens(value: number, axisMax: number): string {
 }
 
 export function formatBytes(value: number | undefined): string {
-  if (value === undefined) return '未知';
+  if (value === undefined) return t('未知', 'Unknown');
   if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
   if (value >= 1024) return `${(value / 1024).toFixed(2)} KiB`;
   return `${value} B`;
@@ -255,7 +262,7 @@ export function formatTokenChange(value: number): string {
 }
 
 export function tokenOrUnknown(value: number | undefined): string {
-  return value === undefined ? '未知' : formatTokens(value);
+  return value === undefined ? t('未知', 'Unknown') : formatTokens(value);
 }
 
 export function tokenLabel(tokens: number): string {
@@ -300,7 +307,7 @@ export function chipValue(value: unknown): { text: string; full: string } {
 export function callDescription(value: unknown): string {
   const call = object(value);
   const fn = object(call?.function);
-  return `${fn?.name ?? call?.name ?? '未知工具'}`;
+  return `${fn?.name ?? call?.name ?? t('未知工具', 'unknown_tool')}`;
 }
 
 // 工具调用的参数可能是 JSON 字符串（OpenAI），也可能已经是对象（pi／Anthropic）。

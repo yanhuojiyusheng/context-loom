@@ -21,6 +21,7 @@ import {
   trashRetentionDays,
   workspaceFilterLabel,
 } from './format.js';
+import { displayProvider, locale, t } from './i18n.js';
 import {
   markNoHistorySession,
   markPiCapture,
@@ -184,13 +185,16 @@ function renderSessionModelFilterChip(): void {
     sessionModelFilterChip.replaceChildren();
     return;
   }
-  const label = formatSessionModelLabel(sessionModelFilter, sessionProviderFilter);
-  const text = node('span', `模型：${label}`, 'session-model-filter-text');
-  text.title = `当前仅显示至少有一次请求使用过「${label}」的会话`;
+  const label = formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter));
+  const text = node('span', t(`模型：${label}`, `Model: ${label}`), 'session-model-filter-text');
+  text.title = t(
+    `当前仅显示至少有一次请求使用过「${label}」的会话`,
+    `Showing only sessions with at least one request using "${label}"`,
+  );
   const clear = node('button', '×', 'session-model-filter-clear');
   clear.type = 'button';
-  clear.setAttribute('aria-label', `清除模型筛选 ${label}`);
-  clear.title = '清除模型筛选';
+  clear.setAttribute('aria-label', t(`清除模型筛选 ${label}`, `Clear model filter ${label}`));
+  clear.title = t('清除模型筛选', 'Clear model filter');
   clear.addEventListener('click', () => {
     clearChartModelFilter();
     syncHomeModelFilter();
@@ -218,14 +222,19 @@ function renderWorkspaceOptions(): void {
   const { sessionWorkspaceSelect } = controls();
   const totalCount = homeWorkspaces.reduce((sum, item) => sum + item.count, 0);
   const options: HTMLOptionElement[] = [];
-  const allOption = node('option', totalCount > 0 ? `全部路径 (${totalCount})` : '全部路径');
+  const allOption = node(
+    'option',
+    totalCount > 0
+      ? t(`全部路径 (${totalCount})`, `All Workspaces (${totalCount})`)
+      : t('全部路径', 'All Workspaces'),
+  );
   allOption.value = '';
   options.push(allOption);
   let selectedFound = sessionWorkspace === '';
   for (const item of homeWorkspaces) {
     const value = item.cwd ?? noWorkspaceFilter;
     if (value === sessionWorkspace) selectedFound = true;
-    const label = item.cwd ?? '未记录路径';
+    const label = item.cwd ?? t('未记录路径', 'No Workspace');
     const option = node('option', `${label} (${item.count})`);
     option.value = value;
     options.push(option);
@@ -239,14 +248,18 @@ function renderWorkspaceOptions(): void {
   sessionWorkspaceSelect.value = sessionWorkspace;
   sessionWorkspaceSelect.title = sessionWorkspace
     ? workspaceFilterLabel(sessionWorkspace)
-    : '全部路径';
+    : t('全部路径', 'All Workspaces');
 }
 
 function syncHomeViewControls(): void {
   const { homeViewActiveButton, homeViewTrashButton } = controls();
   homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
   homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
-  homeViewTrashButton.textContent = homeTrashTotal > 0 ? `回收站 (${homeTrashTotal})` : '回收站';
+  homeViewActiveButton.textContent = t('会话', 'Sessions');
+  homeViewTrashButton.textContent =
+    homeTrashTotal > 0
+      ? t(`回收站 (${homeTrashTotal})`, `Trash (${homeTrashTotal})`)
+      : t('回收站', 'Trash');
 }
 
 function setHomeView(next: HomeView): void {
@@ -425,39 +438,64 @@ function syncHomeSelectionControls(): void {
     !selectAllMatching && pageSelected > 0 && pageSelected < pageTotal;
   if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
   else removeClass(selectAllSessions, 'is-select-all-matching');
-  const scopeLabel =
-    sessionQuery || sessionWorkspace || sessionModelFilter || sessionProviderFilter
-      ? '全部匹配'
-      : '全部';
+  const hasScopeFilter = Boolean(
+    sessionQuery || sessionWorkspace || sessionModelFilter || sessionProviderFilter,
+  );
+  const scopeLabel = hasScopeFilter ? t('全部匹配', 'all matching') : t('全部', 'all');
+  const scopeTitleLabel = hasScopeFilter ? t('全部匹配', 'All Matching') : t('全部', 'All');
   const selectAllLabel = selectAllMatching
-    ? `已选择${scopeLabel} (${allTotal})，再次点击取消全选`
+    ? t(
+        `已选择${scopeLabel} (${allTotal})，再次点击取消全选`,
+        `Selected ${scopeLabel} (${allTotal}); click again to deselect all`,
+      )
     : pageTotal === 0 && allTotal > 0
-      ? `本页无可选项，点击选择${scopeLabel} (${allTotal})`
+      ? t(
+          `本页无可选项，点击选择${scopeLabel} (${allTotal})`,
+          `Nothing selectable on this page; click to select ${scopeLabel} (${allTotal})`,
+        )
       : pageAllSelected && hasMorePages
-        ? `已选当前页 (${pageTotal})，再次点击选择${scopeLabel} (${allTotal})`
+        ? t(
+            `已选当前页 (${pageTotal})，再次点击选择${scopeLabel} (${allTotal})`,
+            `Selected current page (${pageTotal}); click again to select ${scopeLabel} (${allTotal})`,
+          )
         : pageAllSelected
-          ? `已选当前页 (${pageTotal})，再次点击取消全选`
-          : '选择当前页所有项';
+          ? t(
+              `已选当前页 (${pageTotal})，再次点击取消全选`,
+              `Selected current page (${pageTotal}); click again to deselect all`,
+            )
+          : t('选择当前页所有项', 'Select all items on current page');
   selectAllSessions.title = selectAllLabel;
   selectAllSessions.setAttribute('aria-label', selectAllLabel);
   if (selectAllMatching) {
     sessionSelectionHint.hidden = false;
-    sessionSelectionHint.textContent = `已选择${scopeLabel} (${allTotal})，再次点击多选框取消`;
+    sessionSelectionHint.textContent = t(
+      `已选择${scopeLabel} (${allTotal})，再次点击多选框取消`,
+      `Selected ${scopeLabel} (${allTotal}); click checkbox again to clear`,
+    );
   } else if (pageAllSelected && hasMorePages) {
     sessionSelectionHint.hidden = false;
-    sessionSelectionHint.textContent = `已选当前页 (${pageTotal})，再次点击多选框选择${scopeLabel} (${allTotal})`;
+    sessionSelectionHint.textContent = t(
+      `已选当前页 (${pageTotal})，再次点击多选框选择${scopeLabel} (${allTotal})`,
+      `Selected current page (${pageTotal}); click checkbox again to select ${scopeLabel} (${allTotal})`,
+    );
   } else {
     sessionSelectionHint.hidden = true;
     sessionSelectionHint.textContent = '';
   }
   deleteSessionsButton.hidden = effectiveSelected === 0;
   deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
-  const actionVerb = homeView === 'trash' ? '永久清空' : '删除';
+  const actionVerb = homeView === 'trash' ? t('永久清空', 'Purge') : t('删除', 'Delete');
   deleteSessionsButton.textContent = selectAllMatching
-    ? `${actionVerb}${scopeLabel} (${effectiveSelected})`
+    ? t(
+        `${actionVerb}${scopeLabel} (${effectiveSelected})`,
+        `${actionVerb} ${scopeTitleLabel} (${effectiveSelected})`,
+      )
     : effectiveSelected > 0
-      ? `${actionVerb}所选 (${effectiveSelected})`
-      : `${actionVerb}所选`;
+      ? t(
+          `${actionVerb}所选 (${effectiveSelected})`,
+          `${actionVerb} Selected (${effectiveSelected})`,
+        )
+      : t(`${actionVerb}所选`, `${actionVerb} Selected`);
   for (const [key, checkbox] of homeRowCheckboxes) {
     const selected = selectedHomeSessions.has(key);
     checkbox.checked = selected;
@@ -495,13 +533,20 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       availableLoomCount > 0) ||
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
+  const displayedModelLabel = sessionModelFilter
+    ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
+    : '';
   const filterScopeText = [
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
-    sessionModelFilter
-      ? `使用过模型「${formatSessionModelLabel(sessionModelFilter, sessionProviderFilter)}」的`
-      : '',
+    displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
   ].join('');
+  const filterScopePartsEn = [
+    sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
+    displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
+    sessionQuery ? `matching "${sessionQuery}"` : '',
+  ].filter(Boolean);
+  const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
   const resolveCategoryState = () => {
     const includeLoom = showCategoryOptions
       ? categoryChoice.loom
@@ -543,34 +588,70 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   };
   const buildBreakdownSuffix = (kind: HomeSessionDeleteKind | null) =>
     kind === 'all' && allBreakdown
-      ? `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`
+      ? t(
+          `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`,
+          ` (${allBreakdown.piCount} with Pi history, ${allBreakdown.loomOnlyCount} Loom-only)`,
+        )
       : '';
   const buildTargetPhrase = (kind: HomeSessionDeleteKind, selectedCount: number | null) => {
     if (isAllMatching) {
-      if (kind === 'all') return `${filterScopeText}全部 ${count} 个会话`;
-      const kindLabel = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-      return `${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabel}`;
+      if (kind === 'all') {
+        return t(
+          `${filterScopeText}全部 ${count} 个会话`,
+          `all ${count} ${count === 1 ? 'session' : 'sessions'}${filterScopeSuffixEn}`,
+        );
+      }
+      const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+      const kindLabelEn =
+        kind === 'loom'
+          ? selectedCount === 1
+            ? 'Loom-only session'
+            : 'Loom-only sessions'
+          : selectedCount === 1
+            ? 'session with Pi history'
+            : 'sessions with Pi history';
+      return t(
+        `${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabelZh}`,
+        `${selectedCount !== null ? `${selectedCount} ` : 'all '}${kindLabelEn}${filterScopeSuffixEn}`,
+      );
     }
-    if (kind === 'all')
-      return isTrashPurge ? `选中的 ${count} 个回收站会话` : `选中的 ${count} 个会话`;
-    const kindLabel = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
-    return `选中的 ${selectedCount ?? 0} 个${kindLabel}`;
+    if (kind === 'all') {
+      return isTrashPurge
+        ? t(
+            `选中的 ${count} 个回收站会话`,
+            `${count} selected trashed ${count === 1 ? 'session' : 'sessions'}`,
+          )
+        : t(`选中的 ${count} 个会话`, `${count} selected ${count === 1 ? 'session' : 'sessions'}`);
+    }
+    const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+    const n = selectedCount ?? 0;
+    const kindLabelEn =
+      kind === 'loom'
+        ? n === 1
+          ? 'Loom-only session'
+          : 'Loom-only sessions'
+        : n === 1
+          ? 'session with Pi history'
+          : 'sessions with Pi history';
+    return t(`选中的 ${n} 个${kindLabelZh}`, `${n} selected ${kindLabelEn}`);
   };
   const buildFirstStep = (): ConfirmDialogStep => {
     const state = resolveCategoryState();
     const optionFields = showCategoryOptions
       ? {
-          optionsTitle: `按类型选择要${isTrashPurge ? '永久清空' : '移入回收站'}的会话`,
+          optionsTitle: isTrashPurge
+            ? t('按类型选择要永久清空的会话', 'Select session types to permanently purge')
+            : t('按类型选择要移入回收站的会话', 'Select session types to move to Trash'),
           options: [
             {
               id: 'loom',
-              label: 'Loom 独占会话',
+              label: t('Loom 独占会话', 'Loom-only sessions'),
               count: availableLoomCount,
               checked: categoryChoice.loom,
             },
             {
               id: 'pi',
-              label: '含 Pi 历史会话',
+              label: t('含 Pi 历史会话', 'Sessions with Pi history'),
               count: availablePiCount,
               checked: categoryChoice.pi,
             },
@@ -583,10 +664,24 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       : {};
     if (state.kind === null) {
       return {
-        title: isTrashPurge ? '永久清空回收站' : '移入回收站',
-        message: `请至少勾选一种要${isTrashPurge ? '永久清空' : '移入回收站'}的会话类型。`,
+        title: isTrashPurge
+          ? t('永久清空回收站', 'Permanently Purge Trash')
+          : t('移入回收站', 'Move to Trash'),
+        message: isTrashPurge
+          ? t(
+              '请至少勾选一种要永久清空的会话类型。',
+              'Please select at least one session type to permanently purge.',
+            )
+          : t(
+              '请至少勾选一种要移入回收站的会话类型。',
+              'Please select at least one session type to move to Trash.',
+            ),
         ...optionFields,
-        confirmLabel: isAllMatching ? '下一步' : isTrashPurge ? '永久清空' : '移入回收站',
+        confirmLabel: isAllMatching
+          ? t('下一步', 'Next')
+          : isTrashPurge
+            ? t('永久清空', 'Purge Permanently')
+            : t('移入回收站', 'Move to Trash'),
         confirmDisabled: true,
         tone: 'danger',
       };
@@ -596,25 +691,45 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       if (state.includeLoom) {
         details.push(
           state.selectedLoomCount !== null
-            ? `${state.selectedLoomCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`
-            : 'Loom 独占会话的数据将被永久删除，无法恢复。',
+            ? t(
+                `${state.selectedLoomCount} 个 Loom 独占会话的数据将被永久删除，无法恢复。`,
+                `Data for ${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will be permanently deleted and cannot be recovered.`,
+              )
+            : t(
+                'Loom 独占会话的数据将被永久删除，无法恢复。',
+                'Data for Loom-only sessions will be permanently deleted and cannot be recovered.',
+              ),
         );
       }
       if (state.includePi) {
         details.push(
           state.selectedPiCount !== null
-            ? `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`
-            : '含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。',
+            ? t(
+                `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
+                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be permanently removed from Trash (Pi history files on disk will not be deleted).`,
+              )
+            : t(
+                '含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。',
+                'Sessions with Pi history will be permanently removed from Trash (Pi history files on disk will not be deleted).',
+              ),
         );
       }
-      details.push('汇总页中的历史费用统计将继续永久保留。');
+      details.push(
+        t(
+          '汇总页中的历史费用统计将继续永久保留。',
+          'Historical cost totals in the overview will continue to be preserved permanently.',
+        ),
+      );
       const prefix = isAllMatching ? '回收站中' : '';
       return {
-        title: '永久清空回收站',
-        message: `确定永久清空${prefix}${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
+        title: t('永久清空回收站', 'Permanently Purge Trash'),
+        message: t(
+          `确定永久清空${prefix}${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
+          `Permanently purge ${buildTargetPhrase(state.kind, state.selectedCount)}${isAllMatching ? ' from Trash' : ''}?${buildBreakdownSuffix(state.kind)}`,
+        ),
         ...optionFields,
         details,
-        confirmLabel: isAllMatching ? '下一步' : '永久清空',
+        confirmLabel: isAllMatching ? t('下一步', 'Next') : t('永久清空', 'Purge Permanently'),
         tone: 'danger',
       };
     }
@@ -622,24 +737,42 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       details.push(
         state.selectedLoomCount !== null
           ? isAllMatching
-            ? `${state.selectedLoomCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`
-            : `${state.selectedLoomCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`
-          : `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+            ? t(
+                `${state.selectedLoomCount} 个 Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+                `${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will stay in Trash for ${trashRetentionDays} days (double-click to restore) before automatic permanent cleanup.`,
+              )
+            : t(
+                `${state.selectedLoomCount} 个 Loom 独占会话将移入回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期自动清理。`,
+                `${state.selectedLoomCount} Loom-only ${state.selectedLoomCount === 1 ? 'session' : 'sessions'} will be moved to Trash for ${trashRetentionDays} days (double-click to restore) before automatic cleanup.`,
+              )
+          : t(
+              `Loom 独占会话将在回收站保留 ${trashRetentionDays} 天，期间可双击恢复，到期后自动彻底清理。`,
+              `Loom-only sessions will stay in Trash for ${trashRetentionDays} days (double-click to restore) before automatic permanent cleanup.`,
+            ),
       );
     }
     if (state.includePi) {
       details.push(
         state.selectedPiCount !== null
-          ? `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`
-          : `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+          ? t(
+              `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+              `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
+            )
+          : t(
+              `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+              `Sessions with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
+            ),
       );
     }
     return {
-      title: '移入回收站',
-      message: `确定将${buildTargetPhrase(state.kind, state.selectedCount)}移入回收站？${buildBreakdownSuffix(state.kind)}`,
+      title: t('移入回收站', 'Move to Trash'),
+      message: t(
+        `确定将${buildTargetPhrase(state.kind, state.selectedCount)}移入回收站？${buildBreakdownSuffix(state.kind)}`,
+        `Move ${buildTargetPhrase(state.kind, state.selectedCount)} to Trash?${buildBreakdownSuffix(state.kind)}`,
+      ),
       ...optionFields,
       details,
-      confirmLabel: isAllMatching ? '下一步' : '移入回收站',
+      confirmLabel: isAllMatching ? t('下一步', 'Next') : t('移入回收站', 'Move to Trash'),
       tone: 'danger',
     };
   };
@@ -650,15 +783,21 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       const kind = state.kind ?? 'all';
       return isTrashPurge
         ? {
-            title: '再次确认永久清空',
-            message: `此操作不可恢复，确定永久清空回收站中${buildTargetPhrase(kind, state.selectedCount)}吗？${buildBreakdownSuffix(kind)}`,
-            confirmLabel: '确认永久清空',
+            title: t('再次确认永久清空', 'Confirm Permanent Purge'),
+            message: t(
+              `此操作不可恢复，确定永久清空回收站中${buildTargetPhrase(kind, state.selectedCount)}吗？${buildBreakdownSuffix(kind)}`,
+              `This cannot be undone. Permanently purge ${buildTargetPhrase(kind, state.selectedCount)} from Trash?${buildBreakdownSuffix(kind)}`,
+            ),
+            confirmLabel: t('确认永久清空', 'Confirm Purge'),
             tone: 'danger',
           }
         : {
-            title: '再次确认移入回收站',
-            message: `确定要将${buildTargetPhrase(kind, state.selectedCount)}移入回收站吗？${buildBreakdownSuffix(kind)}`,
-            confirmLabel: '确认移入回收站',
+            title: t('再次确认移入回收站', 'Confirm Move to Trash'),
+            message: t(
+              `确定要将${buildTargetPhrase(kind, state.selectedCount)}移入回收站吗？${buildBreakdownSuffix(kind)}`,
+              `Move ${buildTargetPhrase(kind, state.selectedCount)} to Trash?${buildBreakdownSuffix(kind)}`,
+            ),
+            confirmLabel: t('确认移入回收站', 'Confirm Move to Trash'),
             tone: 'danger',
           };
     });
@@ -764,17 +903,31 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         homeEnv.onShowError(
           new Error(
             isTrashPurge
-              ? `${result.blocked.length} 个会话存在正在进行的请求，暂未永久清空。`
-              : `${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`,
+              ? t(
+                  `${result.blocked.length} 个会话存在正在进行的请求，暂未永久清空。`,
+                  `${result.blocked.length} ${result.blocked.length === 1 ? 'session has' : 'sessions have'} in-flight requests and could not be purged.`,
+                )
+              : t(
+                  `${result.blocked.length} 个会话存在正在进行的请求，暂未移入回收站。`,
+                  `${result.blocked.length} ${result.blocked.length === 1 ? 'session has' : 'sessions have'} in-flight requests and could not be moved to Trash.`,
+                ),
           ),
           errorScope,
         );
       } else {
         homeEnv.onClearOperationError(errorScope);
-        showToast(isTrashPurge ? '已永久清空所选会话' : '已移入回收站');
+        showToast(
+          isTrashPurge
+            ? t('已永久清空所选会话', 'Selected sessions permanently purged')
+            : t('已移入回收站', 'Moved to Trash'),
+        );
       }
     } catch (error) {
-      homeEnv.onShowError(error, errorScope, isTrashPurge ? '清空回收站' : '删除会话');
+      homeEnv.onShowError(
+        error,
+        errorScope,
+        isTrashPurge ? t('清空回收站', 'Purge Trash') : t('删除会话', 'Delete Sessions'),
+      );
     } finally {
       if (isTrashPurge) {
         if (pendingPurgeOp) {
@@ -811,11 +964,11 @@ async function restoreTrashedSession(target: {
       body: JSON.stringify(target),
     });
     homeEnv.onClearOperationError(errorScope);
-    showToast('会话已恢复');
+    showToast(t('会话已恢复', 'Session restored'));
     await homeEnv.onRefresh();
     void refreshPi();
   } catch (error) {
-    homeEnv.onShowError(error, errorScope, '恢复会话');
+    homeEnv.onShowError(error, errorScope, t('恢复会话', 'Restore Session'));
   } finally {
     homeSessionActionPending = false;
     syncHomeSelectionControls();
@@ -897,7 +1050,7 @@ export function initHomeControls(): void {
     sessionPage = 0;
     elements.sessionWorkspaceSelect.title = sessionWorkspace
       ? workspaceFilterLabel(sessionWorkspace)
-      : '全部路径';
+      : t('全部路径', 'All Workspaces');
     syncHomeSelectionControls();
     void homeEnv.onRefresh();
   });
@@ -1108,7 +1261,7 @@ export function refreshSessionTimes(): void {
     cell.textContent = !Number.isFinite(seconds)
       ? '—'
       : elapsed > 7 * 86400000
-        ? date.toLocaleString()
+        ? date.toLocaleString(locale())
         : seconds >= 86400
           ? `${Math.floor(seconds / 86400)}d`
           : seconds >= 3600
@@ -1141,46 +1294,49 @@ function renderSessionPagination(): void {
   const pagination = el('session-pagination');
   pagination.replaceChildren();
   if (homeSessionTotal > sessionsPerPage) {
-    const first = node('button', '首页');
+    const first = node('button', t('首页', 'First'));
     first.type = 'button';
     first.disabled = sessionPage === 0;
     first.addEventListener('click', () => {
       requestSessionPage(0);
     });
-    const previous = node('button', '上一页');
+    const previous = node('button', t('上一页', 'Prev'));
     previous.type = 'button';
     previous.disabled = sessionPage === 0;
     previous.addEventListener('click', () => {
       requestSessionPage(sessionPage - 1);
     });
-    const next = node('button', '下一页');
+    const next = node('button', t('下一页', 'Next'));
     next.type = 'button';
     next.disabled = sessionPage === pages - 1;
     next.addEventListener('click', () => {
       requestSessionPage(sessionPage + 1);
     });
-    const last = node('button', '尾页');
+    const last = node('button', t('尾页', 'Last'));
     last.type = 'button';
     last.disabled = sessionPage === pages - 1;
     last.addEventListener('click', () => {
       requestSessionPage(pages - 1);
     });
-    const label = node('label', '跳至 ');
+    const label = node('label', t('跳至 ', 'Go to '));
     const input = node('input');
     input.type = 'number';
     input.min = '1';
     input.max = String(pages);
     input.step = '1';
-    input.setAttribute('aria-label', '跳转页码');
+    input.setAttribute('aria-label', t('跳转页码', 'Go to page'));
     label.append(input);
-    const jump = node('button', '跳转');
+    const jump = node('button', t('跳转', 'Go'));
     jump.type = 'button';
     const error = node('span', '', 'pagination-error');
     error.setAttribute('role', 'status');
     const go = () => {
       const page = Number(input.value);
       if (!input.value.trim() || !Number.isInteger(page) || page < 1 || page > pages) {
-        error.textContent = `请输入 1 到 ${pages} 的整数页码`;
+        error.textContent = t(
+          `请输入 1 到 ${pages} 的整数页码`,
+          `Enter a whole page number between 1 and ${pages}`,
+        );
         return;
       }
       requestSessionPage(page - 1);
@@ -1192,7 +1348,7 @@ function renderSessionPagination(): void {
     pagination.append(
       first,
       previous,
-      node('span', `第 ${sessionPage + 1} / ${pages} 页`),
+      node('span', t(`第 ${sessionPage + 1} / ${pages} 页`, `Page ${sessionPage + 1} / ${pages}`)),
       next,
       last,
       label,
@@ -1211,18 +1367,30 @@ function renderHomeSummary(): void {
   syncHomeViewControls();
   renderWorkspaceOptions();
   renderSessionModelFilterChip();
-  const staleSuffix = homeState.rowsStale ? '（更新中）' : '';
+  const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
   const hasActiveFilter = Boolean(
     sessionQuery || sessionModelFilter || sessionProviderFilter || sessionWorkspace,
   );
   el('session-count').textContent =
     homeView === 'trash'
       ? hasActiveFilter
-        ? `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
-        : `回收站 ${homeSessionTotal} 个会话${staleSuffix}`
+        ? t(
+            `回收站找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
+            `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
+          )
+        : t(
+            `回收站 ${homeSessionTotal} 个会话${staleSuffix}`,
+            `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
+          )
       : hasActiveFilter
-        ? `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`
-        : `${homeSessionTotal} 个会话${staleSuffix}`;
+        ? t(
+            `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
+            `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+          )
+        : t(
+            `${homeSessionTotal} 个会话${staleSuffix}`,
+            `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+          );
   const list = el('sessions');
   list.replaceChildren();
   homeSelectableEntries = [];
@@ -1247,7 +1415,10 @@ function renderHomeSummary(): void {
     const canSelect = homeView === 'trash' ? isDeleted : !isDeleted;
     if (!canSelect) {
       checkbox.disabled = true;
-      checkbox.setAttribute('aria-label', `${displayTitle}（回收站）`);
+      checkbox.setAttribute(
+        'aria-label',
+        t(`${displayTitle}（回收站）`, `${displayTitle} (Trash)`),
+      );
     } else {
       addClass(selectCell, 'is-clickable');
       const entry: HomeSelectionEntry = {
@@ -1266,7 +1437,9 @@ function renderHomeSummary(): void {
       checkbox.disabled = homeSessionActionPending;
       checkbox.setAttribute(
         'aria-label',
-        homeView === 'trash' ? `选择回收站会话 ${displayTitle}` : `选择会话 ${displayTitle}`,
+        homeView === 'trash'
+          ? t(`选择回收站会话 ${displayTitle}`, `Select trashed session ${displayTitle}`)
+          : t(`选择会话 ${displayTitle}`, `Select session ${displayTitle}`),
       );
       const applySelection = (nextChecked: boolean) => {
         if (nextChecked) selectedHomeSessions.set(data.key, entry);
@@ -1296,8 +1469,14 @@ function renderHomeSummary(): void {
     if (isDeleted) {
       const isPiTrash = data.trashKind === 'pi';
       row.title = isPiTrash
-        ? '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复'
-        : '该会话在回收站中（7 天后自动清理），双击可恢复';
+        ? t(
+            '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
+            'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+          )
+        : t(
+            '该会话在回收站中（7 天后自动清理），双击可恢复',
+            'In Trash (auto-purged after 7 days). Double-click to restore.',
+          );
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
@@ -1306,17 +1485,33 @@ function renderHomeSummary(): void {
         const confirmed = await confirmDialog(
           isPiTrash
             ? {
-                title: '从 Pi 历史恢复会话',
-                message: `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
-                details: ['恢复后将重新同步该会话的历史记录，并移出回收站。'],
-                confirmLabel: '从 Pi 历史恢复',
+                title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                message: t(
+                  `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
+                  `Restore "${displayTitle}" from local Pi history?`,
+                ),
+                details: [
+                  t(
+                    '恢复后将重新同步该会话的历史记录，并移出回收站。',
+                    'History for this session will be re-synced and moved out of Trash.',
+                  ),
+                ],
+                confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
                 tone: 'primary',
               }
             : {
-                title: '恢复会话',
-                message: `确定将「${displayTitle}」从回收站恢复？`,
-                details: ['恢复后会话将回到正常列表，不会在 7 天到期时被清理。'],
-                confirmLabel: '立即恢复',
+                title: t('恢复会话', 'Restore Session'),
+                message: t(
+                  `确定将「${displayTitle}」从回收站恢复？`,
+                  `Restore "${displayTitle}" from Trash?`,
+                ),
+                details: [
+                  t(
+                    '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
+                    'The session will return to the active list and will not be auto-purged after 7 days.',
+                  ),
+                ],
+                confirmLabel: t('立即恢复', 'Restore Now'),
                 tone: 'primary',
               },
         );
@@ -1341,35 +1536,60 @@ function renderHomeSummary(): void {
           : null;
     if (workspaceCwd) {
       const badge = node('small', compactWorkspacePath(workspaceCwd), 'session-workspace-badge');
-      badge.title = `工作目录：${workspaceCwd}`;
+      badge.title = t(`工作目录：${workspaceCwd}`, `Workspace: ${workspaceCwd}`);
       title.append(badge);
     }
     if (isDeleted) title.append(node('small', formatTrashBadge(data), 'session-coverage'));
     markNoHistorySession(title, data);
     if (data.source && data.conflict)
-      title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
+      title.append(
+        node(
+          'small',
+          t(' · 来源冲突（归属不确定）', ' · Source conflict (ownership uncertain)'),
+          'session-coverage',
+        ),
+      );
     markPiCapture(title, data.piCapture);
     const count = node('td', String(data.requests), 'session-num-col');
     if (data.interrupted)
-      count.append(node('small', `${data.interrupted} 条残缺`, 'session-coverage session-subline'));
+      count.append(
+        node(
+          'small',
+          t(`${data.interrupted} 条残缺`, `${data.interrupted} incomplete`),
+          'session-coverage session-subline',
+        ),
+      );
     if (data.source?.replies)
       count.append(
-        node('small', `pi ${data.source.replies} 条回复`, 'session-coverage session-subline'),
+        node(
+          'small',
+          t(
+            `pi ${data.source.replies} 条回复`,
+            `pi ${data.source.replies} ${data.source.replies === 1 ? 'reply' : 'replies'}`,
+          ),
+          'session-coverage session-subline',
+        ),
       );
     const tokens = node(
       'td',
-      data.tokens === null ? '未知' : formatTokens(data.tokens),
+      data.tokens === null ? t('未知', 'Unknown') : formatTokens(data.tokens),
       'session-num-col',
     );
     tokens.title =
       data.requests === 0 && data.tokens !== null
-        ? '来自 Pi 历史记录的回复累计用量；历史上下文重复计入。'
-        : `${data.tokenCount}/${data.requests} 次请求有完整用量；历史上下文重复计入。`;
+        ? t(
+            '来自 Pi 历史记录的回复累计用量；历史上下文重复计入。',
+            'Cumulative reply usage from Pi history; historical context is counted per turn.',
+          )
+        : t(
+            `${data.tokenCount}/${data.requests} 次请求有完整用量；历史上下文重复计入。`,
+            `${data.tokenCount}/${data.requests} requests with complete usage; historical context is counted per request.`,
+          );
     if (data.tokenCount > 0 && data.tokenCount < data.requests)
       tokens.append(
         node(
           'small',
-          `（${data.tokenCount}/${data.requests}）`,
+          t(`（${data.tokenCount}/${data.requests}）`, `(${data.tokenCount}/${data.requests})`),
           'session-coverage session-subline',
         ),
       );
@@ -1379,15 +1599,21 @@ function renderHomeSummary(): void {
         ? data.cost.amount > 0 && data.cost.amount < 0.0001
           ? '<$0.0001'
           : `$${data.cost.amount.toFixed(4)}`
-        : '未知',
+        : t('未知', 'Unknown'),
       'session-num-col',
     );
-    cost.title = `${data.cost.covered}/${data.cost.count} 条记录有费用；按官方价格估算。`;
+    cost.title = t(
+      `${data.cost.covered}/${data.cost.count} 条记录有费用；按官方价格估算。`,
+      `${data.cost.covered}/${data.cost.count} records priced; estimated from official pricing.`,
+    );
     if (data.cost.covered > 0 && data.cost.covered < data.cost.count)
       cost.append(
         node(
           'small',
-          `（${data.cost.covered}/${data.cost.count}）`,
+          t(
+            `（${data.cost.covered}/${data.cost.count}）`,
+            `(${data.cost.covered}/${data.cost.count})`,
+          ),
           'session-coverage session-subline',
         ),
       );
@@ -1396,7 +1622,7 @@ function renderHomeSummary(): void {
     const time = node('td', '—', 'session-time-col');
     if (data.updated) {
       time.dataset.updatedAt = data.updated;
-      time.title = new Date(data.updated).toLocaleString();
+      time.title = new Date(data.updated).toLocaleString(locale());
     }
     row.append(selectCell, title, count, tokens, cost, modelCell, time);
     list.append(row);
@@ -1405,45 +1631,74 @@ function renderHomeSummary(): void {
   if (!homeState.rows?.length) {
     const row = node('tr');
     const modelLabelText = sessionModelFilter
-      ? formatSessionModelLabel(sessionModelFilter, sessionProviderFilter)
+      ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
       : '';
     const workspaceLabelText = sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
-    const modelWorkspaceScope =
+    const modelWorkspaceScopeZh =
       modelLabelText && workspaceLabelText
         ? `位于路径「${workspaceLabelText}」且使用过模型「${modelLabelText}」`
         : '';
-    const pendingSuffix = '（会话列表仍在更新，稍后会自动刷新）';
+    const modelWorkspaceScopeEn =
+      modelLabelText && workspaceLabelText
+        ? `in workspace "${workspaceLabelText}" using model "${modelLabelText}"`
+        : '';
+    const pendingSuffixZh = '（会话列表仍在更新，稍后会自动刷新）';
+    const pendingSuffixEn = ' (session list is still updating and will refresh automatically)';
     const activeEmptyText = sessionQuery
       ? homeState.rowsPending
-        ? `未找到匹配会话${pendingSuffix}。`
-        : '未找到匹配该标题的会话。'
-      : modelWorkspaceScope
+        ? t(`未找到匹配会话${pendingSuffixZh}。`, `No matching sessions found${pendingSuffixEn}.`)
+        : t('未找到匹配该标题的会话。', 'No sessions matching that title.')
+      : modelWorkspaceScopeZh
         ? homeState.rowsPending
-          ? `未找到${modelWorkspaceScope}的会话${pendingSuffix}。`
-          : `未找到${modelWorkspaceScope}的会话。`
+          ? t(
+              `未找到${modelWorkspaceScopeZh}的会话${pendingSuffixZh}。`,
+              `No sessions found ${modelWorkspaceScopeEn}${pendingSuffixEn}.`,
+            )
+          : t(
+              `未找到${modelWorkspaceScopeZh}的会话。`,
+              `No sessions found ${modelWorkspaceScopeEn}.`,
+            )
         : modelLabelText
           ? homeState.rowsPending
-            ? `未找到使用过模型「${modelLabelText}」的会话${pendingSuffix}。`
-            : `未找到使用过模型「${modelLabelText}」的会话。`
+            ? t(
+                `未找到使用过模型「${modelLabelText}」的会话${pendingSuffixZh}。`,
+                `No sessions found using model "${modelLabelText}"${pendingSuffixEn}.`,
+              )
+            : t(
+                `未找到使用过模型「${modelLabelText}」的会话。`,
+                `No sessions found using model "${modelLabelText}".`,
+              )
           : workspaceLabelText
             ? homeState.rowsPending
-              ? `该路径下暂无会话${pendingSuffix}。`
-              : '该路径下暂无会话。'
+              ? t(
+                  `该路径下暂无会话${pendingSuffixZh}。`,
+                  `No sessions in this workspace${pendingSuffixEn}.`,
+                )
+              : t('该路径下暂无会话。', 'No sessions in this workspace.')
             : homeState.rowsPending
-              ? '正在准备会话列表，稍后会自动更新。'
-              : '暂无会话。';
+              ? t(
+                  '正在准备会话列表，稍后会自动更新。',
+                  'Preparing session list; will update automatically.',
+                )
+              : t('暂无会话。', 'No sessions yet.');
     const cell = node(
       'td',
       homeView === 'trash'
         ? sessionQuery
-          ? '回收站中未找到匹配该标题的会话。'
-          : modelWorkspaceScope
-            ? `回收站中未找到${modelWorkspaceScope}的会话。`
+          ? t('回收站中未找到匹配该标题的会话。', 'No trashed sessions matching that title.')
+          : modelWorkspaceScopeZh
+            ? t(
+                `回收站中未找到${modelWorkspaceScopeZh}的会话。`,
+                `No trashed sessions found ${modelWorkspaceScopeEn}.`,
+              )
             : modelLabelText
-              ? `回收站中未找到使用过模型「${modelLabelText}」的会话。`
+              ? t(
+                  `回收站中未找到使用过模型「${modelLabelText}」的会话。`,
+                  `No trashed sessions found using model "${modelLabelText}".`,
+                )
               : workspaceLabelText
-                ? '回收站该路径下暂无会话。'
-                : '回收站为空。'
+                ? t('回收站该路径下暂无会话。', 'No trashed sessions in this workspace.')
+                : t('回收站为空。', 'Trash is empty.')
         : activeEmptyText,
       'empty',
     );
@@ -1461,7 +1716,7 @@ function renderHomeSummary(): void {
 export function renderHomeList(): void {
   if (!homeState.pageReady) {
     renderOverview([], [], true);
-    el('session-count').textContent = '正在加载会话列表…';
+    el('session-count').textContent = t('正在加载会话列表…', 'Loading sessions…');
     return;
   }
   if (homeState.rows !== undefined) {
@@ -1536,7 +1791,11 @@ export function renderHomeList(): void {
     records.length,
     homeState.costError,
   );
-  el('session-count').textContent = `${homeSessionTotal} 个会话`;
+  syncHomeViewControls();
+  el('session-count').textContent = t(
+    `${homeSessionTotal} 个会话`,
+    `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}`,
+  );
   const list = el('sessions');
   list.replaceChildren();
   homeSelectableEntries = [];
@@ -1563,7 +1822,10 @@ export function renderHomeList(): void {
     checkbox.checked = checked;
     if (checked) addClass(row, 'is-selected');
     checkbox.disabled = homeSessionActionPending;
-    checkbox.setAttribute('aria-label', `选择会话 ${displayTitle}`);
+    checkbox.setAttribute(
+      'aria-label',
+      t(`选择会话 ${displayTitle}`, `Select session ${displayTitle}`),
+    );
     const applySelection = (nextChecked: boolean) => {
       if (nextChecked) selectedHomeSessions.set(rowKey, entry);
       else selectedHomeSessions.delete(rowKey);
@@ -1587,7 +1849,7 @@ export function renderHomeList(): void {
       typeof source?.cwd === 'string' && source.cwd.trim() ? source.cwd.trim() : null;
     if (fallbackCwd) {
       const badge = node('small', compactWorkspacePath(fallbackCwd), 'session-workspace-badge');
-      badge.title = `工作目录：${fallbackCwd}`;
+      badge.title = t(`工作目录：${fallbackCwd}`, `Workspace: ${fallbackCwd}`);
       title.append(badge);
     }
     markNoHistorySession(title, {
@@ -1596,9 +1858,21 @@ export function renderHomeList(): void {
       requests: items.length,
     });
     if (source && isolated.includes(source))
-      title.append(node('small', ' · 来源冲突（归属不确定）', 'session-coverage'));
+      title.append(
+        node(
+          'small',
+          t(' · 来源冲突（归属不确定）', ' · Source conflict (ownership uncertain)'),
+          'session-coverage',
+        ),
+      );
     else if (!source && isolated.some((item) => item.sessionId === id))
-      title.append(node('small', ' · 实际请求归属不确定', 'session-coverage'));
+      title.append(
+        node(
+          'small',
+          t(' · 实际请求归属不确定', ' · Request ownership uncertain'),
+          'session-coverage',
+        ),
+      );
     markPiCapture(title, items[0]?.piCapture);
     const totals = items.flatMap((item) => {
       const { input, output } = cacheStats(item.usage);
@@ -1615,19 +1889,31 @@ export function renderHomeList(): void {
         ? formatTokens(sum)
         : historyTotal !== undefined
           ? formatTokens(historyTotal)
-          : '未知',
+          : t('未知', 'Unknown'),
       'session-num-col',
     );
     tokenCell.title = totals.length
-      ? `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`
+      ? t(
+          `输入与输出之和；${totals.length}/${items.length} 次请求有完整用量，历史上下文重复计入。`,
+          `Sum of input and output; ${totals.length}/${items.length} requests with complete usage, historical context counted per request.`,
+        )
       : historyTotal === undefined
-        ? '没有可用的用量数据。'
-        : 'pi 历史消息自报的用量之和：输入、输出、缓存读取与缓存写入，历史上下文重复计入。';
+        ? t('没有可用的用量数据。', 'No usage data available.')
+        : t(
+            'pi 历史消息自报的用量之和：输入、输出、缓存读取与缓存写入，历史上下文重复计入。',
+            'Self-reported usage from Pi history: input, output, cache reads and writes; historical context counted per turn.',
+          );
     if (!totals.length && historyTotal !== undefined)
-      tokenCell.append(node('small', 'pi 历史', 'session-coverage session-subline'));
+      tokenCell.append(
+        node('small', t('pi 历史', 'Pi history'), 'session-coverage session-subline'),
+      );
     else if (totals.length && totals.length < items.length)
       tokenCell.append(
-        node('small', `（${totals.length}/${items.length}）`, 'session-coverage session-subline'),
+        node(
+          'small',
+          t(`（${totals.length}/${items.length}）`, `(${totals.length}/${items.length})`),
+          'session-coverage session-subline',
+        ),
       );
     const requestCell = node('td', String(items.length), 'session-num-col');
     const interrupted = items.filter(
@@ -1638,11 +1924,22 @@ export function renderHomeList(): void {
     ).length;
     if (interrupted)
       requestCell.append(
-        node('small', `${interrupted} 条残缺`, 'session-coverage session-subline'),
+        node(
+          'small',
+          t(`${interrupted} 条残缺`, `${interrupted} incomplete`),
+          'session-coverage session-subline',
+        ),
       );
     if (typeof source?.replies === 'number' && source.replies > 0)
       requestCell.append(
-        node('small', `pi ${source.replies} 条回复`, 'session-coverage session-subline'),
+        node(
+          'small',
+          t(
+            `pi ${source.replies} 条回复`,
+            `pi ${source.replies} ${source.replies === 1 ? 'reply' : 'replies'}`,
+          ),
+          'session-coverage session-subline',
+        ),
       );
     const amounts = items.flatMap((item) => {
       const amount = item.cost?.amount;
@@ -1663,16 +1960,23 @@ export function renderHomeList(): void {
         ? cost.amount > 0 && cost.amount < 0.0001
           ? '<$0.0001'
           : `$${cost.amount.toFixed(4)}`
-        : '未知',
+        : t('未知', 'Unknown'),
       'session-num-col',
     );
     if (cost?.covered && cost.covered < cost.count)
       costCell.append(
-        node('small', `（${cost.covered}/${cost.count}）`, 'session-coverage session-subline'),
+        node(
+          'small',
+          t(`（${cost.covered}/${cost.count}）`, `(${cost.covered}/${cost.count})`),
+          'session-coverage session-subline',
+        ),
       );
     costCell.title = cost
-      ? `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`
-      : '费用数据暂不可用。';
+      ? t(
+          `${cost.covered}/${cost.count} 条记录有费用；按官方价格估算。`,
+          `${cost.covered}/${cost.count} records priced; estimated from official pricing.`,
+        )
+      : t('费用数据暂不可用。', 'Cost data unavailable.');
     const fallbackModel = recentModel(items, source);
     const modelCell = node('td', fallbackModel ?? '—', 'session-model-col');
     if (fallbackModel) modelCell.title = fallbackModel;
@@ -1681,7 +1985,7 @@ export function renderHomeList(): void {
     if (time) {
       timeCell.dataset.updatedAt = time.value;
       const date = new Date(time.time);
-      if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString();
+      if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString(locale());
     }
     row.append(selectCell, title, requestCell, tokenCell, costCell, modelCell, timeCell);
     list.append(row);
@@ -1692,7 +1996,10 @@ export function renderHomeList(): void {
     const row = node('tr');
     const cell = node(
       'td',
-      '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。',
+      t(
+        '暂无会话。使用 Context Loom 扩展运行 pi，响应结束后会自动显示。',
+        'No sessions yet. Run pi with the Context Loom extension; sessions appear after a response finishes.',
+      ),
       'empty',
     );
     cell.setAttribute('colspan', '7');

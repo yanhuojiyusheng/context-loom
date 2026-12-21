@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 import type { ConfirmDialogStep, ConfirmDialogStepInput, MetaTone } from './types.js';
 
 export const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -62,7 +63,7 @@ export function collectElements(
 
 export class ApiResponseError extends Error {
   constructor(status: number) {
-    super(`读取失败（${status}）`);
+    super(t(`读取失败（${status}）`, `Request failed (${status})`));
     this.status = status;
   }
   readonly status: number;
@@ -151,7 +152,10 @@ export function copyTextToClipboard(text: string): Promise<boolean> {
   );
 }
 
-export function createCopyButton(getText: () => string, label = '复制内容'): HTMLButtonElement {
+export function createCopyButton(
+  getText: () => string,
+  label = t('复制内容', 'Copy'),
+): HTMLButtonElement {
   const button = node('button', undefined, 'copy-btn') as HTMLButtonElement;
   button.type = 'button';
   button.setAttribute('aria-label', label);
@@ -163,8 +167,8 @@ export function createCopyButton(getText: () => string, label = '复制内容'):
       if (!ok) return;
       const epoch = ++copyEpoch;
       button.dataset.copied = 'true';
-      button.title = '已复制';
-      showToast('已复制到剪贴板');
+      button.title = t('已复制', 'Copied');
+      showToast(t('已复制到剪贴板', 'Copied to clipboard'));
       scheduleUiReset(() => {
         if (copyEpoch === epoch) {
           delete button.dataset.copied;
@@ -212,7 +216,10 @@ function renderActiveConfirmStep(preserveOptions = false): void {
   confirmEls.title.textContent = step.title;
   if (total > 1) {
     confirmEls.step.hidden = false;
-    confirmEls.step.textContent = `第 ${index + 1} / ${total} 步`;
+    confirmEls.step.textContent = t(
+      `第 ${index + 1} / ${total} 步`,
+      `Step ${index + 1} of ${total}`,
+    );
     if (isFinal) addClass(confirmEls.step, 'is-final');
     else removeClass(confirmEls.step, 'is-final');
   } else {
@@ -248,7 +255,11 @@ function renderActiveConfirmStep(preserveOptions = false): void {
         label.append(main);
         if (typeof option.count === 'number') {
           label.append(
-            node('span', `${option.count.toLocaleString('en-US')} 条`, 'modal-option-count'),
+            node(
+              'span',
+              t(`${option.count.toLocaleString('en-US')} 条`, option.count.toLocaleString('en-US')),
+              'modal-option-count',
+            ),
           );
         }
         children.push(label);
@@ -270,8 +281,9 @@ function renderActiveConfirmStep(preserveOptions = false): void {
     confirmEls.details.replaceChildren();
     removeClass(confirmEls.details, 'is-danger');
   }
-  confirmEls.cancel.textContent = step.cancelLabel ?? '取消';
-  confirmEls.ok.textContent = step.confirmLabel ?? (isFinal ? '确定' : '继续');
+  confirmEls.cancel.textContent = step.cancelLabel ?? t('取消', 'Cancel');
+  confirmEls.ok.textContent =
+    step.confirmLabel ?? (isFinal ? t('确定', 'Confirm') : t('继续', 'Continue'));
   confirmEls.ok.disabled = Boolean(step.confirmDisabled);
   removeClass(confirmEls.ok, 'is-primary');
   removeClass(confirmEls.ok, 'is-danger');
@@ -415,16 +427,32 @@ export function initBackToTop(): void {
 // 多主题切换：持久化到 localStorage，选「跟随系统」时随操作系统明暗模式实时响应。
 export function initThemePicker(): void {
   type ThemeChoice = 'auto' | 'pine' | 'slate' | 'paper' | 'pine-dark' | 'midnight';
-  const themeLabels: Record<ThemeChoice, string> = {
-    auto: '跟随系统',
-    pine: '松林 · 浅色',
-    slate: '雾蓝 · 浅色',
-    paper: '暖纸 · 浅色',
-    'pine-dark': '松墨 · 深色',
-    midnight: '午夜 · 深色',
+  const themeLabel = (choice: ThemeChoice): string => {
+    switch (choice) {
+      case 'auto':
+        return t('跟随系统', 'System');
+      case 'pine':
+        return t('松林 · 浅色', 'Pine · Light');
+      case 'slate':
+        return t('雾蓝 · 浅色', 'Slate · Light');
+      case 'paper':
+        return t('暖纸 · 浅色', 'Paper · Light');
+      case 'pine-dark':
+        return t('松墨 · 深色', 'Pine · Dark');
+      case 'midnight':
+        return t('午夜 · 深色', 'Midnight · Dark');
+    }
   };
+  const validThemes = new Set<ThemeChoice>([
+    'auto',
+    'pine',
+    'slate',
+    'paper',
+    'pine-dark',
+    'midnight',
+  ]);
   const isThemeChoice = (v: unknown): v is ThemeChoice =>
-    typeof v === 'string' && Object.hasOwn(themeLabels, v);
+    typeof v === 'string' && validThemes.has(v as ThemeChoice);
   const media =
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-color-scheme: dark)')
@@ -462,7 +490,7 @@ export function initThemePicker(): void {
       // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
     }
     applyThemeChoice(next);
-    showToast(`已切换主题：${themeLabels[next]}`);
+    showToast(t(`已切换主题：${themeLabel(next)}`, `Theme: ${themeLabel(next)}`));
   });
   media?.addEventListener?.('change', () => {
     if (currentChoice === 'auto') applyThemeChoice('auto');

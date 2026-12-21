@@ -41,6 +41,7 @@ import {
   tokenCount,
   tokenLabel,
 } from './format.js';
+import { displayProvider, locale, t } from './i18n.js';
 import {
   clearDiffJumpFocus,
   groupBlock,
@@ -195,8 +196,14 @@ export function markPiCapture(element: HTMLElement, kind: Summary['piCapture']):
   const badge = node('small', label, 'pi-no-history-badge');
   badge.title =
     kind === 'memory'
-      ? 'Pi 纯内存会话，未写入磁盘历史文件，请求由 Loom 代理完整记录。'
-      : 'Pi 独立模型调用，未关联到会话历史文件。';
+      ? t(
+          'Pi 纯内存会话，未写入磁盘历史文件，请求由 Loom 代理完整记录。',
+          'In-memory Pi session without a disk history file; requests are fully captured by the Loom proxy.',
+        )
+      : t(
+          'Pi 独立模型调用，未关联到会话历史文件。',
+          'Standalone Pi model call not linked to a session history file.',
+        );
   element.append(badge);
 }
 
@@ -212,9 +219,11 @@ export function markNoHistorySession(
   },
 ): void {
   if (session.source || session.piCapture || session.conflict || session.requests <= 0) return;
-  const badge = node('small', '无 Pi 历史', 'pi-no-history-badge');
-  badge.title =
-    '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。';
+  const badge = node('small', t('无 Pi 历史', 'No Pi History'), 'pi-no-history-badge');
+  badge.title = t(
+    '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。',
+    'No Pi history file found for this session; requests are still fully captured. Add the session directory to LOOM_PI_SESSION_DIRS to sync history.',
+  );
   element.append(badge);
 }
 
@@ -281,11 +290,16 @@ export function drawPiCurrent(result: PiCurrentView): void {
     else removeClass(sessionPage, 'is-context-editing');
   }
   const head = node('div', undefined, 'pi-current-head');
-  const refreshBtn = node('button', '刷新当前上下文');
+  const refreshBtn = node('button', t('刷新当前上下文', 'Refresh Context'));
   refreshBtn.type = 'button';
   refreshBtn.addEventListener('click', () => {
     if (hasActiveInlineEditor()) {
-      showToast('有未保存的行内编辑，请先保存或取消');
+      showToast(
+        t(
+          '有未保存的行内编辑，请先保存或取消',
+          'Unsaved inline edits in progress. Please save or cancel first.',
+        ),
+      );
       return;
     }
     clearEditSelection();
@@ -294,19 +308,22 @@ export function drawPiCurrent(result: PiCurrentView): void {
     void renderPiCurrent(true);
     if (sessionId !== null) void loadSessionEditState(sessionId, { silent: true });
   });
-  head.append(node('h2', '编辑模式 · 当前上下文'), refreshBtn);
+  head.append(node('h2', t('编辑模式 · 当前上下文', 'Edit Mode · Current Context')), refreshBtn);
   build.append(head);
   if (result.instances.length > 1) {
-    const label = node('label', 'Pi 运行实例 ');
+    const label = node('label', t('Pi 运行实例 ', 'Pi Instance '));
     const selectEl = node('select');
-    selectEl.setAttribute('aria-label', 'Pi 运行实例');
-    const placeholder = node('option', '请选择实例');
+    selectEl.setAttribute('aria-label', t('Pi 运行实例', 'Pi Instance'));
+    const placeholder = node('option', t('请选择实例', 'Select an instance'));
     placeholder.value = '';
     selectEl.append(placeholder);
     for (const instance of result.instances) {
       const option = node(
         'option',
-        `${instance.instanceId.slice(0, 8)} · 分支 ${instance.branchId ?? '空'}`,
+        t(
+          `${instance.instanceId.slice(0, 8)} · 分支 ${instance.branchId ?? '空'}`,
+          `${instance.instanceId.slice(0, 8)} · Branch ${instance.branchId ?? 'empty'}`,
+        ),
       );
       option.value = instance.instanceId;
       selectEl.append(option);
@@ -330,12 +347,18 @@ export function drawPiCurrent(result: PiCurrentView): void {
         ...(editData?.baselineModel
           ? [{ text: editData.baselineModel, tone: 'mono' as const }]
           : []),
-        { text: '基于最新捕获请求 + 回复', tone: 'accent' },
+        {
+          text: t('基于最新捕获请求 + 回复', 'Based on latest captured request + reply'),
+          tone: 'accent',
+        },
       ]);
       build.append(
         node(
           'p',
-          '没有找到该会话的 Pi 本地记录；以下基于「最新捕获请求的原始上下文 + 模型回复」展示下一轮预期上下文，可直接进入编辑模式或套用预设。',
+          t(
+            '没有找到该会话的 Pi 本地记录；以下基于「最新捕获请求的原始上下文 + 模型回复」展示下一轮预期上下文，可直接进入编辑模式或套用预设。',
+            'No local Pi record found for this session. Showing the expected next-turn context based on the latest captured request and assistant reply; you can edit or apply presets directly.',
+          ),
           'note',
         ),
       );
@@ -361,37 +384,67 @@ export function drawPiCurrent(result: PiCurrentView): void {
         },
         [],
         {
-          title: '下一轮预期上下文',
+          title: t('下一轮预期上下文', 'Expected Next-Turn Context'),
           edit: editHooks,
         },
       );
     } else {
       const reason =
         result.state === 'offline'
-          ? '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。'
+          ? t(
+              '没有找到该会话的 Pi 本地记录。请确认会话文件仍在配置的 Pi 会话目录中；无需保持 Pi 在线或重新加载扩展。',
+              'No local Pi record found for this session. Verify that the session file is still in a configured Pi session directory; Pi does not need to stay online or reload the extension.',
+            )
           : result.state === 'unsupported'
-            ? '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。'
+            ? t(
+                '当前 Pi 版本没有提供实时上下文接口，请更新 Pi 后重新加载扩展。',
+                'Current Pi version does not expose the live context API. Update Pi and reload the extension.',
+              )
             : result.state === 'conflict'
-              ? '这个会话有多个运行中的 Pi，请选择要查看的实例。'
+              ? t(
+                  '这个会话有多个运行中的 Pi，请选择要查看的实例。',
+                  'Multiple Pi instances are running for this session. Please select an instance to view.',
+                )
               : result.state === 'error'
-                ? `当前上下文读取失败：${result.error ?? '未知错误'}`
-                : '正在向 Pi 读取当前上下文，通常在 2 秒内更新…';
+                ? t(
+                    `当前上下文读取失败：${result.error ?? '未知错误'}`,
+                    `Failed to read current context: ${result.error ?? 'Unknown error'}`,
+                  )
+                : t(
+                    '正在向 Pi 读取当前上下文，通常在 2 秒内更新…',
+                    'Reading current context from Pi, usually updates within 2s…',
+                  );
       setMetaText('');
       build.append(node('p', reason, result.state === 'waiting' ? 'note' : 'note note-warn'));
     }
   } else {
     setMetaPills([
-      { text: new Date(snapshot.capturedAt).toLocaleString(), tone: 'muted' },
-      { text: snapshot.model?.id ?? '未知模型', tone: 'mono' },
-      { text: `思考 ${snapshot.thinkingLevel ?? '默认'}`, tone: 'accent' },
-      { text: `当前分支 ${snapshot.branchId ?? '空'}`, tone: 'mono' },
+      { text: new Date(snapshot.capturedAt).toLocaleString(locale()), tone: 'muted' },
+      { text: snapshot.model?.id ?? t('未知模型', 'Unknown Model'), tone: 'mono' },
+      {
+        text: t(
+          `思考 ${snapshot.thinkingLevel ?? '默认'}`,
+          `Thinking ${snapshot.thinkingLevel ?? 'default'}`,
+        ),
+        tone: 'accent',
+      },
+      {
+        text: t(`当前分支 ${snapshot.branchId ?? '空'}`, `Branch ${snapshot.branchId ?? 'empty'}`),
+        tone: 'mono',
+      },
     ]);
     build.append(
       node(
         'p',
         snapshot.source === 'session-file'
-          ? '直接读取 Pi 会话记录，已应用记录中的分支、上下文编辑与压缩。读取结果不写入 Loom 数据库；尚未写入记录的运行时变化不在此视图中。'
-          : '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
+          ? t(
+              '直接读取 Pi 会话记录，已应用记录中的分支、上下文编辑与压缩。读取结果不写入 Loom 数据库；尚未写入记录的运行时变化不在此视图中。',
+              'Read directly from the Pi session record with recorded branches, context edits, and compactions applied. Not persisted to the Loom database; unrecorded runtime changes are not shown.',
+            )
+          : t(
+              '来自 Pi 当前活动分支，已应用上下文编辑与压缩。发送时扩展仍可能调整请求；页面在此保留的是当前原生上下文。',
+              'From the active Pi branch with context edits and compactions applied. Extensions may still adjust requests on send; this view preserves the native context.',
+            ),
         'note',
       ),
     );
@@ -399,21 +452,43 @@ export function drawPiCurrent(result: PiCurrentView): void {
       build.append(
         node(
           'p',
-          `Pi 记录：${snapshot.sourcePath} · 记录更新 ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString()}`,
+          t(
+            `Pi 记录：${snapshot.sourcePath} · 记录更新 ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString(locale())}`,
+            `Pi Record: ${snapshot.sourcePath} · Updated ${new Date(snapshot.recordedAt ?? snapshot.capturedAt).toLocaleString(locale())}`,
+          ),
           'muted',
         ),
       );
     if (snapshot.partial)
       build.append(
-        node('p', '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。', 'note note-warn'),
+        node(
+          'p',
+          t(
+            '记录末尾尚未写完，显示最后一条完整记录；写入完成后自动更新。',
+            'Trailing record is still being written; showing the last complete entry and updating automatically once finished.',
+          ),
+          'note note-warn',
+        ),
       );
     if (snapshot.busy)
-      build.append(node('p', 'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。', 'muted'));
+      build.append(
+        node(
+          'p',
+          t(
+            'Pi 正在运行，显示目前已提交的上下文；完成后自动更新。',
+            'Pi is running; showing the currently committed context and updating automatically when done.',
+          ),
+          'muted',
+        ),
+      );
     if (snapshot.omitted?.images)
       build.append(
         node(
           'p',
-          `已省略 ${snapshot.omitted.images} 张内联图片（约 ${formatBytes(snapshot.omitted.bytes)}），展开消息时按需加载原图；文字与消息顺序保持不变。`,
+          t(
+            `已省略 ${snapshot.omitted.images} 张内联图片（约 ${formatBytes(snapshot.omitted.bytes)}），展开消息时按需加载原图；文字与消息顺序保持不变。`,
+            `Omitted ${snapshot.omitted.images} inline image(s) (~${formatBytes(snapshot.omitted.bytes)}); originals load on demand when expanded while preserving text and message order.`,
+          ),
           'muted',
         ),
       );
@@ -437,8 +512,11 @@ export function drawPiCurrent(result: PiCurrentView): void {
       node(
         'p',
         total === undefined
-          ? 'Token 估算暂不可用。'
-          : `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，未知图片或推理状态不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+          ? t('Token 估算暂不可用。', 'Token estimate is currently unavailable.')
+          : t(
+              `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，未知图片或推理状态不计算占比）' : ' · 占比按当前上下文估算合计计算'}；当前没有实际请求 usage。`,
+              `Estimated block total ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? ' (known parts only; shares omitted due to unknown images or reasoning)' : ' · shares based on current estimated total'}; no actual request usage yet.`,
+            ),
         'request-metadata',
       ),
     );
@@ -481,7 +559,7 @@ export function drawPiCurrent(result: PiCurrentView): void {
     const editPanel = buildPiCurrentEditPanel();
     if (editPanel) build.append(editPanel);
     renderContext(build, { model: snapshot.model?.id, messages, tools }, [], {
-      title: '当前上下文',
+      title: t('当前上下文', 'Current Context'),
       contextTotal: total,
       edit: editHooks,
     });
@@ -564,7 +642,10 @@ export function piSourceBar(source: PiSource, extra: HTMLElement[] = []): HTMLEl
   bar.append(
     node(
       'span',
-      `pi 来源：${source.path ?? source.id}。历史来自 pi，不代表实际发送的完整请求。`,
+      t(
+        `pi 来源：${source.path ?? source.id}。历史来自 pi，不代表实际发送的完整请求。`,
+        `Pi Source: ${source.path ?? source.id}. History is from Pi and may differ from the actual forwarded request.`,
+      ),
       'pi-source',
     ),
   );
@@ -572,21 +653,44 @@ export function piSourceBar(source: PiSource, extra: HTMLElement[] = []): HTMLEl
     source.conflict ||
     piState.sources.filter((item) => item.sessionId === source.sessionId).length > 1
   )
-    bar.append(node('span', '会话 ID 冲突：来源已隔离，实际请求归属不确定。', 'pi-warning'));
+    bar.append(
+      node(
+        'span',
+        t(
+          '会话 ID 冲突：来源已隔离，实际请求归属不确定。',
+          'Session ID conflict: source is isolated and request ownership is uncertain.',
+        ),
+        'pi-warning',
+      ),
+    );
   if (source.status && source.status !== 'available' && source.status !== 'active')
-    bar.append(node('span', `来源状态：${source.status}；历史可能不完整。`, 'pi-warning'));
+    bar.append(
+      node(
+        'span',
+        t(
+          `来源状态：${source.status}；历史可能不完整。`,
+          `Source status: ${source.status}; history may be incomplete.`,
+        ),
+        'pi-warning',
+      ),
+    );
   if (source.status === 'missing')
     bar.append(
       node(
         'span',
-        '来源文件可能已删除或移出受管目录。确认清理将删除导入历史和可确定归属的实际请求，保留 pi 源文件。',
+        t(
+          '来源文件可能已删除或移出受管目录。确认清理将删除导入历史和可确定归属的实际请求，保留 pi 源文件。',
+          'Source file may have been deleted or moved out of managed directories. Cleaning up removes imported history and attributed requests while keeping any Pi source file untouched.',
+        ),
         'pi-warning',
       ),
     );
   const controls = node('div', undefined, 'pi-controls');
-  controls.append(piActionButton('隐藏会话', source, 'hide'), ...extra);
+  controls.append(piActionButton(t('隐藏会话', 'Hide Session'), source, 'hide'), ...extra);
   if (source.status === 'missing')
-    controls.append(piActionButton('确认清理已消失来源', source, 'delete-missing'));
+    controls.append(
+      piActionButton(t('确认清理已消失来源', 'Clean Up Missing Source'), source, 'delete-missing'),
+    );
   bar.append(controls);
   return bar;
 }
@@ -607,7 +711,7 @@ export function renderPiBar(): void {
   bar.hidden = hidden;
   bar.replaceChildren();
   if (visible && source) {
-    const history = node('button', '查看 pi 历史');
+    const history = node('button', t('查看 pi 历史', 'View Pi History'));
     history.type = 'button';
     history.addEventListener('click', () => {
       piEnv.onSwitchToHistory();
@@ -625,13 +729,19 @@ export function piActionButton(label: string, source: PiSource, action: string):
     if (
       action === 'delete-missing' &&
       !(await confirmDialog({
-        title: '清理已消失来源',
-        message: '确认清理此已消失来源？',
+        title: t('清理已消失来源', 'Clean Up Missing Source'),
+        message: t('确认清理此已消失来源？', 'Clean up this missing source?'),
         details: [
-          '将删除此来源的导入历史及可确定归属的 Loom 实际请求。',
-          '磁盘上的 pi 源文件不会被删除，此操作不可撤销。',
+          t(
+            '将删除此来源的导入历史及可确定归属的 Loom 实际请求。',
+            'This removes imported history and attributed Loom requests for this source.',
+          ),
+          t(
+            '磁盘上的 pi 源文件不会被删除，此操作不可撤销。',
+            'Pi source files on disk will not be deleted. This action cannot be undone.',
+          ),
         ],
-        confirmLabel: '确认清理',
+        confirmLabel: t('确认清理', 'Clean Up'),
         tone: 'danger',
       }))
     )
@@ -692,10 +802,13 @@ export function renderPiSync(status: PiSyncStatus | null): void {
         body: JSON.stringify(body),
       });
       piState.syncActionError = '';
-      showToast('已触发历史同步');
+      showToast(t('已触发历史同步', 'History sync started'));
       await refreshPi();
     } catch (error) {
-      piState.syncActionError = `历史同步失败：${error instanceof Error ? error.message : String(error)}`;
+      piState.syncActionError = t(
+        `历史同步失败：${error instanceof Error ? error.message : String(error)}`,
+        `History sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
       updatePiSyncError(null);
     } finally {
       piState.syncStarting = false;
@@ -708,7 +821,7 @@ export function renderPiSync(status: PiSyncStatus | null): void {
           current.disabled = running;
     }
   };
-  const button = node('button', busy ? '同步中…' : '立即同步');
+  const button = node('button', busy ? t('同步中…', 'Syncing…') : t('立即同步', 'Sync Now'));
   button.type = 'button';
   button.disabled = piState.syncStarting || busy;
   button.addEventListener('click', () => {
@@ -725,8 +838,16 @@ export function renderPiSync(status: PiSyncStatus | null): void {
     details.addEventListener('toggle', () => {
       piState.syncFailuresExpanded = details.open;
     });
-    details.append(node('summary', `${failures.length} 个历史来源待处理（展开查看原因）`));
-    const retryAll = node('button', '重试失败来源');
+    details.append(
+      node(
+        'summary',
+        t(
+          `${failures.length} 个历史来源待处理（展开查看原因）`,
+          `${failures.length} history source(s) need attention (expand for details)`,
+        ),
+      ),
+    );
+    const retryAll = node('button', t('重试失败来源', 'Retry Failed Sources'));
     retryAll.type = 'button';
     retryAll.disabled = piState.syncStarting || busy;
     retryAll.addEventListener('click', () => {
@@ -736,19 +857,41 @@ export function renderPiSync(status: PiSyncStatus | null): void {
     for (const failure of failures) {
       const row = node('div', undefined, 'pi-sync-failure');
       row.append(node('strong', failure.path ?? failure.root));
-      row.append(node('div', `同步根目录：${failure.root}`));
-      row.append(node('div', failure.error || '旧版未保存具体原因，请重试以获取诊断。'));
+      row.append(node('div', t(`同步根目录：${failure.root}`, `Sync Root: ${failure.root}`)));
+      row.append(
+        node(
+          'div',
+          failure.error ||
+            t(
+              '旧版未保存具体原因，请重试以获取诊断。',
+              'No diagnostic error saved by older version; retry to capture details.',
+            ),
+        ),
+      );
       const label =
         failure.status === 'retrying'
-          ? '重试中'
+          ? t('重试中', 'Retrying')
           : failure.status === 'pending'
-            ? '待重试（本轮尚未成功）'
-            : '上次同步失败';
+            ? t('待重试（本轮尚未成功）', 'Pending retry (not yet succeeded this pass)')
+            : t('上次同步失败', 'Last sync failed');
       row.append(node('div', label, 'meta'));
-      if (failure.failedAt) row.append(node('div', `上次失败：${failure.failedAt}`, 'meta'));
+      if (failure.failedAt)
+        row.append(
+          node(
+            'div',
+            t(`上次失败：${failure.failedAt}`, `Last failed: ${failure.failedAt}`),
+            'meta',
+          ),
+        );
       if (failure.lastAttemptAt)
-        row.append(node('div', `上次尝试：${failure.lastAttemptAt}`, 'meta'));
-      const retry = node('button', '重试此来源');
+        row.append(
+          node(
+            'div',
+            t(`上次尝试：${failure.lastAttemptAt}`, `Last attempt: ${failure.lastAttemptAt}`),
+            'meta',
+          ),
+        );
+      const retry = node('button', t('重试此来源', 'Retry Source'));
       retry.type = 'button';
       retry.disabled = piState.syncStarting || busy;
       retry.addEventListener('click', () => {
@@ -766,11 +909,26 @@ export function renderPiSync(status: PiSyncStatus | null): void {
   for (const source of hiddenSources) {
     const row = node('div', undefined, 'pi-hidden');
     row.append(
-      node('span', `已隐藏：${source.sessionId} · ${source.path ?? source.id}`),
-      piActionButton('恢复', source, 'restore'),
+      node(
+        'span',
+        t(
+          `已隐藏：${source.sessionId} · ${source.path ?? source.id}`,
+          `Hidden: ${source.sessionId} · ${source.path ?? source.id}`,
+        ),
+      ),
+      piActionButton(t('恢复', 'Restore'), source, 'restore'),
     );
     if (source.hiddenBaselineEstablished === false)
-      row.append(node('span', '无法确认隐藏时的文件水位，请手动恢复。', 'pi-warning'));
+      row.append(
+        node(
+          'span',
+          t(
+            '无法确认隐藏时的文件水位，请手动恢复。',
+            'Could not verify file watermark when hidden; please restore manually.',
+          ),
+          'pi-warning',
+        ),
+      );
     panel.append(row);
   }
 }
@@ -814,18 +972,18 @@ export function piDisplay(
 }
 
 const piUsageLabels = [
-  ['input', '输入'],
-  ['output', '输出'],
-  ['cacheRead', '缓存读'],
-  ['cacheWrite', '缓存写'],
-  ['totalTokens', '合计'],
+  ['input', '输入', 'Input'],
+  ['output', '输出', 'Output'],
+  ['cacheRead', '缓存读', 'Cache Read'],
+  ['cacheWrite', '缓存写', 'Cache Write'],
+  ['totalTokens', '合计', 'Total'],
 ] as const;
 
 export function piUsageText(usage: Record<string, unknown>): string {
   return piUsageLabels
-    .map(([key, label]) => {
+    .map(([key, zh, en]) => {
       const value = usage[key];
-      return `${label} ${typeof value === 'number' ? formatTokens(value) : '—'}`;
+      return `${t(zh, en)} ${typeof value === 'number' ? formatTokens(value) : '—'}`;
     })
     .join(' · ');
 }
@@ -848,23 +1006,35 @@ export function piMetaLines(message: Record<string, unknown>): string[] {
   if (role === 'assistant') {
     const model = piModelLabel(message);
     const parts = [
-      model && `模型 ${model}`,
-      typeof message.provider === 'string' && `供应商 ${message.provider}`,
+      model && t(`模型 ${model}`, `Model ${model}`),
+      typeof message.provider === 'string' &&
+        t(
+          `供应商 ${displayProvider(message.provider)}`,
+          `Provider ${displayProvider(message.provider)}`,
+        ),
       typeof message.api === 'string' && message.api,
-      typeof message.thinkingLevel === 'string' && `思考 ${message.thinkingLevel}`,
-      typeof message.stopReason === 'string' && `结束 ${message.stopReason}`,
+      typeof message.thinkingLevel === 'string' &&
+        t(`思考 ${message.thinkingLevel}`, `Thinking ${message.thinkingLevel}`),
+      typeof message.stopReason === 'string' &&
+        t(`结束 ${message.stopReason}`, `Stop ${message.stopReason}`),
       typeof message.durationMs === 'number' && `${(message.durationMs / 1000).toFixed(1)}s`,
     ].filter(Boolean);
     if (parts.length) lines.push(parts.join(' · '));
     const usage = object(message.usage);
-    if (usage) lines.push(`用量（pi 上报）：${piUsageText(usage)}`);
+    if (usage)
+      lines.push(
+        t(
+          `用量（pi 上报）：${piUsageText(usage)}`,
+          `Usage (reported by Pi): ${piUsageText(usage)}`,
+        ),
+      );
     if (typeof message.errorMessage === 'string' && message.errorMessage)
-      lines.push(`错误：${message.errorMessage}`);
+      lines.push(t(`错误：${message.errorMessage}`, `Error: ${message.errorMessage}`));
   }
   if (role === 'toolResult') {
     const parts = [
       typeof message.durationMs === 'number' && `${message.durationMs} ms`,
-      message.isError === true && '失败',
+      message.isError === true && t('失败', 'Failed'),
     ].filter(Boolean);
     if (parts.length) lines.push(parts.join(' · '));
   }
@@ -885,7 +1055,10 @@ export function piMessageView(
     item.append(
       node(
         'p',
-        `按 pi 历史用量差值反推 ≈${formatTokens(piState.inferredUserTokens[index] ?? 0)} token（请求内容未完全验证）`,
+        t(
+          `按 pi 历史用量差值反推 ≈${formatTokens(piState.inferredUserTokens[index] ?? 0)} token（请求内容未完全验证）`,
+          `Inferred from Pi history usage delta ≈${formatTokens(piState.inferredUserTokens[index] ?? 0)} tokens (request content not fully verified)`,
+        ),
         'muted',
       ),
     );
@@ -895,7 +1068,10 @@ export function piMessageView(
     item.append(
       node(
         'p',
-        `${message.stopReason === 'aborted' ? '已取消' : '请求失败'} · 未进入后续请求 · 上下文占比 0%`,
+        t(
+          `${message.stopReason === 'aborted' ? '已取消' : '请求失败'} · 未进入后续请求 · 上下文占比 0%`,
+          `${message.stopReason === 'aborted' ? 'Aborted' : 'Request Failed'} · excluded from later requests · 0% of context`,
+        ),
         'pi-excluded-label',
       ),
     );
@@ -1044,14 +1220,20 @@ export async function renderPiHistory(): Promise<void> {
     const note = node(
       'p',
       items.length
-        ? '本会话优先保存请求，已移除重复的 Pi 历史副本。请求快照与响应仍可查看，Pi 原会话文件保持原样。'
-        : '本会话曾优先保存请求；请求已清空，原 Pi 会话文件仍可读取时，下一次同步会重新导入历史。',
+        ? t(
+            '本会话优先保存请求，已移除重复的 Pi 历史副本。请求快照与响应仍可查看，Pi 原会话文件保持原样。',
+            'Requests take priority for this session; duplicate Pi history copies were removed. Captured requests and responses remain viewable, and the original Pi file is untouched.',
+          )
+        : t(
+            '本会话曾优先保存请求；请求已清空，原 Pi 会话文件仍可读取时，下一次同步会重新导入历史。',
+            'Requests previously took priority for this session. Requests have been cleared; history will be re-imported on the next sync if the Pi session file is still readable.',
+          ),
       'note',
     );
     const parts = [piSourceBar(source, []), note];
     if (items[0]) {
       const id = items[0].id;
-      const back = node('button', '查看已保存请求');
+      const back = node('button', t('查看已保存请求', 'View Saved Requests'));
       back.type = 'button';
       back.addEventListener('click', () => {
         piState.historyViewLeaf = undefined;
@@ -1074,10 +1256,16 @@ export async function renderPiHistory(): Promise<void> {
   piState.detailKey = key;
   if (firstRender && (piState.historyViewLeaf || piEnv.getDetail() === null))
     el('token-map').replaceChildren(
-      node('p', '正在加载历史上下文的 Token 分布…', 'empty is-loading'),
+      node(
+        'p',
+        t('正在加载历史上下文的 Token 分布…', 'Loading history context token breakdown…'),
+        'empty is-loading',
+      ),
     );
   if (piEnv.getDetail() === null && piEnv.getCurrentRecords().length === 0 && firstRender) {
-    content.replaceChildren(node('p', '正在加载历史上下文…', 'empty is-loading'));
+    content.replaceChildren(
+      node('p', t('正在加载历史上下文…', 'Loading history context…'), 'empty is-loading'),
+    );
     void api<{
       entries: { id: string; type: string; timestamp: string | null; text: string | null }[];
     }>(`/api/pi/sessions/${encodeURIComponent(source.id)}/preview`)
@@ -1095,7 +1283,14 @@ export async function renderPiHistory(): Promise<void> {
           node('p', `${entry.timestamp ?? ''} ${entry.type}: ${entry.text ?? entry.id}`),
         );
         content.replaceChildren(
-          node('p', '最近历史条目预览（未按分支投影）；完整上下文仍在加载。', 'pi-warning'),
+          node(
+            'p',
+            t(
+              '最近历史条目预览（未按分支投影）；完整上下文仍在加载。',
+              'Recent history preview (unprojected); full context is still loading.',
+            ),
+            'pi-warning',
+          ),
           ...items,
         );
       })
@@ -1124,7 +1319,10 @@ export async function renderPiHistory(): Promise<void> {
     content.replaceChildren(
       node(
         'p',
-        `历史读取失败：${error instanceof Error ? error.message : String(error)}`,
+        t(
+          `历史读取失败：${error instanceof Error ? error.message : String(error)}`,
+          `Failed to load history: ${error instanceof Error ? error.message : String(error)}`,
+        ),
         'pi-warning',
       ),
     );
@@ -1215,7 +1413,7 @@ export async function renderPiHistory(): Promise<void> {
   let selector: HTMLElement[] = [];
   if (leaves.length) {
     const selectEl = node('select');
-    selectEl.setAttribute('aria-label', '历史分支');
+    selectEl.setAttribute('aria-label', t('历史分支', 'History Branch'));
     for (const leaf of leaves) {
       const option = node('option', leaf);
       option.value = leaf;
@@ -1231,11 +1429,11 @@ export async function renderPiHistory(): Promise<void> {
       piEnv.onRenderChart();
       void renderPiHistory();
     });
-    selector = [node('label', '历史分支 '), selectEl];
+    selector = [node('label', t('历史分支 ', 'History Branch ')), selectEl];
   }
   build.append(piSourceBar(source, selector));
   if (piState.historyViewLeaf && piState.historyViewLeaf !== 'current') {
-    const back = node('button', '返回当前历史');
+    const back = node('button', t('返回当前历史', 'Back to Current History'));
     back.type = 'button';
     back.addEventListener('click', () => {
       piState.historyViewLeaf = 'current';
@@ -1243,7 +1441,10 @@ export async function renderPiHistory(): Promise<void> {
       piState.detailKey = '';
       void renderPiHistory();
     });
-    build.append(node('p', '正在查看当前历史上下文。', 'muted'), back);
+    build.append(
+      node('p', t('正在查看当前历史上下文。', 'Viewing current history context.'), 'muted'),
+      back,
+    );
   }
   // 汇总行直接用服务端算好的数字；没有导入任何用量时整行省略。
   const summaryParts: string[] = [];
@@ -1251,16 +1452,19 @@ export async function renderPiHistory(): Promise<void> {
     if (typeof value === 'number' && value > 0)
       summaryParts.push(`${label} ${formatTokens(value)}`);
   };
-  addTotal('输入', source.inputTokens);
-  addTotal('输出', source.outputTokens);
-  addTotal('缓存读', source.cacheReadTokens);
-  addTotal('缓存写', source.cacheWriteTokens);
-  addTotal('合计', source.totalTokens);
+  addTotal(t('输入', 'Input'), source.inputTokens);
+  addTotal(t('输出', 'Output'), source.outputTokens);
+  addTotal(t('缓存读', 'Cache Read'), source.cacheReadTokens);
+  addTotal(t('缓存写', 'Cache Write'), source.cacheWriteTokens);
+  addTotal(t('合计', 'Total'), source.totalTokens);
   if (summaryParts.length)
     build.append(
       node(
         'p',
-        `历史用量（pi 上报，${source.replies ?? 0} 条回复）：${summaryParts.join(' · ')}。历史上下文重复计入，不是实际请求的计费数据。`,
+        t(
+          `历史用量（pi 上报，${source.replies ?? 0} 条回复）：${summaryParts.join(' · ')}。历史上下文重复计入，不是实际请求的计费数据。`,
+          `History usage (reported by Pi, ${source.replies ?? 0} replies): ${summaryParts.join(' · ')}. Historical context is counted repeatedly and does not reflect actual request billing.`,
+        ),
         'pi-usage',
       ),
     );
@@ -1315,14 +1519,30 @@ export async function renderPiHistory(): Promise<void> {
       Math.round((estimated - tools - images) * tokenState.profile.messages) +
       images;
     const notes = [
-      `分块估算合计 ≈${formatTokens(scaled)} token${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+      t(
+        `分块估算合计 ≈${formatTokens(scaled)} token${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+        `Estimated block total ≈${formatTokens(scaled)} tokens${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? ' (known parts only; excludes unknown images or reasoning)' : ''}`,
+      ),
     ];
-    if (images) notes.push('图片按 GPT-5.4 规则参考估算');
+    if (images)
+      notes.push(t('图片按 GPT-5.4 规则参考估算', 'Images estimated with GPT-5.4 heuristic'));
     if (tokenState.profile.hidden !== null)
-      notes.push(`基线估算值 ≈${formatTokens(tokenState.profile.hidden)} token`);
-    else notes.push('该后端未标定，按 1:1 计数');
+      notes.push(
+        t(
+          `基线估算值 ≈${formatTokens(tokenState.profile.hidden)} token`,
+          `Baseline estimate ≈${formatTokens(tokenState.profile.hidden)} tokens`,
+        ),
+      );
+    else notes.push(t('该后端未标定，按 1:1 计数', 'Uncalibrated backend; counted 1:1'));
     build.append(
-      node('p', `${notes.join(' · ')}；历史投影不对应单次请求，不显示输入占比。`, 'pi-usage'),
+      node(
+        'p',
+        t(
+          `${notes.join(' · ')}；历史投影不对应单次请求，不显示输入占比。`,
+          `${notes.join(' · ')}; history projections do not correspond to a single request, so input shares are omitted.`,
+        ),
+        'pi-usage',
+      ),
     );
   }
   piState.inferredUserTokens = earlierEntries.length ? {} : (result.inferredUserTokens ?? {});
@@ -1347,25 +1567,42 @@ export async function renderPiHistory(): Promise<void> {
   const context = node('section', undefined, 'message-section');
   const roundCount = rounds.length;
   context.append(
-    node('h2', `上下文 · ${messages.length} 条消息 · ${roundCount} 轮`),
-    node('p', '按 pi 会话文件的父链投影；系统指令、模型与工具信息都取自 pi 写入的字段。', 'muted'),
+    node(
+      'h2',
+      t(
+        `上下文 · ${messages.length} 条消息 · ${roundCount} 轮`,
+        `Context · ${messages.length} messages · ${roundCount} turns`,
+      ),
+    ),
+    node(
+      'p',
+      t(
+        '按 pi 会话文件的父链投影；系统指令、模型与工具信息都取自 pi 写入的字段。',
+        'Projected along the Pi session file parent chain; system prompt, model, and tool info come from fields recorded by Pi.',
+      ),
+      'muted',
+    ),
   );
   if (result.tools?.length) context.append(toolsBlock(result.tools));
-  if (systemCount)
+  if (systemCount) {
+    const systemChars = messages.slice(0, systemCount).reduce((total, message) => {
+      const content = piSystemContent(message);
+      return (
+        total +
+        (Array.isArray(content)
+          ? content.reduce((sum, part) => sum + part.length, 0)
+          : content.length)
+      );
+    }, 0);
     context.append(
       piGroup(
         'block-instructions',
         'badge-system',
-        '系统指令',
-        `${systemCount} 条消息 · ${messages.slice(0, systemCount).reduce((total, message) => {
-          const content = piSystemContent(message);
-          return (
-            total +
-            (Array.isArray(content)
-              ? content.reduce((sum, part) => sum + part.length, 0)
-              : content.length)
-          );
-        }, 0)} 字符`,
+        t('系统指令', 'System Prompt'),
+        t(
+          `${systemCount} 条消息 · ${systemChars} 字符`,
+          `${systemCount} messages · ${systemChars} chars`,
+        ),
         false,
         messages,
         Array.from({ length: systemCount }, (_, index) => index),
@@ -1373,6 +1610,7 @@ export async function renderPiHistory(): Promise<void> {
         lastUser,
       ),
     );
+  }
   const sourceIds: (string | undefined)[] = [];
   for (const value of projection?.projectedEntries ?? []) {
     const entry = object(value);
@@ -1390,8 +1628,11 @@ export async function renderPiHistory(): Promise<void> {
       piGroup(
         'block-round',
         'badge-round',
-        `第 ${position + 1} 轮`,
-        `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
+        t(`第 ${position + 1} 轮`, `Turn ${position + 1}`),
+        t(
+          `${userPreview(first)} · ${indexes.length} 条消息 · ${chars} 字符`,
+          `${userPreview(first)} · ${indexes.length} messages · ${chars} chars`,
+        ),
         position === rounds.length - 1,
         messages,
         indexes,
@@ -1401,7 +1642,14 @@ export async function renderPiHistory(): Promise<void> {
       ),
     );
   });
-  if (!messages.length) context.append(node('p', '这个分支没有可显示的消息。', 'muted'));
+  if (!messages.length)
+    context.append(
+      node(
+        'p',
+        t('这个分支没有可显示的消息。', 'No displayable messages in this branch.'),
+        'muted',
+      ),
+    );
   const historyOrigins: Record<number, { role: string; customType?: string }> = {};
   let originCursor = 0;
   for (const entry of projection?.projectedEntries ?? []) {
@@ -1447,9 +1695,16 @@ export async function renderPiHistory(): Promise<void> {
     ),
   );
   build.append(context);
-  if (projection?.diagnostics?.length) build.append(dump('历史投影提示', projection.diagnostics));
+  if (projection?.diagnostics?.length)
+    build.append(dump(t('历史投影提示', 'History Projection Diagnostics'), projection.diagnostics));
   if (projection?.path?.length)
-    build.append(dump('原始历史条目（含未知类型）', projection.path, true));
+    build.append(
+      dump(
+        t('原始历史条目（含未知类型）', 'Raw History Entries (incl. unknown types)'),
+        projection.path,
+        true,
+      ),
+    );
   // Match each round by its first source entry (or first message for older projections),
   // then restore nested blocks within that round instead of indexing the whole page.
   const previous = Array.from(content.querySelectorAll<HTMLDetailsElement>('details'));
@@ -1486,7 +1741,10 @@ export function updatePiSyncError(status: PiSyncStatus | null): void {
   if (status) {
     piState.syncStatusError =
       status.phase === 'failed' || (status.failed ?? 0) > 0 || status.error
-        ? `历史同步失败：${status.error || `${status.failed ?? 0} 个来源未同步`}`
+        ? t(
+            `历史同步失败：${status.error || `${status.failed ?? 0} 个来源未同步`}`,
+            `History sync failed: ${status.error || `${status.failed ?? 0} source(s) failed to sync`}`,
+          )
         : '';
   }
   const messages = [piState.syncActionError, piState.syncStatusError, piState.sourcesError].filter(
@@ -1508,7 +1766,10 @@ export async function refreshPi(): Promise<void> {
   let historyStarted = false;
   // 已加载的来源继续显示；后台轮询不再插入初次加载提示，避免页面每两秒跳动。
   if (sessionId !== null && !piState.sourcesAvailable && !piState.sourcesError)
-    piState.sourcesError = '正在加载历史来源，列表尚未完整。';
+    piState.sourcesError = t(
+      '正在加载历史来源，列表尚未完整。',
+      'Loading history sources; list is incomplete.',
+    );
   updatePiSyncError(null);
   const sourcesRequest = (async () => {
     if (sessionId === null) return piState.sources;
@@ -1535,7 +1796,10 @@ export async function refreshPi(): Promise<void> {
     },
     (error: unknown) => {
       if (seq !== piRefreshSequence) return;
-      piState.sourcesError = 'pi 历史来源读取失败；现有请求仍可查看。';
+      piState.sourcesError = t(
+        'pi 历史来源读取失败；现有请求仍可查看。',
+        'Failed to read Pi history sources; existing requests remain viewable.',
+      );
       piEnv.onShowError(error, 'pi-sources-read');
       updatePiSyncError(null);
     },
@@ -1550,7 +1814,7 @@ export async function refreshPi(): Promise<void> {
     },
     (error: unknown) => {
       if (seq !== piRefreshSequence) return;
-      piState.syncStatusError = '历史同步状态读取失败。';
+      piState.syncStatusError = t('历史同步状态读取失败。', 'Failed to read history sync status.');
       piEnv.onShowError(error, 'pi-sync-read');
       updatePiSyncError(null);
     },

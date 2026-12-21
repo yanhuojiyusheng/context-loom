@@ -13,6 +13,7 @@ import {
   tokenCount,
   tokenOrUnknown,
 } from './format.js';
+import { displayProvider, locale, t } from './i18n.js';
 import type { CacheStats, Detail, HomeCostTotal, ModelUsage, PiSource, Summary } from './types.js';
 
 export interface HomeCostChartState {
@@ -133,7 +134,7 @@ export function activeChartModelFilter(): {
     return {
       model: selectedChartDrillModel,
       provider: selectedChartModel,
-      label: `${selectedChartDrillModel} · ${providerDisplayName(selectedChartModel)}`,
+      label: `${selectedChartDrillModel} · ${displayProvider(providerDisplayName(selectedChartModel))}`,
     };
   }
   if (modelChartSplit === 'modelAt') {
@@ -145,7 +146,7 @@ export function activeChartModelFilter(): {
     return {
       model,
       provider,
-      label: `${model} · ${providerDisplayName(provider)}`,
+      label: `${model} · ${displayProvider(providerDisplayName(provider))}`,
     };
   }
   if (!selectedChartModel) return null;
@@ -185,14 +186,14 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   panel.replaceChildren();
   const header = node('div', undefined, 'model-chart-header');
   const leftControls = node('div', undefined, 'model-chart-left');
-  leftControls.append(node('h3', '用量分布'));
+  leftControls.append(node('h3', t('用量分布', 'Usage Breakdown')));
   const switcher = node('div', undefined, 'model-chart-switch');
   switcher.setAttribute('role', 'group');
-  switcher.setAttribute('aria-label', '统计指标');
+  switcher.setAttribute('aria-label', t('统计指标', 'Metric'));
   for (const [metric, label] of [
-    ['tokens', 'Token'],
-    ['amount', '费用'],
-    ['count', '请求数'],
+    ['tokens', t('Token', 'Tokens')],
+    ['amount', t('费用', 'Cost')],
+    ['count', t('请求数', 'Requests')],
   ] as const) {
     const button = node('button', label);
     button.type = 'button';
@@ -208,14 +209,14 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
 
   const controls = node('div', undefined, 'model-chart-controls');
   const splitGroup = node('div', undefined, 'model-chart-split');
-  splitGroup.append(node('span', '拆分维度', 'model-chart-split-label'));
+  splitGroup.append(node('span', t('拆分维度', 'Group By'), 'model-chart-split-label'));
   const splitSwitch = node('div', undefined, 'model-chart-switch');
   splitSwitch.setAttribute('role', 'group');
-  splitSwitch.setAttribute('aria-label', '拆分维度');
+  splitSwitch.setAttribute('aria-label', t('拆分维度', 'Group By'));
   for (const [split, label] of [
-    ['provider', '供应商'],
-    ['modelAt', '模型 · 供应商'],
-    ['model', '模型'],
+    ['provider', t('供应商', 'Provider')],
+    ['modelAt', t('模型 · 供应商', 'Model · Provider')],
+    ['model', t('模型', 'Model')],
   ] as const) {
     const button = node('button', label);
     button.type = 'button';
@@ -238,12 +239,12 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
 
   const ranges = node('div', undefined, 'model-chart-switch');
   ranges.setAttribute('role', 'group');
-  ranges.setAttribute('aria-label', '时间范围（UTC）');
+  ranges.setAttribute('aria-label', t('时间范围（UTC）', 'Time Range (UTC)'));
   for (const [days, label] of [
-    [1, '1天'],
-    [7, '7天'],
-    [30, '30天'],
-    [undefined, '所有'],
+    [1, t('1天', '1d')],
+    [7, t('7天', '7d')],
+    [30, t('30天', '30d')],
+    [undefined, t('所有', 'All')],
   ] as const) {
     const button = node('button', label);
     button.type = 'button';
@@ -315,15 +316,15 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
       node(
         'p',
         homeCostError
-          ? '用量读取失败。'
+          ? t('用量读取失败。', 'Failed to load usage data.')
           : homeCostTotals === null
-            ? '正在加载用量分布…'
-            : '暂无可按日期统计的用量记录。',
+            ? t('正在加载用量分布…', 'Loading usage breakdown…')
+            : t('暂无可按日期统计的用量记录。', 'No daily usage records available.'),
         'muted',
       ),
     );
     if (selectedChartModel) {
-      const reset = node('button', '显示全部', 'model-chart-reset');
+      const reset = node('button', t('显示全部', 'Show All'), 'model-chart-reset');
       reset.type = 'button';
       reset.addEventListener('click', () => {
         selectedChartModel = undefined;
@@ -370,9 +371,9 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
         : row.model;
   const seriesDisplay = (row: NormalizedRow): { label: string; at?: string } =>
     effectiveSplit === 'provider'
-      ? { label: providerDisplayName(row.provider) }
+      ? { label: displayProvider(providerDisplayName(row.provider)) }
       : effectiveSplit === 'modelAt'
-        ? { label: row.model, at: ` · ${providerDisplayName(row.provider)}` }
+        ? { label: row.model, at: ` · ${displayProvider(providerDisplayName(row.provider))}` }
         : { label: row.model };
 
   const metricOf = (bucket: { tokens: number; amount: number; count: number }) =>
@@ -471,7 +472,10 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
         ? value > 0 && value < 0.0001
           ? '<$0.0001'
           : `$${value.toFixed(4)}`
-        : `${value.toLocaleString('en-US')} 次`;
+        : t(
+            `${value.toLocaleString('en-US')} 次`,
+            value === 1 ? '1 req' : `${value.toLocaleString('en-US')} reqs`,
+          );
   // 小费用刻度按步长选择小数位，避免所有刻度都四舍五入成 $0.00。
   const amountStep = axisTop / 4;
   let amountAxisDigits = 2;
@@ -500,9 +504,21 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   const chart = svg('svg');
   chart.setAttribute('viewBox', `0 0 ${width} 240`);
   chart.setAttribute('role', 'group');
+  const splitAria =
+    effectiveSplit === 'provider'
+      ? t('供应商', 'provider')
+      : effectiveSplit === 'modelAt'
+        ? t('模型 · 供应商', 'model · provider')
+        : t('模型', 'model');
+  const metricAria =
+    modelChartMetric === 'tokens'
+      ? t(' token', 'tokens')
+      : modelChartMetric === 'amount'
+        ? t('估算费用', 'estimated cost')
+        : t('请求数', 'requests');
   chart.setAttribute(
     'aria-label',
-    `按 UTC 日期与${effectiveSplit === 'provider' ? '供应商' : effectiveSplit === 'modelAt' ? '模型 · 供应商' : '模型'}统计${modelChartMetric === 'tokens' ? ' token' : modelChartMetric === 'amount' ? '估算费用' : '请求数'}`,
+    t(`按 UTC 日期与${splitAria}统计${metricAria}`, `${metricAria} by UTC date and ${splitAria}`),
   );
   chart.style.width = `${width}px`;
 
@@ -583,7 +599,10 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
       bar.setAttribute('rx', '2');
       bar.setAttribute('fill', seriesColor(id));
       const title = svg('title');
-      title.textContent = `${day} UTC · ${titleName} · ${formatMetric(value)} · ${covered}/${count} 条有数据`;
+      title.textContent = t(
+        `${day} UTC · ${titleName} · ${formatMetric(value)} · ${covered}/${count} 条有数据`,
+        `${day} UTC · ${titleName} · ${formatMetric(value)} · ${covered}/${count} with data`,
+      );
       bar.append(title);
       chart.append(bar);
       barSegments.push({ element: bar, seriesId: id });
@@ -603,7 +622,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
         }
         drawSegment(
           '__other__',
-          `其他 (${restSeries.length})`,
+          t(`其他 (${restSeries.length})`, `Other (${restSeries.length})`),
           otherValue,
           otherCovered,
           otherCount,
@@ -629,7 +648,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
     hit.setAttribute('height', '164');
     hit.setAttribute('tabindex', '0');
     hit.setAttribute('role', 'button');
-    hit.setAttribute('aria-label', `${day} UTC 用量明细`);
+    hit.setAttribute('aria-label', t(`${day} UTC 用量明细`, `${day} UTC usage details`));
     const show = () => {
       clearTimeout(tooltipTimer);
       hotColumn.setAttribute('x', String(56 + slot * index));
@@ -663,7 +682,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
       if (!activeFilter && restSeries.length && (otherVal > 0 || otherValid > 0)) {
         dailyEntries.push({
           id: '__other__',
-          label: `其他 (${restSeries.length})`,
+          label: t(`其他 (${restSeries.length})`, `Other (${restSeries.length})`),
           value: otherVal,
           valid: otherValid,
         });
@@ -680,25 +699,38 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
       const heading = node('div', undefined, 'model-tooltip-heading');
       heading.append(
         node('strong', `${day} UTC`),
-        node('strong', covered ? formatMetric(total) : '未知'),
+        node('strong', covered ? formatMetric(total) : t('未知', 'Unknown')),
       );
       tooltip.replaceChildren(
         heading,
         node(
           'p',
-          `${count.toLocaleString('en-US')} 条记录 · ${covered.toLocaleString('en-US')}/${count.toLocaleString('en-US')} 条有数据`,
+          t(
+            `${count.toLocaleString('en-US')} 条记录 · ${covered.toLocaleString('en-US')}/${count.toLocaleString('en-US')} 条有数据`,
+            `${count.toLocaleString('en-US')} ${count === 1 ? 'record' : 'records'} · ${covered.toLocaleString('en-US')}/${count.toLocaleString('en-US')} with data`,
+          ),
           'model-tooltip-count',
         ),
       );
       if (!dailyEntries.length) {
-        tooltip.append(node('p', '当日没有匹配记录。', 'model-tooltip-count'));
+        tooltip.append(
+          node(
+            'p',
+            t('当日没有匹配记录。', 'No matching records for this day.'),
+            'model-tooltip-count',
+          ),
+        );
       }
       for (const entry of dailyEntries) {
         const item = node('div', undefined, 'model-tooltip-row');
         const swatch = node('span', undefined, 'model-chart-swatch');
         swatch.style.backgroundColor = seriesColor(entry.id);
         const name = node('span', `${entry.label}${entry.at ?? ''}`, 'model-tooltip-name');
-        item.append(swatch, name, node('strong', entry.valid ? formatMetric(entry.value) : '未知'));
+        item.append(
+          swatch,
+          name,
+          node('strong', entry.valid ? formatMetric(entry.value) : t('未知', 'Unknown')),
+        );
         tooltip.append(item);
       }
       tooltip.hidden = false;
@@ -738,22 +770,25 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   const legend = node('div', undefined, 'model-chart-legend');
   const legendHeading = node('div', undefined, 'model-chart-legend-heading');
   const headingTitle = drillingProvider
-    ? `${providerDisplayName(drillingProvider)} · 模型分布`
+    ? t(
+        `${displayProvider(providerDisplayName(drillingProvider))} · 模型分布`,
+        `${displayProvider(providerDisplayName(drillingProvider))} · Models`,
+      )
     : effectiveSplit === 'provider'
-      ? '供应商排行'
+      ? t('供应商排行', 'Top Providers')
       : effectiveSplit === 'modelAt'
-        ? '模型 · 供应商排行'
-        : '模型排行';
+        ? t('模型 · 供应商排行', 'Top Models · Providers')
+        : t('模型排行', 'Top Models');
   legendHeading.append(node('h4', headingTitle));
   if (selectedChartModel || selectedChartDrillModel) {
     const resetLabel =
       drillingProvider && selectedChartDrillModel
-        ? '显示全部模型'
+        ? t('显示全部模型', 'Show All Models')
         : drillingProvider
-          ? '← 全部供应商'
+          ? t('← 全部供应商', '← All Providers')
           : effectiveSplit === 'model'
-            ? '显示全部模型'
-            : '显示全部';
+            ? t('显示全部模型', 'Show All Models')
+            : t('显示全部', 'Show All');
     const reset = node('button', resetLabel, 'model-chart-reset');
     reset.type = 'button';
     reset.addEventListener('click', () => {
@@ -850,7 +885,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
     }
     const valueLabel = node(
       'strong',
-      covered ? formatMetric(value) : '未知',
+      covered ? formatMetric(value) : t('未知', 'Unknown'),
       'model-chart-model-value',
     );
     labelRow.append(swatch, nameWrap, valueLabel);
@@ -862,23 +897,37 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
     track.append(fill);
 
     const sharePct =
-      covered && grandTotal > 0 ? `${((value / grandTotal) * 100).toFixed(1)}%` : '占比未知';
+      covered && grandTotal > 0
+        ? `${((value / grandTotal) * 100).toFixed(1)}%`
+        : t('占比未知', 'Share unknown');
     const metaParts: string[] = [];
     if (effectiveSplit === 'provider' && entry.models.size > 0) {
-      metaParts.push(`${entry.models.size} 个模型`);
+      metaParts.push(
+        t(
+          `${entry.models.size} 个模型`,
+          `${entry.models.size} ${entry.models.size === 1 ? 'model' : 'models'}`,
+        ),
+      );
     }
     if (modelChartMetric !== 'count') {
-      metaParts.push(`${totalCount.toLocaleString('en-US')} 次请求`);
+      metaParts.push(
+        t(
+          `${totalCount.toLocaleString('en-US')} 次请求`,
+          `${totalCount.toLocaleString('en-US')} ${totalCount === 1 ? 'req' : 'reqs'}`,
+        ),
+      );
     }
     if (modelChartMetric !== 'tokens' && entry.tokenCount > 0) {
-      metaParts.push(`${formatTokens(entry.tokens)} token`);
+      metaParts.push(
+        t(`${formatTokens(entry.tokens)} token`, `${formatTokens(entry.tokens)} tokens`),
+      );
     }
     if (modelChartMetric !== 'amount' && entry.costCount > 0) {
       metaParts.push(formatCompactCost(entry.amount));
     }
     metaParts.push(sharePct);
     if (covered < totalCount) {
-      metaParts.push(`${covered}/${totalCount} 条有数据`);
+      metaParts.push(t(`${covered}/${totalCount} 条有数据`, `${covered}/${totalCount} with data`));
     }
     const details = node('small', metaParts.join(' · '), 'model-chart-model-detail');
     item.append(labelRow, track, details);
@@ -896,7 +945,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   if (!activeFilter && restSeries.length) {
     const restCombined: SeriesBucket = {
       id: '__other__',
-      label: `其他 (${restSeries.length})`,
+      label: t(`其他 (${restSeries.length})`, `Other (${restSeries.length})`),
       tokens: 0,
       tokenCount: 0,
       amount: 0,
@@ -957,8 +1006,14 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
   activeModelChartLegend = legend;
   const chartHint =
     effectiveSplit === 'provider'
-      ? '点击任意供应商可下钻查看其模型分布，再点击模型可联动筛选下方会话；按 UTC 日期统计，费用为估算值。'
-      : '点击任意模型可单独查看并联动筛选下方会话；按 UTC 日期统计，费用为估算值。';
+      ? t(
+          '点击任意供应商可下钻查看其模型分布，再点击模型可联动筛选下方会话；按 UTC 日期统计，费用为估算值。',
+          'Click a provider to inspect its models, then click a model to filter sessions below. Grouped by UTC date; costs are estimates.',
+        )
+      : t(
+          '点击任意模型可单独查看并联动筛选下方会话；按 UTC 日期统计，费用为估算值。',
+          'Click any model to isolate it and filter sessions below. Grouped by UTC date; costs are estimates.',
+        );
   panel.append(layout, node('p', chartHint, 'muted overview-hint'));
   restoreModelChartScroll();
   return panel;
@@ -983,6 +1038,7 @@ export function renderOverview(
       visibleHistoryCount,
     } = chartEnv.getHomeCostState();
     const signature = JSON.stringify([
+      locale(),
       homeOverviewGeneratedAt,
       homeCostStale,
       homeCostError,
@@ -994,18 +1050,27 @@ export function renderOverview(
     if (section.children.length > 0 && homeOverviewRenderedSignature === signature) return;
     captureModelChartScroll();
     const head = node('div', undefined, 'overview-head');
-    head.append(node('h2', '所有会话总览'));
+    head.append(node('h2', t('所有会话总览', 'All Sessions Overview')));
     const statusParts: string[] = [];
     if (homeOverviewGeneratedAt) {
       statusParts.push(
-        `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString()}${homeCostStale ? ' · 待更新' : ''}`,
+        t(
+          `快照时间：${new Date(homeOverviewGeneratedAt).toLocaleString(locale())}${homeCostStale ? ' · 待更新' : ''}`,
+          `Snapshot: ${new Date(homeOverviewGeneratedAt).toLocaleString(locale())}${homeCostStale ? ' · Updating' : ''}`,
+        ),
       );
     }
     if (homeCostStale && homeCostTotals !== null) {
       statusParts.push(
         homeCostError
-          ? '显示上次汇总；更新失败，将继续重试。'
-          : '显示上次汇总，待更新，将在后台重算。',
+          ? t(
+              '显示上次汇总；更新失败，将继续重试。',
+              'Showing cached summary; refresh failed and will retry.',
+            )
+          : t(
+              '显示上次汇总，待更新，将在后台重算。',
+              'Showing cached summary; recalculating in the background.',
+            ),
       );
     }
     if (statusParts.length) {
@@ -1015,7 +1080,9 @@ export function renderOverview(
 
     const totalsList = homeCostTotals ?? [];
     const totalsUnavailable = homeCostTotals === null;
-    const unavailableLabel = homeCostError ? '汇总读取失败' : '正在加载汇总…';
+    const unavailableLabel = homeCostError
+      ? t('汇总读取失败', 'Failed to load summary')
+      : t('正在加载汇总…', 'Loading summary…');
     const recordCount = sum(totalsList.map((item) => item.count));
     const cloneMetric = (
       valueKey: 'inputTokens' | 'outputTokens' | 'totalTokens' | 'cachedTokens',
@@ -1024,7 +1091,9 @@ export function renderOverview(
       const count = sum(totalsList.map((item) => item[countKey] ?? 0));
       return {
         count,
-        value: count ? formatTokens(sum(totalsList.map((item) => item[valueKey] ?? 0))) : '未知',
+        value: count
+          ? formatTokens(sum(totalsList.map((item) => item[valueKey] ?? 0)))
+          : t('未知', 'Unknown'),
       };
     };
     const cloneInput = cloneMetric('inputTokens', 'inputCount');
@@ -1055,17 +1124,28 @@ export function renderOverview(
       return item;
     };
     tokenSub.append(
-      subItem('输入 token', totalsUnavailable ? '未知' : cloneInput.value),
+      subItem(
+        t('输入 token', 'Input'),
+        totalsUnavailable ? t('未知', 'Unknown') : cloneInput.value,
+      ),
       node('span', ' · ', 'overview-sep'),
-      subItem('输出 token', totalsUnavailable ? '未知' : cloneOutput.value),
+      subItem(
+        t('输出 token', 'Output'),
+        totalsUnavailable ? t('未知', 'Unknown') : cloneOutput.value,
+      ),
     );
     tokenCell.append(
-      node('span', '总 token', 'overview-label'),
-      node('strong', totalsUnavailable ? '未知' : cloneTotal.value, 'overview-value'),
+      node('span', t('总 token', 'Total Tokens'), 'overview-label'),
+      node('strong', totalsUnavailable ? t('未知', 'Unknown') : cloneTotal.value, 'overview-value'),
       tokenSub,
       node(
         'small',
-        totalsUnavailable ? unavailableLabel : `${cloneTotal.count}/${recordCount} 条记录有数据`,
+        totalsUnavailable
+          ? unavailableLabel
+          : t(
+              `${cloneTotal.count}/${recordCount} 条记录有数据`,
+              `${cloneTotal.count}/${recordCount} with data`,
+            ),
         'overview-coverage',
       ),
     );
@@ -1074,7 +1154,9 @@ export function renderOverview(
     // Cell 2: Cache hit rate + meter bar + cached tokens
     const cacheCell = node('div', undefined, 'overview-cell');
     const hitText =
-      totalsUnavailable || hitRate === null ? '未知' : `${(hitRate * 100).toFixed(1)}%`;
+      totalsUnavailable || hitRate === null
+        ? t('未知', 'Unknown')
+        : `${(hitRate * 100).toFixed(1)}%`;
     const meter = node('div', undefined, 'overview-meter');
     const meterFill = node('span', undefined, 'overview-meter-fill');
     if (meterFill.style) {
@@ -1085,14 +1167,17 @@ export function renderOverview(
     }
     meter.append(meterFill);
     cacheCell.append(
-      node('span', '总缓存命中率', 'overview-label'),
+      node('span', t('总缓存命中率', 'Cache Hit Rate'), 'overview-label'),
       node('strong', hitText, 'overview-value'),
       meter,
       node(
         'small',
         totalsUnavailable
           ? unavailableLabel
-          : `缓存命中 ${cloneCached.value} · ${cloneCached.count}/${recordCount} 条有数据`,
+          : t(
+              `缓存命中 ${cloneCached.value} · ${cloneCached.count}/${recordCount} 条有数据`,
+              `Cached ${cloneCached.value} · ${cloneCached.count}/${recordCount} with data`,
+            ),
         'overview-coverage',
       ),
     );
@@ -1101,18 +1186,20 @@ export function renderOverview(
     // Cell 3: Estimated cost
     const costCell = node('div', undefined, 'overview-cell');
     const costText = totalsUnavailable
-      ? '未知'
+      ? t('未知', 'Unknown')
       : coveredCost
         ? totalCost > 0 && totalCost < 0.0001
           ? '<$0.0001'
           : `$${totalCost.toFixed(4)}`
-        : '未知';
+        : t('未知', 'Unknown');
     costCell.append(
-      node('span', '估算费用（美元）', 'overview-label'),
+      node('span', t('估算费用（美元）', 'Est. Cost (USD)'), 'overview-label'),
       node('strong', costText, 'overview-value is-cost'),
       node(
         'small',
-        totalsUnavailable ? unavailableLabel : `${coveredCost}/${recordCount} 条记录有费用`,
+        totalsUnavailable
+          ? unavailableLabel
+          : t(`${coveredCost}/${recordCount} 条记录有费用`, `${coveredCost}/${recordCount} priced`),
         'overview-coverage',
       ),
     );
@@ -1121,18 +1208,27 @@ export function renderOverview(
     // Cell 4: Providers & request count
     const providerCell = node('div', undefined, 'overview-cell');
     const providerHeadline = totalsUnavailable
-      ? '未知'
+      ? t('未知', 'Unknown')
       : providers.size > 0
-        ? `${providers.size} 个供应商`
-        : `${recordCount.toLocaleString('en-US')} 条记录`;
+        ? t(
+            `${providers.size} 个供应商`,
+            `${providers.size} ${providers.size === 1 ? 'Provider' : 'Providers'}`,
+          )
+        : t(
+            `${recordCount.toLocaleString('en-US')} 条记录`,
+            `${recordCount.toLocaleString('en-US')} ${recordCount === 1 ? 'Record' : 'Records'}`,
+          );
     providerCell.append(
-      node('span', '供应商与记录', 'overview-label'),
+      node('span', t('供应商与记录', 'Providers & Records'), 'overview-label'),
       node('strong', providerHeadline, 'overview-value'),
       node(
         'small',
         totalsUnavailable
           ? unavailableLabel
-          : `${recordCount.toLocaleString('en-US')} 条累计记录 · 当前页 ${capturedCount} 次请求`,
+          : t(
+              `${recordCount.toLocaleString('en-US')} 条累计记录 · 当前页 ${capturedCount} 次请求`,
+              `${recordCount.toLocaleString('en-US')} total · ${capturedCount} on page`,
+            ),
         'overview-coverage',
       ),
     );
@@ -1140,32 +1236,45 @@ export function renderOverview(
 
     const note = node(
       'p',
-      `当前页 ${capturedCount} 次请求；总量为各次请求累计，按官方价格快照估算（非实际账单）。${visibleHistoryCount ? '已合并 pi 历史上报用量，无法确认的重复记录可能重复计入。' : ''}${!homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
+      t(
+        `当前页 ${capturedCount} 次请求；总量为各次请求累计，按官方价格快照估算（非实际账单）。${visibleHistoryCount ? '已合并 pi 历史上报用量，无法确认的重复记录可能重复计入。' : ''}${!homeCostTotals ? ' 汇总数据尚未加载。' : ''}`,
+        `${capturedCount} requests on this page; totals sum across requests and estimate cost from saved official pricing (not actual billing).${visibleHistoryCount ? ' Includes Pi history usage; unconfirmed duplicates may be double-counted.' : ''}${!homeCostTotals ? ' Summary not yet loaded.' : ''}`,
+      ),
       'muted overview-hint',
     );
-    note.title =
-      '历史上下文会重复计入；缓存命中率按有完整缓存数据的输入 token 加权；缺少价格、时段或用量的记录未计入对应总额。';
+    note.title = t(
+      '历史上下文会重复计入；缓存命中率按有完整缓存数据的输入 token 加权；缺少价格、时段或用量的记录未计入对应总额。',
+      'Historical context is counted per request; cache hit rate is weighted by input tokens with complete cache data; records missing pricing, timestamps, or usage are excluded from corresponding totals.',
+    );
 
     section.append(strip, modelUsageChart(), note);
-    if (legacyErrorNote) section.append(node('p', '费用汇总读取失败。', 'muted overview-hint'));
+    if (legacyErrorNote)
+      section.append(
+        node('p', t('费用汇总读取失败。', 'Failed to load cost summary.'), 'muted overview-hint'),
+      );
     homeOverviewRenderedSignature = signature;
     restoreModelChartScroll();
     return;
   }
 
   const { piSource: selectedSource, piChart } = chartEnv.getSessionContext();
-  section.replaceChildren(node('h2', '会话总览'));
+  section.replaceChildren(node('h2', t('会话总览', 'Session Overview')));
   const grid = node('div', undefined, 'overview-grid');
   const metric = (label: string, value: string, count: number) => {
     const card = node('div', undefined, 'overview-metric');
     card.append(
       node('span', label, 'overview-label'),
       node('strong', value, 'overview-value'),
-      node('small', `${count}/${items.length} 条记录有数据`, 'overview-coverage'),
+      node(
+        'small',
+        t(`${count}/${items.length} 条记录有数据`, `${count}/${items.length} with data`),
+        'overview-coverage',
+      ),
     );
     grid.append(card);
   };
-  const format = (values: number[]) => (values.length ? formatTokens(sum(values)) : '未知');
+  const format = (values: number[]) =>
+    values.length ? formatTokens(sum(values)) : t('未知', 'Unknown');
   const input = stats.flatMap((stat) => (stat.input === undefined ? [] : [stat.input]));
   const output = stats.flatMap((stat) => (stat.output === undefined ? [] : [stat.output]));
   const totals = stats.flatMap((stat) =>
@@ -1184,32 +1293,60 @@ export function renderOverview(
       selectedSource.inheritedTokenReplies === selectedSource.inheritedReplies &&
       selectedSource.tokenReplies === selectedSource.replies;
     const details = !selectedSource.parentAvailable
-      ? '原会话不可用，无法确认继承用量。'
+      ? t(
+          '原会话不可用，无法确认继承用量。',
+          'Parent session unavailable; inherited usage cannot be verified.',
+        )
       : inherited === undefined || !complete
-        ? '部分 pi 历史缺少 token 用量，无法完整区分继承与新增。'
-        : `原会话继承 ${formatTokens(inherited)} token；本次新增 ${total !== undefined && total >= inherited ? formatTokens(total - inherited) : '未知'} token。`;
-    section.append(node('p', `克隆会话 · ${details}`, 'muted overview-hint'));
+        ? t(
+            '部分 pi 历史缺少 token 用量，无法完整区分继承与新增。',
+            'Some Pi history entries lack token usage; inherited vs. new cannot be fully separated.',
+          )
+        : t(
+            `原会话继承 ${formatTokens(inherited)} token；本次新增 ${total !== undefined && total >= inherited ? formatTokens(total - inherited) : '未知'} token。`,
+            `Inherited ${formatTokens(inherited)} tokens from parent; added ${total !== undefined && total >= inherited ? formatTokens(total - inherited) : 'Unknown'} tokens.`,
+          );
+    section.append(
+      node('p', t(`克隆会话 · ${details}`, `Cloned Session · ${details}`), 'muted overview-hint'),
+    );
     if (selectedSource.cloneCosts) {
-      const price = (item: { amount: number; covered: number; count: number }) =>
-        `${item.count === 0 ? '$0.0000' : item.covered ? (item.amount > 0 && item.amount < 0.0001 ? '<$0.0001' : `$${item.amount.toFixed(4)}`) : '未知'}（${item.covered}/${item.count} 条有费用）`;
+      const price = (item: { amount: number; covered: number; count: number }) => {
+        const amountStr =
+          item.count === 0
+            ? '$0.0000'
+            : item.covered
+              ? item.amount > 0 && item.amount < 0.0001
+                ? '<$0.0001'
+                : `$${item.amount.toFixed(4)}`
+              : t('未知', 'Unknown');
+        return t(
+          `${amountStr}（${item.covered}/${item.count} 条有费用）`,
+          `${amountStr} (${item.covered}/${item.count} priced)`,
+        );
+      };
       section.append(
         node(
           'p',
-          `估算费用 · 继承 ${price(selectedSource.cloneCosts.inherited)}；新增 ${price(selectedSource.cloneCosts.current)}。按当前历史分支与捕获记录统计。`,
+          t(
+            `估算费用 · 继承 ${price(selectedSource.cloneCosts.inherited)}；新增 ${price(selectedSource.cloneCosts.current)}。按当前历史分支与捕获记录统计。`,
+            `Est. Cost · Inherited ${price(selectedSource.cloneCosts.inherited)}; Added ${price(selectedSource.cloneCosts.current)}. Based on current history branch and captured requests.`,
+          ),
           'muted overview-hint',
         ),
       );
     }
   }
   const histories = selectedSource && !selectedSource.hidden ? [selectedSource] : [];
-  metric('输入 token', format(input), input.length);
-  metric('输出 token', format(output), output.length);
-  metric('总 token', format(totals), totals.length);
+  metric(t('输入 token', 'Input Tokens'), format(input), input.length);
+  metric(t('输出 token', 'Output Tokens'), format(output), output.length);
+  metric(t('总 token', 'Total Tokens'), format(totals), totals.length);
   const displayedCached = sum(cached);
-  metric('缓存命中 token', format(cached), cached.length);
+  metric(t('缓存命中 token', 'Cached Tokens'), format(cached), cached.length);
   metric(
-    '总缓存命中率',
-    pairedInput > 0 ? `${((displayedCached / pairedInput) * 100).toFixed(1)}%` : '未知',
+    t('总缓存命中率', 'Cache Hit Rate'),
+    pairedInput > 0
+      ? `${((displayedCached / pairedInput) * 100).toFixed(1)}%`
+      : t('未知', 'Unknown'),
     paired.length,
   );
   {
@@ -1222,13 +1359,21 @@ export function renderOverview(
     const count = costItems.length;
     const card = node('div', undefined, 'overview-metric');
     card.append(
-      node('span', '估算费用（美元）', 'overview-label'),
+      node('span', t('估算费用（美元）', 'Est. Cost (USD)'), 'overview-label'),
       node(
         'strong',
-        covered ? (total > 0 && total < 0.0001 ? '<$0.0001' : `$${total.toFixed(4)}`) : '未知',
+        covered
+          ? total > 0 && total < 0.0001
+            ? '<$0.0001'
+            : `$${total.toFixed(4)}`
+          : t('未知', 'Unknown'),
         'overview-value',
       ),
-      node('small', `${covered}/${count} 条记录有费用`, 'overview-coverage'),
+      node(
+        'small',
+        t(`${covered}/${count} 条记录有费用`, `${covered}/${count} priced`),
+        'overview-coverage',
+      ),
     );
     grid.append(card);
   }
@@ -1236,14 +1381,20 @@ export function renderOverview(
     grid,
     node(
       'p',
-      `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
+      t(
+        `共 ${capturedCount} 次请求；总量为各次请求累计，历史上下文会重复计入。缓存命中率按有完整缓存数据的输入 token 加权。${histories.length ? ' 已合并 pi 历史上报用量；无法确认的重复记录可能重复计入，输入包含缓存读取与写入，缺失数据未计入。' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' 历史用量尚未加载。' : ''}`,
+        `${capturedCount} requests total; figures accumulate across requests with historical context counted each time. Cache hit rate is weighted by input tokens with complete cache data.${histories.length ? ' Merged with Pi history usage; unconfirmed duplicates may be double-counted, input includes cache reads/writes, and missing data is excluded.' : ''}${selectedSource && !selectedSource.hidden && piChart?.sourceId !== selectedSource.id ? ' History usage not yet loaded.' : ''}`,
+      ),
       'muted overview-hint',
     ),
   );
   section.append(
     node(
       'p',
-      '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
+      t(
+        '费用按当前已保存的官方价格快照估算，并非实际账单；仅包含所选 pi 分支和捕获记录。无法确认重复时可能重复计入，缺少价格、时段或用量的记录未计入。',
+        'Costs are estimated from saved official pricing snapshots (not actual billing) for the selected Pi branch and captured requests only. Unconfirmed duplicates may be double-counted; records missing pricing, timestamps, or usage are excluded.',
+      ),
       'muted overview-hint',
     ),
   );
@@ -1442,12 +1593,23 @@ export function renderMetricChart(
 ): number {
   const { selected } = chartEnv.getSessionContext();
   const section = el(`${metric}-chart`);
-  const title = metric === 'cache' ? '缓存命中率走势' : '上下文大小走势';
+  const title =
+    metric === 'cache'
+      ? t('缓存命中率走势', 'Cache Hit Rate Trend')
+      : t('上下文大小走势', 'Context Size Trend');
   section.replaceChildren(
-    node('h2', `${title} · ${items.length} 条记录（捕获 ${actualCount} 次）`),
+    node(
+      'h2',
+      t(
+        `${title} · ${items.length} 条记录（捕获 ${actualCount} 次）`,
+        `${title} · ${items.length} ${items.length === 1 ? 'record' : 'records'} (${actualCount} captured)`,
+      ),
+    ),
   );
   if (!items.length) {
-    section.append(node('p', '此会话暂无请求记录。', 'muted'));
+    section.append(
+      node('p', t('此会话暂无请求记录。', 'No request records in this session.'), 'muted'),
+    );
     return 0;
   }
   if (metric === 'cache') {
@@ -1456,8 +1618,8 @@ export function renderMetricChart(
       const index = requests.findIndex((item) => item.id === selected);
       const controls = node('div', undefined, 'chart-navigation');
       for (const [label, target] of [
-        ['上一条请求', index > 0 ? requests[index - 1] : undefined],
-        ['下一条请求', index >= 0 ? requests[index + 1] : undefined],
+        [t('上一条请求', 'Previous Request'), index > 0 ? requests[index - 1] : undefined],
+        [t('下一条请求', 'Next Request'), index >= 0 ? requests[index + 1] : undefined],
       ] as const) {
         const button = node('button', label);
         button.type = 'button';
@@ -1503,7 +1665,10 @@ export function renderMetricChart(
   chart.setAttribute('class', 'chart');
   chart.setAttribute('viewBox', `0 0 ${width} ${chartBox.height}`);
   chart.setAttribute('role', 'group');
-  chart.setAttribute('aria-label', `${title}，共 ${items.length} 次请求`);
+  chart.setAttribute(
+    'aria-label',
+    t(`${title}，共 ${items.length} 次请求`, `${title}, ${items.length} requests total`),
+  );
   // An invisible background makes empty plot areas draggable as well as the lines and dots.
   const hit = svg('rect');
   hit.setAttribute('class', 'chart-hit');
@@ -1534,7 +1699,7 @@ export function renderMetricChart(
   yTitle.setAttribute('x', String(chartBox.left - 8));
   yTitle.setAttribute('y', String(chartBox.top - 10));
   yTitle.setAttribute('text-anchor', 'end');
-  yTitle.textContent = metric === 'cache' ? '命中率' : 'token';
+  yTitle.textContent = metric === 'cache' ? t('命中率', 'Hit Rate') : t('token', 'Tokens');
   chart.append(yTitle);
   // Thin the tick labels so they stay readable when a session grows long.
   const step = Math.max(1, Math.ceil(count / 12));
@@ -1551,7 +1716,7 @@ export function renderMetricChart(
   // The range in wall-clock time, so a session's span is readable at a glance.
   const clock = (value: string) => {
     const at = new Date(value);
-    if (Number.isNaN(at.getTime())) return '时间未知';
+    if (Number.isNaN(at.getTime())) return t('时间未知', 'Unknown time');
     const pad = (part: number) => String(part).padStart(2, '0');
     return `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
   };
@@ -1765,18 +1930,37 @@ export function renderMetricChart(
     const pointStats = stats[index];
     const cachedShare =
       metric === 'context' && pointStats?.rate !== undefined
-        ? ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`
+        ? t(
+            ` · 缓存占比 ${pointStats.rate.toFixed(1)}%`,
+            ` · Cached ${pointStats.rate.toFixed(1)}%`,
+          )
         : '';
-    const model = item.responseModel || item.model || '未知模型';
+    const model = item.responseModel || item.model || t('未知模型', 'Unknown model');
     const rateLabel =
       metric === 'cache'
-        ? ` · 命中率 ${unknown ? '未知' : `${measuredPoint.value.toFixed(1)}%`}`
+        ? t(
+            ` · 命中率 ${unknown ? '未知' : `${measuredPoint.value.toFixed(1)}%`}`,
+            ` · Hit Rate ${unknown ? 'Unknown' : `${measuredPoint.value.toFixed(1)}%`}`,
+          )
         : '';
-    title.textContent = `${index + 1}. ${item.createdAt ? new Date(item.createdAt).toLocaleString() : '时间未知'} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`;
+    const timeStr = item.createdAt
+      ? new Date(item.createdAt).toLocaleString(locale())
+      : t('时间未知', 'Unknown time');
+    title.textContent = t(
+      `${index + 1}. ${timeStr} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
+      `${index + 1}. ${timeStr} · ${model}${item.complete ? '' : ' · Incomplete'}${dip ? ' · Drop' : ''}${rateLabel} · Input ${tokenOrUnknown(pointStats?.input)} · Cached ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
+    );
     dot.append(title);
     dot.setAttribute('aria-label', title.textContent);
     if (!item.history) dot.setAttribute('aria-pressed', String(item.id === selected));
-    else dot.setAttribute('aria-label', `${title.textContent} · 按 Enter 定位上下文`);
+    else
+      dot.setAttribute(
+        'aria-label',
+        t(
+          `${title.textContent} · 按 Enter 定位上下文`,
+          `${title.textContent} · Press Enter to jump to context`,
+        ),
+      );
     chartDots.push({ element: dot, item, dip, unknown });
     if (!item.history) {
       dot.addEventListener('click', () => {
@@ -1851,21 +2035,21 @@ export function renderMetricChart(
       crosshair.setAttribute('d', `M${cx},${chartBox.top} V${chartBox.top + innerHeight}`);
       crosshair.setAttribute('visibility', 'visible');
       const s = stats[idx];
-      const model = item.responseModel || item.model || '未知模型';
+      const model = item.responseModel || item.model || t('未知模型', 'Unknown model');
       const head = node('div', undefined, 'model-tooltip-heading');
       const primary =
         metric === 'cache'
           ? s?.rate !== undefined
             ? `${s.rate.toFixed(1)}%`
-            : '未知'
+            : t('未知', 'Unknown')
           : tokenOrUnknown(s?.input);
       head.append(
         node('strong', `#${idx + 1} · ${clock(item.createdAt)}`),
         node('strong', primary),
       );
       const sub = [model];
-      if (item.history) sub.push('Pi 历史');
-      if (!item.complete) sub.push('记录残缺');
+      if (item.history) sub.push(t('Pi 历史', 'Pi History'));
+      if (!item.complete) sub.push(t('记录残缺', 'Incomplete'));
       const row = (label: string, val: string) => {
         const line = node('div', undefined, 'model-tooltip-row');
         line.append(node('span', label, 'muted'), node('strong', val));
@@ -1874,9 +2058,12 @@ export function renderMetricChart(
       tooltip.replaceChildren(
         head,
         node('p', sub.join(' · '), 'model-tooltip-count'),
-        row('输入 token', tokenOrUnknown(s?.input)),
-        row('缓存命中', tokenOrUnknown(s?.cached)),
-        row('命中率', s?.rate !== undefined ? `${s.rate.toFixed(1)}%` : '未知'),
+        row(t('输入 token', 'Input Tokens'), tokenOrUnknown(s?.input)),
+        row(t('缓存命中', 'Cached'), tokenOrUnknown(s?.cached)),
+        row(
+          t('命中率', 'Hit Rate'),
+          s?.rate !== undefined ? `${s.rate.toFixed(1)}%` : t('未知', 'Unknown'),
+        ),
       );
       tooltip.hidden = false;
     }
@@ -1936,8 +2123,13 @@ export function renderMetricChart(
   });
   if (chartWindowCount !== undefined) {
     const status = node('div', undefined, 'chart-status');
-    status.append(node('span', `当前视图：第 ${start + 1}–${end + 1} 条`));
-    const reset = node('button', '回到原始');
+    status.append(
+      node(
+        'span',
+        t(`当前视图：第 ${start + 1}–${end + 1} 条`, `Current view: #${start + 1}–${end + 1}`),
+      ),
+    );
+    const reset = node('button', t('回到原始', 'Reset Zoom'));
     reset.type = 'button';
     reset.addEventListener('click', () => {
       chartWindowCount = undefined;
@@ -1951,27 +2143,41 @@ export function renderMetricChart(
   // 缺少数据或圆点密集隐藏属于状态提示，保持直显；常规读图说明收入折叠区。
   const statusNotices: string[] = [];
   if (metric === 'context' && !visiblePoints.length)
-    statusNotices.push('当前范围没有输入 token 数据。');
+    statusNotices.push(t('当前范围没有输入 token 数据。', 'No input token data in this range.'));
   if (dotsHidden)
     statusNotices.push(
       metric === 'cache'
-        ? '数据密集，部分圆点和掉点标记已隐藏；继续放大可查看。'
-        : '数据密集，部分圆点已隐藏；继续放大可查看。',
+        ? t(
+            '数据密集，部分圆点和掉点标记已隐藏；继续放大可查看。',
+            'Dense data: some dots and drop markers are hidden; zoom in to view.',
+          )
+        : t(
+            '数据密集，部分圆点已隐藏；继续放大可查看。',
+            'Dense data: some dots are hidden; zoom in to view.',
+          ),
     );
   const footer = node('div', undefined, 'chart-footer');
-  if (statusNotices.length) footer.append(node('p', statusNotices.join(''), 'muted chart-notice'));
+  if (statusNotices.length)
+    footer.append(node('p', statusNotices.join(t('', ' ')), 'muted chart-notice'));
   const help = node('details', undefined, 'inline-help');
   help.append(
-    node('summary', '图表与操作说明'),
+    node('summary', t('图表与操作说明', 'Chart & Controls Guide')),
     node(
       'p',
       metric === 'cache'
-        ? `按住鼠标拖动图表可放大选中范围。${
-            hasHistory
-              ? '显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击或 Ctrl+Enter 查看代理请求圆点对应快照，聚焦历史圆点按 Enter 定位 pi 历史。'
-              : '折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击或按 Enter 查看请求，双击或 Ctrl+Enter 定位该请求的上下文；残缺记录的圆点用虚线边框。'
-          }`
-        : '每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击或按 Enter 查看请求、双击或 Ctrl+Enter 定位上下文，历史圆点可双击或聚焦后按 Enter 定位。',
+        ? hasHistory
+          ? t(
+              '按住鼠标拖动图表可放大选中范围。显示 pi 历史和代理请求的缓存命中率；无法确定是否重复的记录可能重复显示。紫色实线与紫色圆点表示缓存数据未知，不代表实际数值；双击或 Ctrl+Enter 查看代理请求圆点对应快照，聚焦历史圆点按 Enter 定位 pi 历史。',
+              'Drag across the chart to zoom in. Shows cache hit rate across Pi history and proxy requests; unconfirmed duplicates may appear twice. Purple lines and dots indicate unknown cache data, not actual values. Double-click or press Ctrl+Enter on a proxy dot to inspect its snapshot; focus a history dot and press Enter to jump to Pi history.',
+            )
+          : t(
+              '按住鼠标拖动图表可放大选中范围。折线连接缓存命中率；紫色实线与紫色圆点表示缓存数据未知，不代表实际数值。命中率比上一次低 5 个百分点以上记为掉点（暖色实心点 + 同色虚线指向 0%）。点击或按 Enter 查看请求，双击或 Ctrl+Enter 定位该请求的上下文；残缺记录的圆点用虚线边框。',
+              'Drag across the chart to zoom in. The line plots cache hit rate; purple lines and dots indicate unknown cache data, not actual values. Drops of 5+ percentage points from the previous request are highlighted (warm dot + dashed line to 0%). Click or press Enter to view a request, double-click or press Ctrl+Enter to jump to its context; incomplete records have dashed dot outlines.',
+            )
+        : t(
+            '每点为该次请求的输入 token（含缓存，不含输出）；浅绿色填充为其中缓存命中的部分，按同一纵轴比例绘制；浅紫色填充表示该段缓存数据未知；紫色实线与紫色圆点表示缺少输入数据，不代表缺失处的实际数值。两张图的拖选范围同步；代理圆点可点击或按 Enter 查看请求、双击或 Ctrl+Enter 定位上下文，历史圆点可双击或聚焦后按 Enter 定位。',
+            'Each point shows input tokens for that request (including cache, excluding output). Light green shading shows cached tokens on the same Y-axis; light purple shading indicates unknown cache data; purple lines and dots mark missing input data, not actual values. Zoom range stays synced across both charts. Click or press Enter on a proxy dot to view the request, double-click or press Ctrl+Enter to jump to context; double-click or focus and press Enter on a history dot to jump.',
+          ),
       'muted chart-hint',
     ),
   );

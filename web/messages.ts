@@ -42,6 +42,7 @@ import {
   readableReasoning,
   textOf,
 } from './format.js';
+import { t } from './i18n.js';
 import type {
   BackendProfile,
   BlockDiffInfo,
@@ -130,10 +131,16 @@ export function blockShare(tokens: number | undefined, override?: string): HTMLE
   label.title = share
     ? (override ??
       (tokenState.baseMeasured
-        ? '估算占输入 token 的比例'
+        ? t('估算占输入 token 的比例', 'Estimated share of input tokens')
         : contextEnv.getMode() === 'pi-current'
-          ? '估算占当前 Pi 上下文估算合计的比例，尚无实际请求 usage'
-          : '估算占分块估算合计的比例（本次请求尚未返回 usage）'))
+          ? t(
+              '估算占当前 Pi 上下文估算合计的比例，尚无实际请求 usage',
+              'Estimated share of current Pi context total (no actual request usage yet)',
+            )
+          : t(
+              '估算占分块估算合计的比例（本次请求尚未返回 usage）',
+              'Estimated share of block estimate total (usage not returned yet)',
+            )))
     : '';
   return label;
 }
@@ -149,7 +156,10 @@ export function contextRemainder(
   const share = (missing / input) * 100;
   return node(
     'p',
-    `未归入内容块 ≈${formatTokens(missing)} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
+    t(
+      `未归入内容块 ≈${formatTokens(missing)} token · ${share.toFixed(1)}%：服务端模板、隐藏内容与估算残差，无法归到具体块。`,
+      `Unattributed ≈${formatTokens(missing)} tokens · ${share.toFixed(1)}%: server template, hidden content, and estimation residual not attributable to specific blocks.`,
+    ),
     'context-remainder',
   );
 }
@@ -229,20 +239,36 @@ export function messageTokens(indexes: number[]): number | undefined {
   return Math.round(total * tokenState.profile.messages) + images;
 }
 
-const blockLabels: Record<string, string> = {
-  text: '文本',
-  thinking: '思考',
-  call: '工具调用',
-  result: '工具结果',
-  image: '图片',
-  unknown: '未知内容',
-  system: '系统提示词',
-  skills: 'Skills',
-  mcp: 'MCP',
-  plugin: '插件消息',
-  memory: '记忆／项目指令',
-  tools: '工具定义',
-};
+function blockLabel(kind: string): string {
+  switch (kind) {
+    case 'text':
+      return t('文本', 'Text');
+    case 'thinking':
+      return t('思考', 'Thinking');
+    case 'call':
+      return t('工具调用', 'Tool Call');
+    case 'result':
+      return t('工具结果', 'Tool Result');
+    case 'image':
+      return t('图片', 'Image');
+    case 'unknown':
+      return t('未知内容', 'Unknown');
+    case 'system':
+      return t('系统提示词', 'System Prompt');
+    case 'skills':
+      return 'Skills';
+    case 'mcp':
+      return 'MCP';
+    case 'plugin':
+      return t('插件消息', 'Plugin');
+    case 'memory':
+      return t('记忆／项目指令', 'Memory / Instructions');
+    case 'tools':
+      return t('工具定义', 'Tool Definitions');
+    default:
+      return kind;
+  }
+}
 
 interface InlineEditConfig {
   canRevert?: boolean;
@@ -323,7 +349,7 @@ function buildInlineBlockEditor(options: {
   textarea.name = 'inline-edit-content';
   textarea.value = initialText;
   textarea.spellcheck = false;
-  textarea.setAttribute('aria-label', '编辑块内容');
+  textarea.setAttribute('aria-label', t('编辑块内容', 'Edit block content'));
   const lineCount = initialText.split('\n').length;
   textarea.rows = Math.min(22, Math.max(4, lineCount + 1));
 
@@ -343,16 +369,22 @@ function buildInlineBlockEditor(options: {
     const diff = curTok - origTok;
     const diffPart =
       val === initialText
-        ? '未修改'
+        ? t('未修改', 'Unchanged')
         : diff === 0
-          ? '已修改 · tok 不变'
+          ? t('已修改 · tok 不变', 'Modified · tok unchanged')
           : diff > 0
             ? `≈ +${formatTokens(diff)} tok`
             : `≈ ${formatTokens(diff)} tok`;
     const cacheHint = val !== initialText && estimateCacheHint ? estimateCacheHint(val) : '';
     meta.textContent = cacheHint
-      ? `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart} · ${cacheHint}）`
-      : `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart}）`;
+      ? t(
+          `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart} · ${cacheHint}）`,
+          `${val.length} chars · ≈${formatTokens(curTok)} tok (${diffPart} · ${cacheHint})`,
+        )
+      : t(
+          `${val.length} 字符 · ≈${formatTokens(curTok)} tok（${diffPart}）`,
+          `${val.length} chars · ≈${formatTokens(curTok)} tok (${diffPart})`,
+        );
   };
   updateMeta();
 
@@ -363,12 +395,19 @@ function buildInlineBlockEditor(options: {
 
   const bar = node('div', undefined, 'inline-edit-bar');
   const infoGroup = node('div', undefined, 'inline-edit-info');
-  infoGroup.append(meta, node('span', 'Ctrl/⌘+Enter 保存 · Esc 取消', 'inline-edit-hint muted'));
+  infoGroup.append(
+    meta,
+    node(
+      'span',
+      t('Ctrl/⌘+Enter 保存 · Esc 取消', 'Ctrl/⌘+Enter to save · Esc to cancel'),
+      'inline-edit-hint muted',
+    ),
+  );
 
   const actions = node('div', undefined, 'inline-edit-actions');
   let saving = false;
 
-  const cancelBtn = node('button', '取消', 'inline-edit-cancel') as HTMLButtonElement;
+  const cancelBtn = node('button', t('取消', 'Cancel'), 'inline-edit-cancel') as HTMLButtonElement;
   cancelBtn.type = 'button';
   cancelBtn.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -376,7 +415,11 @@ function buildInlineBlockEditor(options: {
     onCancel();
   });
 
-  const saveBtn = node('button', '保存草稿', 'btn-primary inline-edit-save') as HTMLButtonElement;
+  const saveBtn = node(
+    'button',
+    t('保存草稿', 'Save Draft'),
+    'btn-primary inline-edit-save',
+  ) as HTMLButtonElement;
   saveBtn.type = 'button';
 
   const doSave = async () => {
@@ -389,13 +432,13 @@ function buildInlineBlockEditor(options: {
     saving = true;
     saveBtn.disabled = true;
     cancelBtn.disabled = true;
-    saveBtn.textContent = '保存中…';
+    saveBtn.textContent = t('保存中…', 'Saving…');
     const ok = await onSave(nextText);
     if (!ok) {
       saving = false;
       saveBtn.disabled = false;
       cancelBtn.disabled = false;
-      saveBtn.textContent = '保存草稿';
+      saveBtn.textContent = t('保存草稿', 'Save Draft');
     }
   };
 
@@ -407,7 +450,7 @@ function buildInlineBlockEditor(options: {
   if (canRevert && onRevert) {
     const revertBtn = node(
       'button',
-      '恢复原内容',
+      t('恢复原内容', 'Revert'),
       'editor-act-btn inline-edit-revert',
     ) as HTMLButtonElement;
     revertBtn.type = 'button';
@@ -493,7 +536,12 @@ export function skillsContent(
       item.dataset.view = editing ? 'editing' : 'rendered';
       body.dataset.view = item.dataset.view;
       if (inlineEdit) {
-        const hint = editing ? '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消' : '双击编辑该 Skill';
+        const hint = editing
+          ? t(
+              '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消',
+              'Editing · Ctrl/⌘+Enter to save · Esc to cancel',
+            )
+          : t('双击编辑该 Skill', 'Double-click to edit this skill');
         body.title = hint;
         body.setAttribute('aria-label', hint);
         summary.title = hint;
@@ -582,8 +630,11 @@ export function deletedMessageCard(
     addClass(item, 'message-diff-deleted');
     const heading = findElement(item, (el) => el.tagName.toLowerCase() === 'h3');
     if (heading) {
-      heading.textContent = `已删除 · ${heading.textContent}`;
-      heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
+      heading.textContent = t(
+        `已删除 · ${heading.textContent}`,
+        `Deleted · ${heading.textContent}`,
+      );
+      heading.append(node('span', t('前文删除', 'Deleted'), 'diff-tag diff-tag-edit'));
     }
     for (const blockEl of collectElements(
       item,
@@ -595,8 +646,14 @@ export function deletedMessageCard(
   }
   const item = node('article', undefined, 'message message-diff-edit message-diff-deleted');
   item.dataset.deletedIndex = String(originalIndex);
-  const heading = node('h3', `已删除的历史消息（原位置 #${originalIndex + 1}）`);
-  heading.append(node('span', '前文删除', 'diff-tag diff-tag-edit'));
+  const heading = node(
+    'h3',
+    t(
+      `已删除的历史消息（原位置 #${originalIndex + 1}）`,
+      `Deleted message (previously #${originalIndex + 1})`,
+    ),
+  );
+  heading.append(node('span', t('前文删除', 'Deleted'), 'diff-tag diff-tag-edit'));
   item.append(heading);
   const pre = node('pre', undefined, 'context-diff-text');
   pre.append(node('del', change.before ?? '', 'context-diff-del'));
@@ -650,11 +707,17 @@ export function block(
   else if (hasBlockAppend) addClass(box, 'diff-has-new');
   summary.append(
     blockShare(tokens, shareTitle),
-    node('span', blockLabels[kind] ?? kind, `badge badge-${kind}`),
+    node('span', blockLabel(kind), `badge badge-${kind}`),
     ...(hasBlockEdit
-      ? [node('span', '前文差异', 'diff-tag diff-tag-edit')]
+      ? [node('span', t('前文差异', 'Prior Diff'), 'diff-tag diff-tag-edit')]
       : hasBlockAppend
-        ? [node('span', diffInfo?.addedWhole ? '新增' : '末尾追加', 'diff-tag diff-tag-new')]
+        ? [
+            node(
+              'span',
+              diffInfo?.addedWhole ? t('新增', 'New') : t('末尾追加', 'Appended'),
+              'diff-tag diff-tag-new',
+            ),
+          ]
         : []),
     node('span', description, 'block-description'),
     previewNode,
@@ -707,7 +770,7 @@ export function block(
       compactImageState = 'error';
       compactImageError =
         error instanceof ApiResponseError && error.status === 409
-          ? '当前上下文已更新，请刷新页面'
+          ? t('当前上下文已更新，请刷新页面', 'Current context updated; please refresh the page')
           : error instanceof Error
             ? error.message
             : String(error);
@@ -719,7 +782,12 @@ export function block(
     body.dataset.view = editing ? 'editing' : 'rendered';
     box.dataset.view = body.dataset.view;
     if (inlineEdit) {
-      const hint = editing ? '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消' : '双击编辑内容';
+      const hint = editing
+        ? t(
+            '编辑中 · Ctrl/⌘+Enter 保存 · Esc 取消',
+            'Editing · Ctrl/⌘+Enter to save · Esc to cancel',
+          )
+        : t('双击编辑内容', 'Double-click to edit content');
       body.title = hint;
       body.setAttribute('aria-label', hint);
       summary.title = hint;
@@ -748,15 +816,25 @@ export function block(
         void loadCompactImage(loomRef);
       }
       if (compactImageState === 'error') {
-        const retry = node('button', '重新加载图片');
+        const retry = node('button', t('重新加载图片', 'Reload Image'));
         retry.type = 'button';
         retry.addEventListener('click', () => {
           compactImageState = 'idle';
           compactImageError = '';
           renderBody();
         });
-        body.replaceChildren(node('p', `图片按需加载失败：${compactImageError}`, 'note'), retry);
-      } else body.replaceChildren(node('p', '正在加载图片…', 'muted'));
+        body.replaceChildren(
+          node(
+            'p',
+            t(
+              `图片按需加载失败：${compactImageError}`,
+              `Failed to load image: ${compactImageError}`,
+            ),
+            'note',
+          ),
+          retry,
+        );
+      } else body.replaceChildren(node('p', t('正在加载图片…', 'Loading image…'), 'muted'));
       return;
     }
     const source = object(image?.source);
@@ -771,7 +849,7 @@ export function block(
           ? `data:${mime};base64,${data}`
           : '';
     if (/^https?:\/\//i.test(src) && !remoteImageLoaded) {
-      const load = node('button', '加载外部图片');
+      const load = node('button', t('加载外部图片', 'Load External Image'));
       load.setAttribute('type', 'button');
       load.addEventListener('click', () => {
         remoteImageLoaded = true;
@@ -785,7 +863,7 @@ export function block(
       const preview = node('img', undefined, 'image-preview');
       preview.setAttribute('referrerpolicy', 'no-referrer');
       preview.setAttribute('src', src);
-      preview.setAttribute('alt', '图片');
+      preview.setAttribute('alt', t('图片', 'Image'));
       preview.addEventListener('error', () => body.replaceChildren(node('pre', textOfRaw())));
       body.replaceChildren(preview);
     } else {
@@ -860,8 +938,9 @@ export function block(
         setEditing(true);
       }
     });
-    summary.title = '双击编辑内容';
-    body.title = '双击编辑内容';
+    const editHint = t('双击编辑内容', 'Double-click to edit content');
+    summary.title = editHint;
+    body.title = editHint;
     body.setAttribute('aria-label', body.title);
   }
   body.dataset.view = 'rendered';
@@ -898,7 +977,14 @@ export function requestMeta(request: object): HTMLElement | null {
   }
   if (!chips.length) return null;
   const row = node('section', undefined, 'request-meta');
-  row.append(node('span', '请求参数（不进入上下文）', 'request-meta-label'), ...chips);
+  row.append(
+    node(
+      'span',
+      t('请求参数（不进入上下文）', 'Request Parameters (excluded from context)'),
+      'request-meta-label',
+    ),
+    ...chips,
+  );
   return row;
 }
 
@@ -910,7 +996,7 @@ export function toolEntry(
 ): HTMLDetailsElement {
   const call = object(tool);
   const fn = object(call?.function) ?? call;
-  const name = String(fn?.name ?? call?.name ?? `工具 ${index + 1}`);
+  const name = String(fn?.name ?? call?.name ?? t(`工具 ${index + 1}`, `Tool ${index + 1}`));
   const description = typeof fn?.description === 'string' ? fn.description : '';
   const item = node('details', undefined, 'tool-item');
   item.dataset.tokenPath = `tools[${index}]`;
@@ -922,7 +1008,7 @@ export function toolEntry(
   summary.append(
     blockShare(tokens),
     node('strong', name, 'tool-name'),
-    ...(hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
+    ...(hasEdit ? [node('span', t('前文差异', 'Prior Diff'), 'diff-tag diff-tag-edit')] : []),
     node('span', blockTokenLabel(tokens), 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-body');
@@ -945,7 +1031,7 @@ export function toolEntry(
       descWrap.append(renderDiffText(description, descChanges));
       parts.push(descWrap);
     } else {
-      parts.push(node('p', description || '无描述', 'tool-description'));
+      parts.push(node('p', description || t('无描述', 'No description'), 'tool-description'));
     }
     parts.push(jsonOrPre(textOf(fn?.parameters ?? {}), false, jsonState));
     body.replaceChildren(...parts);
@@ -988,9 +1074,18 @@ export function toolsBlock(value: unknown, diff?: ContextDiffIndex): HTMLDetails
   const summary = node('summary');
   summary.append(
     blockShare(total),
-    node('span', blockLabels.tools, 'badge badge-tools'),
-    ...(diff?.toolsHasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : []),
-    node('span', `${tools.length} 个工具，按请求顺序`, 'block-description'),
+    node('span', blockLabel('tools'), 'badge badge-tools'),
+    ...(diff?.toolsHasEdit
+      ? [node('span', t('前文差异', 'Prior Diff'), 'diff-tag diff-tag-edit')]
+      : []),
+    node(
+      'span',
+      t(
+        `${tools.length} 个工具，按请求顺序`,
+        `${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}, in request order`,
+      ),
+      'block-description',
+    ),
     node('span', counts, 'block-tokens'),
   );
   const body = node('div', undefined, 'tool-list');
@@ -1150,14 +1245,19 @@ function buildGroupEditState(
         ? ` · ≈+${formatTokens(delta)} tok`
         : '';
   const tag = allDeleted
-    ? node('span', `整轮已删除${deltaText}`, 'edit-tag is-deleted')
+    ? node('span', t(`整轮已删除${deltaText}`, `Turn deleted${deltaText}`), 'edit-tag is-deleted')
     : changed > 0
-      ? node('span', `已删改 ${changed}${deltaText}`, 'edit-tag')
+      ? node(
+          'span',
+          t(`已删改 ${changed}${deltaText}`, `${changed} edited${deltaText}`),
+          'edit-tag',
+        )
       : null;
   const undoBtn =
     edit.active && changed > 0
-      ? makeUndoButton(allDeleted ? '撤销整轮删除' : '撤销本轮改动', () =>
-          edit.onAction({ kind: 'revert_round', messageIndexes: indexes }),
+      ? makeUndoButton(
+          allDeleted ? t('撤销整轮删除', 'Undo Turn Delete') : t('撤销本轮改动', 'Undo Turn Edits'),
+          () => edit.onAction({ kind: 'revert_round', messageIndexes: indexes }),
         )
       : null;
   const units = edit.active ? getSelectableUnitsForIndexes(indexes) : [];
@@ -1167,21 +1267,27 @@ function buildGroupEditState(
 function editStatusTag(item: ContextEditPreviewItem): { text: string; cls: string } | null {
   switch (item.status) {
     case 'deleted':
-      return { text: '已删除', cls: 'is-danger' };
+      return { text: t('已删除', 'Deleted'), cls: 'is-danger' };
     case 'paired-deleted':
-      return { text: '配对联动删除', cls: 'is-danger' };
+      return { text: t('配对联动删除', 'Paired Delete'), cls: 'is-danger' };
     case 'placeholder':
       return {
-        text: item.source === 'preset' ? '预设 · 已清空输出' : '已清空输出',
+        text:
+          item.source === 'preset'
+            ? t('预设 · 已清空输出', 'Preset · Output Cleared')
+            : t('已清空输出', 'Output Cleared'),
         cls: 'is-warn',
       };
     case 'modified': {
       const hasSubDeletes =
         item.textCleared || item.reasoningStripped || (item.deletedCallIds?.length ?? 0) > 0;
-      return { text: hasSubDeletes ? '已部分删改' : '已编辑', cls: 'is-accent' };
+      return {
+        text: hasSubDeletes ? t('已部分删改', 'Partially Edited') : t('已编辑', 'Edited'),
+        cls: 'is-accent',
+      };
     }
     case 'reasoning-stripped':
-      return { text: '已删思考块', cls: 'is-warn' };
+      return { text: t('已删思考块', 'Thinking Stripped'), cls: 'is-warn' };
     default:
       return null;
   }
@@ -1205,7 +1311,12 @@ function applyMessageEditUI(
 
   // Message-level tri-state checkbox (selects/deselects all blocks in this message).
   if (edit.active && !isDeleted && msgUnits.length > 0) {
-    const cb = makeSelectCheckbox(msgUnits, `选择第 ${index + 1} 条消息`, edit, item);
+    const cb = makeSelectCheckbox(
+      msgUnits,
+      t(`选择第 ${index + 1} 条消息`, `Select message #${index + 1}`),
+      edit,
+      item,
+    );
     heading.prepend(cb);
   }
 
@@ -1224,11 +1335,18 @@ function applyMessageEditUI(
   if (edit.active && preview.status !== 'unchanged') {
     const actions = node('span', undefined, 'message-edit-actions');
     if (preview.status === 'paired-deleted') {
-      actions.append(node('span', '随配对工具调用/结果自动联动删除', 'muted editor-paired-hint'));
+      actions.append(
+        node(
+          'span',
+          t('随配对工具调用/结果自动联动删除', 'Auto-deleted with paired tool call/result'),
+          'muted editor-paired-hint',
+        ),
+      );
     }
     actions.append(
-      makeUndoButton(isDeleted ? '撤销删除' : '恢复整条', () =>
-        edit.onAction({ kind: 'revert_message', messageIndex: index }),
+      makeUndoButton(
+        isDeleted ? t('撤销删除', 'Undo Delete') : t('恢复整条', 'Revert Message'),
+        () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
       ),
     );
     heading.append(actions);
@@ -1248,8 +1366,14 @@ function applyMessageEditUI(
     item.append(
       wrapOriginal(
         preview.status === 'paired-deleted'
-          ? '已随配对工具调用/结果联动删除（点击展开查看原内容）'
-          : '已标记删除，发送时不包含此消息（点击展开查看原内容）',
+          ? t(
+              '已随配对工具调用/结果联动删除（点击展开查看原内容）',
+              'Auto-deleted with paired tool call/result (click to view original)',
+            )
+          : t(
+              '已标记删除，发送时不包含此消息（点击展开查看原内容）',
+              'Marked for deletion; excluded when sent (click to view original)',
+            ),
       ),
     );
     return;
@@ -1264,11 +1388,16 @@ function applyMessageEditUI(
     );
     const renderPlaceholderView = () => {
       eff.dataset.view = 'rendered';
-      eff.title = edit.active ? '双击编辑占位文本' : '';
+      eff.title = edit.active ? t('双击编辑占位文本', 'Double-click to edit placeholder text') : '';
       eff.replaceChildren(
         node(
           'div',
-          edit.active ? '发送时将替换为占位文本（双击可编辑）：' : '发送时将替换为占位文本：',
+          edit.active
+            ? t(
+                '发送时将替换为占位文本（双击可编辑）：',
+                'Will be replaced with placeholder text when sent (double-click to edit):',
+              )
+            : t('发送时将替换为占位文本：', 'Will be replaced with placeholder text when sent:'),
           'message-edit-effective-label',
         ),
         node('pre', preview.effectiveText, 'message-edit-effective-text'),
@@ -1302,7 +1431,7 @@ function applyMessageEditUI(
         editor.focus();
       });
     }
-    item.append(eff, wrapOriginal('查看修改前原内容'));
+    item.append(eff, wrapOriginal(t('查看修改前原内容', 'View original before edit')));
     return;
   }
 
@@ -1329,10 +1458,10 @@ function applyMessageEditUI(
     if (bKind === 'thinking' && preview.reasoningStripped) {
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
-      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      sum.append(node('span', t('已删除', 'Deleted'), 'editor-status-badge is-danger'));
       if (edit.active) {
         sum.append(
-          makeUndoButton('撤销', () =>
+          makeUndoButton(t('撤销', 'Undo'), () =>
             edit.onAction({ kind: 'revert_thinking', messageIndex: index }),
           ),
         );
@@ -1344,10 +1473,10 @@ function applyMessageEditUI(
     if (bKind === 'call' && callId && deletedCalls.has(callId)) {
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
-      sum.append(node('span', '已删除', 'editor-status-badge is-danger'));
+      sum.append(node('span', t('已删除', 'Deleted'), 'editor-status-badge is-danger'));
       if (edit.active) {
         sum.append(
-          makeUndoButton('撤销', () =>
+          makeUndoButton(t('撤销', 'Undo'), () =>
             edit.onAction({ kind: 'revert_call', messageIndex: index, callId }),
           ),
         );
@@ -1359,10 +1488,12 @@ function applyMessageEditUI(
     if ((bKind === 'text' || bKind === 'result') && preview.textCleared) {
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
-      sum.append(node('span', '已清空', 'editor-status-badge is-danger'));
+      sum.append(node('span', t('已清空', 'Cleared'), 'editor-status-badge is-danger'));
       if (edit.active) {
         sum.append(
-          makeUndoButton('撤销', () => edit.onAction({ kind: 'revert_text', messageIndex: index })),
+          makeUndoButton(t('撤销', 'Undo'), () =>
+            edit.onAction({ kind: 'revert_text', messageIndex: index }),
+          ),
         );
       }
       item.append(child);
@@ -1376,7 +1507,7 @@ function applyMessageEditUI(
       (bKind === 'text' || bKind === 'result')
     ) {
       addClass(child, 'block-edit-modified');
-      sum.append(node('span', '已编辑', 'editor-status-badge is-accent'));
+      sum.append(node('span', t('已编辑', 'Edited'), 'editor-status-badge is-accent'));
     }
 
     if (edit.active) {
@@ -1397,7 +1528,12 @@ function applyMessageEditUI(
         );
       }
       if (targetUnit) {
-        const cb = makeSelectCheckbox([targetUnit], `选择块：${targetUnit.label}`, edit, child);
+        const cb = makeSelectCheckbox(
+          [targetUnit],
+          t(`选择块：${targetUnit.label}`, `Select block: ${targetUnit.label}`),
+          edit,
+          child,
+        );
         sum.prepend(cb);
       }
     }
@@ -1420,7 +1556,9 @@ export function instructionsBlock(
   const chars = messages.reduce((total, message) => total + messageChars(message), 0);
   const hasEdit =
     deleted.length > 0 || messages.some((_, index) => diff?.editedMessages.has(index));
-  const tags: HTMLElement[] = hasEdit ? [node('span', '前文差异', 'diff-tag diff-tag-edit')] : [];
+  const tags: HTMLElement[] = hasEdit
+    ? [node('span', t('前文差异', 'Prior Diff'), 'diff-tag diff-tag-edit')]
+    : [];
   const indexes = messages.map((_, idx) => idx);
   const groupEdit = buildGroupEditState(indexes, edit);
   if (groupEdit.tag) tags.push(groupEdit.tag);
@@ -1428,8 +1566,11 @@ export function instructionsBlock(
   const box = groupBlock(
     'block-instructions',
     'badge-system',
-    '系统指令',
-    `${messages.length} 条消息 · ${chars} 字符`,
+    t('系统指令', 'System Prompt'),
+    t(
+      `${messages.length} 条消息 · ${chars} 字符`,
+      `${messages.length} ${messages.length === 1 ? 'message' : 'messages'} · ${chars} chars`,
+    ),
     false,
     (body) => {
       messages.forEach((message, index) => {
@@ -1450,7 +1591,12 @@ export function instructionsBlock(
     tags,
   );
   if (edit?.active && !groupEdit.allDeleted && groupEdit.units.length > 0) {
-    const cb = makeSelectCheckbox(groupEdit.units, '选择整组系统指令', edit, box);
+    const cb = makeSelectCheckbox(
+      groupEdit.units,
+      t('选择整组系统指令', 'Select all system instructions'),
+      edit,
+      box,
+    );
     box.children[0]?.prepend(cb);
   }
   if (hasEdit) addClass(box, 'diff-has-edit');
@@ -1503,20 +1649,31 @@ export function roundBlock(
         (diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser),
     );
   // 图片张数单独上色，一眼能看出这一轮带了图片；没有图片时仍是纯文本。
-  const counts = `${userPreview(first)} · ${indexes.length} 条消息`;
+  const counts = t(
+    `${userPreview(first)} · ${indexes.length} 条消息`,
+    `${userPreview(first)} · ${indexes.length} ${indexes.length === 1 ? 'message' : 'messages'}`,
+  );
   const description = images
-    ? [counts, node('span', ` · ${images} 张图片`, 'round-images'), ` · ${chars} 字符`]
-    : `${counts} · ${chars} 字符`;
+    ? [
+        counts,
+        node(
+          'span',
+          t(` · ${images} 张图片`, ` · ${images} ${images === 1 ? 'image' : 'images'}`),
+          'round-images',
+        ),
+        t(` · ${chars} 字符`, ` · ${chars} chars`),
+      ]
+    : t(`${counts} · ${chars} 字符`, `${counts} · ${chars} chars`);
   const tags: HTMLElement[] = [];
-  if (hasEdit) tags.push(node('span', '前文差异', 'diff-tag diff-tag-edit'));
-  if (hasNew) tags.push(node('span', '最新收发', 'diff-tag diff-tag-new'));
+  if (hasEdit) tags.push(node('span', t('前文差异', 'Prior Diff'), 'diff-tag diff-tag-edit'));
+  if (hasNew) tags.push(node('span', t('最新收发', 'New'), 'diff-tag diff-tag-new'));
   const groupEdit = buildGroupEditState(indexes, edit);
   if (groupEdit.tag) tags.push(groupEdit.tag);
   if (groupEdit.undoBtn) tags.push(groupEdit.undoBtn);
   const box = groupBlock(
     'block-round',
     'badge-round',
-    `第 ${number} 轮`,
+    t(`第 ${number} 轮`, `Turn ${number}`),
     description,
     opened && !groupEdit.allDeleted,
     (body) => {
@@ -1569,7 +1726,14 @@ export function roundBlock(
       }
       if (!reply.length) return;
       body.append(
-        node('div', `本次响应 · ${reply.length} 条消息（下一次请求才进入上下文）`, 'turn-response'),
+        node(
+          'div',
+          t(
+            `本次响应 · ${reply.length} 条消息（下一次请求才进入上下文）`,
+            `Response · ${reply.length} ${reply.length === 1 ? 'message' : 'messages'} (enters context on next request)`,
+          ),
+          'turn-response',
+        ),
       );
       reply.forEach((message, position) => {
         body.append(
@@ -1585,7 +1749,12 @@ export function roundBlock(
     tags,
   );
   if (edit?.active && !groupEdit.allDeleted && groupEdit.units.length > 0) {
-    const cb = makeSelectCheckbox(groupEdit.units, `选择第 ${number} 轮全部消息`, edit, box);
+    const cb = makeSelectCheckbox(
+      groupEdit.units,
+      t(`选择第 ${number} 轮全部消息`, `Select all messages in Turn ${number}`),
+      edit,
+      box,
+    );
     box.children[0]?.prepend(cb);
   }
   if (hasEdit) addClass(box, 'diff-has-edit');
@@ -1598,20 +1767,35 @@ export function roundBlock(
 // pi 原始请求（bili 改写前）只在展开时去取：它能直接说明模型到底收到了什么。
 export function piOriginalRequestBlock(key: string): HTMLDetailsElement {
   const box = node('details', undefined, 'content-block');
-  box.append(node('summary', 'pi 原始请求（bili 改写前）'));
+  box.append(
+    node('summary', t('pi 原始请求（bili 改写前）', 'Original pi Request (before bili rewrite)')),
+  );
   const body = node('div', undefined, 'block-body');
   let loaded = false;
   box.addEventListener('toggle', async () => {
     if (!box.open || loaded) return;
     loaded = true;
-    body.replaceChildren(node('p', '读取中…', 'muted'));
+    body.replaceChildren(node('p', t('读取中…', 'Loading…'), 'muted'));
     try {
       body.replaceChildren(
-        dump('请求体', await api<unknown>(`/api/pi/payload/${encodeURIComponent(key)}`), false),
+        dump(
+          t('请求体', 'Request Body'),
+          await api<unknown>(`/api/pi/payload/${encodeURIComponent(key)}`),
+          false,
+        ),
       );
     } catch (error) {
       loaded = false;
-      body.replaceChildren(node('p', `原始请求读取失败：${String(error)}`, 'note'));
+      body.replaceChildren(
+        node(
+          'p',
+          t(
+            `原始请求读取失败：${String(error)}`,
+            `Failed to load original request: ${String(error)}`,
+          ),
+          'note',
+        ),
+      );
     }
   });
   box.append(body);
@@ -1643,7 +1827,7 @@ export function renderMessage(
   if (isNew) addClass(item, 'message-diff-new');
   const result = role === 'tool' || role === 'function';
   const toolName = message.name ?? calls.get(String(message.tool_call_id));
-  const tool = typeof toolName === 'string' ? toolName : '未知工具';
+  const tool = typeof toolName === 'string' ? toolName : t('未知工具', 'Unknown tool');
   const association = result ? tool : '';
   const heading = node(
     'h3',
@@ -1656,12 +1840,18 @@ export function renderMessage(
   );
   if (hasEdit)
     heading.append(
-      node('span', insertedEarlier ? '前文新增' : '前文差异', 'diff-tag diff-tag-edit'),
+      node(
+        'span',
+        insertedEarlier ? t('前文新增', 'Inserted Earlier') : t('前文差异', 'Prior Diff'),
+        'diff-tag diff-tag-edit',
+      ),
     );
-  if (isReply) heading.append(node('span', '本次回复', 'diff-tag diff-tag-new'));
-  else if (isAppended) heading.append(node('span', '本次新增', 'diff-tag diff-tag-new'));
-  else if (hasAppend) heading.append(node('span', '末尾追加', 'diff-tag diff-tag-new'));
-  else if (initialNew) heading.append(node('span', '本次发送', 'diff-tag diff-tag-new'));
+  if (isReply) heading.append(node('span', t('本次回复', 'Reply'), 'diff-tag diff-tag-new'));
+  else if (isAppended) heading.append(node('span', t('本次新增', 'New'), 'diff-tag diff-tag-new'));
+  else if (hasAppend)
+    heading.append(node('span', t('末尾追加', 'Appended'), 'diff-tag diff-tag-new'));
+  else if (initialNew)
+    heading.append(node('span', t('本次发送', 'Sent Now'), 'diff-tag diff-tag-new'));
   item.append(heading);
   const bodyNodes: HTMLElement[] = [];
   const claimed = new Set<RequestTextChange>();
@@ -1682,14 +1872,20 @@ export function renderMessage(
           ? undefined
           : Math.round(droppedTokens * tokenState.profile.messages),
         undefined,
-        '这段思考没随本次请求发送；占比按估算对照，模型并没收到',
+        t(
+          '这段思考没随本次请求发送；占比按估算对照，模型并没收到',
+          'This thinking was not sent with this request; share is shown for reference only and was not seen by the model',
+        ),
       ),
     );
   if (!excluded && role === 'user' && tokenState.inferredUserTokens?.index === index) {
     bodyNodes.push(
       node(
         'p',
-        `基于相邻请求差值反推 ≈${formatTokens(tokenState.inferredUserTokens.tokens)} token`,
+        t(
+          `基于相邻请求差值反推 ≈${formatTokens(tokenState.inferredUserTokens.tokens)} token`,
+          `Inferred from adjacent request delta ≈${formatTokens(tokenState.inferredUserTokens.tokens)} tokens`,
+        ),
         'muted',
       ),
     );
@@ -1833,8 +2029,13 @@ export function renderMessage(
         !['reasoning', 'reasoning_content', 'reasoning_text'].includes(signature));
     add(
       'thinking',
-      readableReasoning(value) || '未提供可读思考文本。',
-      opaque ? '加密推理状态或签名 · token 未知；数字仅为可读部分估算' : description,
+      readableReasoning(value) || t('未提供可读思考文本。', 'No readable thinking text provided.'),
+      opaque
+        ? t(
+            '加密推理状态或签名 · token 未知；数字仅为可读部分估算',
+            'Encrypted reasoning state or signature · tokens unknown; count estimates readable text only',
+          )
+        : description,
       value,
       path,
     );
@@ -1928,7 +2129,7 @@ export function renderMessage(
         kind === 'call'
           ? callDescription(value)
           : kind === 'image' && path && tokenState.unknownImages.includes(path)
-            ? '图片 token 未知'
+            ? t('图片 token 未知', 'Image tokens unknown')
             : type;
       add(kind, value, description, value, path);
     }
@@ -2070,7 +2271,12 @@ export async function jumpToTokenPath(path: string): Promise<void> {
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   }
   if (generation === appendState.generation)
-    setMetaText('无法在当前上下文中定位该内容，可能已被移除或修改。');
+    setMetaText(
+      t(
+        '无法在当前上下文中定位该内容，可能已被移除或修改。',
+        'Could not locate this item in the current context; it may have been removed or modified.',
+      ),
+    );
 }
 
 let lastDiffJumpFocus: HTMLElement | undefined;
@@ -2189,7 +2395,7 @@ export function renderDiffJumpBar(
 ): HTMLElement {
   const bar = node('div', undefined, 'diff-jump-bar');
   bar.setAttribute('role', 'region');
-  bar.setAttribute('aria-label', '快速跳转到高亮区域');
+  bar.setAttribute('aria-label', t('快速跳转到高亮区域', 'Jump to highlighted changes'));
 
   const key = `${diffTargetsKey(newTargets)}\n${diffTargetsKey(editTargets)}`;
   if (diffJumpState.source !== source || diffJumpState.key !== key) {
@@ -2202,18 +2408,27 @@ export function renderDiffJumpBar(
   newBtn.type = 'button';
   const newLabelText = () =>
     newCursor() >= 0
-      ? `最新收发 ${newCursor() + 1}/${newTargets.length}`
-      : `最新收发 (${newTargets.length})`;
+      ? t(
+          `最新收发 ${newCursor() + 1}/${newTargets.length}`,
+          `New ${newCursor() + 1}/${newTargets.length}`,
+        )
+      : t(`最新收发 (${newTargets.length})`, `New (${newTargets.length})`);
   const newLabel = node('span', newLabelText(), 'diff-jump-label');
   newBtn.append(node('span', undefined, 'diff-swatch diff-swatch-new'), newLabel);
   newBtn.disabled = newTargets.length === 0;
   newBtn.title = newTargets.length
-    ? '点击依次跳转到本次最新发送和收到的消息'
-    : '当前请求没有可跳转的最新收发消息';
+    ? t(
+        '点击依次跳转到本次最新发送和收到的消息',
+        'Click to cycle through messages sent and received in this request',
+      )
+    : t('当前请求没有可跳转的最新收发消息', 'No new sent or received messages to jump to');
   newBtn.addEventListener('click', () => {
     if (!newTargets.length) return;
     diffJumpState.newCursor = (diffJumpState.newCursor + 1) % newTargets.length;
-    newLabel.textContent = `最新收发 ${diffJumpState.newCursor + 1}/${newTargets.length}`;
+    newLabel.textContent = t(
+      `最新收发 ${diffJumpState.newCursor + 1}/${newTargets.length}`,
+      `New ${diffJumpState.newCursor + 1}/${newTargets.length}`,
+    );
     const target = newTargets[diffJumpState.newCursor];
     if (target) void jumpToDiffTarget(target, 'new');
   });
@@ -2223,23 +2438,32 @@ export function renderDiffJumpBar(
   const editLabel = node(
     'span',
     loading
-      ? '前文差异 …'
+      ? t('前文差异 …', 'Prior Diff …')
       : editCursor() >= 0
-        ? `前文差异 ${editCursor() + 1}/${editTargets.length}`
-        : `前文差异 (${editTargets.length})`,
+        ? t(
+            `前文差异 ${editCursor() + 1}/${editTargets.length}`,
+            `Prior Diff ${editCursor() + 1}/${editTargets.length}`,
+          )
+        : t(`前文差异 (${editTargets.length})`, `Prior Diff (${editTargets.length})`),
     'diff-jump-label',
   );
   editBtn.append(node('span', undefined, 'diff-swatch diff-swatch-edit'), editLabel);
   editBtn.disabled = loading || editTargets.length === 0;
   editBtn.title = loading
-    ? '正在与上一次请求对比…'
+    ? t('正在与上一次请求对比…', 'Comparing with previous request…')
     : editTargets.length
-      ? '点击依次跳转到与上一次请求不同的前文区域'
-      : '前文与上一次请求无差异';
+      ? t(
+          '点击依次跳转到与上一次请求不同的前文区域',
+          'Click to cycle through prior context changes compared to the previous request',
+        )
+      : t('前文与上一次请求无差异', 'No prior context changes compared to the previous request');
   editBtn.addEventListener('click', () => {
     if (!editTargets.length) return;
     diffJumpState.editCursor = (diffJumpState.editCursor + 1) % editTargets.length;
-    editLabel.textContent = `前文差异 ${diffJumpState.editCursor + 1}/${editTargets.length}`;
+    editLabel.textContent = t(
+      `前文差异 ${diffJumpState.editCursor + 1}/${editTargets.length}`,
+      `Prior Diff ${diffJumpState.editCursor + 1}/${editTargets.length}`,
+    );
     const target = editTargets[diffJumpState.editCursor];
     if (target) void jumpToDiffTarget(target, 'edit');
   });
@@ -2260,7 +2484,7 @@ export function renderContext(
     edit?: ContextEditRenderHooks | undefined;
   } = {},
 ): void {
-  const { title = '请求上下文', input, contextTotal, diff, edit } = options;
+  const { title = t('请求上下文', 'Request Context'), input, contextTotal, diff, edit } = options;
   const calls = new Map<string, string>();
   const received = node('section', undefined, 'message-section');
   const messages = Array.isArray(request.messages)
@@ -2438,9 +2662,14 @@ export function renderContext(
   received.append(
     node(
       'h2',
-      `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息 · ${imageCount} 张图片${
-        rounds.length ? ` · ${rounds.length} 轮对话` : ''
-      }`,
+      t(
+        `${title} · ${toolCount ? `${toolCount} 个工具 · ` : ''}${messages.length} 条消息 · ${imageCount} 张图片${
+          rounds.length ? ` · ${rounds.length} 轮对话` : ''
+        }`,
+        `${title} · ${toolCount ? `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · ` : ''}${messages.length} ${messages.length === 1 ? 'message' : 'messages'} · ${imageCount} ${imageCount === 1 ? 'image' : 'images'}${
+          rounds.length ? ` · ${rounds.length} ${rounds.length === 1 ? 'turn' : 'turns'}` : ''
+        }`,
+      ),
     ),
   );
   if (diff) {
@@ -2515,8 +2744,13 @@ export function renderContext(
       if (ins.op !== 'insert_after') continue;
       const card = node('article', undefined, 'message message-edit-inserted');
       card.dataset.role = ins.role;
-      const h = node('h3', `+ 追加  ${ins.role === 'system' ? 'system 备忘' : 'user 备忘'}`);
-      h.append(node('span', '新增消息', 'editor-status-badge is-ok'));
+      const h = node(
+        'h3',
+        ins.role === 'system'
+          ? t('+ 追加  system 备忘', '+ Append  system note')
+          : t('+ 追加  user 备忘', '+ Append  user note'),
+      );
+      h.append(node('span', t('新增消息', 'Added'), 'editor-status-badge is-ok'));
       card.append(h, node('pre', ins.text, 'message-edit-effective-text'));
       received.append(card);
     }
@@ -2535,7 +2769,15 @@ export function renderContext(
   // A request without a user message has no turn to attach the reply to, so it keeps its own section.
   if (!rounds.length && replyMessages.length) {
     const reply = node('section', undefined, 'message-section');
-    reply.append(node('h2', `本次响应 · ${replyMessages.length} 条消息`));
+    reply.append(
+      node(
+        'h2',
+        t(
+          `本次响应 · ${replyMessages.length} 条消息`,
+          `Response · ${replyMessages.length} ${replyMessages.length === 1 ? 'message' : 'messages'}`,
+        ),
+      ),
+    );
     for (const [index, message] of replyMessages.entries())
       reply.append(renderMessage(message, messages.length + index, calls, true, false, diff, true));
     content.append(reply);

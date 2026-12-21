@@ -60,6 +60,7 @@ import {
   renderHomeOverview,
   syncHomeModelFilter,
 } from './home.js';
+import { applyStaticI18n, getLang, initLangToggle, locale, onLangChange, t } from './i18n.js';
 import {
   clearDiffJumpFocus,
   contextEnv,
@@ -86,9 +87,17 @@ import {
   renderPiBar,
   renderPiCurrent,
   renderPiHistory,
+  renderPiSync,
   showPiCurrent,
+  updatePiSyncError,
 } from './pi-views.js';
-import { closeSettingsPage, isSettingsOpen, openSettingsPage, settingsEnv } from './settings.js';
+import {
+  closeSettingsPage,
+  isSettingsOpen,
+  openSettingsPage,
+  rerenderSettingsPage,
+  settingsEnv,
+} from './settings.js';
 import { buildTokenMap } from './token-map.js';
 import type {
   Detail,
@@ -110,8 +119,9 @@ let waitingForLatest = false;
 el('home').hidden = sessionId !== null;
 el('session-page').hidden = sessionId === null;
 if (sessionId !== null) {
-  el('session-title').textContent = sessionId || '未指定会话';
-  document.title = `${sessionId || '未指定会话'} · Context Loom`;
+  const initialTitle = sessionId || t('未指定会话', 'Untitled Session');
+  el('session-title').textContent = initialTitle;
+  document.title = `${initialTitle} · Context Loom`;
 }
 let sessionTitleHint: string | null = null;
 let inferredSessionTitle: string | undefined;
@@ -147,17 +157,19 @@ function sessionTitle(items: Summary[], id: string, source?: PiSource): string {
   const first = candidates.find((text) => !continuation(text)) ?? candidates[0];
   // 审核请求的提示词对人不友好，标题改用它的目标；否则一屏都是同一句英文。
   const audit = items.find((item) => item.question)?.question;
-  const auditTitle = audit ? `审核：${audit.objective || audit.goalId}` : '';
+  const auditTitle = audit
+    ? t(`审核：${audit.objective || audit.goalId}`, `Audit: ${audit.objective || audit.goalId}`)
+    : '';
   const title =
     (named && !agent ? titleUnmarkedText(named) : '') ||
     auditTitle ||
     (agent ? first?.replace(/^Task:\s*/iu, '').split(/\r?\n/u)[0] : first) ||
     id ||
-    '未指定会话';
+    t('未指定会话', 'Untitled Session');
   // 首条消息可能很长，标题只留一行；完整内容在会话页里。
   const short =
     Array.from(title).length > 60 ? `${Array.from(title).slice(0, 60).join('')}…` : title;
-  return agent ? `[子 agent · ${agent}] ${short}` : short;
+  return agent ? t(`[子 agent · ${agent}] ${short}`, `[Subagent · ${agent}] ${short}`) : short;
 }
 function applySessionTitle(items: Summary[]): void {
   if (sessionId === null) return;
@@ -168,18 +180,18 @@ function applySessionTitle(items: Summary[]): void {
   // 标题右侧用括号补上会话 ID：改名或首条消息都会变，只有它是不变的记录标识。
   if (sessionId && sessionId !== title) {
     const id = sessionId;
-    const code = node('span', `（${id}）`, 'session-code');
-    code.title = '点击复制会话 ID';
+    const code = node('span', t(`（${id}）`, ` (${id})`), 'session-code');
+    code.title = t('点击复制会话 ID', 'Click to copy Session ID');
     code.tabIndex = 0;
     code.setAttribute('role', 'button');
-    code.setAttribute('aria-label', `复制会话 ID ${id}`);
+    code.setAttribute('aria-label', t(`复制会话 ID ${id}`, `Copy Session ID ${id}`));
     let copyEpoch = 0;
     const copy = () => {
       void copyTextToClipboard(id).then((ok) => {
         if (!ok) return;
         const epoch = ++copyEpoch;
         code.dataset.copied = 'true';
-        showToast('已复制会话 ID');
+        showToast(t('已复制会话 ID', 'Session ID copied'));
         scheduleUiReset(() => {
           if (copyEpoch === epoch) delete code.dataset.copied;
         }, 1600);
@@ -332,6 +344,7 @@ function renderTabs() {
   syncToolbarNav();
 }
 let requestComparison: RequestComparisonState | undefined;
+let requestComparisonSummary: HTMLElement | undefined;
 
 async function loadRequestComparison(entry: RequestComparisonState, force = false): Promise<void> {
   if (entry.state === 'loading') return;
@@ -340,7 +353,7 @@ async function loadRequestComparison(entry: RequestComparisonState, force = fals
   const controller = newAbortController();
   entry.abort = controller;
   entry.state = 'loading';
-  entry.body.replaceChildren(node('p', '正在读取请求差异…', 'muted'));
+  entry.body.replaceChildren(node('p', t('正在读取请求差异…', 'Loading request diff…'), 'muted'));
   try {
     const result = await api<RequestComparison>(
       `/api/requests/${encodeURIComponent(entry.id)}?compare=previous`,
@@ -358,7 +371,16 @@ async function loadRequestComparison(entry: RequestComparisonState, force = fals
     if (requestComparison !== entry || isAbort(error)) return;
     entry.state = 'error';
     entry.diff = buildContextDiff({ status: 'not-captured' });
-    entry.body.replaceChildren(node('p', '请求差异读取失败。收起后重新展开可重试。', 'muted'));
+    entry.body.replaceChildren(
+      node(
+        'p',
+        t(
+          '请求差异读取失败。收起后重新展开可重试。',
+          'Failed to load request diff. Collapse and expand to retry.',
+        ),
+        'muted',
+      ),
+    );
   } finally {
     if (entry.abort === controller) entry.abort = undefined;
   }
@@ -374,7 +396,9 @@ function ensureRequestComparison(id: string, canCompare: boolean): RequestCompar
   requestComparison?.abort?.abort();
   const block = node('details', undefined, 'request-comparison');
   const body = node('div', undefined, 'request-diff-body');
-  block.append(node('summary', '与上一次发送对比'), body);
+  const summaryEl = node('summary', t('与上一次发送对比', 'Compare with Previous Request'));
+  block.append(summaryEl, body);
+  requestComparisonSummary = summaryEl;
   const entry: RequestComparisonState = {
     id,
     block,
@@ -435,14 +459,21 @@ function render() {
             : 'muted';
   const captureText = piCaptureLabel(detail.piCapture);
   setMetaPills([
-    { text: new Date(detail.createdAt).toLocaleString(), tone: 'muted' },
-    { text: String(request.model ?? '未知模型'), tone: 'mono' },
+    { text: new Date(detail.createdAt).toLocaleString(locale()), tone: 'muted' },
+    { text: String(request.model ?? t('未知模型', 'Unknown Model')), tone: 'mono' },
     {
-      text: reconstructed ? 'Pi 记录还原' : offline ? 'Pi 临时存档补录' : `HTTP ${detail.status}`,
+      text: reconstructed
+        ? t('Pi 记录还原', 'Reconstructed from Pi')
+        : offline
+          ? t('Pi 临时存档补录', 'Recovered from Pi Cache')
+          : `HTTP ${detail.status}`,
       tone: statusTone,
     },
     ...(captureText ? [{ text: captureText, tone: 'accent' as const }] : []),
-    { text: `分支 ${detail.branchId ?? '未提供'}`, tone: 'mono' },
+    {
+      text: t(`分支 ${detail.branchId ?? '未提供'}`, `Branch ${detail.branchId ?? 'N/A'}`),
+      tone: 'mono',
+    },
   ]);
   markNoHistorySession(el('meta'), {
     source: currentPiSource(),
@@ -457,7 +488,10 @@ function render() {
     content.append(
       node(
         'p',
-        '这条请求由 Pi 记录按模型响应边界还原，已转换为 Loom 的统一存储格式；未记录真实的上游请求参数、实际转发内容或原始响应流。',
+        t(
+          '这条请求由 Pi 记录按模型响应边界还原，已转换为 Loom 的统一存储格式；未记录真实的上游请求参数、实际转发内容或原始响应流。',
+          'Reconstructed from Pi records along model response boundaries in Loom unified format; actual upstream parameters, forwarded payload, and raw response stream were not recorded.',
+        ),
         'note',
       ),
     );
@@ -465,7 +499,10 @@ function render() {
     content.append(
       node(
         'p',
-        '这条请求来自 Pi 插件的临时存档，服务恢复后已补录；输入和最终回复来自插件，未捕获实际转发字节和原始响应流。',
+        t(
+          '这条请求来自 Pi 插件的临时存档，服务恢复后已补录；输入和最终回复来自插件，未捕获实际转发字节和原始响应流。',
+          'Recovered from the Pi extension temporary cache after service recovery; input and final reply come from the extension without captured forwarded bytes or raw response stream.',
+        ),
         'note',
       ),
     );
@@ -473,7 +510,10 @@ function render() {
     content.append(
       node(
         'p',
-        '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。',
+        t(
+          '未保存实际转发请求；以下显示收到的请求，无法确认与实际转发内容一致。',
+          'Forwarded request was not saved; showing the received request instead, which may differ from what was forwarded.',
+        ),
         'note note-warn',
       ),
     );
@@ -481,7 +521,10 @@ function render() {
     content.append(
       node(
         'p',
-        '实际转发请求的格式不是对象，无法按分块显示；请查看原始请求视图。',
+        t(
+          '实际转发请求的格式不是对象，无法按分块显示；请查看原始请求视图。',
+          'Forwarded request is not a JSON object and cannot be shown in blocks; switch to the Raw view.',
+        ),
         'note note-warn',
       ),
     );
@@ -492,7 +535,10 @@ function render() {
     content.append(
       node(
         'p',
-        '请求进行中，响应尚未完成；用量暂按已知内容估算，收到响应 usage 后自动更新本次请求。',
+        t(
+          '请求进行中，响应尚未完成；用量暂按已知内容估算，收到响应 usage 后自动更新本次请求。',
+          'Request in progress; usage is estimated from known content and will update automatically when response usage arrives.',
+        ),
         'note note-info',
       ),
     );
@@ -500,7 +546,10 @@ function render() {
     content.append(
       node(
         'p',
-        `记录不完整：${detail.error ?? '响应未正常结束或无法完整解析'}。原始响应仍可查看。`,
+        t(
+          `记录不完整：${detail.error ?? '响应未正常结束或无法完整解析'}。原始响应仍可查看。`,
+          `Incomplete record: ${detail.error ?? 'Response did not finish normally or could not be parsed'}. Raw response is still viewable.`,
+        ),
         'note note-warn',
       ),
     );
@@ -511,7 +560,7 @@ function render() {
   tokenState.baseMeasured = input !== undefined;
   const output = cache.output;
   const cached = cache.cached;
-  const rate = cache.rate === undefined ? '未知' : `${cache.rate.toFixed(1)}%`;
+  const rate = cache.rate === undefined ? t('未知', 'Unknown') : `${cache.rate.toFixed(1)}%`;
   const stats = node('section', undefined, 'request-metadata');
   const usageStrip = node('div', undefined, 'usage-strip');
   const usageCell = (label: string, value: string, extraClass = '') => {
@@ -525,23 +574,30 @@ function render() {
     return s;
   };
   const sizeCell = usageCell(
-    '本次请求体大小：',
-    `${formatBytes(detail.requestBodyBytes)}${reconstructed ? '（还原体）' : offline ? '（插件存档）' : ''}`,
+    t('本次请求体大小：', 'Request Size: '),
+    `${formatBytes(detail.requestBodyBytes)}${reconstructed ? t('（还原体）', ' (reconstructed)') : offline ? t('（插件存档）', ' (extension cache)') : ''}`,
     'usage-size',
   );
-  sizeCell.title = `${detail.requestBodyBytes === undefined ? '字节数未知' : `${detail.requestBodyBytes.toLocaleString('en-US')} 字节`}；按保存的${reconstructed ? '还原请求' : offline ? '插件存档请求' : '转发请求'} JSON 重新序列化后的 UTF-8 字节数计算，不含 HTTP 头及原始空白；不是 token 数。`;
+  sizeCell.title = t(
+    `${detail.requestBodyBytes === undefined ? '字节数未知' : `${detail.requestBodyBytes.toLocaleString('en-US')} 字节`}；按保存的${reconstructed ? '还原请求' : offline ? '插件存档请求' : '转发请求'} JSON 重新序列化后的 UTF-8 字节数计算，不含 HTTP 头及原始空白；不是 token 数。`,
+    `${detail.requestBodyBytes === undefined ? 'Unknown byte size' : `${detail.requestBodyBytes.toLocaleString('en-US')} bytes`}; UTF-8 byte length of the re-serialized ${reconstructed ? 'reconstructed' : offline ? 'cached' : 'forwarded'} JSON payload, excluding HTTP headers and original whitespace (not tokens).`,
+  );
   usageStrip.append(
-    usageCell('输入 token：', tokenOrUnknown(input)),
+    usageCell(t('输入 token：', 'Input Tokens: '), tokenOrUnknown(input)),
     sep(),
-    usageCell('输出 token：', tokenOrUnknown(output)),
+    usageCell(t('输出 token：', 'Output Tokens: '), tokenOrUnknown(output)),
     sep(),
-    usageCell('缓存命中 token：', tokenOrUnknown(cached)),
+    usageCell(t('缓存命中 token：', 'Cached Tokens: '), tokenOrUnknown(cached)),
     sep(),
-    usageCell('缓存命中率：', rate, cache.rate !== undefined ? 'usage-rate' : ''),
+    usageCell(
+      t('缓存命中率：', 'Cache Hit Rate: '),
+      rate,
+      cache.rate !== undefined ? 'usage-rate' : '',
+    ),
     sep(),
     sizeCell,
   );
-  stats.append(node('h2', '本次请求用量'), usageStrip);
+  stats.append(node('h2', t('本次请求用量', 'Request Usage')), usageStrip);
   let contextTotal: number | undefined;
   const helpNotes: HTMLElement[] = [];
   if (estimate) {
@@ -554,34 +610,62 @@ function render() {
     if (input === undefined && state === 'in_progress') tokenState.base = contextTotal;
     const hidden = tokenState.profile.hidden ?? 0;
     const parts = [
-      `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+      t(
+        `分块估算合计 ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? '（仅含已知部分，不含未知图片或推理状态）' : ''}`,
+        `Estimated block total ${tokenLabel(total)}${tokenState.unknownImages.length || tokenState.unknownReasoning.length ? ' (known parts only; excludes unknown images or reasoning)' : ''}`,
+      ),
     ];
-    if (images) parts.push('图片按 GPT-5.4 规则参考估算');
-    if (hidden > 0) parts.push(`基线估算值 ≈${formatTokens(hidden)} token`);
+    if (images)
+      parts.push(t('图片按 GPT-5.4 规则参考估算', 'Images estimated with GPT-5.4 heuristic'));
+    if (hidden > 0)
+      parts.push(
+        t(
+          `基线估算值 ≈${formatTokens(hidden)} token`,
+          `Baseline estimate ≈${formatTokens(hidden)} tokens`,
+        ),
+      );
     if (input !== undefined) {
       const diff = input - total - hidden;
       parts.push(
-        `实测输入 ${formatTokens(input)} token`,
-        `${tokenState.unknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
+        t(`实测输入 ${formatTokens(input)} token`, `Measured input ${formatTokens(input)} tokens`),
+        t(
+          `${tokenState.unknownReasoning.length ? '未归因差额' : '残差'} ${formatTokenChange(diff)} token`,
+          `${tokenState.unknownReasoning.length ? 'Unattributed delta' : 'Residual'} ${formatTokenChange(diff)} tokens`,
+        ),
       );
     }
     stats.append(node('p', parts.join(' · '), 'usage-summary'));
     helpNotes.push(
       node(
         'p',
-        `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenState.profile.messages}、工具定义 × ${tokenState.profile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+        t(
+          `上游实际后端：${estimate.backend ?? '未知（响应里没有模型名）'}${estimate.backend && request.model ? `（请求里写的是 ${request.model}）` : ''} · 换算 = 本地分词器计数 × 该后端口径（消息 × ${tokenState.profile.messages}、工具定义 × ${tokenState.profile.tools}）${hidden > 0 ? ` + 基线估算值 ${formatTokens(hidden)}` : ''}；系数与基线估算值都是本机实测标定，换上游或换版本要重新量，所以分块值只是估算，总量以 usage 为准。`,
+          `Actual upstream backend: ${estimate.backend ?? 'Unknown (no model name in response)'}${estimate.backend && request.model ? ` (requested ${request.model})` : ''} · formula = local tokenizer × backend scale (messages × ${tokenState.profile.messages}, tools × ${tokenState.profile.tools})${hidden > 0 ? ` + baseline ${formatTokens(hidden)}` : ''}; scales and baseline are locally calibrated and may shift across upstreams or versions, so per-block counts are estimates and reported usage is authoritative.`,
+        ),
         'muted',
       ),
     );
     const calibrationNote = node(
       'p',
       tokenState.legacy
-        ? 'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。'
+        ? t(
+            'Loom 服务还在用旧的估算口径（只返回一个系数，没有基线估算值与工具口径），重启服务后才会显示按后端实测标定的数值。',
+            'The Loom server is still using the legacy estimation format (single scale without baseline or tool calibration). Restart the server to show calibrated per-backend values.',
+          )
         : tokenState.profile.hidden === null
-          ? '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。'
+          ? t(
+              '这个后端还没标定：本机只量过 gpt-6.1-terra、deepseek-flash、deepseek-v4.1-flash、glm-5.3-flash。未标定的后端按 1:1 估算，残差里既有它自己的基线估算值，也有不同的分词口径。',
+              'This backend is not calibrated yet (locally calibrated: gpt-6.1-terra, deepseek-flash, deepseek-v4.1-flash, glm-5.3-flash). Uncalibrated backends use a 1:1 estimate, so the residual includes both baseline overhead and tokenizer differences.',
+            )
           : tokenState.profile.hidden > 0
-            ? `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenState.profile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`
-            : '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
+            ? t(
+                `基线估算来自极小请求：只含一句「hi」时 ${estimate.backend} 报告 ${formatTokens(tokenState.profile.hidden + 1)} 个输入 token。差额的具体来源、位置及缓存作用尚未确定。`,
+                `Baseline estimated from a minimal request: sending just "hi" reports ${formatTokens(tokenState.profile.hidden + 1)} input tokens on ${estimate.backend}. The exact source, placement, and caching behavior of this overhead are unknown.`,
+              )
+            : t(
+                '这个后端的基线估算值为零；具体分词和模板开销仍取决于上游。',
+                'This backend has a zero baseline estimate; exact tokenization and template overhead still depend on the upstream.',
+              ),
       tokenState.legacy ? 'usage-warning' : 'muted',
     );
     // 旧口径服务提醒属于异常提示，始终可见；其余口径说明收入折叠区。
@@ -591,11 +675,18 @@ function render() {
   helpNotes.push(
     node(
       'p',
-      '以接口返回的 usage 为准；命中率 = 缓存命中 token / 输入 token。接口未提供具体命中内容的位置，不能据此标记某个内容块是否命中。',
+      t(
+        '以接口返回的 usage 为准；命中率 = 缓存命中 token / 输入 token。接口未提供具体命中内容的位置，不能据此标记某个内容块是否命中。',
+        'Reported API usage is authoritative; Cache Hit Rate = Cached Tokens / Input Tokens. The API does not disclose which exact blocks hit cache.',
+      ),
       'muted',
     ),
   );
-  const helpToggle = node('button', '估算与口径说明', 'inline-help-toggle');
+  const helpToggle = node(
+    'button',
+    t('估算与口径说明', 'Estimation & Methodology'),
+    'inline-help-toggle',
+  );
   helpToggle.type = 'button';
   helpToggle.setAttribute('aria-expanded', 'false');
   const helpBody = node('div', undefined, 'inline-help-body');
@@ -614,9 +705,12 @@ function render() {
   if (mode === 'raw') {
     if (reconstructed) {
       content.append(
-        dump('还原的请求（统一格式）', detail.request),
-        dump('记录中的模型输出（统一格式）', detail.response.messages),
-        dump('记录中的用量', detail.response.usage),
+        dump(t('还原的请求（统一格式）', 'Reconstructed Request (Unified Format)'), detail.request),
+        dump(
+          t('记录中的模型输出（统一格式）', 'Recorded Assistant Output (Unified Format)'),
+          detail.response.messages,
+        ),
+        dump(t('记录中的用量', 'Recorded Usage'), detail.response.usage),
       );
       return;
     }
@@ -627,28 +721,44 @@ function render() {
           : detail.requestProtocol === 'google-interactions'
             ? 'Google Interactions'
             : 'Anthropic Messages';
-      const native = node('a', `查看收到和转发的 ${protocol} 原生 JSON`);
+      const native = node(
+        'a',
+        t(
+          `查看收到和转发的 ${protocol} 原生 JSON`,
+          `View received & forwarded native ${protocol} JSON`,
+        ),
+      );
       native.setAttribute('href', `/api/requests/${encodeURIComponent(detail.id)}?native=1`);
       native.setAttribute('target', '_blank');
       native.setAttribute('rel', 'noopener');
       content.append(native);
     }
     content.append(
-      dump(detail.requestProtocol ? '收到的请求（显示转换）' : '收到的原始请求', detail.request),
       dump(
-        detail.requestProtocol ? '实际转发的请求（显示转换）' : '实际转发的请求',
+        detail.requestProtocol
+          ? t('收到的请求（显示转换）', 'Received Request (Normalized)')
+          : t('收到的原始请求', 'Received Request'),
+        detail.request,
+      ),
+      dump(
+        detail.requestProtocol
+          ? t('实际转发的请求（显示转换）', 'Forwarded Request (Normalized)')
+          : t('实际转发的请求', 'Forwarded Request'),
         detail.forwardedRequest,
       ),
-      dump('模型输出（解析后）', detail.response.messages),
-      dump('原始响应', detail.response.raw),
-      dump('用量', detail.response.usage),
+      dump(t('模型输出（解析后）', 'Assistant Output (Parsed)'), detail.response.messages),
+      dump(t('原始响应', 'Raw Response'), detail.response.raw),
+      dump(t('用量', 'Usage'), detail.response.usage),
     );
     return;
   }
   content.append(
     node(
       'p',
-      '按页面整理顺序显示所选请求携带的上下文：工具定义 → 系统指令 → 对话，并追加本次模型回复。上游如何组织模型输入取决于服务端。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
+      t(
+        '按页面整理顺序显示所选请求携带的上下文：工具定义 → 系统指令 → 对话，并追加本次模型回复。上游如何组织模型输入取决于服务端。切换请求可查看此前快照；分支和裁剪后的历史不会混合拼接。',
+        'Displays the selected request context in page order: Tool Definitions → System Prompt → Conversation, followed by this reply. Actual prompt assembly depends on the upstream server. Switch requests to inspect earlier snapshots; branched or trimmed history is never merged.',
+      ),
       'note',
     ),
   );
@@ -703,7 +813,8 @@ async function readDetail(
     headers: { accept: 'application/x-ndjson' },
     signal,
   });
-  if (!response.ok) throw new Error(`读取失败（${response.status}）`);
+  if (!response.ok)
+    throw new Error(t(`读取失败（${response.status}）`, `Read failed (${response.status})`));
   if (!response.headers.get('content-type')?.includes('application/x-ndjson') || !response.body) {
     receive((await response.json()) as Detail, false);
     return;
@@ -758,7 +869,7 @@ async function readDetail(
       if (part.done) break;
     }
     line(fragments.join(''));
-    if (!current) throw new Error('请求正文未完整返回');
+    if (!current) throw new Error(t('请求正文未完整返回', 'Request payload was incomplete'));
     if (metricsUnavailable) metricsFailed();
   } finally {
     reader.releaseLock();
@@ -801,7 +912,13 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       },
       () => {
         if (version === sequence && !controller?.signal.aborted)
-          showError('正文已加载；token 统计可能不完整，可稍后重试。', 'detail-metrics');
+          showError(
+            t(
+              '正文已加载；token 统计可能不完整，可稍后重试。',
+              'Payload loaded; token stats may be incomplete—retry later.',
+            ),
+            'detail-metrics',
+          );
       },
     );
   } catch (error) {
@@ -811,7 +928,9 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
       if (detail?.id !== id) {
         setMetaText('');
         el('token-map').replaceChildren();
-        el('content').replaceChildren(node('p', '请求读取失败，请重试。', 'empty'));
+        el('content').replaceChildren(
+          node('p', t('请求读取失败，请重试。', 'Failed to load request. Please retry.'), 'empty'),
+        );
       }
     }
   } finally {
@@ -820,14 +939,26 @@ async function select(id: string, updateChart = true, preserveOpen = false) {
 }
 // 摘要里已有时间、模型和用量：先显示这些，完整上下文到达后再替换。
 function renderPending(id: string) {
-  if (requestComparison?.id !== id) requestComparison = undefined;
+  if (requestComparison?.id !== id) {
+    requestComparison = undefined;
+    requestComparisonSummary = undefined;
+  }
   appendState.generation++;
-  el('token-map').replaceChildren(node('p', '正在加载所选请求的 Token 分布…', 'empty is-loading'));
+  el('token-map').replaceChildren(
+    node(
+      'p',
+      t('正在加载所选请求的 Token 分布…', 'Loading token breakdown for selected request…'),
+      'empty is-loading',
+    ),
+  );
   const summary = records.find((item) => item.id === id);
   if (summary) {
     setMetaPills([
-      { text: new Date(summary.createdAt).toLocaleString(), tone: 'muted' },
-      { text: summary.model ?? summary.responseModel ?? '未知模型', tone: 'mono' },
+      { text: new Date(summary.createdAt).toLocaleString(locale()), tone: 'muted' },
+      {
+        text: summary.model ?? summary.responseModel ?? t('未知模型', 'Unknown Model'),
+        tone: 'mono',
+      },
     ]);
   } else {
     setMetaText('');
@@ -840,14 +971,19 @@ function renderPending(id: string) {
     parts.push(
       node(
         'p',
-        `输入 token：${tokenOrUnknown(stats.input)} · 输出 token：${tokenOrUnknown(stats.output)} · 缓存命中 token：${tokenOrUnknown(stats.cached)}`,
+        t(
+          `输入 token：${tokenOrUnknown(stats.input)} · 输出 token：${tokenOrUnknown(stats.output)} · 缓存命中 token：${tokenOrUnknown(stats.cached)}`,
+          `Input Tokens: ${tokenOrUnknown(stats.input)} · Output Tokens: ${tokenOrUnknown(stats.output)} · Cached Tokens: ${tokenOrUnknown(stats.cached)}`,
+        ),
         'muted pending-usage',
       ),
     );
   parts.push(
     node(
       'p',
-      summary ? '正在加载完整请求上下文…' : '正在加载所选请求…',
+      summary
+        ? t('正在加载完整请求上下文…', 'Loading full request context…')
+        : t('正在加载所选请求…', 'Loading selected request…'),
       'empty pending-note is-loading',
     ),
   );
@@ -952,7 +1088,12 @@ async function jumpToChartPoint(item: Summary) {
       await renderPiHistory();
       if (!currentJump()) return;
     }
-    setMetaText('无法在当前上下文中定位该记录，可能已被压缩、移除或修改。');
+    setMetaText(
+      t(
+        '无法在当前上下文中定位该记录，可能已被压缩、移除或修改。',
+        'Could not locate this entry in the current context; it may have been compacted, removed, or modified.',
+      ),
+    );
     return;
   }
   if (item.history) setMetaText('');
@@ -1032,7 +1173,10 @@ function renderList() {
         el('content').replaceChildren(
           node(
             'div',
-            '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
+            t(
+              '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
+              'No request records in this session yet—they may not have been captured or may have been deleted. Return to Sessions to view others.',
+            ),
             'empty',
           ),
         );
@@ -1066,7 +1210,7 @@ async function clearWarnings() {
     statusServerWarnings = [];
     hasServerWarnings = false;
   } catch (error) {
-    showError(error, 'action:clear-warnings', '清空警告');
+    showError(error, 'action:clear-warnings', t('清空警告', 'Clear warnings'));
   } finally {
     clearingWarnings = false;
     renderWarnings();
@@ -1078,7 +1222,7 @@ function renderWarnings() {
   const nextHidden = messages.length === 0;
   const nextText = messages.join('\n');
   const canClear = operationErrors.size > 0 || hasServerWarnings;
-  const renderKey = `${nextHidden ? '1' : '0'}:${canClear ? '1' : '0'}:${clearingWarnings ? '1' : '0'}:${nextText}`;
+  const renderKey = `${getLang()}:${nextHidden ? '1' : '0'}:${canClear ? '1' : '0'}:${clearingWarnings ? '1' : '0'}:${nextText}`;
   if (warning.hidden !== nextHidden) warning.hidden = nextHidden;
   if (renderKey !== lastWarningRenderKey) {
     lastWarningRenderKey = renderKey;
@@ -1087,10 +1231,14 @@ function renderWarnings() {
     } else {
       const body = node('div', nextText, 'warning-body');
       if (canClear) {
-        const dismiss = node('button', clearingWarnings ? '清空中…' : '清空提示', 'warning-clear');
+        const dismiss = node(
+          'button',
+          clearingWarnings ? t('清空中…', 'Clearing…') : t('清空提示', 'Clear Warnings'),
+          'warning-clear',
+        );
         dismiss.type = 'button';
         dismiss.disabled = clearingWarnings;
-        dismiss.setAttribute('aria-label', '清空当前警告提示');
+        dismiss.setAttribute('aria-label', t('清空当前警告提示', 'Clear current warnings'));
         dismiss.addEventListener('click', () => {
           void clearWarnings();
         });
@@ -1103,12 +1251,16 @@ function renderWarnings() {
   const connection = el('connection');
   // data-state 只驱动状态标签的颜色圆点，文字仍是唯一的信息来源。
   if ([...operationErrors.keys()].some((scope) => !scope.startsWith('action:'))) {
-    if (connection.textContent !== '连接或读取失败') connection.textContent = '连接或读取失败';
+    const errorText = t('连接或读取失败', 'Connection or read failed');
+    if (connection.textContent !== errorText) connection.textContent = errorText;
     if (connection.dataset.state !== 'error') connection.dataset.state = 'error';
   } else if (statusConnected) {
-    if (connection.textContent !== '本地已连接 · 每 2 秒更新')
-      connection.textContent = '本地已连接 · 每 2 秒更新';
+    const okText = t('本地已连接 · 每 2 秒更新', 'Connected locally · updates every 2s');
+    if (connection.textContent !== okText) connection.textContent = okText;
     if (connection.dataset.state !== 'ok') connection.dataset.state = 'ok';
+  } else {
+    const connectingText = t('正在连接…', 'Connecting…');
+    if (connection.textContent !== connectingText) connection.textContent = connectingText;
   }
 }
 function clearOperationError(scope: string) {
@@ -1117,16 +1269,18 @@ function clearOperationError(scope: string) {
 function showError(error: unknown, scope: string, action?: string) {
   const message =
     action && error instanceof ApiResponseError
-      ? `${action}失败（${error.status}）`
+      ? t(`${action}失败（${error.status}）`, `${action} failed (${error.status})`)
       : isTimeout(error)
-        ? '读取超时，可稍后重试。'
+        ? t('读取超时，可稍后重试。', 'Request timed out; please retry later.')
         : error instanceof Error
           ? error.message
           : String(error);
   operationErrors.delete(scope);
   operationErrors.set(
     scope,
-    action && !(error instanceof ApiResponseError) ? `${action}失败：${message}` : message,
+    action && !(error instanceof ApiResponseError)
+      ? t(`${action}失败：${message}`, `${action} failed: ${message}`)
+      : message,
   );
   while (operationErrors.size > 32) {
     const oldest = operationErrors.keys().next().value;
@@ -1229,7 +1383,9 @@ el('conversation').addEventListener('click', () => {
   if (source && !source.hidden) void renderPiHistory();
   else {
     el('token-map').replaceChildren();
-    el('content').replaceChildren(node('p', '此会话暂无请求记录。', 'empty'));
+    el('content').replaceChildren(
+      node('p', t('此会话暂无请求记录。', 'No request records in this session.'), 'empty'),
+    );
   }
 });
 el('raw').addEventListener('click', () => {
@@ -1251,7 +1407,13 @@ el('raw').addEventListener('click', () => {
   piState.detailSequence++;
   setMetaText('');
   el('token-map').replaceChildren();
-  el('content').replaceChildren(node('p', '此会话没有可查看的代理请求记录。', 'empty'));
+  el('content').replaceChildren(
+    node(
+      'p',
+      t('此会话没有可查看的代理请求记录。', 'No captured proxy requests in this session.'),
+      'empty',
+    ),
+  );
 });
 el('pi-current').addEventListener('click', () => {
   cancelPiCurrent();
@@ -1272,9 +1434,18 @@ el('pi-current').addEventListener('click', () => {
   if (piState.currentView) showPiCurrent(piState.currentView);
   else {
     el('token-map').replaceChildren(
-      node('p', '正在加载 Pi 当前上下文的 Token 分布…', 'empty is-loading'),
+      node(
+        'p',
+        t(
+          '正在加载 Pi 当前上下文的 Token 分布…',
+          'Loading token breakdown for Pi current context…',
+        ),
+        'empty is-loading',
+      ),
     );
-    el('content').replaceChildren(node('p', '正在读取 Pi 当前上下文…', 'empty is-loading'));
+    el('content').replaceChildren(
+      node('p', t('正在读取 Pi 当前上下文…', 'Reading Pi current context…'), 'empty is-loading'),
+    );
   }
   void renderPiCurrent();
   if (sessionId) void loadSessionEditState(sessionId, { silent: true });
@@ -1294,16 +1465,28 @@ editorEnv.onRedraw = (options) => {
 editorEnv.onExitToConversation = () => {
   el('conversation').click();
 };
-editorEnv.onBadgeUpdate = ({ enabled, activeOps, draftDirty }) => {
+let lastEditorBadge: { enabled: boolean; activeOps: number; draftDirty: boolean } = {
+  enabled: false,
+  activeOps: 0,
+  draftDirty: false,
+};
+function renderEditorBadge(): void {
   const tab = document.getElementById('pi-current');
   if (!tab) return;
+  const { enabled, activeOps, draftDirty } = lastEditorBadge;
   if (enabled && activeOps > 0) {
-    tab.textContent = draftDirty ? '编辑模式 · 已启用*' : '编辑模式 · 已启用';
+    tab.textContent = draftDirty
+      ? t('编辑模式 · 已启用*', 'Edit Mode · Active*')
+      : t('编辑模式 · 已启用', 'Edit Mode · Active');
   } else if (draftDirty) {
-    tab.textContent = '编辑模式 · 草稿';
+    tab.textContent = t('编辑模式 · 草稿', 'Edit Mode · Draft');
   } else {
-    tab.textContent = '编辑模式';
+    tab.textContent = t('编辑模式', 'Edit Mode');
   }
+}
+editorEnv.onBadgeUpdate = (info) => {
+  lastEditorBadge = info;
+  renderEditorBadge();
 };
 document.getElementById('settings-btn')?.addEventListener('click', () => {
   if (isSettingsOpen()) closeSettingsPage();
@@ -1316,10 +1499,15 @@ deleteButton.addEventListener('click', async () => {
   const errorScope = `action:delete-request:${id}`;
   if (
     !(await confirmDialog({
-      title: '删除请求记录',
-      message: '确定删除此请求记录？',
-      details: ['其他请求快照中仍可能包含相同的历史上下文内容。'],
-      confirmLabel: '删除',
+      title: t('删除请求记录', 'Delete Request'),
+      message: t('确定删除此请求记录？', 'Delete this request record?'),
+      details: [
+        t(
+          '其他请求快照中仍可能包含相同的历史上下文内容。',
+          'Other request snapshots may still contain the same historical context.',
+        ),
+      ],
+      confirmLabel: t('删除', 'Delete'),
       tone: 'danger',
     }))
   )
@@ -1328,10 +1516,10 @@ deleteButton.addEventListener('click', async () => {
   try {
     await api<null>(`/api/requests/${id}`, { method: 'DELETE' });
     clearOperationError(errorScope);
-    showToast('请求记录已删除');
+    showToast(t('请求记录已删除', 'Request deleted'));
     await refresh();
   } catch (error) {
-    showError(error, errorScope, '删除请求');
+    showError(error, errorScope, t('删除请求', 'Delete request'));
   } finally {
     pendingRequestDeletes.delete(id);
   }
@@ -1344,6 +1532,204 @@ document.getElementById('toolbar-next')?.addEventListener('click', () => {
 });
 initBackToTop();
 initThemePicker();
+initLangToggle((next) => {
+  showToast(next === 'en' ? 'Switched to English' : '已切换为中文');
+});
+renderEditorBadge();
+renderWarnings();
+if (sessionId !== null && getLang() === 'en') {
+  const initialContent = el('content');
+  if (initialContent.textContent === '正在读取上下文…') {
+    initialContent.replaceChildren(
+      node('div', t('正在读取上下文…', 'Loading context…'), 'empty is-loading'),
+    );
+  }
+}
+type StatusPayload = {
+  warnings?: string[];
+  warningsOmitted?: number;
+  diagnostics?: { path: string };
+  storage?: {
+    pending: number;
+    pendingBytes: number;
+    error: string | null;
+    missing: number;
+    // 旧服务的 /api/status 没有这些分类计数，缺失时按 0 处理而不是假装没有积压。
+    failed?: number;
+    timedOut?: number;
+    rejectedFull?: number;
+    retrying?: number;
+    maintenance?: { walBytes: number; checkpoint: { busy: boolean }; sampledAt: string } | null;
+    maintenanceError?: string | null;
+  };
+};
+let lastStatusPayload: StatusPayload | null = null;
+function applyStatusPayload(status: StatusPayload): void {
+  const serverMessages = [...(status.warnings ?? [])];
+  const liveMessages: string[] = [];
+  const storage = status.storage;
+  if (storage?.pending)
+    liveMessages.push(
+      t(
+        `待写入：${storage.pending} 条，${storage.pendingBytes} 字节`,
+        `Pending writes: ${storage.pending} (${storage.pendingBytes} bytes)`,
+      ),
+    );
+  if (storage?.retrying)
+    liveMessages.push(
+      t(`正在重试写入：${storage.retrying} 条`, `Retrying writes: ${storage.retrying}`),
+    );
+  if (storage?.timedOut)
+    liveMessages.push(
+      t(`写入超时放弃：${storage.timedOut} 条`, `Dropped timed-out writes: ${storage.timedOut}`),
+    );
+  if (storage?.failed)
+    liveMessages.push(t(`写入失败：${storage.failed} 条`, `Failed writes: ${storage.failed}`));
+  if (storage?.rejectedFull)
+    liveMessages.push(
+      t(
+        `队列已满未写入：${storage.rejectedFull} 条`,
+        `Rejected (queue full): ${storage.rejectedFull}`,
+      ),
+    );
+  if (storage?.maintenance?.checkpoint.busy)
+    liveMessages.push(
+      t(
+        `历史读取尚未结束，日志暂未回收：${storage.maintenance.walBytes} 字节`,
+        `History read still in progress; WAL not reclaimed yet (${storage.maintenance.walBytes} bytes)`,
+      ),
+    );
+  if (storage?.maintenanceError)
+    liveMessages.push(
+      t(
+        `日志维护失败：${storage.maintenanceError}`,
+        `WAL maintenance failed: ${storage.maintenanceError}`,
+      ),
+    );
+  if (storage?.error)
+    liveMessages.push(t(`存储失败：${storage.error}`, `Storage error: ${storage.error}`));
+  if (storage?.missing)
+    liveMessages.push(
+      t(`记录可能缺失：${storage.missing} 条`, `Potentially missing records: ${storage.missing}`),
+    );
+  if (status.warningsOmitted)
+    serverMessages.push(
+      t(
+        `当前窗口省略 ${status.warningsOmitted} 次较早的警告。`,
+        `Omitted ${status.warningsOmitted} earlier warning(s) in this window.`,
+      ),
+    );
+  if (status.diagnostics?.path && (storage?.missing || status.warningsOmitted)) {
+    const hint = t(
+      `在终端运行 loom logs 查看诊断。保存日志位于 ${status.diagnostics.path}。`,
+      `Run 'loom logs' in your terminal for diagnostics. Log file: ${status.diagnostics.path}.`,
+    );
+    if (storage?.missing) liveMessages.push(hint);
+    else serverMessages.push(hint);
+  }
+  hasServerWarnings = Boolean(status.warnings?.length || status.warningsOmitted);
+  statusServerWarnings = serverMessages;
+  statusLiveWarnings = liveMessages;
+}
+onLangChange(() => {
+  applyStaticI18n();
+  if (lastStatusPayload) applyStatusPayload(lastStatusPayload);
+  renderWarnings();
+  piState.syncKey = '';
+  renderPiSync(piState.latestSyncStatus);
+  updatePiSyncError(piState.latestSyncStatus);
+  renderEditorBadge();
+  if (isSettingsOpen()) rerenderSettingsPage();
+  if (sessionId === null) {
+    renderHomeOverview();
+    renderHomeList();
+    syncHomeModelFilter();
+    return;
+  }
+  applySessionTitle(records);
+  renderChart();
+  piState.barKey = '';
+  renderPiBar();
+  if (mode === 'pi-current') {
+    piState.currentKey = '';
+    if (piState.currentView) {
+      redrawPiCurrentForEdit({ force: true });
+    } else {
+      el('token-map').replaceChildren(
+        node(
+          'p',
+          t(
+            '正在加载 Pi 当前上下文的 Token 分布…',
+            'Loading token breakdown for Pi current context…',
+          ),
+          'empty is-loading',
+        ),
+      );
+      el('content').replaceChildren(
+        node('p', t('正在读取 Pi 当前上下文…', 'Reading Pi current context…'), 'empty is-loading'),
+      );
+    }
+    return;
+  }
+  if (detail) {
+    if (requestComparison) {
+      if (requestComparisonSummary) {
+        requestComparisonSummary.textContent = t(
+          '与上一次发送对比',
+          'Compare with Previous Request',
+        );
+      }
+      if (requestComparison.state === 'loaded' && requestComparison.result) {
+        renderComparison(requestComparison.body, requestComparison.result);
+      } else if (requestComparison.state === 'loading') {
+        requestComparison.body.replaceChildren(
+          node('p', t('正在读取请求差异…', 'Loading request diff…'), 'muted'),
+        );
+      } else if (requestComparison.state === 'error') {
+        requestComparison.body.replaceChildren(
+          node(
+            'p',
+            t(
+              '请求差异读取失败。收起后重新展开可重试。',
+              'Failed to load request diff. Collapse and expand to retry.',
+            ),
+            'muted',
+          ),
+        );
+      }
+    }
+    preserveContentViews(render);
+    return;
+  }
+  if (mode === 'raw') {
+    el('content').replaceChildren(
+      node(
+        'p',
+        t('此会话没有可查看的代理请求记录。', 'No captured proxy requests in this session.'),
+        'empty',
+      ),
+    );
+    return;
+  }
+  const source = currentPiSource();
+  if (source && !source.hidden) {
+    piState.detailKey = '';
+    void renderPiHistory();
+  } else if (selected !== null) {
+    renderPending(selected);
+  } else {
+    el('content').replaceChildren(
+      node(
+        'div',
+        t(
+          '此会话暂无请求记录，可能尚未记录或已被删除。可返回首页查看其他会话。',
+          'No request records in this session yet—they may not have been captured or may have been deleted. Return to Sessions to view others.',
+        ),
+        'empty',
+      ),
+    );
+  }
+});
 let refreshPending = false;
 let historyRefreshPending = false;
 let statusPending = false;
@@ -1370,52 +1756,12 @@ function poll() {
   if (!statusPending) {
     statusPending = true;
     const epoch = statusEpoch;
-    void api<{
-      warnings?: string[];
-      warningsOmitted?: number;
-      diagnostics?: { path: string };
-      storage?: {
-        pending: number;
-        pendingBytes: number;
-        error: string | null;
-        missing: number;
-        // 旧服务的 /api/status 没有这些分类计数，缺失时按 0 处理而不是假装没有积压。
-        failed?: number;
-        timedOut?: number;
-        rejectedFull?: number;
-        retrying?: number;
-        maintenance?: { walBytes: number; checkpoint: { busy: boolean }; sampledAt: string } | null;
-        maintenanceError?: string | null;
-      };
-    }>('/api/status')
+    void api<StatusPayload>('/api/status')
       .then((status) => {
         if (epoch !== statusEpoch) return;
         statusConnected = true;
-        const serverMessages = [...(status.warnings ?? [])];
-        const liveMessages: string[] = [];
-        const storage = status.storage;
-        if (storage?.pending)
-          liveMessages.push(`待写入：${storage.pending} 条，${storage.pendingBytes} 字节`);
-        if (storage?.retrying) liveMessages.push(`正在重试写入：${storage.retrying} 条`);
-        if (storage?.timedOut) liveMessages.push(`写入超时放弃：${storage.timedOut} 条`);
-        if (storage?.failed) liveMessages.push(`写入失败：${storage.failed} 条`);
-        if (storage?.rejectedFull) liveMessages.push(`队列已满未写入：${storage.rejectedFull} 条`);
-        if (storage?.maintenance?.checkpoint.busy)
-          liveMessages.push(`历史读取尚未结束，日志暂未回收：${storage.maintenance.walBytes} 字节`);
-        if (storage?.maintenanceError)
-          liveMessages.push(`日志维护失败：${storage.maintenanceError}`);
-        if (storage?.error) liveMessages.push(`存储失败：${storage.error}`);
-        if (storage?.missing) liveMessages.push(`记录可能缺失：${storage.missing} 条`);
-        if (status.warningsOmitted)
-          serverMessages.push(`当前窗口省略 ${status.warningsOmitted} 次较早的警告。`);
-        if (status.diagnostics?.path && (storage?.missing || status.warningsOmitted)) {
-          const hint = `在终端运行 loom logs 查看诊断。保存日志位于 ${status.diagnostics.path}。`;
-          if (storage?.missing) liveMessages.push(hint);
-          else serverMessages.push(hint);
-        }
-        hasServerWarnings = Boolean(status.warnings?.length || status.warningsOmitted);
-        statusServerWarnings = serverMessages;
-        statusLiveWarnings = liveMessages;
+        lastStatusPayload = status;
+        applyStatusPayload(status);
         clearOperationError('status');
         renderWarnings();
       })

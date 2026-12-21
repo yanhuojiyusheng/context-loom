@@ -1,5 +1,6 @@
 import { node } from './dom.js';
 import { formatTokens, isImagePart, object, readableReasoning, textOf } from './format.js';
+import { t } from './i18n.js';
 import type { BackendProfile, TokenMapBlock, TokenMapKind } from './types.js';
 
 export interface TokenMapState {
@@ -12,23 +13,37 @@ export interface TokenMapState {
   onJumpToPath: (path: string) => void;
 }
 
-const tokenMapLabels: Record<TokenMapKind, string> = {
-  system: '系统指令',
-  tools: '工具定义',
-  thinking: '模型思考',
-  output: '模型正文',
-  calls: '工具调用',
-  results: '工具结果',
-  user: '用户输入',
-  plugins: '插件输入',
-  unknown: '其他内容',
-  unattributed: '未归因用量',
-};
+function tokenMapLabel(kind: TokenMapKind): string {
+  switch (kind) {
+    case 'system':
+      return t('系统指令', 'System Prompt');
+    case 'tools':
+      return t('工具定义', 'Tool Definitions');
+    case 'thinking':
+      return t('模型思考', 'Thinking');
+    case 'output':
+      return t('模型正文', 'Assistant Text');
+    case 'calls':
+      return t('工具调用', 'Tool Calls');
+    case 'results':
+      return t('工具结果', 'Tool Results');
+    case 'user':
+      return t('用户输入', 'User');
+    case 'plugins':
+      return t('插件输入', 'Plugin Input');
+    case 'unknown':
+      return t('其他内容', 'Other');
+    case 'unattributed':
+      return t('未归因用量', 'Unattributed');
+  }
+}
 
 function tokenMapImageSummary(part: Record<string, unknown>): string {
   const marker = object(part.loom);
-  if (typeof marker?.ref === 'string')
-    return `[图片按需加载 · ${typeof marker.mimeType === 'string' ? marker.mimeType : 'image'}]`;
+  if (typeof marker?.ref === 'string') {
+    const mime = typeof marker.mimeType === 'string' ? marker.mimeType : 'image';
+    return t(`[图片按需加载 · ${mime}]`, `[Image (lazy-loaded) · ${mime}]`);
+  }
   const imageUrl = object(part.image_url);
   const url =
     typeof part.image_url === 'string'
@@ -41,16 +56,16 @@ function tokenMapImageSummary(part: Record<string, unknown>): string {
   if (url) {
     if (url.startsWith('data:')) {
       const mime = /^data:([^;,]+)/.exec(url)?.[1] ?? 'image';
-      return `[图片 · ${mime}]`;
+      return t(`[图片 · ${mime}]`, `[Image · ${mime}]`);
     }
-    return `[图片 · ${url}]`;
+    return t(`[图片 · ${url}]`, `[Image · ${url}]`);
   }
   const source = object(part.source);
   const mime =
     (typeof source?.media_type === 'string' ? source.media_type : undefined) ??
     (typeof part.mimeType === 'string' ? part.mimeType : undefined) ??
     'image';
-  return `[图片 · ${mime}]`;
+  return t(`[图片 · ${mime}]`, `[Image · ${mime}]`);
 }
 
 function tokenMapText(value: unknown): string {
@@ -123,8 +138,11 @@ function tokenMapValue(request: Record<string, unknown>, path: string): unknown 
 function tokenMapPlugin(message: Record<string, unknown>, origin?: unknown): string | undefined {
   const native = object(origin) ?? message;
   if (native.role === 'custom' || typeof native.customType === 'string') {
-    const type = typeof native.customType === 'string' ? native.customType : '未知扩展';
-    return `Pi 自定义消息 · ${type}`;
+    const type =
+      typeof native.customType === 'string'
+        ? native.customType
+        : t('未知扩展', 'Unknown Extension');
+    return t(`Pi 自定义消息 · ${type}`, `Pi Custom Message · ${type}`);
   }
   if (message.role !== 'user') return undefined;
   const text = (
@@ -148,9 +166,9 @@ function tokenMapPlugin(message: Record<string, unknown>, origin?: unknown): str
       text,
     )
   )
-    return 'bili · 内容标记（推测）';
+    return t('bili · 内容标记（推测）', 'bili · Content Marker (inferred)');
   if (/^\[PI GOAL (?:ACTIVE|PAUSED|BLOCKED|BUDGET LIMITED) goalId=[^\]\s]+\]/.test(text))
-    return 'Goal · 内容标记（推测）';
+    return t('Goal · 内容标记（推测）', 'Goal · Content Marker (inferred)');
   return undefined;
 }
 
@@ -221,7 +239,7 @@ function tokenMapBlocks(
       const tokens = (tokenUnits[`tools[${index}]`] ?? 0) * tokenProfile.tools;
       const data = object(tool);
       const fn = object(data?.function);
-      const rawName = String(fn?.name ?? data?.name ?? `工具 ${index + 1}`);
+      const rawName = String(fn?.name ?? data?.name ?? t(`工具 ${index + 1}`, `Tool ${index + 1}`));
       const count = (seenToolNames.get(rawName) ?? 0) + 1;
       seenToolNames.set(rawName, count);
       add(
@@ -235,10 +253,11 @@ function tokenMapBlocks(
       );
     });
   } else {
+    const toolCount = toolList ? toolList.length : 1;
     add(
       'tools',
       'tools',
-      `工具定义 · ${toolList ? toolList.length : 1} 个`,
+      t(`工具定义 · ${toolCount} 个`, `Tool Definitions · ${toolCount}`),
       (tokenUnits.tools ?? 0) * tokenProfile.tools,
       request.tools,
       'tools',
@@ -272,7 +291,7 @@ function tokenMapBlocks(
         message.name ??
         message.toolName ??
         calls.get(String(message.tool_call_id ?? part?.tool_use_id ?? message.toolCallId)) ??
-        '工具结果';
+        t('工具结果', 'Tool Result');
       const wholeResult = ['tool', 'function', 'toolResult'].includes(String(message.role));
       add(
         `result:${name}`,
@@ -295,7 +314,7 @@ function tokenMapBlocks(
         add(
           `thinking:messages[${index}]`,
           'thinking',
-          '模型思考',
+          t('模型思考', 'Thinking'),
           tokens,
           readableReasoning(value),
           path,
@@ -305,13 +324,13 @@ function tokenMapBlocks(
         /\.(?:tool_calls|function_call)(?:$|\[)/.test(path) ||
         ['toolCall', 'tool_call', 'tool_use', 'function_call'].includes(String(part?.type))
       ) {
-        const name = object(part?.function)?.name ?? part?.name ?? '工具调用';
+        const name = object(part?.function)?.name ?? part?.name ?? t('工具调用', 'Tool Call');
         add(`call:${name}`, 'calls', String(name), tokens, value, path, index);
       } else {
         add(
           `output:messages[${index}]`,
           'output',
-          '模型正文',
+          t('模型正文', 'Assistant Text'),
           tokens,
           tokenMapPreviewValue(value),
           path,
@@ -322,7 +341,7 @@ function tokenMapBlocks(
       add(
         `summary:messages[${index}]`,
         'system',
-        'Pi 压缩与分支摘要',
+        t('Pi 压缩与分支摘要', 'Pi Compaction & Branch Summary'),
         tokens,
         tokenMapPreviewValue(value ?? message.summary),
         path,
@@ -335,14 +354,14 @@ function tokenMapBlocks(
         ?.split('/')
         .at(-1);
       const label = /^<(?:project_context|project_instructions)/.test(text)
-        ? (filename ?? '项目与记忆')
+        ? (filename ?? t('项目与记忆', 'Project & Memory'))
         : /^<(?:skills|available_skills)/.test(text)
-          ? '技能指令'
+          ? t('技能指令', 'Skill Instructions')
           : /^<mcp/.test(text)
-            ? 'MCP 指令'
+            ? t('MCP 指令', 'MCP Instructions')
             : /^<plugin/.test(text)
-              ? '插件指令（内容标记）'
-              : '基础系统指令';
+              ? t('插件指令（内容标记）', 'Plugin Instructions (content marker)')
+              : t('基础系统指令', 'Base System Prompt');
       const kind = /^<plugin/.test(text) ? 'plugins' : 'system';
       add(
         `instruction:${path}`,
@@ -369,7 +388,7 @@ function tokenMapBlocks(
         add(
           `user:messages[${index}]`,
           'user',
-          '用户输入',
+          t('用户输入', 'User'),
           tokens,
           tokenMapPreviewValue(value),
           path,
@@ -379,7 +398,7 @@ function tokenMapBlocks(
         add(
           `unknown:messages[${index}]`,
           'unknown',
-          String(message.role ?? '未知角色'),
+          String(message.role ?? t('未知角色', 'Unknown Role')),
           tokens,
           tokenMapPreviewValue(value ?? message),
           path,
@@ -466,8 +485,8 @@ export function buildTokenMap(
     state;
   const section = node('section', undefined, 'token-map');
   const heading = node('div', undefined, 'token-map-heading');
-  const title = node('h2', '上下文 Token 分布');
-  const back = node('button', '返回上一级');
+  const title = node('h2', t('上下文 Token 分布', 'Context Token Breakdown'));
+  const back = node('button', t('返回上一级', 'Back'));
   back.type = 'button';
   back.hidden = true;
   heading.append(title, back);
@@ -475,24 +494,51 @@ export function buildTokenMap(
   const blocks = tokenMapBlocks(request, state, origins);
   if (!blocks.length) {
     if (!tokenReady && !tokenUnknownReasoning.length && !tokenUnknownImages.length) {
-      section.append(node('p', '暂无可用的 token 分块估算；切回上下文可继续查看内容。', 'empty'));
+      section.append(
+        node(
+          'p',
+          t(
+            '暂无可用的 token 分块估算；切回上下文可继续查看内容。',
+            'No token breakdown estimate available yet; switch back to Context to view content.',
+          ),
+          'empty',
+        ),
+      );
       return section;
     }
     const emptyParts: string[] = [];
     if (input !== undefined && input > 0) {
-      emptyParts.push(`已知内容 ≈0 token · 实测输入 ${formatTokens(input)} token`);
-      emptyParts.push(`未归因用量 ${formatTokens(input)} token`);
+      emptyParts.push(
+        t(
+          `已知内容 ≈0 token · 实测输入 ${formatTokens(input)} token`,
+          `Known content ≈0 tokens · Measured input ${formatTokens(input)} tokens`,
+        ),
+      );
+      emptyParts.push(
+        t(`未归因用量 ${formatTokens(input)} token`, `Unattributed ${formatTokens(input)} tokens`),
+      );
     }
     if (tokenUnknownReasoning.length) {
       emptyParts.push(
-        `${tokenUnknownReasoning.length} 处加密推理状态 token 未知，未计入面积；是否复用由上游模型决定。`,
+        t(
+          `${tokenUnknownReasoning.length} 处加密推理状态 token 未知，未计入面积；是否复用由上游模型决定。`,
+          `${tokenUnknownReasoning.length} encrypted reasoning block(s) with unknown tokens, excluded from area; reuse depends on the upstream model.`,
+        ),
       );
     } else if (tokenUnknownImages.length) {
       emptyParts.push(
-        `${tokenUnknownImages.length} 张图片 token 未知，未计入面积；暂无已知内容可绘制。`,
+        t(
+          `${tokenUnknownImages.length} 张图片 token 未知，未计入面积；暂无已知内容可绘制。`,
+          `${tokenUnknownImages.length} image(s) with unknown tokens, excluded from area; no known content to render.`,
+        ),
       );
     } else {
-      emptyParts.push('暂无可用的 token 分块估算；切回上下文可继续查看内容。');
+      emptyParts.push(
+        t(
+          '暂无可用的 token 分块估算；切回上下文可继续查看内容。',
+          'No token breakdown estimate available yet; switch back to Context to view content.',
+        ),
+      );
     }
     section.append(node('p', emptyParts.join(' · '), 'empty'));
     return section;
@@ -500,13 +546,35 @@ export function buildTokenMap(
   const known = blocks.reduce((sum, block) => sum + block.tokens, 0);
   const unattributed = input !== undefined && input > known ? input - known : 0;
   const hiddenBaseline = tokenProfile.hidden;
-  const summaryParts = [`已知内容 ≈${formatTokens(Math.round(known))} token`];
-  if (input !== undefined) summaryParts.push(`实测输入 ${formatTokens(input)} token`);
-  if (hiddenBaseline !== null) summaryParts.push(`标定基线 ≈${formatTokens(hiddenBaseline)} token`);
+  const summaryParts = [
+    t(
+      `已知内容 ≈${formatTokens(Math.round(known))} token`,
+      `Known ≈${formatTokens(Math.round(known))} tokens`,
+    ),
+  ];
+  if (input !== undefined)
+    summaryParts.push(
+      t(`实测输入 ${formatTokens(input)} token`, `Measured input ${formatTokens(input)} tokens`),
+    );
+  if (hiddenBaseline !== null)
+    summaryParts.push(
+      t(
+        `标定基线 ≈${formatTokens(hiddenBaseline)} token`,
+        `Calibrated baseline ≈${formatTokens(hiddenBaseline)} tokens`,
+      ),
+    );
   if (unattributed > 0)
-    summaryParts.push(`未归因用量 ${formatTokens(Math.round(unattributed))} token`);
+    summaryParts.push(
+      t(
+        `未归因用量 ${formatTokens(Math.round(unattributed))} token`,
+        `Unattributed ${formatTokens(Math.round(unattributed))} tokens`,
+      ),
+    );
   summaryParts.push(
-    '画布按已知内容占比绘制 · 逐层点开查看内容 · 双击最底层块（或 Ctrl+Enter）定位上下文',
+    t(
+      '画布按已知内容占比绘制 · 逐层点开查看内容 · 双击最底层块（或 Ctrl+Enter）定位上下文',
+      'Canvas sized by known content share · Click to drill down · Double-click leaf block (or Ctrl+Enter) to jump to context',
+    ),
   );
   const summary = node('p', summaryParts.join(' · '), 'token-map-summary');
   section.append(summary);
@@ -523,7 +591,7 @@ export function buildTokenMap(
   for (const category of categories) {
     const entry = node(
       'button',
-      `${tokenMapLabels[category.kind]} · ${((category.tokens / known) * 100).toFixed(1)}%`,
+      `${tokenMapLabel(category.kind)} · ${((category.tokens / known) * 100).toFixed(1)}%`,
       `token-map-key map-${category.kind}`,
     );
     entry.type = 'button';
@@ -538,7 +606,10 @@ export function buildTokenMap(
   }
   const layout = node('div', undefined, 'token-map-layout');
   const canvas = node('div', undefined, 'token-map-canvas');
-  canvas.setAttribute('aria-label', '按 token 占比排列的上下文块');
+  canvas.setAttribute(
+    'aria-label',
+    t('按 token 占比排列的上下文块', 'Context blocks sized by token share'),
+  );
   const preview = node('aside', undefined, 'token-map-preview');
   preview.setAttribute('aria-live', 'polite');
   const tiles: HTMLElement[] = [];
@@ -547,7 +618,10 @@ export function buildTokenMap(
   const compactTokens = (tokens: number) =>
     tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}K` : String(Math.round(tokens));
   const share = (tokens: number) =>
-    `≈${formatTokens(Math.round(tokens))} token · 占已知 ${((tokens / known) * 100).toFixed(1)}%`;
+    t(
+      `≈${formatTokens(Math.round(tokens))} token · 占已知 ${((tokens / known) * 100).toFixed(1)}%`,
+      `≈${formatTokens(Math.round(tokens))} tokens · ${((tokens / known) * 100).toFixed(1)}% of known`,
+    );
   // 数字路径保证调用顺序；同一次结果的内容分段共用自己的累计估算。
   const entries = (block: TokenMapBlock) =>
     [...block.values.keys()]
@@ -565,13 +639,13 @@ export function buildTokenMap(
     preview.hidden = false;
     layout.classList.toggle('token-map-browsing', false);
     preview.replaceChildren(
-      node('p', tokenMapLabels[block.kind], 'token-map-preview-kind'),
+      node('p', tokenMapLabel(block.kind), 'token-map-preview-kind'),
       node('h3', block.label),
       node('p', share(entry?.tokens ?? block.tokens), 'token-map-preview-count'),
     );
     if (entry) {
       preview.append(
-        node('p', `第 ${entry.index} 条`, 'token-map-entry-label'),
+        node('p', t(`第 ${entry.index} 条`, `Item #${entry.index}`), 'token-map-entry-label'),
         node('pre', typeof entry.value === 'string' ? entry.value : textOf(entry.value)),
       );
       return;
@@ -615,8 +689,11 @@ export function buildTokenMap(
     layout.classList.toggle('token-map-browsing', true);
     tiles.length = 0;
     back.hidden = kind === undefined;
-    back.textContent = expanded && kind ? `返回${tokenMapLabels[kind]}` : '返回总览';
-    title.textContent = `上下文 Token 分布${kind ? ` · ${tokenMapLabels[kind]}` : ''}${expanded ? ` · ${baseLabel(expanded.label)}` : ''}`;
+    back.textContent =
+      expanded && kind
+        ? t(`返回${tokenMapLabel(kind)}`, `Back to ${tokenMapLabel(kind)}`)
+        : t('返回总览', 'Back to Overview');
+    title.textContent = `${t('上下文 Token 分布', 'Context Token Breakdown')}${kind ? ` · ${tokenMapLabel(kind)}` : ''}${expanded ? ` · ${baseLabel(expanded.label)}` : ''}`;
     if (kind === undefined) {
       for (const rect of tokenMapRects(categories, 0, 0, 1000, 440)) {
         const sizeClass = sizeClasses(rect);
@@ -628,13 +705,13 @@ export function buildTokenMap(
         button.type = 'button';
         button.dataset.kind = rect.item.kind;
         button.dataset.tokens = String(rect.item.tokens);
-        button.title = `${tokenMapLabels[rect.item.kind]} · ${share(rect.item.tokens)}`;
+        button.title = `${tokenMapLabel(rect.item.kind)} · ${share(rect.item.tokens)}`;
         if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
         else button.setAttribute('aria-description', share(rect.item.tokens));
         button.append(
-          node('strong', tokenMapLabels[rect.item.kind]),
+          node('strong', tokenMapLabel(rect.item.kind)),
           node('span', `≈${compactTokens(rect.item.tokens)}`),
-          node('small', '点击展开', 'token-map-tile-hint'),
+          node('small', t('点击展开', 'Click to expand'), 'token-map-tile-hint'),
         );
         place(button, rect, 1000, 440);
         button.addEventListener('click', () => draw(rect.item.kind));
@@ -679,7 +756,8 @@ export function buildTokenMap(
       else button.setAttribute('aria-description', share(rect.item.tokens));
       if (!folder) button.setAttribute('aria-pressed', 'false');
       button.append(node('strong', label), node('span', `≈${compactTokens(rect.item.tokens)}`));
-      if (folder) button.append(node('small', '点击展开', 'token-map-tile-hint'));
+      if (folder)
+        button.append(node('small', t('点击展开', 'Click to expand'), 'token-map-tile-hint'));
       place(button, rect, 1000, 440);
       button.addEventListener('click', () => {
         if (folder) draw(kind, block);
@@ -693,13 +771,13 @@ export function buildTokenMap(
           const path = entry?.key ?? entries(block)[0]?.key;
           if (path) onJumpToPath(path);
         };
-        button.title += ' · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进';
+        const locateHint = t(
+          '双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进',
+          'Double-click or Ctrl+Enter to jump to context, Alt + ← back, Alt + → forward',
+        );
+        button.title += ` · ${locateHint}`;
         if (sizeClass.includes('token-map-micro')) button.setAttribute('aria-label', button.title);
-        else
-          button.setAttribute(
-            'aria-description',
-            `${share(rect.item.tokens)} · 双击或 Ctrl+Enter 定位上下文，Alt + ← 返回，Alt + → 前进`,
-          );
+        else button.setAttribute('aria-description', `${share(rect.item.tokens)} · ${locateHint}`);
         button.addEventListener('dblclick', locate);
         button.addEventListener('keydown', (event) => {
           if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
@@ -722,35 +800,77 @@ export function buildTokenMap(
   back.addEventListener('click', () => draw(selectedBlock ? selectedKind : undefined));
   draw(undefined);
   layout.append(canvas, preview);
-  const notes = ['按内容类型聚合历史内容；未计入本次新回复和未发送的补显示思考。'];
+  const notes = [
+    t(
+      '按内容类型聚合历史内容；未计入本次新回复和未发送的补显示思考。',
+      'Historical content aggregated by type; excludes the new reply and unsent supplemental thinking.',
+    ),
+  ];
   if (blocks.some((block) => block.kind === 'user'))
-    notes.push('user 角色不等于人工输入；这些记录未保存 Pi 输入来源。');
-  if (blocks.some((block) => block.kind === 'plugins' && block.label.includes('推测')))
-    notes.push('按文本标记识别的插件输入属于推测；Pi 自定义消息类型会单独标明。');
+    notes.push(
+      t(
+        'user 角色不等于人工输入；这些记录未保存 Pi 输入来源。',
+        'The user role does not guarantee human input; Pi input origin is not stored in these records.',
+      ),
+    );
+  if (
+    blocks.some((block) => block.kind === 'plugins' && block.label.includes(t('推测', 'inferred')))
+  )
+    notes.push(
+      t(
+        '按文本标记识别的插件输入属于推测；Pi 自定义消息类型会单独标明。',
+        'Plugin inputs detected by text markers are inferred; Pi custom message types are labeled explicitly.',
+      ),
+    );
   if (unattributed > 0 && input !== undefined) {
     const pct = ((unattributed / input) * 100).toFixed(1);
     const baselineDetail =
       hiddenBaseline !== null
         ? unattributed >= hiddenBaseline
-          ? `，其中含该后端标定基线 ≈${formatTokens(hiddenBaseline)} token，其余差额 ≈${formatTokens(Math.round(unattributed - hiddenBaseline))} token`
-          : `（低于该后端标定基线 ${formatTokens(hiddenBaseline)} token）`
+          ? t(
+              `，其中含该后端标定基线 ≈${formatTokens(hiddenBaseline)} token，其余差额 ≈${formatTokens(Math.round(unattributed - hiddenBaseline))} token`,
+              `, including calibrated backend baseline ≈${formatTokens(hiddenBaseline)} tokens and remaining gap ≈${formatTokens(Math.round(unattributed - hiddenBaseline))} tokens`,
+            )
+          : t(
+              `（低于该后端标定基线 ${formatTokens(hiddenBaseline)} token）`,
+              ` (below calibrated backend baseline of ${formatTokens(hiddenBaseline)} tokens)`,
+            )
         : '';
     notes.push(
-      `未归因用量 ${formatTokens(Math.round(unattributed))} token（占实测输入 ${pct}%${baselineDetail}）；可能包含服务端模板、未标定词表差异、未知推理或图片，已从画布面积剥离且不代表剩余容量。`,
+      t(
+        `未归因用量 ${formatTokens(Math.round(unattributed))} token（占实测输入 ${pct}%${baselineDetail}）；可能包含服务端模板、未标定词表差异、未知推理或图片，已从画布面积剥离且不代表剩余容量。`,
+        `Unattributed ${formatTokens(Math.round(unattributed))} tokens (${pct}% of measured input${baselineDetail}); may reflect server templates, tokenizer differences, unknown reasoning, or images. Excluded from canvas area and does not represent remaining capacity.`,
+      ),
     );
   }
   if (input !== undefined && known > input)
     notes.push(
-      `分块估算比实测输入多 ${formatTokens(Math.round(known - input))} token，画布按已知内容估算绘制。`,
+      t(
+        `分块估算比实测输入多 ${formatTokens(Math.round(known - input))} token，画布按已知内容估算绘制。`,
+        `Block estimates exceed measured input by ${formatTokens(Math.round(known - input))} tokens; canvas is scaled to known estimates.`,
+      ),
     );
   if (input === undefined && (tokenUnknownReasoning.length || tokenUnknownImages.length))
-    notes.push('仅绘已知部分，总用量未知；对应请求收到响应 usage 后自动更新实测总量。');
+    notes.push(
+      t(
+        '仅绘已知部分，总用量未知；对应请求收到响应 usage 后自动更新实测总量。',
+        'Showing known parts only; total usage is unknown and will update once response usage arrives.',
+      ),
+    );
   if (tokenUnknownReasoning.length)
     notes.push(
-      `${tokenUnknownReasoning.length} 处加密推理状态 token 未知，未计入面积与占比；是否复用由上游模型决定。`,
+      t(
+        `${tokenUnknownReasoning.length} 处加密推理状态 token 未知，未计入面积与占比；是否复用由上游模型决定。`,
+        `${tokenUnknownReasoning.length} encrypted reasoning block(s) with unknown tokens, excluded from area and share; reuse depends on the upstream model.`,
+      ),
     );
   if (tokenUnknownImages.length)
-    notes.push(`${tokenUnknownImages.length} 张图片 token 未知，未计入面积与占比。`);
+    notes.push(
+      t(
+        `${tokenUnknownImages.length} 张图片 token 未知，未计入面积与占比。`,
+        `${tokenUnknownImages.length} image(s) with unknown tokens, excluded from area and share.`,
+      ),
+    );
   section.append(legend, layout, node('p', notes.join(' '), 'token-map-note'));
   return section;
 }

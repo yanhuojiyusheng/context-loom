@@ -1,5 +1,6 @@
 import { addClass, api, confirmDialog, node, removeClass, showToast } from './dom.js';
 import { formatTokens, object } from './format.js';
+import { t } from './i18n.js';
 import type {
   AppliedContextEditSummary,
   BlockSelectUnit,
@@ -129,7 +130,12 @@ export async function loadSessionEditState(
     );
     if (seq !== loadSeq || currentSessionId !== sessionId) return;
     if (!data?.state || data.state.sessionId !== sessionId) {
-      throw new Error('返回的编辑状态与当前会话不一致');
+      throw new Error(
+        t(
+          '返回的编辑状态与当前会话不一致',
+          'Returned edit state does not match the current session',
+        ),
+      );
     }
     editorData = data;
     notifyBadge(data);
@@ -141,12 +147,13 @@ export async function loadSessionEditState(
     if (options.redraw !== false) editorEnv.onRedraw();
     // Load failures make edit mode silently unusable, so surface them even for
     // background ("silent") loads instead of leaving stale/absent state.
-    showToast(`读取编辑状态失败：${error instanceof Error ? error.message : String(error)}`);
+    const msg = error instanceof Error ? error.message : String(error);
+    showToast(t(`读取编辑状态失败：${msg}`, `Failed to load edit state: ${msg}`));
   }
 }
 
 function notifyBusyMutation(): void {
-  showToast('正在保存上一次编辑操作，请稍候');
+  showToast(t('正在保存上一次编辑操作，请稍候', 'Saving previous edit, please wait'));
 }
 
 async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promise<boolean> {
@@ -176,7 +183,8 @@ async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promi
     if (toastText) showToast(toastText);
     return true;
   } catch (error) {
-    showToast(`保存草稿失败：${error instanceof Error ? error.message : String(error)}`);
+    const msg = error instanceof Error ? error.message : String(error);
+    showToast(t(`保存草稿失败：${msg}`, `Failed to save draft: ${msg}`));
     return false;
   } finally {
     busy = false;
@@ -213,7 +221,8 @@ async function runEditAction(
     editorEnv.onRedraw({ force: true, synced: true });
     if (toastText) showToast(toastText);
   } catch (error) {
-    showToast(`操作失败：${error instanceof Error ? error.message : String(error)}`);
+    const msg = error instanceof Error ? error.message : String(error);
+    showToast(t(`操作失败：${msg}`, `Action failed: ${msg}`));
   } finally {
     busy = false;
   }
@@ -260,7 +269,12 @@ function previewAlignsWithMessages(messages: readonly Record<string, unknown>[])
 function editIndexWriteAllowed(notify = false): boolean {
   if (!editAlignmentMismatch) return true;
   if (notify) {
-    showToast('当前展示的消息与编辑基线不一致，已禁用勾选和删除操作');
+    showToast(
+      t(
+        '当前展示的消息与编辑基线不一致，已禁用勾选和删除操作',
+        'Displayed messages do not match the edit baseline; selection and deletion are disabled',
+      ),
+    );
   }
   return false;
 }
@@ -294,7 +308,7 @@ export function selectableUnitsForMessage(
               messageIndex: index,
               start: offset,
               end: m.index,
-              label: '系统提示词',
+              label: t('系统提示词', 'System Prompt'),
               tokens: Math.max(1, Math.round(span.length / 4)),
             });
           }
@@ -319,7 +333,7 @@ export function selectableUnitsForMessage(
           messageIndex: index,
           start: offset,
           end: text.length,
-          label: '系统提示词',
+          label: t('系统提示词', 'System Prompt'),
           tokens: Math.max(1, Math.round((text.length - offset) / 4)),
         });
       }
@@ -343,7 +357,7 @@ export function selectableUnitsForMessage(
         id: `m:${index}:thinking`,
         kind: 'thinking',
         messageIndex: index,
-        label: '思考',
+        label: t('思考', 'Thinking'),
         tokens: perPartEst,
       });
     }
@@ -352,7 +366,7 @@ export function selectableUnitsForMessage(
         id: `m:${index}:text`,
         kind: 'text',
         messageIndex: index,
-        label: '文本',
+        label: t('文本', 'Text'),
         tokens: perPartEst,
       });
     }
@@ -362,7 +376,7 @@ export function selectableUnitsForMessage(
         kind: 'call',
         messageIndex: index,
         callId: call.id,
-        label: `工具调用 ${call.name}`,
+        label: t(`工具调用 ${call.name}`, `Tool Call ${call.name}`),
         tokens: perPartEst,
       });
     }
@@ -376,12 +390,12 @@ export function selectableUnitsForMessage(
       kind: 'message',
       messageIndex: index,
       label: preview.isToolResult
-        ? `工具结果 ${preview.toolName ?? ''}`.trim()
+        ? `${t('工具结果', 'Tool Result')} ${preview.toolName ?? ''}`.trim()
         : role === 'user'
-          ? '用户消息'
+          ? t('用户消息', 'User Message')
           : role === 'system' || role === 'developer'
-            ? '系统指令'
-            : '助手消息',
+            ? t('系统指令', 'System Prompt')
+            : t('助手消息', 'Assistant Message'),
       tokens: preview.effectiveTokens,
     },
   ];
@@ -531,29 +545,50 @@ function formatCompactSimulation(sim: SimulatedCacheResult): string {
   if (sim.status === 'no-cache-loss') {
     const savePart =
       sim.savingPerTurnUsd !== null && sim.savingPerTurnUsd > 0
-        ? `（每轮省 ${formatUsdShort(sim.savingPerTurnUsd)}）`
+        ? t(
+            `（每轮省 ${formatUsdShort(sim.savingPerTurnUsd)}）`,
+            ` (saves ${formatUsdShort(sim.savingPerTurnUsd)}/turn)`,
+          )
         : '';
-    return `无缓存损失，下轮即省钱${savePart}`;
+    return t(`无缓存损失，下轮即省钱${savePart}`, `No cache loss, saves next turn${savePart}`);
   }
   if (sim.status === 'instant-gain') {
     const netPart =
       sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd < 0
-        ? `下轮净省 ${formatUsdShort(sim.nextTurnNetExtraUsd)}`
-        : '下 1 轮即赚回';
-    return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok · ${netPart}`;
+        ? t(
+            `下轮净省 ${formatUsdShort(sim.nextTurnNetExtraUsd)}`,
+            `net save ${formatUsdShort(sim.nextTurnNetExtraUsd)} next turn`,
+          )
+        : t('下 1 轮即赚回', 'breaks even in 1 turn');
+    return t(
+      `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok · ${netPart}`,
+      `Cache miss ≈${formatTokens(sim.invalidatedTokens)} tok · ${netPart}`,
+    );
   }
   if (sim.status === 'payback' && sim.breakEvenTurns !== null) {
     const lossPart =
       sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd > 0
-        ? `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`
+        ? t(
+            `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`,
+            ` (+${formatUsdShort(sim.nextTurnNetExtraUsd)} next turn)`,
+          )
         : '';
-    return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 约 ${sim.breakEvenTurns} 轮赚回`;
+    return t(
+      `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 约 ${sim.breakEvenTurns} 轮赚回`,
+      `Cache miss ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · Breaks even in ~${sim.breakEvenTurns} turns`,
+    );
   }
   const lossPart =
     sim.nextTurnNetExtraUsd !== null && sim.nextTurnNetExtraUsd > 0
-      ? `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`
+      ? t(
+          `（下轮多花 ${formatUsdShort(sim.nextTurnNetExtraUsd)}）`,
+          ` (+${formatUsdShort(sim.nextTurnNetExtraUsd)} next turn)`,
+        )
       : '';
-  return `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 净增体积，无法通过轮次回本`;
+  return t(
+    `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · 净增体积，无法通过轮次回本`,
+    `Cache miss ≈${formatTokens(sim.invalidatedTokens)} tok${lossPart} · Net size increase, will not break even`,
+  );
 }
 
 function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
@@ -707,30 +742,53 @@ function buildCacheImpactRow(
   const invTok = formatTokens(impact.invalidatedTokens);
   const saveTok = formatTokens(Math.abs(impact.savedTokensPerTurn));
   const startLabel =
-    earliestChangedIndex !== null ? ` · 改动起点：第 ${earliestChangedIndex + 1} 条` : '';
+    earliestChangedIndex !== null
+      ? t(
+          ` · 改动起点：第 ${earliestChangedIndex + 1} 条`,
+          ` · First edit: #${earliestChangedIndex + 1}`,
+        )
+      : '';
 
   if (impact.status === 'no-cache-loss') {
-    badgeText = '无缓存损失 · 立即省钱';
+    badgeText = t('无缓存损失 · 立即省钱', 'No Cache Loss · Instant Savings');
     badgeCls = 'editor-pill is-ok';
     const saveUsd =
       impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
-        ? `（每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}）`
+        ? t(
+            `（每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}）`,
+            ` (${formatUsdShort(impact.savingPerTurnUsd)}/turn)`,
+          )
         : '';
-    detailText = `保留前缀 ≈${formatTokens(impact.preservedPrefixTokens)} tok · 此后每轮省 ≈${saveTok} tok${saveUsd}`;
+    detailText = t(
+      `保留前缀 ≈${formatTokens(impact.preservedPrefixTokens)} tok · 此后每轮省 ≈${saveTok} tok${saveUsd}`,
+      `Preserved prefix ≈${formatTokens(impact.preservedPrefixTokens)} tok · Saves ≈${saveTok} tok/turn${saveUsd}`,
+    );
   } else if (impact.status === 'instant-gain') {
-    badgeText = '下 1 轮即赚回';
+    badgeText = t('下 1 轮即赚回', 'Breaks even in 1 turn');
     badgeCls = 'editor-pill is-ok';
     const netUsd =
       impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd < 0
-        ? `，下轮即净省 ${formatUsdShort(impact.nextTurnNetExtraUsd)}`
+        ? t(
+            `，下轮即净省 ${formatUsdShort(impact.nextTurnNetExtraUsd)}`,
+            `, net save ${formatUsdShort(impact.nextTurnNetExtraUsd)} next turn`,
+          )
         : '';
     const turnUsd =
       impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
-        ? ` · 此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}`
-        : ` · 此后每轮省 ≈${saveTok} tok`;
-    detailText = `预计下轮缓存失效 ≈${invTok} tok${netUsd}${turnUsd}${startLabel}`;
+        ? t(
+            ` · 此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}`,
+            ` · Then saves ${formatUsdShort(impact.savingPerTurnUsd)}/turn`,
+          )
+        : t(` · 此后每轮省 ≈${saveTok} tok`, ` · Then saves ≈${saveTok} tok/turn`);
+    detailText = t(
+      `预计下轮缓存失效 ≈${invTok} tok${netUsd}${turnUsd}${startLabel}`,
+      `Est. next-turn cache miss ≈${invTok} tok${netUsd}${turnUsd}${startLabel}`,
+    );
   } else if (impact.status === 'payback' && impact.breakEvenTurns !== null) {
-    badgeText = `约 ${impact.breakEvenTurns} 轮赚回`;
+    badgeText = t(
+      `约 ${impact.breakEvenTurns} 轮赚回`,
+      `Breaks even in ~${impact.breakEvenTurns} turns`,
+    );
     badgeCls =
       impact.breakEvenTurns <= 5
         ? 'editor-pill is-ok'
@@ -739,49 +797,95 @@ function buildCacheImpactRow(
           : 'editor-pill is-danger';
     const lossUsd =
       impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd > 0
-        ? `（下轮净多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`
+        ? t(
+            `（下轮净多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`,
+            ` (net +${formatUsdShort(impact.nextTurnNetExtraUsd)} next turn)`,
+          )
         : '';
     const turnSave =
       impact.savingPerTurnUsd !== null && impact.savingPerTurnUsd > 0
-        ? `此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}（≈${saveTok} tok）`
-        : `此后每轮省 ≈${saveTok} tok`;
-    detailText = `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${turnSave}${startLabel}`;
+        ? t(
+            `此后每轮省 ${formatUsdShort(impact.savingPerTurnUsd)}（≈${saveTok} tok）`,
+            `Then saves ${formatUsdShort(impact.savingPerTurnUsd)}/turn (≈${saveTok} tok)`,
+          )
+        : t(`此后每轮省 ≈${saveTok} tok`, `Then saves ≈${saveTok} tok/turn`);
+    detailText = t(
+      `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${turnSave}${startLabel}`,
+      `Est. next-turn cache miss ≈${invTok} tok${lossUsd} · ${turnSave}${startLabel}`,
+    );
   } else {
-    badgeText = '无法通过轮次回本';
+    badgeText = t('无法通过轮次回本', 'Will Not Break Even');
     badgeCls = 'editor-pill is-warn';
     const lossUsd =
       impact.nextTurnNetExtraUsd !== null && impact.nextTurnNetExtraUsd > 0
-        ? `（下轮多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`
+        ? t(
+            `（下轮多花 ${formatUsdShort(impact.nextTurnNetExtraUsd)}）`,
+            ` (+${formatUsdShort(impact.nextTurnNetExtraUsd)} next turn)`,
+          )
         : '';
-    const growPart = impact.savedTokensPerTurn < 0 ? `正文净增 +${saveTok} tok` : '正文体积未缩减';
-    detailText = `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${growPart}，仅用于改善上下文质量${startLabel}`;
+    const growPart =
+      impact.savedTokensPerTurn < 0
+        ? t(`正文净增 +${saveTok} tok`, `Net size +${saveTok} tok`)
+        : t('正文体积未缩减', 'No size reduction');
+    detailText = t(
+      `预计下轮缓存失效 ≈${invTok} tok${lossUsd} · ${growPart}，仅用于改善上下文质量${startLabel}`,
+      `Est. next-turn cache miss ≈${invTok} tok${lossUsd} · ${growPart}, for context quality only${startLabel}`,
+    );
   }
 
   main.append(node('span', badgeText, badgeCls), node('span', detailText, 'editor-cache-detail'));
 
+  const modelLabel = impact.model ?? t('当前模型', 'Current model');
   const basisLabel =
     impact.pricingSource === 'model' && impact.rates
       ? impact.rebuildToReadRatio <= 1
-        ? `${impact.model ?? '当前模型'} · 无缓存折扣`
-        : `${impact.model ?? '当前模型'}${impact.period === 'off-peak' ? '（闲时）' : ''} · ${impact.rates.cacheWrite > 0 ? '写入' : '重算'}/命中 ${formatRatio(impact.rebuildToReadRatio)}`
-      : `${impact.model ? `${impact.model} · ` : ''}参考 90% 缓存折扣估算`;
+        ? t(`${modelLabel} · 无缓存折扣`, `${modelLabel} · No cache discount`)
+        : t(
+            `${modelLabel}${impact.period === 'off-peak' ? '（闲时）' : ''} · ${impact.rates.cacheWrite > 0 ? '写入' : '重算'}/命中 ${formatRatio(impact.rebuildToReadRatio)}`,
+            `${modelLabel}${impact.period === 'off-peak' ? ' (Off-peak)' : ''} · ${impact.rates.cacheWrite > 0 ? 'Write' : 'Rebuild'}/Hit ${formatRatio(impact.rebuildToReadRatio)}`,
+          )
+      : t(
+          `${impact.model ? `${impact.model} · ` : ''}参考 90% 缓存折扣估算`,
+          `${impact.model ? `${impact.model} · ` : ''}Est. at 90% cache discount`,
+        );
 
   const tooltipLines: string[] = [];
   if (impact.pricingSource === 'model' && impact.rates) {
     tooltipLines.push(
-      `模型单价：输入 $${impact.rates.input}/M · 缓存读 $${impact.rates.cacheRead}/M · ${impact.rates.cacheWrite > 0 ? `缓存写 $${impact.rates.cacheWrite}/M` : `未命中重算 $${impact.rates.rebuild}/M`}`,
+      t(
+        `模型单价：输入 $${impact.rates.input}/M · 缓存读 $${impact.rates.cacheRead}/M · ${impact.rates.cacheWrite > 0 ? `缓存写 $${impact.rates.cacheWrite}/M` : `未命中重算 $${impact.rates.rebuild}/M`}`,
+        `Model rates: Input $${impact.rates.input}/M · Cache Read $${impact.rates.cacheRead}/M · ${impact.rates.cacheWrite > 0 ? `Cache Write $${impact.rates.cacheWrite}/M` : `Miss Rebuild $${impact.rates.rebuild}/M`}`,
+      ),
     );
   } else {
-    tooltipLines.push('未匹配官方单价表，按常见 90% 缓存折扣（重算/命中 = 10×）估算回本轮次');
-  }
-  tooltipLines.push(`保留命中前缀：≈${formatTokens(impact.preservedPrefixTokens)} tok`);
-  tooltipLines.push(`预计失效重算：≈${invTok} tok`);
-  if (impact.cacheMissPenaltyUsd !== null && impact.savingPerTurnUsd !== null) {
     tooltipLines.push(
-      `下 1 轮纯重算额外成本：${formatUsdShort(impact.cacheMissPenaltyUsd)}，扣除本轮少发节省 ${formatUsdShort(Math.max(0, impact.savingPerTurnUsd))}`,
+      t(
+        '未匹配官方单价表，按常见 90% 缓存折扣（重算/命中 = 10×）估算回本轮次',
+        'No official rate matched; estimating payback using a typical 90% cache discount (Rebuild/Hit = 10×)',
+      ),
     );
   }
-  tooltipLines.push('注：按当前上下文前缀处于缓存命中态估算；若上游缓存已过期，则无额外缓存损失。');
+  tooltipLines.push(
+    t(
+      `保留命中前缀：≈${formatTokens(impact.preservedPrefixTokens)} tok`,
+      `Preserved cached prefix: ≈${formatTokens(impact.preservedPrefixTokens)} tok`,
+    ),
+  );
+  tooltipLines.push(t(`预计失效重算：≈${invTok} tok`, `Est. invalidated rebuild: ≈${invTok} tok`));
+  if (impact.cacheMissPenaltyUsd !== null && impact.savingPerTurnUsd !== null) {
+    tooltipLines.push(
+      t(
+        `下 1 轮纯重算额外成本：${formatUsdShort(impact.cacheMissPenaltyUsd)}，扣除本轮少发节省 ${formatUsdShort(Math.max(0, impact.savingPerTurnUsd))}`,
+        `Next-turn rebuild overhead: ${formatUsdShort(impact.cacheMissPenaltyUsd)}, minus ${formatUsdShort(Math.max(0, impact.savingPerTurnUsd))} saved this turn`,
+      ),
+    );
+  }
+  tooltipLines.push(
+    t(
+      '注：按当前上下文前缀处于缓存命中态估算；若上游缓存已过期，则无额外缓存损失。',
+      'Note: assumes the current prefix is warm in cache; if upstream cache has expired, there is no extra cache penalty.',
+    ),
+  );
 
   const basis = node('span', basisLabel, 'editor-cache-basis muted');
   basis.title = tooltipLines.join('\n');
@@ -803,19 +907,30 @@ function syncSelectionUI(): void {
   }
   if (selectionSummaryEl) {
     if (count === 0) {
-      selectionSummaryEl.textContent =
-        '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑';
+      selectionSummaryEl.textContent = t(
+        '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑',
+        'Select turns, messages, or blocks to batch-delete, or double-click any text block to edit inline',
+      );
     } else {
       const sim = simulateSelectionCacheImpact();
       const simHint = sim ? formatCompactSimulation(sim) : '';
       selectionSummaryEl.textContent = simHint
-        ? `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok） · 删后预计：${simHint}`
-        : `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok）`;
+        ? t(
+            `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok） · 删后预计：${simHint}`,
+            `${count} ${count === 1 ? 'block' : 'blocks'} selected (${affectedMessages.size} ${affectedMessages.size === 1 ? 'message' : 'messages'}, est. −≈${formatTokens(estTokens)} tok) · After delete: ${simHint}`,
+          )
+        : t(
+            `已选中 ${count} 个块（涉及 ${affectedMessages.size} 条消息，预计可删 ≈ ${formatTokens(estTokens)} tok）`,
+            `${count} ${count === 1 ? 'block' : 'blocks'} selected (${affectedMessages.size} ${affectedMessages.size === 1 ? 'message' : 'messages'}, est. −≈${formatTokens(estTokens)} tok)`,
+          );
     }
   }
   if (deleteSelectedBtnEl) {
     deleteSelectedBtnEl.disabled = count === 0;
-    deleteSelectedBtnEl.textContent = count > 0 ? `删除所选 (${count})` : '删除所选';
+    deleteSelectedBtnEl.textContent =
+      count > 0
+        ? t(`删除所选 (${count})`, `Delete Selected (${count})`)
+        : t('删除所选', 'Delete Selected');
   }
   if (clearSelectionBtnEl) {
     clearSelectionBtnEl.disabled = count === 0;
@@ -920,7 +1035,10 @@ function deleteSelectedUnits(): void {
   const totalSelected = selectedUnits.size;
   void mutateDraft(
     { ...editorData.state.draft, ops: nextOps },
-    `已删除所选 ${totalSelected} 个块（草稿已保存）`,
+    t(
+      `已删除所选 ${totalSelected} 个块（草稿已保存）`,
+      `Deleted ${totalSelected} selected ${totalSelected === 1 ? 'block' : 'blocks'} (draft saved)`,
+    ),
   );
 }
 
@@ -949,7 +1067,10 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         return false;
       return true;
     });
-    return mutateDraft({ ...draft, ops: nextOps }, '已撤销该轮的全部改动');
+    return mutateDraft(
+      { ...draft, ops: nextOps },
+      t('已撤销该轮的全部改动', 'Reverted all edits in this turn'),
+    );
   }
 
   const preview = previewByIndex.get(action.messageIndex);
@@ -971,14 +1092,14 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         return false;
       return true;
     });
-    return mutateDraft({ ...draft, ops: nextOps }, '已恢复该消息');
+    return mutateDraft({ ...draft, ops: nextOps }, t('已恢复该消息', 'Message reverted'));
   }
 
   if (action.kind === 'revert_thinking') {
     const nextOps = draft.ops.filter(
       (op) => !(op.op === 'strip_reasoning' && anchorKey(op.anchor) === aKey),
     );
-    return mutateDraft({ ...draft, ops: nextOps }, '已恢复思考块');
+    return mutateDraft({ ...draft, ops: nextOps }, t('已恢复思考块', 'Thinking block restored'));
   }
 
   if (action.kind === 'revert_call') {
@@ -989,14 +1110,14 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         op.anchor.callId === action.callId
       );
     });
-    return mutateDraft({ ...draft, ops: nextOps }, '已恢复工具调用块');
+    return mutateDraft({ ...draft, ops: nextOps }, t('已恢复工具调用块', 'Tool call restored'));
   }
 
   if (action.kind === 'revert_text') {
     const nextOps = draft.ops.filter(
       (op) => !(op.op === 'replace_text' && anchorKey(op.anchor) === aKey),
     );
-    return mutateDraft({ ...draft, ops: nextOps }, '已恢复文本块');
+    return mutateDraft({ ...draft, ops: nextOps }, t('已恢复文本块', 'Text block restored'));
   }
 
   if (action.kind === 'replace_text') {
@@ -1005,10 +1126,13 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         !((op.op === 'replace_text' || op.op === 'placeholder') && anchorKey(op.anchor) === aKey),
     );
     if (action.text === preview.originalText) {
-      return mutateDraft({ ...draft, ops: nextOps }, '已恢复原内容');
+      return mutateDraft({ ...draft, ops: nextOps }, t('已恢复原内容', 'Reverted to original'));
     }
     nextOps.push({ id: makeOpId(), op: 'replace_text', anchor: preview.anchor, text: action.text });
-    return mutateDraft({ ...draft, ops: nextOps }, '已保存内容修改（草稿已保存）');
+    return mutateDraft(
+      { ...draft, ops: nextOps },
+      t('已保存内容修改（草稿已保存）', 'Content updated (draft saved)'),
+    );
   }
 
   if (action.kind === 'replace_section') {
@@ -1020,15 +1144,21 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       (op) => !(op.op === 'replace_text' && anchorKey(op.anchor) === aKey),
     );
     if (nextText === preview.originalText) {
-      return mutateDraft({ ...draft, ops: nextOps }, '已恢复原内容');
+      return mutateDraft({ ...draft, ops: nextOps }, t('已恢复原内容', 'Reverted to original'));
     }
     if (!nextText.trim()) {
       nextOps = nextOps.filter((op) => op.op === 'insert_after' || anchorKey(op.anchor) !== aKey);
       nextOps.push({ id: makeOpId(), op: 'delete', anchor: preview.anchor });
-      return mutateDraft({ ...draft, ops: nextOps }, '已清空并删除该指令（草稿已保存）');
+      return mutateDraft(
+        { ...draft, ops: nextOps },
+        t('已清空并删除该指令（草稿已保存）', 'Cleared and deleted instruction (draft saved)'),
+      );
     }
     nextOps.push({ id: makeOpId(), op: 'replace_text', anchor: preview.anchor, text: nextText });
-    return mutateDraft({ ...draft, ops: nextOps }, '已保存内容修改（草稿已保存）');
+    return mutateDraft(
+      { ...draft, ops: nextOps },
+      t('已保存内容修改（草稿已保存）', 'Content updated (draft saved)'),
+    );
   }
 
   return Promise.resolve(false);
@@ -1115,13 +1245,19 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   const statusGroup = node('div', undefined, 'editor-status-group');
   const statusText = !hasActiveEdits
     ? hasDraftEdits
-      ? '草稿未应用'
-      : '编辑模式'
+      ? t('草稿未应用', 'Draft Unapplied')
+      : t('编辑模式', 'Edit Mode')
     : state.enabled
       ? draftDirty
-        ? `已启用 v${state.activeRevision} · 有未应用草稿`
-        : `已启用 v${state.activeRevision}（下次请求生效）`
-      : `已暂停 v${state.activeRevision}`;
+        ? t(
+            `已启用 v${state.activeRevision} · 有未应用草稿`,
+            `Active v${state.activeRevision} · Unapplied Draft`,
+          )
+        : t(
+            `已启用 v${state.activeRevision}（下次请求生效）`,
+            `Active v${state.activeRevision} (applies to next request)`,
+          )
+      : t(`已暂停 v${state.activeRevision}`, `Paused v${state.activeRevision}`);
   const statusCls = state.enabled
     ? draftDirty
       ? 'editor-pill is-warn'
@@ -1132,7 +1268,14 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   statusGroup.append(node('span', statusText, statusCls));
   if (editAlignmentMismatch) {
     statusGroup.append(
-      node('span', '展示消息与编辑基线不一致，已禁用勾选/删除', 'editor-pill is-warn'),
+      node(
+        'span',
+        t(
+          '展示消息与编辑基线不一致，已禁用勾选/删除',
+          'Displayed messages mismatch edit baseline; select/delete disabled',
+        ),
+        'editor-pill is-warn',
+      ),
     );
   }
 
@@ -1145,10 +1288,18 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
         : 'editor-metric-delta';
   const tokenMetric = node('span', undefined, 'editor-metric');
   tokenMetric.append(
-    `正文 Token：${formatTokens(preview.totalOriginalTokens)} → ${formatTokens(preview.totalEffectiveTokens)} `,
+    t(
+      `正文 Token：${formatTokens(preview.totalOriginalTokens)} → ${formatTokens(preview.totalEffectiveTokens)} `,
+      `Body Tokens: ${formatTokens(preview.totalOriginalTokens)} → ${formatTokens(preview.totalEffectiveTokens)} `,
+    ),
     node(
       'strong',
-      preview.tokenDelta === 0 ? '' : `（≈ ${deltaSign}${formatTokens(preview.tokenDelta)}）`,
+      preview.tokenDelta === 0
+        ? ''
+        : t(
+            `（≈ ${deltaSign}${formatTokens(preview.tokenDelta)}）`,
+            `(≈ ${deltaSign}${formatTokens(preview.tokenDelta)})`,
+          ),
       deltaCls,
     ),
   );
@@ -1158,7 +1309,9 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
     statusGroup.append(
       node(
         'span',
-        `Pi 落盘门禁已开（${settings.pi.writebackMode === 'append-edit' ? '扩展追加' : '另存分支'}）`,
+        settings.pi.writebackMode === 'append-edit'
+          ? t('Pi 落盘门禁已开（扩展追加）', 'Pi Writeback Enabled (Append Edit)')
+          : t('Pi 落盘门禁已开（另存分支）', 'Pi Writeback Enabled (Save Branch)'),
         'editor-pill is-warn',
       ),
     );
@@ -1167,43 +1320,66 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   const actions = node('div', undefined, 'editor-actions');
   const applyBtn = node(
     'button',
-    draftDirty || !state.enabled ? '应用到下一次请求' : '已同步生效',
+    draftDirty || !state.enabled
+      ? t('应用到下一次请求', 'Apply to Next Request')
+      : t('已同步生效', 'Applied'),
     'btn-primary',
   ) as HTMLButtonElement;
   applyBtn.type = 'button';
   applyBtn.disabled = (!draftDirty && state.enabled) || (!hasDraftEdits && !hasActiveEdits);
   applyBtn.addEventListener('click', () => {
-    void runEditAction('apply', {}, '已应用，将从下一次模型请求生效');
+    void runEditAction(
+      'apply',
+      {},
+      t('已应用，将从下一次模型请求生效', 'Applied; takes effect on the next model request'),
+    );
   });
 
-  const toggleBtn = node('button', state.enabled ? '暂停生效' : '恢复生效') as HTMLButtonElement;
+  const toggleBtn = node(
+    'button',
+    state.enabled ? t('暂停生效', 'Pause') : t('恢复生效', 'Resume'),
+  ) as HTMLButtonElement;
   toggleBtn.type = 'button';
   toggleBtn.hidden = !hasActiveEdits;
   toggleBtn.addEventListener('click', () => {
     void runEditAction(
       'toggle',
       { enabled: !state.enabled },
-      state.enabled ? '已暂停编辑生效' : '已恢复编辑生效',
+      state.enabled
+        ? t('已暂停编辑生效', 'Context edits paused')
+        : t('已恢复编辑生效', 'Context edits resumed'),
     );
   });
 
-  const resetBtn = node('button', '恢复全部') as HTMLButtonElement;
+  const resetBtn = node('button', t('恢复全部', 'Reset All')) as HTMLButtonElement;
   resetBtn.type = 'button';
   resetBtn.disabled = !hasDraftEdits && !hasActiveEdits;
   resetBtn.addEventListener('click', async () => {
     const ok = await confirmDialog({
-      title: '恢复本会话全部上下文',
-      message: '确定撤销当前会话的所有删除与编辑吗？',
-      details: ['恢复后下一次请求将按原始上下文原样转发。'],
-      confirmLabel: '恢复全部',
+      title: t('恢复本会话全部上下文', 'Reset All Context Edits'),
+      message: t(
+        '确定撤销当前会话的所有删除与编辑吗？',
+        'Discard all deletions and edits in this session?',
+      ),
+      details: [
+        t(
+          '恢复后下一次请求将按原始上下文原样转发。',
+          'After resetting, the next request will forward the original context unchanged.',
+        ),
+      ],
+      confirmLabel: t('恢复全部', 'Reset All'),
       tone: 'danger',
     });
     if (!ok) return;
-    void runEditAction('reset', { target: 'empty' }, '已恢复全部上下文');
+    void runEditAction(
+      'reset',
+      { target: 'empty' },
+      t('已恢复全部上下文', 'All context edits reset'),
+    );
   });
 
   actions.append(applyBtn, toggleBtn, resetBtn);
-  const exitBtn = node('button', '返回上下文') as HTMLButtonElement;
+  const exitBtn = node('button', t('返回上下文', 'Back to Context')) as HTMLButtonElement;
   exitBtn.type = 'button';
   exitBtn.addEventListener('click', () => {
     editorEnv.onExitToConversation();
@@ -1220,14 +1396,17 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   const selectRow = node('div', undefined, 'editor-select-row');
   selectionSummaryEl = node(
     'span',
-    '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑',
+    t(
+      '勾选「轮次 / 消息 / 子块」批量删除，或双击任意文本块进入行内编辑',
+      'Select turns, messages, or blocks to batch-delete, or double-click any text block to edit inline',
+    ),
     'editor-select-summary',
   );
 
   const selectActions = node('div', undefined, 'editor-view-controls');
   deleteSelectedBtnEl = node(
     'button',
-    '删除所选',
+    t('删除所选', 'Delete Selected'),
     'danger editor-delete-selected',
   ) as HTMLButtonElement;
   deleteSelectedBtnEl.type = 'button';
@@ -1236,7 +1415,11 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
     deleteSelectedUnits();
   });
 
-  clearSelectionBtnEl = node('button', '取消选择', 'editor-view-btn') as HTMLButtonElement;
+  clearSelectionBtnEl = node(
+    'button',
+    t('取消选择', 'Clear Selection'),
+    'editor-view-btn',
+  ) as HTMLButtonElement;
   clearSelectionBtnEl.type = 'button';
   clearSelectionBtnEl.disabled = true;
   clearSelectionBtnEl.addEventListener('click', () => {
@@ -1246,7 +1429,9 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
 
   const filterBtn = node(
     'button',
-    previewOnly ? '显示全部（含已删）' : '仅看保留内容',
+    previewOnly
+      ? t('显示全部（含已删）', 'Show All (incl. deleted)')
+      : t('仅看保留内容', 'Kept Only'),
     previewOnly ? 'editor-view-btn is-active' : 'editor-view-btn',
   ) as HTMLButtonElement;
   filterBtn.type = 'button';
@@ -1281,32 +1466,64 @@ export function buildAppliedEditBanner(
 
   if (summary?.error) {
     info.append(
-      node('span', '编辑应用失败 · 已回退原样转发', 'editor-pill is-warn'),
+      node(
+        'span',
+        t('编辑应用失败 · 已回退原样转发', 'Edit Failed · Forwarded Original'),
+        'editor-pill is-warn',
+      ),
       node('span', summary.error, 'muted'),
     );
   } else if (summary?.skippedReason) {
     info.append(
-      node('span', `编辑已跳过（v${summary.appliedRevision}）`, 'editor-pill is-muted'),
+      node(
+        'span',
+        t(
+          `编辑已跳过（v${summary.appliedRevision}）`,
+          `Edits Skipped (v${summary.appliedRevision})`,
+        ),
+        'editor-pill is-muted',
+      ),
       node('span', summary.skippedReason, 'muted'),
     );
   } else {
     const parts: string[] = [];
-    if (summary?.deletedCount) parts.push(`删除 ${summary.deletedCount}`);
-    if (summary?.placeholderCount) parts.push(`清空输出 ${summary.placeholderCount}`);
-    if (summary?.modifiedCount) parts.push(`修改 ${summary.modifiedCount}`);
-    if (summary?.strippedReasoningCount) parts.push(`剥离思考 ${summary.strippedReasoningCount}`);
-    if (summary?.insertedCount) parts.push(`插入 ${summary.insertedCount}`);
+    if (summary?.deletedCount)
+      parts.push(t(`删除 ${summary.deletedCount}`, `Deleted ${summary.deletedCount}`));
+    if (summary?.placeholderCount)
+      parts.push(t(`清空输出 ${summary.placeholderCount}`, `Cleared ${summary.placeholderCount}`));
+    if (summary?.modifiedCount)
+      parts.push(t(`修改 ${summary.modifiedCount}`, `Edited ${summary.modifiedCount}`));
+    if (summary?.strippedReasoningCount)
+      parts.push(
+        t(
+          `剥离思考 ${summary.strippedReasoningCount}`,
+          `Stripped thinking ${summary.strippedReasoningCount}`,
+        ),
+      );
+    if (summary?.insertedCount)
+      parts.push(t(`插入 ${summary.insertedCount}`, `Inserted ${summary.insertedCount}`));
     info.append(
       node(
         'span',
-        summary ? `已应用上下文编辑 v${summary.appliedRevision}` : '转发内容已被改写',
+        summary
+          ? t(
+              `已应用上下文编辑 v${summary.appliedRevision}`,
+              `Context Edit Applied v${summary.appliedRevision}`,
+            )
+          : t('转发内容已被改写', 'Forwarded Request Modified'),
         'editor-pill is-ok',
       ),
       node(
         'span',
         parts.length
-          ? `${parts.join(' · ')}（原始请求与实际转发均已双份保存）`
-          : '本次转发请求与收到的原始请求存在差异。',
+          ? t(
+              `${parts.join(' · ')}（原始请求与实际转发均已双份保存）`,
+              `${parts.join(' · ')} (both original and forwarded requests saved)`,
+            )
+          : t(
+              '本次转发请求与收到的原始请求存在差异。',
+              'The forwarded request differs from the original received request.',
+            ),
         'muted',
       ),
     );
@@ -1317,7 +1534,7 @@ export function buildAppliedEditBanner(
   if (forwardedSame === false) {
     const toggleBtn = node(
       'button',
-      '查看原版 vs 转发版差异',
+      t('查看原版 vs 转发版差异', 'View Original vs Forwarded Diff'),
       'editor-view-btn',
     ) as HTMLButtonElement;
     toggleBtn.type = 'button';
@@ -1325,13 +1542,13 @@ export function buildAppliedEditBanner(
     toggleBtn.addEventListener('click', async () => {
       if (!diffBox.hidden) {
         diffBox.hidden = true;
-        toggleBtn.textContent = '查看原版 vs 转发版差异';
+        toggleBtn.textContent = t('查看原版 vs 转发版差异', 'View Original vs Forwarded Diff');
         return;
       }
       diffBox.hidden = false;
-      toggleBtn.textContent = '收起原版 vs 转发版差异';
+      toggleBtn.textContent = t('收起原版 vs 转发版差异', 'Hide Original vs Forwarded Diff');
       if (loaded) return;
-      diffBox.replaceChildren(node('div', '正在加载差异…', 'muted'));
+      diffBox.replaceChildren(node('div', t('正在加载差异…', 'Loading diff…'), 'muted'));
       try {
         const res = await api<RequestEditDiffResponse>(
           `/api/requests/${encodeURIComponent(recordId)}/edit-diff`,
@@ -1341,19 +1558,31 @@ export function buildAppliedEditBanner(
           diffBox.replaceChildren(
             node(
               'div',
-              '结构化文本无明显差异（可能仅结构字段变化，可在「原文」查看完整 JSON）。',
+              t(
+                '结构化文本无明显差异（可能仅结构字段变化，可在「原文」查看完整 JSON）。',
+                'No visible text diff (only structural fields may have changed; check Raw for full JSON).',
+              ),
               'muted',
             ),
           );
           return;
         }
         const frag = node('div', undefined, 'applied-edit-diff-body');
-        frag.append(node('p', '对比本次收到的原始请求 → 实际转发的修改版', 'muted'));
+        frag.append(
+          node(
+            'p',
+            t(
+              '对比本次收到的原始请求 → 实际转发的修改版',
+              'Comparing received original request → actual forwarded version',
+            ),
+            'muted',
+          ),
+        );
         const legend = node('p', undefined, 'request-diff-legend');
         legend.append(
-          node('mark', '新增内容', 'request-diff-append'),
-          node('mark', '修改后内容', 'request-diff-edit'),
-          node('del', '删除或替换前的原内容', 'request-diff-edit'),
+          node('mark', t('新增内容', 'Added'), 'request-diff-append'),
+          node('mark', t('修改后内容', 'Modified'), 'request-diff-edit'),
+          node('del', t('删除或替换前的原内容', 'Removed / Original'), 'request-diff-edit'),
         );
         frag.append(legend);
         for (const change of res.changes) {
@@ -1363,7 +1592,7 @@ export function buildAppliedEditBanner(
             const line = node('pre');
             line.append(
               change.prefix ?? '',
-              node('del', change.before || '“”', 'request-diff-edit'),
+              node('del', change.before || t('“”', '""'), 'request-diff-edit'),
               change.suffix ?? '',
             );
             row.append(line);
@@ -1372,7 +1601,7 @@ export function buildAppliedEditBanner(
             const line = node('pre');
             line.append(
               change.prefix ?? '',
-              node('mark', change.after || '“”', `request-diff-${change.kind}`),
+              node('mark', change.after || t('“”', '""'), `request-diff-${change.kind}`),
               change.suffix ?? '',
             );
             row.append(line);
@@ -1381,12 +1610,9 @@ export function buildAppliedEditBanner(
         }
         diffBox.replaceChildren(frag);
       } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
         diffBox.replaceChildren(
-          node(
-            'div',
-            `读取差异失败：${error instanceof Error ? error.message : String(error)}`,
-            'note note-warn',
-          ),
+          node('div', t(`读取差异失败：${msg}`, `Failed to load diff: ${msg}`), 'note note-warn'),
         );
       }
     });

@@ -1,5 +1,6 @@
 import { collectElements, createCopyButton, el, node } from './dom.js';
 import { object } from './format.js';
+import { locale, t } from './i18n.js';
 import type {
   BlockDiffInfo,
   ContentViewControl,
@@ -208,17 +209,21 @@ export function jsonView(text: string, state: JsonWrapState = { wrapped: false }
   pre.dataset.wrap = String(state.wrapped);
   const button = node('button', undefined, 'json-wrap');
   button.type = 'button';
-  button.setAttribute('aria-label', '自动换行');
+  button.setAttribute('aria-label', t('自动换行', 'Word wrap'));
   button.setAttribute('aria-pressed', String(state.wrapped));
-  button.title = state.wrapped ? '取消自动换行' : '自动换行';
+  button.title = state.wrapped
+    ? t('取消自动换行', 'Disable word wrap')
+    : t('自动换行', 'Word wrap');
   button.addEventListener('click', () => {
     state.wrapped = !state.wrapped;
     pre.dataset.wrap = String(state.wrapped);
     button.setAttribute('aria-pressed', String(state.wrapped));
-    button.title = state.wrapped ? '取消自动换行' : '自动换行';
+    button.title = state.wrapped
+      ? t('取消自动换行', 'Disable word wrap')
+      : t('自动换行', 'Word wrap');
   });
   button.addEventListener('dblclick', (event) => event.stopPropagation());
-  const copy = createCopyButton(() => text, '复制 JSON');
+  const copy = createCopyButton(() => text, t('复制 JSON', 'Copy JSON'));
   const toolbar = node('div', undefined, 'json-toolbar');
   toolbar.append(button, copy);
   wrap.append(toolbar, pre);
@@ -288,7 +293,7 @@ export function renderedContent(text: string, jsonState?: JsonWrapState): HTMLEl
     const snippet = lines.join('\n');
     const wrap = node('div', undefined, 'code-block-wrap');
     const toolbar = node('div', undefined, 'code-toolbar');
-    toolbar.append(createCopyButton(() => snippet, '复制代码'));
+    toolbar.append(createCopyButton(() => snippet, t('复制代码', 'Copy code')));
     wrap.append(toolbar, node('pre', snippet, 'code-block'));
     body.append(wrap);
   };
@@ -454,7 +459,7 @@ export function renderDiffText(text: string, changes: RequestTextChange[]): HTML
     if (start > cursor) pre.append(text.slice(cursor, start));
     if (change.before !== undefined && change.before.length > 0) {
       const del = node('del', change.before, 'context-diff-del');
-      del.title = '较上次请求删除或替换的旧内容';
+      del.title = t('较上次请求删除或替换的旧内容', 'Removed or replaced since previous request');
       pre.append(del);
     }
     if (end > start) {
@@ -463,7 +468,10 @@ export function renderDiffText(text: string, changes: RequestTextChange[]): HTML
         text.slice(start, end),
         change.kind === 'append' ? 'context-diff-append' : 'context-diff-edit',
       );
-      mark.title = change.kind === 'append' ? '本次末尾追加内容' : '较上次请求改动的新内容';
+      mark.title =
+        change.kind === 'append'
+          ? t('本次末尾追加内容', 'Appended at the end in this request')
+          : t('较上次请求改动的新内容', 'Modified since previous request');
       pre.append(mark);
     }
     cursor = end;
@@ -482,7 +490,14 @@ export function renderUnclaimedMessageDiff(
   );
   if (insertedWhole) {
     wrap.append(
-      node('p', '较上次请求在前文位置新增了此条消息（非末尾追加）。', 'context-diff-note'),
+      node(
+        'p',
+        t(
+          '较上次请求在前文位置新增了此条消息（非末尾追加）。',
+          'Inserted earlier in context compared to the previous request (not appended at tail).',
+        ),
+        'context-diff-note',
+      ),
     );
   }
   for (const change of changes) {
@@ -491,14 +506,14 @@ export function renderUnclaimedMessageDiff(
     const rel = change.path.startsWith(`${base}.`)
       ? change.path.slice(base.length + 1)
       : change.path === base
-        ? '消息整体'
+        ? t('消息整体', 'Whole message')
         : change.path;
     const label =
       change.before !== undefined && change.after === undefined
-        ? `已删除字段：${rel}`
+        ? t(`已删除字段：${rel}`, `Removed field: ${rel}`)
         : change.before === undefined && change.after !== undefined
-          ? `新增字段：${rel}`
-          : `字段变动：${rel}`;
+          ? t(`新增字段：${rel}`, `Added field: ${rel}`)
+          : t(`字段变动：${rel}`, `Changed field: ${rel}`);
     row.append(node('code', label, 'request-diff-path'));
     if (change.before !== undefined) {
       const line = node('pre');
@@ -574,24 +589,42 @@ export function parseDeletedMessage(before?: string): Record<string, unknown> | 
 export function renderComparison(body: HTMLElement, result: RequestComparison): void {
   if (result.status !== 'compared') {
     const messages = {
-      'no-previous': '此会话没有更早的请求记录。',
-      'not-captured': '本次请求没有实际转发记录。',
-      'previous-not-captured': '上一条记录缺少实际转发请求，无法比较。',
+      'no-previous': t('此会话没有更早的请求记录。', 'No earlier request in this session.'),
+      'not-captured': t(
+        '本次请求没有实际转发记录。',
+        'No captured forwarded payload for this request.',
+      ),
+      'previous-not-captured': t(
+        '上一条记录缺少实际转发请求，无法比较。',
+        'Previous request has no captured forwarded payload to compare.',
+      ),
     };
     body.replaceChildren(node('p', messages[result.status], 'muted'));
     return;
   }
-  const previous = new Date(result.previousCreatedAt).toLocaleString();
-  body.replaceChildren(node('p', `对比同会话上一条请求 · ${previous}`, 'muted'));
+  const previous = new Date(result.previousCreatedAt).toLocaleString(locale());
+  body.replaceChildren(
+    node(
+      'p',
+      t(`对比同会话上一条请求 · ${previous}`, `Compared with previous request · ${previous}`),
+      'muted',
+    ),
+  );
   if (!result.changes.length) {
-    body.append(node('p', '两次实际转发请求的内容一致。', 'muted'));
+    body.append(
+      node(
+        'p',
+        t('两次实际转发请求的内容一致。', 'Both forwarded request payloads are identical.'),
+        'muted',
+      ),
+    );
     return;
   }
   const legend = node('p', undefined, 'request-diff-legend');
   legend.append(
-    node('mark', '末尾追加', 'request-diff-append'),
-    node('mark', '前文改动', 'request-diff-edit'),
-    node('del', '删除或被替换的旧内容', 'request-diff-edit'),
+    node('mark', t('末尾追加', 'Appended'), 'request-diff-append'),
+    node('mark', t('前文改动', 'Modified earlier'), 'request-diff-edit'),
+    node('del', t('删除或被替换的旧内容', 'Removed or replaced'), 'request-diff-edit'),
   );
   body.append(legend);
   for (const change of result.changes) {
