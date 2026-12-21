@@ -2471,8 +2471,10 @@ test('token map jump skips deleted message cards', async () => {
     (item) => item.dataset.tokenPath === 'messages[1].content',
   );
   assert.equal(matches.length, 1);
-  assert.match(matches[0]?.className ?? '', /chart-jump-highlight/);
-  assert(!descendants([deletedCard]).includes(matches[0]));
+  const match = matches[0];
+  assert(match);
+  assert.match(match.className, /chart-jump-highlight/);
+  assert(!descendants([deletedCard]).includes(match));
 });
 
 function pressJumpBack(view: Awaited<ReturnType<typeof page>>, ctrlKey = false, key = 'ArrowLeft') {
