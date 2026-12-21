@@ -791,6 +791,40 @@ test('a staged append with a reused entry id is rejected and leaves the active r
   }
 });
 
+test('listPiSources resolves active branch anchors without correlated scalar subqueries', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const { db } = storage as unknown as { db: DatabaseSync };
+    const prepare = db.prepare.bind(db);
+    let sql = '';
+    db.prepare = ((statement: string) => {
+      if (statement.includes('WITH RECURSIVE')) sql = statement;
+      return prepare(statement);
+    }) as typeof db.prepare;
+    try {
+      storage.listPiSources();
+    } finally {
+      db.prepare = prepare;
+    }
+    assert.ok(sql.includes('WITH RECURSIVE'));
+    const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((row) => String(row.detail));
+    const step = plan.findIndex((detail) => detail.includes('RECURSIVE STEP'));
+    assert.ok(step > 0);
+    const anchor = plan.slice(0, step);
+    assert.ok(!anchor.some((detail) => detail.includes('CORRELATED SCALAR SUBQUERY')));
+    assert.ok(
+      anchor.some((detail) => detail.includes('(source_id=? AND generation=? AND offset=?)')),
+    );
+    assert.ok(
+      plan.slice(step).some((detail) => detail.includes('(source_id=? AND generation=? AND id=?)')),
+    );
+  } finally {
+    storage.close();
+  }
+});
+
 test('listPiSources takes the title from the active branch after a rewind', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-rewind-title-'));
   const path = join(dir, 'db.sqlite');

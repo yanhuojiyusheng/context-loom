@@ -305,9 +305,12 @@ export function listPiSources(
       branch(source_id, generation, id, parent_id, type, role, first_text, offset) AS (
         SELECT a.source_id, a.generation, e.id, e.parent_id, e.type, e.role, e.first_text, e.offset
         FROM active a
+        JOIN (
+          SELECT source_id, generation, MAX(offset) AS offset
+          FROM pi_entries GROUP BY source_id, generation
+        ) m ON m.source_id = a.source_id AND m.generation = a.generation
         JOIN pi_entries e ON e.source_id = a.source_id AND e.generation = a.generation
-        WHERE e.offset = (SELECT MAX(x.offset) FROM pi_entries x
-          WHERE x.source_id = a.source_id AND x.generation = a.generation)
+          AND e.offset = m.offset
         UNION
         SELECT b.source_id, b.generation, p.id, p.parent_id, p.type, p.role, p.first_text, p.offset
         FROM branch b
