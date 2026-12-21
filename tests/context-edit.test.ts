@@ -300,6 +300,45 @@ test('Anthropic strip-old-reasoning preview matches rewrite when tool-only user 
   assert.equal(olderPreview.strippedReasoningCount, olderRewrite.summary.strippedReasoningCount);
 });
 
+test('Anthropic empty system values do not shift earliestChangedIndex between preview and apply', () => {
+  const plan: ContextEditPlan = {
+    ops: [
+      {
+        id: 'r1',
+        op: 'replace_text',
+        anchor: {
+          kind: 'message',
+          role: 'user',
+          contentHash: hashCanonicalText('Hello'),
+          occurrence: 0,
+        },
+        text: 'Edited',
+      },
+    ],
+    presetIds: [],
+  };
+
+  for (const system of ['', [] as unknown[]]) {
+    const payload = {
+      model: 'claude-test',
+      system,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Hello' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] },
+      ],
+    };
+    const preview = previewContextEdit(
+      requestContext(payload).messages as Record<string, unknown>[],
+      plan,
+      { baselineSource: 'latest-request' },
+    );
+    const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+    assert.equal(preview.earliestChangedIndex, 0);
+    assert.equal(rewritten.changed, true);
+    assert.equal(rewritten.summary.earliestChangedIndex, preview.earliestChangedIndex);
+  }
+});
+
 test('OpenAI Responses rewriter handles function_call pairing and skips stateful previous_response_id', () => {
   const stateful = rewriteRequestPayload(
     {

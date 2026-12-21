@@ -1240,7 +1240,12 @@ function rewriteAnthropic(
     msgAnchors.push(canonicalMessageAnchor(msg, false, seen, toolNameByCallId));
   }
   const { turnOf, totalTurns } = computeTurnNumbers(logicalRoles);
-  const indexOffset = payload.system !== undefined ? 1 : 0;
+  const hasSystem =
+    payload.system !== undefined &&
+    payload.system !== null &&
+    payload.system !== '' &&
+    !(Array.isArray(payload.system) && payload.system.length === 0);
+  const indexOffset = hasSystem ? 1 : 0;
 
   const deletedMessages = new Set<number>();
   const dropCallIds = new Set<string>();
