@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify tag matches package.json version
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const tag = process.env.REF_NAME ?? "";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const expected = `v${pkg.version}`;
+            if (tag !== expected) {
+              console.error(`Tag ${tag} does not match package.json version (${expected})`);
+              process.exit(1);
+            }
+            const distTag = pkg.version.includes("-") ? "next" : "latest";
+            const prerelease = pkg.version.includes("-") ? "true" : "false";
+            const out = process.env.GITHUB_OUTPUT;
+            if (out) {
+              appendFileSync(out, `version=${pkg.version}\ndist_tag=${distTag}\nprerelease=${prerelease}\n`);
+            }
+            console.log(`Release verified: ${tag} (dist-tag: ${distTag})`);
+          '
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm version:check
+      - run: pnpm build
+      - run: pnpm test
+
+      # npm Trusted Publishing (OIDC) requires npm >= 11.5.1.
+      - name: Ensure npm supports OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        run: npm publish --provenance --access public --tag "${{ steps.meta.outputs.dist_tag }}"
+
+      - name: Extract changelog section for GitHub Release
+        id: notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node --input-type=module -e '
+            import { existsSync, readFileSync, writeFileSync } from "node:fs";
+            const version = process.env.VERSION ?? "";
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const headingRe = new RegExp(`^##\\s+\\[?${escaped}\\]?(?:\\s|$|\\])`);
+            let notes = "";
+            if (existsSync("CHANGELOG.md")) {
+              const lines = readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+              const start = lines.findIndex((line) => headingRe.test(line));
+              if (start >= 0) {
+                const body = [];
+                for (let i = start + 1; i < lines.length; i++) {
+                  if (/^##\s+/.test(lines[i] ?? "")) break;
+                  body.push(lines[i]);
+                }
+                notes = body.join("\n").trim();
+              }
+            }
+            if (notes) writeFileSync("/tmp/release-notes.md", `${notes}\n`, "utf8");
+          '
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          ARGS=("$TAG" --title "$TAG")
+          if [ "$PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          if [ -s /tmp/release-notes.md ]; then
+            ARGS+=(--notes-file /tmp/release-notes.md)
+          else
+            ARGS+=(--generate-notes)
+          fi
+          gh release create "${ARGS[@]}"
