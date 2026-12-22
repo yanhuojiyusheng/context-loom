@@ -527,6 +527,10 @@ export function createLoomServer({
         return;
       }
       const path = (req.url ?? '/').split('?')[0] ?? '/';
+      if (path.startsWith('/proxy/')) {
+        await proxyHandler.handle(req, res, host, path);
+        return;
+      }
       if (await serveStaticAsset(req, res, path, signal)) return;
       if (req.method === 'GET' && path === '/api/status') {
         json(res, 200, {

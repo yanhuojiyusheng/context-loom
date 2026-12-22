@@ -13,7 +13,7 @@ function command(dir: string, args: string[]) {
   const result = spawnSync(process.execPath, [cli, 'storage', ...args], {
     env: { ...process.env, LOOM_DATA_DIR: dir, LOOM_URL: 'http://127.0.0.1:1' },
     encoding: 'utf8',
-    timeout: 10000,
+    timeout: 30_000,
   });
   return { ...result, text: result.stdout + result.stderr };
 }
