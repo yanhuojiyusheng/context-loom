@@ -32,3 +32,13 @@
 - **提交信息**：使用 `type(scope): 具体改动`，scope 可省略，例如 `feat(proxy): 保存模型请求与响应`。常用类型为 feat、fix、refactor、test、docs、build、ci、chore；正文仅在必要时补充原因和验证结果，不添加 AI 署名。
 - **远程推送**：必须先让用户审核待推送的提交、改动摘要和验证结果。默认由用户推送；只有用户明确批准并要求 agent 推送时才执行。允许 commit 不代表允许 push，审核通过也不自动代表授权代推。
 - **历史保护**：未经明确授权，不 amend、rebase、reset 或强制推送，不丢弃用户改动。
+
+## 变更日志规范（CHANGELOG.md）
+
+- **格式对齐 Pi**：`CHANGELOG.md` 会被 Pi 客户端在更新后自动展示于「Extension Updates」，也会被 `.github/workflows/release.yml` 自动抽取为 GitHub Release 说明。顶部保留 `## [Unreleased]`，已发布版本使用 `## [x.y.z] - YYYY-MM-DD`（版本号与 `package.json` 一致）。
+- **分类小节**：使用英文书写、面向用户说明影响，按需包含以下四类小节（无内容的小节省略）：
+  - `### New Features`：重点新功能，采用 `- **Bold title**: 简明说明` 格式；
+  - `### Added`：新增命令、选项、接口或能力明细；
+  - `### Changed`：已有行为、界面或流程调整；
+  - `### Fixed`：缺陷修复与稳定性改进。
+- **更新时机**：完成用户可感知的功能、修复或行为变更时，同步在 `## [Unreleased]` 下补充条目（纯内部重构或测试微调可省略）；发版执行 `npm version patch/minor/major` 时，`scripts/sync-version.ts --changelog` 会自动将非空的 `## [Unreleased]` 晋升为 `## [x.y.z] - YYYY-MM-DD` 并在顶部保留新的 `## [Unreleased]`。

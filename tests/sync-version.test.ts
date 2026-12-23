@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readRootVersion, syncVersion } from '../scripts/sync-version.ts';
+import { promoteChangelog, readRootVersion, syncVersion } from '../scripts/sync-version.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const syncScript = join(root, 'scripts/sync-version.ts');
@@ -113,4 +113,56 @@ test('sync-version fails closed when marker is missing or semver is invalid', ()
   const resInvalid = runSync(['--root', invalidPkg]);
   assert.equal(resInvalid.ok, false);
   assert.match(resInvalid.output, /Invalid or missing semver/);
+});
+
+test('sync-version --changelog promotes non-empty Unreleased entries idempotently', () => {
+  const dir = makeFixture('0.2.0', 'Status: **v0.1.2**\n', 'Status: **v0.1.2**\n');
+  writeFileSync(
+    join(dir, 'CHANGELOG.md'),
+    [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '### New Features',
+      '',
+      '- **Awesome feature**: does great things.',
+      '',
+      '## [0.1.2] - 2026-12-23',
+      '',
+      '### Fixed',
+      '',
+      '- Previous fix.',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const promoted = syncVersion({ root: dir, changelog: true, date: '2026-12-24' });
+  assert.equal(promoted.changelogStatus, 'promoted');
+  assert.ok(promoted.updated.includes('CHANGELOG.md'));
+
+  const after = readFileSync(join(dir, 'CHANGELOG.md'), 'utf8');
+  assert.match(
+    after,
+    /# Changelog\n\n## \[Unreleased\]\n\n## \[0\.2\.0\] - 2026-12-24\n\n### New Features/,
+  );
+
+  // Re-running is idempotent
+  assert.equal(
+    promoteChangelog({ root: dir, version: '0.2.0', date: '2026-12-25' }),
+    'already-present',
+  );
+
+  // Empty Unreleased section is left untouched
+  const emptyDir = makeFixture('0.3.0', 'Status: **v0.3.0**\n', 'Status: **v0.3.0**\n');
+  writeFileSync(
+    join(emptyDir, 'CHANGELOG.md'),
+    '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-24\n\n- Old\n',
+    'utf8',
+  );
+  assert.equal(
+    promoteChangelog({ root: emptyDir, version: '0.3.0', date: '2026-12-25' }),
+    'empty-unreleased',
+  );
 });

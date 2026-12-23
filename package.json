@@ -55,7 +55,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "biome check --error-on-warnings .",
     "fix": "biome check --write .",
-    "version": "node scripts/sync-version.ts && git add README.md README.zh-CN.md",
+    "version": "node scripts/sync-version.ts --changelog && git add README.md README.zh-CN.md CHANGELOG.md",
     "version:show": "node scripts/sync-version.ts --show",
     "version:sync": "node scripts/sync-version.ts",
     "version:check": "node scripts/sync-version.ts --check"

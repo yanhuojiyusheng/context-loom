@@ -4,14 +4,17 @@
  * Hooked into npm/pnpm's `version` lifecycle so `pnpm version patch|minor|major` updates every tracked
  * version in one command and includes the README changes in the release commit.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const README_VERSION_FILES = ['README.md', 'README.zh-CN.md'] as const;
+export const CHANGELOG_FILE = 'CHANGELOG.md';
 export const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 export const README_STATUS_VERSION_RE =
   /(Status:\s*\*\*v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(\*\*)/;
+const UNRELEASED_HEADING_RE = /^##\s+\[?Unreleased\]?\s*$/i;
+const SECTION_HEADING_RE = /^##\s+/;
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -21,10 +24,73 @@ export interface VersionDrift {
   expected: string;
 }
 
+export type ChangelogPromoteStatus =
+  | 'promoted'
+  | 'already-present'
+  | 'empty-unreleased'
+  | 'no-unreleased'
+  | 'missing';
+
 export interface SyncVersionResult {
   version: string;
   updated: string[];
   drifted: VersionDrift[];
+  changelogStatus?: ChangelogPromoteStatus;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function localIsoDate(now = new Date()): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Promote non-empty `## [Unreleased]` entries in `CHANGELOG.md` into `## [<version>] - <YYYY-MM-DD>`
+ * while keeping a fresh empty `## [Unreleased]` heading at the top. Idempotent if the version already exists.
+ */
+export function promoteChangelog({
+  root = DEFAULT_ROOT,
+  version = readRootVersion(root),
+  date = localIsoDate(),
+}: {
+  root?: string;
+  version?: string;
+  date?: string;
+} = {}): ChangelogPromoteStatus {
+  const abs = join(root, CHANGELOG_FILE);
+  if (!existsSync(abs)) return 'missing';
+  const raw = readFileSync(abs, 'utf8');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/);
+  const versionHeadingRe = new RegExp(`^##\\s+\\[?${escapeRegExp(version)}\\]?(?:\\s|$|\\])`);
+  if (lines.some((line) => versionHeadingRe.test(line))) return 'already-present';
+
+  const unreleasedIdx = lines.findIndex((line) => UNRELEASED_HEADING_RE.test(line));
+  if (unreleasedIdx < 0) return 'no-unreleased';
+
+  let nextHeadingIdx = lines.length;
+  for (let i = unreleasedIdx + 1; i < lines.length; i++) {
+    if (SECTION_HEADING_RE.test(lines[i] ?? '')) {
+      nextHeadingIdx = i;
+      break;
+    }
+  }
+  const bodyLines = lines.slice(unreleasedIdx + 1, nextHeadingIdx);
+  if (!bodyLines.some((line) => line.trim().length > 0)) return 'empty-unreleased';
+
+  const promoted = [
+    ...lines.slice(0, unreleasedIdx + 1),
+    '',
+    `## [${version}] - ${date}`,
+    ...lines.slice(unreleasedIdx + 1),
+  ].join(eol);
+  writeFileSync(abs, promoted, 'utf8');
+  return 'promoted';
 }
 
 export function readRootVersion(root = DEFAULT_ROOT): string {
@@ -46,9 +112,13 @@ export function readRootVersion(root = DEFAULT_ROOT): string {
 export function syncVersion({
   root = DEFAULT_ROOT,
   check = false,
+  changelog = false,
+  date,
 }: {
   root?: string;
   check?: boolean;
+  changelog?: boolean;
+  date?: string;
 } = {}): SyncVersionResult {
   const version = readRootVersion(root);
   const updated: string[] = [];
@@ -70,7 +140,12 @@ export function syncVersion({
     writeFileSync(abs, next, 'utf8');
     updated.push(rel);
   }
-  return { version, updated, drifted };
+  let changelogStatus: ChangelogPromoteStatus | undefined;
+  if (!check && changelog) {
+    changelogStatus = promoteChangelog({ root, version, ...(date ? { date } : {}) });
+    if (changelogStatus === 'promoted') updated.push(CHANGELOG_FILE);
+  }
+  return { version, updated, drifted, ...(changelogStatus ? { changelogStatus } : {}) };
 }
 
 function isDirectExecution(): boolean {
@@ -82,6 +157,7 @@ if (isDirectExecution()) {
   const args = process.argv.slice(2);
   const show = args.includes('--show') || args.includes('-s') || args.includes('show');
   const check = args.includes('--check');
+  const changelog = args.includes('--changelog');
   const rootIdx = args.indexOf('--root');
   const rootArg = rootIdx >= 0 ? args[rootIdx + 1] : undefined;
   const rootDir = rootArg ? resolve(rootArg) : DEFAULT_ROOT;
@@ -94,7 +170,7 @@ if (isDirectExecution()) {
       console.log(`v${result.version} (package.json, ${README_VERSION_FILES.join(', ')} in sync)`);
     }
   } else {
-    const result = syncVersion({ root: rootDir, check });
+    const result = syncVersion({ root: rootDir, check, changelog });
     if (check && result.drifted.length > 0) {
       for (const item of result.drifted) {
         console.error(

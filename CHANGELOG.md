@@ -1,9 +1,60 @@
 # Changelog
 
+## [Unreleased]
+
+### New Features
+
+- **7-day recycle bin for Pi session files**: deleting Pi-history sessions from the Home UI now offers an opt-in checkbox to archive original `.jsonl` files (gzip-compressed with SHA-256 verification) into `~/.context-loom/pi-trash/` and remove them from Pi's session directory, with lossless in-place restore for 7 days and automatic blocking of sessions currently active in a running Pi process.
+- **Redesigned release-ready Settings page**: replaced placeholder development controls with live service & storage metrics (version, PID, SQLite/WAL/log/backup footprint, copyable paths), synced language and theme pickers, and an interactive Local Proxy URL Builder.
+
+### Added
+
+- Added `archivePiFiles` support to `POST /api/home/sessions/delete`, in-place `.jsonl` restoration with overwrite protection in `POST /api/home/sessions/restore`, and automatic archive cleanup on Trash purge and 7-day expiration.
+- Added live Pi process detection (`PiCurrentBroker.hasLiveClient`) so sessions open in a running Pi process are blocked with a clear warning instead of deleted.
+- Added service version, PID, diagnostic log path, and non-scanning `storageReport` metrics to `GET /api/settings`.
+
+### Changed
+
+- Removed the unimplemented Pi local writeback gate toggle and internal development copy from the Settings UI and Edit Mode bar while preserving backend API compatibility.
+- Updated `Check` CI triggers to skip duplicate tag runs and pure documentation edits, enable branch concurrency cancellation, and run coverage on demand via `workflow_dispatch`.
+
+## [0.1.2] - 2026-12-23
+
+### New Features
+
+- **In-Pi `/loom` slash command**: manage Context Loom directly inside Pi with argument autocomplete (`/loom`, `/loom status`, `/loom open`, `/loom start`, `/loom stop`, `/loom restart`, `/loom help`) without switching to a separate terminal.
+
+### Added
+
+- Documented how to reuse the `loom` CLI already installed by `pi install npm:context-loom` via `PATH` (macOS, Linux, Windows PowerShell) or `npx context-loom`.
+
+### Fixed
+
+- Fixed a concurrency race where `/proxy/` requests awaited unrelated route handlers before setting the active-session cleanup guard, prioritizing synchronous proxy dispatch in `src/server.ts`.
+- Fixed Windows CI module path resolution in `tests/web-editor.test.ts` (`fileURLToPath`) and widened `tests/storage-cli.test.ts` subprocess timeout to prevent slow-runner kills.
+- Normalized `repository.url` in `package.json` to eliminate `npm publish` warnings.
+
+## [0.1.1] - 2026-12-21
+
+### New Features
+
+- **Bilingual Web UI (English / 简体中文)**: added a top-right `EN` / `中文` language toggle with browser-language auto-detection, `localStorage` persistence, and instant in-place re-rendering across all views (Home, Charts, Token Map, Messages, Edit Mode, and Settings).
+
+### Added
+
+- Added single-source version management (`pnpm version:show`, `pnpm version:sync`, `pnpm version:check`) hooked into `npm version`.
+- Added automated npm OIDC Trusted Publishing and GitHub Release workflow (`.github/workflows/release.yml`).
+
+### Changed
+
+- Replaced README preview screenshots with English dark-theme captures and removed early internal draft notes.
+
 ## [0.1.0] - 2026-12-21
 
-- Local HTTP proxy for Pi supporting OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions with streaming preserved.
-- Automatic Pi extension integration with service auto-start, direct-upstream failover, offline request archiving, and replay.
-- Read-only Pi session history sync, live "Pi Current" context view, per-turn diff view, cache hit-rate charts, token distribution treemap, and cost analytics.
-- Proxy-side context editing mode with draft/apply lifecycle, preview and prompt-cache impact estimation, and original-vs-forwarded comparison without modifying Pi local session files.
-- Persistent SQLite storage (WAL + FULL) with incremental snapshots, backup/prune CLI commands, and diagnostic log streaming.
+### New Features
+
+- **Local HTTP proxy for Pi**: supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions while preserving streaming responses and never persisting API keys.
+- **Automatic Pi extension integration**: auto-starts the local service, fails over directly to upstream on outages, and archives/replays offline requests automatically.
+- **Context inspection & analytics**: read-only Pi history sync, live Pi Current view, per-turn diff highlighting, prompt-cache hit-rate charts, interactive token treemap, and cost breakdowns.
+- **Proxy-side context editing**: draft/apply editing with paired tool call/result cleanup, placeholder replacement, reasoning stripping, and prompt-cache break-even preview.
+- **Durable local storage & CLI**: SQLite (WAL + FULL) with incremental snapshots, `loom backup`, `loom prune`, `loom storage`, and `loom logs`.
