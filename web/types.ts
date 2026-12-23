@@ -33,12 +33,26 @@ export interface LoomSettings {
   };
 }
 
+export interface LoomSettingsStorageInfo {
+  databaseBytes: number;
+  walBytes: number;
+  backupBytes: number;
+  logBytes: number;
+  otherBytes: number;
+  totalBytes: number;
+  backupCount: number;
+}
+
 export interface LoomSettingsResponse {
   settings: LoomSettings;
   info?: {
+    version?: string;
+    pid?: number;
     dataDir: string;
+    diagnosticLog?: string;
     piRoots: string[];
     proxyBase: string;
+    storage?: LoomSettingsStorageInfo;
   };
 }
 

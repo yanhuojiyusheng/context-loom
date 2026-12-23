@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AsyncStorage } from './async-storage.ts';
 import {
   type ContextPreset,
@@ -10,6 +12,38 @@ import {
 import { object, requestContext } from './protocol.ts';
 import { compareContextText } from './request-diff.ts';
 import { ID, json, type RequestBodyReader } from './server-http.ts';
+import { storageReport } from './storage-space.ts';
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === 'string' && parsed.version.trim()
+      ? parsed.version.trim()
+      : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+const packageVersion = readPackageVersion();
+
+function safeStorageSummary(dataDir: string) {
+  try {
+    const report = storageReport(dataDir);
+    return {
+      databaseBytes: report.bytes.database,
+      walBytes: report.bytes.companions,
+      backupBytes: report.bytes.backups + report.bytes.migrationArtifacts,
+      logBytes: report.bytes.logs,
+      otherBytes: report.bytes.other,
+      totalBytes: report.total,
+      backupCount: report.backups.length,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export type CachedProxyEdit = {
   state: SessionContextEditState;
@@ -208,12 +242,18 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     if (path === '/api/settings') {
       if (req.method === 'GET') {
         const settings = await storage.getLoomSettings();
+        const resolvedDir = resolve(dataDir);
+        const storageSummary = safeStorageSummary(resolvedDir);
         await sendJson(res, 200, {
           settings,
           info: {
-            dataDir: resolve(dataDir),
+            version: packageVersion,
+            pid: process.pid,
+            dataDir: resolvedDir,
+            diagnosticLog: join(resolvedDir, 'recording.jsonl'),
             piRoots: roots,
-            proxyBase: `http://${host || '127.0.0.1:8787'}/proxy/`,
+            proxyBase: `http://${host || '127.0.0.1:18900'}/proxy/`,
+            ...(storageSummary ? { storage: storageSummary } : {}),
           },
         });
         return true;

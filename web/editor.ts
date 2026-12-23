@@ -1232,7 +1232,7 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
   clearSelectionBtnEl = null;
 
   if (!editorData || !editStateMatchesCurrentSession()) return null;
-  const { state, settings, preview } = editorData;
+  const { state, preview } = editorData;
   const draft = state.draft;
   const draftDirty = !plansEqual(state.draft, state.active);
   const hasDraftEdits = draft.ops.length > 0 || draft.presetIds.length > 0;
@@ -1304,18 +1304,6 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
     ),
   );
   statusGroup.append(tokenMetric);
-
-  if (settings.pi.writebackEnabled) {
-    statusGroup.append(
-      node(
-        'span',
-        settings.pi.writebackMode === 'append-edit'
-          ? t('Pi 落盘门禁已开（扩展追加）', 'Pi Writeback Enabled (Append Edit)')
-          : t('Pi 落盘门禁已开（另存分支）', 'Pi Writeback Enabled (Save Branch)'),
-        'editor-pill is-warn',
-      ),
-    );
-  }
 
   const actions = node('div', undefined, 'editor-actions');
   const applyBtn = node(

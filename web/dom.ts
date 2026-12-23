@@ -425,74 +425,101 @@ export function initBackToTop(): void {
 }
 
 // 多主题切换：持久化到 localStorage，选「跟随系统」时随操作系统明暗模式实时响应。
+export type ThemeChoice = 'auto' | 'pine' | 'slate' | 'paper' | 'pine-dark' | 'midnight';
+
+export const THEME_CHOICES: readonly ThemeChoice[] = [
+  'auto',
+  'pine',
+  'slate',
+  'paper',
+  'pine-dark',
+  'midnight',
+];
+
+const validThemes = new Set<ThemeChoice>(THEME_CHOICES);
+const themeListeners = new Set<(choice: ThemeChoice) => void>();
+let currentThemeChoice: ThemeChoice | null = null;
+
+export function themeLabel(choice: ThemeChoice): string {
+  switch (choice) {
+    case 'auto':
+      return t('跟随系统', 'System');
+    case 'pine':
+      return t('松林 · 浅色', 'Pine · Light');
+    case 'slate':
+      return t('雾蓝 · 浅色', 'Slate · Light');
+    case 'paper':
+      return t('暖纸 · 浅色', 'Paper · Light');
+    case 'pine-dark':
+      return t('松墨 · 深色', 'Pine · Dark');
+    case 'midnight':
+      return t('午夜 · 深色', 'Midnight · Dark');
+  }
+}
+
+function isThemeChoice(v: unknown): v is ThemeChoice {
+  return typeof v === 'string' && validThemes.has(v as ThemeChoice);
+}
+
+function systemDarkMedia(): MediaQueryList | null {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null;
+}
+
+export function getThemeChoice(): ThemeChoice {
+  if (currentThemeChoice !== null) return currentThemeChoice;
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('loom-theme') : null;
+    currentThemeChoice = isThemeChoice(saved) ? saved : 'auto';
+  } catch {
+    currentThemeChoice = 'auto';
+  }
+  return currentThemeChoice;
+}
+
+function applyThemeChoice(choice: ThemeChoice): void {
+  currentThemeChoice = choice;
+  const media = systemDarkMedia();
+  const root = (document as { documentElement?: HTMLElement }).documentElement;
+  if (root) {
+    const dark =
+      choice === 'pine-dark' ||
+      choice === 'midnight' ||
+      (choice === 'auto' && Boolean(media?.matches));
+    root.dataset.theme = choice === 'auto' ? (dark ? 'pine-dark' : 'pine') : choice;
+    root.dataset.colorMode = dark ? 'dark' : 'light';
+  }
+  const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
+  if (picker && picker.value !== choice) picker.value = choice;
+}
+
+export function setThemeChoice(next: ThemeChoice, announce = true): void {
+  const choice = isThemeChoice(next) ? next : 'auto';
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('loom-theme', choice);
+  } catch {
+    // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
+  }
+  applyThemeChoice(choice);
+  for (const listener of themeListeners) listener(choice);
+  if (announce) showToast(t(`已切换主题：${themeLabel(choice)}`, `Theme: ${themeLabel(choice)}`));
+}
+
+export function onThemeChange(listener: (choice: ThemeChoice) => void): () => void {
+  themeListeners.add(listener);
+  return () => themeListeners.delete(listener);
+}
+
 export function initThemePicker(): void {
-  type ThemeChoice = 'auto' | 'pine' | 'slate' | 'paper' | 'pine-dark' | 'midnight';
-  const themeLabel = (choice: ThemeChoice): string => {
-    switch (choice) {
-      case 'auto':
-        return t('跟随系统', 'System');
-      case 'pine':
-        return t('松林 · 浅色', 'Pine · Light');
-      case 'slate':
-        return t('雾蓝 · 浅色', 'Slate · Light');
-      case 'paper':
-        return t('暖纸 · 浅色', 'Paper · Light');
-      case 'pine-dark':
-        return t('松墨 · 深色', 'Pine · Dark');
-      case 'midnight':
-        return t('午夜 · 深色', 'Midnight · Dark');
-    }
-  };
-  const validThemes = new Set<ThemeChoice>([
-    'auto',
-    'pine',
-    'slate',
-    'paper',
-    'pine-dark',
-    'midnight',
-  ]);
-  const isThemeChoice = (v: unknown): v is ThemeChoice =>
-    typeof v === 'string' && validThemes.has(v as ThemeChoice);
-  const media =
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(prefers-color-scheme: dark)')
-      : null;
-  const readStoredTheme = (): ThemeChoice => {
-    try {
-      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('loom-theme') : null;
-      return isThemeChoice(saved) ? saved : 'auto';
-    } catch {
-      return 'auto';
-    }
-  };
-  let currentChoice: ThemeChoice = readStoredTheme();
-  const applyThemeChoice = (choice: ThemeChoice) => {
-    currentChoice = choice;
-    const root = (document as { documentElement?: HTMLElement }).documentElement;
-    if (root) {
-      const dark =
-        choice === 'pine-dark' ||
-        choice === 'midnight' ||
-        (choice === 'auto' && Boolean(media?.matches));
-      root.dataset.theme = choice === 'auto' ? (dark ? 'pine-dark' : 'pine') : choice;
-      root.dataset.colorMode = dark ? 'dark' : 'light';
-    }
-    const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
-    if (picker && picker.value !== choice) picker.value = choice;
-  };
-  applyThemeChoice(currentChoice);
+  const media = systemDarkMedia();
+  applyThemeChoice(getThemeChoice());
   const picker = document.getElementById('theme-select') as HTMLSelectElement | null;
   picker?.addEventListener('change', () => {
     const next = isThemeChoice(picker.value) ? picker.value : 'auto';
-    try {
-      if (typeof localStorage !== 'undefined') localStorage.setItem('loom-theme', next);
-    } catch {
-      // 私密模式等环境可能禁止写入 localStorage，仅当前页生效即可。
-    }
-    applyThemeChoice(next);
-    showToast(t(`已切换主题：${themeLabel(next)}`, `Theme: ${themeLabel(next)}`));
+    setThemeChoice(next, true);
   });
   media?.addEventListener?.('change', () => {
-    if (currentChoice === 'auto') applyThemeChoice('auto');
+    if (getThemeChoice() === 'auto') applyThemeChoice('auto');
   });
 }

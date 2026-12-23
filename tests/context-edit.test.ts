@@ -698,9 +698,23 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     assert.equal(initialSettingsRes.status, 200);
     const initialSettings = (await initialSettingsRes.json()) as {
       settings: { edit: { defaultApplyMode: string }; pi: { writebackEnabled: boolean } };
+      info: {
+        version: string;
+        pid: number;
+        dataDir: string;
+        diagnosticLog: string;
+        storage?: { databaseBytes: number; totalBytes: number; backupCount: number };
+      };
     };
     assert.equal(initialSettings.settings.edit.defaultApplyMode, 'manual');
     assert.equal(initialSettings.settings.pi.writebackEnabled, false);
+    assert.match(initialSettings.info.version, /^\d+\.\d+\.\d+/);
+    assert.equal(initialSettings.info.pid, process.pid);
+    assert.ok(initialSettings.info.diagnosticLog.endsWith('recording.jsonl'));
+    assert.ok(
+      initialSettings.info.storage && initialSettings.info.storage.totalBytes >= 0,
+      'settings info should include storage summary',
+    );
 
     const updatedSettingsRes = await fetch(`${loomBase}/api/settings`, {
       method: 'PUT',

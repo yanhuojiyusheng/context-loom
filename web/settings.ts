@@ -1,19 +1,46 @@
-import { api, confirmDialog, copyTextToClipboard, node, showToast } from './dom.js';
-import { t } from './i18n.js';
+import {
+  api,
+  copyTextToClipboard,
+  getThemeChoice,
+  node,
+  onThemeChange,
+  setThemeChoice,
+  showToast,
+  THEME_CHOICES,
+  type ThemeChoice,
+  themeLabel,
+} from './dom.js';
+import { formatBytes } from './format.js';
+import { getLang, isEn, type Lang, setLang, t } from './i18n.js';
 import type { LoomSettings, LoomSettingsResponse } from './types.js';
 
-const DEFAULT_PLACEHOLDER = '[已由 Context Loom 省略工具输出：{name}，约 {tokens} tokens]';
+const DEFAULT_PLACEHOLDER_ZH = '[已由 Context Loom 省略工具输出：{name}，约 {tokens} tokens]';
+const DEFAULT_PLACEHOLDER_EN = '[Tool output omitted by Context Loom: {name}, ~{tokens} tokens]';
+
+const PROXY_PRESETS = [
+  { label: 'OpenAI', url: 'https://api.openai.com/v1' },
+  { label: 'Anthropic', url: 'https://api.anthropic.com' },
+  { label: 'Google', url: 'https://generativelanguage.googleapis.com' },
+  { label: 'DeepSeek', url: 'https://api.deepseek.com/v1' },
+] as const;
 
 let settingsOpen = false;
 let currentData: LoomSettingsResponse | null = null;
 let loadingSettings = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
+let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
 
 export const settingsEnv = {
   onClose: (): void => {},
   onSettingsChanged: (_settings: LoomSettings): void => {},
 };
+
+onThemeChange((choice) => {
+  if (!settingsOpen) return;
+  const select = document.getElementById('setting-theme') as HTMLSelectElement | null;
+  if (select && select.value !== choice) select.value = choice;
+});
 
 export function isSettingsOpen(): boolean {
   return settingsOpen;
@@ -115,6 +142,70 @@ export function rerenderSettingsPage(): void {
   if (settingsOpen) renderSettingsPage(true);
 }
 
+function panelOrigin(proxyBase: string): string {
+  try {
+    return new URL(proxyBase).origin;
+  } catch {
+    return proxyBase.replace(/\/proxy\/?$/, '');
+  }
+}
+
+function buildProxyUrl(proxyBase: string, rawUpstream: string): { url: string; valid: boolean } {
+  const trimmed = rawUpstream.trim().replace(/\/+$/, '');
+  if (!trimmed) return { url: '', valid: false };
+  if (typeof URL === 'function') {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { url: '', valid: false };
+      }
+      return { url: `${proxyBase}${encodeURIComponent(trimmed)}`, valid: true };
+    } catch {
+      return { url: '', valid: false };
+    }
+  }
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return { url: '', valid: false };
+  return { url: `${proxyBase}${encodeURIComponent(trimmed)}`, valid: true };
+}
+
+function createCopyAction(getValue: () => string, label: string, copiedToast: string): HTMLElement {
+  const btn = node('button', label, 'settings-copy-btn') as HTMLButtonElement;
+  btn.type = 'button';
+  btn.addEventListener('click', () => {
+    const text = getValue();
+    if (!text) return;
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) showToast(copiedToast);
+      else showToast(t('复制失败，请手动选中复制', 'Copy failed; please copy manually'));
+    });
+  });
+  return btn;
+}
+
+function createKvRow(label: string, value: string, copyable = true): HTMLElement {
+  const row = node('div', undefined, 'settings-kv-row');
+  row.append(node('span', label, 'settings-kv-label'));
+  const valWrap = node('div', undefined, 'settings-kv-value-wrap');
+  valWrap.append(node('code', value, 'settings-kv-value mono'));
+  if (copyable && value) {
+    valWrap.append(
+      createCopyAction(() => value, t('复制', 'Copy'), t(`已复制${label}`, `${label} copied`)),
+    );
+  }
+  row.append(valWrap);
+  return row;
+}
+
+function createStatTile(label: string, primary: string, detail: string): HTMLElement {
+  const tile = node('div', undefined, 'settings-stat');
+  tile.append(
+    node('div', label, 'settings-stat-label'),
+    node('div', primary, 'settings-stat-value mono'),
+    node('div', detail, 'settings-stat-detail muted'),
+  );
+  return tile;
+}
+
 function renderSettingsPage(preserveTemplateDraft = false): void {
   const page = document.getElementById('settings-page');
   if (!page || !currentData) return;
@@ -136,8 +227,8 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     node(
       'p',
       t(
-        '所有配置均保存在本机 Loom 数据库中；上下文编辑默认仅在代理转发层生效，不触碰 Agent 原始会话。',
-        'All settings are stored locally in the Loom SQLite database. Context edits apply only at the proxy layer by default without modifying original agent sessions.',
+        '管理界面偏好、上下文编辑规则与本地服务运行状态。所有记录均保存在本机，绝不上传云端。',
+        'Manage interface preferences, context editing behavior, and local service status. All data stays on this machine.',
       ),
       'muted',
     ),
@@ -145,21 +236,84 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   head.append(back, titleWrap);
   container.append(head);
 
-  // Card 1: Edit defaults
-  const editCard = node('section', undefined, 'settings-card');
-  editCard.append(
-    node('h2', t('上下文编辑偏好', 'Context Editing Preferences'), 'settings-card-title'),
+  // Card 1: Appearance & Context Editing Preferences
+  const prefCard = node('section', undefined, 'settings-card');
+  prefCard.append(
+    node('h2', t('界面与编辑偏好', 'Appearance & Editing'), 'settings-card-title'),
     node(
       'p',
       t(
-        '控制编辑模式下的草稿应用节奏与工具输出清空后的默认占位文本。',
-        'Configure draft apply behavior and the default placeholder template when replacing tool outputs.',
+        '即时调整界面语言与配色主题，并配置编辑模式下的草稿生效节奏与工具输出占位模板。',
+        'Customize UI language and theme, plus draft apply behavior and tool output replacement templates.',
       ),
       'settings-card-desc muted',
     ),
   );
 
-  // Apply mode
+  // Language row
+  const langRow = node('div', undefined, 'settings-row');
+  const langInfo = node('div', undefined, 'settings-row-info');
+  langInfo.append(
+    node('div', t('界面语言', 'Interface Language'), 'settings-label'),
+    node(
+      'div',
+      t(
+        '与顶栏切换按钮实时同步，仅保存在当前浏览器。',
+        'Stays in sync with the top-right toggle and persists in this browser.',
+      ),
+      'settings-hint muted',
+    ),
+  );
+  const langSelect = node('select', undefined, 'settings-select') as HTMLSelectElement;
+  langSelect.id = 'setting-language';
+  langSelect.name = 'language';
+  langSelect.setAttribute('aria-label', t('界面语言', 'Interface Language'));
+  const optZh = node('option', '简体中文') as HTMLOptionElement;
+  optZh.value = 'zh';
+  const optEn = node('option', 'English') as HTMLOptionElement;
+  optEn.value = 'en';
+  langSelect.append(optZh, optEn);
+  langSelect.value = getLang();
+  langSelect.addEventListener('change', () => {
+    const next: Lang = langSelect.value === 'en' ? 'en' : 'zh';
+    if (next === getLang()) return;
+    setLang(next);
+    showToast(next === 'en' ? 'Switched to English' : '已切换为中文');
+  });
+  langRow.append(langInfo, langSelect);
+  prefCard.append(langRow);
+
+  // Theme row
+  const themeRow = node('div', undefined, 'settings-row');
+  const themeInfo = node('div', undefined, 'settings-row-info');
+  themeInfo.append(
+    node('div', t('配色主题', 'Color Theme'), 'settings-label'),
+    node(
+      'div',
+      t(
+        '默认跟随操作系统浅色/深色模式，与顶栏主题选择器实时同步。',
+        'Follows OS light/dark preference by default; synced with the header theme picker.',
+      ),
+      'settings-hint muted',
+    ),
+  );
+  const themeSelect = node('select', undefined, 'settings-select') as HTMLSelectElement;
+  themeSelect.id = 'setting-theme';
+  themeSelect.name = 'theme';
+  themeSelect.setAttribute('aria-label', t('配色主题', 'Color Theme'));
+  for (const choice of THEME_CHOICES) {
+    const opt = node('option', themeLabel(choice)) as HTMLOptionElement;
+    opt.value = choice;
+    themeSelect.append(opt);
+  }
+  themeSelect.value = getThemeChoice();
+  themeSelect.addEventListener('change', () => {
+    setThemeChoice(themeSelect.value as ThemeChoice, true);
+  });
+  themeRow.append(themeInfo, themeSelect);
+  prefCard.append(themeRow);
+
+  // Apply mode row
   const applyRow = node('div', undefined, 'settings-row');
   const applyInfo = node('div', undefined, 'settings-row-info');
   applyInfo.append(
@@ -199,9 +353,9 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     );
   });
   applyRow.append(applyInfo, applySelect);
-  editCard.append(applyRow);
+  prefCard.append(applyRow);
 
-  // Placeholder template
+  // Placeholder template row
   const tplRow = node('div', undefined, 'settings-row settings-row-stack');
   const tplInfo = node('div', undefined, 'settings-row-info');
   tplInfo.append(
@@ -209,8 +363,8 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     node(
       'div',
       t(
-        '清空工具输出时保留配对骨架、将冗长输出替换为此文本。支持变量：{name}（工具名）、{tokens}（原估算 token 数）。',
-        'Replaces verbose tool outputs while preserving tool_call/tool_result pairing. Variables: {name} (tool name), {tokens} (estimated original tokens).',
+        '清空冗长工具输出时保留 tool_call / tool_result 配对骨架，并将输出替换为此文本。支持变量：{name}（工具名）、{tokens}（原估算 token 数）。',
+        'Replaces verbose tool outputs while preserving tool_call / tool_result pairing. Variables: {name} (tool name), {tokens} (estimated original tokens).',
       ),
       'settings-hint muted',
     ),
@@ -258,214 +412,212 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   const resetTplBtn = node('button', t('恢复默认', 'Reset Default')) as HTMLButtonElement;
   resetTplBtn.type = 'button';
   resetTplBtn.addEventListener('click', () => {
-    templateDraftValue = DEFAULT_PLACEHOLDER;
-    tplInput.value = DEFAULT_PLACEHOLDER;
-    tplPreview.textContent = `${previewPrefix}${DEFAULT_PLACEHOLDER.replaceAll('{name}', 'bash').replaceAll('{tokens}', '14,200')}`;
+    const defaultTpl = isEn() ? DEFAULT_PLACEHOLDER_EN : DEFAULT_PLACEHOLDER_ZH;
+    templateDraftValue = defaultTpl;
+    tplInput.value = defaultTpl;
+    tplPreview.textContent = `${previewPrefix}${defaultTpl.replaceAll('{name}', 'bash').replaceAll('{tokens}', '14,200')}`;
     void savePatch(
-      { edit: { ...settings.edit, toolPlaceholderTemplate: DEFAULT_PLACEHOLDER } },
+      { edit: { ...settings.edit, toolPlaceholderTemplate: defaultTpl } },
       t('已恢复默认占位模板', 'Default placeholder template restored'),
     );
   });
   tplBtns.append(saveTplBtn, resetTplBtn);
   tplControls.append(tplInput, tplBtns);
   tplRow.append(tplInfo, tplControls, tplPreview);
-  editCard.append(tplRow);
-  container.append(editCard);
+  prefCard.append(tplRow);
+  container.append(prefCard);
 
-  // Card 2: Pi local session writeback gate
-  const piCard = node('section', undefined, 'settings-card settings-card-gated');
-  const piHead = node('div', undefined, 'settings-card-head');
-  piHead.append(
-    node(
-      'h2',
-      t('Pi 本地会话落盘设置（高级）', 'Pi Local Session Writeback (Advanced)'),
-      'settings-card-title',
-    ),
-    node(
-      'span',
-      settings.pi.writebackEnabled
-        ? t('门禁已开启', 'Gate Enabled')
-        : t('默认关闭 · 只读安全模式', 'Off by Default · Read-Only Safe Mode'),
-      settings.pi.writebackEnabled ? 'settings-badge is-warn' : 'settings-badge is-ok',
-    ),
-  );
-  piCard.append(
-    piHead,
-    node(
-      'p',
-      t(
-        '默认情况下 Context Loom 永远不会修改 Pi 的本地 JSONL 会话文件，编辑只在代理转发时生效。只有在此显式开启开关后，编辑界面才会暴露与 Pi 本地历史交互的入口。',
-        'By default, Context Loom never modifies local Pi JSONL session files; edits apply only at the proxy layer. Only when explicitly enabled here will local writeback controls appear.',
-      ),
-      'settings-card-desc muted',
-    ),
-  );
-
-  const gateRow = node('div', undefined, 'settings-row');
-  const gateInfo = node('div', undefined, 'settings-row-info');
-  gateInfo.append(
-    node(
-      'div',
-      t('允许将编辑结果落盘到 Pi 本地会话', 'Allow writing edits to local Pi sessions'),
-      'settings-label',
-    ),
-    node(
-      'div',
-      t(
-        '开启后仅允许安全另存为独立分支或由 Pi 扩展受管追加，绝不覆盖历史旧行。',
-        'When enabled, writes are restricted to safe standalone session copies or managed extension appends — never overwriting existing JSONL lines.',
-      ),
-      'settings-hint muted',
-    ),
-  );
-  const gateLabel = node('label', undefined, 'settings-switch');
-  const gateCheck = node('input') as HTMLInputElement;
-  gateCheck.id = 'setting-pi-writeback-enabled';
-  gateCheck.name = 'piWritebackEnabled';
-  gateCheck.type = 'checkbox';
-  gateCheck.checked = settings.pi.writebackEnabled;
-  gateCheck.setAttribute(
-    'aria-label',
-    t('允许将编辑结果落盘到 Pi 本地会话', 'Allow writing edits to local Pi sessions'),
-  );
-  const gateText = node(
-    'span',
-    settings.pi.writebackEnabled ? t('已开启', 'Enabled') : t('已关闭', 'Disabled'),
-  );
-  gateCheck.addEventListener('change', async () => {
-    const want = gateCheck.checked;
-    if (want) {
-      const ok = await confirmDialog({
-        title: t('开启 Pi 本地会话落盘门禁', 'Enable Pi Local Writeback Gate'),
-        message: t(
-          '确定开启「允许将编辑结果落盘到 Pi 本地会话」吗？',
-          'Are you sure you want to allow writing edits to local Pi sessions?',
-        ),
-        details: [
-          t(
-            '开启后，会话编辑模式将允许触发 Pi 本地会话导出／同步选项。',
-            'When enabled, Edit Mode exposes local Pi session export/sync options.',
-          ),
-          t(
-            '为避免与运行中的 Pi 进程产生文件写竞争，默认策略为「另存为独立新会话文件」，不会修改原 JSONL。',
-            'To avoid write races with running Pi processes, the default strategy exports a standalone session file without modifying the original JSONL.',
-          ),
-          t(
-            '当前阶段先保存该安全门禁策略，实际导出／追加写回动作将在下一里程碑接入。',
-            'This currently stores the safety gate policy; writeback actions will be wired in an upcoming milestone.',
-          ),
-        ],
-        confirmLabel: t('确认开启', 'Enable'),
-        tone: 'danger',
-      });
-      if (!ok) {
-        gateCheck.checked = false;
-        return;
-      }
-    }
-    const saved = await savePatch(
-      { pi: { ...settings.pi, writebackEnabled: want } },
-      want
-        ? t('已开启 Pi 本地落盘门禁', 'Pi local writeback gate enabled')
-        : t('已关闭 Pi 本地落盘门禁', 'Pi local writeback gate disabled'),
-    );
-    if (!saved) gateCheck.checked = !want;
-  });
-  gateLabel.append(gateCheck, gateText);
-  gateRow.append(gateInfo, gateLabel);
-  piCard.append(gateRow);
-
-  const modeRow = node('div', undefined, 'settings-row');
-  const modeInfo = node('div', undefined, 'settings-row-info');
-  modeInfo.append(
-    node('div', t('Pi 落盘写入方式', 'Pi Writeback Strategy'), 'settings-label'),
-    node(
-      'div',
-      t(
-        '「另存为新会话」零并发冲突；「扩展受管追加」需运行中的 Pi 版本支持通过扩展追加 context_edit。',
-        '"Export standalone copy" avoids write races; "Managed extension append" requires a Pi version supporting extension-managed context_edit appends.',
-      ),
-      'settings-hint muted',
-    ),
-  );
-  const modeSelect = node('select', undefined, 'settings-select') as HTMLSelectElement;
-  modeSelect.id = 'setting-pi-writeback-mode';
-  modeSelect.name = 'piWritebackMode';
-  modeSelect.setAttribute('aria-label', t('Pi 落盘写入方式', 'Pi Writeback Strategy'));
-  modeSelect.disabled = !settings.pi.writebackEnabled;
-  const mExport = node(
-    'option',
-    t('另存为独立 Pi 会话文件（推荐）', 'Export standalone Pi session file (Recommended)'),
-  ) as HTMLOptionElement;
-  mExport.value = 'export-branch';
-  const mAppend = node(
-    'option',
-    t('通过 Pi 扩展进程内追加 context_edit', 'Append context_edit via Pi extension'),
-  ) as HTMLOptionElement;
-  mAppend.value = 'append-edit';
-  modeSelect.append(mExport, mAppend);
-  modeSelect.value = settings.pi.writebackMode;
-  modeSelect.addEventListener('change', () => {
-    const next = modeSelect.value === 'append-edit' ? 'append-edit' : 'export-branch';
-    void savePatch(
-      { pi: { ...settings.pi, writebackMode: next } },
-      t('Pi 落盘写入方式已更新', 'Pi writeback strategy updated'),
-    );
-  });
-  modeRow.append(modeInfo, modeSelect);
-  piCard.append(modeRow);
-
+  // Card 2: Service & Storage Overview
   if (info) {
-    const metaBox = node('div', undefined, 'settings-meta-box');
-    metaBox.append(
+    const serviceCard = node('section', undefined, 'settings-card');
+    const serviceHead = node('div', undefined, 'settings-card-head');
+    const headLeft = node('div', undefined, 'settings-card-head-left');
+    headLeft.append(
+      node('h2', t('服务与存储概览', 'Service & Storage'), 'settings-card-title'),
       node(
-        'div',
-        t(`Loom 数据目录：${info.dataDir}`, `Loom Data Dir: ${info.dataDir}`),
-        'mono settings-meta-line',
-      ),
-      node(
-        'div',
-        t(
-          `Pi 同步目录：${info.piRoots.length ? info.piRoots.join(' · ') : '未配置'}`,
-          `Pi Sync Roots: ${info.piRoots.length ? info.piRoots.join(' · ') : 'Not configured'}`,
-        ),
-        'mono settings-meta-line',
+        'span',
+        t('仅本机回环 · Pi 只读同步', 'Loopback Only · Pi Read-Only'),
+        'settings-badge is-ok',
       ),
     );
-    piCard.append(metaBox);
-  }
-  container.append(piCard);
-
-  // Card 3: Multi-agent proxy reference
-  if (info?.proxyBase) {
-    const proxyCard = node('section', undefined, 'settings-card');
-    proxyCard.append(
-      node(
-        'h2',
-        t('通用代理接入（面向多 Agent）', 'Universal Proxy Access (Multi-Agent)'),
-        'settings-card-title',
-      ),
+    const refreshBtn = node(
+      'button',
+      t('刷新状态', 'Refresh'),
+      'settings-copy-btn',
+    ) as HTMLButtonElement;
+    refreshBtn.type = 'button';
+    refreshBtn.addEventListener('click', () => {
+      void loadSettingsPage().then(() => {
+        showToast(t('已刷新服务与存储状态', 'Service & storage status refreshed'));
+      });
+    });
+    serviceHead.append(headLeft, refreshBtn);
+    serviceCard.append(
+      serviceHead,
       node(
         'p',
         t(
-          'Context Loom 的上下文编辑和预设裁剪直接运行在 HTTP 代理层，支持 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages。未来接入 Hermes、DSH 等其他 Agent 时，只需将上游 Base URL 经本机代理转发即可复用整套能力。',
-          'Context Loom runs context editing and presets directly at the HTTP proxy layer for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages. Any agent that forwards its upstream Base URL through this local proxy can reuse the full toolset.',
+          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 历史同步全程只读，编辑仅在代理层生效。',
+          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi history sync is read-only and context edits apply solely at the proxy layer.',
         ),
         'settings-card-desc muted',
       ),
     );
-    const sampleUrl = `${info.proxyBase}${encodeURIComponent('https://api.openai.com/v1')}`;
-    const codeRow = node('div', undefined, 'settings-code-row');
-    const code = node('code', sampleUrl, 'settings-code mono');
-    const copyBtn = node('button', t('复制示例地址', 'Copy Example URL')) as HTMLButtonElement;
-    copyBtn.type = 'button';
-    copyBtn.addEventListener('click', () => {
-      void copyTextToClipboard(sampleUrl).then((ok) => {
-        if (ok) showToast(t('已复制代理示例地址', 'Proxy example URL copied'));
+
+    const statsGrid = node('div', undefined, 'settings-stats');
+    const versionText = info.version ? `v${info.version}` : '—';
+    const pidText =
+      typeof info.pid === 'number'
+        ? t(`进程 PID ${info.pid}`, `PID ${info.pid}`)
+        : t('本机后台服务', 'Local daemon');
+    statsGrid.append(createStatTile(t('版本与进程', 'Version & Process'), versionText, pidText));
+
+    if (info.storage) {
+      const s = info.storage;
+      statsGrid.append(
+        createStatTile(
+          t('SQLite 数据库', 'SQLite Database'),
+          formatBytes(s.databaseBytes),
+          s.walBytes > 0
+            ? t(`WAL 日志 ${formatBytes(s.walBytes)}`, `WAL ${formatBytes(s.walBytes)}`)
+            : t('WAL 已合并', 'WAL clean'),
+        ),
+        createStatTile(
+          t('日志与备份', 'Logs & Backups'),
+          formatBytes(s.logBytes + s.backupBytes),
+          s.backupCount > 0
+            ? t(
+                `日志 ${formatBytes(s.logBytes)} · ${s.backupCount} 份备份`,
+                `Logs ${formatBytes(s.logBytes)} · ${s.backupCount} ${s.backupCount === 1 ? 'backup' : 'backups'}`,
+              )
+            : t(
+                `日志 ${formatBytes(s.logBytes)} · 0 份备份`,
+                `Logs ${formatBytes(s.logBytes)} · 0 backups`,
+              ),
+        ),
+        createStatTile(
+          t('数据目录总占用', 'Total Footprint'),
+          formatBytes(s.totalBytes),
+          s.otherBytes > 0
+            ? t(
+                `含离线暂存 ${formatBytes(s.otherBytes)}`,
+                `Incl. ${formatBytes(s.otherBytes)} other`,
+              )
+            : t('不含模型密钥', 'No credentials stored'),
+        ),
+      );
+    }
+    serviceCard.append(statsGrid);
+
+    const kvList = node('div', undefined, 'settings-kv-list');
+    kvList.append(
+      createKvRow(t('面板地址', 'Panel URL'), panelOrigin(info.proxyBase)),
+      createKvRow(t('数据目录', 'Data Directory'), info.dataDir),
+    );
+    if (info.diagnosticLog) {
+      kvList.append(createKvRow(t('诊断日志', 'Diagnostic Log'), info.diagnosticLog));
+    }
+    if (info.piRoots.length > 0) {
+      for (let i = 0; i < info.piRoots.length; i++) {
+        const rootPath = info.piRoots[i] ?? '';
+        const label =
+          info.piRoots.length === 1
+            ? t('Pi 同步目录', 'Pi Sync Root')
+            : t(`Pi 同步目录 #${i + 1}`, `Pi Sync Root #${i + 1}`);
+        kvList.append(createKvRow(label, rootPath));
+      }
+    } else {
+      kvList.append(
+        createKvRow(t('Pi 同步目录', 'Pi Sync Root'), t('未配置', 'Not configured'), false),
+      );
+    }
+    serviceCard.append(kvList);
+
+    serviceCard.append(
+      node(
+        'div',
+        t(
+          '离线维护命令（终端执行）：loom logs 查看诊断 · loom backup <file> 备份 · loom prune 清理旧记录 · loom storage report 查看空间',
+          'CLI maintenance: loom logs (diagnostics) · loom backup <file> · loom prune · loom storage report',
+        ),
+        'settings-cli-hint mono',
+      ),
+    );
+    container.append(serviceCard);
+
+    // Card 3: Proxy URL Builder
+    const proxyCard = node('section', undefined, 'settings-card');
+    proxyCard.append(
+      node('h2', t('本地代理地址生成器', 'Local Proxy URL Builder'), 'settings-card-title'),
+      node(
+        'p',
+        t(
+          'Pi 扩展会自动接管模型流量。如果你需要手动验证或将其他工具的 Base URL 经本机代理转发（支持 OpenAI Chat Completions / Responses、Anthropic Messages、Google Interactions），可在下方生成编码后的本地代理地址：',
+          'The Pi extension routes traffic automatically. To test manually or forward another client through this local proxy (OpenAI Chat Completions / Responses, Anthropic Messages, Google Interactions), build an encoded proxy URL below:',
+        ),
+        'settings-card-desc muted',
+      ),
+    );
+
+    const chips = node('div', undefined, 'settings-preset-chips');
+    const upstreamInput = node('input', undefined, 'settings-input mono') as HTMLInputElement;
+    upstreamInput.id = 'setting-proxy-upstream';
+    upstreamInput.type = 'url';
+    upstreamInput.placeholder = 'https://api.openai.com/v1';
+    upstreamInput.value = proxyUpstreamDraft;
+    upstreamInput.setAttribute('aria-label', t('上游 Base URL', 'Upstream Base URL'));
+
+    const outputCode = node('code', '', 'settings-code mono');
+    const copyProxyBtn = node(
+      'button',
+      t('复制代理地址', 'Copy Proxy URL'),
+      'btn-primary',
+    ) as HTMLButtonElement;
+    copyProxyBtn.type = 'button';
+
+    const syncProxyPreview = () => {
+      const built = buildProxyUrl(info.proxyBase, upstreamInput.value);
+      outputCode.textContent = built.valid
+        ? built.url
+        : t(
+            '请输入有效的 http:// 或 https:// 上游地址',
+            'Enter a valid http:// or https:// upstream URL',
+          );
+      outputCode.className = built.valid ? 'settings-code mono' : 'settings-code mono is-invalid';
+      copyProxyBtn.disabled = !built.valid;
+    };
+
+    for (const preset of PROXY_PRESETS) {
+      const chip = node('button', preset.label, 'settings-chip') as HTMLButtonElement;
+      chip.id = `setting-proxy-preset-${preset.label.toLowerCase()}`;
+      chip.type = 'button';
+      chip.addEventListener('click', () => {
+        proxyUpstreamDraft = preset.url;
+        upstreamInput.value = preset.url;
+        syncProxyPreview();
+      });
+      chips.append(chip);
+    }
+
+    upstreamInput.addEventListener('input', () => {
+      proxyUpstreamDraft = upstreamInput.value;
+      syncProxyPreview();
+    });
+    copyProxyBtn.addEventListener('click', () => {
+      const built = buildProxyUrl(info.proxyBase, upstreamInput.value);
+      if (!built.valid) return;
+      void copyTextToClipboard(built.url).then((ok) => {
+        if (ok) showToast(t('已复制本地代理地址', 'Local proxy URL copied'));
+        else showToast(t('复制失败，请手动选中复制', 'Copy failed; please copy manually'));
       });
     });
-    codeRow.append(code, copyBtn);
-    proxyCard.append(codeRow);
+
+    syncProxyPreview();
+    const inputRow = node('div', undefined, 'settings-tpl-controls');
+    inputRow.append(upstreamInput);
+    const codeRow = node('div', undefined, 'settings-code-row');
+    codeRow.append(outputCode, copyProxyBtn);
+    proxyCard.append(chips, inputRow, codeRow);
     container.append(proxyCard);
   }
 

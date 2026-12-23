@@ -587,6 +587,61 @@ test('设置保存失败：保留模板输入框中未保存的文本', async ()
   assert.equal(page.findById('setting-placeholder-template')?.value, '自定义占位 {name}');
 });
 
+test('设置页展示真实服务与存储信息、代理地址生成器且不含开发占位文案', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  setFetch(() =>
+    Promise.resolve(
+      ok({
+        ...settingsResponse(),
+        info: {
+          version: '0.1.1',
+          pid: 24680,
+          dataDir: '/tmp/loom-data',
+          diagnosticLog: '/tmp/loom-data/recording.jsonl',
+          piRoots: ['/tmp/.pi/agent/sessions'],
+          proxyBase: 'http://127.0.0.1:18900/proxy/',
+          storage: {
+            databaseBytes: 2 * 1024 * 1024,
+            walBytes: 512 * 1024,
+            backupBytes: 1024 * 1024,
+            logBytes: 64 * 1024,
+            otherBytes: 0,
+            totalBytes: 3 * 1024 * 1024 + 576 * 1024,
+            backupCount: 2,
+          },
+        },
+      }),
+    ),
+  );
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  const fullText = page.text();
+  assert.match(fullText, /v0\.1\.1/);
+  assert.match(fullText, /PID 24680/);
+  assert.match(fullText, /2\.00 MiB/);
+  assert.match(fullText, /2 份备份/);
+  assert.doesNotMatch(fullText, /下一里程碑|Hermes|DSH/);
+  assert.equal(page.findById('setting-pi-writeback-enabled'), undefined);
+  assert.ok(page.findById('setting-language'));
+  assert.ok(page.findById('setting-theme'));
+
+  // Proxy URL builder reacts to preset chip click and invalid input
+  const anthropicChip = page.findById('setting-proxy-preset-anthropic');
+  const upstreamInput = page.findById('setting-proxy-upstream');
+  assert.ok(anthropicChip && upstreamInput);
+  anthropicChip.click();
+  assert.equal(upstreamInput.value, 'https://api.anthropic.com');
+  assert.match(
+    page.text(),
+    /http:\/\/127\.0\.0\.1:18900\/proxy\/https%3A%2F%2Fapi\.anthropic\.com/,
+  );
+
+  upstreamInput.value = 'not-a-url';
+  upstreamInput.fire('input');
+  assert.match(page.text(), /请输入有效的 http:\/\/ 或 https:\/\/ 上游地址/);
+});
+
 test('勾选消息后点击仅看保留内容与打开行内编辑时点击应用均能触发重绘', async () => {
   const { editor, setFetch } = await loadEditor();
   let redraws = 0;
