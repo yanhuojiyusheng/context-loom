@@ -8,6 +8,7 @@ import {
 } from './cost-summary.ts';
 import {
   type HomeIndex,
+  type HomeSessionDeleteFilter,
   type HomeSessionDeleteKind,
   type HomeSessionRow,
   trashRetentionMs,
@@ -65,6 +66,7 @@ export type HomeSessionDeleteInput =
       kind?: HomeSessionDeleteKind;
       model?: string;
       provider?: string;
+      filter?: HomeSessionDeleteFilter;
     };
 
 export interface HomeDeletePiSourceCandidate {
@@ -101,6 +103,7 @@ export function resolveHomeDeletePiSources(
             input.kind ?? 'all',
             input.model ?? '',
             input.provider ?? '',
+            input.filter ?? '',
           );
     const seen = new Set<string>();
     const results: HomeDeletePiSourceCandidate[] = [];
@@ -176,6 +179,7 @@ export function deleteHomeSessions(
           input.kind ?? 'all',
           input.model ?? '',
           input.provider ?? '',
+          input.filter ?? '',
         );
   const deleted: string[] = [];
   const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];

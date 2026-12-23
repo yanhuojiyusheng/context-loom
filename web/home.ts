@@ -111,8 +111,12 @@ let sessionQuickFilter: HomeSessionQuickFilter = '';
 let homeRenderedQuickFilter: HomeSessionQuickFilter = '';
 let homeDuplicateGroups: HomeDuplicateGroup[] = [];
 let homeDuplicateSessionTotal = 0;
+let homeOlderDuplicateTotal = 0;
+let homeOlderDuplicatePiTotal: number | null = null;
+let homeOlderDuplicateLoomTotal: number | null = null;
 const expandedDuplicateGroups = new Set<string>();
 let homeGroupCheckboxes = new Map<string, { checkbox: HTMLInputElement; rowKeys: string[] }>();
+let selectOlderDuplicatesMatching = false;
 let sessionWorkspace = '';
 let homeRenderedWorkspace = '';
 let homeWorkspaces: HomeWorkspaceSummary[] = [];
@@ -169,6 +173,7 @@ interface HomeControlElements {
   sessionSearchClear: HTMLButtonElement;
   sessionQuickFiltersBar: HTMLElement | null;
   quickFilterDuplicatesButton: HTMLButtonElement | null;
+  selectOlderDuplicatesButton: HTMLButtonElement | null;
   sessionModelFilterChip: HTMLElement;
   selectAllSessions: HTMLInputElement;
   deleteSessionsButton: HTMLButtonElement;
@@ -221,6 +226,7 @@ export function syncHomeModelFilter(): void {
   sessionModelFilter = nextModel;
   sessionProviderFilter = nextProvider;
   selectAllMatching = false;
+  selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
   sessionPage = 0;
   renderSessionModelFilterChip();
@@ -295,9 +301,13 @@ function setHomeView(next: HomeView): void {
     sessionQuickFilter = '';
     homeDuplicateGroups = [];
     homeDuplicateSessionTotal = 0;
+    homeOlderDuplicateTotal = 0;
+    homeOlderDuplicatePiTotal = null;
+    homeOlderDuplicateLoomTotal = null;
     expandedDuplicateGroups.clear();
   }
   selectAllMatching = false;
+  selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
   sessionPage = 0;
   syncHomeViewControls();
@@ -310,12 +320,63 @@ function toggleQuickFilter(next: HomeSessionQuickFilter): void {
   if (target === sessionQuickFilter) return;
   sessionQuickFilter = target;
   selectAllMatching = false;
+  selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
   expandedDuplicateGroups.clear();
   sessionPage = 0;
   syncHomeViewControls();
   syncHomeSelectionControls();
   void homeEnv.onRefresh();
+}
+
+function pageOlderDuplicateEntries(): HomeSelectionEntry[] {
+  const entryByKey = new Map(homeSelectableEntries.map((item) => [item.key, item]));
+  const older: HomeSelectionEntry[] = [];
+  for (const group of homeDuplicateGroups) {
+    const sorted = [...group.rows].sort(
+      (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
+    );
+    for (const row of sorted.slice(1)) {
+      const entry = entryByKey.get(row.key);
+      if (entry) older.push(entry);
+    }
+  }
+  return older;
+}
+
+function isPageOlderDuplicatesSelected(): boolean {
+  const older = pageOlderDuplicateEntries();
+  if (!older.length) return false;
+  if (selectedHomeSessions.size !== older.length) return false;
+  return older.every((item) => selectedHomeSessions.has(item.key));
+}
+
+function toggleSelectAllOlderDuplicates(): void {
+  if (homeSessionActionPending || homeView !== 'active' || sessionQuickFilter !== 'duplicates') {
+    return;
+  }
+  const olderTotal = homeOlderDuplicateTotal;
+  if (olderTotal <= 0) return;
+  const spansMultiplePages = homeSessionTotal > homeDuplicateGroups.length;
+  const alreadyActive = spansMultiplePages
+    ? selectOlderDuplicatesMatching
+    : isPageOlderDuplicatesSelected();
+  selectAllMatching = false;
+  if (alreadyActive) {
+    selectOlderDuplicatesMatching = false;
+    selectedHomeSessions.clear();
+    syncHomeSelectionControls();
+    return;
+  }
+  selectedHomeSessions.clear();
+  for (const entry of pageOlderDuplicateEntries()) {
+    selectedHomeSessions.set(entry.key, entry);
+  }
+  selectOlderDuplicatesMatching = spansMultiplePages;
+  for (const group of homeDuplicateGroups) {
+    expandedDuplicateGroups.add(group.groupKey);
+  }
+  renderHomeSummary();
 }
 
 function pendingKindsFor(
@@ -462,29 +523,57 @@ function applyPendingHomeDeletes(
 }
 
 function syncHomeSelectionControls(): void {
-  const { selectAllSessions, deleteSessionsButton, sessionSelectionHint } = controls();
+  const {
+    selectAllSessions,
+    deleteSessionsButton,
+    sessionSelectionHint,
+    selectOlderDuplicatesButton,
+  } = controls();
   const selectableKeys = new Set(homeSelectableEntries.map((item) => item.key));
   for (const key of [...selectedHomeSessions.keys()]) {
     if (!selectableKeys.has(key)) selectedHomeSessions.delete(key);
   }
   const pageTotal = homeSelectableEntries.length;
   const allTotal = Math.max(homeSelectableTotal, pageTotal);
+  const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
   const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
   const hasMorePages = !inQuickFilterMode && allTotal > pageTotal;
   if (inQuickFilterMode && selectAllMatching) selectAllMatching = false;
+  if ((!inDuplicateMode || homeOlderDuplicateTotal <= 0) && selectOlderDuplicatesMatching) {
+    selectOlderDuplicatesMatching = false;
+  }
   if (selectAllMatching && allTotal === 0) selectAllMatching = false;
   if (selectAllMatching) {
     for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
   }
   const pageSelected = selectedHomeSessions.size;
   const pageAllSelected = pageTotal > 0 && pageSelected === pageTotal;
-  const effectiveSelected = selectAllMatching ? allTotal : pageSelected;
+  const effectiveSelected = selectOlderDuplicatesMatching
+    ? homeOlderDuplicateTotal
+    : selectAllMatching
+      ? allTotal
+      : pageSelected;
   selectAllSessions.disabled = allTotal === 0 || homeSessionActionPending;
   selectAllSessions.checked = selectAllMatching || pageAllSelected;
   selectAllSessions.indeterminate =
-    !selectAllMatching && pageSelected > 0 && pageSelected < pageTotal;
+    !selectAllMatching &&
+    (selectOlderDuplicatesMatching || (pageSelected > 0 && pageSelected < pageTotal));
   if (selectAllMatching) addClass(selectAllSessions, 'is-select-all-matching');
   else removeClass(selectAllSessions, 'is-select-all-matching');
+  if (selectOlderDuplicatesButton) {
+    const showGlobalKeepLatest = inDuplicateMode && homeOlderDuplicateTotal > 0;
+    selectOlderDuplicatesButton.hidden = !showGlobalKeepLatest;
+    selectOlderDuplicatesButton.disabled = !showGlobalKeepLatest || homeSessionActionPending;
+    const spansMultiplePages = homeSessionTotal > homeDuplicateGroups.length;
+    const olderSelected = spansMultiplePages
+      ? selectOlderDuplicatesMatching
+      : isPageOlderDuplicatesSelected();
+    selectOlderDuplicatesButton.setAttribute('aria-pressed', String(olderSelected));
+    selectOlderDuplicatesButton.textContent = t(
+      `全选旧重复，每组保留最新 (${homeOlderDuplicateTotal})`,
+      `Select older duplicates, keep latest (${homeOlderDuplicateTotal})`,
+    );
+  }
   const hasScopeFilter = Boolean(
     sessionQuery || sessionWorkspace || sessionModelFilter || sessionProviderFilter,
   );
@@ -513,7 +602,13 @@ function syncHomeSelectionControls(): void {
           : t('选择当前页所有项', 'Select all items on current page');
   selectAllSessions.title = selectAllLabel;
   selectAllSessions.setAttribute('aria-label', selectAllLabel);
-  if (selectAllMatching) {
+  if (selectOlderDuplicatesMatching) {
+    sessionSelectionHint.hidden = false;
+    sessionSelectionHint.textContent = t(
+      `已选全部 ${homeSessionTotal} 组中的 ${homeOlderDuplicateTotal} 个旧重复会话（每组保留最新）`,
+      `Selected ${homeOlderDuplicateTotal} older duplicate sessions across all ${homeSessionTotal} groups (keeping latest in each)`,
+    );
+  } else if (selectAllMatching) {
     sessionSelectionHint.hidden = false;
     sessionSelectionHint.textContent = t(
       `已选择${scopeLabel} (${allTotal})，再次点击多选框取消`,
@@ -532,17 +627,22 @@ function syncHomeSelectionControls(): void {
   deleteSessionsButton.hidden = effectiveSelected === 0;
   deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
   const actionVerb = homeView === 'trash' ? t('永久清空', 'Purge') : t('删除', 'Delete');
-  deleteSessionsButton.textContent = selectAllMatching
+  deleteSessionsButton.textContent = selectOlderDuplicatesMatching
     ? t(
-        `${actionVerb}${scopeLabel} (${effectiveSelected})`,
-        `${actionVerb} ${scopeTitleLabel} (${effectiveSelected})`,
+        `${actionVerb}全部旧重复 (${effectiveSelected})`,
+        `${actionVerb} Older Duplicates (${effectiveSelected})`,
       )
-    : effectiveSelected > 0
+    : selectAllMatching
       ? t(
-          `${actionVerb}所选 (${effectiveSelected})`,
-          `${actionVerb} Selected (${effectiveSelected})`,
+          `${actionVerb}${scopeLabel} (${effectiveSelected})`,
+          `${actionVerb} ${scopeTitleLabel} (${effectiveSelected})`,
         )
-      : t(`${actionVerb}所选`, `${actionVerb} Selected`);
+      : effectiveSelected > 0
+        ? t(
+            `${actionVerb}所选 (${effectiveSelected})`,
+            `${actionVerb} Selected (${effectiveSelected})`,
+          )
+        : t(`${actionVerb}所选`, `${actionVerb} Selected`);
   for (const [key, checkbox] of homeRowCheckboxes) {
     const selected = selectedHomeSessions.has(key);
     checkbox.checked = selected;
@@ -566,13 +666,23 @@ function syncHomeSelectionControls(): void {
 async function deleteSelectedHomeSessions(): Promise<void> {
   if (homeSessionActionPending) return;
   const isTrashPurge = homeView === 'trash';
-  const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
-  const isAllMatching = selectAllMatching && allTotal > 0;
+  const isOlderDuplicatesAll =
+    !isTrashPurge &&
+    sessionQuickFilter === 'duplicates' &&
+    selectOlderDuplicatesMatching &&
+    homeOlderDuplicateTotal > 0;
+  const allTotal = isOlderDuplicatesAll
+    ? homeOlderDuplicateTotal
+    : Math.max(homeSelectableTotal, homeSelectableEntries.length);
+  const isAllMatching = isOlderDuplicatesAll || (selectAllMatching && allTotal > 0);
   const chosen = [...selectedHomeSessions.values()];
   const count = isAllMatching ? allTotal : chosen.length;
   if (!count) return;
-  const allBreakdown =
-    isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
+  const allBreakdown = isOlderDuplicatesAll
+    ? homeOlderDuplicatePiTotal !== null && homeOlderDuplicateLoomTotal !== null
+      ? { piCount: homeOlderDuplicatePiTotal, loomOnlyCount: homeOlderDuplicateLoomTotal }
+      : null
+    : isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
       ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
       : null;
   const availablePiCount = isAllMatching
@@ -596,11 +706,13 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
+    isOlderDuplicatesAll ? '重复标题中保留最新后的旧' : '',
   ].join('');
   const filterScopePartsEn = [
     sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
     sessionQuery ? `matching "${sessionQuery}"` : '',
+    isOlderDuplicatesAll ? '(older duplicates, keeping latest per title)' : '',
   ].filter(Boolean);
   const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
   const resolveCategoryState = () => {
@@ -910,9 +1022,17 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const activeWorkspace = sessionWorkspace;
   const activeModel = sessionModelFilter;
   const activeProvider = sessionProviderFilter;
-  const filterKey = allFilterKey(activeQuery, activeWorkspace, activeModel, activeProvider);
+  const activeDeleteFilter = isOlderDuplicatesAll ? 'duplicates_older' : '';
+  const filterKey = allFilterKey(
+    activeQuery,
+    activeWorkspace,
+    activeModel,
+    activeProvider,
+    activeDeleteFilter,
+  );
   const actionView = homeView;
   selectAllMatching = false;
+  selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
   const pendingPurgeOp =
     isTrashPurge && isAllMatching
@@ -972,6 +1092,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
         ...(activeModel ? { model: activeModel } : {}),
         ...(activeProvider ? { provider: activeProvider } : {}),
+        ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
         ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
       }
     : {
@@ -1124,6 +1245,7 @@ function applySessionSearch(raw: string): void {
   if (next === sessionQuery) return;
   sessionQuery = next;
   selectAllMatching = false;
+  selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
   sessionPage = 0;
   void homeEnv.onRefresh();
@@ -1172,6 +1294,9 @@ export function initHomeControls(): void {
     quickFilterDuplicatesButton: document.getElementById(
       'quick-filter-duplicates',
     ) as HTMLButtonElement | null,
+    selectOlderDuplicatesButton: document.getElementById(
+      'select-older-duplicates',
+    ) as HTMLButtonElement | null,
     sessionModelFilterChip: el('session-model-filter'),
     selectAllSessions: el('select-all-sessions') as HTMLInputElement,
     deleteSessionsButton: el('delete-sessions') as HTMLButtonElement,
@@ -1182,12 +1307,16 @@ export function initHomeControls(): void {
   elements.quickFilterDuplicatesButton?.addEventListener('click', () => {
     toggleQuickFilter('duplicates');
   });
+  elements.selectOlderDuplicatesButton?.addEventListener('click', () => {
+    toggleSelectAllOlderDuplicates();
+  });
 
   elements.sessionWorkspaceSelect.addEventListener('change', () => {
     const next = elements.sessionWorkspaceSelect.value.trim();
     if (next === sessionWorkspace) return;
     sessionWorkspace = next;
     selectAllMatching = false;
+    selectOlderDuplicatesMatching = false;
     selectedHomeSessions.clear();
     sessionPage = 0;
     elements.sessionWorkspaceSelect.title = sessionWorkspace
@@ -1213,8 +1342,9 @@ export function initHomeControls(): void {
     const allTotal = Math.max(homeSelectableTotal, pageTotal);
     const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
     const pageAllSelected = pageTotal > 0 && selectedHomeSessions.size === pageTotal;
-    if (selectAllMatching) {
+    if (selectAllMatching || selectOlderDuplicatesMatching) {
       selectAllMatching = false;
+      selectOlderDuplicatesMatching = false;
       selectedHomeSessions.clear();
     } else if (!inQuickFilterMode && pageTotal === 0 && allTotal > 0) {
       selectAllMatching = true;
@@ -1606,6 +1736,7 @@ function renderHomeSummary(): void {
           : t(`选择会话 ${displayTitle}`, `Select session ${displayTitle}`),
       );
       const applySelection = (nextChecked: boolean) => {
+        selectOlderDuplicatesMatching = false;
         if (nextChecked) selectedHomeSessions.set(data.key, entry);
         else {
           selectAllMatching = false;
@@ -1843,6 +1974,7 @@ function renderHomeSummary(): void {
       );
       const applyGroupSelection = (checked: boolean) => {
         selectAllMatching = false;
+        selectOlderDuplicatesMatching = false;
         for (const entry of groupEntries) {
           if (checked) selectedHomeSessions.set(entry.key, entry);
           else selectedHomeSessions.delete(entry.key);
@@ -1910,6 +2042,7 @@ function renderHomeSummary(): void {
       keepNewestBtn.addEventListener('click', (event) => {
         event?.stopPropagation?.();
         selectAllMatching = false;
+        selectOlderDuplicatesMatching = false;
         const sortedByUpdated = [...group.rows].sort((a, b) =>
           (b.updated ?? '').localeCompare(a.updated ?? ''),
         );
@@ -2396,6 +2529,9 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     selectableLoomTotal?: number;
     duplicateGroupTotal?: number;
     duplicateSessionTotal?: number;
+    olderDuplicateTotal?: number;
+    olderDuplicatePiTotal?: number;
+    olderDuplicateLoomTotal?: number;
     groups?: HomeDuplicateGroup[];
     workspaces?: HomeWorkspaceSummary[];
     sources: PiSource[];
@@ -2476,11 +2612,34 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           ? page.duplicateSessionTotal
           : nextGroups.reduce((sum, g) => sum + g.count, 0)
         : 0;
+    const nextOlderDuplicateTotal =
+      requestQuickFilter === 'duplicates'
+        ? typeof page.olderDuplicateTotal === 'number'
+          ? page.olderDuplicateTotal
+          : Math.max(0, nextDuplicateSessionTotal - effective.total)
+        : 0;
+    const nextOlderDuplicatePiTotal =
+      requestQuickFilter === 'duplicates'
+        ? typeof page.olderDuplicatePiTotal === 'number'
+          ? page.olderDuplicatePiTotal
+          : null
+        : null;
+    const nextOlderDuplicateLoomTotal =
+      requestQuickFilter === 'duplicates'
+        ? typeof page.olderDuplicateLoomTotal === 'number'
+          ? page.olderDuplicateLoomTotal
+          : nextOlderDuplicatePiTotal !== null
+            ? Math.max(0, nextOlderDuplicateTotal - nextOlderDuplicatePiTotal)
+            : null
+        : null;
     const changed =
       JSON.stringify([
         homeState.rows,
         homeDuplicateGroups,
         homeDuplicateSessionTotal,
+        homeOlderDuplicateTotal,
+        homeOlderDuplicatePiTotal,
+        homeOlderDuplicateLoomTotal,
         homeSessionTotal,
         homeTrashTotal,
         homeSelectableTotal,
@@ -2501,6 +2660,9 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         effective.rows,
         nextGroups,
         nextDuplicateSessionTotal,
+        nextOlderDuplicateTotal,
+        nextOlderDuplicatePiTotal,
+        nextOlderDuplicateLoomTotal,
         effective.total,
         effective.trashTotal,
         effective.selectableTotal,
@@ -2520,6 +2682,9 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeState.rows = effective.rows;
     homeDuplicateGroups = nextGroups;
     homeDuplicateSessionTotal = nextDuplicateSessionTotal;
+    homeOlderDuplicateTotal = nextOlderDuplicateTotal;
+    homeOlderDuplicatePiTotal = nextOlderDuplicatePiTotal;
+    homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
     homeSessionTotal = effective.total;
     homeTrashTotal = effective.trashTotal;
     homeSelectableTotal = effective.selectableTotal;

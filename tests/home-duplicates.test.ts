@@ -126,6 +126,9 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
       total: number;
       duplicateGroupTotal: number;
       duplicateSessionTotal: number;
+      olderDuplicateTotal: number;
+      olderDuplicatePiTotal: number;
+      olderDuplicateLoomTotal: number;
       groups: Array<{
         groupKey: string;
         title: string;
@@ -138,6 +141,9 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
     assert.equal(dupBody.total, 2);
     assert.equal(dupBody.duplicateGroupTotal, 2);
     assert.equal(dupBody.duplicateSessionTotal, 5);
+    assert.equal(dupBody.olderDuplicateTotal, 3);
+    assert.equal(dupBody.olderDuplicatePiTotal, 3);
+    assert.equal(dupBody.olderDuplicateLoomTotal, 0);
     assert.equal(dupBody.groups.length, 2);
     // "Refactor CI" has newest update (Apr 4) so it comes first, followed by "Fix login bug" (Apr 3)
     assert.equal(dupBody.groups[0]?.groupKey, 'refactor ci');
@@ -174,6 +180,50 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
     assert.equal(page1Body.groups.length, 1);
     assert.equal(page1Body.groups[0]?.groupKey, 'fix login bug');
     assert.equal(page1Body.groups[0]?.count, 3);
+
+    // Invalid delete filter rejected with 400
+    const badDelRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'invalid_filter' }),
+    });
+    assert.equal(badDelRes.status, 400);
+
+    // Global delete of older duplicates keeps newest in every group plus unique sessions
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'duplicates_older' }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as {
+      ok: boolean;
+      purged: Array<{ sessionId: string }>;
+    };
+    assert.equal(delBody.ok, true);
+    assert.deepEqual(delBody.purged.map((p) => p.sessionId).sort(), ['dup-a1', 'dup-a2', 'dup-b1']);
+
+    // Remaining active sessions should be the newest of each group + unique-1, and 0 duplicate groups left
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 3);
+    assert.deepEqual(afterBody.rows.map((r) => r.sessionId).sort(), [
+      'dup-a3',
+      'dup-b2',
+      'unique-1',
+    ]);
+    const afterDupRes = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&format=summary&filter=duplicates`,
+    );
+    const afterDupBody = (await afterDupRes.json()) as {
+      total: number;
+      olderDuplicateTotal: number;
+    };
+    assert.equal(afterDupBody.total, 0);
+    assert.equal(afterDupBody.olderDuplicateTotal, 0);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>

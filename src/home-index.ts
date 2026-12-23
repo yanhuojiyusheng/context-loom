@@ -10,6 +10,10 @@ import { isTransientStorageError } from './storage-errors.ts';
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 export type HomeSessionQuickFilter = '' | 'duplicates';
+export type HomeSessionDeleteFilter = '' | 'duplicates_older';
+export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
+  return value === '' || value === 'duplicates_older';
+}
 export const noWorkspaceFilter = '__none__';
 
 export interface HomeDuplicateGroup {
@@ -473,12 +477,12 @@ export class HomeIndex {
     kind: HomeSessionDeleteKind = 'all',
     model = '',
     provider = '',
+    deleteFilter: HomeSessionDeleteFilter = '',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const workspace = cwd.trim();
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
-    const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
     const filter =
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -488,6 +492,56 @@ export class HomeIndex {
       : workspace === noWorkspaceFilter
         ? ' AND cwd IS NULL'
         : ' AND cwd = ?';
+    const cwdParams = workspace && workspace !== noWorkspaceFilter ? [workspace] : [];
+    const matchesKind = (parsed: HomeSessionRow): boolean => {
+      if (kind === 'all') return true;
+      if (view === 'trash') {
+        return kind === 'pi' ? parsed.trashKind === 'pi' : parsed.trashKind !== 'pi';
+      }
+      return kind === 'pi'
+        ? parsed.source?.status === 'available'
+        : parsed.source?.status !== 'available';
+    };
+    if (deleteFilter === 'duplicates_older' && view === 'active') {
+      const groupMap = new Map<string, HomeSessionRow[]>();
+      const statement = this.db.prepare(
+        `SELECT summary FROM home_session_rows WHERE ${filter}${cwdClause}`,
+      );
+      for (const row of statement.iterate(...cwdParams)) {
+        const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
+        if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (
+          (modelFilter || providerFilter) &&
+          !matchesModelFilter(parsed, modelFilter, providerFilter)
+        )
+          continue;
+        const dup = duplicateTitleKey(parsed);
+        if (!dup) continue;
+        let list = groupMap.get(dup.key);
+        if (!list) {
+          list = [];
+          groupMap.set(dup.key, list);
+        }
+        list.push(parsed);
+      }
+      const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
+      for (const rows of groupMap.values()) {
+        if (rows.length < 2) continue;
+        rows.sort(
+          (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
+        );
+        for (const older of rows.slice(1)) {
+          if (!matchesKind(older)) continue;
+          targets.push({
+            key: older.key,
+            sessionId: older.sessionId,
+            sourceId: older.sourceId,
+          });
+        }
+      }
+      return targets;
+    }
+    const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
     const kindClause =
       kind === 'all'
         ? ''
@@ -498,7 +552,6 @@ export class HomeIndex {
           : kind === 'pi'
             ? " AND json_extract(summary, '$.source.status') = 'available'"
             : " AND COALESCE(json_extract(summary, '$.source.status'), '') <> 'available'";
-    const cwdParams = workspace && workspace !== noWorkspaceFilter ? [workspace] : [];
     const statement = this.db.prepare(
       `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
@@ -695,6 +748,12 @@ export class HomeIndex {
           0,
         );
         const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
+        const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
+        const olderDuplicatePiTotal = allGroups.reduce(
+          (sum, g) => sum + g.rows.slice(1).filter((r) => r.source?.status === 'available').length,
+          0,
+        );
+        const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicatePiTotal);
         const pagedGroups = allGroups.slice(page * limit, (page + 1) * limit);
         const workspaces: HomeWorkspaceSummary[] = [...workspaceBuckets.entries()]
           .map(([bucketCwd, bucket]) => ({
@@ -719,6 +778,9 @@ export class HomeIndex {
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
+          olderDuplicateTotal,
+          olderDuplicatePiTotal,
+          olderDuplicateLoomTotal,
           unresolvedTitleSessions,
           groups: pagedGroups,
           workspaces,

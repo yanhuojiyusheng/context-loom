@@ -1,7 +1,12 @@
 import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
-import type { HomeSessionQuickFilter, HomeSessionView } from './home-index.ts';
+import {
+  type HomeSessionDeleteFilter,
+  type HomeSessionQuickFilter,
+  type HomeSessionView,
+  isHomeSessionDeleteFilter,
+} from './home-index.ts';
 import type { PiSync } from './pi-sync.ts';
 import {
   type ArchivedPiFileMeta,
@@ -304,6 +309,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           return true;
         }
         const kind = rawKind ?? 'all';
+        const rawFilter = body.filter === undefined ? '' : body.filter;
+        if (!isHomeSessionDeleteFilter(rawFilter)) {
+          json(res, 400, { error: 'Invalid filter' });
+          return true;
+        }
+        const deleteFilter: HomeSessionDeleteFilter = rawFilter;
         deleteInput = {
           allMatching: true,
           query,
@@ -311,6 +322,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           ...(kind !== 'all' ? { kind } : {}),
           ...(model ? { model } : {}),
           ...(provider ? { provider } : {}),
+          ...(deleteFilter ? { filter: deleteFilter } : {}),
         };
         touchesPi = kind !== 'loom';
       } else {

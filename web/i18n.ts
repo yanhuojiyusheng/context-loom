@@ -152,6 +152,11 @@ export function applyStaticI18n(): void {
   setAttr('session-quick-filters', 'aria-label', '快捷清理筛选', 'Quick cleanup filters');
   setSelectorText('#session-quick-filters .quick-filters-label', '快捷筛选', 'Quick Filters');
   setText('quick-filter-duplicates', '重复标题', 'Duplicate Titles');
+  setText(
+    'select-older-duplicates',
+    '全选旧重复（保留最新）',
+    'Select older duplicates (keep latest)',
+  );
   setText('delete-sessions', '删除所选', 'Delete Selected');
   setAttr(
     'select-all-sessions',

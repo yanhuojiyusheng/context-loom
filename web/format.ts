@@ -149,8 +149,14 @@ export function formatTrashBadge(data: HomeSessionRow): string {
   return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }
 
-export function allFilterKey(query: string, workspace: string, model = '', provider = ''): string {
-  return JSON.stringify([query, workspace, model, provider]);
+export function allFilterKey(
+  query: string,
+  workspace: string,
+  model = '',
+  provider = '',
+  quickFilter = '',
+): string {
+  return JSON.stringify([query, workspace, model, provider, quickFilter]);
 }
 
 export function textOf(value: unknown): string {

@@ -9762,3 +9762,116 @@ test('quick filter duplicates aggregates repeated titles, expands children, and 
   assert.equal(app.el('session-quick-filters').hidden, true);
   assert.equal(dupBtn.attributes['aria-pressed'], 'false');
 });
+
+test('global select-older-duplicates button selects older duplicates across multi-page groups and posts filter=duplicates_older', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const dupPath = `${activePath}&filter=duplicates`;
+  const rowNew = {
+    key: 'session:g1-new',
+    sessionId: 'g1-new',
+    sourceId: 'src-g1-new',
+    source: { id: 'src-g1-new', sessionId: 'g1-new', status: 'available', replies: 2 },
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 400,
+    tokenCount: 2,
+    cost: { amount: 0.01, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-04T10:00:00.000Z',
+    sessionName: 'Fix build',
+    firstUser: 'Fix build',
+  };
+  const rowOld = {
+    ...rowNew,
+    key: 'session:g1-old',
+    sessionId: 'g1-old',
+    sourceId: 'src-g1-old',
+    source: { id: 'src-g1-old', sessionId: 'g1-old', status: 'available', replies: 1 },
+    updated: '2026-04-01T10:00:00.000Z',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 5,
+      trashTotal: 0,
+      selectableTotal: 5,
+      selectablePiTotal: 5,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowNew, rowOld],
+    }),
+    [dupPath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 5,
+      selectablePiTotal: 5,
+      selectableLoomTotal: 0,
+      duplicateGroupTotal: 2,
+      duplicateSessionTotal: 5,
+      olderDuplicateTotal: 3,
+      olderDuplicatePiTotal: 3,
+      olderDuplicateLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      // Only 1 group shown on page 0 to simulate multi-page duplicates
+      groups: [
+        {
+          groupKey: 'fix build',
+          title: 'Fix build',
+          count: 2,
+          totalRequests: 4,
+          totalTokens: 800,
+          totalCost: 0.02,
+          costCovered: 4,
+          latestUpdated: '2026-04-04T10:00:00.000Z',
+          rows: [rowNew, rowOld],
+        },
+      ],
+      rows: [rowNew, rowOld],
+    }),
+    '/api/home/sessions/delete': () => ({
+      ok: true,
+      deleted: [],
+      purged: [{ sessionId: 'g1-old', sourceId: 'src-g1-old', path: '/tmp/g1-old.jsonl' }],
+      blocked: [],
+      activeBlocked: [],
+      archivedPiCount: 0,
+      piFileErrors: [],
+    }),
+  });
+
+  app.el('quick-filter-duplicates').listeners.click?.();
+  await tick();
+  await tick();
+
+  const globalKeepBtn = app.el('select-older-duplicates');
+  assert.equal(globalKeepBtn.hidden, false);
+  assert.match(globalKeepBtn.textContent, /全选旧重复，每组保留最新 \(3\)/);
+
+  globalKeepBtn.listeners.click?.();
+  assert.equal(globalKeepBtn.attributes['aria-pressed'], 'true');
+  assert.match(app.el('delete-sessions').textContent, /删除全部旧重复 \(3\)/);
+
+  app.el('delete-sessions').listeners.click?.();
+  await tick();
+  // Step 1 -> Next, Step 2 -> Confirm
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert.ok(deleteCall);
+  const sent = JSON.parse(deleteCall.body ?? '{}');
+  assert.equal(sent.allMatching, true);
+  assert.equal(sent.filter, 'duplicates_older');
+});
