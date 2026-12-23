@@ -33,6 +33,19 @@ export function titlePreview(value: unknown): string | null {
 export function isTitleContinuation(text: string): boolean {
   return /^(?:继续|继续执行|继续吧|continue|go on)[。.!！]*$/iu.test(text);
 }
+const subagentNameRe = /^subagent-([a-z][a-z0-9_-]*?)-[0-9a-f]{8}-[0-9a-f-]{27,}(?:-\d+)?$/iu;
+
+export function isAutomatedSession(row: {
+  sessionName?: string | null;
+  question?: { goalId: string; objective: string | null } | null;
+  source?: Record<string, unknown>;
+}): boolean {
+  if (row.question) return true;
+  const sourceName = typeof row.source?.sessionName === 'string' ? row.source.sessionName : null;
+  const named = row.sessionName || sourceName || null;
+  return Boolean(named && subagentNameRe.test(named));
+}
+
 export function homeRowTitle(row: {
   sessionId: string;
   sessionName?: string | null;
@@ -42,9 +55,7 @@ export function homeRowTitle(row: {
 }): string {
   const sourceName = typeof row.source?.sessionName === 'string' ? row.source.sessionName : null;
   const named = row.sessionName || sourceName || null;
-  const agent = named?.match(
-    /^subagent-([a-z][a-z0-9_-]*?)-[0-9a-f]{8}-[0-9a-f-]{27,}(?:-\d+)?$/iu,
-  )?.[1];
+  const agent = named?.match(subagentNameRe)?.[1];
   const candidates = [titlePreview(row.firstUser), titlePreview(row.source?.firstUser)].filter(
     (value): value is string => Boolean(value),
   );

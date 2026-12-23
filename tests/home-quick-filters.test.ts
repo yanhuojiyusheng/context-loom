@@ -245,3 +245,85 @@ test('GET /api/home/sessions?filter=empty_failed matches zero-reply and interrup
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/home/sessions?filter=subagent matches subagent and goal-audit sessions and supports allMatching delete', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-qf-subagent-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const repoDir = join(root, 'repo');
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  await writeFile(
+    join(repoDir, 'normal.jsonl'),
+    piSessionJsonl(
+      'normal-1',
+      process.cwd(),
+      'Normal interactive chat',
+      '2026-04-03T10:00:00.000Z',
+    ),
+  );
+  await writeFile(
+    join(repoDir, 'subagent.jsonl'),
+    piSessionJsonl('sub-1', process.cwd(), 'Task: inspect logs', '2026-04-02T10:00:00.000Z', {
+      sessionName: 'subagent-research-12345678-1234-1234-1234-1234567890ab',
+    }),
+  );
+
+  // Seed a goal-audit automated session in Loom storage
+  const seed = new Storage(join(dataDir, 'loom.sqlite'));
+  seed.create({
+    id: 'req-goal-1',
+    sessionId: 'goal-audit-1',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    request: {
+      protocol: 'openai',
+      endpoint: '/v1/chat/completions',
+      method: 'POST',
+      url: 'https://example.test/v1/chat/completions',
+      headers: {},
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Audit check' }] },
+    },
+    summary: { model: 'gpt-5', firstUser: 'Audit check' },
+    question: { goalId: 'goal-42', objective: 'Nightly audit' },
+  });
+  seed.complete('req-goal-1', { status: 'complete', response: { ok: true } });
+  seed.close();
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    await syncAndWait(base, 3);
+
+    const res = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=subagent`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { total: number; rows: Array<{ sessionId: string }> };
+    assert.equal(body.total, 2);
+    assert.deepEqual(body.rows.map((r) => r.sessionId).sort(), ['goal-audit-1', 'sub-1']);
+
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'subagent' }),
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 1);
+    assert.equal(afterBody.rows[0]?.sessionId, 'normal-1');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

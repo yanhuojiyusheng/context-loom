@@ -5,18 +5,37 @@ import { costCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
-import { duplicateTitleKey, homeRowTitle, matchesSessionTitle } from './session-title.ts';
+import {
+  duplicateTitleKey,
+  homeRowTitle,
+  isAutomatedSession,
+  matchesSessionTitle,
+} from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
-export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace' | 'empty_failed';
-export type HomeSessionDeleteFilter = '' | 'duplicates_older' | 'dead_workspace' | 'empty_failed';
+export type HomeSessionQuickFilter =
+  | ''
+  | 'duplicates'
+  | 'dead_workspace'
+  | 'empty_failed'
+  | 'subagent';
+export type HomeSessionDeleteFilter =
+  | ''
+  | 'duplicates_older'
+  | 'dead_workspace'
+  | 'empty_failed'
+  | 'subagent';
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
   return (
-    value === '' || value === 'duplicates' || value === 'dead_workspace' || value === 'empty_failed'
+    value === '' ||
+    value === 'duplicates' ||
+    value === 'dead_workspace' ||
+    value === 'empty_failed' ||
+    value === 'subagent'
   );
 }
 export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
@@ -24,7 +43,8 @@ export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionD
     value === '' ||
     value === 'duplicates_older' ||
     value === 'dead_workspace' ||
-    value === 'empty_failed'
+    value === 'empty_failed' ||
+    value === 'subagent'
   );
 }
 export const noWorkspaceFilter = '__none__';
@@ -123,6 +143,9 @@ function createRowQuickFilterMatcher(
       const isEmpty = row.requests === 0 && replies === 0;
       const hasInterrupted = row.interrupted > 0;
       return { matched: isEmpty || hasInterrupted };
+    }
+    if (filter === 'subagent') {
+      return { matched: isAutomatedSession(row) };
     }
     return { matched: false };
   };

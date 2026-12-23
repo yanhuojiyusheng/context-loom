@@ -154,6 +154,7 @@ export function applyStaticI18n(): void {
   setText('quick-filter-duplicates', '重复标题', 'Duplicate Titles');
   setText('quick-filter-dead-workspace', '失效/临时目录', 'Missing / Temp Dir');
   setText('quick-filter-empty-failed', '空/中断会话', 'Empty / Interrupted');
+  setText('quick-filter-subagent', '子代理/自动任务', 'Subagent / Auto');
   setText(
     'select-older-duplicates',
     '全选旧重复（保留最新）',

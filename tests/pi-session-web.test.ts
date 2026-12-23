@@ -10022,3 +10022,67 @@ test('quick filter empty_failed shows no-replies badge and requests filter=empty
   assert.match(btn.textContent, /空\/中断会话 \(1\)/);
   assert.match(app.el('sessions').text(), /无回复/);
 });
+
+test('quick filter subagent toggles active state and requests filter=subagent', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const subPath = `${activePath}&filter=subagent`;
+  const rowSub = {
+    key: 'session:sub-1',
+    sessionId: 'sub-1',
+    sourceId: 'src-sub-1',
+    source: {
+      id: 'src-sub-1',
+      sessionId: 'sub-1',
+      status: 'available',
+      replies: 1,
+      sessionName: 'subagent-research-12345678-1234-1234-1234-1234567890ab',
+    },
+    conflict: false,
+    requests: 1,
+    interrupted: 0,
+    tokens: 300,
+    tokenCount: 1,
+    cost: { amount: 0.003, covered: 1, count: 1 },
+    model: 'gpt-5',
+    updated: '2026-04-02T10:00:00.000Z',
+    sessionName: 'subagent-research-12345678-1234-1234-1234-1234567890ab',
+    firstUser: 'Task: inspect logs',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowSub],
+    }),
+    [subPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowSub],
+    }),
+  });
+
+  const btn = app.el('quick-filter-subagent');
+  btn.listeners.click?.();
+  await tick();
+  await tick();
+
+  assert.equal(btn.attributes['aria-pressed'], 'true');
+  assert.match(btn.textContent, /子代理\/自动任务 \(1\)/);
+  assert.match(app.el('sessions').text(), /子 agent/);
+});

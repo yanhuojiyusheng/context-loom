@@ -201,6 +201,15 @@ const quickFilterSpecs: ReadonlyArray<{
     emptyZh: '当前没有空会话或报错中断的会话',
     emptyEn: 'No empty or interrupted sessions found',
   },
+  {
+    key: 'subagent',
+    id: 'quick-filter-subagent',
+    label: () => t('子代理/自动任务', 'Subagent / Auto'),
+    scopeZh: '「子代理/自动任务」中的',
+    scopeEn: 'in "Subagent / Auto"',
+    emptyZh: '当前没有子代理或自动任务会话',
+    emptyEn: 'No subagent or automated sessions found',
+  },
 ];
 
 function quickFilterSpec(key: HomeSessionQuickFilter) {
