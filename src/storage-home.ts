@@ -397,6 +397,17 @@ export function deleteHomeSessions(
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
         clearCostTotals(sessionId, sourceId);
         ctx.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+        if (!isConflictRow) {
+          ctx.db
+            .prepare(
+              `INSERT INTO pi_cleaned_sessions(session_id, cleaned_at) VALUES(?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET cleaned_at = CASE
+                  WHEN excluded.cleaned_at > pi_cleaned_sessions.cleaned_at THEN excluded.cleaned_at
+                  ELSE pi_cleaned_sessions.cleaned_at
+                END`,
+            )
+            .run(sessionId, deletedAt);
+        }
         upsertTrash.run(
           key,
           'pi',
@@ -619,6 +630,7 @@ export function restoreTrashedSession(
     ctx.clearOverviewSnapshot(false);
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
     ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
+    ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id=?').run(sessionId);
     if (trashed.kind === 'pi' && trashed.source_id !== null) {
       const sourceId = String(trashed.source_id);
       const sameIdentity = !currentIdentity || currentIdentity === String(trashed.identity);
@@ -736,6 +748,17 @@ function purgeTrashEntriesInTransaction(
         ctx.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
         ctx.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+      }
+      if (missingSources.length > 0) {
+        ctx.db
+          .prepare(
+            `INSERT INTO pi_cleaned_sessions(session_id, cleaned_at) VALUES(?, ?)
+              ON CONFLICT(session_id) DO UPDATE SET cleaned_at = CASE
+                WHEN excluded.cleaned_at > pi_cleaned_sessions.cleaned_at THEN excluded.cleaned_at
+                ELSE pi_cleaned_sessions.cleaned_at
+              END`,
+          )
+          .run(sessionId, nowIso);
       }
       ctx.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
       ctx.db

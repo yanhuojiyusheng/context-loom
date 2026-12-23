@@ -131,6 +131,10 @@ export function createStorageSchema(db: DatabaseSync): void {
     WHERE type = 'message' AND role = 'assistant';
   CREATE TABLE IF NOT EXISTS pi_hidden (session_id TEXT PRIMARY KEY, source_id TEXT, generation INTEGER,
     baseline_offset INTEGER, baseline_identity TEXT, baseline_hash TEXT);
+  CREATE TABLE IF NOT EXISTS pi_cleaned_sessions (
+    session_id TEXT PRIMARY KEY,
+    cleaned_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS pi_sync_state (id INTEGER PRIMARY KEY CHECK(id = 1), phase TEXT NOT NULL,
     completed INTEGER NOT NULL, failed INTEGER NOT NULL, error TEXT,
     failures TEXT NOT NULL DEFAULT '[]');

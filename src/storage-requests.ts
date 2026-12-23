@@ -83,25 +83,69 @@ function requestDeleted(ctx: StorageRequestContext, id: string): boolean {
   return Boolean(ctx.db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
 }
 
+function hasTable(db: StorageRequestContext['db'], name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+}
+
+function classifyCleanedSessionWrite(
+  ctx: StorageRequestContext,
+  sessionId: string,
+  createdAt: string,
+): 'none' | 'suppress' | 'revive' {
+  const fenced = ctx.db
+    .prepare(
+      `SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'
+        AND NOT EXISTS (
+          SELECT 1 FROM pi_sources WHERE session_id = ? AND status <> 'cleaned'
+        )`,
+    )
+    .get(sessionId, sessionId);
+  if (!fenced) return 'none';
+  const cleanedRow = hasTable(ctx.db, 'pi_cleaned_sessions')
+    ? (ctx.db
+        .prepare('SELECT cleaned_at FROM pi_cleaned_sessions WHERE session_id = ?')
+        .get(sessionId) as { cleaned_at?: unknown } | undefined)
+    : undefined;
+  const cleanedAt = typeof cleanedRow?.cleaned_at === 'string' ? cleanedRow.cleaned_at : null;
+  if (cleanedAt) {
+    const cleanedMs = Date.parse(cleanedAt);
+    const createdMs = Date.parse(createdAt);
+    if (Number.isFinite(cleanedMs) && Number.isFinite(createdMs) && createdMs <= cleanedMs) {
+      return 'suppress';
+    }
+  }
+  return 'revive';
+}
+
+function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): void {
+  ctx.db
+    .prepare("DELETE FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
+    .run(sessionId);
+  if (hasTable(ctx.db, 'pi_cleaned_sessions')) {
+    ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(sessionId);
+  }
+  if (hasTable(ctx.db, 'session_trash')) {
+    ctx.db.prepare('DELETE FROM session_trash WHERE session_id = ?').run(sessionId);
+    ctx.db.prepare('DELETE FROM deleted_session_costs WHERE session_id = ?').run(sessionId);
+  }
+  ctx.clearOverviewSnapshot(false);
+}
+
 export function createRecord(
   ctx: StorageRequestContext,
   input: CreateRecord,
   budgetMs?: number,
 ): void {
+  let wrote = false;
   ctx.transaction(() => {
     if (requestDeleted(ctx, input.id)) return;
-    if (
-      input.sessionId &&
-      ctx.db
-        .prepare(
-          `SELECT 1 FROM pi_sources WHERE session_id = ? AND status = 'cleaned'
-            AND NOT EXISTS (
-              SELECT 1 FROM pi_sources WHERE session_id = ? AND status <> 'cleaned'
-            )`,
-        )
-        .get(input.sessionId, input.sessionId)
-    )
-      throw new Error('Pi session was cleaned');
+    if (input.sessionId) {
+      const fence = classifyCleanedSessionWrite(ctx, input.sessionId, input.createdAt);
+      if (fence === 'suppress') throw new Error('Pi session was cleaned');
+      if (fence === 'revive') {
+        reviveCleanedPiSession(ctx, input.sessionId);
+      }
+    }
     // A separate prefix prevents a session identifier from colliding with an anonymous request.
     const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
     const request = ctx.snapshot(input.request, scope);
@@ -123,8 +167,9 @@ export function createRecord(
         forwarded,
         input.question ? JSON.stringify(input.question) : null,
       );
+    wrote = true;
   }, budgetMs);
-  ctx.bumpOverviewRevision();
+  if (wrote) ctx.bumpOverviewRevision();
 }
 
 /**
@@ -146,6 +191,13 @@ export function replayPiRequestOutcome(
   const run = (): PiReplayOutcome => {
     // A deletion is a durable decision, not a failed write. ACK lets the journal drop it.
     if (requestDeleted(ctx, input.id)) return { kind: 'suppressed' };
+    if (typeof input.createdAt === 'string') {
+      const fence = classifyCleanedSessionWrite(ctx, input.sessionId, input.createdAt);
+      if (fence === 'suppress') return { kind: 'suppressed' };
+      if (fence === 'revive' && canWrite) {
+        reviveCleanedPiSession(ctx, input.sessionId);
+      }
+    }
     const row = ctx.db
       .prepare('SELECT session_id,status,summary,response FROM records WHERE id=?')
       .get(input.id);

@@ -1391,6 +1391,15 @@ function stagePiCleanup(
   ctx.db.prepare('DELETE FROM pi_generations WHERE source_id = ?').run(sourceId);
   ctx.db.prepare('DELETE FROM pi_hidden WHERE session_id = ?').run(sessionId);
   ctx.db.prepare("UPDATE pi_sources SET status = 'cleaned' WHERE id = ?").run(sourceId);
+  ctx.db
+    .prepare(
+      `INSERT INTO pi_cleaned_sessions(session_id, cleaned_at) VALUES(?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET cleaned_at = CASE
+          WHEN excluded.cleaned_at > pi_cleaned_sessions.cleaned_at THEN excluded.cleaned_at
+          ELSE pi_cleaned_sessions.cleaned_at
+        END`,
+    )
+    .run(sessionId, new Date().toISOString());
   ctx.collectGarbage();
   return true;
 }
@@ -1463,12 +1472,18 @@ export function rebindCleanedPiSource(
   identity: string,
 ): boolean {
   return ctx.transaction(() => {
+    const row = ctx.db.prepare('SELECT session_id FROM pi_sources WHERE id = ?').get(sourceId) as
+      | { session_id?: unknown }
+      | undefined;
     const result = ctx.db
       .prepare(
         "UPDATE pi_sources SET status = 'available', active_generation = 0 WHERE id = ? AND identity = ? AND status = 'cleaned'",
       )
       .run(sourceId, identity);
     if (Number(result.changes) === 0) return false;
+    if (typeof row?.session_id === 'string') {
+      ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(row.session_id);
+    }
     ctx.db
       .prepare('INSERT INTO pi_generations (source_id, generation) VALUES (?, 0)')
       .run(sourceId);

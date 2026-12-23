@@ -105,6 +105,7 @@ const additiveSchema12Tables = [
   'loom_settings',
   'context_edits',
   'context_presets',
+  'pi_cleaned_sessions',
 ] as const;
 const additiveSchema12TableSet: ReadonlySet<string> = new Set(additiveSchema12Tables);
 

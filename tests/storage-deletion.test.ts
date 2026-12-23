@@ -202,7 +202,7 @@ test('cleaning one conflicting Pi source keeps accepting new records for the ses
   }
 });
 
-test('records are rejected once every Pi source of the session is cleaned', () => {
+test('cleaned Pi sessions suppress stale pre-cleanup writes and auto-revive on new requests', () => {
   const storage = new Storage(':memory:');
   try {
     storage.putPiSource({
@@ -214,8 +214,70 @@ test('records are rejected once every Pi source of the session is cleaned', () =
       status: 'available',
     });
     storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'session:session' }]);
-    assert.throws(() => storage.create(record()), /Pi session was cleaned/);
+    storage.purgeTrashedSessions([
+      { sessionId: 'session', sourceId: 's1', key: 'session:session' },
+    ]);
+
+    // 1) Pre-cleanup stale late create is rejected, while offline replay is silently suppressed (no retry loop)
+    const stale = record(); // createdAt: 2026-11-16T00:00:00Z (older than cleaned_at)
+    assert.throws(() => storage.create(stale), /Pi session was cleaned/);
+    assert.deepEqual(storage.replayPiRequestOutcome(record()), { kind: 'suppressed' });
+    assert.equal(storage.list().length, 0);
+
+    // 2) Brand-new request after cleanup auto-revives the session and lifts the cleaned fence
+    const resumed = {
+      ...record(),
+      createdAt: new Date(Date.now() + 5_000).toISOString(),
+    };
+    storage.create(resumed);
+    storage.complete(resumed.id, completion);
+    assert.equal(storage.list().length, 1);
+    assert.equal(storage.get(resumed.id)?.status, 'complete');
   } finally {
     storage.close();
+  }
+});
+
+test('legacy cleaned Pi sources without pi_cleaned_sessions metadata auto-revive cleanly on resume', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-legacy-cleaned-'));
+  const path = join(dir, 'loom.sqlite');
+  let storage = new Storage(path);
+  try {
+    storage.putPiSource({
+      id: 's-legacy',
+      sessionId: 'session',
+      path: '/legacy.jsonl',
+      root: '/',
+      identity: 's-legacy',
+      status: 'available',
+    });
+    storage.deleteHomeSessions([
+      { sessionId: 'session', sourceId: 's-legacy', key: 'session:session' },
+    ]);
+    storage.purgeTrashedSessions([
+      { sessionId: 'session', sourceId: 's-legacy', key: 'session:session' },
+    ]);
+    storage.close();
+
+    // Simulate a database cleaned before pi_cleaned_sessions existed
+    const raw = new DatabaseSync(path);
+    raw.exec('DELETE FROM pi_cleaned_sessions');
+    raw.close();
+
+    storage = new Storage(path);
+    const replay = {
+      ...record(),
+      assistant: {
+        role: 'assistant' as const,
+        content: [{ type: 'text', text: 'resumed ok' }],
+        stopReason: 'stop',
+      },
+    };
+    const outcome = storage.replayPiRequestOutcome(replay);
+    assert.equal(outcome.kind, 'saved');
+    assert.equal(storage.list().length, 1);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

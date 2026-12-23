@@ -24,6 +24,10 @@
 - Removed the unimplemented Pi local writeback gate toggle and internal development copy from the Settings UI and Edit Mode bar while preserving backend API compatibility.
 - Updated `Check` CI triggers to skip duplicate tag runs and pure documentation edits, enable branch concurrency cancellation, and run coverage on demand via `workflow_dispatch`.
 
+### Fixed
+
+- Fixed repeated `Pi session was cleaned` write errors and offline replay retry loops when resuming a Pi session that was previously deleted and purged from Loom while its `.jsonl` file remained on disk: pre-cleanup late writes/replays are now silently suppressed (`suppressed`), while post-cleanup new requests automatically lift the cleaned tombstone and resume tracking.
+
 ## [0.1.2] - 2026-12-23
 
 ### New Features
