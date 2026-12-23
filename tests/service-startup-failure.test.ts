@@ -114,7 +114,7 @@ createServer().listen(Number(process.env.LOOM_PORT), '127.0.0.1', () => {
     const log = JSON.parse((await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim());
     assert.equal(log.stage, 'child_exited');
     assert.equal(log.listenProbe, 'timeout');
-    assert.match(shortLine(log), /TCP 探测超时/);
+    assert.match(shortLine(log), /TCP probe timed out/);
     assert(log.childPid > 0);
     assert.equal(log.outputOffset, 0);
   } finally {
@@ -158,7 +158,7 @@ test('a child that never becomes ready is reported as a timeout with its launch 
     assert(log.childPid > 0);
     assert.equal(log.exitCode, undefined);
     assert.equal(log.output, 'service.log');
-    assert.equal(shortLine(log, 1).includes('Loom 未启动'), true);
+    assert.equal(shortLine(log, 1).includes('Loom did not start'), true);
   } finally {
     if (server.listening) {
       server.closeAllConnections();

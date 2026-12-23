@@ -160,65 +160,66 @@ function startupMessage(event: Record<string, unknown>, reason: string | undefin
           : stage === 'configuration'
             ? 'configuration'
             : undefined);
-  const port = typeof event.port === 'number' ? `${event.port} ` : '';
+  const port = typeof event.port === 'number' ? `Port ${event.port}` : 'Port';
   switch (resolved) {
     case 'invalid_address':
-      return '监听地址无效，Loom 未启动';
+      return 'Invalid listen address; Loom did not start';
     case 'invalid_port':
-      return '端口配置无效，Loom 未启动';
+      return 'Invalid port configuration; Loom did not start';
     case 'port_occupied':
-      return `${port}端口被其他服务占用，Loom 未启动`;
+      return `${port} is occupied by another service; Loom did not start`;
     case 'directory_locked':
-      return '数据目录仍被占用，Loom 未启动';
+      return 'Data directory is still locked; Loom did not start';
     case 'directory_mismatch':
-      return '其他服务正在使用该数据目录，Loom 未启动';
+      return 'Another service is using this data directory; Loom did not start';
     case 'probe_failed':
-      return '服务报告启动失败，Loom 未启动';
+      return 'Service reported startup failure; Loom did not start';
     case 'child_exited':
-      return '服务进程提前退出，Loom 未启动';
+      return 'Service process exited early; Loom did not start';
     case 'ready_timeout':
-      return '等待服务就绪超时，Loom 未启动';
+      return 'Timed out waiting for service readiness; Loom did not start';
     case 'launch_failed':
-      return '无法拉起本地服务';
+      return 'Unable to launch local service';
     case 'configuration':
-      return '启动配置无效，Loom 未启动';
+      return 'Invalid startup configuration; Loom did not start';
     default:
-      return 'Loom 启动失败';
+      return 'Loom failed to start';
   }
 }
 
 function writeMessage(event: Record<string, unknown>, reason: string | undefined): string {
-  if (reason === 'full') return '写入队列已满，记录未入库';
-  if (reason === 'queue_max_items') return '写入队列达到条数上限，记录未入库';
-  if (reason === 'queue_max_bytes') return '写入队列达到字节上限，记录未入库';
-  if (reason === 'queue_closed') return '写入队列已关闭，记录未入库';
-  if (reason === 'write_timeout') return '写入超时，记录可能缺失';
+  if (reason === 'full') return 'Write queue is full; record not stored';
+  if (reason === 'queue_max_items') return 'Write queue reached item limit; record not stored';
+  if (reason === 'queue_max_bytes') return 'Write queue reached byte limit; record not stored';
+  if (reason === 'queue_closed') return 'Write queue is closed; record not stored';
+  if (reason === 'write_timeout') return 'Write timed out; record may be missing';
   const stage = text(event.stage);
-  if (stage === 'request') return '请求记录未入库';
-  if (stage === 'response') return '回复未落盘';
-  if (stage === 'pi_payload') return '原始请求副本保存失败';
-  if (stage === 'replay') return '补录记录保存失败';
-  return '记录写入失败';
+  if (stage === 'request') return 'Request record not stored';
+  if (stage === 'response') return 'Failed to write response to disk';
+  if (stage === 'pi_payload') return 'Failed to save original request copy';
+  if (stage === 'replay') return 'Failed to save replay record';
+  return 'Failed to write record';
 }
 
 function replayPassMessage(reason: string | undefined): string {
-  if (reason === 'journal_read_failed') return '补录存档读取失败';
-  if (reason === 'journal_cleanup_failed') return '补录已确认，临时文件清理失败';
-  if (reason === 'replay_pass_error') return '补录扫描失败';
-  return '补录临时存档处理失败';
+  if (reason === 'journal_read_failed') return 'Failed to read replay spool';
+  if (reason === 'journal_cleanup_failed')
+    return 'Replay confirmed; failed to clean up temporary file';
+  if (reason === 'replay_pass_error') return 'Replay scan failed';
+  return 'Failed to process temporary replay spool';
 }
 
 function replaySavedMessage(event: Record<string, unknown>): string {
   const status = text(event.status) ?? text(event.reason);
-  if (status === 'error') return '已补录错误记录';
-  if (status === 'interrupted') return '已补录中断记录';
-  return '已补录请求及完整回复';
+  if (status === 'error') return 'Replayed error record';
+  if (status === 'interrupted') return 'Replayed interrupted record';
+  return 'Replayed request and complete response';
 }
 
 function bypassMessage(reason: string | undefined): string {
   return reason === 'connection_refused'
-    ? '本地连接被拒绝，此次已尝试直连上游'
-    : '本地服务未就绪，此次已尝试直连上游';
+    ? 'Local connection refused; attempted direct upstream connection'
+    : 'Local service not ready; attempted direct upstream connection';
 }
 
 function describe(
@@ -230,25 +231,33 @@ function describe(
   const source = diagnosticSource(event, order);
   const level = levelOf(event, name);
   if (name === 'startup_failed') return { source, level, message: startupMessage(event, reason) };
-  if (name === 'startup_ready') return { source, level, message: '本地服务已就绪' };
+  if (name === 'startup_ready') return { source, level, message: 'Local service ready' };
   if (name === 'write_failed') return { source, level, message: writeMessage(event, reason) };
   if (name === 'queue_drain_failed')
-    return { source, level, message: '停机时写入队列未排空，记录可能缺失' };
+    return {
+      source,
+      level,
+      message: 'Write queue not drained on shutdown; records may be missing',
+    };
   if (name === 'replay_pass_failed') return { source, level, message: replayPassMessage(reason) };
   if (name === 'replay_saved') return { source, level, message: replaySavedMessage(event) };
   if (name === 'request_bypassed') return { source, level, message: bypassMessage(reason) };
   if (name === 'log_dropped') {
     const count = typeof event.count === 'number' ? event.count : 0;
-    return { source, level, message: `诊断日志丢弃 ${count} 条记录` };
+    return {
+      source,
+      level,
+      message: `Dropped ${count} diagnostic log ${count === 1 ? 'record' : 'records'}`,
+    };
   }
-  return { source, level, message: '原因未知' };
+  return { source, level, message: 'Unknown reason' };
 }
 
 const labels: Record<DiagnosticSource, string> = {
-  startup: '启动',
-  recording: '保存',
-  transport: '直连',
-  replay: '补录',
+  startup: 'startup',
+  recording: 'recording',
+  transport: 'direct',
+  replay: 'replay',
 };
 
 const localDateTime = new Intl.DateTimeFormat('sv-SE', {
@@ -261,17 +270,19 @@ export function shortLine(event: Record<string, unknown>, order = 0): string {
   const { source, level, message } = describe(event, order);
   const rawTime = text(event.time);
   const parsed = rawTime ? Date.parse(rawTime) : Number.NaN;
-  const time = Number.isFinite(parsed) ? localDateTime.format(parsed) : '时间未知';
+  const time = Number.isFinite(parsed) ? localDateTime.format(parsed) : 'unknown time';
   const record = idOf(event, 'recordId');
   const pi = idOf(event, 'piRequestId');
   const ids = `${record ? `  record=${record}` : ''}${pi ? `  pi=${pi}` : ''}`;
   // The fallback file mixes data directories, so an event without a directory key cannot be
   // attributed to the instance in front of you. Say so instead of implying it belongs there.
   const dirless = order === 2 && !text(event.directoryKey);
-  const note = dirless ? '  备用日志，数据目录未知' : '';
+  const note = dirless ? '  fallback log, data directory unknown' : '';
   const stage = diagnosticStage(event.stage);
   const probe =
-    event.event === 'startup_failed' && event.listenProbe === 'timeout' ? '  TCP 探测超时' : '';
+    event.event === 'startup_failed' && event.listenProbe === 'timeout'
+      ? '  TCP probe timed out'
+      : '';
   return `${time} ${level.toUpperCase().padEnd(5)} ${labels[source]}  ${message}${stage ? ` [${stage}]` : ''}${probe}${ids}${note}`;
 }
 
@@ -309,7 +320,7 @@ function stdoutSink(): DiagnosticSink {
 }
 
 function noteGap(message: string): void {
-  console.error(`[loom] 日志读取缺口：${message}`);
+  console.error(`[loom] diagnostic log read gap: ${message}`);
 }
 
 function toEvent(line: Buffer, order: number, offset: number): DiagnosticEvent | undefined {
@@ -319,11 +330,11 @@ function toEvent(line: Buffer, order: number, offset: number): DiagnosticEvent |
   try {
     parsed = JSON.parse(body);
   } catch {
-    noteGap(`无法解析第 ${offset} 字节的记录，已跳过`);
+    noteGap(`Cannot parse record at byte ${offset}; skipped`);
     return undefined;
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    noteGap(`第 ${offset} 字节的记录不是对象，已跳过`);
+    noteGap(`Record at byte ${offset} is not an object; skipped`);
     return undefined;
   }
   const raw = parsed as Record<string, unknown>;
@@ -378,7 +389,7 @@ function consume(
         cursor.discarding = true;
         if (!reported.corrupt) {
           reported.corrupt = true;
-          noteGap(`跳过超过 ${maxLineBytes} 字节的过长记录`);
+          noteGap(`Skipping oversized record (> ${maxLineBytes} bytes)`);
         }
       }
       return;
@@ -395,7 +406,7 @@ function consume(
     if (lineLength > maxLineBytes) {
       if (!reported.corrupt) {
         reported.corrupt = true;
-        noteGap(`跳过超过 ${maxLineBytes} 字节的过长记录`);
+        noteGap(`Skipping oversized record (> ${maxLineBytes} bytes)`);
       }
       continue;
     }
@@ -459,7 +470,7 @@ async function advance(stream: Stream, initial: boolean): Promise<DiagnosticEven
       const start = initial ? await alignStart(item.handle, item.size) : 0;
       if (initial && start > 0 && !stream.gap) {
         stream.gap = true;
-        noteGap(`${stream.path} 只读取末尾 ${snapshotBytes / (1024 * 1024)} MiB`);
+        noteGap(`${stream.path}: reading only the last ${snapshotBytes / (1024 * 1024)} MiB`);
       }
       cursor = {
         handle: item.handle,
@@ -540,7 +551,7 @@ export function createDiagnosticSummary(
         open.count++;
         return undefined;
       }
-      const unit = source === 'recording' ? '条' : '次';
+      const unit = source === 'recording' ? 'record' : 'time';
       if (active.size >= summaryKeys) return line;
       active.set(key, { line, unit, count: 1, deadline: now() + windowMs });
       return line;
@@ -551,8 +562,12 @@ export function createDiagnosticSummary(
         if (open.deadline > now()) continue;
         active.delete(key);
         // The first occurrence already printed its own line, so report only the rest.
-        if (open.count > 1)
-          lines.push(`${open.line}（${windowMs / 1000} 秒内另有 ${open.count - 1} ${open.unit}）`);
+        if (open.count > 1) {
+          const remaining = open.count - 1;
+          lines.push(
+            `${open.line} (${remaining} more ${open.unit}${remaining === 1 ? '' : 's'} within ${windowMs / 1000}s)`,
+          );
+        }
       }
       return lines;
     },

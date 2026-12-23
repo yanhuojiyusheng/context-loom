@@ -1036,10 +1036,16 @@ test('logs shows the newest 20 diagnostics across files without a service', asyn
     assert.equal(lines.length, 20);
     // 27 candidates, newest 20 kept: both 06.x startup records survive, recording 00-06 does not.
     // The fallback file mixes data directories: without a directory key the line says so.
-    assert.match(lines[0] ?? '', /启动 {2}本地服务已就绪 {2}备用日志，数据目录未知$/u);
-    assert.match(lines[1] ?? '', /启动 {2}18900 端口被其他服务占用，Loom 未启动 \[probe\]$/u);
+    assert.match(
+      lines[0] ?? '',
+      /startup {2}Local service ready {2}fallback log, data directory unknown$/u,
+    );
+    assert.match(
+      lines[1] ?? '',
+      /startup {2}Port 18900 is occupied by another service; Loom did not start \[probe\]$/u,
+    );
     assert.doesNotMatch(run.output, /:43:0[0-6] WARN/u);
-    assert.equal(run.output.match(/写入队列达到条数上限/gu)?.length, 18);
+    assert.equal(run.output.match(/Write queue reached item limit/gu)?.length, 18);
     assert.match(run.stderr, /Following Loom diagnostics/u);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1071,13 +1077,13 @@ test('logs --dir reads the selected directory and only its attributed fallback e
         event(21, 19905, directoryKey(selected)),
     );
     const run = await watchLogs(dir, configured, ['--dir', '~/selected data'], (output) =>
-      output.includes('19905 端口'),
+      output.includes('Port 19905'),
     );
     await run.done();
     const lines = run.output.trimEnd().split('\n');
     assert.equal(lines.length, 2);
-    assert.match(lines[0] ?? '', /^2026-11-19 12:00:00 .*19901 端口.*\[probe\]$/u);
-    assert.match(lines[1] ?? '', /^2026-11-21 12:00:00 .*19905 端口.*\[probe\]$/u);
+    assert.match(lines[0] ?? '', /^2026-11-19 12:00:00 .*Port 19901.*\[probe\]$/u);
+    assert.match(lines[1] ?? '', /^2026-11-21 12:00:00 .*Port 19905.*\[probe\]$/u);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1112,11 +1118,14 @@ test('logs filters by source, id and since before applying the default limit', a
       `${JSON.stringify({ time: at(55), event: 'startup_failed', stage: 'bind', reason: 'port_occupied', port: 18900 })}\n`,
     );
     const bySource = await watchLogs(dir, dataDir, ['--source', 'startup'], (output) =>
-      output.includes('端口被其他服务占用'),
+      output.includes('Port 18900 is occupied by another service'),
     );
     await bySource.done();
     assert.equal(bySource.output.trimEnd().split('\n').length, 1);
-    assert.match(bySource.output, /启动 {2}18900 端口被其他服务占用，Loom 未启动 \[bind\]/u);
+    assert.match(
+      bySource.output,
+      /startup {2}Port 18900 is occupied by another service; Loom did not start \[bind\]/u,
+    );
 
     const recording = await watchLogs(
       dir,
@@ -1180,11 +1189,11 @@ test('logs folds repeated live warnings and prints the window count once', async
     const reader = (async () => {
       for await (const chunk of child.stdout) {
         output += chunk;
-        if (/30 秒内另有 6 条/u.test(output)) break;
+        if (/6 more records within 30s/u.test(output)) break;
       }
     })();
     const deadline = Date.now() + 60_000;
-    while (!output.includes('写入队列达到条数上限')) {
+    while (!output.includes('Write queue reached item limit')) {
       assert(Date.now() < deadline, `no history line: ${output}${stderr}`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -1202,9 +1211,9 @@ test('logs folds repeated live warnings and prints the window count once', async
     await reader;
     child.kill();
     await closed;
-    assert.match(output, /30 秒内另有 6 条/u, output);
+    assert.match(output, /6 more records within 30s/u, output);
     // History line plus the one live line; the summary carries the remaining six.
-    assert.equal(output.match(/写入队列达到条数上限/gu)?.length, 3, output);
+    assert.equal(output.match(/Write queue reached item limit/gu)?.length, 3, output);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1264,7 +1273,11 @@ test('every CLI entrypoint reports an unstartable configuration or foreign liste
       assert.equal(event?.stage, scenario.stage, scenario.name);
       assert.equal((event?.error as { code?: string } | undefined)?.code, scenario.code);
       assert.equal(typeof event?.directoryKey, 'string', scenario.name);
-      assert.match(shortLine(event as Record<string, unknown>, 1), /Loom 未启动/u, scenario.name);
+      assert.match(
+        shortLine(event as Record<string, unknown>, 1),
+        /Loom did not start/u,
+        scenario.name,
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -1287,7 +1300,7 @@ test('every CLI entrypoint reports an unstartable configuration or foreign liste
       assert.equal(lines[0]?.reason, 'invalid_port');
       assert.equal(lines[0]?.stage, 'configuration');
       assert.equal((lines[0]?.error as { code?: string } | undefined)?.code, 'LOOM_INVALID_PORT');
-      assert.match(shortLine(lines[0] as Record<string, unknown>, 1), /Loom 未启动/u);
+      assert.match(shortLine(lines[0] as Record<string, unknown>, 1), /Loom did not start/u);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -1350,7 +1363,10 @@ test('port occupied by a foreign listener is logged once by start and by serve',
       if (command === 'serve') assert.deepEqual(event?.error, { code: 'EADDRINUSE' });
       await assertNoReadyEvent(dataDir);
       // The reader maps this reason to a stable short line, so the timeline stays readable.
-      assert.match(shortLine(lines[0] ?? {}), /端口被其他服务占用，Loom 未启动/u);
+      assert.match(
+        shortLine(lines[0] ?? {}),
+        /Port \d+ is occupied by another service; Loom did not start/u,
+      );
     } finally {
       foreign.closeAllConnections();
       await new Promise<void>((resolve) => foreign.close(() => resolve()));
@@ -1394,7 +1410,7 @@ test('a foreground serve reports a held data directory lock and leaves the port 
     const again = createServer();
     await new Promise<void>((resolve) => again.listen(port, '127.0.0.1', resolve));
     await new Promise<void>((resolve) => again.close(() => resolve()));
-    assert.match(shortLine(lines[0] ?? {}), /数据目录仍被占用/u);
+    assert.match(shortLine(lines[0] ?? {}), /Data directory is still locked/u);
   } finally {
     holder.kill('SIGTERM');
     await once(holder, 'exit').catch(() => undefined);

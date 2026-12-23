@@ -160,17 +160,17 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
       port: 18900,
       error: { code: 'LOOM_PORT_OCCUPIED' },
     }),
-    `${clockTime('2026-11-20T00:43:07.000Z')} ERROR 启动  18900 端口被其他服务占用，Loom 未启动 [probe]`,
+    `${clockTime('2026-11-20T00:43:07.000Z')} ERROR startup  Port 18900 is occupied by another service; Loom did not start [probe]`,
   );
   assert.equal(
     shortLine({ event: 'write_failed', stage: 'request', reason: 'full', recordId: record }),
-    `时间未知 WARN  保存  写入队列已满，记录未入库 [request]  record=${record}`,
+    `unknown time WARN  recording  Write queue is full; record not stored [request]  record=${record}`,
   );
   assert.equal(
     shortLine({ event: 'request_bypassed', reason: 'connection_refused', piRequestId: pi }),
-    `时间未知 WARN  直连  本地连接被拒绝，此次已尝试直连上游  pi=${pi}`,
+    `unknown time WARN  direct  Local connection refused; attempted direct upstream connection  pi=${pi}`,
   );
-  assert.match(shortLine({ event: 'request_bypassed' }), /直连 {2}本地服务未就绪/u);
+  assert.match(shortLine({ event: 'request_bypassed' }), /direct {2}Local service not ready/u);
   // Unknown identifiers, injected newlines and terminal escapes never reach the terminal.
   const hostile = shortLine({
     time: '2026-11-20T00:43:07.000Z',
@@ -184,45 +184,51 @@ test('renders legacy and current events as bounded short lines with safe IDs', (
   // Fallback-only events carry no directory key: the line must admit it cannot place them.
   assert.match(
     shortLine({ event: 'startup_failed', reason: 'port_occupied', port: 18900 }, 2),
-    /备用日志，数据目录未知$/u,
+    /fallback log, data directory unknown$/u,
   );
   assert.doesNotMatch(
     shortLine({ event: 'startup_failed', reason: 'port_occupied', directoryKey: 'abc' }, 2),
-    /备用日志/u,
+    /fallback log/u,
   );
   assert.doesNotMatch(
     shortLine({ event: 'startup_failed', reason: 'port_occupied' }, 0),
-    /备用日志/u,
+    /fallback log/u,
   );
   // Unknown events without an explicit source follow the file that carried them (order 0 = recording).
-  assert.equal(shortLine({ event: 'unheard_of' }), '时间未知 INFO  保存  原因未知');
-  assert.equal(shortLine({ event: 'unheard_of' }, 1), '时间未知 INFO  启动  原因未知');
+  assert.equal(shortLine({ event: 'unheard_of' }), 'unknown time INFO  recording  Unknown reason');
+  assert.equal(shortLine({ event: 'unheard_of' }, 1), 'unknown time INFO  startup  Unknown reason');
   // Legacy reasons map to their documented wording.
-  assert.match(shortLine({ event: 'log_dropped', count: 3 }), /丢弃 3 条记录/u);
-  assert.match(shortLine({ event: 'queue_drain_failed', reason: 'timeout' }), /写入队列未排空/u);
+  assert.match(shortLine({ event: 'log_dropped', count: 3 }), /Dropped 3 diagnostic log records/u);
+  assert.match(
+    shortLine({ event: 'queue_drain_failed', reason: 'timeout' }),
+    /Write queue not drained/u,
+  );
   assert.match(
     shortLine({ event: 'replay_pass_failed', reason: 'journal_read_failed' }),
-    /补录存档读取失败/u,
+    /Failed to read replay spool/u,
   );
   assert.match(
     shortLine({ event: 'replay_pass_failed', reason: 'journal_cleanup_failed' }),
-    /补录已确认，临时文件清理失败/u,
+    /Replay confirmed; failed to clean up temporary file/u,
   );
-  assert.match(shortLine({ event: 'replay_saved', status: 'error' }), /已补录错误记录/u);
-  assert.match(shortLine({ event: 'replay_saved', reason: 'interrupted' }), /已补录中断记录/u);
+  assert.match(shortLine({ event: 'replay_saved', status: 'error' }), /Replayed error record/u);
+  assert.match(
+    shortLine({ event: 'replay_saved', reason: 'interrupted' }),
+    /Replayed interrupted record/u,
+  );
 });
 
 test('classifies sources from explicit fields and legacy event names', () => {
   const cases: Array<[Record<string, unknown>, string]> = [
-    [{ event: 'startup_failed' }, '启动'],
-    [{ event: 'startup_ready' }, '启动'],
-    [{ event: 'write_failed', stage: 'request' }, '保存'],
-    [{ event: 'write_failed', stage: 'replay' }, '补录'],
-    [{ event: 'queue_drain_failed' }, '保存'],
-    [{ event: 'request_bypassed' }, '直连'],
-    [{ event: 'replay_saved' }, '补录'],
-    [{ event: 'replay_pass_failed' }, '补录'],
-    [{ event: 'future_event', source: 'transport' }, '直连'],
+    [{ event: 'startup_failed' }, 'startup'],
+    [{ event: 'startup_ready' }, 'startup'],
+    [{ event: 'write_failed', stage: 'request' }, 'recording'],
+    [{ event: 'write_failed', stage: 'replay' }, 'replay'],
+    [{ event: 'queue_drain_failed' }, 'recording'],
+    [{ event: 'request_bypassed' }, 'direct'],
+    [{ event: 'replay_saved' }, 'replay'],
+    [{ event: 'replay_pass_failed' }, 'replay'],
+    [{ event: 'future_event', source: 'transport' }, 'direct'],
   ];
   for (const [fields, label] of cases) {
     const line = shortLine(fields);
@@ -279,10 +285,13 @@ test('reads the newest events once, in time order, across files', async () => {
   await follow(fixture, { mode: 'short' }, sink, async (stop) => {
     await waitFor(() => sink.lines.length === 20, 'newest window');
     // 27 candidates newest-last: the window opens at 07, so 07 leads and 00-06 are dropped.
-    assert.match(sink.lines[0] ?? '', /保存 {2}写入队列达到条数上限/u);
-    assert.match(sink.lines[1] ?? '', /启动 {2}18900 端口被其他服务占用/u);
-    assert.match(sink.lines[2] ?? '', /启动 {2}本地服务已就绪/u);
-    assert.equal(sink.lines.filter((line) => line.includes('写入队列达到条数上限')).length, 18);
+    assert.match(sink.lines[0] ?? '', /recording {2}Write queue reached item limit/u);
+    assert.match(sink.lines[1] ?? '', /startup {2}Port 18900 is occupied/u);
+    assert.match(sink.lines[2] ?? '', /startup {2}Local service ready/u);
+    assert.equal(
+      sink.lines.filter((line) => line.includes('Write queue reached item limit')).length,
+      18,
+    );
     assert.doesNotMatch(sink.lines.join(''), /corrupt/u);
     assert.doesNotMatch(sink.lines.join(''), /:(0[0-6])\./u);
     stop(new Error('fixture stopped'));
@@ -339,7 +348,7 @@ test('keeps reading a rotated handle, a retained .1 and the current file exactly
 test('handles missing-then-created files, truncated files, split UTF-8 and bad lines', async () => {
   const fixture = await directory();
   const path = join(fixture.dataDir, 'startup.jsonl');
-  const sink = gatedSink('本地服务已就绪');
+  const sink = gatedSink('Local service ready');
   await follow(fixture, { mode: 'short' }, sink, async (stop) => {
     await writeFile(path, event({ event: 'startup_ready' }));
     await sink.reached;
@@ -355,19 +364,19 @@ test('handles missing-then-created files, truncated files, split UTF-8 and bad l
     assert.equal(sink.lines.length, 1);
     await appendFile(path, encoded.subarray(cut + 1));
     await waitFor(() => sink.lines.length === 2, 'second record');
-    assert.match(sink.lines[1] ?? '', /请求记录未入库/u);
+    assert.match(sink.lines[1] ?? '', /Request record not stored/u);
     await appendFile(path, 'not json\n');
     await appendFile(
       path,
       event({ event: 'startup_failed', reason: 'ready_timeout', stage: 'await_ready' }),
     );
     await waitFor(() => sink.lines.length === 3, 'third record');
-    assert.match(sink.lines[2] ?? '', /等待服务就绪超时/u);
+    assert.match(sink.lines[2] ?? '', /Timed out waiting for service readiness/u);
     // In-place truncation resets the cursor instead of waiting for the old size.
     await truncate(path, 0);
     await writeFile(path, event({ event: 'startup_ready', reason: 'again' }));
     await waitFor(() => sink.lines.length === 4, 'record after truncation');
-    assert.match(sink.lines[3] ?? '', /本地服务已就绪/u);
+    assert.match(sink.lines[3] ?? '', /Local service ready/u);
     stop(new Error('fixture stopped'));
   });
 });
@@ -413,7 +422,7 @@ test('skips an oversized line and keeps reading later records', async () => {
   const fixture = await directory();
   const path = join(fixture.dataDir, 'startup.jsonl');
   await writeFile(path, `${'x'.repeat(70 * 1024)}\n`);
-  const sink = gatedSink('本地服务已就绪');
+  const sink = gatedSink('Local service ready');
   await follow(fixture, { mode: 'short' }, sink, async (stop) => {
     await waitFor(() => sink.lines.length === 0, 'oversized line skip');
     await appendFile(path, event({ event: 'startup_ready' }));
@@ -433,7 +442,7 @@ test('skips an oversized line whose newline arrives in a later read chunk', asyn
     padding: 'x'.repeat(70 * 1024),
   });
   await writeFile(path, `${oversized}${event({ event: 'startup_ready' })}`);
-  const sink = gatedSink('本地服务已就绪');
+  const sink = gatedSink('Local service ready');
   await follow(fixture, { mode: 'short' }, sink, async (stop) => {
     await sink.reached;
     assert.equal(sink.lines.length, 1);
@@ -450,21 +459,24 @@ test('windowed summary folds repeats, splits on reason, and expires without new 
   );
   let now = 1_000;
   const summary = createDiagnosticSummary(() => now, 300);
-  const line = '08:43:07 WARN  保存  写入队列已满，记录未入库';
+  const line = '08:43:07 WARN  recording  Write queue is full; record not stored';
   // The first event of a key sets the wording and is printed immediately.
   assert.equal(summary.add('recording|write_failed||full', line, 'recording'), line);
   assert.equal(summary.add('recording|write_failed||full', line, 'recording'), undefined);
   assert.equal(summary.add('recording|write_failed||full', line, 'recording'), undefined);
   // A different reason is a different problem and must not be folded into the same count.
   assert.equal(summary.add('recording|write_failed||write_timeout', 'x', 'recording'), 'x');
-  // Only recording events count attempts (条); everything else counts occurrences (次).
+  // Only recording events count records; everything else counts occurrences.
   assert.equal(summary.add('startup|startup_failed||port_occupied', 'y', 'startup'), 'y');
   assert.equal(summary.add('startup|startup_failed||port_occupied', 'y', 'startup'), undefined);
   // Nothing expires before the window closes, even when the files go quiet.
   now += 299;
   assert.deepEqual(summary.expire(), []);
   now += 1;
-  assert.deepEqual(summary.expire(), [`${line}（0.3 秒内另有 2 条）`, 'y（0.3 秒内另有 1 次）']);
+  assert.deepEqual(summary.expire(), [
+    `${line} (2 more records within 0.3s)`,
+    'y (1 more time within 0.3s)',
+  ]);
   // An expired key starts a fresh window, and singletons never print a second line.
   assert.equal(summary.add('recording|write_failed||full', line, 'recording'), line);
   now += 400;
@@ -508,9 +520,9 @@ test('live summaries fold repeats but never recovery lines, json or id views', a
       // The history line always prints; the first live repeat opens a window and prints too,
       // the second repeat folds into it, and the new reason plus the dropped-log line print.
       await waitFor(() => sink.lines.length === 4, 'live batch');
-      assert.match(sink.lines[3] ?? '', /丢弃 2 条记录/u);
+      assert.match(sink.lines[3] ?? '', /Dropped 2 diagnostic log records/u);
       assert.equal(
-        sink.lines.filter((line) => line.includes('写入队列达到条数上限')).length,
+        sink.lines.filter((line) => line.includes('Write queue reached item limit')).length,
         2,
         sink.lines.join('|'),
       );
@@ -518,7 +530,7 @@ test('live summaries fold repeats but never recovery lines, json or id views', a
       await waitFor(() => sink.lines.length === 5, 'window expiry');
       assert.match(
         sink.lines[4] ?? '',
-        /写入队列达到条数上限，记录未入库 \[request\]（1 秒内另有 1 条）/u,
+        /Write queue reached item limit; record not stored \[request\] \(1 more record within 1s\)/u,
       );
       stop(new Error('fixture stopped'));
     },
