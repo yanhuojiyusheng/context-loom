@@ -683,6 +683,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['getTrashedSession']>> {
     return this.read('getTrashedSession', args);
   }
+  listTrashedSessions(
+    ...args: Parameters<Storage['listTrashedSessions']>
+  ): Promise<ReturnType<Storage['listTrashedSessions']>> {
+    return this.read('listTrashedSessions', args);
+  }
   restoreTrashedSession(
     ...args: Parameters<Storage['restoreTrashedSession']>
   ): Promise<ReturnType<Storage['restoreTrashedSession']>> {

@@ -51,12 +51,14 @@ import {
   type HomeDeletePiSourceCandidate,
   type HomeSessionDeleteInput,
   homeSessionPage as homeSessionPageImpl,
+  listTrashedSessions as listTrashedSessionsImpl,
   purgeExpiredTrash as purgeExpiredTrashImpl,
   purgeTrashedSessions as purgeTrashedSessionsImpl,
   resolveHomeDeletePiSources as resolveHomeDeletePiSourcesImpl,
   restoreTrashedSession as restoreTrashedSessionImpl,
   type StorageHomeContext,
   sessionRecordPage as sessionRecordPageImpl,
+  type TrashedSessionRecord,
 } from './storage-home.ts';
 import { validateLegacyVersionZero } from './storage-migration-legacy.ts';
 import { assertNoPendingMigration } from './storage-migration-state.ts';
@@ -918,21 +920,16 @@ export class Storage {
     return deleteHomeSessionsImpl(this.homeContext(), input, options);
   }
 
-  getTrashedSession(lookup: { key?: string; sessionId?: string; sourceId?: string | null }):
-    | {
-        key: string;
-        kind: 'loom' | 'pi';
-        sessionId: string;
-        sourceId: string | null;
-        path: string | null;
-        root: string | null;
-        identity: string | null;
-        summary: HomeSessionRow;
-        deletedAt: string;
-        expiresAt: string;
-      }
-    | undefined {
+  getTrashedSession(lookup: {
+    key?: string;
+    sessionId?: string;
+    sourceId?: string | null;
+  }): TrashedSessionRecord | undefined {
     return getTrashedSessionImpl(this.homeContext(), lookup);
+  }
+
+  listTrashedSessions(input: HomeSessionDeleteInput): TrashedSessionRecord[] {
+    return listTrashedSessionsImpl(this.homeContext(), input);
   }
 
   restoreTrashedSession(key: string, currentIdentity?: string): boolean {

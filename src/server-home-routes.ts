@@ -624,7 +624,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       return true;
     }
     if (path === '/api/home/sessions/restore' && req.method === 'POST') {
-      const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+      const rawBody = await readRequestBody(req, res, 64 * 1024, 'Request too large');
       if (!rawBody) return true;
       let parsed: unknown;
       try {
@@ -634,6 +634,256 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         return true;
       }
       const body = object(parsed);
+      const isBatchRestore = body.allMatching === true || Array.isArray(body.sessions);
+      if (isBatchRestore) {
+        let restoreInput:
+          | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+          | {
+              allMatching: true;
+              query?: string;
+              cwd?: string;
+              kind?: 'all' | 'loom' | 'pi';
+              model?: string;
+              provider?: string;
+            };
+        if (body.allMatching === true) {
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          if (query.length > 200) {
+            json(res, 400, { error: 'Invalid query' });
+            return true;
+          }
+          const cwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+          if (cwd.length > 1000) {
+            json(res, 400, { error: 'Invalid cwd' });
+            return true;
+          }
+          const model = typeof body.model === 'string' ? body.model.trim() : '';
+          if (model.length > 200) {
+            json(res, 400, { error: 'Invalid model' });
+            return true;
+          }
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+          if (provider.length > 200) {
+            json(res, 400, { error: 'Invalid provider' });
+            return true;
+          }
+          const rawKind = body.kind;
+          if (
+            rawKind !== undefined &&
+            rawKind !== 'all' &&
+            rawKind !== 'loom' &&
+            rawKind !== 'pi'
+          ) {
+            json(res, 400, { error: 'Invalid kind' });
+            return true;
+          }
+          const kind = rawKind ?? 'all';
+          restoreInput = {
+            allMatching: true,
+            query,
+            ...(cwd ? { cwd } : {}),
+            ...(kind !== 'all' ? { kind } : {}),
+            ...(model ? { model } : {}),
+            ...(provider ? { provider } : {}),
+          };
+        } else {
+          const list = Array.isArray(body.sessions) ? body.sessions : null;
+          if (!list || list.length === 0 || list.length > 200) {
+            json(res, 400, { error: 'Expected 1 to 200 sessions to restore' });
+            return true;
+          }
+          const targets: Array<{ sessionId: string; sourceId?: string | null; key?: string }> = [];
+          for (const item of list) {
+            const entry = object(item);
+            if (typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) {
+              json(res, 400, { error: 'Each session entry requires a sessionId' });
+              return true;
+            }
+            const sourceId =
+              typeof entry.sourceId === 'string' && entry.sourceId.trim()
+                ? entry.sourceId.trim()
+                : null;
+            const key =
+              typeof entry.key === 'string' && entry.key.trim() ? entry.key.trim() : undefined;
+            targets.push({
+              sessionId: entry.sessionId.trim(),
+              sourceId,
+              ...(key ? { key } : {}),
+            });
+          }
+          restoreInput = targets;
+        }
+        if (isShuttingDown()) {
+          json(res, 503, { error: 'Context Loom is stopping', retry: true });
+          return true;
+        }
+        const items = await storage.listTrashedSessions(restoreInput);
+        if (!items.length) {
+          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          return true;
+        }
+        const loomItems = items.filter((item) => item.kind === 'loom');
+        const piItems = items.filter((item) => item.kind === 'pi');
+        if (piItems.length > 0 && isPiMutation()) {
+          json(res, 409, { error: 'Session operation in progress' });
+          return true;
+        }
+        const restored: Array<{
+          key: string;
+          sessionId: string;
+          sourceId: string | null;
+          kind: 'loom' | 'pi';
+          piFileRestored?: boolean;
+        }> = [];
+        const failed: Array<{
+          key: string;
+          sessionId: string;
+          sourceId: string | null;
+          error: string;
+        }> = [];
+        let restoredFromArchiveCount = 0;
+
+        for (const item of loomItems) {
+          const ok = await storage.restoreTrashedSession(item.key);
+          if (ok) {
+            restored.push({
+              key: item.key,
+              sessionId: item.sessionId,
+              sourceId: item.sourceId,
+              kind: 'loom',
+            });
+          } else {
+            failed.push({
+              key: item.key,
+              sessionId: item.sessionId,
+              sourceId: item.sourceId,
+              error: '未找到回收站中的会话记录。',
+            });
+          }
+        }
+
+        if (piItems.length > 0) {
+          setPiMutation(true);
+          try {
+            await sync.stop();
+            if (isShuttingDown()) {
+              json(res, 503, { error: 'Context Loom is stopping', retry: true });
+              return true;
+            }
+            const restoredPiSessionIds: string[] = [];
+            for (const item of piItems) {
+              if (!item.root || !item.path || !item.sourceId) {
+                failed.push({
+                  key: item.key,
+                  sessionId: item.sessionId,
+                  sourceId: item.sourceId,
+                  error: 'Pi 历史来源信息不完整，无法恢复。',
+                });
+                continue;
+              }
+              const archivedPi = item.summary.piFileArchived;
+              let verified: { configuredRoot: string; identity: string } | undefined;
+              let restoredFromArchive = false;
+              if (archivedPi) {
+                try {
+                  verified = await restoreArchivedPiFile({
+                    dataDir,
+                    roots,
+                    resolvedRoot: item.root,
+                    filePath: item.path,
+                    archive: archivedPi,
+                  });
+                  restoredFromArchive = true;
+                } catch (error) {
+                  failed.push({
+                    key: item.key,
+                    sessionId: item.sessionId,
+                    sourceId: item.sourceId,
+                    error: errorReason(error),
+                  });
+                  continue;
+                }
+              } else {
+                verified = await sync.verifyRestorableSource(item.root, item.path);
+                if (!verified) {
+                  failed.push({
+                    key: item.key,
+                    sessionId: item.sessionId,
+                    sourceId: item.sourceId,
+                    error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+                  });
+                  continue;
+                }
+              }
+              let ok = false;
+              try {
+                ok = await storage.restoreTrashedSession(item.key, verified.identity);
+              } catch (error) {
+                if (restoredFromArchive) {
+                  await rm(item.path, { force: true }).catch(() => {});
+                }
+                failed.push({
+                  key: item.key,
+                  sessionId: item.sessionId,
+                  sourceId: item.sourceId,
+                  error: errorReason(error),
+                });
+                continue;
+              }
+              if (!ok) {
+                if (restoredFromArchive) {
+                  await rm(item.path, { force: true }).catch(() => {});
+                }
+                failed.push({
+                  key: item.key,
+                  sessionId: item.sessionId,
+                  sourceId: item.sourceId,
+                  error: '未找到回收站中的会话记录。',
+                });
+                continue;
+              }
+              if (archivedPi) {
+                await removeArchivedPiFile(dataDir, archivedPi.archiveName);
+                restoredFromArchiveCount++;
+              }
+              sync.forgetSource(item.sourceId, item.path);
+              await sync.scan('all', { root: verified.configuredRoot, path: item.path });
+              restoredPiSessionIds.push(item.sessionId);
+              restored.push({
+                key: item.key,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                kind: 'pi',
+                ...(restoredFromArchive ? { piFileRestored: true } : {}),
+              });
+            }
+            if (restoredPiSessionIds.length > 0) {
+              await storage.refreshHomeSessions(restoredPiSessionIds);
+            }
+          } finally {
+            setPiMutation(false);
+            if (isSyncStarted()) sync.start(false);
+          }
+        }
+
+        if (restored.length === 0 && failed.length > 0) {
+          json(res, 409, {
+            error: failed[0]?.error ?? '所选会话无法恢复。',
+            restored,
+            failed,
+            restoredFromArchiveCount,
+          });
+          return true;
+        }
+        json(res, 200, {
+          ok: true,
+          restored,
+          failed,
+          restoredFromArchiveCount,
+        });
+        return true;
+      }
+
       const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : undefined;
       const sessionId =
         typeof body.sessionId === 'string' && body.sessionId.trim()

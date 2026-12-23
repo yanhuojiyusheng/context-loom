@@ -498,23 +498,38 @@ export function deleteHomeSessions(
   return { deleted, purged, blocked };
 }
 
+export interface TrashedSessionRecord {
+  key: string;
+  kind: 'loom' | 'pi';
+  sessionId: string;
+  sourceId: string | null;
+  path: string | null;
+  root: string | null;
+  identity: string | null;
+  summary: HomeSessionRow;
+  deletedAt: string;
+  expiresAt: string;
+}
+
+function parseTrashedRow(row: Record<string, unknown>): TrashedSessionRecord {
+  return {
+    key: String(row.key),
+    kind: row.kind === 'pi' ? 'pi' : 'loom',
+    sessionId: String(row.session_id),
+    sourceId: row.source_id === null ? null : String(row.source_id),
+    path: row.path === null ? null : String(row.path),
+    root: row.root === null ? null : String(row.root),
+    identity: row.identity === null ? null : String(row.identity),
+    summary: JSON.parse(String(row.summary)) as HomeSessionRow,
+    deletedAt: String(row.deleted_at),
+    expiresAt: String(row.expires_at),
+  };
+}
+
 export function getTrashedSession(
   ctx: StorageHomeContext,
   lookup: { key?: string; sessionId?: string; sourceId?: string | null },
-):
-  | {
-      key: string;
-      kind: 'loom' | 'pi';
-      sessionId: string;
-      sourceId: string | null;
-      path: string | null;
-      root: string | null;
-      identity: string | null;
-      summary: HomeSessionRow;
-      deletedAt: string;
-      expiresAt: string;
-    }
-  | undefined {
+): TrashedSessionRecord | undefined {
   const table = ctx.db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
     .get();
@@ -538,19 +553,55 @@ export function getTrashedSession(
             )
             .get(lookup.sessionId)
         : undefined;
-  if (!row) return undefined;
-  return {
-    key: String(row.key),
-    kind: row.kind === 'pi' ? 'pi' : 'loom',
-    sessionId: String(row.session_id),
-    sourceId: row.source_id === null ? null : String(row.source_id),
-    path: row.path === null ? null : String(row.path),
-    root: row.root === null ? null : String(row.root),
-    identity: row.identity === null ? null : String(row.identity),
-    summary: JSON.parse(String(row.summary)) as HomeSessionRow,
-    deletedAt: String(row.deleted_at),
-    expiresAt: String(row.expires_at),
-  };
+  return row ? parseTrashedRow(row as Record<string, unknown>) : undefined;
+}
+
+export function listTrashedSessions(
+  ctx: StorageHomeContext,
+  input: HomeSessionDeleteInput,
+): TrashedSessionRecord[] {
+  const table = ctx.db
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get();
+  if (!table) return [];
+  ctx.home();
+  return ctx.readTransaction(() => {
+    const targets = Array.isArray(input)
+      ? input
+      : ctx
+          .home()
+          .matchingSelectableTargets(
+            input.query ?? '',
+            'trash',
+            input.cwd ?? '',
+            input.kind ?? 'all',
+            input.model ?? '',
+            input.provider ?? '',
+          );
+    const seen = new Set<string>();
+    const results: TrashedSessionRecord[] = [];
+    const byKey = ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE key=?',
+    );
+    const bySource = ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=?',
+    );
+    const bySession = ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id=? LIMIT 1',
+    );
+    for (const target of targets) {
+      const row =
+        (target.key ? byKey.get(target.key) : undefined) ??
+        (target.sourceId ? bySource.get(target.sourceId) : undefined) ??
+        (target.sessionId ? bySession.get(target.sessionId) : undefined);
+      if (!row) continue;
+      const key = String(row.key);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(parseTrashedRow(row as Record<string, unknown>));
+    }
+    return results;
+  });
 }
 
 export function restoreTrashedSession(

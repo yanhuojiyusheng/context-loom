@@ -162,6 +162,7 @@ export function applyStaticI18n(): void {
     '全选旧重复（保留最新）',
     'Select older duplicates (keep latest)',
   );
+  setText('restore-sessions', '恢复所选', 'Restore Selected');
   setText('delete-sessions', '删除所选', 'Delete Selected');
   setAttr(
     'select-all-sessions',

@@ -159,6 +159,11 @@ port.on(
         case 'getTrashedSession':
           result = storage.getTrashedSession(...(args as Parameters<Storage['getTrashedSession']>));
           break;
+        case 'listTrashedSessions':
+          result = storage.listTrashedSessions(
+            ...(args as Parameters<Storage['listTrashedSessions']>),
+          );
+          break;
         case 'restoreTrashedSession':
           result = storage.restoreTrashedSession(
             ...(args as Parameters<Storage['restoreTrashedSession']>),

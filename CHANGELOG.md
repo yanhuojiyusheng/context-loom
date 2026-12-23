@@ -14,6 +14,7 @@
 - Added the **Empty / Interrupted** (`empty_failed`) quick cleanup filter to surface sessions with zero assistant replies or interrupted/failed requests for one-click batch cleanup.
 - Added the **Subagent / Auto** (`subagent`) quick cleanup filter to isolate Pi subagent and goal-audit sessions for bulk cleanup.
 - Added **> 30d Old** (`stale_30d`) and **> 90d Old** (`stale_90d`) quick cleanup filters with cross-page batch deletion support to clean up stale history by age threshold.
+- Added batch restore in Trash view (`Restore Selected` / `Restore All Matching`) backed by `POST /api/home/sessions/restore` (`sessions[]` and `allMatching: true`), supporting mixed Loom-only and archived Pi `.jsonl` sessions with overwrite protection and per-session error reporting.
 - Added `archivePiFiles` support to `POST /api/home/sessions/delete`, in-place `.jsonl` restoration with overwrite protection in `POST /api/home/sessions/restore`, and automatic archive cleanup on Trash purge and 7-day expiration.
 - Added live Pi process detection (`PiCurrentBroker.hasLiveClient`) so sessions open in a running Pi process are blocked with a clear warning instead of deleted.
 - Added service version, PID, diagnostic log path, and non-scanning `storageReport` metrics to `GET /api/settings`.

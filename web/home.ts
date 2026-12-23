@@ -243,6 +243,7 @@ interface HomeControlElements {
   sessionQuickFiltersBar: HTMLElement | null;
   quickFilterButtons: Map<Exclude<HomeSessionQuickFilter, ''>, HTMLButtonElement>;
   selectOlderDuplicatesButton: HTMLButtonElement | null;
+  restoreSessionsButton: HTMLButtonElement | null;
   sessionModelFilterChip: HTMLElement;
   selectAllSessions: HTMLInputElement;
   deleteSessionsButton: HTMLButtonElement;
@@ -592,6 +593,7 @@ function applyPendingHomeDeletes(
 function syncHomeSelectionControls(): void {
   const {
     selectAllSessions,
+    restoreSessionsButton,
     deleteSessionsButton,
     sessionSelectionHint,
     selectOlderDuplicatesButton,
@@ -693,6 +695,19 @@ function syncHomeSelectionControls(): void {
   } else {
     sessionSelectionHint.hidden = true;
     sessionSelectionHint.textContent = '';
+  }
+  if (restoreSessionsButton) {
+    const showRestore = homeView === 'trash' && effectiveSelected > 0;
+    restoreSessionsButton.hidden = !showRestore;
+    restoreSessionsButton.disabled = !showRestore || homeSessionActionPending;
+    restoreSessionsButton.textContent = selectAllMatching
+      ? t(
+          `恢复${scopeLabel} (${effectiveSelected})`,
+          `Restore ${scopeTitleLabel} (${effectiveSelected})`,
+        )
+      : effectiveSelected > 0
+        ? t(`恢复所选 (${effectiveSelected})`, `Restore Selected (${effectiveSelected})`)
+        : t('恢复所选', 'Restore Selected');
   }
   deleteSessionsButton.hidden = effectiveSelected === 0;
   deleteSessionsButton.disabled = effectiveSelected === 0 || homeSessionActionPending;
@@ -1280,6 +1295,280 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   });
 }
 
+async function restoreSelectedTrashedSessions(): Promise<void> {
+  if (homeSessionActionPending || homeView !== 'trash') return;
+  const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
+  const isAllMatching = selectAllMatching && allTotal > 0;
+  const chosen = [...selectedHomeSessions.values()];
+  const count = isAllMatching ? allTotal : chosen.length;
+  if (!count) return;
+  const allBreakdown =
+    isAllMatching && homeSelectablePiTotal !== null && homeSelectableLoomTotal !== null
+      ? { piCount: homeSelectablePiTotal, loomOnlyCount: homeSelectableLoomTotal }
+      : null;
+  const availablePiCount = isAllMatching
+    ? (allBreakdown?.piCount ?? null)
+    : chosen.filter((item) => item.hasPiHistory).length;
+  const availableLoomCount = isAllMatching
+    ? (allBreakdown?.loomOnlyCount ?? null)
+    : chosen.length - (availablePiCount ?? 0);
+  const showCategoryOptions =
+    (availablePiCount !== null &&
+      availableLoomCount !== null &&
+      availablePiCount > 0 &&
+      availableLoomCount > 0) ||
+    (isAllMatching && allBreakdown === null);
+  const categoryChoice = { loom: true, pi: true };
+  const displayedModelLabel = sessionModelFilter
+    ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
+    : '';
+  const filterScopeText = [
+    sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
+    displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
+    sessionQuery ? `匹配「${sessionQuery}」的` : '',
+  ].join('');
+  const filterScopePartsEn = [
+    sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
+    displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
+    sessionQuery ? `matching "${sessionQuery}"` : '',
+  ].filter(Boolean);
+  const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
+  const resolveCategoryState = () => {
+    const includeLoom = showCategoryOptions
+      ? categoryChoice.loom
+      : availableLoomCount === null
+        ? true
+        : availableLoomCount > 0;
+    const includePi = showCategoryOptions
+      ? categoryChoice.pi
+      : availablePiCount === null
+        ? true
+        : availablePiCount > 0;
+    const kind: HomeSessionDeleteKind | null = !showCategoryOptions
+      ? 'all'
+      : includeLoom && includePi
+        ? 'all'
+        : includeLoom
+          ? 'loom'
+          : includePi
+            ? 'pi'
+            : null;
+    const selectedLoomCount = includeLoom ? availableLoomCount : 0;
+    const selectedPiCount = includePi ? availablePiCount : 0;
+    const selectedCount =
+      kind === null
+        ? 0
+        : kind === 'all'
+          ? count
+          : kind === 'loom'
+            ? availableLoomCount
+            : availablePiCount;
+    return {
+      includeLoom,
+      includePi,
+      kind,
+      selectedLoomCount,
+      selectedPiCount,
+      selectedCount,
+    };
+  };
+  const buildBreakdownSuffix = (kind: HomeSessionDeleteKind | null) =>
+    kind === 'all' && allBreakdown
+      ? t(
+          `（含 Pi 历史 ${allBreakdown.piCount} 条，Loom 独占 ${allBreakdown.loomOnlyCount} 条）`,
+          ` (${allBreakdown.piCount} with Pi history, ${allBreakdown.loomOnlyCount} Loom-only)`,
+        )
+      : '';
+  const buildTargetPhrase = (kind: HomeSessionDeleteKind, selectedCount: number | null) => {
+    if (isAllMatching) {
+      if (kind === 'all') {
+        return t(
+          `回收站中${filterScopeText}全部 ${count} 个会话`,
+          `all ${count} trashed ${count === 1 ? 'session' : 'sessions'}${filterScopeSuffixEn}`,
+        );
+      }
+      const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+      const kindLabelEn =
+        kind === 'loom'
+          ? selectedCount === 1
+            ? 'Loom-only session'
+            : 'Loom-only sessions'
+          : selectedCount === 1
+            ? 'session with Pi history'
+            : 'sessions with Pi history';
+      return t(
+        `回收站中${filterScopeText}${selectedCount !== null ? ` ${selectedCount} 个` : '所有'}${kindLabelZh}`,
+        `${selectedCount !== null ? `${selectedCount} ` : 'all '}trashed ${kindLabelEn}${filterScopeSuffixEn}`,
+      );
+    }
+    if (kind === 'all') {
+      return t(
+        `选中的 ${count} 个回收站会话`,
+        `${count} selected trashed ${count === 1 ? 'session' : 'sessions'}`,
+      );
+    }
+    const kindLabelZh = kind === 'loom' ? 'Loom 独占会话' : '含 Pi 历史会话';
+    const n = selectedCount ?? 0;
+    const kindLabelEn =
+      kind === 'loom'
+        ? n === 1
+          ? 'Loom-only session'
+          : 'Loom-only sessions'
+        : n === 1
+          ? 'session with Pi history'
+          : 'sessions with Pi history';
+    return t(`选中的 ${n} 个${kindLabelZh}`, `${n} selected ${kindLabelEn}`);
+  };
+  const buildStep = (): ConfirmDialogStep => {
+    const state = resolveCategoryState();
+    const optionFields = showCategoryOptions
+      ? {
+          optionsTitle: t('按类型选择要恢复的会话', 'Select session types to restore'),
+          options: [
+            {
+              id: 'loom',
+              label: t('Loom 独占会话', 'Loom-only sessions'),
+              count: availableLoomCount,
+              checked: categoryChoice.loom,
+            },
+            {
+              id: 'pi',
+              label: t('含 Pi 历史会话', 'Sessions with Pi history'),
+              count: availablePiCount,
+              checked: categoryChoice.pi,
+            },
+          ] as ConfirmDialogOption[],
+          onOptionToggle: (id: string, checked: boolean) => {
+            if (id === 'loom') categoryChoice.loom = checked;
+            else if (id === 'pi') categoryChoice.pi = checked;
+          },
+        }
+      : {};
+    if (state.kind === null) {
+      return {
+        title: t('批量恢复会话', 'Restore Sessions'),
+        message: t(
+          '请至少勾选一种要恢复的会话类型。',
+          'Please select at least one session type to restore.',
+        ),
+        ...optionFields,
+        confirmLabel: t('立即恢复', 'Restore Now'),
+        confirmDisabled: true,
+        tone: 'primary',
+      };
+    }
+    const details: string[] = [];
+    if (state.includeLoom) {
+      details.push(
+        t(
+          'Loom 独占会话将回到活跃列表，不会在 7 天到期时被自动清理。',
+          'Loom-only sessions will return to the active list and will not be auto-purged after 7 days.',
+        ),
+      );
+    }
+    if (state.includePi) {
+      details.push(
+        t(
+          '已托管到回收站的 Pi .jsonl 文件将无损原位恢复到原目录（若原路径已有同名文件会跳过并提示）；未托管的会话将从磁盘 Pi 历史重新同步。',
+          'Archived Pi .jsonl files will be restored losslessly to their original paths (existing files will never be overwritten); unarchived Pi sessions will re-sync from disk.',
+        ),
+      );
+    }
+    return {
+      title: t('批量恢复会话', 'Restore Sessions'),
+      message: t(
+        `确定恢复${buildTargetPhrase(state.kind, state.selectedCount)}？${buildBreakdownSuffix(state.kind)}`,
+        `Restore ${buildTargetPhrase(state.kind, state.selectedCount)}?${buildBreakdownSuffix(state.kind)}`,
+      ),
+      ...optionFields,
+      details,
+      confirmLabel: t('立即恢复', 'Restore Now'),
+      tone: 'primary',
+    };
+  };
+  if (!(await confirmDialog([buildStep]))) return;
+  const finalState = resolveCategoryState();
+  if (finalState.kind === null) return;
+  const selectedKind = finalState.kind;
+  const targetChosen = isAllMatching
+    ? []
+    : chosen.filter((item) => (item.hasPiHistory ? finalState.includePi : finalState.includeLoom));
+  if (!isAllMatching && !targetChosen.length) return;
+  const payload = isAllMatching
+    ? {
+        allMatching: true,
+        query: sessionQuery,
+        ...(sessionWorkspace ? { cwd: sessionWorkspace } : {}),
+        ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
+        ...(sessionModelFilter ? { model: sessionModelFilter } : {}),
+        ...(sessionProviderFilter ? { provider: sessionProviderFilter } : {}),
+      }
+    : {
+        sessions: targetChosen.map((item) => ({
+          key: item.key,
+          sessionId: item.sessionId,
+          sourceId: item.sourceId,
+        })),
+      };
+  const errorScope = 'action:restore-sessions';
+  homeSessionActionPending = true;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  syncHomeSelectionControls();
+  try {
+    const result = await api<{
+      ok: boolean;
+      restored?: Array<{ key: string; sessionId: string; piFileRestored?: boolean }>;
+      failed?: Array<{ key: string; sessionId: string; error: string }>;
+      restoredFromArchiveCount?: number;
+    }>('/api/home/sessions/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const restoredCount = result.restored?.length ?? 0;
+    const failedCount = result.failed?.length ?? 0;
+    const archivedCount = result.restoredFromArchiveCount ?? 0;
+    if (failedCount > 0) {
+      const firstReason = result.failed?.[0]?.error ?? '';
+      homeEnv.onShowError(
+        new Error(
+          restoredCount > 0
+            ? t(
+                `已恢复 ${restoredCount} 个会话，另有 ${failedCount} 个未能恢复${firstReason ? `：${firstReason}` : '。'}`,
+                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'}, but ${failedCount} failed${firstReason ? `: ${firstReason}` : '.'}`,
+              )
+            : t(
+                `${failedCount} 个会话未能恢复${firstReason ? `：${firstReason}` : '。'}`,
+                `${failedCount} ${failedCount === 1 ? 'session' : 'sessions'} could not be restored${firstReason ? `: ${firstReason}` : '.'}`,
+              ),
+        ),
+        errorScope,
+      );
+    } else {
+      homeEnv.onClearOperationError(errorScope);
+      showToast(
+        archivedCount > 0
+          ? t(
+              `已恢复 ${restoredCount} 个会话（其中 ${archivedCount} 个 Pi 会话文件已原位恢复）`,
+              `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${archivedCount} Pi ${archivedCount === 1 ? 'file' : 'files'} restored in place)`,
+            )
+          : t(
+              `已恢复 ${restoredCount} 个会话`,
+              `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'}`,
+            ),
+      );
+    }
+    await homeEnv.onRefresh();
+    void refreshPi();
+  } catch (error) {
+    homeEnv.onShowError(error, errorScope, t('批量恢复会话', 'Restore Sessions'));
+  } finally {
+    homeSessionActionPending = false;
+    syncHomeSelectionControls();
+  }
+}
+
 async function restoreTrashedSession(target: {
   key: string;
   sessionId: string;
@@ -1384,6 +1673,7 @@ export function initHomeControls(): void {
     selectOlderDuplicatesButton: document.getElementById(
       'select-older-duplicates',
     ) as HTMLButtonElement | null,
+    restoreSessionsButton: document.getElementById('restore-sessions') as HTMLButtonElement | null,
     sessionModelFilterChip: el('session-model-filter'),
     selectAllSessions: el('select-all-sessions') as HTMLInputElement,
     deleteSessionsButton: el('delete-sessions') as HTMLButtonElement,
@@ -1447,6 +1737,10 @@ export function initHomeControls(): void {
       for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
     }
     syncHomeSelectionControls();
+  });
+
+  elements.restoreSessionsButton?.addEventListener('click', () => {
+    void restoreSelectedTrashedSessions();
   });
 
   elements.deleteSessionsButton.addEventListener('click', () => {

@@ -6664,7 +6664,7 @@ test('hidden session has an explicit restore action using its source ID', async 
   const view = await page('', []);
   view.setSessions([{ ...piSource, hidden: true }]);
   await view.poll();
-  const restore = descendants(view.elements.values()).find(
+  const restore = descendants([view.el('pi-hidden-sessions')]).find(
     (element) => element.tagName === 'button' && /恢复/.test(element.text()),
   );
   assert(restore?.listeners.click, 'restore button is missing');
@@ -10164,4 +10164,123 @@ test('quick filters stale_30d and stale_90d switch cleanly and request matching 
   assert.equal(btn30.attributes['aria-pressed'], 'false');
   assert.equal(btn90.attributes['aria-pressed'], 'true');
   assert.match(btn90.textContent, /90 天前 \(1\)/);
+});
+
+test('trash view shows batch restore button on selection and posts selected or allMatching restore', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath = `${activePath}&view=trash`;
+  const trashedPi = {
+    key: 'session:t-pi',
+    sessionId: 't-pi',
+    sourceId: 'src-t-pi',
+    source: { id: 'src-t-pi', sessionId: 't-pi', status: 'cleaned', replies: 2 },
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 300,
+    tokenCount: 2,
+    cost: { amount: 0.004, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-02T10:00:00.000Z',
+    sessionName: null,
+    firstUser: 'Trashed Pi session',
+    loomDeleted: true,
+    trashKind: 'pi' as const,
+    deletedAt: '2026-04-03T00:00:00.000Z',
+    expiresAt: '2026-04-10T00:00:00.000Z',
+    piFileArchived: {
+      archiveName: 'a.jsonl.gz',
+      sha256: 'abc',
+      originalBytes: 120,
+      compressedBytes: 80,
+    },
+  };
+  const trashedLoom = {
+    key: 'session:t-loom',
+    sessionId: 't-loom',
+    sourceId: null,
+    conflict: false,
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    cost: { amount: 0.001, covered: 1, count: 1 },
+    model: 'gpt-5',
+    updated: '2026-04-01T10:00:00.000Z',
+    sessionName: null,
+    firstUser: 'Trashed Loom session',
+    loomDeleted: true,
+    trashKind: 'loom' as const,
+    deletedAt: '2026-04-03T00:00:00.000Z',
+    expiresAt: '2026-04-10T00:00:00.000Z',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 0,
+      trashTotal: 2,
+      selectableTotal: 0,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [],
+    }),
+    [trashPath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 2,
+      selectableTotal: 2,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [trashedPi, trashedLoom],
+    }),
+    '/api/home/sessions/restore': () => ({
+      ok: true,
+      restored: [
+        { key: 'session:t-pi', sessionId: 't-pi', kind: 'pi', piFileRestored: true },
+        { key: 'session:t-loom', sessionId: 't-loom', kind: 'loom' },
+      ],
+      failed: [],
+      restoredFromArchiveCount: 1,
+    }),
+  });
+
+  // Hidden in active view
+  assert.equal(app.el('restore-sessions').hidden, true);
+
+  // Switch to Trash view -> still hidden until rows are selected
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(app.el('restore-sessions').hidden, true);
+
+  // Select all rows on page -> restore button appears with count (2)
+  app.el('select-all-sessions').listeners.change?.();
+  assert.equal(app.el('restore-sessions').hidden, false);
+  assert.match(app.el('restore-sessions').textContent, /恢复所选 \(2\)/);
+
+  // Click batch restore -> confirm modal -> sends sessions array to /api/home/sessions/restore
+  app.el('restore-sessions').listeners.click?.();
+  await tick();
+  assert.match(app.el('confirm-modal-title').textContent, /批量恢复会话/);
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+
+  const restoreCall = app.calls.find((call) => call.path === '/api/home/sessions/restore');
+  assert.ok(restoreCall);
+  const sent = JSON.parse(restoreCall.body ?? '{}');
+  assert.equal(sent.sessions.length, 2);
+  assert.deepEqual(sent.sessions.map((s: { sessionId: string }) => s.sessionId).sort(), [
+    't-loom',
+    't-pi',
+  ]);
 });

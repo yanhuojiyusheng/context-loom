@@ -21,6 +21,7 @@ import {
   restoreArchivedPiFile,
 } from '../src/pi-trash.ts';
 import { createLoomServer } from '../src/server.ts';
+import { Storage } from '../src/storage.ts';
 
 function piSessionJsonl(sessionId: string, cwd: string, prompt: string, reply: string): string {
   return [
@@ -334,6 +335,161 @@ test('home delete archives Pi files into Loom trash, blocks running Pi sessions,
     assert.equal(purgeRes.status, 200);
     const trashFilesAfterPurge = await readdir(piTrashDir(dataDir));
     assert.equal(trashFilesAfterPurge.length, 0);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/home/sessions/restore supports batch sessions and allMatching with partial conflict handling', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-batch-restore-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const projectDir = join(root, 'repo-batch');
+  await mkdir(projectDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const fileA = join(projectDir, 'batch-a.jsonl');
+  const fileB = join(projectDir, 'batch-b.jsonl');
+  const contentA = `${piSessionJsonl('batch-a', '/repo/batch', 'Batch A prompt', 'Batch A reply')}\n`;
+  const contentB = `${piSessionJsonl('batch-b', '/repo/batch', 'Batch B prompt', 'Batch B reply')}\n`;
+  await writeFile(fileA, contentA, 'utf8');
+  await writeFile(fileB, contentB, 'utf8');
+
+  // Seed one Loom-only session
+  const seed = new Storage(join(dataDir, 'loom.sqlite'));
+  seed.create({
+    id: 'req-loom-batch',
+    sessionId: 'batch-loom',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    request: {
+      protocol: 'openai',
+      endpoint: '/v1/chat/completions',
+      method: 'POST',
+      url: 'https://example.test/v1/chat/completions',
+      headers: {},
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Loom batch prompt' }] },
+    },
+    summary: { model: 'gpt-5', firstUser: 'Loom batch prompt' },
+  });
+  seed.complete('req-loom-batch', { status: 'complete', response: { ok: true } });
+  seed.close();
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+
+    const syncRes = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.ok(syncRes.status === 200 || syncRes.status === 202);
+
+    let activeRows: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
+    for (let i = 0; i < 80; i++) {
+      const res = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+      const body = (await res.json()) as {
+        total: number;
+        stale?: boolean;
+        rows: typeof activeRows;
+      };
+      if (body.total >= 3 && !body.stale) {
+        activeRows = body.rows;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(activeRows.length, 3);
+
+    // Move all 3 sessions to Trash, archiving Pi files
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: activeRows.map((r) => ({
+          key: r.key,
+          sessionId: r.sessionId,
+          sourceId: r.sourceId,
+        })),
+        archivePiFiles: true,
+      }),
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(existsSync(fileA), false);
+    assert.equal(existsSync(fileB), false);
+
+    // Put a blocking file at fileB to verify overwrite protection & partial restore
+    await writeFile(fileB, 'blocker-content', 'utf8');
+
+    const trashRes = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&view=trash&format=summary`,
+    );
+    const trashBody = (await trashRes.json()) as {
+      total: number;
+      rows: Array<{ key: string; sessionId: string; sourceId: string | null }>;
+    };
+    assert.equal(trashBody.total, 3);
+
+    const batchRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: trashBody.rows.map((r) => ({
+          key: r.key,
+          sessionId: r.sessionId,
+          sourceId: r.sourceId,
+        })),
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchBody = (await batchRes.json()) as {
+      ok: boolean;
+      restored: Array<{ sessionId: string; kind: string; piFileRestored?: boolean }>;
+      failed: Array<{ sessionId: string; error: string }>;
+      restoredFromArchiveCount: number;
+    };
+    assert.equal(batchBody.ok, true);
+    assert.equal(batchBody.restoredFromArchiveCount, 1);
+    assert.deepEqual(batchBody.restored.map((r) => r.sessionId).sort(), ['batch-a', 'batch-loom']);
+    assert.deepEqual(
+      batchBody.failed.map((f) => f.sessionId),
+      ['batch-b'],
+    );
+    assert.equal(await readFile(fileA, 'utf8'), contentA);
+    assert.equal(await readFile(fileB, 'utf8'), 'blocker-content');
+
+    // Remove the blocking file, then restore remaining Trash using allMatching: true
+    await rm(fileB);
+    const allRestoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true }),
+    });
+    assert.equal(allRestoreRes.status, 200);
+    const allRestoreBody = (await allRestoreRes.json()) as {
+      restored: Array<{ sessionId: string }>;
+      failed: unknown[];
+      restoredFromArchiveCount: number;
+    };
+    assert.deepEqual(
+      allRestoreBody.restored.map((r) => r.sessionId),
+      ['batch-b'],
+    );
+    assert.equal(allRestoreBody.failed.length, 0);
+    assert.equal(allRestoreBody.restoredFromArchiveCount, 1);
+    assert.equal(await readFile(fileB, 'utf8'), contentB);
+
+    const finalTrashRes = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&view=trash&format=summary`,
+    );
+    const finalTrashBody = (await finalTrashRes.json()) as { total: number };
+    assert.equal(finalTrashBody.total, 0);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>
