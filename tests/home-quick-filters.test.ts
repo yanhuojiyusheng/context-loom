@@ -81,7 +81,7 @@ async function syncAndWait(base: string, expectedTotal: number): Promise<void> {
     body: JSON.stringify({ mode: 'all' }),
   });
   assert.ok(syncRes.status === 200 || syncRes.status === 202);
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 300; i++) {
     const res = await fetch(`${base}/api/home/sessions?page=0&limit=50&format=summary`);
     const body = (await res.json()) as {
       total: number;

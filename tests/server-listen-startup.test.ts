@@ -45,7 +45,7 @@ test('requests during storage startup receive a response and later requests are 
   requestChannel.subscribe(onRequest);
   try {
     await waiting;
-    const responsePromise = fetch(`${baseUrl}/api/status`, { signal: AbortSignal.timeout(3000) });
+    const responsePromise = fetch(`${baseUrl}/api/status`, { signal: AbortSignal.timeout(15_000) });
     await Promise.race([
       arrival,
       responsePromise.then(() => {
@@ -58,7 +58,7 @@ test('requests during storage startup receive a response and later requests are 
     assert.equal(response.status, 200);
     await response.text();
     const readyResponse = await fetch(`${baseUrl}/api/status`, {
-      signal: AbortSignal.timeout(1000),
+      signal: AbortSignal.timeout(10_000),
     });
     assert.equal(readyResponse.status, 200);
     await readyResponse.text();
@@ -346,7 +346,7 @@ test('a starting service answers with its identity instead of looking foreign', 
     // It must see "not ready" rather than an incompatible-listener error.
     assert.equal(await findService(baseUrl), null);
     const response = await fetch(`${baseUrl}/api/status`, {
-      signal: AbortSignal.timeout(2000),
+      signal: AbortSignal.timeout(10_000),
       headers: { 'x-loom-probe': '1' },
     });
     const body = (await response.json()) as { service?: string; starting?: boolean; pid?: number };

@@ -45,6 +45,9 @@ jobs:
       - run: pnpm version:check
       - run: pnpm build
       - run: pnpm test
+        env:
+          # Windows runner 并发 4 个测试进程 × 多工作线程易引发 NTFS/Defender 争抢导致偶发超时。
+          LOOM_TEST_CONCURRENCY: ${{ matrix.os == 'windows-latest' && '2' || '' }}
       - run: pnpm test:pi
         if: matrix.os == 'ubuntu-latest'
       # 覆盖率仅手动触发观察、不设门槛，避免每次 push 重复跑两遍全量测试。

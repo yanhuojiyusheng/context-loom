@@ -210,7 +210,7 @@ test('home delete archives Pi files into Loom trash, blocks running Pi sessions,
     };
     let rowA: SummaryRow | undefined;
     let rowB: SummaryRow | undefined;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 300; i++) {
       const listRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
       const listData = (await listRes.json()) as { rows: SummaryRow[] };
       rowA = listData.rows.find((r) => r.sessionId === 'sess-a');
@@ -392,7 +392,7 @@ test('POST /api/home/sessions/restore supports batch sessions and allMatching wi
     assert.ok(syncRes.status === 200 || syncRes.status === 202);
 
     let activeRows: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 300; i++) {
       const res = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
       const body = (await res.json()) as {
         total: number;

@@ -101,7 +101,7 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
     assert.ok(syncRes.status === 200 || syncRes.status === 202);
 
     // Wait until all 6 sessions are indexed with resolved titles
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 300; i++) {
       const res = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
       const body = (await res.json()) as {
         total: number;

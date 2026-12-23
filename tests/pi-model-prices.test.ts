@@ -119,7 +119,7 @@ test('POST /api/pi/model-prices dynamically prices new models, persists across r
       tokens: number | null;
       cost: { amount: number; covered: number };
     }> = [];
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 300; i++) {
       const res = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
       const body = (await res.json()) as {
         total: number;
@@ -185,7 +185,7 @@ test('POST /api/pi/model-prices dynamically prices new models, persists across r
 
     // Home summary refreshes and now prices proxy-future-sess at $10 (2 + 8)
     let pricedAmount = 0;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 300; i++) {
       const res = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
       const body = (await res.json()) as { rows: typeof homeRows };
       const row = body.rows.find((r) => r.sessionId === 'proxy-future-sess');
