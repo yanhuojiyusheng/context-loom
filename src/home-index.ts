@@ -106,7 +106,7 @@ export interface HomeSessionRow {
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
-  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v1`;
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2`;
 }
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;

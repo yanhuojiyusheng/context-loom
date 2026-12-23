@@ -256,7 +256,7 @@ export function providerLabel(record: CostRecord): string {
       if (pattern.test(parsed.model)) return vendor;
     }
   }
-  return explicit ?? providerFromUpstream(record.upstream) ?? '未知供应商';
+  return explicit ?? providerFromUpstream(record.upstream) ?? 'Unknown provider';
 }
 
 export function modelLabel(record: CostRecord): string {
@@ -277,7 +277,7 @@ export function modelLabel(record: CostRecord): string {
     return parsed.model;
   }
   if (costModel) return splitQualifiedModel(costModel).model;
-  return '未知模型';
+  return 'Unknown model';
 }
 
 export function modelUsageByDay(records: readonly CostRecord[]): ModelUsage[] {

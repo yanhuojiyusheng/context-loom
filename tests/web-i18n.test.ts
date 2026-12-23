@@ -135,6 +135,15 @@ test('clicking #lang-toggle switches language, persists choice, updates static D
   assert.equal(byId.get('lang-toggle')?.textContent, 'EN');
   assert.equal(byId.get('settings-btn')?.textContent, '设置');
   assert.equal(mod.displayProvider('未知供应商'), '未知供应商');
+  assert.equal(mod.displayProvider('Unknown provider'), '未知供应商');
+  assert.equal(mod.displayModel('未知模型'), '未知模型');
+  assert.equal(mod.displayModel('Unknown model'), '未知模型');
+  assert.equal(mod.displaySessionTitle('Audit: 检查'), '审核：检查');
+  assert.equal(mod.displaySessionTitle('审核：检查'), '审核：检查');
+  assert.equal(mod.displaySessionTitle('[Subagent · scout] task'), '[子 agent · scout] task');
+  assert.equal(mod.displaySessionTitle('[子 agent · scout] task'), '[子 agent · scout] task');
+  assert.equal(mod.displaySessionTitle('Untitled session'), '未指定会话');
+  assert.equal(mod.displaySessionTitle('未指定会话'), '未指定会话');
 
   // Switch to English
   byId.get('lang-toggle')?.click();
@@ -149,7 +158,16 @@ test('clicking #lang-toggle switches language, persists choice, updates static D
   assert.equal(themeAuto.textContent, 'System');
   assert.equal(themeDark.textContent, 'Pine · Dark');
   assert.equal(mod.displayProvider('未知供应商'), 'Unknown Provider');
+  assert.equal(mod.displayProvider('Unknown provider'), 'Unknown Provider');
   assert.equal(mod.displayProvider('OpenAI'), 'OpenAI');
+  assert.equal(mod.displayModel('未知模型'), 'Unknown Model');
+  assert.equal(mod.displayModel('Unknown model'), 'Unknown Model');
+  assert.equal(mod.displaySessionTitle('审核：检查'), 'Audit: 检查');
+  assert.equal(mod.displaySessionTitle('Audit: 检查'), 'Audit: 检查');
+  assert.equal(mod.displaySessionTitle('[子 agent · scout] task'), '[Subagent · scout] task');
+  assert.equal(mod.displaySessionTitle('[Subagent · scout] task'), '[Subagent · scout] task');
+  assert.equal(mod.displaySessionTitle('未指定会话'), 'Untitled session');
+  assert.equal(mod.displaySessionTitle('Untitled session'), 'Untitled session');
   assert.deepEqual(events, ['listener:en', 'toggled:en']);
 
   // Switch back to Chinese

@@ -13,7 +13,7 @@ import {
   tokenCount,
   tokenOrUnknown,
 } from './format.js';
-import { displayProvider, locale, t } from './i18n.js';
+import { canonicalModelName, displayModel, displayProvider, locale, t } from './i18n.js';
 import type { CacheStats, Detail, HomeCostTotal, ModelUsage, PiSource, Summary } from './types.js';
 
 export interface HomeCostChartState {
@@ -134,23 +134,27 @@ export function activeChartModelFilter(): {
     return {
       model: selectedChartDrillModel,
       provider: selectedChartModel,
-      label: `${selectedChartDrillModel} · ${displayProvider(providerDisplayName(selectedChartModel))}`,
+      label: `${displayModel(selectedChartDrillModel)} · ${displayProvider(providerDisplayName(selectedChartModel))}`,
     };
   }
   if (modelChartSplit === 'modelAt') {
     if (!selectedChartModel) return null;
     const sep = selectedChartModel.indexOf('\0');
-    if (sep < 0) return { model: selectedChartModel, provider: '', label: selectedChartModel };
+    if (sep < 0) {
+      const model = canonicalModelName(selectedChartModel);
+      return { model, provider: '', label: displayModel(model) };
+    }
     const provider = selectedChartModel.slice(0, sep);
-    const model = selectedChartModel.slice(sep + 1);
+    const model = canonicalModelName(selectedChartModel.slice(sep + 1));
     return {
       model,
       provider,
-      label: `${model} · ${displayProvider(providerDisplayName(provider))}`,
+      label: `${displayModel(model)} · ${displayProvider(providerDisplayName(provider))}`,
     };
   }
   if (!selectedChartModel) return null;
-  return { model: selectedChartModel, provider: '', label: selectedChartModel };
+  const model = canonicalModelName(selectedChartModel);
+  return { model, provider: '', label: displayModel(model) };
 }
 
 export function clearChartModelFilter(): void {
@@ -271,7 +275,7 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
       const model =
         slash > 0 && rawModel.slice(0, slash).trim() === provider
           ? rawModel.slice(slash + 1).trim() || rawModel
-          : row.model;
+          : canonicalModelName(row.model);
       const key = JSON.stringify([row.day, provider, model]);
       const value = rawGroups.get(key) ?? {
         ...row,
@@ -373,8 +377,11 @@ export function modelUsageChart(panel = node('section', undefined, 'model-chart'
     effectiveSplit === 'provider'
       ? { label: displayProvider(providerDisplayName(row.provider)) }
       : effectiveSplit === 'modelAt'
-        ? { label: row.model, at: ` · ${displayProvider(providerDisplayName(row.provider))}` }
-        : { label: row.model };
+        ? {
+            label: displayModel(row.model),
+            at: ` · ${displayProvider(providerDisplayName(row.provider))}`,
+          }
+        : { label: displayModel(row.model) };
 
   const metricOf = (bucket: { tokens: number; amount: number; count: number }) =>
     bucket[modelChartMetric];

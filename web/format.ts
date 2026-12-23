@@ -1,4 +1,4 @@
-import { t } from './i18n.js';
+import { canonicalProviderName, t } from './i18n.js';
 import type {
   BackendProfile,
   CacheStats,
@@ -406,12 +406,13 @@ const FRONTEND_MODEL_PROVIDERS: ReadonlyArray<[RegExp, string]> = [
 ];
 
 export function inferRowProvider(row: ModelUsage): string {
-  if (typeof row.provider === 'string' && row.provider.trim()) return row.provider.trim();
+  if (typeof row.provider === 'string' && row.provider.trim())
+    return canonicalProviderName(row.provider.trim());
   let model = row.model.trim();
   if (model.toLowerCase().startsWith('magpie/') && model.slice(7).includes('/')) {
     model = model.slice(7).trim();
   }
-  if (model.toLowerCase().startsWith('group/')) return '未知供应商';
+  if (model.toLowerCase().startsWith('group/')) return 'Unknown provider';
   const slash = model.indexOf('/');
   if (slash > 0) {
     const prefix = model.slice(0, slash).trim();
@@ -420,7 +421,7 @@ export function inferRowProvider(row: ModelUsage): string {
   for (const [pattern, vendor] of FRONTEND_MODEL_PROVIDERS) {
     if (pattern.test(model)) return vendor;
   }
-  return '未知供应商';
+  return 'Unknown provider';
 }
 
 export function providerDisplayName(provider: string): string {

@@ -33,7 +33,7 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
     [
       {
         day: '2026-01-02',
-        provider: '未知供应商',
+        provider: 'Unknown provider',
         model: 'model-a',
         tokens: 13,
         tokenCount: 1,
@@ -43,8 +43,8 @@ test('model usage groups by UTC date and retains missing-data coverage', () => {
       },
       {
         day: '2026-01-02',
-        provider: '未知供应商',
-        model: '未知模型',
+        provider: 'Unknown provider',
+        model: 'Unknown model',
         tokens: 6,
         tokenCount: 1,
         amount: 0,
@@ -124,7 +124,7 @@ test('group/* is treated as a routing group rather than a provider, and 3-layer 
     }),
     'openai',
   );
-  assert.equal(providerLabel({ model: 'group/sol' }), '未知供应商');
+  assert.equal(providerLabel({ model: 'group/sol' }), 'Unknown provider');
   assert.equal(modelLabel({ model: 'group/sol' }), 'group/sol');
   assert.equal(providerLabel({ model: 'magpie/opendesign/deepseek-v4.1-flash-eco' }), 'opendesign');
   assert.equal(
@@ -179,7 +179,7 @@ test('provider attribution prefers explicit pi provider, inherits on reconcile, 
       model: 'private-model',
       upstream: 'http://127.0.0.1:8317/v1/chat/completions',
     }),
-    '未知供应商',
+    'Unknown provider',
   );
   const reconciled = reconcileSessionRecords(
     [

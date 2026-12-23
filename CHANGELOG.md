@@ -10,6 +10,7 @@
 ### Changed
 
 - Technical documentation and contributor instructions now open in English. Use the link below each title to switch languages.
+- API errors, Pi extension notifications, `loom logs` diagnostics, and built-in editing presets now use English. The web UI continues to support English and Simplified Chinese.
 
 ### Fixed
 

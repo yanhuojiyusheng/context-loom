@@ -15,7 +15,7 @@ export interface LoomSettings {
 }
 
 export const defaultToolPlaceholderTemplate =
-  '[已由 Context Loom 省略工具输出：{name}，约 {tokens} tokens]';
+  '[Tool output omitted by Context Loom: {name}, ~{tokens} tokens]';
 
 export function defaultLoomSettings(): LoomSettings {
   return {
@@ -294,8 +294,9 @@ export function builtinContextPresets(): ContextPreset[] {
   return [
     {
       id: 'builtin-slim-old-tools',
-      name: '瘦身旧工具输出',
-      description: '将早于最近 2 轮且超过 1,000 tokens 的工具输出替换为简短占位，保留配对骨架。',
+      name: 'Slim old tool outputs',
+      description:
+        'Replace tool outputs older than the last 2 turns and over 1,000 tokens with a short placeholder, preserving the call/result skeleton.',
       builtin: true,
       rules: [
         {
@@ -309,8 +310,9 @@ export function builtinContextPresets(): ContextPreset[] {
     },
     {
       id: 'builtin-strip-old-reasoning',
-      name: '剥离历史思考块',
-      description: '移除除最近 1 轮外的所有助手思考过程，保留正文与工具调用。',
+      name: 'Strip old reasoning blocks',
+      description:
+        'Remove assistant reasoning outside the most recent turn while keeping message text and tool calls.',
       builtin: true,
       rules: [
         {

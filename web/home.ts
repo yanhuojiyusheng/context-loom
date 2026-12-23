@@ -21,7 +21,7 @@ import {
   trashRetentionDays,
   workspaceFilterLabel,
 } from './format.js';
-import { displayProvider, locale, t } from './i18n.js';
+import { displayModel, displayProvider, displaySessionTitle, locale, t } from './i18n.js';
 import {
   markNoHistorySession,
   markPiCapture,
@@ -270,7 +270,10 @@ function renderSessionModelFilterChip(): void {
     sessionModelFilterChip.replaceChildren();
     return;
   }
-  const label = formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter));
+  const label = formatSessionModelLabel(
+    displayModel(sessionModelFilter),
+    displayProvider(sessionProviderFilter),
+  );
   const text = node('span', t(`模型：${label}`, `Model: ${label}`), 'session-model-filter-text');
   text.title = t(
     `当前仅显示至少有一次请求使用过「${label}」的会话`,
@@ -785,7 +788,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const categoryChoice = { loom: true, pi: true };
   let archivePiFiles = false;
   const displayedModelLabel = sessionModelFilter
-    ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
+    ? formatSessionModelLabel(
+        displayModel(sessionModelFilter),
+        displayProvider(sessionProviderFilter),
+      )
     : '';
   const activeSpec = homeView === 'active' ? quickFilterSpec(sessionQuickFilter) : undefined;
   const filterScopeText = [
@@ -1320,7 +1326,10 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
   const displayedModelLabel = sessionModelFilter
-    ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
+    ? formatSessionModelLabel(
+        displayModel(sessionModelFilter),
+        displayProvider(sessionProviderFilter),
+      )
     : '';
   const filterScopeText = [
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
@@ -2360,6 +2369,7 @@ function renderHomeSummary(): void {
         isExpanded ? 'session-row session-dup-group is-expanded' : 'session-row session-dup-group',
       );
       groupRow.dataset.dupGroupKey = group.groupKey;
+      const displayGroupTitle = displaySessionTitle(group.title);
 
       const selectCell = node('td', undefined, 'session-select-col is-clickable');
       const groupCheckbox = node('input') as HTMLInputElement;
@@ -2367,8 +2377,8 @@ function renderHomeSummary(): void {
       groupCheckbox.setAttribute(
         'aria-label',
         t(
-          `选择整组重复会话 ${group.title} (${group.count})`,
-          `Select all ${group.count} duplicate sessions for ${group.title}`,
+          `选择整组重复会话 ${displayGroupTitle} (${group.count})`,
+          `Select all ${group.count} duplicate sessions for ${displayGroupTitle}`,
         ),
       );
       const applyGroupSelection = (checked: boolean) => {
@@ -2408,8 +2418,8 @@ function renderHomeSummary(): void {
       toggleBtn.setAttribute(
         'aria-label',
         isExpanded
-          ? t(`收起重复组 ${group.title}`, `Collapse duplicate group ${group.title}`)
-          : t(`展开重复组 ${group.title}`, `Expand duplicate group ${group.title}`),
+          ? t(`收起重复组 ${displayGroupTitle}`, `Collapse duplicate group ${displayGroupTitle}`)
+          : t(`展开重复组 ${displayGroupTitle}`, `Expand duplicate group ${displayGroupTitle}`),
       );
       const toggleGroup = () => {
         if (expandedDuplicateGroups.has(group.groupKey)) {
@@ -2424,8 +2434,8 @@ function renderHomeSummary(): void {
         toggleGroup();
       });
 
-      const titleSpan = node('span', group.title, 'session-dup-title');
-      titleSpan.title = group.title;
+      const titleSpan = node('span', displayGroupTitle, 'session-dup-title');
+      titleSpan.title = displayGroupTitle;
       const countBadge = node(
         'span',
         t(`${group.count} 个重复`, `${group.count} duplicates`),
@@ -2520,7 +2530,10 @@ function renderHomeSummary(): void {
   if (isEmptyList) {
     const row = node('tr');
     const modelLabelText = sessionModelFilter
-      ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
+      ? formatSessionModelLabel(
+          displayModel(sessionModelFilter),
+          displayProvider(sessionProviderFilter),
+        )
       : '';
     const workspaceLabelText = sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
     const modelWorkspaceScopeZh =

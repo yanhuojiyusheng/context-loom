@@ -1378,7 +1378,7 @@ test('compact home summary filters sessions by title with sorting and pagination
     ).json();
     assert.equal(replaced.total, 0);
 
-    // Case-insensitive English + subagent prefix + fallback sessionId.
+    // Case-insensitive English + Chinese/canonical subagent prefix + fallback sessionId.
     const english = await (
       await fetch(
         `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('context loom')}`,
@@ -1394,6 +1394,13 @@ test('compact home summary filters sessions by title with sorting and pagination
     ).json();
     assert.equal(agent.total, 1);
     assert.equal(agent.rows[0].sessionId, 's-subagent');
+    const englishAgent = await (
+      await fetch(
+        `${base}/api/home/sessions?format=summary&q=${encodeURIComponent('Subagent researcher')}`,
+      )
+    ).json();
+    assert.equal(englishAgent.total, 1);
+    assert.equal(englishAgent.rows[0].sessionId, 's-subagent');
 
     const fallback = await (
       await fetch(`${base}/api/home/sessions?format=summary&q=${encodeURIComponent('ALPHA')}`)

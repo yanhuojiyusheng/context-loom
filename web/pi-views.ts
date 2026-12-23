@@ -41,7 +41,7 @@ import {
   tokenCount,
   tokenLabel,
 } from './format.js';
-import { displayProvider, locale, t } from './i18n.js';
+import { displayModel, displayProvider, locale, t } from './i18n.js';
 import {
   clearDiffJumpFocus,
   groupBlock,
@@ -420,7 +420,7 @@ export function drawPiCurrent(result: PiCurrentView): void {
   } else {
     setMetaPills([
       { text: new Date(snapshot.capturedAt).toLocaleString(locale()), tone: 'muted' },
-      { text: snapshot.model?.id ?? t('未知模型', 'Unknown Model'), tone: 'mono' },
+      { text: displayModel(snapshot.model?.id ?? t('未知模型', 'Unknown Model')), tone: 'mono' },
       {
         text: t(
           `思考 ${snapshot.thinkingLevel ?? '默认'}`,
@@ -989,10 +989,11 @@ export function piUsageText(usage: Record<string, unknown>): string {
 }
 
 export function piModelLabel(message: Record<string, unknown>): string | undefined {
-  const requested = typeof message.model === 'string' && message.model ? message.model : undefined;
+  const requested =
+    typeof message.model === 'string' && message.model ? displayModel(message.model) : undefined;
   const actual =
     typeof message.responseModel === 'string' && message.responseModel
-      ? message.responseModel
+      ? displayModel(message.responseModel)
       : undefined;
   return requested && actual && requested !== actual
     ? `${requested} → ${actual}`

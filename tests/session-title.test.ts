@@ -4,7 +4,64 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { firstUserText } from '../src/server.ts';
-import { firstUserTitle, readSourceTitle, titlePreview } from '../src/session-title.ts';
+import {
+  duplicateTitleKey,
+  firstUserTitle,
+  homeRowTitle,
+  isTitleContinuation,
+  matchesSessionTitle,
+  readSourceTitle,
+  titlePreview,
+} from '../src/session-title.ts';
+
+test('home row titles use English sentinels while preserving Chinese continuation input', () => {
+  assert.equal(isTitleContinuation('继续'), true);
+  assert.equal(isTitleContinuation('继续执行！'), true);
+  assert.equal(isTitleContinuation('continue'), true);
+  assert.equal(isTitleContinuation('continue the work'), false);
+  assert.equal(
+    homeRowTitle({
+      sessionId: 's-audit',
+      firstUser: 'audit prompt',
+      question: { goalId: 'g-1', objective: '修复缓存统计' },
+    }),
+    'Audit: 修复缓存统计',
+  );
+  assert.equal(
+    homeRowTitle({
+      sessionId: 's-subagent',
+      sessionName: 'subagent-scout-0194abcc-8327-4fbc-b025-374f47fe22eb-1',
+      firstUser: 'Task: inspect logs',
+    }),
+    '[Subagent · scout] inspect logs',
+  );
+  assert.equal(homeRowTitle({ sessionId: '' }), 'Untitled session');
+  assert.equal(
+    duplicateTitleKey({ sessionId: '', firstUser: null }),
+    null,
+    'untitled sentinel is not grouped as duplicate',
+  );
+  assert.deepEqual(
+    duplicateTitleKey({
+      sessionId: 's-subagent',
+      sessionName: 'subagent-scout-0194abcc-8327-4fbc-b025-374f47fe22eb-1',
+      firstUser: 'Task: inspect logs',
+    }),
+    { key: '[subagent · scout] inspect logs', title: '[Subagent · scout] inspect logs' },
+  );
+  assert.equal(
+    matchesSessionTitle('[Subagent · researcher] 分析缓存', 'subagent researcher'),
+    true,
+  );
+  assert.equal(
+    matchesSessionTitle('[Subagent · researcher] 分析缓存', '子 agent researcher'),
+    true,
+  );
+  assert.equal(matchesSessionTitle('Audit: 修复缓存统计', '审核：修复缓存统计'), true);
+  assert.equal(matchesSessionTitle('审核：修复缓存统计', '审核：修复缓存统计'), true);
+  assert.equal(matchesSessionTitle('[Subagent · researcher] 分析缓存', '子 agent other'), false);
+  assert.equal(matchesSessionTitle('继续排查缓存问题', '继续'), true);
+});
 
 test('old Pi source titles use only a bounded validated file prefix', () => {
   const root = mkdtempSync(join(tmpdir(), 'loom-title-prefix-'));

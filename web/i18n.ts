@@ -56,10 +56,43 @@ export function t(zh: string, en: string): string {
   return currentLang === 'en' ? en : zh;
 }
 
-/** Localize backend sentinel labels (like `'未知供应商'`) only for display without altering filter keys. */
+export function canonicalProviderName(provider: string): string {
+  const normalized = provider.trim().toLocaleLowerCase();
+  return normalized === '未知供应商' || normalized === 'unknown provider'
+    ? 'Unknown provider'
+    : provider;
+}
+
+export function canonicalModelName(model: string): string {
+  const normalized = model.trim().toLocaleLowerCase();
+  return normalized === '未知模型' || normalized === 'unknown model' ? 'Unknown model' : model;
+}
+
+/** Localize backend sentinel labels (legacy Chinese and canonical English) only for display. */
 export function displayProvider(name: string): string {
-  if (name === '未知供应商') return t('未知供应商', 'Unknown Provider');
+  if (canonicalProviderName(name) === 'Unknown provider')
+    return t('未知供应商', 'Unknown Provider');
   return name;
+}
+
+export function displayModel(name: string): string {
+  if (canonicalModelName(name) === 'Unknown model') return t('未知模型', 'Unknown Model');
+  return name;
+}
+
+/** Localize backend session-title sentinels (legacy Chinese and canonical English) for display. */
+export function displaySessionTitle(title: string): string {
+  const audit = title.match(/^(?:Audit:|审核：)\s*(.*)$/su);
+  if (audit) return t(`审核：${audit[1]}`, `Audit: ${audit[1]}`);
+  const subagent = title.match(/^\[(?:Subagent|子 agent) · ([^\]]*)\]\s*(.*)$/su);
+  if (subagent)
+    return t(
+      `[子 agent · ${subagent[1]}] ${subagent[2]}`,
+      `[Subagent · ${subagent[1]}] ${subagent[2]}`,
+    );
+  if (title === 'Untitled session' || title === '未指定会话')
+    return t('未指定会话', 'Untitled session');
+  return title;
 }
 
 export function onLangChange(listener: (lang: Lang) => void): () => void {

@@ -60,14 +60,14 @@ export function homeRowTitle(row: {
     (value): value is string => Boolean(value),
   );
   const first = candidates.find((text) => !isTitleContinuation(text)) ?? candidates[0];
-  const auditTitle = row.question ? `审核：${row.question.objective || row.question.goalId}` : '';
+  const auditTitle = row.question ? `Audit: ${row.question.objective || row.question.goalId}` : '';
   const title =
     (named && !agent ? unmarked(named) : '') ||
     auditTitle ||
     (agent ? first?.replace(/^Task:\s*/iu, '').split(/\r?\n/u)[0] : first) ||
     row.sessionId ||
-    '未指定会话';
-  return agent ? `[子 agent · ${agent}] ${title}` : title;
+    'Untitled session';
+  return agent ? `[Subagent · ${agent}] ${title}` : title;
 }
 export function duplicateTitleKey(row: {
   sessionId: string;
@@ -77,14 +77,30 @@ export function duplicateTitleKey(row: {
   source?: Record<string, unknown>;
 }): { key: string; title: string } | null {
   const title = homeRowTitle(row).replace(/\s+/gu, ' ').trim();
-  if (!title || title === row.sessionId || title === '未指定会话') return null;
+  if (!title || title === row.sessionId || title === 'Untitled session') return null;
   return { key: title.toLocaleLowerCase(), title };
 }
-export function matchesSessionTitle(title: string, query: string): boolean {
+function matchesTitleTerms(target: string, query: string): boolean {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   if (!terms.length) return true;
-  const target = title.toLocaleLowerCase();
   return terms.every((term) => target.includes(term));
+}
+const legacySubagentQuery = /^子\s*agent/iu;
+const legacyAuditQuery = /^审核：?/u;
+
+export function matchesSessionTitle(title: string, query: string): boolean {
+  const target = title.toLocaleLowerCase();
+  if (matchesTitleTerms(target, query)) return true;
+  // 中文搜索词仍可匹配已生成的英文标题前缀，同时保留对中文原标题的直接匹配。
+  const trimmed = query.trim();
+  const matchesLegacySubagent =
+    legacySubagentQuery.test(trimmed) && target.startsWith('[subagent ·');
+  const matchesLegacyAudit = legacyAuditQuery.test(trimmed) && target.startsWith('audit:');
+  if (!matchesLegacySubagent && !matchesLegacyAudit) return false;
+  const translated = trimmed
+    .replace(legacySubagentQuery, 'Subagent')
+    .replace(legacyAuditQuery, 'Audit: ');
+  return matchesTitleTerms(target, translated);
 }
 export function readSourceTitle(source: Record<string, unknown> | undefined): string | null {
   if (!source || typeof source.path !== 'string' || typeof source.root !== 'string') return null;

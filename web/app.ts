@@ -60,7 +60,15 @@ import {
   renderHomeOverview,
   syncHomeModelFilter,
 } from './home.js';
-import { applyStaticI18n, getLang, initLangToggle, locale, onLangChange, t } from './i18n.js';
+import {
+  applyStaticI18n,
+  displayModel,
+  getLang,
+  initLangToggle,
+  locale,
+  onLangChange,
+  t,
+} from './i18n.js';
 import {
   clearDiffJumpFocus,
   contextEnv,
@@ -460,7 +468,10 @@ function render() {
   const captureText = piCaptureLabel(detail.piCapture);
   setMetaPills([
     { text: new Date(detail.createdAt).toLocaleString(locale()), tone: 'muted' },
-    { text: String(request.model ?? t('未知模型', 'Unknown Model')), tone: 'mono' },
+    {
+      text: displayModel(String(request.model ?? t('未知模型', 'Unknown Model'))),
+      tone: 'mono',
+    },
     {
       text: reconstructed
         ? t('Pi 记录还原', 'Reconstructed from Pi')
@@ -956,7 +967,9 @@ function renderPending(id: string) {
     setMetaPills([
       { text: new Date(summary.createdAt).toLocaleString(locale()), tone: 'muted' },
       {
-        text: summary.model ?? summary.responseModel ?? t('未知模型', 'Unknown Model'),
+        text: displayModel(
+          summary.model ?? summary.responseModel ?? t('未知模型', 'Unknown Model'),
+        ),
         tone: 'mono',
       },
     ]);

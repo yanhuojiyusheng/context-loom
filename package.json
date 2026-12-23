@@ -48,7 +48,7 @@
     "start": "pnpm build && node src/cli.ts",
     "build": "tsc -p tsconfig.web.json",
     "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm docs:check && pnpm version:check && pnpm build",
-    "docs:check": "node scripts/check-docs-i18n.ts",
+    "docs:check": "node scripts/check-docs-i18n.ts --runtime",
     "test": "node scripts/test.ts",
     "test:pi": "pnpm build && node scripts/check-pi.ts",
     "test:coverage": "node scripts/test.ts --coverage",

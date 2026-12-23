@@ -51,6 +51,21 @@ function assertCountsMatch(
   assert.equal(preview.strippedReasoningCount, summary.strippedReasoningCount);
 }
 
+test('builtin presets and the default placeholder use English labels', () => {
+  assert.equal(
+    defaultLoomSettings().edit.toolPlaceholderTemplate,
+    '[Tool output omitted by Context Loom: {name}, ~{tokens} tokens]',
+  );
+  const presets = builtinContextPresets();
+  assert.equal(presets[0]?.name, 'Slim old tool outputs');
+  assert.match(presets[0]?.description ?? '', /Replace tool outputs older than the last 2 turns/);
+  assert.equal(presets[1]?.name, 'Strip old reasoning blocks');
+  assert.match(
+    presets[1]?.description ?? '',
+    /Remove assistant reasoning outside the most recent turn/,
+  );
+});
+
 test('OpenAI Chat Completions rewriter handles placeholder, paired tool deletion, replace, strip reasoning, insert and preset keep', () => {
   const bigOutput = 'error stack trace line '.repeat(450);
   const payload = {
@@ -89,7 +104,10 @@ test('OpenAI Chat Completions rewriter handles placeholder, paired tool deletion
   assert.equal(presetOnly.summary.placeholderCount, 1);
   assert.equal(presetOnly.summary.strippedReasoningCount, 1);
   const presetMsgs = presetOnly.payload.messages as Record<string, unknown>[];
-  assert.match(String(presetMsgs[3]?.content), /已由 Context Loom 省略工具输出：bash/);
+  assert.match(
+    String(presetMsgs[3]?.content),
+    /\[Tool output omitted by Context Loom: bash, ~[\d,]+ tokens\]/,
+  );
   assert.equal(presetMsgs[4]?.content, 'short file');
   assert.equal(presetMsgs[2]?.reasoning_content, undefined);
 
@@ -1287,8 +1305,14 @@ test('Anthropic multi-tool_result preset placeholder matches preview and rewrite
   const msgs = rewritten.payload.messages as Array<{ content: Array<Record<string, unknown>> }>;
   assert.equal(msgs[2]?.content.length, 2);
   assert.equal(item.effectiveText, extractVisibleText(msgs[2]?.content));
-  assert.match(String(msgs[2]?.content[0]?.content), /省略工具输出：read/);
-  assert.match(String(msgs[2]?.content[1]?.content), /省略工具输出：grep/);
+  assert.match(
+    String(msgs[2]?.content[0]?.content),
+    /\[Tool output omitted by Context Loom: read, ~[\d,]+ tokens\]/,
+  );
+  assert.match(
+    String(msgs[2]?.content[1]?.content),
+    /\[Tool output omitted by Context Loom: grep, ~[\d,]+ tokens\]/,
+  );
 
   const keepPlan: ContextEditPlan = {
     ops: [{ id: 'keep-msg', op: 'keep', anchor: item.anchor }],
