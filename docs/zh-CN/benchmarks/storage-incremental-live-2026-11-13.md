@@ -1,5 +1,7 @@
 # 增量存储上线验收：2026-11-13
 
+[English](../../benchmarks/storage-incremental-live-2026-11-13.md) | **简体中文**
+
 用户确认停服窗口后，从当时最新的 schema 11 主库执行迁移、逐条核验和可恢复发布，再启动服务。本次没有使用先前的验收副本覆盖主库。服务已运行 schema 12，WAL＋FULL。
 
 ## 真实主库
@@ -39,4 +41,4 @@
 
 ## 代码与范围
 
-实现位于主工作目录与增量工作树；本轮未提交或推送 Git。保存格式和结构对比接口见[说明](../storage-incremental.md)，原始数字见[JSON](storage-incremental-live-2026-11-13.json)。本轮提供结构差异 API，尚未增加逐行文本对比页面。
+实现位于主工作目录与增量工作树；本轮未提交或推送 Git。保存格式和结构对比接口见[说明](../storage-incremental.md)，原始数字见[JSON](../../benchmarks/storage-incremental-live-2026-11-13.json)。本轮提供结构差异 API，尚未增加逐行文本对比页面。

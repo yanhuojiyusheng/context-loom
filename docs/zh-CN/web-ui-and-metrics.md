@@ -1,5 +1,7 @@
 # 网页视图、Token 估算与费用计算
 
+[English](../web-ui-and-metrics.md) | **简体中文**
+
 本文说明 Context Loom 网页端的交互与展示规则、本地 Token 估算口径及模型费用计算方式。
 
 相关文档：[上下文模型与缓存影响](context-model.md) · [首页和会话加载](home-performance.md) · [Pi 当前与历史请求还原](pi-current.md)

@@ -1,5 +1,9 @@
 # Pi 当前统一请求渲染与历史格式验收（2026-11-14）
 
+[English](../../benchmarks/pi-current-rendering-live-2026-11-14.md) | **简体中文**
+
+[原始数据 (JSON)](../../benchmarks/pi-current-rendering-live-2026-11-14.json)
+
 已部署。请求视图与「Pi 当前」共用 `web/app.ts` 的 `renderContext`，Pi 数据经统一消息和工具转换后进入同一渲染流程。未创建 Git 提交或推送。
 
 ## 显示行为

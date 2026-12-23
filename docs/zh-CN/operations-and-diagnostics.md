@@ -1,5 +1,7 @@
 # CLI 运维、启停生命周期与诊断日志
 
+[English](../operations-and-diagnostics.md) | **简体中文**
+
 本文说明 `loom` 命令行工具的启停协调、数据维护命令（`backup` / `prune` / `status`）以及 `loom logs` 诊断日志系统。
 
 ## 启停与停机排空
@@ -25,6 +27,8 @@
 ## 诊断日志与 `loom logs`
 
 运行 `loom logs` 先展示最近 20 条诊断事件，再持续跟踪新事件（默认跟踪数据目录日志和备用启动日志 `~/.context-loom-startup.jsonl`，支持文件后续创建与轮换，按 `Ctrl+C` 退出）。
+
+默认摘要使用英文。例如，端口被占用时会显示 `Port 18900 is occupied by another service; Loom did not start [probe]`。使用 `--json` 可按结构化字段筛选和处理事件。
 
 ### 常用参数
 

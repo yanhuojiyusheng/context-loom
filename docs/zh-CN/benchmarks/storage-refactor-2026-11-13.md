@@ -1,5 +1,7 @@
 # 存储重构基准（2026-11-13）
 
+[English](../../benchmarks/storage-refactor-2026-11-13.md) | **简体中文**
+
 在同一台 Linux x64 / Node v24.20.0 主机上，以独立进程、同一份确定性输入对比 schema 10（提交 `96e2675`）和 schema 11。全部写入临时目录，没有读取真实历史数据库。
 
 | 项目                         |         旧版 |         新版 | 变化           |
@@ -14,7 +16,7 @@
 | 单来源完整历史读取 p95       |      5.77 ms |     23.00 ms | 解压有额外成本 |
 | 进程峰值 RSS                 |     248.3 MB |     261.3 MB | 增加约 5%      |
 
-原始结果：[旧版](storage-2026-11-13-old-repeat.json)、[新版](storage-2026-11-13-new-final.json)。本轮配对结果达到了列表至少快 3 倍、写入 p95 不超过旧版 2 倍的目标。I/O 抖动明显，首轮旧版 pi 写入 p95 曾为 36.7 ms；单轮结果不构成所有机器和负载下的保证。
+原始结果：[旧版](../../benchmarks/storage-2026-11-13-old-repeat.json)、[新版](../../benchmarks/storage-2026-11-13-new-final.json)。本轮配对结果达到了列表至少快 3 倍、写入 p95 不超过旧版 2 倍的目标。I/O 抖动明显，首轮旧版 pi 写入 p95 曾为 36.7 ms；单轮结果不构成所有机器和负载下的保证。
 
 ## 数据与测量范围
 
@@ -40,7 +42,7 @@
 
 补充了 10,000 个合成请求、300 个单元、共 3,000,000 条引用的独立数据库，验证大表复制与全量校验。4,096 行批次下，复制耗时 43.46 秒，逐值校验及完整性检查耗时 12.56 秒，3,000,000 条引用全部一致。数据库约 362 MB，不含大段 pi 正文，不能据此承诺整个多 GB 历史迁移也在一分钟内完成。
 
-原始结果：[迁移大表检查](storage-migration-2026-11-13.json)。可通过 `node scripts/storage-migration-benchmark.ts /tmp/loom-migration-scale.json` 复现；结果路径须尚不存在。脚本只使用并清理自己的临时数据库。
+原始结果：[迁移大表检查](../../benchmarks/storage-migration-2026-11-13.json)。可通过 `node scripts/storage-migration-benchmark.ts /tmp/loom-migration-scale.json` 复现；结果路径须尚不存在。脚本只使用并清理自己的临时数据库。
 
 ## 复现
 

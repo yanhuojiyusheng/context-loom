@@ -1,5 +1,7 @@
 # 请求优先与 Pi 当前上下文：部署验收
 
+[English](../../benchmarks/request-first-pi-current-live-2026-11-14.md) | **简体中文**
+
 日期：2026-11-14。实现已部署到本地服务，沿用 schema 12，无新增依赖。数据与文件大小是当时采样；服务恢复后会继续记录请求并重建派生缓存。
 
 ## 已完成的行为
@@ -36,4 +38,4 @@
 - 20 个部署文件与验证工作区一致；页面三页签顺序、编译产物及当前上下文接口核验通过。
 - 服务恢复后为 WAL + FULL，核验时写入失败、超时、队列拒绝和缺失计数均为 0。
 
-实现与使用方式见 [Pi 当前](../pi-current.md)，机器可读采样见 [验收数据](request-first-pi-current-live-2026-11-14.json)。本轮没有提交或推送 Git。
+实现与使用方式见 [Pi 当前](../pi-current.md)，机器可读采样见 [验收数据](../../benchmarks/request-first-pi-current-live-2026-11-14.json)。本轮没有提交或推送 Git。

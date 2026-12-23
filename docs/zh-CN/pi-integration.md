@@ -1,5 +1,7 @@
 # Pi 接入、离线补录与历史同步
 
+[English](../pi-integration.md) | **简体中文**
+
 本文说明 Context Loom 的 Pi 扩展安装、代理接管与故障直连回退、离线临时存档补录，以及 Pi 本地历史会话的只读同步机制。
 
 相关文档：[Pi 当前与历史请求还原](pi-current.md) · [会话读取、标题和 Pi 临时存档](session-reliability.md)

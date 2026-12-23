@@ -250,16 +250,16 @@ pnpm test:pi       # 真实 Pi 端到端验收（需联网安装固定版本 Pi�
 ## 详细技术文档
 
 - **接入与视图**
-  - [Pi 接入、离线补录与历史同步](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md)
-  - [Pi 当前与历史请求还原](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-current.md)
-  - [网页视图、Token 估算与费用计算](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/web-ui-and-metrics.md)
-  - [上下文模型与缓存影响](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/context-model.md)
+  - [Pi 接入、离线补录与历史同步](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)
+  - [Pi 当前与历史请求还原](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-current.md)
+  - [网页视图、Token 估算与费用计算](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/web-ui-and-metrics.md)
+  - [上下文模型与缓存影响](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/context-model.md)
 - **代理、运维与存储架构**
-  - [代理协议、API 与存储安全边界](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/proxy-and-storage.md)
-  - [CLI 运维、启停生命周期与诊断日志](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/operations-and-diagnostics.md)
-  - [会话读取、标题和 Pi 临时存档](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/session-reliability.md)
-  - [首页与会话加载性能设计](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/home-performance.md)
-  - [增量上下文存储（schema 12）](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/storage-incremental.md) · [SQLite 日志模式（WAL + FULL）](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/storage-journaling.md) · [存储升级与恢复](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/storage-migration.md)
+  - [代理协议、API 与存储安全边界](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/proxy-and-storage.md)
+  - [CLI 运维、启停生命周期与诊断日志](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/operations-and-diagnostics.md)
+  - [会话读取、标题和 Pi 临时存档](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/session-reliability.md)
+  - [首页与会话加载性能设计](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/home-performance.md)
+  - [增量上下文存储（schema 12）](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/storage-incremental.md) · [SQLite 日志模式（WAL + FULL）](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/storage-journaling.md) · [存储升级与恢复](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/storage-migration.md)
 
 ---
 

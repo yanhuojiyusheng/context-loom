@@ -1,5 +1,7 @@
 # 增量存储基准：2026-11-13
 
+[English](../../benchmarks/storage-incremental-2026-11-13.md) | **简体中文**
+
 本报告比较 schema 11 与本次 schema 12 增量实现。测试使用相同的确定性输入，在独立进程和独立临时目录运行；不读取运行中的数据库。新版本已完成用户确认的[现网切换](storage-incremental-live-2026-11-13.md)，本报告的合成对比仍来自独立临时目录。
 
 ## 工作负载与完整性
@@ -54,7 +56,7 @@ node scripts/storage-incremental-benchmark.ts \
   --requests 1000 --output /tmp/storage-incremental-new.json
 ```
 
-原始结果：[旧版](storage-incremental-2026-11-13-old.json)、[增量版](storage-incremental-2026-11-13-new.json)。
+原始结果：[旧版](../../benchmarks/storage-incremental-2026-11-13-old.json)、[增量版](../../benchmarks/storage-incremental-2026-11-13-new.json)。
 
 这是合成的长会话样本，文件系统缓存为热状态。旧缓存使用原有文件后端，新缓存使用同一存储实现的同步适配器；未计入 HTTP 和 worker 调度。Pi 批次仅两个样本，不据此判断批量导入性能。数值受机器、磁盘和 GC 影响，也不代表已有历史或模型输出质量的改善。
 
@@ -64,7 +66,7 @@ schema 0–11 的迁移、正文与投影篡改、分支、引用回收及中断
 
 最终完整测试 **609 项通过，0 失败**（64.69 秒）；服务端和网页类型检查、构建、Biome、`git diff --check` 均通过。测试包括后台缓存清理与同毫秒重新捕获的竞争：清理只能删除清单读取后未刷新的条目。
 
-已对当前 schema 11 的一致副本完成全量离线验收，原始数据见[验收 JSON](storage-incremental-corpus-2026-11-13.json)。副本通过 SQLite 在线备份从只读 WAL 快照生成，备份期间允许线上继续写入；后续迁移和分析均在副本上进行，未切换主库，也未删除原有备份。
+已对当前 schema 11 的一致副本完成全量离线验收，原始数据见[验收 JSON](../../benchmarks/storage-incremental-corpus-2026-11-13.json)。副本通过 SQLite 在线备份从只读 WAL 快照生成，备份期间允许线上继续写入；后续迁移和分析均在副本上进行，未切换主库，也未删除原有备份。
 
 | 实际副本指标 |            schema 11 |          schema 12 |
 | ------------ | -------------------: | -----------------: |

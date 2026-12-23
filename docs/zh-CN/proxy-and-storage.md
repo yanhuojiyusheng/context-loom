@@ -1,5 +1,7 @@
 # 代理协议、API 与存储安全边界
 
+[English](../proxy-and-storage.md) | **简体中文**
+
 本文说明本地 HTTP 代理协议约定、对外 HTTP API、SQLite 存储与写入队列行为，以及安全与容量限制。
 
 相关文档：[增量上下文存储（schema 12）](storage-incremental.md) · [schema 12 迁移与恢复](storage-migration.md) · [SQLite 日志模式（WAL + FULL）](storage-journaling.md)
