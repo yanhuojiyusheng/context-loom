@@ -1,7 +1,12 @@
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { AuditInfo } from './audit-turns.ts';
-import { HomeIndex, type HomeSessionRow, type HomeSessionView } from './home-index.ts';
+import {
+  HomeIndex,
+  type HomeSessionQuickFilter,
+  type HomeSessionRow,
+  type HomeSessionView,
+} from './home-index.ts';
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { PiReplayRecord } from './pi-request-journal.ts';
 import { jsonHash } from './storage-codec.ts';
@@ -959,6 +964,7 @@ export class Storage {
     cwd = '',
     model = '',
     provider = '',
+    quickFilter: HomeSessionQuickFilter = '',
   ) {
     const result = this.home().page(
       page,
@@ -970,13 +976,23 @@ export class Storage {
       cwd,
       model,
       provider,
+      quickFilter,
     );
-    if (!this.readOnly)
-      this.requestHomeTitles(
-        result.rows
+    if (!this.readOnly) {
+      const pendingTitles = [
+        ...result.rows
           .filter((row) => row.titleNeedsContext && !row.titleResolved)
           .map((row) => row.sessionId),
-      );
+        ...('unresolvedTitleSessions' in result && Array.isArray(result.unresolvedTitleSessions)
+          ? result.unresolvedTitleSessions
+          : []),
+      ];
+      if (pendingTitles.length > 0) this.requestHomeTitles(pendingTitles);
+      if ('unresolvedTitleSessions' in result) {
+        const { unresolvedTitleSessions: _ignored, ...publicResult } = result;
+        return publicResult;
+      }
+    }
     return result;
   }
 

@@ -149,6 +149,9 @@ export function applyStaticI18n(): void {
   setAttr('session-search', 'placeholder', '搜索会话标题…', 'Search session titles…');
   setAttr('session-search', 'aria-label', '搜索会话标题', 'Search session titles');
   setText('session-search-clear', '清除', 'Clear');
+  setAttr('session-quick-filters', 'aria-label', '快捷清理筛选', 'Quick cleanup filters');
+  setSelectorText('#session-quick-filters .quick-filters-label', '快捷筛选', 'Quick Filters');
+  setText('quick-filter-duplicates', '重复标题', 'Duplicate Titles');
   setText('delete-sessions', '删除所选', 'Delete Selected');
   setAttr(
     'select-all-sessions',

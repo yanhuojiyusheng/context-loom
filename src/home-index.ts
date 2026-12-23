@@ -3,13 +3,26 @@ import { costCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
-import { homeRowTitle, matchesSessionTitle } from './session-title.ts';
+import { duplicateTitleKey, homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
+export type HomeSessionQuickFilter = '' | 'duplicates';
 export const noWorkspaceFilter = '__none__';
+
+export interface HomeDuplicateGroup {
+  groupKey: string;
+  title: string;
+  count: number;
+  totalRequests: number;
+  totalTokens: number;
+  totalCost: number;
+  costCovered: number;
+  latestUpdated: string | null;
+  rows: HomeSessionRow[];
+}
 
 export interface HomeWorkspaceSummary {
   cwd: string | null;
@@ -518,6 +531,7 @@ export class HomeIndex {
     cwd = '',
     model = '',
     provider = '',
+    quickFilter: HomeSessionQuickFilter = '',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -535,7 +549,8 @@ export class HomeIndex {
       typeof model !== 'string' ||
       model.trim().length > 200 ||
       typeof provider !== 'string' ||
-      provider.trim().length > 200
+      provider.trim().length > 200 ||
+      (quickFilter !== '' && quickFilter !== 'duplicates')
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
@@ -543,6 +558,7 @@ export class HomeIndex {
     const workspace = cwd.trim();
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
+    const duplicateMode = quickFilter === 'duplicates' && view === 'active';
     const matchesWorkspace = (value: string | null): boolean => {
       if (!workspace) return true;
       if (workspace === noWorkspaceFilter) return value === null;
@@ -552,6 +568,167 @@ export class HomeIndex {
       const pending = Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
       );
+      if (duplicateMode) {
+        let activeTotal = 0;
+        let trashTotal = 0;
+        let generatedAt: string | null = null;
+        const unresolvedTitleSessions: string[] = [];
+        const workspaceBuckets = new Map<
+          string | null,
+          { count: number; updated: string | null }
+        >();
+        const groupMap = new Map<
+          string,
+          {
+            groupKey: string;
+            title: string;
+            totalRequests: number;
+            totalTokens: number;
+            totalCost: number;
+            costCovered: number;
+            latestUpdated: string | null;
+            rows: HomeSessionRow[];
+          }
+        >();
+        const statement = this.db.prepare(`SELECT summary,cwd,generated_at FROM home_session_rows
+          ORDER BY (${column} IS NULL), ${column} ${direction}, updated DESC, key`);
+        for (const row of statement.iterate()) {
+          const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
+          if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+          if (
+            (modelFilter || providerFilter) &&
+            !matchesModelFilter(parsed, modelFilter, providerFilter)
+          )
+            continue;
+          const rowCwd =
+            row.cwd !== null
+              ? String(row.cwd)
+              : typeof parsed.cwd === 'string' && parsed.cwd.trim()
+                ? parsed.cwd.trim()
+                : null;
+          const isTrashed = parsed.loomDeleted === true;
+          if (!isTrashed) {
+            const existing = workspaceBuckets.get(rowCwd);
+            if (existing) {
+              existing.count++;
+              if (parsed.updated && (!existing.updated || parsed.updated > existing.updated)) {
+                existing.updated = parsed.updated;
+              }
+            } else {
+              workspaceBuckets.set(rowCwd, { count: 1, updated: parsed.updated ?? null });
+            }
+          }
+          if (!matchesWorkspace(rowCwd)) continue;
+          if (isTrashed) {
+            trashTotal++;
+            continue;
+          }
+          activeTotal++;
+          const normalizedRow =
+            parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+          if (
+            normalizedRow.titleNeedsContext &&
+            !normalizedRow.titleResolved &&
+            unresolvedTitleSessions.length < 40
+          ) {
+            unresolvedTitleSessions.push(normalizedRow.sessionId);
+          }
+          const dup = duplicateTitleKey(normalizedRow);
+          if (!dup) continue;
+          let group = groupMap.get(dup.key);
+          if (!group) {
+            group = {
+              groupKey: dup.key,
+              title: dup.title,
+              totalRequests: 0,
+              totalTokens: 0,
+              totalCost: 0,
+              costCovered: 0,
+              latestUpdated: null,
+              rows: [],
+            };
+            groupMap.set(dup.key, group);
+          }
+          group.rows.push(normalizedRow);
+          group.totalRequests += normalizedRow.requests;
+          group.totalTokens += normalizedRow.tokens ?? 0;
+          if (normalizedRow.cost.covered > 0) {
+            group.totalCost += normalizedRow.cost.amount;
+            group.costCovered += normalizedRow.cost.covered;
+          }
+          if (
+            normalizedRow.updated &&
+            (!group.latestUpdated || normalizedRow.updated > group.latestUpdated)
+          ) {
+            group.latestUpdated = normalizedRow.updated;
+          }
+          const at = String(row.generated_at);
+          if (generatedAt === null || at < generatedAt) generatedAt = at;
+        }
+        const dirSign = direction === 'asc' ? 1 : -1;
+        const allGroups: HomeDuplicateGroup[] = [...groupMap.values()]
+          .filter((group) => group.rows.length >= 2)
+          .map((group) => {
+            group.rows.sort(
+              (a, b) =>
+                (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
+            );
+            return { ...group, count: group.rows.length };
+          })
+          .sort((a, b) => {
+            let cmp = 0;
+            if (sort === 'requests') cmp = a.totalRequests - b.totalRequests;
+            else if (sort === 'tokens') cmp = a.totalTokens - b.totalTokens;
+            else if (sort === 'cost') cmp = a.totalCost - b.totalCost;
+            else if (sort === 'model')
+              cmp = (a.rows[0]?.model ?? '').localeCompare(b.rows[0]?.model ?? '');
+            else cmp = (a.latestUpdated ?? '').localeCompare(b.latestUpdated ?? '');
+            if (cmp !== 0) return cmp * dirSign;
+            if (a.count !== b.count) return b.count - a.count;
+            if ((a.latestUpdated ?? '') !== (b.latestUpdated ?? ''))
+              return (b.latestUpdated ?? '').localeCompare(a.latestUpdated ?? '');
+            return a.groupKey.localeCompare(b.groupKey);
+          });
+        const duplicateSessionTotal = allGroups.reduce((sum, g) => sum + g.count, 0);
+        const selectablePiTotal = allGroups.reduce(
+          (sum, g) => sum + g.rows.filter((r) => r.source?.status === 'available').length,
+          0,
+        );
+        const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
+        const pagedGroups = allGroups.slice(page * limit, (page + 1) * limit);
+        const workspaces: HomeWorkspaceSummary[] = [...workspaceBuckets.entries()]
+          .map(([bucketCwd, bucket]) => ({
+            cwd: bucketCwd,
+            count: bucket.count,
+            updated: bucket.updated,
+          }))
+          .sort((a, b) => {
+            if ((a.cwd === null) !== (b.cwd === null)) return a.cwd === null ? 1 : -1;
+            if ((a.updated ?? '') !== (b.updated ?? '')) {
+              return (b.updated ?? '').localeCompare(a.updated ?? '');
+            }
+            if (a.count !== b.count) return b.count - a.count;
+            return (a.cwd ?? '').localeCompare(b.cwd ?? '');
+          });
+        return {
+          total: allGroups.length,
+          activeTotal,
+          trashTotal,
+          selectableTotal: duplicateSessionTotal,
+          selectablePiTotal,
+          selectableLoomTotal,
+          duplicateGroupTotal: allGroups.length,
+          duplicateSessionTotal,
+          unresolvedTitleSessions,
+          groups: pagedGroups,
+          workspaces,
+          rows: pagedGroups.flatMap((group) => group.rows),
+          generatedAt,
+          revision: this.revision(),
+          stale: pending > 0,
+          pending,
+        };
+      }
       if (!needle && !modelFilter && !providerFilter) {
         const filter =
           view === 'trash'

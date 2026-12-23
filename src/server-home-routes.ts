@@ -1,7 +1,7 @@
 import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
-import type { HomeSessionView } from './home-index.ts';
+import type { HomeSessionQuickFilter, HomeSessionView } from './home-index.ts';
 import type { PiSync } from './pi-sync.ts';
 import {
   type ArchivedPiFileMeta,
@@ -780,6 +780,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 400, { error: 'Invalid provider' });
         return true;
       }
+      const filter = (params.get('filter') ?? '').trim() as HomeSessionQuickFilter;
+      if (filter !== '' && filter !== 'duplicates') {
+        json(res, 400, { error: 'Invalid filter' });
+        return true;
+      }
       if (params.get('format') === 'summary') {
         const result = await storage.homeSummaryPage(
           page,
@@ -791,6 +796,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           cwd,
           model,
           provider,
+          filter,
         );
         warmHomeCache();
         await sendJson(res, 200, {

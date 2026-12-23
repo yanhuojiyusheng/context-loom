@@ -58,6 +58,17 @@ export function homeRowTitle(row: {
     '未指定会话';
   return agent ? `[子 agent · ${agent}] ${title}` : title;
 }
+export function duplicateTitleKey(row: {
+  sessionId: string;
+  sessionName?: string | null;
+  firstUser?: string | null;
+  question?: { goalId: string; objective: string | null } | null;
+  source?: Record<string, unknown>;
+}): { key: string; title: string } | null {
+  const title = homeRowTitle(row).replace(/\s+/gu, ' ').trim();
+  if (!title || title === row.sessionId || title === '未指定会话') return null;
+  return { key: title.toLocaleLowerCase(), title };
+}
 export function matchesSessionTitle(title: string, query: string): boolean {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   if (!terms.length) return true;

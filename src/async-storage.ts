@@ -511,17 +511,26 @@ export class AsyncStorage {
   }
   async homeSummaryPage(
     ...args: Parameters<Storage['homeSummaryPage']>
-  ): Promise<ReturnType<Storage['homeSummaryPage']>> {
+  ): Promise<Omit<ReturnType<Storage['homeSummaryPage']>, 'unresolvedTitleSessions'>> {
     const page = await this.read<ReturnType<Storage['homeSummaryPage']>>('homeSummaryPage', args);
-    const sessions = page.rows
-      .filter((row) => row.titleNeedsContext && !row.titleResolved)
-      .map((row) => row.sessionId);
+    const sessions = [
+      ...page.rows
+        .filter((row) => row.titleNeedsContext && !row.titleResolved)
+        .map((row) => row.sessionId),
+      ...('unresolvedTitleSessions' in page && Array.isArray(page.unresolvedTitleSessions)
+        ? page.unresolvedTitleSessions
+        : []),
+    ];
     if (sessions.length && !this.pendingHomeTitles) {
       this.pendingHomeTitles = this.call<void>('requestHomeTitles', [sessions])
         .catch(() => {})
         .finally(() => {
           this.pendingHomeTitles = undefined;
         });
+    }
+    if ('unresolvedTitleSessions' in page) {
+      const { unresolvedTitleSessions: _ignored, ...publicPage } = page;
+      return publicPage;
     }
     return page;
   }

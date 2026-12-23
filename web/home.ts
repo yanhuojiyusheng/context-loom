@@ -34,8 +34,10 @@ import type {
   ConfirmDialogStep,
   ConfirmDialogStepInput,
   HomeCostTotal,
+  HomeDuplicateGroup,
   HomeSelectionEntry,
   HomeSessionDeleteKind,
+  HomeSessionQuickFilter,
   HomeSessionRow,
   HomeView,
   HomeWorkspaceSummary,
@@ -105,6 +107,12 @@ let sessionPage = 0;
 let sessionPageRequestPending = false;
 let homeView: HomeView = 'active';
 let homeRenderedView: HomeView = 'active';
+let sessionQuickFilter: HomeSessionQuickFilter = '';
+let homeRenderedQuickFilter: HomeSessionQuickFilter = '';
+let homeDuplicateGroups: HomeDuplicateGroup[] = [];
+let homeDuplicateSessionTotal = 0;
+const expandedDuplicateGroups = new Set<string>();
+let homeGroupCheckboxes = new Map<string, { checkbox: HTMLInputElement; rowKeys: string[] }>();
 let sessionWorkspace = '';
 let homeRenderedWorkspace = '';
 let homeWorkspaces: HomeWorkspaceSummary[] = [];
@@ -159,6 +167,8 @@ interface HomeControlElements {
   sessionWorkspaceSelect: HTMLSelectElement;
   sessionSearchInput: HTMLInputElement;
   sessionSearchClear: HTMLButtonElement;
+  sessionQuickFiltersBar: HTMLElement | null;
+  quickFilterDuplicatesButton: HTMLButtonElement | null;
   sessionModelFilterChip: HTMLElement;
   selectAllSessions: HTMLInputElement;
   deleteSessionsButton: HTMLButtonElement;
@@ -252,7 +262,12 @@ function renderWorkspaceOptions(): void {
 }
 
 function syncHomeViewControls(): void {
-  const { homeViewActiveButton, homeViewTrashButton } = controls();
+  const {
+    homeViewActiveButton,
+    homeViewTrashButton,
+    sessionQuickFiltersBar,
+    quickFilterDuplicatesButton,
+  } = controls();
   homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
   homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
   homeViewActiveButton.textContent = t('会话', 'Sessions');
@@ -260,13 +275,43 @@ function syncHomeViewControls(): void {
     homeTrashTotal > 0
       ? t(`回收站 (${homeTrashTotal})`, `Trash (${homeTrashTotal})`)
       : t('回收站', 'Trash');
+  if (sessionQuickFiltersBar) {
+    sessionQuickFiltersBar.hidden = homeView !== 'active';
+  }
+  if (quickFilterDuplicatesButton) {
+    const active = homeView === 'active' && sessionQuickFilter === 'duplicates';
+    quickFilterDuplicatesButton.setAttribute('aria-pressed', String(active));
+    quickFilterDuplicatesButton.textContent =
+      active && homeSessionTotal > 0
+        ? t(`重复标题 (${homeSessionTotal})`, `Duplicate Titles (${homeSessionTotal})`)
+        : t('重复标题', 'Duplicate Titles');
+  }
 }
 
 function setHomeView(next: HomeView): void {
   if (homeView === next) return;
   homeView = next;
+  if (next !== 'active') {
+    sessionQuickFilter = '';
+    homeDuplicateGroups = [];
+    homeDuplicateSessionTotal = 0;
+    expandedDuplicateGroups.clear();
+  }
   selectAllMatching = false;
   selectedHomeSessions.clear();
+  sessionPage = 0;
+  syncHomeViewControls();
+  syncHomeSelectionControls();
+  void homeEnv.onRefresh();
+}
+
+function toggleQuickFilter(next: HomeSessionQuickFilter): void {
+  const target: HomeSessionQuickFilter = sessionQuickFilter === next ? '' : next;
+  if (target === sessionQuickFilter) return;
+  sessionQuickFilter = target;
+  selectAllMatching = false;
+  selectedHomeSessions.clear();
+  expandedDuplicateGroups.clear();
   sessionPage = 0;
   syncHomeViewControls();
   syncHomeSelectionControls();
@@ -424,7 +469,9 @@ function syncHomeSelectionControls(): void {
   }
   const pageTotal = homeSelectableEntries.length;
   const allTotal = Math.max(homeSelectableTotal, pageTotal);
-  const hasMorePages = allTotal > pageTotal;
+  const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
+  const hasMorePages = !inQuickFilterMode && allTotal > pageTotal;
+  if (inQuickFilterMode && selectAllMatching) selectAllMatching = false;
   if (selectAllMatching && allTotal === 0) selectAllMatching = false;
   if (selectAllMatching) {
     for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
@@ -505,6 +552,14 @@ function syncHomeSelectionControls(): void {
       if (selected) addClass(rowEl, 'is-selected');
       else removeClass(rowEl, 'is-selected');
     }
+  }
+  for (const { checkbox, rowKeys } of homeGroupCheckboxes.values()) {
+    const selectedInGroup = rowKeys.filter(
+      (key) => selectAllMatching || selectedHomeSessions.has(key),
+    ).length;
+    checkbox.checked = rowKeys.length > 0 && selectedInGroup === rowKeys.length;
+    checkbox.indeterminate = selectedInGroup > 0 && selectedInGroup < rowKeys.length;
+    checkbox.disabled = homeSessionActionPending;
   }
 }
 
@@ -1113,12 +1168,20 @@ export function initHomeControls(): void {
     sessionWorkspaceSelect: el('session-workspace') as HTMLSelectElement,
     sessionSearchInput: el('session-search') as HTMLInputElement,
     sessionSearchClear: el('session-search-clear') as HTMLButtonElement,
+    sessionQuickFiltersBar: document.getElementById('session-quick-filters'),
+    quickFilterDuplicatesButton: document.getElementById(
+      'quick-filter-duplicates',
+    ) as HTMLButtonElement | null,
     sessionModelFilterChip: el('session-model-filter'),
     selectAllSessions: el('select-all-sessions') as HTMLInputElement,
     deleteSessionsButton: el('delete-sessions') as HTMLButtonElement,
     sessionSelectionHint: el('session-selection-hint'),
   };
   homeControls = elements;
+
+  elements.quickFilterDuplicatesButton?.addEventListener('click', () => {
+    toggleQuickFilter('duplicates');
+  });
 
   elements.sessionWorkspaceSelect.addEventListener('change', () => {
     const next = elements.sessionWorkspaceSelect.value.trim();
@@ -1148,13 +1211,14 @@ export function initHomeControls(): void {
     }
     const pageTotal = homeSelectableEntries.length;
     const allTotal = Math.max(homeSelectableTotal, pageTotal);
+    const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
     const pageAllSelected = pageTotal > 0 && selectedHomeSessions.size === pageTotal;
     if (selectAllMatching) {
       selectAllMatching = false;
       selectedHomeSessions.clear();
-    } else if (pageTotal === 0 && allTotal > 0) {
+    } else if (!inQuickFilterMode && pageTotal === 0 && allTotal > 0) {
       selectAllMatching = true;
-    } else if (pageAllSelected && allTotal > pageTotal) {
+    } else if (!inQuickFilterMode && pageAllSelected && allTotal > pageTotal) {
       selectAllMatching = true;
       for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
     } else if (pageAllSelected) {
@@ -1450,6 +1514,7 @@ function renderHomeSummary(): void {
   const hasActiveFilter = Boolean(
     sessionQuery || sessionModelFilter || sessionProviderFilter || sessionWorkspace,
   );
+  const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
   el('session-count').textContent =
     homeView === 'trash'
       ? hasActiveFilter
@@ -1461,23 +1526,49 @@ function renderHomeSummary(): void {
             `回收站 ${homeSessionTotal} 个会话${staleSuffix}`,
             `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'} in Trash${staleSuffix}`,
           )
-      : hasActiveFilter
+      : inDuplicateMode
         ? t(
-            `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
-            `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+            `找到 ${homeSessionTotal} 组重复标题（共 ${homeDuplicateSessionTotal} 个会话）${staleSuffix}`,
+            `${homeSessionTotal} duplicate title ${homeSessionTotal === 1 ? 'group' : 'groups'} (${homeDuplicateSessionTotal} ${homeDuplicateSessionTotal === 1 ? 'session' : 'sessions'})${staleSuffix}`,
           )
-        : t(
-            `${homeSessionTotal} 个会话${staleSuffix}`,
-            `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
-          );
+        : hasActiveFilter
+          ? t(
+              `找到 ${homeSessionTotal} 个匹配会话${staleSuffix}`,
+              `${homeSessionTotal} matching ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+            )
+          : t(
+              `${homeSessionTotal} 个会话${staleSuffix}`,
+              `${homeSessionTotal} ${homeSessionTotal === 1 ? 'session' : 'sessions'}${staleSuffix}`,
+            );
   const list = el('sessions');
   list.replaceChildren();
   homeSelectableEntries = [];
   homeRowCheckboxes = new Map();
   homeRowElements = new Map();
-  for (const data of homeState.rows ?? []) {
+  homeGroupCheckboxes = new Map();
+
+  const makeSelectionEntry = (data: HomeSessionRow): HomeSelectionEntry => ({
+    key: data.key,
+    sessionId: data.sessionId,
+    sourceId: data.sourceId,
+    hasPiHistory:
+      homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
+  });
+
+  const buildSummaryRow = (
+    data: HomeSessionRow,
+    options: {
+      isGroupChild?: boolean;
+      isNewestInGroup?: boolean;
+      alreadyRegistered?: boolean;
+    } = {},
+  ): HTMLElement => {
     const isDeleted = data.loomDeleted === true || homeView === 'trash';
-    const row = node('tr', undefined, 'session-row');
+    const row = node(
+      'tr',
+      undefined,
+      options.isGroupChild ? 'session-row session-dup-child' : 'session-row',
+    );
     const summary: Summary = {
       id: data.key,
       sessionId: data.sessionId,
@@ -1500,14 +1591,8 @@ function renderHomeSummary(): void {
       );
     } else {
       addClass(selectCell, 'is-clickable');
-      const entry: HomeSelectionEntry = {
-        key: data.key,
-        sessionId: data.sessionId,
-        sourceId: data.sourceId,
-        hasPiHistory:
-          homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
-      };
-      homeSelectableEntries.push(entry);
+      const entry = makeSelectionEntry(data);
+      if (!options.alreadyRegistered) homeSelectableEntries.push(entry);
       homeRowCheckboxes.set(data.key, checkbox);
       homeRowElements.set(data.key, row);
       const checked = selectAllMatching || selectedHomeSessions.has(data.key);
@@ -1629,6 +1714,9 @@ function renderHomeSummary(): void {
       link.title = data.sessionId;
       title.append(link);
     }
+    if (options.isNewestInGroup) {
+      title.append(node('small', t('最新', 'Latest'), 'session-dup-latest-badge'));
+    }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()
         ? data.cwd.trim()
@@ -1726,10 +1814,178 @@ function renderHomeSummary(): void {
       time.title = new Date(data.updated).toLocaleString(locale());
     }
     row.append(selectCell, title, count, tokens, cost, modelCell, time);
-    list.append(row);
+    return row;
+  };
+
+  if (inDuplicateMode) {
+    for (const group of homeDuplicateGroups) {
+      const groupEntries = group.rows.map(makeSelectionEntry);
+      for (const entry of groupEntries) homeSelectableEntries.push(entry);
+      const groupRowKeys = groupEntries.map((entry) => entry.key);
+      const isExpanded = expandedDuplicateGroups.has(group.groupKey);
+
+      const groupRow = node(
+        'tr',
+        undefined,
+        isExpanded ? 'session-row session-dup-group is-expanded' : 'session-row session-dup-group',
+      );
+      groupRow.dataset.dupGroupKey = group.groupKey;
+
+      const selectCell = node('td', undefined, 'session-select-col is-clickable');
+      const groupCheckbox = node('input') as HTMLInputElement;
+      groupCheckbox.type = 'checkbox';
+      groupCheckbox.setAttribute(
+        'aria-label',
+        t(
+          `选择整组重复会话 ${group.title} (${group.count})`,
+          `Select all ${group.count} duplicate sessions for ${group.title}`,
+        ),
+      );
+      const applyGroupSelection = (checked: boolean) => {
+        selectAllMatching = false;
+        for (const entry of groupEntries) {
+          if (checked) selectedHomeSessions.set(entry.key, entry);
+          else selectedHomeSessions.delete(entry.key);
+        }
+        syncHomeSelectionControls();
+      };
+      groupCheckbox.addEventListener('change', () => {
+        applyGroupSelection(groupCheckbox.checked);
+      });
+      groupCheckbox.addEventListener('click', (event) => event?.stopPropagation?.());
+      selectCell.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        if (event?.target === groupCheckbox || groupCheckbox.disabled) return;
+        groupCheckbox.checked = !groupCheckbox.checked;
+        applyGroupSelection(groupCheckbox.checked);
+      });
+      selectCell.append(groupCheckbox);
+      homeGroupCheckboxes.set(group.groupKey, {
+        checkbox: groupCheckbox,
+        rowKeys: groupRowKeys,
+      });
+
+      const titleCell = node('td', undefined, 'session-title-col');
+      const headWrap = node('div', undefined, 'session-dup-head');
+      const toggleBtn = node(
+        'button',
+        isExpanded ? '▾' : '▸',
+        'session-dup-toggle',
+      ) as HTMLButtonElement;
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+      toggleBtn.setAttribute(
+        'aria-label',
+        isExpanded
+          ? t(`收起重复组 ${group.title}`, `Collapse duplicate group ${group.title}`)
+          : t(`展开重复组 ${group.title}`, `Expand duplicate group ${group.title}`),
+      );
+      const toggleGroup = () => {
+        if (expandedDuplicateGroups.has(group.groupKey)) {
+          expandedDuplicateGroups.delete(group.groupKey);
+        } else {
+          expandedDuplicateGroups.add(group.groupKey);
+        }
+        renderHomeSummary();
+      };
+      toggleBtn.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        toggleGroup();
+      });
+
+      const titleSpan = node('span', group.title, 'session-dup-title');
+      titleSpan.title = group.title;
+      const countBadge = node(
+        'span',
+        t(`${group.count} 个重复`, `${group.count} duplicates`),
+        'session-dup-count',
+      );
+      const olderCount = group.count - 1;
+      const keepNewestBtn = node(
+        'button',
+        t(`保留最新，选其余 ${olderCount} 个`, `Keep latest, select ${olderCount}`),
+        'session-dup-keep-btn',
+      ) as HTMLButtonElement;
+      keepNewestBtn.type = 'button';
+      keepNewestBtn.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        selectAllMatching = false;
+        const sortedByUpdated = [...group.rows].sort((a, b) =>
+          (b.updated ?? '').localeCompare(a.updated ?? ''),
+        );
+        const newestKey = sortedByUpdated[0]?.key;
+        for (const entry of groupEntries) {
+          if (entry.key === newestKey) selectedHomeSessions.delete(entry.key);
+          else selectedHomeSessions.set(entry.key, entry);
+        }
+        expandedDuplicateGroups.add(group.groupKey);
+        renderHomeSummary();
+      });
+      headWrap.append(toggleBtn, titleSpan, countBadge, keepNewestBtn);
+      titleCell.append(headWrap);
+
+      groupRow.addEventListener('click', () => {
+        toggleGroup();
+      });
+
+      const reqCell = node('td', String(group.totalRequests), 'session-num-col');
+      const tokCell = node(
+        'td',
+        group.totalTokens > 0 ? formatTokens(group.totalTokens) : '—',
+        'session-num-col',
+      );
+      const costCell = node(
+        'td',
+        group.costCovered > 0
+          ? group.totalCost > 0 && group.totalCost < 0.0001
+            ? '<$0.0001'
+            : `$${group.totalCost.toFixed(4)}`
+          : '—',
+        'session-num-col',
+      );
+      const distinctModels = [
+        ...new Set(group.rows.map((r) => r.model).filter((m): m is string => Boolean(m))),
+      ];
+      const modelLabelText =
+        distinctModels.length === 0
+          ? '—'
+          : distinctModels.length === 1
+            ? (distinctModels[0] ?? '—')
+            : `${distinctModels[0]} +${distinctModels.length - 1}`;
+      const modelCell = node('td', modelLabelText, 'session-model-col');
+      if (distinctModels.length) modelCell.title = distinctModels.join(', ');
+      const timeCell = node('td', '—', 'session-time-col');
+      if (group.latestUpdated) {
+        timeCell.dataset.updatedAt = group.latestUpdated;
+        timeCell.title = new Date(group.latestUpdated).toLocaleString(locale());
+      }
+
+      groupRow.append(selectCell, titleCell, reqCell, tokCell, costCell, modelCell, timeCell);
+      list.append(groupRow);
+
+      if (isExpanded) {
+        const newestKey = [...group.rows].sort((a, b) =>
+          (b.updated ?? '').localeCompare(a.updated ?? ''),
+        )[0]?.key;
+        for (const childData of group.rows) {
+          list.append(
+            buildSummaryRow(childData, {
+              isGroupChild: true,
+              isNewestInGroup: childData.key === newestKey,
+              alreadyRegistered: true,
+            }),
+          );
+        }
+      }
+    }
+  } else {
+    for (const data of homeState.rows ?? []) {
+      list.append(buildSummaryRow(data));
+    }
   }
   syncHomeSelectionControls();
-  if (!homeState.rows?.length) {
+  const isEmptyList = inDuplicateMode ? homeDuplicateGroups.length === 0 : !homeState.rows?.length;
+  if (isEmptyList) {
     const row = node('tr');
     const modelLabelText = sessionModelFilter
       ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
@@ -1745,43 +2001,50 @@ function renderHomeSummary(): void {
         : '';
     const pendingSuffixZh = '（会话列表仍在更新，稍后会自动刷新）';
     const pendingSuffixEn = ' (session list is still updating and will refresh automatically)';
-    const activeEmptyText = sessionQuery
+    const activeEmptyText = inDuplicateMode
       ? homeState.rowsPending
-        ? t(`未找到匹配会话${pendingSuffixZh}。`, `No matching sessions found${pendingSuffixEn}.`)
-        : t('未找到匹配该标题的会话。', 'No sessions matching that title.')
-      : modelWorkspaceScopeZh
+        ? t(
+            `未找到标题重复的会话${pendingSuffixZh}。`,
+            `No duplicate-title sessions found${pendingSuffixEn}.`,
+          )
+        : t('当前没有标题重复的会话。', 'No duplicate-title sessions found.')
+      : sessionQuery
         ? homeState.rowsPending
-          ? t(
-              `未找到${modelWorkspaceScopeZh}的会话${pendingSuffixZh}。`,
-              `No sessions found ${modelWorkspaceScopeEn}${pendingSuffixEn}.`,
-            )
-          : t(
-              `未找到${modelWorkspaceScopeZh}的会话。`,
-              `No sessions found ${modelWorkspaceScopeEn}.`,
-            )
-        : modelLabelText
+          ? t(`未找到匹配会话${pendingSuffixZh}。`, `No matching sessions found${pendingSuffixEn}.`)
+          : t('未找到匹配该标题的会话。', 'No sessions matching that title.')
+        : modelWorkspaceScopeZh
           ? homeState.rowsPending
             ? t(
-                `未找到使用过模型「${modelLabelText}」的会话${pendingSuffixZh}。`,
-                `No sessions found using model "${modelLabelText}"${pendingSuffixEn}.`,
+                `未找到${modelWorkspaceScopeZh}的会话${pendingSuffixZh}。`,
+                `No sessions found ${modelWorkspaceScopeEn}${pendingSuffixEn}.`,
               )
             : t(
-                `未找到使用过模型「${modelLabelText}」的会话。`,
-                `No sessions found using model "${modelLabelText}".`,
+                `未找到${modelWorkspaceScopeZh}的会话。`,
+                `No sessions found ${modelWorkspaceScopeEn}.`,
               )
-          : workspaceLabelText
+          : modelLabelText
             ? homeState.rowsPending
               ? t(
-                  `该路径下暂无会话${pendingSuffixZh}。`,
-                  `No sessions in this workspace${pendingSuffixEn}.`,
+                  `未找到使用过模型「${modelLabelText}」的会话${pendingSuffixZh}。`,
+                  `No sessions found using model "${modelLabelText}"${pendingSuffixEn}.`,
                 )
-              : t('该路径下暂无会话。', 'No sessions in this workspace.')
-            : homeState.rowsPending
-              ? t(
-                  '正在准备会话列表，稍后会自动更新。',
-                  'Preparing session list; will update automatically.',
+              : t(
+                  `未找到使用过模型「${modelLabelText}」的会话。`,
+                  `No sessions found using model "${modelLabelText}".`,
                 )
-              : t('暂无会话。', 'No sessions yet.');
+            : workspaceLabelText
+              ? homeState.rowsPending
+                ? t(
+                    `该路径下暂无会话${pendingSuffixZh}。`,
+                    `No sessions in this workspace${pendingSuffixEn}.`,
+                  )
+                : t('该路径下暂无会话。', 'No sessions in this workspace.')
+              : homeState.rowsPending
+                ? t(
+                    '正在准备会话列表，稍后会自动更新。',
+                    'Preparing session list; will update automatically.',
+                  )
+                : t('暂无会话。', 'No sessions yet.');
     const cell = node(
       'td',
       homeView === 'trash'
@@ -2117,17 +2380,23 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const requestWorkspace = sessionWorkspace;
   const requestModel = sessionModelFilter;
   const requestProvider = sessionProviderFilter;
+  const requestQuickFilter: HomeSessionQuickFilter =
+    requestView === 'active' ? sessionQuickFilter : '';
   const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
   const viewParam = requestView === 'trash' ? '&view=trash' : '';
   const cwdParam = requestWorkspace ? `&cwd=${encodeURIComponent(requestWorkspace)}` : '';
   const modelParam = requestModel ? `&model=${encodeURIComponent(requestModel)}` : '';
   const providerParam = requestProvider ? `&provider=${encodeURIComponent(requestProvider)}` : '';
+  const filterParam = requestQuickFilter ? `&filter=${encodeURIComponent(requestQuickFilter)}` : '';
   const page = await api<{
     total: number;
     trashTotal?: number;
     selectableTotal?: number;
     selectablePiTotal?: number;
     selectableLoomTotal?: number;
+    duplicateGroupTotal?: number;
+    duplicateSessionTotal?: number;
+    groups?: HomeDuplicateGroup[];
     workspaces?: HomeWorkspaceSummary[];
     sources: PiSource[];
     records: Summary[];
@@ -2138,7 +2407,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     stale?: boolean;
     pending?: number;
   }>(
-    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}`,
+    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}`,
   );
   if (!isCurrentSeq()) return;
   if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -2165,22 +2434,53 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           ? Math.max(0, rawSelectable - rawSelectablePi)
           : null;
     const nextWorkspaces = Array.isArray(page.workspaces) ? page.workspaces : [];
-    const effective = applyPendingHomeDeletes(
-      page.rows,
-      page.total,
-      rawTrashTotal,
-      rawSelectable,
-      rawSelectablePi,
-      rawSelectableLoom,
-      requestQuery,
-      requestWorkspace,
-      requestView,
-      requestModel,
-      requestProvider,
-    );
+    const nextGroups =
+      requestQuickFilter === 'duplicates' && Array.isArray(page.groups)
+        ? page.groups
+            .map((group) => {
+              const remainingRows = group.rows.filter((row) => !pendingHomeDeletes.has(row.key));
+              return { ...group, rows: remainingRows, count: remainingRows.length };
+            })
+            .filter((group) => group.rows.length >= 2)
+        : [];
+    const effective =
+      requestQuickFilter === 'duplicates'
+        ? {
+            rows: nextGroups.flatMap((group) => group.rows),
+            total:
+              typeof page.duplicateGroupTotal === 'number' ? page.duplicateGroupTotal : page.total,
+            trashTotal: rawTrashTotal,
+            selectableTotal:
+              typeof page.duplicateSessionTotal === 'number'
+                ? page.duplicateSessionTotal
+                : nextGroups.reduce((sum, g) => sum + g.count, 0),
+            selectablePiTotal: rawSelectablePi,
+            selectableLoomTotal: rawSelectableLoom,
+          }
+        : applyPendingHomeDeletes(
+            page.rows,
+            page.total,
+            rawTrashTotal,
+            rawSelectable,
+            rawSelectablePi,
+            rawSelectableLoom,
+            requestQuery,
+            requestWorkspace,
+            requestView,
+            requestModel,
+            requestProvider,
+          );
+    const nextDuplicateSessionTotal =
+      requestQuickFilter === 'duplicates'
+        ? typeof page.duplicateSessionTotal === 'number'
+          ? page.duplicateSessionTotal
+          : nextGroups.reduce((sum, g) => sum + g.count, 0)
+        : 0;
     const changed =
       JSON.stringify([
         homeState.rows,
+        homeDuplicateGroups,
+        homeDuplicateSessionTotal,
         homeSessionTotal,
         homeTrashTotal,
         homeSelectableTotal,
@@ -2195,9 +2495,12 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeRenderedWorkspace,
         homeRenderedModel,
         homeRenderedProvider,
+        homeRenderedQuickFilter,
       ]) !==
       JSON.stringify([
         effective.rows,
+        nextGroups,
+        nextDuplicateSessionTotal,
         effective.total,
         effective.trashTotal,
         effective.selectableTotal,
@@ -2212,8 +2515,11 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         requestWorkspace,
         requestModel,
         requestProvider,
+        requestQuickFilter,
       ]);
     homeState.rows = effective.rows;
+    homeDuplicateGroups = nextGroups;
+    homeDuplicateSessionTotal = nextDuplicateSessionTotal;
     homeSessionTotal = effective.total;
     homeTrashTotal = effective.trashTotal;
     homeSelectableTotal = effective.selectableTotal;
@@ -2228,6 +2534,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeRenderedWorkspace = requestWorkspace;
     homeRenderedModel = requestModel;
     homeRenderedProvider = requestProvider;
+    homeRenderedQuickFilter = requestQuickFilter;
     piState.sources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
     piState.sourcesAvailable = true;
     if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {

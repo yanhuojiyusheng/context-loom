@@ -4,6 +4,7 @@
 
 ### New Features
 
+- **Duplicate-title quick cleanup filter**: added a quick-filter bar above the Home session list with **Duplicate Titles** grouping, showing duplicate counts, expandable per-title groups, and one-click "Keep latest, select N older" selection for fast cleanup.
 - **7-day recycle bin for Pi session files**: deleting Pi-history sessions from the Home UI now offers an opt-in checkbox to archive original `.jsonl` files (gzip-compressed with SHA-256 verification) into `~/.context-loom/pi-trash/` and remove them from Pi's session directory, with lossless in-place restore for 7 days and automatic blocking of sessions currently active in a running Pi process.
 - **Redesigned release-ready Settings page**: replaced placeholder development controls with live service & storage metrics (version, PID, SQLite/WAL/log/backup footprint, copyable paths), synced language and theme pickers, and an interactive Local Proxy URL Builder.
 

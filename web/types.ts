@@ -460,7 +460,20 @@ export interface PiSyncStatus {
 
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
 export type HomeView = 'active' | 'trash';
+export type HomeSessionQuickFilter = '' | 'duplicates';
 export type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
+
+export interface HomeDuplicateGroup {
+  groupKey: string;
+  title: string;
+  count: number;
+  totalRequests: number;
+  totalTokens: number;
+  totalCost: number;
+  costCovered: number;
+  latestUpdated: string | null;
+  rows: HomeSessionRow[];
+}
 
 export interface HomeSelectionEntry {
   key: string;

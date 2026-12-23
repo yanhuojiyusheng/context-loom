@@ -9641,3 +9641,124 @@ test('home delete modal offers archive-pi-files checkbox, reports active Pi bloc
   await tick();
   assert.match(app.el('sessions').text(), /Pi 文件已托管，双击原位恢复/);
 });
+
+test('quick filter duplicates aggregates repeated titles, expands children, and supports keep-latest selection', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const dupPath = `${activePath}&filter=duplicates`;
+  const rowNew = {
+    key: 'session:dup-new',
+    sessionId: 'dup-new',
+    sourceId: 'src-new',
+    source: {
+      id: 'src-new',
+      sessionId: 'dup-new',
+      name: 'Fix auth',
+      status: 'available',
+      replies: 3,
+    },
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 500,
+    tokenCount: 2,
+    cost: { amount: 0.01, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-03T10:00:00.000Z',
+    sessionName: 'Fix auth',
+    firstUser: 'Fix auth',
+  };
+  const rowMid = {
+    ...rowNew,
+    key: 'session:dup-mid',
+    sessionId: 'dup-mid',
+    sourceId: 'src-mid',
+    source: {
+      id: 'src-mid',
+      sessionId: 'dup-mid',
+      name: 'Fix auth',
+      status: 'available',
+      replies: 1,
+    },
+    updated: '2026-04-02T10:00:00.000Z',
+  };
+  const rowOld = {
+    ...rowNew,
+    key: 'session:dup-old',
+    sessionId: 'dup-old',
+    sourceId: 'src-old',
+    source: {
+      id: 'src-old',
+      sessionId: 'dup-old',
+      name: 'Fix auth',
+      status: 'available',
+      replies: 1,
+    },
+    updated: '2026-04-01T10:00:00.000Z',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 3,
+      trashTotal: 0,
+      selectableTotal: 3,
+      selectablePiTotal: 3,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowNew, rowMid, rowOld],
+    }),
+    [dupPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 3,
+      selectablePiTotal: 3,
+      selectableLoomTotal: 0,
+      duplicateGroupTotal: 1,
+      duplicateSessionTotal: 3,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      groups: [
+        {
+          groupKey: 'fix auth',
+          title: 'Fix auth',
+          count: 3,
+          totalRequests: 6,
+          totalTokens: 1500,
+          totalCost: 0.03,
+          costCovered: 6,
+          latestUpdated: '2026-04-03T10:00:00.000Z',
+          rows: [rowNew, rowMid, rowOld],
+        },
+      ],
+      rows: [rowNew, rowMid, rowOld],
+    }),
+  });
+
+  const dupBtn = app.el('quick-filter-duplicates');
+  dupBtn.listeners.click?.();
+  await tick();
+  await tick();
+
+  assert.equal(dupBtn.attributes['aria-pressed'], 'true');
+  assert.match(app.el('session-count').textContent, /1 组重复标题（共 3 个会话）/);
+  // Initially collapsed: 1 group row in tbody
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.match(app.el('sessions').text(), /3 个重复/);
+
+  // Click "保留最新，选其余 2 个" -> expands to 1 group row + 3 child rows and selects the 2 older rows
+  clickIn(app.el('sessions'), '保留最新，选其余 2 个');
+  assert.equal(app.el('sessions').children.length, 4);
+  assert.match(app.el('delete-sessions').textContent, /删除所选 \(2\)/);
+  assert.match(app.el('sessions').text(), /最新/);
+
+  // Switch to Trash -> quick-filters bar hidden and duplicate filter cleared
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  assert.equal(app.el('session-quick-filters').hidden, true);
+  assert.equal(dupBtn.attributes['aria-pressed'], 'false');
+});
