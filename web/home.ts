@@ -219,6 +219,24 @@ const quickFilterSpecs: ReadonlyArray<{
     emptyZh: '当前没有缺 Pi 文件、仅代理记录或来源冲突的会话',
     emptyEn: 'No sessions with missing Pi files, Loom-only records, or source conflicts',
   },
+  {
+    key: 'stale_30d',
+    id: 'quick-filter-stale-30d',
+    label: () => t('30 天前', '> 30d Old'),
+    scopeZh: '「30 天前」的',
+    scopeEn: 'older than 30 days',
+    emptyZh: '当前没有超过 30 天未更新的会话',
+    emptyEn: 'No sessions older than 30 days',
+  },
+  {
+    key: 'stale_90d',
+    id: 'quick-filter-stale-90d',
+    label: () => t('90 天前', '> 90d Old'),
+    scopeZh: '「90 天前」的',
+    scopeEn: 'older than 90 days',
+    emptyZh: '当前没有超过 90 天未更新的会话',
+    emptyEn: 'No sessions older than 90 days',
+  },
 ];
 
 function quickFilterSpec(key: HomeSessionQuickFilter) {

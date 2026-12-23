@@ -156,6 +156,8 @@ export function applyStaticI18n(): void {
   setText('quick-filter-empty-failed', '空/中断会话', 'Empty / Interrupted');
   setText('quick-filter-subagent', '子代理/自动任务', 'Subagent / Auto');
   setText('quick-filter-anomalous', '异常来源', 'Anomalous Source');
+  setText('quick-filter-stale-30d', '30 天前', '> 30d Old');
+  setText('quick-filter-stale-90d', '90 天前', '> 90d Old');
   setText(
     'select-older-duplicates',
     '全选旧重复（保留最新）',

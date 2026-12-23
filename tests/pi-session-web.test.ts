@@ -10144,3 +10144,82 @@ test('quick filter anomalous shows missing Pi file badge and requests filter=ano
   assert.match(btn.textContent, /异常来源 \(1\)/);
   assert.match(app.el('sessions').text(), /Pi 文件缺失/);
 });
+
+test('quick filters stale_30d and stale_90d switch cleanly and request matching age filters', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const stale30Path = `${activePath}&filter=stale_30d`;
+  const stale90Path = `${activePath}&filter=stale_90d`;
+  const rowOld = {
+    key: 'session:stale-1',
+    sessionId: 'stale-1',
+    sourceId: 'src-stale-1',
+    source: { id: 'src-stale-1', sessionId: 'stale-1', status: 'available', replies: 2 },
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 300,
+    tokenCount: 2,
+    cost: { amount: 0.004, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2025-01-01T00:00:00.000Z',
+    sessionName: null,
+    firstUser: 'Very old session',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 2,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowOld],
+    }),
+    [stale30Path]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 2,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowOld],
+    }),
+    [stale90Path]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowOld],
+    }),
+  });
+
+  const btn30 = app.el('quick-filter-stale-30d');
+  const btn90 = app.el('quick-filter-stale-90d');
+  btn30.listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(btn30.attributes['aria-pressed'], 'true');
+  assert.equal(btn90.attributes['aria-pressed'], 'false');
+  assert.match(btn30.textContent, /30 天前 \(2\)/);
+
+  btn90.listeners.click?.();
+  await tick();
+  await tick();
+  assert.equal(btn30.attributes['aria-pressed'], 'false');
+  assert.equal(btn90.attributes['aria-pressed'], 'true');
+  assert.match(btn90.textContent, /90 天前 \(1\)/);
+});

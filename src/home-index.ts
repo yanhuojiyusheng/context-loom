@@ -23,14 +23,18 @@ export type HomeSessionQuickFilter =
   | 'dead_workspace'
   | 'empty_failed'
   | 'subagent'
-  | 'anomalous';
+  | 'anomalous'
+  | 'stale_30d'
+  | 'stale_90d';
 export type HomeSessionDeleteFilter =
   | ''
   | 'duplicates_older'
   | 'dead_workspace'
   | 'empty_failed'
   | 'subagent'
-  | 'anomalous';
+  | 'anomalous'
+  | 'stale_30d'
+  | 'stale_90d';
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
   return (
     value === '' ||
@@ -38,7 +42,9 @@ export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQu
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
     value === 'subagent' ||
-    value === 'anomalous'
+    value === 'anomalous' ||
+    value === 'stale_30d' ||
+    value === 'stale_90d'
   );
 }
 export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
@@ -48,7 +54,9 @@ export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionD
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
     value === 'subagent' ||
-    value === 'anomalous'
+    value === 'anomalous' ||
+    value === 'stale_30d' ||
+    value === 'stale_90d'
   );
 }
 export const noWorkspaceFilter = '__none__';
@@ -116,11 +124,18 @@ function matchesModelFilter(row: HomeSessionRow, model: string, provider: string
 }
 function createRowQuickFilterMatcher(
   filter: Exclude<HomeSessionQuickFilter, '' | 'duplicates'>,
+  nowMs = Date.now(),
 ): (
   row: HomeSessionRow,
   rowCwd: string | null,
 ) => { matched: boolean; patch?: Partial<HomeSessionRow> } {
   const dirExistsCache = new Map<string, boolean>();
+  const staleCutoffMs =
+    filter === 'stale_90d'
+      ? nowMs - 90 * 86_400_000
+      : filter === 'stale_30d'
+        ? nowMs - 30 * 86_400_000
+        : null;
   const dirExists = (dir: string): boolean => {
     const cached = dirExistsCache.get(dir);
     if (cached !== undefined) return cached;
@@ -155,6 +170,10 @@ function createRowQuickFilterMatcher(
       const noSource = !row.source;
       const unavailableSource = Boolean(row.source && row.source.status !== 'available');
       return { matched: row.conflict === true || noSource || unavailableSource };
+    }
+    if (staleCutoffMs !== null) {
+      const updatedMs = row.updated ? Date.parse(row.updated) : Number.NaN;
+      return { matched: Number.isFinite(updatedMs) && updatedMs <= staleCutoffMs };
     }
     return { matched: false };
   };

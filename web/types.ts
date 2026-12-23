@@ -467,7 +467,9 @@ export type HomeSessionQuickFilter =
   | 'dead_workspace'
   | 'empty_failed'
   | 'subagent'
-  | 'anomalous';
+  | 'anomalous'
+  | 'stale_30d'
+  | 'stale_90d';
 export type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
 
 export interface HomeDuplicateGroup {

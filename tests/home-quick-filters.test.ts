@@ -409,3 +409,76 @@ test('GET /api/home/sessions?filter=anomalous matches Loom-only, missing Pi file
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/home/sessions?filter=stale_30d|stale_90d filters by age threshold and supports allMatching delete', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-qf-stale-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const repoDir = join(root, 'repo');
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const now = Date.now();
+  const daysAgo = (days: number) => new Date(now - days * 86_400_000).toISOString();
+
+  await writeFile(
+    join(repoDir, 'recent.jsonl'),
+    piSessionJsonl('recent-5d', process.cwd(), 'Recent session', daysAgo(5)),
+  );
+  await writeFile(
+    join(repoDir, 'mid.jsonl'),
+    piSessionJsonl('stale-45d', process.cwd(), '45 days old session', daysAgo(45)),
+  );
+  await writeFile(
+    join(repoDir, 'ancient.jsonl'),
+    piSessionJsonl('stale-120d', process.cwd(), '120 days old session', daysAgo(120)),
+  );
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    await syncAndWait(base, 3);
+
+    const res90 = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=stale_90d`,
+    );
+    assert.equal(res90.status, 200);
+    const body90 = (await res90.json()) as { total: number; rows: Array<{ sessionId: string }> };
+    assert.equal(body90.total, 1);
+    assert.deepEqual(
+      body90.rows.map((r) => r.sessionId),
+      ['stale-120d'],
+    );
+
+    const res30 = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=stale_30d`,
+    );
+    assert.equal(res30.status, 200);
+    const body30 = (await res30.json()) as { total: number; rows: Array<{ sessionId: string }> };
+    assert.equal(body30.total, 2);
+    assert.deepEqual(body30.rows.map((r) => r.sessionId).sort(), ['stale-120d', 'stale-45d']);
+
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'stale_30d' }),
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 1);
+    assert.equal(afterBody.rows[0]?.sessionId, 'recent-5d');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
