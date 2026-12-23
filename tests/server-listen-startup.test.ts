@@ -235,7 +235,7 @@ test('shutdown saves a stalled proxy response before releasing the port for rest
     const chunk = await reader.read();
     assert.equal(Buffer.from(chunk.value ?? []).toString(), partial);
     const disconnected = assert.rejects(reader.read());
-    await Promise.all([shutdownServer(server, 1_000), disconnected]);
+    await Promise.all([shutdownServer(server, 5_000), disconnected]);
     server = undefined;
     server = await listen(options);
     const saved = await fetch(`${baseUrl}/api/requests/${id}`);

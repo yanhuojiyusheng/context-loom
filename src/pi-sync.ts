@@ -465,11 +465,51 @@ if (!isMainThread && workerData?.piSyncDiscovery && parentPort) {
   );
 }
 
+function retireWorker(
+  worker: Worker,
+  options: {
+    force?: boolean;
+    exited?: boolean;
+    track?: ((done: Promise<void>) => void) | undefined;
+  } = {},
+): Promise<void> {
+  if (options.exited) return Promise.resolve();
+  let done: Promise<void>;
+  if (options.force) {
+    done = worker
+      .terminate()
+      .then(() => undefined)
+      .catch(() => undefined);
+  } else {
+    done = new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(fallback);
+        resolve();
+      };
+      worker.once('exit', finish);
+      const fallback = setTimeout(() => {
+        if (finished) return;
+        void worker
+          .terminate()
+          .catch(() => 0)
+          .finally(finish);
+      }, 500);
+      fallback.unref();
+    });
+  }
+  options.track?.(done);
+  return done;
+}
+
 function discoverFiles(
   root: string,
   maxFiles: number,
   signal: AbortSignal,
   witness = false,
+  trackWorker?: (done: Promise<void>) => void,
 ): Promise<Discovery> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -479,25 +519,29 @@ function discoverFiles(
     const worker = new Worker(new URL(import.meta.url), {
       workerData: { piSyncDiscovery: { root, maxFiles, witness } },
     });
+    let exited = false;
+    worker.once('exit', () => {
+      exited = true;
+    });
     let settled = false;
-    const finish = (error?: Error, result?: Discovery) => {
+    const finish = (error?: Error, result?: Discovery, forceTerminate = false) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', abort);
-      void worker.terminate().catch(() => {});
+      void retireWorker(worker, { force: forceTerminate, exited, track: trackWorker });
       if (error) reject(error);
       else if (result) resolve(result);
       else reject(new Error('Directory discovery returned no paths'));
     };
-    const abort = () => finish(new Error('Sync stopped'));
+    const abort = () => finish(new Error('Sync stopped'), undefined, true);
     signal.addEventListener('abort', abort, { once: true });
     worker.once('message', (message: Discovery | { error: string }) => {
-      if ('paths' in message) finish(undefined, message);
-      else finish(new Error(message.error ?? 'Directory discovery failed'));
+      if ('paths' in message) finish(undefined, message, false);
+      else finish(new Error(message.error ?? 'Directory discovery failed'), undefined, false);
     });
-    worker.once('error', (error) => finish(error));
+    worker.once('error', (error) => finish(error, undefined, true));
     worker.once('exit', (code) => {
-      if (!settled) finish(new Error(`Discovery worker exited (${code})`));
+      if (!settled) finish(new Error(`Discovery worker exited (${code})`), undefined, false);
     });
   });
 }
@@ -539,7 +583,13 @@ function runSnapshot(port: MessagePort, job: Job): void {
 if (!isMainThread && parentPort) {
   if (workerData?.piSyncSnapshot) runSnapshot(parentPort, workerData.job as Job);
   if (workerData?.piSyncFileJobs) {
-    parentPort.on('message', ({ job, port }: { job: FileJob; port: MessagePort }) => {
+    parentPort.on('message', (message: { shutdown?: true; job?: FileJob; port?: MessagePort }) => {
+      if (message.shutdown) {
+        parentPort?.close();
+        return;
+      }
+      const { job, port } = message;
+      if (!job || !port) return;
       if ('snapshot' in job) runSnapshot(port, job.snapshot);
       else
         void import('./pi-request-import.ts').then(
@@ -559,6 +609,7 @@ function readSnapshot(
   signal?: AbortSignal,
   openPort?: () => MessagePort,
   onDisconnect?: () => Promise<Error | undefined> | Error | undefined,
+  trackWorker?: (done: Promise<void>) => void,
 ): Promise<Snapshot> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -570,9 +621,18 @@ function readSnapshot(
       new Worker(new URL(import.meta.url), {
         workerData: { piSyncSnapshot: true, job },
       });
-    const dispose = () => {
-      if (worker instanceof Worker) void worker.terminate().catch(() => {});
-      else worker.close();
+    let exited = false;
+    if (worker instanceof Worker) {
+      worker.once('exit', () => {
+        exited = true;
+      });
+    }
+    const dispose = (forceTerminate: boolean) => {
+      if (worker instanceof Worker) {
+        void retireWorker(worker, { force: forceTerminate, exited, track: trackWorker });
+      } else {
+        worker.close();
+      }
     };
     let settled = false;
     let batchPending = Promise.resolve();
@@ -581,7 +641,7 @@ function readSnapshot(
       if (settled) return;
       settled = true;
       cleanup();
-      dispose();
+      dispose(true);
       // Finish the one batch already accepted by storage before reporting stopped.
       void batchPending.then(() => reject(new Error('Sync stopped')), reject);
     };
@@ -602,7 +662,7 @@ function readSnapshot(
             (error) => {
               settled = true;
               cleanup();
-              dispose();
+              dispose(true);
               reject(error);
             },
           );
@@ -610,7 +670,7 @@ function readSnapshot(
         }
         settled = true;
         cleanup();
-        dispose();
+        dispose(false);
         if (message.value) resolve(message.value);
         else reject(new Error(message.detail ?? message.error ?? 'Snapshot failed'));
       },
@@ -693,9 +753,40 @@ export class PiSync {
         worker: Worker;
         error?: Error;
         failed: Promise<Error>;
+        exited: boolean;
+        retired?: Promise<void>;
       }
     | undefined;
   private readonly fileJobs = new Set<MessagePort>();
+  private readonly retiringWorkers = new Set<Promise<void>>();
+
+  private readonly trackRetiringWorker = (done: Promise<void>): void => {
+    this.retiringWorkers.add(done);
+    void done.finally(() => {
+      this.retiringWorkers.delete(done);
+    });
+  };
+
+  private retireFileWorker(
+    state: NonNullable<PiSync['fileWorker']>,
+    forceTerminate: boolean,
+  ): Promise<void> {
+    if (state.retired) return state.retired;
+    let force = forceTerminate;
+    if (!force && !state.exited) {
+      try {
+        state.worker.postMessage({ shutdown: true });
+      } catch {
+        force = true;
+      }
+    }
+    state.retired = retireWorker(state.worker, {
+      force,
+      exited: state.exited,
+      track: this.trackRetiringWorker,
+    });
+    return state.retired;
+  }
 
   private openFileJob(job: FileJob): {
     port: MessagePort;
@@ -706,17 +797,24 @@ export class PiSync {
         workerData: { piSyncFileJobs: true },
       });
       const failed = Promise.withResolvers<Error>();
-      const state: NonNullable<PiSync['fileWorker']> = { worker, failed: failed.promise };
+      const state: NonNullable<PiSync['fileWorker']> = {
+        worker,
+        failed: failed.promise,
+        exited: false,
+      };
       this.fileWorker = state;
       const forget = (reason: Error) => {
         if (!state.error) {
           state.error = reason;
           failed.resolve(reason);
         }
-        if (this.fileWorker === state) this.closeFileWorker();
+        if (this.fileWorker === state) this.closeFileWorker(true);
       };
       worker.once('error', (error) => forget(error));
-      worker.once('exit', (code) => forget(new Error(`Pi sync file worker exited (${code})`)));
+      worker.once('exit', (code) => {
+        state.exited = true;
+        forget(new Error(`Pi sync file worker exited (${code})`));
+      });
     }
     const state = this.fileWorker;
     const { port1, port2 } = new MessageChannel();
@@ -725,7 +823,7 @@ export class PiSync {
     } catch (error) {
       port1.close();
       port2.close();
-      if (this.fileWorker === state) this.closeFileWorker();
+      if (this.fileWorker === state) this.closeFileWorker(true);
       throw error;
     }
     this.fileJobs.add(port1);
@@ -761,16 +859,16 @@ export class PiSync {
       return reason ?? state.error;
     } finally {
       clearTimeout(timer);
-      void state.worker.terminate().catch(() => {});
+      void this.retireFileWorker(state, true);
     }
   }
 
-  private closeFileWorker(): void {
+  private closeFileWorker(forceTerminate = false): void {
     const state = this.fileWorker;
     this.fileWorker = undefined;
     for (const port of this.fileJobs) port.close();
     this.fileJobs.clear();
-    if (state) void state.worker.terminate().catch(() => {});
+    if (state) void this.retireFileWorker(state, forceTerminate);
   }
   private readonly storage: Store;
   private readonly options: PiSyncOptions;
@@ -954,13 +1052,20 @@ export class PiSync {
   async stop(timeoutMs = 5000): Promise<void> {
     this.stopped = true;
     this.controller.abort();
-    this.closeFileWorker();
+    this.closeFileWorker(true);
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        this.running,
+        (async () => {
+          await this.running;
+          // Drain all retiring discovery/file workers before returning so teardown never overlaps
+          // with subsequent storage closes or process exit.
+          while (this.retiringWorkers.size > 0) {
+            await Promise.allSettled([...this.retiringWorkers]);
+          }
+        })(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new Error('Pi sync stop timed out; pending storage batch retained')),
@@ -984,16 +1089,23 @@ export class PiSync {
         return false;
       const active = (await this.storage.listPiGenerations(sourceId)).find((item) => item.active);
       if (!active?.checkpoint?.hash) return false;
-      const snapshot = await readSnapshot({
-        path: String(source.path),
-        root: String(source.root),
-        maxBytes: this.maxFileBytes,
-        metadataOnly: true,
-        prefixLength: active.offset,
-        ...(active.checkpoint.hash.startsWith('segments:') && active.checkpoint.segments
-          ? { verifyCheckpoint: { segments: active.checkpoint.segments, offset: active.offset } }
-          : {}),
-      });
+      const snapshot = await readSnapshot(
+        {
+          path: String(source.path),
+          root: String(source.root),
+          maxBytes: this.maxFileBytes,
+          metadataOnly: true,
+          prefixLength: active.offset,
+          ...(active.checkpoint.hash.startsWith('segments:') && active.checkpoint.segments
+            ? { verifyCheckpoint: { segments: active.checkpoint.segments, offset: active.offset } }
+            : {}),
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.trackRetiringWorker,
+      );
       if (
         snapshot.sessionId !== source.sessionId ||
         snapshot.identity !== source.identity ||
@@ -1418,6 +1530,7 @@ export class PiSync {
                   this.maxFiles,
                   this.controller.signal,
                   verification !== undefined,
+                  this.trackRetiringWorker,
                 );
           const { paths, limited } = discovery;
           inspected.push(...discovery.inspected);
