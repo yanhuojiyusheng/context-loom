@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an English contribution guide and a complete Simplified Chinese mirror of the technical documentation and benchmark reports.
+- Added `pnpm docs:check` to verify document pairs, language links, heading counts, and local links.
+
+### Changed
+
+- Technical documentation and contributor instructions now open in English. Use the link below each title to switch languages.
+
 ### Fixed
 
 - Fixed Home page session rows and top overview costs failing to refresh after Pi model-price sync or session mutations: `setPiModelPrices` now unconditionally invalidates `HomeIndex` and awaits read-worker catalog updates, read-only workers load persisted Pi model prices on startup, bulk dirty seeding prioritizes newest sessions first, and `nextTotalsBatch` / `warmHomeCache` no longer leave the freshly computed overview stuck in a 30-second `stale` state.
@@ -55,7 +64,7 @@
 
 ### New Features
 
-- **Bilingual Web UI (English / 简体中文)**: added a top-right `EN` / `中文` language toggle with browser-language auto-detection, `localStorage` persistence, and instant in-place re-rendering across all views (Home, Charts, Token Map, Messages, Edit Mode, and Settings).
+- **Bilingual Web UI (English / Simplified Chinese)**: added a top-right language toggle with browser-language auto-detection, `localStorage` persistence, and instant in-place re-rendering across all views (Home, Charts, Token Map, Messages, Edit Mode, and Settings).
 
 ### Added
 

@@ -236,6 +236,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 pnpm start         # 编译网页并启动服务
 pnpm typecheck     # 类型检查（服务端 + 网页）
 pnpm lint          # Biome 格式与代码检查
+pnpm docs:check    # 校验双语文档配对、链接、切换栏与英文纯度
 pnpm version:show  # 查看 package.json 版本并核对 README 是否同步
 pnpm version:sync  # 将 package.json 版本同步到 README.md 与 README.zh-CN.md
 pnpm version patch # 升级版本号、自动同步双语 README 并生成提交与标签（同样支持 minor/major）
@@ -243,11 +244,13 @@ pnpm test          # 并行运行全部测试（默认精简输出，加 `-- -v`
 pnpm test:pi       # 真实 Pi 端到端验收（需联网安装固定版本 Pi，或设置 PI_CLI）
 ```
 
-常规测试均使用本地模拟上游，不需要真实模型或 API Key。
+常规测试均使用本地模拟上游，不需要真实模型或 API Key。贡献指南见 [CONTRIBUTING.md](https://github.com/yanhuojiyusheng/context-loom/blob/main/CONTRIBUTING.md)（英文）。
 
 ---
 
 ## 详细技术文档
+
+英文主文档见 [`docs/`](https://github.com/yanhuojiyusheng/context-loom/tree/main/docs)，以下为简体中文版：
 
 - **接入与视图**
   - [Pi 接入、离线补录与历史同步](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)

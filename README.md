@@ -236,6 +236,7 @@ Everything (server, browser UI, Pi extension, and tests) is written in TypeScrip
 pnpm start         # Build web assets and start the service
 pnpm typecheck     # Type-check server + browser TypeScript
 pnpm lint          # Biome lint and formatting check
+pnpm docs:check    # Check bilingual documentation, links, and language switches
 pnpm version:show  # Show package.json version and check README sync
 pnpm version:sync  # Sync package.json version into README.md and README.zh-CN.md
 pnpm version patch # Bump patch version, sync READMEs, commit, and tag (minor/major also supported)
@@ -243,13 +244,13 @@ pnpm test          # Run the full test suite in parallel (pass `-- -v` for verbo
 pnpm test:pi       # End-to-end check against real Pi CLI
 ```
 
-Regular tests run against local mock upstreams and require no real models or API keys.
+Regular tests run against local mock upstreams and require no real models or API keys. See [CONTRIBUTING.md](https://github.com/yanhuojiyusheng/context-loom/blob/main/CONTRIBUTING.md) for contribution guidelines.
 
 ---
 
 ## Documentation
 
-Detailed technical docs (currently in Chinese):
+Detailed technical docs (English primary, with Simplified Chinese translations under [`docs/zh-CN/`](https://github.com/yanhuojiyusheng/context-loom/tree/main/docs/zh-CN)):
 
 - **Integration & UI**
   - [Pi Integration, Offline Replay & History Sync](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md)

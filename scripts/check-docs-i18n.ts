@@ -89,6 +89,7 @@ function checkDocs(c: Ctx) {
   const { root } = c;
   const en = new Set(relFiles(root, 'docs').filter((p) => !p.startsWith('zh-CN/')));
   const zh = new Set(relFiles(root, ZH));
+  if (existsSync(join(root, 'AGENTS.md'))) en.add('AGENTS.md');
   for (const key of [...new Set([...en, ...zh])].sort()) {
     const er = key === 'AGENTS.md' ? key : `docs/${key}`;
     const zr = `${ZH}/${key}`;
@@ -122,6 +123,7 @@ function checkRoot(c: Ctx) {
   const files = [
     ['README.md', /\*\*English\*\*\s*\|\s*\[简体中文\]\([^)]*README\.zh-CN\.md\)/, true],
     ['README.zh-CN.md', /\[English\]\([^)]*README\.md\)\s*\|\s*\*\*简体中文\*\*/, false],
+    ['CHANGELOG.md', null, !c.allow],
     ['CONTRIBUTING.md', null, true],
   ] as const;
   if (existsSync(join(root, 'README.md')) !== existsSync(join(root, 'README.zh-CN.md')))
