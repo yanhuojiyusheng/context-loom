@@ -211,15 +211,6 @@ const quickFilterSpecs: ReadonlyArray<{
     emptyEn: 'No subagent or automated sessions found',
   },
   {
-    key: 'anomalous',
-    id: 'quick-filter-anomalous',
-    label: () => t('异常来源', 'Anomalous Source'),
-    scopeZh: '「异常来源」中的',
-    scopeEn: 'in "Anomalous Source"',
-    emptyZh: '当前没有缺 Pi 文件、仅代理记录或来源冲突的会话',
-    emptyEn: 'No sessions with missing Pi files, Loom-only records, or source conflicts',
-  },
-  {
     key: 'stale_30d',
     id: 'quick-filter-stale-30d',
     label: () => t('30 天前', '> 30d Old'),
@@ -1961,22 +1952,6 @@ function renderHomeSummary(): void {
       Number(data.source?.replies ?? 0) === 0
     ) {
       title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
-    }
-    if (
-      sessionQuickFilter === 'anomalous' &&
-      data.source &&
-      data.source.status &&
-      data.source.status !== 'available'
-    ) {
-      title.append(
-        node(
-          'small',
-          data.source.status === 'missing'
-            ? t('Pi 文件缺失', 'Pi file missing')
-            : t('来源异常', 'Source error'),
-          'session-quick-badge',
-        ),
-      );
     }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()

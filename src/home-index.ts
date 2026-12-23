@@ -23,7 +23,6 @@ export type HomeSessionQuickFilter =
   | 'dead_workspace'
   | 'empty_failed'
   | 'subagent'
-  | 'anomalous'
   | 'stale_30d'
   | 'stale_90d';
 export type HomeSessionDeleteFilter =
@@ -32,7 +31,6 @@ export type HomeSessionDeleteFilter =
   | 'dead_workspace'
   | 'empty_failed'
   | 'subagent'
-  | 'anomalous'
   | 'stale_30d'
   | 'stale_90d';
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
@@ -42,7 +40,6 @@ export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQu
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
     value === 'subagent' ||
-    value === 'anomalous' ||
     value === 'stale_30d' ||
     value === 'stale_90d'
   );
@@ -54,7 +51,6 @@ export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionD
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
     value === 'subagent' ||
-    value === 'anomalous' ||
     value === 'stale_30d' ||
     value === 'stale_90d'
   );
@@ -165,11 +161,6 @@ function createRowQuickFilterMatcher(
     }
     if (filter === 'subagent') {
       return { matched: isAutomatedSession(row) };
-    }
-    if (filter === 'anomalous') {
-      const noSource = !row.source;
-      const unavailableSource = Boolean(row.source && row.source.status !== 'available');
-      return { matched: row.conflict === true || noSource || unavailableSource };
     }
     if (staleCutoffMs !== null) {
       const updatedMs = row.updated ? Date.parse(row.updated) : Number.NaN;
