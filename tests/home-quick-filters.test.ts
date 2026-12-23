@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createLoomServer } from '../src/server.ts';
+import { Storage } from '../src/storage.ts';
 
 function piSessionJsonl(
   sessionId: string,
@@ -84,9 +85,10 @@ async function syncAndWait(base: string, expectedTotal: number): Promise<void> {
     const res = await fetch(`${base}/api/home/sessions?page=0&limit=50&format=summary`);
     const body = (await res.json()) as {
       total: number;
+      stale?: boolean;
       rows: Array<{ firstUser?: string | null; sessionName?: string | null }>;
     };
-    if (body.total >= expectedTotal) break;
+    if (body.total >= expectedTotal && !body.stale) break;
     await new Promise((r) => setTimeout(r, 50));
   }
 }
@@ -152,6 +154,88 @@ test('GET /api/home/sessions?filter=dead_workspace matches missing and temporary
     };
     assert.equal(afterBody.total, 1);
     assert.equal(afterBody.rows[0]?.sessionId, 'alive-1');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/home/sessions?filter=empty_failed matches zero-reply and interrupted sessions and supports allMatching delete', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-qf-empty-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const repoDir = join(root, 'repo');
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  await writeFile(
+    join(repoDir, 'normal.jsonl'),
+    piSessionJsonl('normal-1', process.cwd(), 'Normal answered chat', '2026-04-03T10:00:00.000Z'),
+  );
+  await writeFile(
+    join(repoDir, 'empty.jsonl'),
+    piSessionJsonl(
+      'empty-1',
+      process.cwd(),
+      'User asked without reply',
+      '2026-04-02T10:00:00.000Z',
+      {
+        includeReply: false,
+      },
+    ),
+  );
+
+  // Seed one Loom proxy session with an interrupted request
+  const seed = new Storage(join(dataDir, 'loom.sqlite'));
+  seed.create({
+    id: 'req-int-1',
+    sessionId: 'interrupted-1',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    request: {
+      protocol: 'openai',
+      endpoint: '/v1/chat/completions',
+      method: 'POST',
+      url: 'https://example.test/v1/chat/completions',
+      headers: {},
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Aborted run' }] },
+    },
+    summary: { model: 'gpt-5', firstUser: 'Aborted run' },
+  });
+  seed.complete('req-int-1', { status: 'interrupted', response: null, error: 'upstream reset' });
+  seed.close();
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    await syncAndWait(base, 3);
+
+    const res = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=empty_failed`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { total: number; rows: Array<{ sessionId: string }> };
+    assert.equal(body.total, 2);
+    assert.deepEqual(body.rows.map((r) => r.sessionId).sort(), ['empty-1', 'interrupted-1']);
+
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'empty_failed' }),
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 1);
+    assert.equal(afterBody.rows[0]?.sessionId, 'normal-1');
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>

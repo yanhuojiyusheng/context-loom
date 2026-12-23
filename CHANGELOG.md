@@ -11,6 +11,7 @@
 ### Added
 
 - Added the **Missing / Temp Dir** (`dead_workspace`) quick cleanup filter to surface sessions whose working directory no longer exists on disk or resides in a temporary directory, with `Missing dir` / `Temp dir` badges and cross-page batch deletion support.
+- Added the **Empty / Interrupted** (`empty_failed`) quick cleanup filter to surface sessions with zero assistant replies or interrupted/failed requests for one-click batch cleanup.
 - Added `archivePiFiles` support to `POST /api/home/sessions/delete`, in-place `.jsonl` restoration with overwrite protection in `POST /api/home/sessions/restore`, and automatic archive cleanup on Trash purge and 7-day expiration.
 - Added live Pi process detection (`PiCurrentBroker.hasLiveClient`) so sessions open in a running Pi process are blocked with a clear warning instead of deleted.
 - Added service version, PID, diagnostic log path, and non-scanning `storageReport` metrics to `GET /api/settings`.

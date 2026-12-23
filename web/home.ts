@@ -192,6 +192,15 @@ const quickFilterSpecs: ReadonlyArray<{
     emptyZh: '当前没有位于失效或临时目录的会话',
     emptyEn: 'No sessions in missing or temporary directories',
   },
+  {
+    key: 'empty_failed',
+    id: 'quick-filter-empty-failed',
+    label: () => t('空/中断会话', 'Empty / Interrupted'),
+    scopeZh: '「空/中断会话」中的',
+    scopeEn: 'in "Empty / Interrupted"',
+    emptyZh: '当前没有空会话或报错中断的会话',
+    emptyEn: 'No empty or interrupted sessions found',
+  },
 ];
 
 function quickFilterSpec(key: HomeSessionQuickFilter) {
@@ -1909,6 +1918,13 @@ function renderHomeSummary(): void {
       title.append(node('small', t('目录不存在', 'Missing dir'), 'session-quick-badge'));
     } else if (data.workspaceStatus === 'temporary') {
       title.append(node('small', t('临时目录', 'Temp dir'), 'session-quick-badge'));
+    }
+    if (
+      sessionQuickFilter === 'empty_failed' &&
+      data.requests === 0 &&
+      Number(data.source?.replies ?? 0) === 0
+    ) {
+      title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
     }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()

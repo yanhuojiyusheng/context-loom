@@ -12,13 +12,20 @@ import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
-export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace';
-export type HomeSessionDeleteFilter = '' | 'duplicates_older' | 'dead_workspace';
+export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace' | 'empty_failed';
+export type HomeSessionDeleteFilter = '' | 'duplicates_older' | 'dead_workspace' | 'empty_failed';
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
-  return value === '' || value === 'duplicates' || value === 'dead_workspace';
+  return (
+    value === '' || value === 'duplicates' || value === 'dead_workspace' || value === 'empty_failed'
+  );
 }
 export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
-  return value === '' || value === 'duplicates_older' || value === 'dead_workspace';
+  return (
+    value === '' ||
+    value === 'duplicates_older' ||
+    value === 'dead_workspace' ||
+    value === 'empty_failed'
+  );
 }
 export const noWorkspaceFilter = '__none__';
 
@@ -110,6 +117,12 @@ function createRowQuickFilterMatcher(
         return { matched: true, patch: { workspaceStatus: 'missing' } };
       }
       return { matched: false };
+    }
+    if (filter === 'empty_failed') {
+      const replies = Number(row.source?.replies ?? 0);
+      const isEmpty = row.requests === 0 && replies === 0;
+      const hasInterrupted = row.interrupted > 0;
+      return { matched: isEmpty || hasInterrupted };
     }
     return { matched: false };
   };

@@ -461,7 +461,7 @@ export interface PiSyncStatus {
 
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
 export type HomeView = 'active' | 'trash';
-export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace';
+export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace' | 'empty_failed';
 export type SessionSort = 'requests' | 'tokens' | 'cost' | 'model' | 'updated';
 
 export interface HomeDuplicateGroup {
