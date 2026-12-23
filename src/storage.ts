@@ -2,6 +2,11 @@ import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { AuditInfo } from './audit-turns.ts';
 import {
+  type DynamicPriceCatalog,
+  getDynamicPriceCatalog,
+  setDynamicPriceCatalog,
+} from './cost.ts';
+import {
   HomeIndex,
   type HomeSessionQuickFilter,
   type HomeSessionRow,
@@ -282,6 +287,7 @@ export class Storage {
         .some((column) => column.name === 'provider');
       this.content = new ContentStore(this.db);
       this.snapshots = new SnapshotStore(this.db, this.content);
+      setDynamicPriceCatalog(this.readPersistedPiModelPrices());
       if (this.homeWorker) {
         // The primary worker has already installed the schema, seeded the index and enabled WAL.
         this.db.exec('PRAGMA synchronous = FULL');
@@ -1371,6 +1377,78 @@ export class Storage {
     if (mode !== 'wal') throw new Error(`Expected WAL journaling, got ${mode}`);
     const synchronous = Number(this.db.prepare('PRAGMA synchronous').get()?.synchronous);
     if (synchronous !== 2) throw new Error(`Expected synchronous=FULL, got ${synchronous}`);
+  }
+
+  private readPersistedPiModelPrices(): DynamicPriceCatalog | null {
+    const hasSettings = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='loom_settings'")
+        .get(),
+    );
+    if (!hasSettings) return null;
+    const row = this.db
+      .prepare('SELECT value FROM loom_settings WHERE key = ?')
+      .get('pi_model_prices') as { value?: unknown } | undefined;
+    if (typeof row?.value !== 'string') return null;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<DynamicPriceCatalog>;
+      if (
+        typeof parsed?.revision === 'string' &&
+        parsed.revision &&
+        parsed.providers &&
+        typeof parsed.providers === 'object'
+      ) {
+        return {
+          revision: parsed.revision,
+          ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
+          providers: parsed.providers,
+        };
+      }
+    } catch {
+      // Ignore corrupt persisted price cache and fall back to built-in prices.json.
+    }
+    return null;
+  }
+
+  getPiModelPrices(): DynamicPriceCatalog | null {
+    return this.readPersistedPiModelPrices() ?? getDynamicPriceCatalog();
+  }
+
+  applyPiModelPrices(catalog: DynamicPriceCatalog | null): boolean {
+    return setDynamicPriceCatalog(catalog);
+  }
+
+  setPiModelPrices(catalog: DynamicPriceCatalog | null): {
+    changed: boolean;
+    revision: string | null;
+  } {
+    const previous = this.readPersistedPiModelPrices();
+    const prevRev = previous?.revision ?? null;
+    const nextRev = catalog?.revision ?? null;
+    const changed = prevRev !== nextRev;
+    if (!changed) {
+      setDynamicPriceCatalog(catalog);
+      return { changed: false, revision: nextRev };
+    }
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      if (catalog) {
+        this.db
+          .prepare(
+            `INSERT INTO loom_settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          )
+          .run('pi_model_prices', JSON.stringify(catalog), now);
+      } else {
+        this.db.prepare('DELETE FROM loom_settings WHERE key = ?').run('pi_model_prices');
+      }
+      setDynamicPriceCatalog(catalog);
+      this.db.exec('DELETE FROM pi_cost_views; DELETE FROM session_cost_totals;');
+      this.clearOverviewSnapshot(true);
+      if (this.homeIndex) this.homeIndex.invalidateAll();
+    });
+    this.overviewRevision++;
+    return { changed: true, revision: nextRev };
   }
 
   getLoomSettings() {

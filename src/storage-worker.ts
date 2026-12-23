@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
+import type { DynamicPriceCatalog } from './cost.ts';
 import { type Completion, type CreateRecord, Storage } from './storage.ts';
 import { storageErrorInfo } from './storage-errors.ts';
 
@@ -20,7 +21,12 @@ try {
   }
   port.postMessage({
     ready: true,
-    ...(!options.readOnly ? { maintenance: options.home ? undefined : storage.maintenance() } : {}),
+    ...(!options.readOnly
+      ? {
+          maintenance: options.home ? undefined : storage.maintenance(),
+          piModelPrices: options.home ? undefined : storage.getPiModelPrices(),
+        }
+      : {}),
   });
 } catch (error) {
   port.postMessage({ ready: false, error: storageErrorInfo(error) });
@@ -29,12 +35,22 @@ try {
 }
 port.on(
   'message',
-  async (message: { id?: number; method?: string; args?: unknown[]; limit?: number }) => {
+  async (message: {
+    id?: number;
+    method?: string;
+    args?: unknown[];
+    limit?: number;
+    applyPiModelPrices?: DynamicPriceCatalog | null;
+  }) => {
     const id = message.id;
     const method = message.method ?? '';
     const args = message.args ?? [];
     // 首页索引重建走独立连接：父进程超时后可直接终止本 worker，真实写入仍在主连接排队。
     if (options.home) {
+      if ('applyPiModelPrices' in message) {
+        storage.applyPiModelPrices(message.applyPiModelPrices ?? null);
+        return;
+      }
       try {
         port.postMessage({ refreshed: storage.refreshHomeCache(message.limit) });
       } catch (error) {
@@ -343,6 +359,15 @@ port.on(
           break;
         case 'getPiSyncState':
           result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
+          break;
+        case 'getPiModelPrices':
+          result = storage.getPiModelPrices();
+          break;
+        case 'setPiModelPrices':
+          result = storage.setPiModelPrices(args[0] as DynamicPriceCatalog | null);
+          break;
+        case 'applyPiModelPrices':
+          result = storage.applyPiModelPrices(args[0] as DynamicPriceCatalog | null);
           break;
         case 'getLoomSettings':
           result = storage.getLoomSettings();

@@ -24,10 +24,10 @@ import {
 } from './session-title.ts';
 import type { ContentStore } from './storage-content.ts';
 import {
+  getPiCostViewVersion,
   type HomeSessionSort,
   type HomeSortDirection,
   object,
-  piCostViewVersion,
   type RecordBodies,
   type RecordSummary,
   type RequestBody,
@@ -999,7 +999,7 @@ export function buildHomeRows(
           cachedView &&
           cachedView.generation === sourceMeta?.generation &&
           cachedView.offset === sourceMeta?.offset &&
-          cachedView.version === piCostViewVersion &&
+          cachedView.version === getPiCostViewVersion() &&
           typeof cachedView.records === 'string'
         ) {
           const viewRecords = JSON.parse(cachedView.records) as CostRecord[];

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { type FSWatcher, lstatSync, realpathSync, statSync, watch } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as immediate } from 'node:timers/promises';
-import { costCacheVersion, snapshotPiReply } from './cost.ts';
+import { effectiveCostCacheVersion, snapshotPiReply } from './cost.ts';
 import { reconcileSessionRecords, sumSessionCosts } from './cost-summary.ts';
 import { projectPiEntry } from './pi-entry-projection.ts';
 import { piScanStamp, segmentFingerprint } from './pi-integrity.ts';
@@ -423,10 +423,11 @@ export function listPiSources(
       branchId: record.branchId,
       createdAt: record.createdAt,
     }));
+    const activeCostVersion = effectiveCostCacheVersion();
     const sessionFingerprint = createHash('sha256')
       .update(
         JSON.stringify([
-          costCacheVersion,
+          activeCostVersion,
           source.id,
           source.activeGeneration,
           source.activeOffset,
@@ -451,7 +452,7 @@ export function listPiSources(
     const fingerprint = createHash('sha256')
       .update(
         JSON.stringify([
-          costCacheVersion,
+          activeCostVersion,
           source.id,
           source.activeGeneration,
           source.activeOffset,

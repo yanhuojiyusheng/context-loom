@@ -14,13 +14,13 @@ import type { ContentStore } from './storage-content.ts';
 import {
   type CostSnapshot,
   costCaptureBatch,
+  getPiCostViewVersion,
+  getSessionTotalsVersion,
   type PiCostBackfill,
   type PiCostEntry,
   type PiHistoryBackfill,
-  piCostViewVersion,
   type RecordSummary,
   type SessionCostTotal,
-  sessionTotalsVersion,
 } from './storage-types.ts';
 
 export type StorageCostState = {
@@ -99,7 +99,7 @@ export function commitPiHistoryBackfill(
            OR pi_cost_views.offset IS NOT excluded.offset
            OR pi_cost_views.version IS NOT excluded.version`);
       for (const { sourceId, generation, offset, records } of backfill.views)
-        write.run(piCostViewVersion, records, sourceId, generation, offset);
+        write.run(getPiCostViewVersion(), records, sourceId, generation, offset);
     }
     if (backfill.totals.length) {
       // Preserve a newer calculation if the cached fingerprint changed after the read.
@@ -281,6 +281,20 @@ export function listPiCostEntries(
         row.cost == null ? null : (JSON.parse(String(row.cost)) as CostSnapshot);
       if (!cost && row.type === 'message' && timestamp) {
         cost = snapshotPiReply(message, timestamp);
+        if (!cost && message.role === 'assistant') {
+          try {
+            const body = bodyOf.get(sourceId, Number(row.generation), String(row.id));
+            if (body && body.body != null) {
+              const rawEntry = JSON.parse(ctx.content.read(Number(body.body))) as Record<
+                string,
+                unknown
+              >;
+              cost = snapshotPiReply(rawEntry.message, timestamp);
+            }
+          } catch {
+            // A damaged body must not break cost listing; leave unpriced.
+          }
+        }
         if (cost) saveCost(String(row.id), contentHash, cost);
       }
       return {
@@ -318,7 +332,7 @@ export function listPiCostRecords(
     cached &&
     cached.generation === source.generation &&
     cached.offset === source.offset &&
-    cached.version === piCostViewVersion
+    cached.version === getPiCostViewVersion()
   )
     return JSON.parse(String(cached.records)) as Array<Record<string, unknown>>;
   if (preparedOnly) throw new Error('Pi cost preparation expired');
@@ -394,7 +408,7 @@ export function listPiCostRecords(
         sourceId,
         source.generation as number,
         source.offset as number,
-        piCostViewVersion,
+        getPiCostViewVersion(),
         encoded,
       );
   }
@@ -441,7 +455,7 @@ function cloneGroupFingerprint(
     .sort()
     .map((session) => [session, counts.get(session) ?? 0, ctx.home().revision(session)]);
   return createHash('sha256')
-    .update(JSON.stringify([sessionTotalsVersion, cloneSources, sessionRevisions]))
+    .update(JSON.stringify([getSessionTotalsVersion(), cloneSources, sessionRevisions]))
     .digest('hex');
 }
 
@@ -474,7 +488,7 @@ export function sessionCostPreparation(ctx: StorageCostContext) {
       cost !== undefined &&
       cost.generation === source.generation &&
       cost.offset === source.offset &&
-      cost.version === piCostViewVersion;
+      cost.version === getPiCostViewVersion();
     let identityReady = !identity;
     if (identity) {
       const cached = ctx.state.cloneIdentities.get(id);
@@ -513,7 +527,7 @@ export function prepareSessionCostBatch(
     if (
       cached?.generation === source.generation &&
       cached?.offset === source.offset &&
-      cached?.version === piCostViewVersion &&
+      cached?.version === getPiCostViewVersion() &&
       (!identity ||
         (identityCache !== undefined &&
           identityCache.generation === source.generation &&
@@ -625,7 +639,7 @@ export function homeOverviewSnapshot(ctx: StorageCostContext) {
   return {
     totals: lastSessionCostTotals(ctx),
     generatedAt: metadata.generatedAt ?? null,
-    stale: !row || row.fingerprint !== sessionTotalsVersion || metadata.revision !== revision,
+    stale: !row || row.fingerprint !== getSessionTotalsVersion() || metadata.revision !== revision,
   };
 }
 
@@ -638,7 +652,7 @@ function saveOverviewSnapshot(
     .prepare(`INSERT INTO session_cost_totals (scope,fingerprint,summary,revision) VALUES ('overview:snapshot',?,?,?)
       ON CONFLICT(scope) DO UPDATE SET fingerprint=excluded.fingerprint,summary=excluded.summary,revision=excluded.revision`)
     .run(
-      sessionTotalsVersion,
+      getSessionTotalsVersion(),
       JSON.stringify(totals),
       JSON.stringify({ generatedAt: new Date().toISOString(), revision }),
     );
@@ -753,7 +767,7 @@ export function snapshotSessionCostTotal(
       const fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
-            sessionTotalsVersion,
+            getSessionTotalsVersion(),
             sourceInfo?.id,
             sourceInfo?.generation,
             sourceInfo?.offset,
@@ -1017,7 +1031,7 @@ function* sessionCostTotalsSteps(
       fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
-            sessionTotalsVersion,
+            getSessionTotalsVersion(),
             source?.id,
             source?.generation,
             source?.offset,
@@ -1037,7 +1051,7 @@ function* sessionCostTotalsSteps(
     fingerprint ??= createHash('sha256')
       .update(
         JSON.stringify([
-          sessionTotalsVersion,
+          getSessionTotalsVersion(),
           source?.id,
           source?.generation,
           source?.offset,

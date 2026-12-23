@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  costCacheVersion,
   deepSeekPeriod,
+  effectiveCostCacheVersion,
   estimateCost,
   makeCostSnapshot,
+  normalizePiModelPrices,
   officialPrice,
+  setDynamicPriceCatalog,
   snapshotCapturedReply,
   snapshotPiReply,
 } from '../src/cost.ts';
@@ -503,4 +507,123 @@ test('OpenAI latest GPT-6.2, specialized, and Codex models use official Standard
     ),
     null,
   );
+});
+
+test('built-in prices.json includes latest Pi 1.11.0 models across providers', () => {
+  assert.equal(officialPrice('claude-sonnet-5-6')?.rates.input, 2);
+  assert.equal(officialPrice('claude-opus-5-6')?.rates.output, 20);
+  assert.equal(officialPrice('claude-fable-5-2')?.rates.input, 8);
+  assert.equal(officialPrice('gpt-6.3-astra')?.rates.input, 8);
+  assert.equal(officialPrice('gemini-4-neon')?.rates.input, 3);
+  assert.equal(officialPrice('gemini-helium')?.rates.output, 7.5);
+  assert.equal(officialPrice('glm-5.4')?.provider, 'zai');
+  assert.equal(officialPrice('MiniMax-M4')?.provider, 'minimax');
+  assert.equal(officialPrice('mistral-5-flash')?.provider, 'mistral');
+});
+
+test('snapshotPiReply honors provider-billed cost, prefers catalog rules (Plan A), and falls back to positive Pi usage.cost', () => {
+  const usage = {
+    input: 1_000_000,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: { input: 0.3, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.3 },
+  };
+  // Plan A: DeepSeek off-peak rule still takes precedence over Pi catalog-derived cost (0.15 vs 0.3)
+  const dsOffPeak = snapshotPiReply(
+    { role: 'assistant', provider: 'deepseek', model: 'deepseek-flash', usage },
+    '2026-11-01T01:00:00Z',
+  );
+  assert.equal(dsOffPeak?.amount, 0.15);
+  assert.equal(dsOffPeak?.period, 'off-peak');
+
+  // Provider-billed cost (totalFromProvider: true) always takes highest priority
+  const billed = snapshotPiReply(
+    {
+      role: 'assistant',
+      provider: 'openrouter',
+      model: 'deepseek-flash',
+      usage: { ...usage, cost: { ...usage.cost, total: 0.1234, totalFromProvider: true } },
+    },
+    '2026-11-01T01:00:00Z',
+  );
+  assert.equal(billed?.amount, 0.1234);
+  assert.equal(billed?.period, 'provider-billed');
+  assert.equal(billed?.priceVersion, 'pi-provider-billed-v1');
+
+  // Unknown model falls back to positive Pi-recorded usage.cost
+  const fallback = snapshotPiReply(
+    {
+      role: 'assistant',
+      provider: 'my-custom',
+      model: 'custom-unlisted-model',
+      usage: {
+        input: 1000,
+        output: 500,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 },
+      },
+    },
+    '2026-12-23T00:00:00Z',
+  );
+  assert.equal(fallback?.amount, 0.03);
+  assert.equal(fallback?.provider, 'my-custom');
+  assert.equal(fallback?.period, 'pi-recorded');
+
+  // Unpriced model with Pi default total=0 (not totalFromProvider) stays null instead of $0.0000
+  const unpricedZero = snapshotPiReply(
+    {
+      role: 'assistant',
+      provider: 'my-custom',
+      model: 'custom-unlisted-model',
+      usage: {
+        input: 1000,
+        output: 500,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    },
+    '2026-12-23T00:00:00Z',
+  );
+  assert.equal(unpricedZero, null);
+});
+
+test('dynamic Pi model price overlay adds new models, updates rates, and preserves canonical ownership', () => {
+  try {
+    const catalog = normalizePiModelPrices([
+      {
+        provider: 'custom-lab',
+        id: 'future-model-x1',
+        cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 6.25 },
+      },
+      // Cross-provider duplicate of built-in deepseek-flash must not make unqualified lookup ambiguous
+      {
+        provider: 'minimax',
+        id: 'DeepSeek-Flash',
+        cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+      },
+      // All-zero entries are ignored
+      {
+        provider: 'custom-lab',
+        id: 'free-model',
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    ]);
+    assert.ok(catalog);
+    assert.equal(setDynamicPriceCatalog(catalog), true);
+    assert.equal(setDynamicPriceCatalog(catalog), false);
+    assert.notEqual(effectiveCostCacheVersion(), costCacheVersion);
+    assert.equal(officialPrice('future-model-x1')?.rates.input, 5);
+    assert.equal(officialPrice('custom-lab/future-model-x1')?.rates.output, 15);
+    assert.equal(officialPrice('custom-lab/free-model'), null);
+    // Unqualified deepseek-flash still resolves unambiguously to DeepSeek
+    assert.equal(officialPrice('deepseek-flash')?.provider, 'deepseek');
+    // Qualified minimax/DeepSeek-Flash still resolves explicitly
+    assert.equal(officialPrice('minimax/DeepSeek-Flash')?.provider, 'minimax');
+  } finally {
+    setDynamicPriceCatalog(null);
+    assert.equal(effectiveCostCacheVersion(), costCacheVersion);
+  }
 });

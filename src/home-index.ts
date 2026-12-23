@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { costCacheVersion } from './cost.ts';
+import { effectiveCostCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
@@ -105,7 +105,9 @@ export interface HomeSessionRow {
   workspaceStatus?: 'missing' | 'temporary';
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
-const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1:used-models-v1`;
+function currentHomeIndexVersion(): string {
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v1`;
+}
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;
   if (Array.isArray(row.usedModels)) {
@@ -355,11 +357,14 @@ export class HomeIndex {
     if (!initialize) return;
     createHomeSchema(db);
     const state = db.prepare('SELECT version FROM home_cache_state WHERE id=1').get();
-    if (state?.version !== version) {
+    const targetVersion = currentHomeIndexVersion();
+    if (state?.version !== targetVersion) {
       db.exec('SAVEPOINT home_seed');
       try {
         db.prepare(`INSERT INTO home_cache_state(id,version,revision) VALUES(1,?,1)
-          ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`).run(version);
+          ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`).run(
+          targetVersion,
+        );
         db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
           SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
           UNION SELECT session_id,1 FROM pi_sources;
@@ -382,6 +387,28 @@ export class HomeIndex {
             .prepare('SELECT revision FROM home_session_versions WHERE session_id=?')
             .get(session)?.revision ?? 0),
     );
+  }
+
+  invalidateAll(): void {
+    const targetVersion = currentHomeIndexVersion();
+    const nested = this.db.isTransaction;
+    if (!nested) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`INSERT INTO home_cache_state(id,version,revision) VALUES(1,?,1)
+          ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`)
+        .run(targetVersion);
+      this.db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
+        SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
+        UNION SELECT session_id,1 FROM pi_sources;
+        INSERT INTO home_cache_dirty(session_id,revision)
+        SELECT session_id,1 FROM home_session_versions WHERE 1
+        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;`);
+      if (!nested) this.db.exec('COMMIT');
+    } catch (error) {
+      if (!nested && this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   requestTitles(sessions: string[]): void {

@@ -1,5 +1,6 @@
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
+import { type DynamicPriceCatalog, setDynamicPriceCatalog } from './cost.ts';
 import {
   ReadDeadlineError,
   ReadWorkerRetiredError,
@@ -190,6 +191,7 @@ export class AsyncStorage {
         result?: unknown;
         error?: StorageErrorInfo | string;
         maintenance?: StorageMaintenance;
+        piModelPrices?: DynamicPriceCatalog | null;
       }) => {
         if (this.workerGeneration !== generation) return;
         if (message.ready !== undefined) {
@@ -197,6 +199,9 @@ export class AsyncStorage {
             this.initializedOnce = true;
             this.failure = undefined;
             this.lastMaintenance = message.maintenance ?? null;
+            if (!this.readOnly && 'piModelPrices' in message) {
+              setDynamicPriceCatalog(message.piModelPrices ?? null);
+            }
             readyResolve();
             setImmediate(() => this.pump());
           } else fail(storageError(message.error ?? 'Storage worker failed'));
@@ -971,6 +976,33 @@ export class AsyncStorage {
     ...args: Parameters<Storage['getPiSyncState']>
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
     return this.scopedRead('getPiSyncState', args, 'background');
+  }
+  getPiModelPrices(): Promise<ReturnType<Storage['getPiModelPrices']>> {
+    return this.scopedRead('getPiModelPrices', [], 'interactive');
+  }
+  async setPiModelPrices(
+    catalog: DynamicPriceCatalog | null,
+  ): Promise<ReturnType<Storage['setPiModelPrices']>> {
+    const result = await this.call<ReturnType<Storage['setPiModelPrices']>>(
+      'setPiModelPrices',
+      [catalog],
+      'interactive',
+    );
+    setDynamicPriceCatalog(catalog);
+    if (result.changed) {
+      for (const reader of [...this.readers]) {
+        if (reader.failure) continue;
+        void reader.call('applyPiModelPrices', [catalog], 'interactive').catch(() => {});
+      }
+      if (this.homeWorker) {
+        try {
+          this.homeWorker.postMessage({ applyPiModelPrices: catalog });
+        } catch {
+          // Home worker may be terminating; newly spawned worker reads persisted catalog from SQLite.
+        }
+      }
+    }
+    return result;
   }
   getLoomSettings(): Promise<ReturnType<Storage['getLoomSettings']>> {
     return this.scopedRead('getLoomSettings', [], 'interactive');

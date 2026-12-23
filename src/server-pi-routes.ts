@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
+import { normalizePiModelPrices } from './cost.ts';
 import {
   type DetailService,
   isDetailBusyError,
@@ -527,6 +528,49 @@ export function createPiRoutes(deps: PiRoutesDeps) {
         json(res, 202, { accepted: true });
         return true;
       }
+    }
+
+    if (path === '/api/pi/model-prices' && req.method === 'POST') {
+      const rawBody = await readRequestBody(
+        req,
+        res,
+        2 * 1024 * 1024,
+        'Model price catalog too large',
+      );
+      if (!rawBody) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      const body = object(parsed);
+      if (!Array.isArray(body.models)) {
+        json(res, 400, { error: 'Expected models array' });
+        return true;
+      }
+      const catalog = normalizePiModelPrices(body.models);
+      if (!catalog) {
+        json(res, 200, { ok: true, changed: false, revision: null, models: 0 });
+        return true;
+      }
+      if (isShuttingDown()) {
+        json(res, 503, { error: 'Context Loom is stopping', retry: true });
+        return true;
+      }
+      const saved = await storage.setPiModelPrices(catalog);
+      const modelCount = Object.values(catalog.providers).reduce(
+        (sum, models) => sum + Object.keys(models).length,
+        0,
+      );
+      json(res, 200, {
+        ok: true,
+        changed: saved.changed,
+        revision: saved.revision,
+        models: modelCount,
+      });
+      return true;
     }
 
     if (path === '/api/pi/sessions' && req.method === 'GET') {

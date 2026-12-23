@@ -21,11 +21,26 @@ import { createLoomCommand, type PiCommandDefinition, type PiNotifyLevel } from 
 import { PiCurrentReporter } from './pi-current.ts';
 import { type BypassReason, installPiProxyTransport } from './pi-transport.ts';
 
+export interface PiExtensionModelCost {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  tiers?: Array<{
+    inputTokensAbove?: number;
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  }>;
+}
+
 export interface PiExtensionModel {
   id?: string;
   provider: string;
   api: string;
   baseUrl: string;
+  cost?: PiExtensionModelCost;
 }
 
 const capturedCall = Symbol.for('context-loom.pi.captured-call');
@@ -471,6 +486,7 @@ export function createPiProxyExtension(
       .then(ensureFn)
       .then(() => {
         setReady(true, ctx);
+        syncModelPrices(ctx);
         replay();
       })
       .catch(() => {
@@ -767,6 +783,52 @@ export function createPiProxyExtension(
       },
     });
   };
+  let lastModelPricesHash = '';
+  let modelPricesSyncPending = false;
+  const syncModelPrices = (ctx: PiExtensionContext | undefined): void => {
+    if (stopped || !ready || !ctx || modelPricesSyncPending) return;
+    const allModels = ctx.modelRegistry.getAll?.() ?? [];
+    const priced: Array<{ provider: string; id: string; cost: PiExtensionModelCost }> = [];
+    for (const model of allModels) {
+      const id = typeof model.id === 'string' ? model.id.trim() : '';
+      const provider = typeof model.provider === 'string' ? model.provider.trim() : '';
+      const cost = model.cost;
+      if (!id || !provider || !cost) continue;
+      if (
+        typeof cost.input !== 'number' ||
+        typeof cost.output !== 'number' ||
+        typeof cost.cacheRead !== 'number' ||
+        typeof cost.cacheWrite !== 'number'
+      )
+        continue;
+      if (cost.input <= 0 && cost.output <= 0 && cost.cacheRead <= 0 && cost.cacheWrite <= 0)
+        continue;
+      priced.push({ provider, id, cost });
+    }
+    if (!priced.length) return;
+    priced.sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+    const payload = JSON.stringify({ models: priced });
+    const hash = createHash('sha256')
+      .update(config.baseUrl)
+      .update('\0')
+      .update(payload)
+      .digest('hex');
+    if (hash === lastModelPricesHash) return;
+    modelPricesSyncPending = true;
+    void localFetch(`${config.baseUrl}/api/pi/model-prices`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+      signal: AbortSignal.timeout(3_000),
+    })
+      .then((res) => {
+        if (res.ok) lastModelPricesHash = hash;
+      })
+      .catch(() => {})
+      .finally(() => {
+        modelPricesSyncPending = false;
+      });
+  };
   const routeModels = (ctx: PiExtensionContext, currentModel = ctx.model) => {
     routeModel(currentModel, ctx);
     for (const model of ctx.modelRegistry.getAll?.() ?? []) routeModel(model, ctx);
@@ -824,7 +886,10 @@ export function createPiProxyExtension(
     routeModels(ctx);
     const available = await checkService(ctx);
     if (!available) recoverService(ctx);
-    else current.update(ctx);
+    else {
+      current.update(ctx);
+      syncModelPrices(ctx);
+    }
     if (stopped) return;
     if (sharedJournal) {
       const activeShared = sharedJournal;
@@ -843,6 +908,7 @@ export function createPiProxyExtension(
   pi.on('model_select', (event, ctx) => {
     current.update(ctx);
     routeModels(ctx, (event as { model?: PiExtensionModel }).model ?? ctx.model);
+    syncModelPrices(ctx);
   });
   pi.registerCommand?.(
     'loom',
@@ -859,6 +925,7 @@ export function createPiProxyExtension(
       stop: options.command?.stop ?? (() => stopService(config)),
       onStarted: (ctx) => {
         current.update(ctx);
+        syncModelPrices(ctx);
         replay();
       },
       openUrl: options.command?.openUrl,

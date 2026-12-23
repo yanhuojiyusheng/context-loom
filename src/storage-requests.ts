@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { type AuditInfo, auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
-import { costCacheVersion, snapshotCapturedReply } from './cost.ts';
+import { effectiveCostCacheVersion, snapshotCapturedReply } from './cost.ts';
 import {
   canonicalPiMessage,
   type PiRequestImport,
@@ -510,6 +510,7 @@ function importPiRequestRow(
           input.summary.responseModel,
           input.summary.usage,
           input.createdAt,
+          input.summary.provider,
         );
         return value ? JSON.stringify(value) : undefined;
       })();
@@ -565,6 +566,7 @@ export function completeRecord(
       completion.summary?.responseModel,
       completion.summary?.usage,
       String(row.created_at),
+      summary.provider,
     );
     if (cost)
       ctx.db
@@ -662,11 +664,12 @@ export function listRecords(
         LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
         ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
         ORDER BY r.created_at DESC, r.id DESC ${limit === undefined ? '' : 'LIMIT ?'}`);
+  const activeCostVersion = effectiveCostCacheVersion();
   const readRows = () =>
     selectRows.all(
       ...(sessionIds
-        ? [costCacheVersion, costCacheVersion, JSON.stringify(sessionIds)]
-        : [costCacheVersion, costCacheVersion]),
+        ? [activeCostVersion, activeCostVersion, JSON.stringify(sessionIds)]
+        : [activeCostVersion, activeCostVersion]),
       ...(limit === undefined ? [] : [limit]),
     );
   const insert = ctx.db.prepare(
@@ -684,6 +687,7 @@ export function listRecords(
         JSON.parse(String(row.actual_model)),
         JSON.parse(String(row.actual_usage)),
         item.createdAt,
+        item.summary.provider,
       );
       if (cost && persist) insert.run(item.id, JSON.stringify(cost));
     }
@@ -691,9 +695,9 @@ export function listRecords(
       persist &&
       !cost &&
       item.status !== 'in_progress' &&
-      row.unavailable_version !== costCacheVersion
+      row.unavailable_version !== activeCostVersion
     )
-      unavailable.run(item.id, costCacheVersion);
+      unavailable.run(item.id, activeCostVersion);
     if (cost) item.summary.cost = cost;
     return item;
   };
