@@ -67,29 +67,29 @@ export async function archiveAndRemovePiFile(options: {
   const { dataDir, roots, resolvedRoot, filePath, expectedIdentity } = options;
   const matchedRoot = await resolveConfiguredRoot(roots, resolvedRoot);
   if (!matchedRoot) {
-    throw new Error('Pi 同步根目录未配置或已变更，已拒绝删除文件');
+    throw new Error('Pi sync root is not configured or has changed; refusing to delete file');
   }
   if (!filePath.toLowerCase().endsWith('.jsonl')) {
-    throw new Error('目标不是 Pi .jsonl 会话文件，已拒绝删除');
+    throw new Error('Target is not a Pi .jsonl session file; refusing to delete');
   }
   let beforeStat: Awaited<ReturnType<typeof lstat>>;
   try {
     beforeStat = await lstat(filePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') throw new Error('Pi 会话文件已不存在');
+    if (code === 'ENOENT') throw new Error('Pi session file no longer exists');
     throw error;
   }
   if (!beforeStat.isFile()) {
-    throw new Error('目标不是普通文件（拒绝处理软链接或目录）');
+    throw new Error('Target is not a regular file (refusing to touch symlinks or directories)');
   }
   const actualPath = await realpath(filePath);
   if (!isInsideRoot(matchedRoot.resolvedRoot, actualPath)) {
-    throw new Error('目标文件路径越界，不在 Pi 同步目录内');
+    throw new Error('Target file path is outside the Pi sync root');
   }
   const beforeIdentity = fileIdentity(beforeStat);
   if (expectedIdentity && beforeIdentity !== expectedIdentity) {
-    throw new Error('Pi 会话文件已被替换或重写，暂未移走');
+    throw new Error('Pi session file was replaced or rewritten; not removing it');
   }
 
   const trashDir = piTrashDir(dataDir);
@@ -117,7 +117,7 @@ export async function archiveAndRemovePiFile(options: {
     );
     const afterStat = await lstat(actualPath);
     if (!afterStat.isFile() || fileIdentity(afterStat) !== beforeIdentity) {
-      throw new Error('Pi 会话文件在归档期间发生变更，已取消移除');
+      throw new Error('Pi session file changed during archiving; removal cancelled');
     }
     const tmpStat = await stat(tmpPath);
     await rename(tmpPath, archivePath);
@@ -127,7 +127,9 @@ export async function archiveAndRemovePiFile(options: {
       await rm(archivePath, { force: true }).catch(() => {});
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
-        throw new Error('Pi 会话文件正被其他进程占用或无权删除，已保留原文件');
+        throw new Error(
+          'Pi session file is in use by another process or cannot be deleted; original file kept',
+        );
       }
       throw error;
     }
@@ -157,27 +159,27 @@ export async function restoreArchivedPiFile(options: {
 }): Promise<{ configuredRoot: string; identity: string }> {
   const { dataDir, roots, resolvedRoot, filePath, archive } = options;
   if (!isValidArchiveName(archive.archiveName)) {
-    throw new Error('回收站归档文件名无效');
+    throw new Error('Invalid trash archive file name');
   }
   const matchedRoot = await resolveConfiguredRoot(roots, resolvedRoot);
   if (!matchedRoot) {
-    throw new Error('原 Pi 同步根目录当前未配置或不可访问，无法恢复文件');
+    throw new Error('Original Pi sync root is not configured or inaccessible; cannot restore file');
   }
   if (!filePath.toLowerCase().endsWith('.jsonl')) {
-    throw new Error('恢复目标不是 .jsonl 文件，已拒绝恢复');
+    throw new Error('Restore target is not a .jsonl file; refusing to restore');
   }
   const resolvedTarget = resolve(filePath);
   if (!isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
-    throw new Error('恢复路径越界，不在原 Pi 同步目录内');
+    throw new Error('Restore path is outside the original Pi sync root');
   }
 
   const archivePath = join(piTrashDir(dataDir), archive.archiveName);
   try {
     const archiveStat = await lstat(archivePath);
-    if (!archiveStat.isFile()) throw new Error('回收站归档文件已缺失');
+    if (!archiveStat.isFile()) throw new Error('Trash archive file is missing');
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') throw new Error('回收站中的 Pi 归档文件已缺失或已过期清理');
+    if (code === 'ENOENT') throw new Error('Pi archive file in trash is missing or expired');
     throw error;
   }
 
@@ -188,7 +190,7 @@ export async function restoreArchivedPiFile(options: {
     actualDir !== matchedRoot.resolvedRoot &&
     !isInsideRoot(matchedRoot.resolvedRoot, actualDir)
   ) {
-    throw new Error('目标父目录经过软链接越界，已拒绝恢复');
+    throw new Error('Target parent directory escapes via symlink; refusing to restore');
   }
 
   const exists = await lstat(resolvedTarget).then(
@@ -196,7 +198,7 @@ export async function restoreArchivedPiFile(options: {
     (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
   );
   if (exists) {
-    throw new Error('原路径已存在同名 Pi 会话文件，已拒绝覆盖');
+    throw new Error('A Pi session file already exists at the original path; refusing to overwrite');
   }
 
   const tmpPath = join(actualDir, `.loom-restore-${randomUUID()}.tmp`);
@@ -219,14 +221,16 @@ export async function restoreArchivedPiFile(options: {
     );
     const actualSha = hash.digest('hex');
     if (actualSha !== archive.sha256 || restoredBytes !== archive.originalBytes) {
-      throw new Error('回收站归档文件校验失败，已中止恢复');
+      throw new Error('Trash archive verification failed; restore aborted');
     }
     try {
       await link(tmpPath, resolvedTarget);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EEXIST') {
-        throw new Error('原路径已存在同名 Pi 会话文件，已拒绝覆盖');
+        throw new Error(
+          'A Pi session file already exists at the original path; refusing to overwrite',
+        );
       }
       throw error;
     } finally {

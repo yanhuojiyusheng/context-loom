@@ -226,13 +226,13 @@ test('identical background warnings occupy one entry and retain the total occurr
       warnings = status.warnings.filter((value: string) =>
         value.includes('repeated fixture failure'),
       );
-      if (occurrences === 3 && warnings.some((value) => value.includes('累计 3 次'))) break;
+      if (occurrences === 3 && warnings.some((value) => value.includes('3 total'))) break;
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     assert.equal(occurrences, 3);
     assert.equal(warnings.length, 1, 'the same error must not fill the entire warning list');
-    assert.match(warnings[0] ?? '', /累计 3 次/);
-    assert.match(warnings[0] ?? '', /最近/);
+    assert.match(warnings[0] ?? '', /3 total/);
+    assert.match(warnings[0] ?? '', /latest/);
   });
 });
 

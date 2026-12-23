@@ -147,7 +147,7 @@ for (const rollback of ['ABORT', 'ROLLBACK'] as const) {
         await page();
         await readUntil(async () =>
           (await status()).warnings.some((warning) =>
-            warning.includes('首页索引更新失败：poisoned home row'),
+            warning.includes('Home index update failed: poisoned home row'),
           ),
         );
         await readUntil(async () => (await page()).rows.some((row) => row.sessionId === 'later'));
@@ -238,7 +238,9 @@ test('a busy home index retries after the write lock clears without reporting a 
         await delay(20);
       }
       assert(
-        !(await status()).warnings.some((warning: string) => warning.includes('首页索引更新失败')),
+        !(await status()).warnings.some((warning: string) =>
+          warning.includes('Home index update failed'),
+        ),
       );
     } finally {
       writer.close();

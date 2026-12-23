@@ -261,19 +261,21 @@ export function createPiRoutes(deps: PiRoutesDeps) {
         const cached =
           fileSnapshot ?? piCurrent.cachedSnapshot(session, query.get('instance') ?? undefined);
         if (!cached) {
-          json(res, 404, { error: 'Pi 当前上下文已不可用，请刷新后重试' });
+          json(res, 404, {
+            error: 'Pi Current context is no longer available; refresh and try again',
+          });
           return true;
         }
         if (cached.snapshotId !== snapshotId) {
           json(res, 409, {
-            error: 'Pi 当前上下文已更新，请刷新后重试',
+            error: 'Pi Current context has been updated; refresh and try again',
             snapshotId: cached.snapshotId,
           });
           return true;
         }
         const value = piCurrentPathValue(piCurrentRequest(cached.snapshot), ref);
         if (value === undefined) {
-          json(res, 404, { error: 'Pi 当前上下文没有这个内容' });
+          json(res, 404, { error: 'Pi Current context has no such content' });
           return true;
         }
         await sendJson(res, 200, { snapshotId, value });
@@ -526,7 +528,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
           json(res, 503, { error: 'Context Loom is stopping', retry: true });
           return true;
         }
-        void sync.scan(mode, target).catch((error) => warnError('pi 同步失败', error));
+        void sync.scan(mode, target).catch((error) => warnError('Pi sync failed', error));
         json(res, 202, { accepted: true });
         return true;
       }

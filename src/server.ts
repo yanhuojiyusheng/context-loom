@@ -137,7 +137,7 @@ export function createLoomServer({
   const warnError = (message: string, error: unknown) => {
     const details = diagnosticError(error);
     const printed = Object.keys(details).length ? `${message} ${JSON.stringify(details)}` : message;
-    warn(`${message}：${errorReason(error)}`, printed);
+    warn(`${message}: ${errorReason(error)}`, printed);
   };
   const active = new Set<string>();
   let shuttingDown = false;
@@ -209,7 +209,7 @@ export function createLoomServer({
           });
         if (!(error instanceof PiJournalReplayError))
           log.writeDiagnostic({ event: 'replay_pass_failed', reason: 'replay_pass_error', error });
-        warnError('Pi 临时存档补录失败，文件已保留', error);
+        warnError('Pi offline spool replay failed; files kept', error);
       })
       .finally(() => {
         offlinePending = undefined;
@@ -224,12 +224,15 @@ export function createLoomServer({
   const auditBackfill = (async () => {
     await storage.waitUntilReady();
     const changed = await storage.backfillAudit();
-    if (changed > 0) console.error(`[loom] 已把 ${changed} 条无会话头的审核请求归入对应目标。`);
+    if (changed > 0)
+      console.error(
+        `[loom] Backfilled ${changed} session-less audit request(s) into their target sessions.`,
+      );
   })().catch((error) => {
     // 存储本身打不开时另有「记录失败」告警，这里只在存储正常时报告归属出错。
     void storage
       .waitUntilReady()
-      .then(() => warnError('审核请求归属失败', error))
+      .then(() => warnError('Audit request attribution failed', error))
       .catch(() => {});
   });
   const payloads = new PiPayloadStore(join(dataDir, 'pi-payloads'), storage);
@@ -253,11 +256,14 @@ export function createLoomServer({
   const failed = (id: string, error: unknown) => {
     missing++;
     storageError = String(error);
-    warn(`记录失败：${id}（${errorReason(error)}）；模型通信继续，磁盘历史可能缺失。`, false);
+    warn(
+      `Record failed: ${id} (${errorReason(error)}); model traffic continues, disk history may be missing.`,
+      false,
+    );
   };
   const displayState = (id: string, state: string, error: string | null) =>
     state === 'in_progress' && !active.has(id)
-      ? { state: 'interrupted', error: '响应记录尚未写入或已缺失' }
+      ? { state: 'interrupted', error: 'Response record not yet written or missing' }
       : { state, error };
   const piRoutes = createPiRoutes({
     storage,
@@ -546,7 +552,7 @@ export function createLoomServer({
           dataDir: resolve(dataDir),
           warnings: [...warnings].map(
             ([message, entry]) =>
-              `${entry.firstAt} ${message}${entry.count > 1 ? `（累计 ${entry.count} 次；最近 ${entry.lastAt}）` : ''}`,
+              `${entry.firstAt} ${message}${entry.count > 1 ? ` (${entry.count} total; latest ${entry.lastAt})` : ''}`,
           ),
           warningsOmitted,
           diagnostics: { path: diagnosticPath },
@@ -806,7 +812,7 @@ export function createLoomServer({
         return;
       checkReadDeadline();
       if (signal && isRetryableReadError(error)) throw error;
-      warnError('请求处理或存储读取失败', error);
+      warnError('Request handling or storage read failed', error);
       if (!res.headersSent) json(res, 500, { error: 'Local request or storage failure' });
       else res.destroy();
     }
@@ -914,7 +920,7 @@ export function createLoomServer({
         const drained = await queue?.close(queueBudget);
         if (drained === false) {
           log.writeDiagnostic({ event: 'queue_drain_failed', reason: 'write_timeout' });
-          warn('存储队列排空超时，记录可能缺失。');
+          warn('Storage queue drain timed out; records may be missing.');
           throw new Error('Storage queue drain timed out');
         }
       } catch (error) {

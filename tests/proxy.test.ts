@@ -608,7 +608,7 @@ for (const queueOptions of [{ maxItems: 0 }, { maxBytes: 0 }]) {
       assert.deepEqual(await response.json(), { choices: [] });
       const status = await (await fetch(`${base}/api/status`)).json();
       assert.equal(status.storage.missing, 1);
-      assert.match(status.warnings.join(' '), /记录失败/);
+      assert.match(status.warnings.join(' '), /Record failed/);
       assert.deepEqual(await (await fetch(`${base}/api/requests`)).json(), []);
       recordId = response.headers.get('x-loom-record-id');
       assert(recordId);
@@ -733,11 +733,11 @@ test('storage read failure keeps its reason in status and only a safe code on st
     const status = await (await fetch(`${base}/api/status`)).json();
     // 对外仍是通用错误，但进程内警告必须带上失败原因，否则无法定位。
     const warning = status.warnings.join(' ');
-    assert.match(warning, /请求处理或存储读取失败：/);
+    assert.match(warning, /Request handling or storage read failed:/);
     assert.match(warning, /EEXIST/);
-    assert.doesNotMatch(warning, /失败：；/);
+    assert.doesNotMatch(warning, /failed: ;/);
     const messages = stderr.mock.calls.map(({ arguments: args }) => args.join(' ')).join(' ');
-    assert.match(messages, /请求处理或存储读取失败.*EEXIST/u);
+    assert.match(messages, /Request handling or storage read failed.*EEXIST/u);
     assert.doesNotMatch(messages, /private-error-marker/u);
   } finally {
     await close(loom);
@@ -772,7 +772,7 @@ test('write failure does not interrupt successful upstream response and is visib
       if (status.warnings.length) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.match(status.warnings.join(' '), /记录失败/);
+    assert.match(status.warnings.join(' '), /Record failed/);
     const storageStatus = (await (await fetch(`${base}/api/status`)).json()).storage;
     assert.equal(storageStatus.missing, 1);
     assert.equal(
@@ -1585,10 +1585,10 @@ test('failed response persistence is shown as missing rather than in progress', 
     assert.equal(status.storage.missing, 1);
     const list = await (await fetch(`${base}/api/requests`)).json();
     assert.equal(list[0].state, 'interrupted');
-    assert.match(list[0].error, /记录|落盘/);
+    assert.match(list[0].error, /Response record/);
     const detail = await (await fetch(`${base}/api/requests/${list[0].id}`)).json();
     assert.equal(detail.state, 'interrupted');
-    assert.match(detail.error, /记录|落盘/);
+    assert.match(detail.error, /Response record/);
   } finally {
     await close(loom);
     await close(upstream);

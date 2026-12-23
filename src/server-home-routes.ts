@@ -149,7 +149,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
         } else {
           homeCacheRetryMs = Math.min(30_000, Math.max(250, homeCacheRetryMs * 2));
-          warnError('首页索引更新失败', error);
+          warnError('Home index update failed', error);
         }
       })
       .finally(() => {
@@ -207,7 +207,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           overviewError = errorReason(error);
           overviewNextAt = Date.now() + overviewErrorRetryMs;
           overviewErrorRetryMs = Math.min(300_000, overviewErrorRetryMs * 2);
-          warnError('首页汇总更新失败', error);
+          warnError('Home summary update failed', error);
         }
         throw error;
       })
@@ -450,7 +450,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               });
               await removeArchivedPiFile(dataDir, entry.meta.archiveName);
             } catch (rollbackError) {
-              warnError('回滚已归档的 Pi 会话文件失败', rollbackError);
+              warnError('Failed to roll back archived Pi session file', rollbackError);
             }
           }
         };
@@ -489,7 +489,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         if (!result.deleted.length && !result.purged.length) {
           if (activeBlocked.length > 0) {
             json(res, 409, {
-              error: '所选会话正在 Pi 进程中运行，无法删除。请先关闭或切换该会话后重试。',
+              error:
+                'The selected session is running in a Pi process and cannot be deleted. Close or switch that session and try again.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
@@ -500,7 +501,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           }
           if (piFileErrors.length > 0) {
             json(res, 409, {
-              error: piFileErrors[0]?.error ?? '无法归档并移除 Pi 会话文件。',
+              error: piFileErrors[0]?.error ?? 'Failed to archive and remove the Pi session file.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
@@ -511,7 +512,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           }
           if (result.blocked.length > 0) {
             json(res, 409, {
-              error: '所选会话存在正在进行的请求，暂未删除。',
+              error: 'The selected session has an in-progress request and was not deleted.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
@@ -628,7 +629,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       }
       if (publicResult.blocked.length > 0 && publicResult.purged.length === 0) {
         json(res, 409, {
-          error: '所选会话存在正在进行的请求，暂未清空。',
+          error: 'The selected session has an in-progress request and was not cleared.',
           ...publicResult,
         });
         return true;
@@ -733,7 +734,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }
         const items = await storage.listTrashedSessions(restoreInput);
         if (!items.length) {
-          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          json(res, 404, { error: 'Session record not found in trash.' });
           return true;
         }
         const loomItems = items.filter((item) => item.kind === 'loom');
@@ -771,7 +772,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               key: item.key,
               sessionId: item.sessionId,
               sourceId: item.sourceId,
-              error: '未找到回收站中的会话记录。',
+              error: 'Session record not found in trash.',
             });
           }
         }
@@ -791,7 +792,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                   key: item.key,
                   sessionId: item.sessionId,
                   sourceId: item.sourceId,
-                  error: 'Pi 历史来源信息不完整，无法恢复。',
+                  error: 'Pi history source information is incomplete; cannot restore.',
                 });
                 continue;
               }
@@ -824,7 +825,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                     key: item.key,
                     sessionId: item.sessionId,
                     sourceId: item.sourceId,
-                    error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+                    error:
+                      'The Pi history file no longer exists or is not in a configured Pi session directory; cannot restore from Pi history.',
                   });
                   continue;
                 }
@@ -852,7 +854,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                   key: item.key,
                   sessionId: item.sessionId,
                   sourceId: item.sourceId,
-                  error: '未找到回收站中的会话记录。',
+                  error: 'Session record not found in trash.',
                 });
                 continue;
               }
@@ -882,7 +884,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
 
         if (restored.length === 0 && failed.length > 0) {
           json(res, 409, {
-            error: failed[0]?.error ?? '所选会话无法恢复。',
+            error: failed[0]?.error ?? 'The selected session could not be restored.',
             restored,
             failed,
             restoredFromArchiveCount,
@@ -922,13 +924,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         ...(sourceId ? { sourceId } : {}),
       });
       if (!trashed) {
-        json(res, 404, { error: '未找到回收站中的会话记录。' });
+        json(res, 404, { error: 'Session record not found in trash.' });
         return true;
       }
       if (trashed.kind === 'loom') {
         const restored = await storage.restoreTrashedSession(trashed.key);
         if (!restored) {
-          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          json(res, 404, { error: 'Session record not found in trash.' });
           return true;
         }
         invalidateHomeCosts();
@@ -942,7 +944,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       setPiMutation(true);
       try {
         if (!trashed.root || !trashed.path || !trashed.sourceId) {
-          json(res, 409, { error: 'Pi 历史来源信息不完整，无法恢复。' });
+          json(res, 409, { error: 'Pi history source information is incomplete; cannot restore.' });
           return true;
         }
         const archivedPi = trashed.summary.piFileArchived;
@@ -971,7 +973,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           verified = await sync.verifyRestorableSource(trashed.root, trashed.path);
           if (!verified) {
             json(res, 409, {
-              error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+              error:
+                'The Pi history file no longer exists or is not in a configured Pi session directory; cannot restore from Pi history.',
             });
             return true;
           }
@@ -989,7 +992,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           if (restoredFromArchive) {
             await rm(trashed.path, { force: true }).catch(() => {});
           }
-          json(res, 404, { error: '未找到回收站中的会话记录。' });
+          json(res, 404, { error: 'Session record not found in trash.' });
           return true;
         }
         if (archivedPi) {

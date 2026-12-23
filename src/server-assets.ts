@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import { readScope } from './read-deadline.ts';
 import { json } from './server-http.ts';
 
-export const staleBuildWarning = '网页资源比 web/*.ts 旧：请运行 pnpm build 后刷新页面。';
+export const staleBuildWarning =
+  'Web assets are older than web/*.ts: run pnpm build and refresh the page.';
 
 const missingBuildScript =
-  "document.body.textContent = '网页资源尚未构建：请在项目目录运行 pnpm build 后刷新页面。';";
+  "document.body.textContent = 'Web assets are not built yet: run pnpm build in the project directory and refresh the page.';";
 
 // 网页脚本是编译产物；缺失或过期时给页面一句能看懂的话，而不是空白页或 500。
 export async function webBuildState(root: string): Promise<'missing' | 'stale' | 'ready'> {

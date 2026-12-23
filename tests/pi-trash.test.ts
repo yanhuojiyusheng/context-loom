@@ -90,7 +90,7 @@ test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlin
     await assert.rejects(
       () =>
         archiveAndRemovePiFile({ dataDir, roots: [root], resolvedRoot: root, filePath: outside }),
-      /越界/,
+      /outside/,
     );
 
     // Reject symlink (on platforms supporting symlinks)
@@ -111,7 +111,7 @@ test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlin
             resolvedRoot: root,
             filePath: linkPath,
           }),
-        /普通文件/,
+        /regular file/,
       );
       await rm(linkPath, { force: true });
     }
@@ -138,7 +138,7 @@ test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlin
           filePath: file,
           archive: meta,
         }),
-      /拒绝覆盖/,
+      /refusing to overwrite/,
     );
     await rm(file);
 
@@ -152,7 +152,7 @@ test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlin
           filePath: file,
           archive: { ...meta, sha256: '0'.repeat(64) },
         }),
-      /校验失败/,
+      /verification failed/,
     );
     assert.equal(existsSync(file), false);
 
@@ -249,7 +249,7 @@ test('home delete archives Pi files into Loom trash, blocks running Pi sessions,
       activeBlocked: string[];
     };
     assert.deepEqual(blockedBody.activeBlocked, ['sess-b']);
-    assert.match(blockedBody.error, /运行/);
+    assert.match(blockedBody.error, /running/);
     assert.equal(existsSync(fileB), true);
 
     // 2) Archive-delete idle sess-a -> removes fileA from Pi dir and stores archive in pi-trash

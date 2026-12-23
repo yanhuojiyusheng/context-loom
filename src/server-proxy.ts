@@ -230,7 +230,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
           auditBranch = await storage.auditBranchId(sessionId, question, createdAt);
         } catch (error) {
           auditBranchMissing = true;
-          warnError(`审核分支归属缺失，请求继续转发（${id}）`, error);
+          warnError(`Audit branch attribution missing; forwarding request anyway (${id})`, error);
         }
       }
       if (res.destroyed) return;
@@ -269,7 +269,10 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
               forwardedBytes = forwardedBody.length;
             }
           } catch (error) {
-            warnError(`上下文编辑应用失败，已回退转发原始请求（${id}）`, error);
+            warnError(
+              `Context edit failed to apply; forwarded original request instead (${id})`,
+              error,
+            );
             appliedContextEdit = {
               appliedRevision: cached.state.activeRevision,
               protocol: 'unsupported',
@@ -421,7 +424,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
           .catch((failure) => {
             active.delete(id);
             releaseRequest();
-            warnError('代理响应落盘失败', failure);
+            warnError('Failed to persist proxy response', failure);
           });
         // Shutdown waits for this so the last response still reaches the queue before it closes.
         pendingFinishes.add(pending);
