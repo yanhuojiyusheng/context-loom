@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-23
+
 ### New Features
 
 - **Automatic Pi model-pricing sync & Pi recorded-cost support**: updated built-in `prices.json` from `@earendil-works/pi-ai` 1.11.0 (adding `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`, `gpt-6.3-astra`, `gemini-4-neon`, `gemini-helium`, `glm-5.4`, `MiniMax-M4`, `mistral-5-flash`, etc.), added runtime model-price sync from the Pi extension (`POST /api/pi/model-prices`, persisted in SQLite and hot-applied across workers), and taught `snapshotPiReply` to honor provider-billed `usage.cost` (`totalFromProvider`) and fall back to Pi's recorded `usage.cost` when a model is unlisted.
