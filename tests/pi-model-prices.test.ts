@@ -138,9 +138,25 @@ test('POST /api/pi/model-prices dynamically prices new models, persists across r
     assert.equal(piRow.cost.covered, 1);
     assert.ok(Math.abs(piRow.cost.amount - 0.042) < 1e-9);
 
-    // Before syncing Pi model prices, proxy-future-sess is unpriced
+    // Before syncing Pi model prices, proxy-future-sess is unpriced in both rows and overview
     const futureBefore = homeRows.find((r) => r.sessionId === 'proxy-future-sess');
     assert.equal(futureBefore?.cost.covered, 0);
+
+    // Warm /api/home/overview (populates in-memory overviewSnapshot + 30s throttle)
+    let overviewBeforeTotal = 0;
+    for (let i = 0; i < 300; i++) {
+      const ovRes = await fetch(`${base}/api/home/overview`);
+      const ovBody = (await ovRes.json()) as {
+        stale: boolean;
+        totals: Array<{ amount: number; covered: number }> | null;
+      };
+      if (Array.isArray(ovBody.totals) && !ovBody.stale) {
+        overviewBeforeTotal = ovBody.totals.reduce((sum, item) => sum + item.amount, 0);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(Math.abs(overviewBeforeTotal - 0.042) < 1e-9);
 
     // Sync Pi model prices via POST /api/pi/model-prices
     const syncPricesRes = await fetch(`${base}/api/pi/model-prices`, {
@@ -196,6 +212,25 @@ test('POST /api/pi/model-prices dynamically prices new models, persists across r
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(Math.abs(pricedAmount - 10) < 1e-9);
+
+    // Top home overview ALSO updates immediately without waiting for the 30s throttle
+    let overviewAfterTotal = 0;
+    for (let i = 0; i < 300; i++) {
+      const ovRes = await fetch(`${base}/api/home/overview`);
+      const ovBody = (await ovRes.json()) as {
+        stale: boolean;
+        totals: Array<{ amount: number; covered: number }> | null;
+      };
+      if (Array.isArray(ovBody.totals) && !ovBody.stale) {
+        const sum = ovBody.totals.reduce((acc, item) => acc + item.amount, 0);
+        if (sum > 5) {
+          overviewAfterTotal = sum;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(Math.abs(overviewAfterTotal - 10.042) < 1e-9);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>

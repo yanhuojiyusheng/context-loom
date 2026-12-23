@@ -274,6 +274,7 @@ export function createLoomServer({
     warnError,
     replayRecord,
     sessionRequests,
+    onModelPricesChanged: () => homeRoutes.invalidateHomeCosts(),
     setCleanupActivity: (activity) => {
       cleanupActivity = activity;
     },

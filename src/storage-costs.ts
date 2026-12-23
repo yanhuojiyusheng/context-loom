@@ -694,7 +694,15 @@ export function nextTotalsBatch(
           batch.sources === JSON.stringify(sessionCostSources(ctx)) ? step.value : null;
         // Captures are the immutable metadata array read at iterator start. Concurrent request
         // writes make this a stale snapshot, but must not discard every completed calculation.
-        if (result) saveOverviewSnapshot(ctx, result, batch.homeRevision);
+        // Backfilling `request_costs` during this own calculation bumps `home_cache_state.revision`
+        // without changing `overviewRevision`, so save the latest home revision when no write raced.
+        if (result) {
+          const savedRevision =
+            batch.revision === ctx.getOverviewRevision()
+              ? ctx.home().revision()
+              : batch.homeRevision;
+          saveOverviewSnapshot(ctx, result, savedRevision);
+        }
         return { done: true, result };
       }
       if (deadline === 0 || performance.now() >= deadline) return { done: false };

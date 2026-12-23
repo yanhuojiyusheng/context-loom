@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Home page session rows and top overview costs failing to refresh after Pi model-price sync or session mutations: `setPiModelPrices` now unconditionally invalidates `HomeIndex` and awaits read-worker catalog updates, read-only workers load persisted Pi model prices on startup, bulk dirty seeding prioritizes newest sessions first, and `nextTotalsBatch` / `warmHomeCache` no longer leave the freshly computed overview stuck in a 30-second `stale` state.
+
 ## [0.1.3] - 2026-12-23
 
 ### New Features

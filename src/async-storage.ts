@@ -990,10 +990,11 @@ export class AsyncStorage {
     );
     setDynamicPriceCatalog(catalog);
     if (result.changed) {
-      for (const reader of [...this.readers]) {
-        if (reader.failure) continue;
-        void reader.call('applyPiModelPrices', [catalog], 'interactive').catch(() => {});
-      }
+      await Promise.allSettled(
+        [...this.readers]
+          .filter((reader) => !reader.failure)
+          .map((reader) => reader.call('applyPiModelPrices', [catalog], 'interactive')),
+      );
       if (this.homeWorker) {
         try {
           this.homeWorker.postMessage({ applyPiModelPrices: catalog });

@@ -73,6 +73,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
+  let overviewRefreshedAt = 0;
   const homeController = new AbortController();
 
   const backgroundRead = <T>(work: () => Promise<T>) =>
@@ -127,13 +128,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   const warmHomeCache = () => {
     if (isShuttingDown() || homeCachePending || homeCacheTimer) return;
     let hasMore = false;
+    const warmStartedAt = Date.now();
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
       for (let i = 0; i < 8 && !isShuttingDown(); i++) {
         const refreshed = await storage.refreshHomeCache(1);
         signal?.throwIfAborted();
-        if (refreshed.updated && overviewSnapshot)
+        if (refreshed.updated && overviewSnapshot && overviewRefreshedAt < warmStartedAt)
           overviewSnapshot = { ...overviewSnapshot, stale: true };
         hasMore = refreshed.pending > 0;
         if (!hasMore) break;
@@ -178,6 +180,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       if (!overviewTimer) scheduleHomeOverview(wait);
       return false;
     }
+    const refreshStartedAt = Date.now();
     costTotalsPending = overviewRead(async () => {
       const signal = readScope.getStore();
       const totals = await storage.listSessionCostTotals();
@@ -185,6 +188,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       const snapshot = await storage.homeOverviewSnapshot();
       signal?.throwIfAborted();
       overviewSnapshot = snapshot;
+      overviewRefreshedAt = refreshStartedAt;
       overviewError = null;
       overviewRetryMs = 1000;
       overviewErrorRetryMs = 30_000;
@@ -215,6 +219,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       });
     void costTotalsPending.catch(() => {});
     return true;
+  };
+
+  const invalidateHomeCosts = () => {
+    if (isShuttingDown()) return;
+    if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
+    if (!overviewHistoryChanged) overviewNextAt = 0;
+    warmHomeCache();
+    refreshHomeOverview();
   };
 
   const readCostTotals = async (force = false) => {
@@ -509,6 +521,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
         }
+        if (result.deleted.length > 0 || result.purged.length > 0) invalidateHomeCosts();
         json(res, 200, {
           ok: true,
           ...result,
@@ -620,6 +633,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         });
         return true;
       }
+      if (publicResult.purged.length > 0) invalidateHomeCosts();
       json(res, 200, { ok: true, ...publicResult });
       return true;
     }
@@ -875,6 +889,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           });
           return true;
         }
+        if (restored.length > 0) invalidateHomeCosts();
         json(res, 200, {
           ok: true,
           restored,
@@ -916,6 +931,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           json(res, 404, { error: '未找到回收站中的会话记录。' });
           return true;
         }
+        invalidateHomeCosts();
         json(res, 200, { ok: true, kind: 'loom', sessionId: trashed.sessionId });
         return true;
       }
@@ -982,6 +998,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         sync.forgetSource(trashed.sourceId, trashed.path);
         await sync.scan('all', { root: verified.configuredRoot, path: trashed.path });
         await storage.refreshHomeSessions([trashed.sessionId]);
+        invalidateHomeCosts();
         json(res, 200, {
           ok: true,
           kind: 'pi',
@@ -1148,6 +1165,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
 
   return {
     handle,
+    invalidateHomeCosts,
     startTrashCleanup: runTrashCleanup,
     stop: () => {
       clearInterval(trashCleanupTimer);

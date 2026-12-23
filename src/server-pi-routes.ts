@@ -58,6 +58,7 @@ export type PiRoutesDeps = {
   warnError: (message: string, error: unknown) => void;
   replayRecord: (record: PiReplayRecord) => Promise<boolean>;
   sessionRequests: Map<string, number>;
+  onModelPricesChanged?: () => void;
   setCleanupActivity: (activity: CleanupActivity | undefined) => void;
   isShuttingDown: () => boolean;
   isPiMutation: () => boolean;
@@ -81,6 +82,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     warnError,
     replayRecord,
     sessionRequests,
+    onModelPricesChanged,
     setCleanupActivity,
     isShuttingDown,
     isPiMutation,
@@ -560,6 +562,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
         return true;
       }
       const saved = await storage.setPiModelPrices(catalog);
+      if (saved.changed) onModelPricesChanged?.();
       const modelCount = Object.values(catalog.providers).reduce(
         (sum, models) => sum + Object.keys(models).length,
         0,

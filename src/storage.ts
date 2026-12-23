@@ -239,6 +239,7 @@ export class Storage {
           .some((column) => column.name === 'provider');
         this.content = new ContentStore(this.db);
         this.snapshots = new SnapshotStore(this.db, this.content);
+        setDynamicPriceCatalog(this.readPersistedPiModelPrices());
       } catch (error) {
         this.db.close();
         throw error;
@@ -1445,7 +1446,7 @@ export class Storage {
       setDynamicPriceCatalog(catalog);
       this.db.exec('DELETE FROM pi_cost_views; DELETE FROM session_cost_totals;');
       this.clearOverviewSnapshot(true);
-      if (this.homeIndex) this.homeIndex.invalidateAll();
+      this.home().invalidateAll();
     });
     this.overviewRevision++;
     return { changed: true, revision: nextRev };

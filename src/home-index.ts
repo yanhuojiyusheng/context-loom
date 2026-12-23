@@ -369,7 +369,12 @@ export class HomeIndex {
           SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
           UNION SELECT session_id,1 FROM pi_sources;
           INSERT INTO home_cache_dirty(session_id,revision)
-          SELECT session_id,1 FROM home_session_versions WHERE 1
+          SELECT v.session_id,1 FROM home_session_versions v
+          LEFT JOIN (
+            SELECT session_id, MAX(updated) AS latest_updated
+            FROM home_session_rows GROUP BY session_id
+          ) r ON r.session_id = v.session_id
+          ORDER BY COALESCE(r.latest_updated, '') DESC, v.session_id DESC
           ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;`);
         db.exec('RELEASE home_seed');
       } catch (error) {
@@ -402,7 +407,12 @@ export class HomeIndex {
         SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
         UNION SELECT session_id,1 FROM pi_sources;
         INSERT INTO home_cache_dirty(session_id,revision)
-        SELECT session_id,1 FROM home_session_versions WHERE 1
+        SELECT v.session_id,1 FROM home_session_versions v
+        LEFT JOIN (
+          SELECT session_id, MAX(updated) AS latest_updated
+          FROM home_session_rows GROUP BY session_id
+        ) r ON r.session_id = v.session_id
+        ORDER BY COALESCE(r.latest_updated, '') DESC, v.session_id DESC
         ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;`);
       if (!nested) this.db.exec('COMMIT');
     } catch (error) {
