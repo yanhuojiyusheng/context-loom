@@ -119,7 +119,7 @@ test('Pi merges repeated confirmation timeouts and reports their cumulative coun
     await completeAttempt(fixture);
     await journal.replay().catch(() => undefined);
     assert.equal(warnings.length, 2);
-    assert.match(warnings[1] ?? '', /累计 4 次/);
+    assert.match(warnings[1] ?? '', /4 times in 30s/);
     assert.equal((await readdir(dir)).length, 8, 'unconfirmed archives must remain on disk');
   } finally {
     await fixture.shutdown();
@@ -205,7 +205,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     await completeAttempt(fixture);
     await settle(async () => warnings.length > 0);
     assert.equal(warnings.length, 1, 'one operation reports one hint');
-    assert.match(warnings[0] ?? '', /补录已确认，临时文件清理失败/);
+    assert.match(warnings[0] ?? '', /Replay confirmed, but cleaning up the temporary file failed/);
     assert.equal(replayCalls, 1, 'the archive was confirmed once');
     assert.ok(confirmed, 'the fixture must observe the ACK');
     assert.deepEqual((await readdir(pending)).sort(), [
@@ -221,7 +221,7 @@ test('Pi reports a confirmed archive whose cleanup failed and finishes it on the
     assert.equal(replayCalls, 1, 'cleanup retry never re-sends the archive');
     assert.equal(warnings.length, 1, 'a repaired cleanup is silent');
     assert.equal(
-      warnings.some((line) => line.includes('尚未补录')),
+      warnings.some((line) => line.includes('not replayed yet')),
       false,
     );
   } finally {

@@ -287,11 +287,11 @@ export function createPiProxyExtension(
       if (oldest === undefined) break;
       journalWarnings.delete(oldest);
     }
-    console.error(`[context-loom] ${text}${count > 1 ? `（30 秒内累计 ${count} 次）` : ''}`);
+    console.error(`[context-loom] ${text}${count > 1 ? ` (${count} times in 30s)` : ''}`);
   };
   const reasonOf = (error: unknown) => {
     if (error instanceof Error && error.name === 'TimeoutError')
-      return '补录确认等待超时（服务繁忙时也可能发生）';
+      return 'Replay confirmation timed out (this can also happen when the service is busy)';
     return error instanceof Error ? error.message : String(error);
   };
   const reportJournalError = (error: unknown) => {
@@ -302,7 +302,7 @@ export function createPiProxyExtension(
     if (!failures.length) {
       if (cancelled(error)) return;
       const reason = reasonOf(error);
-      warnJournal(`pass|${reason}`, `临时存档尚未补录，文件已保留：${reason}`);
+      warnJournal(`pass|${reason}`, `Offline spool not replayed yet; file kept: ${reason}`);
       return;
     }
     const seen = new Set<string>();
@@ -315,24 +315,27 @@ export function createPiProxyExtension(
       seen.add(kind);
       const text =
         failure.stage === 'cleanup'
-          ? `补录已确认，临时文件清理失败，将在下次扫描重试：${reason}`
+          ? `Replay confirmed, but cleaning up the temporary file failed; will retry on the next scan: ${reason}`
           : failure.stage === 'send'
-            ? `临时存档确认未取得，文件已保留：${reason}`
+            ? `Offline spool confirmation not received; file kept: ${reason}`
             : failure.stage === 'directory'
-              ? `临时存档目录读取失败，文件已保留：${reason}`
-              : `临时存档读取失败，文件已保留：${reason}`;
+              ? `Failed to read the offline spool directory; file kept: ${reason}`
+              : `Failed to read the offline spool; file kept: ${reason}`;
       warnJournal(kind, text);
     }
   };
   const reportJournalWriteError = (error: unknown) => {
     const reason = reasonOf(error);
-    warnJournal(`write|${reason}`, `临时存档写入失败：${reason}`);
+    warnJournal(`write|${reason}`, `Failed to write the offline spool: ${reason}`);
   };
   // Used when only the terminal marker could not be written: the archive stays and the next scan
   // still sees a live owner, so the failure must stay visible in diagnostics.
   const reportAbandonError = (error: unknown) => {
     const reason = reasonOf(error);
-    warnJournal(`terminal|${reason}`, `临时存档终止标记写入失败，文件已保留：${reason}`);
+    warnJournal(
+      `terminal|${reason}`,
+      `Failed to write the offline spool terminal marker; file kept: ${reason}`,
+    );
   };
   const sharedMember: SharedJournalMember | undefined = sharedJournal
     ? { ready: () => ready && !stopped, reportError: reportJournalError }
@@ -403,8 +406,8 @@ export function createPiProxyExtension(
     });
     console.error(
       reason === 'connection_refused'
-        ? '[context-loom] 本地连接被拒绝，本次请求改为直连原始上游，记录可能缺失。'
-        : '[context-loom] Loom 未就绪，本次请求改为直连原始上游，记录可能缺失。',
+        ? '[context-loom] Local connection refused; this request was sent directly to the original upstream. Records may be missing.'
+        : '[context-loom] Loom is not ready; this request was sent directly to the original upstream. Records may be missing.',
     );
   };
   let lastCtx: PiExtensionContext | undefined;

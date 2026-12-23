@@ -82,15 +82,18 @@ async function syncAndWait(base: string, expectedTotal: number): Promise<void> {
   });
   assert.ok(syncRes.status === 200 || syncRes.status === 202);
   for (let i = 0; i < 300; i++) {
+    // A source can appear in the index before its name and replies have been imported.
+    const sync = await (await fetch(`${base}/api/pi/sync`)).json();
     const res = await fetch(`${base}/api/home/sessions?page=0&limit=50&format=summary`);
     const body = (await res.json()) as {
       total: number;
       stale?: boolean;
       rows: Array<{ firstUser?: string | null; sessionName?: string | null }>;
     };
-    if (body.total >= expectedTotal && !body.stale) break;
+    if (sync.phase === 'idle' && body.total >= expectedTotal && !body.stale) return;
     await new Promise((r) => setTimeout(r, 50));
   }
+  assert.fail('Timed out waiting for Pi history sync and the Home index');
 }
 
 test('GET /api/home/sessions?filter=dead_workspace matches missing and temporary workspaces and supports allMatching delete', async () => {

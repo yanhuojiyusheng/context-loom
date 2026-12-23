@@ -258,7 +258,7 @@ test('sync skips all-NUL crash-hole lines, warns, and imports surrounding valid 
     assert.equal(state?.failed, 0);
     assert.equal(state?.error, null);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? '', /第 3 行/);
+    assert.match(warnings[0] ?? '', /line 3/);
     assert.match(warnings[0] ?? '', /crashed\.jsonl/);
     const records = await storage.list(['nul-session']);
     assert.equal(records.length, 1);
@@ -337,10 +337,10 @@ test('unchanged synced files do not re-emit skipped-NUL warnings on full re-veri
     await firstSync.scan();
     assert.equal(warnings.length, 2);
     assert.ok(
-      warnings.some((item) => item.includes('legacy-nul.jsonl') && item.includes('第 3 行')),
+      warnings.some((item) => item.includes('legacy-nul.jsonl') && item.includes('line 3')),
     );
     assert.ok(
-      warnings.some((item) => item.includes('modern-nul.jsonl') && item.includes('第 3 行')),
+      warnings.some((item) => item.includes('modern-nul.jsonl') && item.includes('line 3')),
     );
 
     // Bump mtime without changing bytes and start a fresh PiSync to force full re-verification.
@@ -384,7 +384,7 @@ test('unchanged synced files do not re-emit skipped-NUL warnings on full re-veri
     );
     await secondSync.scan();
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? '', /第 5 行/);
+    assert.match(warnings[0] ?? '', /line 5/);
     assert.match(warnings[0] ?? '', /modern-nul\.jsonl/);
   } finally {
     await secondSync?.stop();

@@ -138,7 +138,7 @@ test('file context retains complete lines during appends and reports malformed r
     );
     assert.equal((await files.view('session', undefined, true))?.snapshot?.messages.length, 2);
     await writeFile(path, `${prefix}{broken}\n`);
-    await assert.rejects(files.view('session', undefined, true), /invalid-json|损坏/);
+    await assert.rejects(files.view('session', undefined, true), /invalid-json|corrupted/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -176,7 +176,7 @@ test('file current contexts larger than the previous 32 MiB limit remain intact'
     );
     await assert.rejects(
       new PiCurrentFiles([dir], { maxBytes: 1024 }).view('session'),
-      /超过 1 KiB 上限（当前 33 MiB）/,
+      /exceeds the 1 KiB limit \(current 33 MiB\)/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -209,7 +209,7 @@ test('file current view honors maxFileBytes separately from projected snapshot m
     assert.equal(view.snapshot.messages.length, 2);
     await assert.rejects(
       new PiCurrentFiles([dir], { maxFileBytes: 1024, maxBytes: 8192 }).view('session'),
-      /超过 1 KiB 上限/,
+      /exceeds the 1 KiB limit/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

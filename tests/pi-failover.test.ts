@@ -182,7 +182,10 @@ for (const stage of ['probe failure', 'connection refused after probe'] as const
       assert.equal(seen[0]?.headers.authorization, 'Bearer fixture-key');
       assert(!Object.keys(seen[0]!.headers).some((name) => name.startsWith('x-loom-')));
       assert(
-        warnings.some((value) => /直连/.test(value) && /记录可能缺失/.test(value)),
+        warnings.some(
+          (value) =>
+            /directly to the original upstream/.test(value) && /Records may be missing/.test(value),
+        ),
         'the bypass must be visible',
       );
       // The terminal message is not the record: the same bypass is one structured event.
@@ -372,7 +375,7 @@ test('a provider that never calls onPayload still reports one bypass when captur
     assert.equal(bypasses[0]?.level, 'warn');
     assert.equal(typeof bypasses[0]?.directoryKey, 'string');
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? '', /直连/);
+    assert.match(warnings[0] ?? '', /directly to the original upstream/);
   } finally {
     await fixture.shutdown();
     globalThis.fetch = previousFetch;
@@ -533,11 +536,11 @@ test('repeated journal warnings reset their count after each reporting window', 
     now += 30_001;
     await attempt();
     assert.equal(warnings.length, 2);
-    assert.match(warnings[1] ?? '', /累计 4 次/);
+    assert.match(warnings[1] ?? '', /4 times in 30s/);
     now += 30_001;
     await attempt();
     assert.equal(warnings.length, 3);
-    assert.match(warnings[2] ?? '', /累计 2 次/);
+    assert.match(warnings[2] ?? '', /2 times in 30s/);
   } finally {
     await fixture.shutdown();
     localTransport.fetch = fetch;

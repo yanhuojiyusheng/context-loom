@@ -318,7 +318,7 @@ export class PiCurrentFiles {
       const before = await handle.stat();
       if (before.size > this.maxFileBytes)
         throw new Error(
-          `Pi 会话记录超过 ${formatByteSize(this.maxFileBytes)} 上限（当前 ${formatByteSize(before.size)}）`,
+          `Pi session record exceeds the ${formatByteSize(this.maxFileBytes)} limit (current ${formatByteSize(before.size)})`,
         );
       const key = `${source.path}:${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`;
       const cache = this.cached.get(sessionId);
@@ -336,7 +336,8 @@ export class PiCurrentFiles {
           Math.min(buffer.length, before.size - offset),
           offset,
         );
-        if (!bytesRead) throw new Error('Pi 会话记录读取期间被截断，请刷新');
+        if (!bytesRead)
+          throw new Error('Pi session record was truncated during read; please refresh');
         const chunk = buffer.subarray(0, bytesRead);
         hash.update(chunk);
         parser.push(chunk);
@@ -348,17 +349,18 @@ export class PiCurrentFiles {
         after.mtimeMs !== before.mtimeMs ||
         after.ctimeMs !== before.ctimeMs
       )
-        throw new Error('Pi 会话记录正在更新，请刷新后重试');
+        throw new Error('Pi session record is being updated; please refresh and retry');
       const parsed = parser.finish();
       if (parsed.diagnostics.length)
         throw new Error(
-          `Pi 会话记录损坏：${parsed.diagnostics.map((item) => item.code).join(', ')}`,
+          `Pi session record is corrupted: ${parsed.diagnostics.map((item) => item.code).join(', ')}`,
         );
-      if (parsed.header?.id !== sessionId) throw new Error('Pi 会话记录身份已变化，请刷新');
+      if (parsed.header?.id !== sessionId)
+        throw new Error('Pi session record identity changed; please refresh');
       const projection = projectPiBranch(parsed.entries);
       if (projection.diagnostics.length)
         throw new Error(
-          `Pi 上下文无法完整解析：${projection.diagnostics.map((item) => item.code).join(', ')}`,
+          `Pi context could not be fully parsed: ${projection.diagnostics.map((item) => item.code).join(', ')}`,
         );
       let model: PiNativeContext['model'] = null;
       let thinkingLevel: string | null = null;
@@ -399,7 +401,7 @@ export class PiCurrentFiles {
       };
       const bytes = Buffer.byteLength(JSON.stringify(snapshot));
       if (bytes > this.maxBytes)
-        throw new Error(`Pi 当前上下文超过 ${formatByteSize(this.maxBytes)} 上限`);
+        throw new Error(`Pi current context exceeds the ${formatByteSize(this.maxBytes)} limit`);
       const view: PiCurrentView = {
         state: 'ready',
         sessionId,

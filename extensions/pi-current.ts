@@ -7,7 +7,9 @@ import type { PiExtensionApi, PiExtensionContext } from './pi.ts';
 /** Current finalized branch, including compaction/context edits. It never replays request hooks. */
 export function nativePiContext(pi: PiExtensionApi, ctx: PiExtensionContext): PiNativeContext {
   if (!ctx.sessionManager.buildSessionProjection || !ctx.getSystemPrompt)
-    throw new Error('当前 Pi 版本未提供原生上下文投影，请更新 Pi 并重新加载扩展。');
+    throw new Error(
+      'This Pi version does not provide native context projection; update Pi and reload the extension.',
+    );
   const projection = ctx.sessionManager.buildSessionProjection();
   const activeList = pi.getActiveTools?.();
   const active = activeList ? new Set(activeList) : undefined;
@@ -140,7 +142,7 @@ export class PiCurrentReporter {
         const snapshot = nativePiContext(this.pi, ctx);
         body = JSON.stringify({ ...hello, requestId: demand.requestId, snapshot });
         if (Buffer.byteLength(body) > piCurrentMaxBytes)
-          throw new Error('Pi 当前上下文超过 512 MiB 上限，未截断。');
+          throw new Error('Pi current context exceeds the 512 MiB limit; not truncated.');
       } catch (error) {
         body = JSON.stringify({
           ...hello,

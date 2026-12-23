@@ -1732,9 +1732,11 @@ export class PiSync {
                 if (value.skippedNullLines && !alreadySyncedUnchanged) {
                   const sample = value.skippedNullLines.lines.join(', ');
                   const suffix =
-                    value.skippedNullLines.count > value.skippedNullLines.lines.length ? ' 等' : '';
+                    value.skippedNullLines.count > value.skippedNullLines.lines.length
+                      ? ', ...'
+                      : '';
                   this.options.onWarning?.(
-                    `Pi 历史文件含 ${value.skippedNullLines.count} 行全 NUL 损坏空洞（第 ${sample}${suffix} 行），已跳过并同步其余内容：${basename(path)}`,
+                    `Pi history file contains ${value.skippedNullLines.count} all-NUL crash-hole line(s) (line ${sample}${suffix}); skipped and synced remaining entries: ${basename(path)}`,
                   );
                 }
               }

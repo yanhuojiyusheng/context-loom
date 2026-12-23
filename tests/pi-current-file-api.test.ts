@@ -106,7 +106,7 @@ test('HTTP current view reads offline Pi records without imported history, captu
       await fetch(`${base}/api/pi/current?session=offline&refresh=1`)
     ).json()) as { state: string; error: string };
     assert.equal(broken.state, 'error');
-    assert.match(broken.error, /记录损坏|invalid_json/);
+    assert.match(broken.error, /corrupted|invalid_json/);
     assert.deepEqual(await storage.list(), []);
   });
 });
