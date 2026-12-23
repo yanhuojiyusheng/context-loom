@@ -152,6 +152,7 @@ export function applyStaticI18n(): void {
   setAttr('session-quick-filters', 'aria-label', '快捷清理筛选', 'Quick cleanup filters');
   setSelectorText('#session-quick-filters .quick-filters-label', '快捷筛选', 'Quick Filters');
   setText('quick-filter-duplicates', '重复标题', 'Duplicate Titles');
+  setText('quick-filter-dead-workspace', '失效/临时目录', 'Missing / Temp Dir');
   setText(
     'select-older-duplicates',
     '全选旧重复（保留最新）',

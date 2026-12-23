@@ -6,6 +6,7 @@ import {
   type HomeSessionQuickFilter,
   type HomeSessionView,
   isHomeSessionDeleteFilter,
+  isHomeSessionQuickFilter,
 } from './home-index.ts';
 import type { PiSync } from './pi-sync.ts';
 import {
@@ -792,11 +793,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 400, { error: 'Invalid provider' });
         return true;
       }
-      const filter = (params.get('filter') ?? '').trim() as HomeSessionQuickFilter;
-      if (filter !== '' && filter !== 'duplicates') {
+      const rawFilter = (params.get('filter') ?? '').trim();
+      if (!isHomeSessionQuickFilter(rawFilter)) {
         json(res, 400, { error: 'Invalid filter' });
         return true;
       }
+      const filter: HomeSessionQuickFilter = rawFilter;
       if (params.get('format') === 'summary') {
         const result = await storage.homeSummaryPage(
           page,

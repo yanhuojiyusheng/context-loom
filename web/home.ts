@@ -165,6 +165,39 @@ let homeRowCheckboxes = new Map<string, HTMLInputElement>();
 let homeRowElements = new Map<string, HTMLTableRowElement>();
 let homeSessionActionPending = false;
 
+const quickFilterSpecs: ReadonlyArray<{
+  key: Exclude<HomeSessionQuickFilter, ''>;
+  id: string;
+  label: () => string;
+  scopeZh: string;
+  scopeEn: string;
+  emptyZh: string;
+  emptyEn: string;
+}> = [
+  {
+    key: 'duplicates',
+    id: 'quick-filter-duplicates',
+    label: () => t('重复标题', 'Duplicate Titles'),
+    scopeZh: '重复标题中的',
+    scopeEn: 'in "Duplicate Titles"',
+    emptyZh: '当前没有标题重复的会话',
+    emptyEn: 'No duplicate-title sessions found',
+  },
+  {
+    key: 'dead_workspace',
+    id: 'quick-filter-dead-workspace',
+    label: () => t('失效/临时目录', 'Missing / Temp Dir'),
+    scopeZh: '「失效/临时目录」中的',
+    scopeEn: 'in "Missing / Temp Dir"',
+    emptyZh: '当前没有位于失效或临时目录的会话',
+    emptyEn: 'No sessions in missing or temporary directories',
+  },
+];
+
+function quickFilterSpec(key: HomeSessionQuickFilter) {
+  return quickFilterSpecs.find((spec) => spec.key === key);
+}
+
 interface HomeControlElements {
   homeViewActiveButton: HTMLButtonElement;
   homeViewTrashButton: HTMLButtonElement;
@@ -172,7 +205,7 @@ interface HomeControlElements {
   sessionSearchInput: HTMLInputElement;
   sessionSearchClear: HTMLButtonElement;
   sessionQuickFiltersBar: HTMLElement | null;
-  quickFilterDuplicatesButton: HTMLButtonElement | null;
+  quickFilterButtons: Map<Exclude<HomeSessionQuickFilter, ''>, HTMLButtonElement>;
   selectOlderDuplicatesButton: HTMLButtonElement | null;
   sessionModelFilterChip: HTMLElement;
   selectAllSessions: HTMLInputElement;
@@ -268,12 +301,8 @@ function renderWorkspaceOptions(): void {
 }
 
 function syncHomeViewControls(): void {
-  const {
-    homeViewActiveButton,
-    homeViewTrashButton,
-    sessionQuickFiltersBar,
-    quickFilterDuplicatesButton,
-  } = controls();
+  const { homeViewActiveButton, homeViewTrashButton, sessionQuickFiltersBar, quickFilterButtons } =
+    controls();
   homeViewActiveButton.setAttribute('aria-pressed', String(homeView === 'active'));
   homeViewTrashButton.setAttribute('aria-pressed', String(homeView === 'trash'));
   homeViewActiveButton.textContent = t('会话', 'Sessions');
@@ -284,13 +313,14 @@ function syncHomeViewControls(): void {
   if (sessionQuickFiltersBar) {
     sessionQuickFiltersBar.hidden = homeView !== 'active';
   }
-  if (quickFilterDuplicatesButton) {
-    const active = homeView === 'active' && sessionQuickFilter === 'duplicates';
-    quickFilterDuplicatesButton.setAttribute('aria-pressed', String(active));
-    quickFilterDuplicatesButton.textContent =
-      active && homeSessionTotal > 0
-        ? t(`重复标题 (${homeSessionTotal})`, `Duplicate Titles (${homeSessionTotal})`)
-        : t('重复标题', 'Duplicate Titles');
+  for (const spec of quickFilterSpecs) {
+    const button = quickFilterButtons.get(spec.key);
+    if (!button) continue;
+    const active = homeView === 'active' && sessionQuickFilter === spec.key;
+    button.setAttribute('aria-pressed', String(active));
+    const baseLabel = spec.label();
+    button.textContent =
+      active && homeSessionTotal > 0 ? `${baseLabel} (${homeSessionTotal})` : baseLabel;
   }
 }
 
@@ -405,6 +435,7 @@ function applyPendingHomeDeletes(
   view: HomeView,
   model = '',
   provider = '',
+  quickFilter: HomeSessionQuickFilter = '',
 ): {
   rows: HomeSessionRow[];
   total: number;
@@ -413,7 +444,7 @@ function applyPendingHomeDeletes(
   selectablePiTotal: number | null;
   selectableLoomTotal: number | null;
 } {
-  const filterKey = allFilterKey(query, workspace, model, provider);
+  const filterKey = allFilterKey(query, workspace, model, provider, quickFilter);
   if (view === 'trash') {
     const purging = pendingKindsFor(pendingPurgeAllOps, filterKey);
     const purgingAll = purging.loom && purging.pi;
@@ -536,9 +567,8 @@ function syncHomeSelectionControls(): void {
   const pageTotal = homeSelectableEntries.length;
   const allTotal = Math.max(homeSelectableTotal, pageTotal);
   const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
-  const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
-  const hasMorePages = !inQuickFilterMode && allTotal > pageTotal;
-  if (inQuickFilterMode && selectAllMatching) selectAllMatching = false;
+  const hasMorePages = !inDuplicateMode && allTotal > pageTotal;
+  if (inDuplicateMode && selectAllMatching) selectAllMatching = false;
   if ((!inDuplicateMode || homeOlderDuplicateTotal <= 0) && selectOlderDuplicatesMatching) {
     selectOlderDuplicatesMatching = false;
   }
@@ -575,7 +605,11 @@ function syncHomeSelectionControls(): void {
     );
   }
   const hasScopeFilter = Boolean(
-    sessionQuery || sessionWorkspace || sessionModelFilter || sessionProviderFilter,
+    sessionQuery ||
+      sessionWorkspace ||
+      sessionModelFilter ||
+      sessionProviderFilter ||
+      (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const scopeLabel = hasScopeFilter ? t('全部匹配', 'all matching') : t('全部', 'all');
   const scopeTitleLabel = hasScopeFilter ? t('全部匹配', 'All Matching') : t('全部', 'All');
@@ -702,17 +736,26 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const displayedModelLabel = sessionModelFilter
     ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
     : '';
+  const activeSpec = homeView === 'active' ? quickFilterSpec(sessionQuickFilter) : undefined;
   const filterScopeText = [
     sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
     sessionQuery ? `匹配「${sessionQuery}」的` : '',
-    isOlderDuplicatesAll ? '重复标题中保留最新后的旧' : '',
+    isOlderDuplicatesAll
+      ? '重复标题中保留最新后的旧'
+      : activeSpec && activeSpec.key !== 'duplicates'
+        ? activeSpec.scopeZh
+        : '',
   ].join('');
   const filterScopePartsEn = [
     sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
     sessionQuery ? `matching "${sessionQuery}"` : '',
-    isOlderDuplicatesAll ? '(older duplicates, keeping latest per title)' : '',
+    isOlderDuplicatesAll
+      ? '(older duplicates, keeping latest per title)'
+      : activeSpec && activeSpec.key !== 'duplicates'
+        ? activeSpec.scopeEn
+        : '',
   ].filter(Boolean);
   const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
   const resolveCategoryState = () => {
@@ -1022,7 +1065,11 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const activeWorkspace = sessionWorkspace;
   const activeModel = sessionModelFilter;
   const activeProvider = sessionProviderFilter;
-  const activeDeleteFilter = isOlderDuplicatesAll ? 'duplicates_older' : '';
+  const activeDeleteFilter = isOlderDuplicatesAll
+    ? 'duplicates_older'
+    : homeView === 'active' && sessionQuickFilter !== '' && sessionQuickFilter !== 'duplicates'
+      ? sessionQuickFilter
+      : '';
   const filterKey = allFilterKey(
     activeQuery,
     activeWorkspace,
@@ -1071,6 +1118,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       actionView,
       activeModel,
       activeProvider,
+      actionView === 'active' ? sessionQuickFilter : '',
     );
     homeState.rows = effective.rows;
     homeSessionTotal = effective.total;
@@ -1284,6 +1332,11 @@ function changeSessionSort(key: SessionSort): void {
 
 export function initHomeControls(): void {
   if (homeControls) return;
+  const quickFilterButtons = new Map<Exclude<HomeSessionQuickFilter, ''>, HTMLButtonElement>();
+  for (const spec of quickFilterSpecs) {
+    const button = document.getElementById(spec.id) as HTMLButtonElement | null;
+    if (button) quickFilterButtons.set(spec.key, button);
+  }
   const elements: HomeControlElements = {
     homeViewActiveButton: el('home-view-active') as HTMLButtonElement,
     homeViewTrashButton: el('home-view-trash') as HTMLButtonElement,
@@ -1291,9 +1344,7 @@ export function initHomeControls(): void {
     sessionSearchInput: el('session-search') as HTMLInputElement,
     sessionSearchClear: el('session-search-clear') as HTMLButtonElement,
     sessionQuickFiltersBar: document.getElementById('session-quick-filters'),
-    quickFilterDuplicatesButton: document.getElementById(
-      'quick-filter-duplicates',
-    ) as HTMLButtonElement | null,
+    quickFilterButtons,
     selectOlderDuplicatesButton: document.getElementById(
       'select-older-duplicates',
     ) as HTMLButtonElement | null,
@@ -1304,9 +1355,11 @@ export function initHomeControls(): void {
   };
   homeControls = elements;
 
-  elements.quickFilterDuplicatesButton?.addEventListener('click', () => {
-    toggleQuickFilter('duplicates');
-  });
+  for (const [key, button] of elements.quickFilterButtons) {
+    button.addEventListener('click', () => {
+      toggleQuickFilter(key);
+    });
+  }
   elements.selectOlderDuplicatesButton?.addEventListener('click', () => {
     toggleSelectAllOlderDuplicates();
   });
@@ -1340,15 +1393,15 @@ export function initHomeControls(): void {
     }
     const pageTotal = homeSelectableEntries.length;
     const allTotal = Math.max(homeSelectableTotal, pageTotal);
-    const inQuickFilterMode = homeView === 'active' && sessionQuickFilter !== '';
+    const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
     const pageAllSelected = pageTotal > 0 && selectedHomeSessions.size === pageTotal;
     if (selectAllMatching || selectOlderDuplicatesMatching) {
       selectAllMatching = false;
       selectOlderDuplicatesMatching = false;
       selectedHomeSessions.clear();
-    } else if (!inQuickFilterMode && pageTotal === 0 && allTotal > 0) {
+    } else if (!inDuplicateMode && pageTotal === 0 && allTotal > 0) {
       selectAllMatching = true;
-    } else if (!inQuickFilterMode && pageAllSelected && allTotal > pageTotal) {
+    } else if (!inDuplicateMode && pageAllSelected && allTotal > pageTotal) {
       selectAllMatching = true;
       for (const item of homeSelectableEntries) selectedHomeSessions.set(item.key, item);
     } else if (pageAllSelected) {
@@ -1642,7 +1695,11 @@ function renderHomeSummary(): void {
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
   const hasActiveFilter = Boolean(
-    sessionQuery || sessionModelFilter || sessionProviderFilter || sessionWorkspace,
+    sessionQuery ||
+      sessionModelFilter ||
+      sessionProviderFilter ||
+      sessionWorkspace ||
+      (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
   el('session-count').textContent =
@@ -1847,6 +1904,11 @@ function renderHomeSummary(): void {
     }
     if (options.isNewestInGroup) {
       title.append(node('small', t('最新', 'Latest'), 'session-dup-latest-badge'));
+    }
+    if (data.workspaceStatus === 'missing') {
+      title.append(node('small', t('目录不存在', 'Missing dir'), 'session-quick-badge'));
+    } else if (data.workspaceStatus === 'temporary') {
+      title.append(node('small', t('临时目录', 'Temp dir'), 'session-quick-badge'));
     }
     const workspaceCwd =
       typeof data.cwd === 'string' && data.cwd.trim()
@@ -2134,13 +2196,14 @@ function renderHomeSummary(): void {
         : '';
     const pendingSuffixZh = '（会话列表仍在更新，稍后会自动刷新）';
     const pendingSuffixEn = ' (session list is still updating and will refresh automatically)';
-    const activeEmptyText = inDuplicateMode
+    const activeQuickSpec = homeView === 'active' ? quickFilterSpec(sessionQuickFilter) : undefined;
+    const activeEmptyText = activeQuickSpec
       ? homeState.rowsPending
         ? t(
-            `未找到标题重复的会话${pendingSuffixZh}。`,
-            `No duplicate-title sessions found${pendingSuffixEn}.`,
+            `${activeQuickSpec.emptyZh}${pendingSuffixZh}。`,
+            `${activeQuickSpec.emptyEn}${pendingSuffixEn}.`,
           )
-        : t('当前没有标题重复的会话。', 'No duplicate-title sessions found.')
+        : t(`${activeQuickSpec.emptyZh}。`, `${activeQuickSpec.emptyEn}.`)
       : sessionQuery
         ? homeState.rowsPending
           ? t(`未找到匹配会话${pendingSuffixZh}。`, `No matching sessions found${pendingSuffixEn}.`)
@@ -2605,6 +2668,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
             requestView,
             requestModel,
             requestProvider,
+            requestQuickFilter,
           );
     const nextDuplicateSessionTotal =
       requestQuickFilter === 'duplicates'

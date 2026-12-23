@@ -9875,3 +9875,92 @@ test('global select-older-duplicates button selects older duplicates across mult
   assert.equal(sent.allMatching, true);
   assert.equal(sent.filter, 'duplicates_older');
 });
+
+test('quick filter dead_workspace renders missing/temp badges and supports cross-page allMatching delete', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const deadPath = `${activePath}&filter=dead_workspace`;
+  const rowMissing = {
+    key: 'session:dead-1',
+    sessionId: 'dead-1',
+    sourceId: 'src-dead-1',
+    cwd: '/deleted/project',
+    workspaceStatus: 'missing' as const,
+    source: { id: 'src-dead-1', sessionId: 'dead-1', status: 'available', replies: 1 },
+    conflict: false,
+    requests: 1,
+    interrupted: 0,
+    tokens: 200,
+    tokenCount: 1,
+    cost: { amount: 0.005, covered: 1, count: 1 },
+    model: 'gpt-5',
+    updated: '2026-04-02T10:00:00.000Z',
+    sessionName: null,
+    firstUser: 'Old deleted repo task',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 3,
+      trashTotal: 0,
+      selectableTotal: 3,
+      selectablePiTotal: 3,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowMissing],
+    }),
+    [deadPath]: () => ({
+      format: 'summary',
+      total: 2,
+      trashTotal: 0,
+      selectableTotal: 2,
+      selectablePiTotal: 2,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowMissing],
+    }),
+    '/api/home/sessions/delete': () => ({
+      ok: true,
+      deleted: [],
+      purged: [{ sessionId: 'dead-1', sourceId: 'src-dead-1', path: '/tmp/dead-1.jsonl' }],
+      blocked: [],
+      activeBlocked: [],
+      archivedPiCount: 0,
+      piFileErrors: [],
+    }),
+  });
+
+  const btn = app.el('quick-filter-dead-workspace');
+  btn.listeners.click?.();
+  await tick();
+  await tick();
+
+  assert.equal(btn.attributes['aria-pressed'], 'true');
+  assert.match(btn.textContent, /失效\/临时目录 \(2\)/);
+  assert.match(app.el('sessions').text(), /目录不存在/);
+
+  // Click header checkbox twice -> select all matching across pages under dead_workspace
+  app.el('select-all-sessions').listeners.change?.();
+  app.el('select-all-sessions').listeners.change?.();
+  assert.match(app.el('delete-sessions').textContent, /删除全部匹配 \(2\)/);
+
+  app.el('delete-sessions').listeners.click?.();
+  await tick();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert.ok(deleteCall);
+  const sent = JSON.parse(deleteCall.body ?? '{}');
+  assert.equal(sent.allMatching, true);
+  assert.equal(sent.filter, 'dead_workspace');
+});

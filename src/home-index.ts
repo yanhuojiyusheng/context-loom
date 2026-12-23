@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
@@ -6,13 +8,17 @@ import type { ArchivedPiFileMeta } from './pi-trash.ts';
 import { duplicateTitleKey, homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
+import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
-export type HomeSessionQuickFilter = '' | 'duplicates';
-export type HomeSessionDeleteFilter = '' | 'duplicates_older';
+export type HomeSessionQuickFilter = '' | 'duplicates' | 'dead_workspace';
+export type HomeSessionDeleteFilter = '' | 'duplicates_older' | 'dead_workspace';
+export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
+  return value === '' || value === 'duplicates' || value === 'dead_workspace';
+}
 export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
-  return value === '' || value === 'duplicates_older';
+  return value === '' || value === 'duplicates_older' || value === 'dead_workspace';
 }
 export const noWorkspaceFilter = '__none__';
 
@@ -61,6 +67,7 @@ export interface HomeSessionRow {
   deletedAt?: string;
   expiresAt?: string;
   piFileArchived?: ArchivedPiFileMeta;
+  workspaceStatus?: 'missing' | 'temporary';
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1:used-models-v1`;
@@ -76,6 +83,38 @@ function matchesModelFilter(row: HomeSessionRow, model: string, provider: string
   const fallbackProvider = providerLabel({ model: row.model });
   return (!model || fallbackModel === model) && (!provider || fallbackProvider === provider);
 }
+function createRowQuickFilterMatcher(
+  filter: Exclude<HomeSessionQuickFilter, '' | 'duplicates'>,
+): (
+  row: HomeSessionRow,
+  rowCwd: string | null,
+) => { matched: boolean; patch?: Partial<HomeSessionRow> } {
+  const dirExistsCache = new Map<string, boolean>();
+  const dirExists = (dir: string): boolean => {
+    const cached = dirExistsCache.get(dir);
+    if (cached !== undefined) return cached;
+    let present = true;
+    try {
+      present = existsSync(dir);
+    } catch {
+      present = false;
+    }
+    dirExistsCache.set(dir, present);
+    return present;
+  };
+  return (row, rowCwd) => {
+    if (filter === 'dead_workspace') {
+      const isTemp = Number(row.source?.temporaryWorkspace) === 1 || isTemporaryWorkspace(rowCwd);
+      if (isTemp) return { matched: true, patch: { workspaceStatus: 'temporary' } };
+      if (rowCwd !== null && isAbsolute(rowCwd) && !dirExists(rowCwd)) {
+        return { matched: true, patch: { workspaceStatus: 'missing' } };
+      }
+      return { matched: false };
+    }
+    return { matched: false };
+  };
+}
+
 const fields = {
   updated: 'updated',
   requests: 'requests',
@@ -541,6 +580,10 @@ export class HomeIndex {
       }
       return targets;
     }
+    const rowQuickMatcher =
+      view === 'active' && deleteFilter !== '' && deleteFilter !== 'duplicates_older'
+        ? createRowQuickFilterMatcher(deleteFilter)
+        : null;
     const targets: Array<{ key: string; sessionId: string; sourceId: string | null }> = [];
     const kindClause =
       kind === 'all'
@@ -553,10 +596,10 @@ export class HomeIndex {
             ? " AND json_extract(summary, '$.source.status') = 'available'"
             : " AND COALESCE(json_extract(summary, '$.source.status'), '') <> 'available'";
     const statement = this.db.prepare(
-      `SELECT key, session_id, source_id, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
+      `SELECT key, session_id, source_id, cwd, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
     for (const row of statement.iterate(...cwdParams)) {
-      if (needle || modelFilter || providerFilter) {
+      if (needle || modelFilter || providerFilter || rowQuickMatcher) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
         if (
@@ -564,6 +607,15 @@ export class HomeIndex {
           !matchesModelFilter(parsed, modelFilter, providerFilter)
         )
           continue;
+        if (rowQuickMatcher) {
+          const rowCwd =
+            row.cwd !== null
+              ? String(row.cwd)
+              : typeof parsed.cwd === 'string' && parsed.cwd.trim()
+                ? parsed.cwd.trim()
+                : null;
+          if (!rowQuickMatcher(parsed, rowCwd).matched) continue;
+        }
       }
       targets.push({
         key: String(row.key),
@@ -603,7 +655,7 @@ export class HomeIndex {
       model.trim().length > 200 ||
       typeof provider !== 'string' ||
       provider.trim().length > 200 ||
-      (quickFilter !== '' && quickFilter !== 'duplicates')
+      !isHomeSessionQuickFilter(quickFilter)
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
@@ -612,6 +664,9 @@ export class HomeIndex {
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
     const duplicateMode = quickFilter === 'duplicates' && view === 'active';
+    const rowQuickFilter =
+      view === 'active' && quickFilter !== '' && quickFilter !== 'duplicates' ? quickFilter : '';
+    const rowQuickMatcher = rowQuickFilter ? createRowQuickFilterMatcher(rowQuickFilter) : null;
     const matchesWorkspace = (value: string | null): boolean => {
       if (!workspace) return true;
       if (workspace === noWorkspaceFilter) return value === null;
@@ -791,7 +846,7 @@ export class HomeIndex {
           pending,
         };
       }
-      if (!needle && !modelFilter && !providerFilter) {
+      if (!needle && !modelFilter && !providerFilter && !rowQuickMatcher) {
         const filter =
           view === 'trash'
             ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -894,6 +949,12 @@ export class HomeIndex {
               ? parsed.cwd.trim()
               : null;
         const isTrashed = parsed.loomDeleted === true;
+        let rowPatch: Partial<HomeSessionRow> | undefined;
+        if (rowQuickMatcher && !isTrashed) {
+          const check = rowQuickMatcher(parsed, rowCwd);
+          if (!check.matched) continue;
+          rowPatch = check.patch;
+        }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           const existing = workspaceBuckets.get(rowCwd);
           if (existing) {
@@ -915,9 +976,9 @@ export class HomeIndex {
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
-            matched.push(
-              parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed,
-            );
+            const withCwd =
+              parsed.cwd === undefined && rowCwd !== null ? { ...parsed, cwd: rowCwd } : parsed;
+            matched.push(rowPatch ? { ...withCwd, ...rowPatch } : withCwd);
             const at = String(row.generated_at);
             if (generatedAt === null || at < generatedAt) generatedAt = at;
           }

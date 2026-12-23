@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createLoomServer } from '../src/server.ts';
+
+function piSessionJsonl(
+  sessionId: string,
+  cwd: string,
+  prompt: string,
+  timestamp: string,
+  options: { includeReply?: boolean; sessionName?: string } = {},
+): string {
+  const { includeReply = true, sessionName } = options;
+  const lines = [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: sessionId,
+      timestamp,
+      cwd,
+    }),
+  ];
+  if (sessionName) {
+    lines.push(
+      JSON.stringify({
+        type: 'session_info',
+        id: 'info1',
+        parentId: null,
+        timestamp,
+        name: sessionName,
+      }),
+    );
+  }
+  lines.push(
+    JSON.stringify({
+      type: 'message',
+      id: 'u1',
+      parentId: null,
+      timestamp,
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+      },
+    }),
+  );
+  if (includeReply) {
+    lines.push(
+      JSON.stringify({
+        type: 'message',
+        id: 'a1',
+        parentId: 'u1',
+        timestamp,
+        message: {
+          role: 'assistant',
+          model: 'gpt-5',
+          provider: 'openai',
+          timestamp: Date.parse(timestamp),
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input: 100, output: 10, totalTokens: 110 },
+        },
+      }),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+async function listen(server: ReturnType<typeof createLoomServer>): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as AddressInfo;
+  return `http://127.0.0.1:${addr.port}`;
+}
+
+async function syncAndWait(base: string, expectedTotal: number): Promise<void> {
+  const syncRes = await fetch(`${base}/api/pi/sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'all' }),
+  });
+  assert.ok(syncRes.status === 200 || syncRes.status === 202);
+  for (let i = 0; i < 80; i++) {
+    const res = await fetch(`${base}/api/home/sessions?page=0&limit=50&format=summary`);
+    const body = (await res.json()) as {
+      total: number;
+      rows: Array<{ firstUser?: string | null; sessionName?: string | null }>;
+    };
+    if (body.total >= expectedTotal) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test('GET /api/home/sessions?filter=dead_workspace matches missing and temporary workspaces and supports allMatching delete', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-qf-dead-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const repoDir = join(root, 'repo');
+  const aliveWorkspace = process.cwd();
+  const missingWorkspace = join(process.cwd(), '__loom_missing_workspace_test__');
+  const tempWorkspace = join(tmpdir(), 'loom-ephemeral-scratch');
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  await writeFile(
+    join(repoDir, 'alive.jsonl'),
+    piSessionJsonl('alive-1', aliveWorkspace, 'Alive project work', '2026-04-03T10:00:00.000Z'),
+  );
+  await writeFile(
+    join(repoDir, 'missing.jsonl'),
+    piSessionJsonl('missing-1', missingWorkspace, 'Deleted dir work', '2026-04-02T10:00:00.000Z'),
+  );
+  await writeFile(
+    join(repoDir, 'temp.jsonl'),
+    piSessionJsonl('temp-1', tempWorkspace, 'Tmp dir work', '2026-04-01T10:00:00.000Z'),
+  );
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    await syncAndWait(base, 3);
+
+    const res = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=dead_workspace`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string; workspaceStatus?: string }>;
+    };
+    assert.equal(body.total, 2);
+    assert.deepEqual(body.rows.map((r) => r.sessionId).sort(), ['missing-1', 'temp-1']);
+    const byId = new Map(body.rows.map((r) => [r.sessionId, r]));
+    assert.equal(byId.get('temp-1')?.workspaceStatus, 'temporary');
+    assert.equal(byId.get('missing-1')?.workspaceStatus, 'missing');
+
+    // Cross-page allMatching delete scoped to dead_workspace removes only dead/temp sessions
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'dead_workspace' }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as { purged: Array<{ sessionId: string }> };
+    assert.deepEqual(delBody.purged.map((p) => p.sessionId).sort(), ['missing-1', 'temp-1']);
+
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 1);
+    assert.equal(afterBody.rows[0]?.sessionId, 'alive-1');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
