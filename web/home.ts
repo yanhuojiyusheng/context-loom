@@ -533,6 +533,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       availableLoomCount > 0) ||
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
+  let archivePiFiles = false;
   const displayedModelLabel = sessionModelFilter
     ? formatSessionModelLabel(sessionModelFilter, displayProvider(sessionProviderFilter))
     : '';
@@ -705,12 +706,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         details.push(
           state.selectedPiCount !== null
             ? t(
-                `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。`,
-                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be permanently removed from Trash (Pi history files on disk will not be deleted).`,
+                `${state.selectedPiCount} 个含 Pi 历史的会话将从回收站永久移除（若已托管 Pi 会话文件，将一并永久删除；未托管的磁盘原文件不受影响）。`,
+                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be permanently removed from Trash (any archived Pi files in Loom Trash will also be deleted; untouched original Pi files on disk remain intact).`,
               )
             : t(
-                '含 Pi 历史的会话将从回收站永久移除（不会删除磁盘上的 Pi 历史文件）。',
-                'Sessions with Pi history will be permanently removed from Trash (Pi history files on disk will not be deleted).',
+                '含 Pi 历史的会话将从回收站永久移除（若已托管 Pi 会话文件，将一并永久删除；未托管的磁盘原文件不受影响）。',
+                'Sessions with Pi history will be permanently removed from Trash (any archived Pi files in Loom Trash will also be deleted; untouched original Pi files on disk remain intact).',
               ),
         );
       }
@@ -752,18 +753,56 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       );
     }
     if (state.includePi) {
-      details.push(
-        state.selectedPiCount !== null
-          ? t(
-              `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-              `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
-            )
-          : t(
-              `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
-              `Sessions with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
-            ),
-      );
+      if (archivePiFiles) {
+        details.push(
+          state.selectedPiCount !== null
+            ? t(
+                `${state.selectedPiCount} 个含 Pi 历史的会话将把原始 .jsonl 文件压缩转存到 Loom 回收站并从 Pi 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
+                `Original .jsonl files for ${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will be archived into Loom Trash and removed from Pi's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
+              )
+            : t(
+                `含 Pi 历史的会话将把原始 .jsonl 文件压缩转存到 Loom 回收站并从 Pi 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
+                `Original .jsonl files for sessions with Pi history will be archived into Loom Trash and removed from Pi's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
+              ),
+        );
+        details.push(
+          t(
+            '正在 Pi 进程中运行的会话会被自动拦截并提示无法删除，请先关闭或切换该会话。',
+            'Sessions currently open in a running Pi process are automatically blocked from deletion; close or switch away from them in Pi first.',
+          ),
+        );
+      } else {
+        details.push(
+          state.selectedPiCount !== null
+            ? t(
+                `${state.selectedPiCount} 个含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+                `${state.selectedPiCount} ${state.selectedPiCount === 1 ? 'session' : 'sessions'} with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
+              )
+            : t(
+                `含 Pi 历史的会话将清除 Loom 本地存储（不删除磁盘 Pi 历史文件），${trashRetentionDays} 天内可双击从 Pi 历史恢复。`,
+                `Sessions with Pi history will clear local Loom storage (Pi history files on disk remain intact); double-click within ${trashRetentionDays} days to restore from Pi history.`,
+              ),
+        );
+      }
     }
+    const extraOption =
+      !isTrashPurge && state.includePi
+        ? {
+            id: 'archive-pi-files',
+            label: t(
+              '同时移走 Pi 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
+              'Also move local Pi session files into Loom Trash (restorable in place for 7 days)',
+            ),
+            hint: t(
+              '正在 Pi 进程中运行的会话会被直接拦截并提示无法删除。',
+              'Sessions currently active in a running Pi process will be blocked automatically.',
+            ),
+            checked: archivePiFiles,
+            onToggle: (checked: boolean) => {
+              archivePiFiles = checked;
+            },
+          }
+        : undefined;
     return {
       title: t('移入回收站', 'Move to Trash'),
       message: t(
@@ -771,6 +810,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         `Move ${buildTargetPhrase(state.kind, state.selectedCount)} to Trash?${buildBreakdownSuffix(state.kind)}`,
       ),
       ...optionFields,
+      ...(extraOption ? { extraOption } : {}),
       details,
       confirmLabel: isAllMatching ? t('下一步', 'Next') : t('移入回收站', 'Move to Trash'),
       tone: 'danger',
@@ -868,6 +908,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     syncHomeViewControls();
     syncHomeSelectionControls();
   }
+  const shouldArchivePiFiles = !isTrashPurge && archivePiFiles && finalState.includePi;
   const payload = isAllMatching
     ? {
         allMatching: true,
@@ -876,6 +917,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
         ...(activeModel ? { model: activeModel } : {}),
         ...(activeProvider ? { provider: activeProvider } : {}),
+        ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
       }
     : {
         sessions: targetChosen.map((item) => ({
@@ -883,6 +925,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           sessionId: item.sessionId,
           sourceId: item.sourceId,
         })),
+        ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
       };
   const batchKeys = isAllMatching ? [] : targetChosen.map((item) => item.key);
   const errorScope = isTrashPurge ? 'action:purge-sessions' : 'action:delete-sessions';
@@ -894,12 +937,36 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         deleted?: string[];
         purged?: Array<string | { sessionId: string; sourceId: string }>;
         blocked?: string[];
+        activeBlocked?: string[];
+        archivedPiCount?: number;
+        piFileErrors?: Array<{ sessionId: string; error: string }>;
       }>(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (result.blocked?.length) {
+      if (result.activeBlocked?.length) {
+        homeEnv.onShowError(
+          new Error(
+            t(
+              `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
+              `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
+            ),
+          ),
+          errorScope,
+        );
+      } else if (result.piFileErrors?.length) {
+        const firstReason = result.piFileErrors[0]?.error ?? '';
+        homeEnv.onShowError(
+          new Error(
+            t(
+              `${result.piFileErrors.length} 个 Pi 会话文件未能移入回收站${firstReason ? `：${firstReason}` : '。'}`,
+              `${result.piFileErrors.length} Pi session ${result.piFileErrors.length === 1 ? 'file' : 'files'} could not be moved to Trash${firstReason ? `: ${firstReason}` : '.'}`,
+            ),
+          ),
+          errorScope,
+        );
+      } else if (result.blocked?.length) {
         homeEnv.onShowError(
           new Error(
             isTrashPurge
@@ -919,7 +986,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         showToast(
           isTrashPurge
             ? t('已永久清空所选会话', 'Selected sessions permanently purged')
-            : t('已移入回收站', 'Moved to Trash'),
+            : result.archivedPiCount
+              ? t(
+                  `已移入回收站（已托管 ${result.archivedPiCount} 个 Pi 会话文件，${trashRetentionDays} 天内可原位恢复）`,
+                  `Moved to Trash (${result.archivedPiCount} Pi session ${result.archivedPiCount === 1 ? 'file' : 'files'} archived; restorable for ${trashRetentionDays} days)`,
+                )
+              : t('已移入回收站', 'Moved to Trash'),
         );
       }
     } catch (error) {
@@ -958,13 +1030,20 @@ async function restoreTrashedSession(target: {
   homeSessionActionPending = true;
   syncHomeSelectionControls();
   try {
-    await api<{ ok: boolean }>('/api/home/sessions/restore', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(target),
-    });
+    const result = await api<{ ok: boolean; piFileRestored?: boolean }>(
+      '/api/home/sessions/restore',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(target),
+      },
+    );
     homeEnv.onClearOperationError(errorScope);
-    showToast(t('会话已恢复', 'Session restored'));
+    showToast(
+      result.piFileRestored
+        ? t('已将 Pi 会话文件原位恢复并重新同步', 'Pi session file restored in place and re-synced')
+        : t('会话已恢复', 'Session restored'),
+    );
     await homeEnv.onRefresh();
     void refreshPi();
   } catch (error) {
@@ -1468,52 +1547,74 @@ function renderHomeSummary(): void {
     const title = node('td', undefined, 'session-title-col');
     if (isDeleted) {
       const isPiTrash = data.trashKind === 'pi';
-      row.title = isPiTrash
+      const hasArchivedPiFile = isPiTrash && Boolean(data.piFileArchived);
+      row.title = hasArchivedPiFile
         ? t(
-            '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
-            'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+            '该会话的 Pi 原始文件已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
+            'Pi session file is archived in Loom Trash (auto-purged after 7 days). Double-click to restore it back to its original path.',
           )
-        : t(
-            '该会话在回收站中（7 天后自动清理），双击可恢复',
-            'In Trash (auto-purged after 7 days). Double-click to restore.',
-          );
+        : isPiTrash
+          ? t(
+              '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
+              'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+            )
+          : t(
+              '该会话在回收站中（7 天后自动清理），双击可恢复',
+              'In Trash (auto-purged after 7 days). Double-click to restore.',
+            );
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
       row.addEventListener('dblclick', async (event) => {
         if (homeSessionActionPending || event?.target === checkbox) return;
         const confirmed = await confirmDialog(
-          isPiTrash
+          hasArchivedPiFile
             ? {
-                title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                title: t('原位恢复 Pi 会话文件', 'Restore Pi Session File in Place'),
                 message: t(
-                  `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
-                  `Restore "${displayTitle}" from local Pi history?`,
+                  `确定将「${displayTitle}」的 Pi 会话文件恢复到原路径？`,
+                  `Restore the Pi session file for "${displayTitle}" back to its original path?`,
                 ),
                 details: [
                   t(
-                    '恢复后将重新同步该会话的历史记录，并移出回收站。',
-                    'History for this session will be re-synced and moved out of Trash.',
+                    '将把归档的 .jsonl 文件无损写回原 Pi 会话目录（若原路径已有同名文件则拒绝覆盖），并重新同步回首页列表。',
+                    'The archived .jsonl file will be restored losslessly to its original Pi directory (never overwriting an existing file) and re-synced to the session list.',
                   ),
                 ],
-                confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                confirmLabel: t('原位恢复', 'Restore in Place'),
                 tone: 'primary',
               }
-            : {
-                title: t('恢复会话', 'Restore Session'),
-                message: t(
-                  `确定将「${displayTitle}」从回收站恢复？`,
-                  `Restore "${displayTitle}" from Trash?`,
-                ),
-                details: [
-                  t(
-                    '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
-                    'The session will return to the active list and will not be auto-purged after 7 days.',
+            : isPiTrash
+              ? {
+                  title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                  message: t(
+                    `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
+                    `Restore "${displayTitle}" from local Pi history?`,
                   ),
-                ],
-                confirmLabel: t('立即恢复', 'Restore Now'),
-                tone: 'primary',
-              },
+                  details: [
+                    t(
+                      '恢复后将重新同步该会话的历史记录，并移出回收站。',
+                      'History for this session will be re-synced and moved out of Trash.',
+                    ),
+                  ],
+                  confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                  tone: 'primary',
+                }
+              : {
+                  title: t('恢复会话', 'Restore Session'),
+                  message: t(
+                    `确定将「${displayTitle}」从回收站恢复？`,
+                    `Restore "${displayTitle}" from Trash?`,
+                  ),
+                  details: [
+                    t(
+                      '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
+                      'The session will return to the active list and will not be auto-purged after 7 days.',
+                    ),
+                  ],
+                  confirmLabel: t('立即恢复', 'Restore Now'),
+                  tone: 'primary',
+                },
         );
         if (!confirmed) return;
         void restoreTrashedSession({

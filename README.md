@@ -152,7 +152,7 @@ Restart any running Pi session and open `http://127.0.0.1:18900`. To remove the 
 - **Multiple views**: Switch between **Conversation view**, **Per-request/response view**, and **Diff view** with quick jump navigation across added/edited blocks.
 - **Token treemap & cache charts**: Visualizes token share by system instructions, tool definitions (expandable by folder hierarchy), turns, and reasoning blocks, paired with per-request cache hit-rate and context-size trend lines.
 - **Cost attribution**: Built-in pricing catalog with daily, per-model, and per-provider breakdowns, clone-aware deduplication, and cost-sorted session lists.
-- **Read-only Pi history sync**: Reconstructs historical Pi JSONL sessions and active branches without touching source files.
+- **Read-only Pi history sync & safe session cleanup**: Reconstructs historical Pi JSONL sessions and active branches without touching source files by default; optionally archive and remove old Pi `.jsonl` files into Context Loom's 7-day recycle bin with live-process protection and lossless in-place restore.
 
 ### Proxy-Side Context Editing
 
@@ -179,7 +179,7 @@ Switch to **Edit Mode** inside any session to curate the context sent on upcomin
 - **Localhost only**: Binds strictly to `127.0.0.1` with zero telemetry and zero third-party uploads.
 - **No credential persistence**: Upstream auth headers are forwarded in memory only and stripped before storage or UI rendering — API keys are never written to SQLite or logs.
 - **Automatic failover & offline replay**: If Loom is unavailable or fails its 1.5 s pre-flight check (or refuses connection), Pi seamlessly falls back to the direct upstream endpoint and archives requests locally under `pi-pending/` for automatic background replay once Loom recovers. Recording errors never block model streaming.
-- **Non-destructive by design**: Pi session sync is strictly read-only, and context edits live exclusively in the proxy layer without modifying `~/.pi/agent/sessions`.
+- **Non-destructive by design**: Pi session sync is read-only by default and context edits live exclusively in the proxy layer. Only when you explicitly opt in while deleting sessions from the Home UI does Context Loom archive Pi `.jsonl` files into its 7-day recycle bin (blocking sessions active in a running Pi process) with lossless in-place restore.
 
 ---
 

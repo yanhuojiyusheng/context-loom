@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { costCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { PiCapture } from './pi-request-journal.ts';
+import type { ArchivedPiFileMeta } from './pi-trash.ts';
 import { homeRowTitle, matchesSessionTitle } from './session-title.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isTransientStorageError } from './storage-errors.ts';
@@ -42,6 +43,7 @@ export interface HomeSessionRow {
   trashKind?: 'loom' | 'pi';
   deletedAt?: string;
   expiresAt?: string;
+  piFileArchived?: ArchivedPiFileMeta;
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 const version = `home-index-v2:${costCacheVersion}:session-title-v4:temporary-workspace-v1:used-models-v1`;

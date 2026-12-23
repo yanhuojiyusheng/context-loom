@@ -659,6 +659,11 @@ export class AsyncStorage {
   delete(id: string): Promise<boolean> {
     return this.call('delete', [id], 'interactive');
   }
+  resolveHomeDeletePiSources(
+    ...args: Parameters<Storage['resolveHomeDeletePiSources']>
+  ): Promise<ReturnType<Storage['resolveHomeDeletePiSources']>> {
+    return this.read('resolveHomeDeletePiSources', args);
+  }
   deleteHomeSessions(
     ...args: Parameters<Storage['deleteHomeSessions']>
   ): Promise<ReturnType<Storage['deleteHomeSessions']>> {

@@ -1,12 +1,7 @@
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { AuditInfo } from './audit-turns.ts';
-import {
-  HomeIndex,
-  type HomeSessionDeleteKind,
-  type HomeSessionRow,
-  type HomeSessionView,
-} from './home-index.ts';
+import { HomeIndex, type HomeSessionRow, type HomeSessionView } from './home-index.ts';
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { PiReplayRecord } from './pi-request-journal.ts';
 import { jsonHash } from './storage-codec.ts';
@@ -45,11 +40,15 @@ import {
 import { isTransientStorageError } from './storage-errors.ts';
 import {
   buildHomeRows as buildHomeRowsImpl,
+  type DeleteHomeSessionsOptions,
   deleteHomeSessions as deleteHomeSessionsImpl,
   getTrashedSession as getTrashedSessionImpl,
+  type HomeDeletePiSourceCandidate,
+  type HomeSessionDeleteInput,
   homeSessionPage as homeSessionPageImpl,
   purgeExpiredTrash as purgeExpiredTrashImpl,
   purgeTrashedSessions as purgeTrashedSessionsImpl,
+  resolveHomeDeletePiSources as resolveHomeDeletePiSourcesImpl,
   restoreTrashedSession as restoreTrashedSessionImpl,
   type StorageHomeContext,
   sessionRecordPage as sessionRecordPageImpl,
@@ -899,23 +898,19 @@ export class Storage {
     return this.cachedHomeContext;
   }
 
+  resolveHomeDeletePiSources(input: HomeSessionDeleteInput): HomeDeletePiSourceCandidate[] {
+    return resolveHomeDeletePiSourcesImpl(this.homeContext(), input);
+  }
+
   deleteHomeSessions(
-    input:
-      | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | {
-          allMatching: true;
-          query?: string;
-          cwd?: string;
-          kind?: HomeSessionDeleteKind;
-          model?: string;
-          provider?: string;
-        },
+    input: HomeSessionDeleteInput,
+    options?: DeleteHomeSessionsOptions,
   ): {
     deleted: string[];
     purged: Array<{ sessionId: string; sourceId: string; path: string }>;
     blocked: string[];
   } {
-    return deleteHomeSessionsImpl(this.homeContext(), input);
+    return deleteHomeSessionsImpl(this.homeContext(), input, options);
   }
 
   getTrashedSession(lookup: { key?: string; sessionId?: string; sourceId?: string | null }):
@@ -939,25 +934,18 @@ export class Storage {
     return restoreTrashedSessionImpl(this.homeContext(), key, currentIdentity);
   }
 
-  purgeTrashedSessions(
-    input:
-      | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-      | {
-          allMatching: true;
-          query?: string;
-          cwd?: string;
-          kind?: HomeSessionDeleteKind;
-          model?: string;
-          provider?: string;
-        },
-  ): { purged: string[]; blocked: string[] } {
+  purgeTrashedSessions(input: HomeSessionDeleteInput): {
+    purged: string[];
+    blocked: string[];
+    archivedFiles: string[];
+  } {
     return purgeTrashedSessionsImpl(this.homeContext(), input);
   }
 
   purgeExpiredTrash(
     nowIso = new Date().toISOString(),
     limit = 50,
-  ): { purged: number; remaining: number } {
+  ): { purged: number; remaining: number; archivedFiles: string[] } {
     return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit);
   }
 

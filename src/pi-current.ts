@@ -82,6 +82,10 @@ export class PiCurrentBroker {
   private live(sessionId: string): Client[] {
     return [...this.clients.values()].filter((client) => client.sessionId === sessionId);
   }
+  hasLiveClient(sessionId: string): boolean {
+    this.prune();
+    return this.live(sessionId).length > 0;
+  }
   poll(value: unknown): { wanted: boolean; requestId?: string } {
     this.prune();
     const data = record(value);

@@ -142,7 +142,9 @@ export function formatTrashBadge(data: HomeSessionRow): string {
     daysLeft > 0 ? t(`剩余 ${daysLeft} 天`, `${daysLeft}d left`) : t('即将清理', 'Expiring soon');
   const action =
     data.trashKind === 'pi'
-      ? t('双击从 Pi 恢复', 'double-click to restore from Pi')
+      ? data.piFileArchived
+        ? t('Pi 文件已托管，双击原位恢复', 'Pi file archived · double-click to restore in place')
+        : t('双击从 Pi 恢复', 'double-click to restore from Pi')
       : t('双击恢复', 'double-click to restore');
   return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }

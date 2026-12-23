@@ -9517,3 +9517,127 @@ test('small amount axis ticks keep meaningful precision', async () => {
     .map((item) => item.text());
   assert.deepEqual(labels.slice(0, 5), ['$0', '$0.001', '$0.002', '$0.003', '$0.004']);
 });
+
+test('home delete modal offers archive-pi-files checkbox, reports active Pi blocks, and marks archived Trash rows', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&view=trash';
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 1,
+      selectableTotal: 1,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:pi-live',
+          sessionId: 'pi-live',
+          sourceId: 'src-pi-live',
+          source: {
+            id: 'src-pi-live',
+            sessionId: 'pi-live',
+            name: 'Live Pi Session',
+            status: 'available',
+            replies: 2,
+          },
+          conflict: false,
+          requests: 1,
+          interrupted: 0,
+          tokens: 200,
+          tokenCount: 1,
+          cost: { amount: 0, covered: 1, count: 1 },
+          model: 'gpt-5',
+          updated: '2026-04-01T00:00:00.000Z',
+          sessionName: 'Live Pi Session',
+          firstUser: 'Live Pi Session',
+        },
+      ],
+    }),
+    [trashPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 1,
+      selectableTotal: 1,
+      selectablePiTotal: 1,
+      selectableLoomTotal: 0,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:pi-archived',
+          sessionId: 'pi-archived',
+          sourceId: 'src-pi-archived',
+          source: null,
+          conflict: false,
+          requests: 0,
+          interrupted: 0,
+          tokens: 300,
+          tokenCount: 0,
+          cost: { amount: 0, covered: 0, count: 0 },
+          model: 'gpt-5',
+          updated: '2026-04-01T00:00:00.000Z',
+          sessionName: 'Archived Pi Session',
+          firstUser: 'Archived Pi Session',
+          loomDeleted: true,
+          trashKind: 'pi',
+          expiresAt: '2026-04-10T00:00:00.000Z',
+          piFileArchived: {
+            archiveName: '11111111-2222-3333-4444-555555555555.jsonl.gz',
+            sha256: 'a'.repeat(64),
+            originalBytes: 1200,
+            compressedBytes: 300,
+          },
+        },
+      ],
+    }),
+    '/api/home/sessions/delete': () => ({
+      ok: true,
+      deleted: [],
+      purged: [],
+      blocked: ['pi-live'],
+      activeBlocked: ['pi-live'],
+      archivedPiCount: 0,
+      piFileErrors: [],
+    }),
+  });
+
+  const selectAll = app.el('select-all-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  app.el('delete-sessions').listeners.click?.();
+
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-extra').hidden, false);
+  const archiveBox = descendants([app.el('confirm-modal-extra')]).find(
+    (item) => item.tagName === 'input' && item.dataset.optionId === 'archive-pi-files',
+  );
+  assert.ok(archiveBox, 'archive-pi-files checkbox should be present');
+  assert.equal(archiveBox.checked, false);
+
+  archiveBox.checked = true;
+  archiveBox.listeners.change?.();
+  assert.match(app.el('confirm-modal-details').text(), /正在 Pi 进程中运行的会话会被自动拦截/);
+
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert.ok(deleteCall);
+  assert.equal(JSON.parse(deleteCall.body ?? '{}').archivePiFiles, true);
+  assert.match(app.el('warning').text(), /正在 Pi 进程中运行，无法删除/);
+
+  // Switch to Trash view and verify archived Pi badge
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  await tick();
+  assert.match(app.el('sessions').text(), /Pi 文件已托管，双击原位恢复/);
+});

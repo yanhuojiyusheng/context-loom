@@ -1,7 +1,14 @@
+import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
 import type { HomeSessionView } from './home-index.ts';
 import type { PiSync } from './pi-sync.ts';
+import {
+  type ArchivedPiFileMeta,
+  archiveAndRemovePiFile,
+  removeArchivedPiFile,
+  restoreArchivedPiFile,
+} from './pi-trash.ts';
 import { object } from './protocol.ts';
 import { readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
@@ -11,6 +18,8 @@ import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-
 export type HomeRoutesDeps = {
   storage: AsyncStorage;
   sync: PiSync;
+  dataDir: string;
+  roots: readonly string[];
   readTimeoutMs: number;
   overviewTimeoutMs: number;
   readRequestBody: RequestBodyReader;
@@ -21,6 +30,7 @@ export type HomeRoutesDeps = {
     state: string,
     error: string | null,
   ) => { state: string; error: string | null };
+  isPiSessionActive: (sessionId: string) => boolean;
   isShuttingDown: () => boolean;
   isPiMutation: () => boolean;
   setPiMutation: (active: boolean) => void;
@@ -31,12 +41,15 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   const {
     storage,
     sync,
+    dataDir,
+    roots,
     readTimeoutMs,
     overviewTimeoutMs,
     readRequestBody,
     sendJson,
     warnError,
     displayState,
+    isPiSessionActive,
     isShuttingDown,
     isPiMutation,
     setPiMutation,
@@ -220,6 +233,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       try {
         while (!isShuttingDown()) {
           const result = await storage.purgeExpiredTrash(new Date().toISOString(), 50);
+          for (const archiveName of result.archivedFiles) {
+            await removeArchivedPiFile(dataDir, archiveName);
+          }
           if (!result.purged || !result.remaining) break;
         }
       } catch {
@@ -249,6 +265,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       }
       const body = object(parsed);
       const allMatching = body.allMatching === true;
+      const archivePiFiles = body.archivePiFiles === true;
       let deleteInput:
         | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
         | {
@@ -324,7 +341,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           (item) => typeof item.sourceId === 'string' && item.sourceId.length > 0,
         );
       }
-      if (touchesPi && isPiMutation()) {
+      const requiresPiLock = touchesPi || archivePiFiles;
+      if (requiresPiLock && isPiMutation()) {
         json(res, 409, { error: 'Session operation in progress' });
         return true;
       }
@@ -332,27 +350,162 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
-      if (touchesPi) setPiMutation(true);
+      if (requiresPiLock) setPiMutation(true);
       try {
-        if (touchesPi) {
+        if (requiresPiLock) {
           await sync.stop();
           if (isShuttingDown()) {
             json(res, 503, { error: 'Context Loom is stopping', retry: true });
             return true;
           }
         }
-        const result = await storage.deleteHomeSessions(deleteInput);
-        for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
-        if (!result.deleted.length && !result.purged.length && result.blocked.length) {
-          json(res, 409, {
-            error: '所选会话存在正在进行的请求，暂未删除。',
-            ...result,
-          });
-          return true;
+        const activeBlocked: string[] = [];
+        const piFileErrors: Array<{
+          sessionId: string;
+          sourceId: string;
+          path: string;
+          error: string;
+        }> = [];
+        const archivedPiFiles: Record<string, ArchivedPiFileMeta> = {};
+        const archivedRollback: Array<{
+          sourceId: string;
+          root: string;
+          path: string;
+          meta: ArchivedPiFileMeta;
+        }> = [];
+        const skipKeys: string[] = [];
+
+        if (archivePiFiles) {
+          const candidates = await storage.resolveHomeDeletePiSources(deleteInput);
+          for (const candidate of candidates) {
+            if (candidate.inProgress || isPiSessionActive(candidate.sessionId)) {
+              if (!activeBlocked.includes(candidate.sessionId)) {
+                activeBlocked.push(candidate.sessionId);
+              }
+              skipKeys.push(candidate.key);
+              continue;
+            }
+            try {
+              const meta = await archiveAndRemovePiFile({
+                dataDir,
+                roots,
+                resolvedRoot: candidate.root,
+                filePath: candidate.path,
+                expectedIdentity: candidate.identity,
+              });
+              archivedPiFiles[candidate.sourceId] = meta;
+              archivedRollback.push({
+                sourceId: candidate.sourceId,
+                root: candidate.root,
+                path: candidate.path,
+                meta,
+              });
+            } catch (error) {
+              piFileErrors.push({
+                sessionId: candidate.sessionId,
+                sourceId: candidate.sourceId,
+                path: candidate.path,
+                error: errorReason(error),
+              });
+              skipKeys.push(candidate.key);
+            }
+          }
         }
-        json(res, 200, { ok: true, ...result });
+
+        const rollbackArchived = async (sourceIds?: Set<string>) => {
+          for (const entry of archivedRollback) {
+            if (sourceIds && !sourceIds.has(entry.sourceId)) continue;
+            try {
+              await restoreArchivedPiFile({
+                dataDir,
+                roots,
+                resolvedRoot: entry.root,
+                filePath: entry.path,
+                archive: entry.meta,
+              });
+              await removeArchivedPiFile(dataDir, entry.meta.archiveName);
+            } catch (rollbackError) {
+              warnError('回滚已归档的 Pi 会话文件失败', rollbackError);
+            }
+          }
+        };
+
+        let result: Awaited<ReturnType<AsyncStorage['deleteHomeSessions']>>;
+        try {
+          result = await storage.deleteHomeSessions(
+            deleteInput,
+            archivePiFiles
+              ? {
+                  archivedPiFiles,
+                  skipKeys,
+                  skipSessions: activeBlocked,
+                }
+              : undefined,
+          );
+        } catch (error) {
+          if (archivedRollback.length) await rollbackArchived();
+          throw error;
+        }
+
+        if (archivedRollback.length) {
+          const purgedIds = new Set(result.purged.map((item) => item.sourceId));
+          const unpurgedIds = new Set(
+            archivedRollback.filter((item) => !purgedIds.has(item.sourceId)).map((i) => i.sourceId),
+          );
+          if (unpurgedIds.size > 0) await rollbackArchived(unpurgedIds);
+        }
+
+        for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
+        const mergedBlocked = [...new Set([...result.blocked, ...activeBlocked])];
+        const archivedPiCount = result.purged.filter(
+          (item) => archivedPiFiles[item.sourceId] !== undefined,
+        ).length;
+
+        if (!result.deleted.length && !result.purged.length) {
+          if (activeBlocked.length > 0) {
+            json(res, 409, {
+              error: '所选会话正在 Pi 进程中运行，无法删除。请先关闭或切换该会话后重试。',
+              ...result,
+              blocked: mergedBlocked,
+              activeBlocked,
+              archivedPiCount: 0,
+              piFileErrors,
+            });
+            return true;
+          }
+          if (piFileErrors.length > 0) {
+            json(res, 409, {
+              error: piFileErrors[0]?.error ?? '无法归档并移除 Pi 会话文件。',
+              ...result,
+              blocked: mergedBlocked,
+              activeBlocked,
+              archivedPiCount: 0,
+              piFileErrors,
+            });
+            return true;
+          }
+          if (result.blocked.length > 0) {
+            json(res, 409, {
+              error: '所选会话存在正在进行的请求，暂未删除。',
+              ...result,
+              blocked: mergedBlocked,
+              activeBlocked,
+              archivedPiCount: 0,
+              piFileErrors,
+            });
+            return true;
+          }
+        }
+        json(res, 200, {
+          ok: true,
+          ...result,
+          blocked: mergedBlocked,
+          activeBlocked,
+          archivedPiCount,
+          piFileErrors,
+        });
       } finally {
-        if (touchesPi) {
+        if (requiresPiLock) {
           setPiMutation(false);
           if (isSyncStarted()) sync.start(false);
         }
@@ -443,15 +596,18 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
-      const result = await storage.purgeTrashedSessions(purgeInput);
-      if (result.blocked.length > 0 && result.purged.length === 0) {
+      const { archivedFiles, ...publicResult } = await storage.purgeTrashedSessions(purgeInput);
+      for (const archiveName of archivedFiles) {
+        await removeArchivedPiFile(dataDir, archiveName);
+      }
+      if (publicResult.blocked.length > 0 && publicResult.purged.length === 0) {
         json(res, 409, {
           error: '所选会话存在正在进行的请求，暂未清空。',
-          ...result,
+          ...publicResult,
         });
         return true;
       }
-      json(res, 200, { ok: true, ...result });
+      json(res, 200, { ok: true, ...publicResult });
       return true;
     }
     if (path === '/api/home/sessions/restore' && req.method === 'POST') {
@@ -510,22 +666,55 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           json(res, 409, { error: 'Pi 历史来源信息不完整，无法恢复。' });
           return true;
         }
-        const verified = await sync.verifyRestorableSource(trashed.root, trashed.path);
-        if (!verified) {
-          json(res, 409, {
-            error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
-          });
-          return true;
-        }
+        const archivedPi = trashed.summary.piFileArchived;
         await sync.stop();
         if (isShuttingDown()) {
           json(res, 503, { error: 'Context Loom is stopping', retry: true });
           return true;
         }
-        const restored = await storage.restoreTrashedSession(trashed.key, verified.identity);
+        let verified: { configuredRoot: string; identity: string } | undefined;
+        let restoredFromArchive = false;
+        if (archivedPi) {
+          try {
+            verified = await restoreArchivedPiFile({
+              dataDir,
+              roots,
+              resolvedRoot: trashed.root,
+              filePath: trashed.path,
+              archive: archivedPi,
+            });
+            restoredFromArchive = true;
+          } catch (error) {
+            json(res, 409, { error: errorReason(error) });
+            return true;
+          }
+        } else {
+          verified = await sync.verifyRestorableSource(trashed.root, trashed.path);
+          if (!verified) {
+            json(res, 409, {
+              error: 'Pi 历史文件已不存在或不在已配置的 Pi 会话目录中，无法从 Pi 历史恢复。',
+            });
+            return true;
+          }
+        }
+        let restored = false;
+        try {
+          restored = await storage.restoreTrashedSession(trashed.key, verified.identity);
+        } catch (error) {
+          if (restoredFromArchive) {
+            await rm(trashed.path, { force: true }).catch(() => {});
+          }
+          throw error;
+        }
         if (!restored) {
+          if (restoredFromArchive) {
+            await rm(trashed.path, { force: true }).catch(() => {});
+          }
           json(res, 404, { error: '未找到回收站中的会话记录。' });
           return true;
+        }
+        if (archivedPi) {
+          await removeArchivedPiFile(dataDir, archivedPi.archiveName);
         }
         sync.forgetSource(trashed.sourceId, trashed.path);
         await sync.scan('all', { root: verified.configuredRoot, path: trashed.path });
@@ -535,6 +724,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           kind: 'pi',
           sessionId: trashed.sessionId,
           sourceId: trashed.sourceId,
+          ...(restoredFromArchive ? { piFileRestored: true } : {}),
         });
       } finally {
         setPiMutation(false);

@@ -13,6 +13,7 @@ import {
   trashRetentionMs,
 } from './home-index.ts';
 import { isPiCapture } from './pi-request-journal.ts';
+import type { ArchivedPiFileMeta } from './pi-trash.ts';
 import { requestContext } from './protocol.ts';
 import {
   firstUserTitle,
@@ -55,24 +56,115 @@ export type StorageHomeContext = {
   restore(snapshot: string | number): RequestBody;
 };
 
+export type HomeSessionDeleteInput =
+  | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
+  | {
+      allMatching: true;
+      query?: string;
+      cwd?: string;
+      kind?: HomeSessionDeleteKind;
+      model?: string;
+      provider?: string;
+    };
+
+export interface HomeDeletePiSourceCandidate {
+  key: string;
+  sessionId: string;
+  sourceId: string;
+  path: string;
+  root: string;
+  identity: string | null;
+  isConflictRow: boolean;
+  inProgress: boolean;
+}
+
+export interface DeleteHomeSessionsOptions {
+  archivedPiFiles?: Record<string, ArchivedPiFileMeta>;
+  skipKeys?: string[];
+  skipSessions?: string[];
+}
+
+export function resolveHomeDeletePiSources(
+  ctx: StorageHomeContext,
+  input: HomeSessionDeleteInput,
+): HomeDeletePiSourceCandidate[] {
+  ctx.home();
+  return ctx.readTransaction(() => {
+    const targets = Array.isArray(input)
+      ? input
+      : ctx
+          .home()
+          .matchingSelectableTargets(
+            input.query ?? '',
+            'active',
+            input.cwd ?? '',
+            input.kind ?? 'all',
+            input.model ?? '',
+            input.provider ?? '',
+          );
+    const seen = new Set<string>();
+    const results: HomeDeletePiSourceCandidate[] = [];
+    for (const target of targets) {
+      const sessionId = target.sessionId;
+      if (!sessionId) continue;
+      const requestedSourceId =
+        typeof target.sourceId === 'string' && target.sourceId ? target.sourceId : null;
+      const activeSources = ctx.db
+        .prepare(
+          "SELECT id, session_id, path, root, identity, status FROM pi_sources WHERE session_id=? AND status<>'cleaned'",
+        )
+        .all(sessionId);
+      const availableSources = activeSources.filter((row) => row.status === 'available');
+      const matchedAvailable = requestedSourceId
+        ? availableSources.find((row) => String(row.id) === requestedSourceId)
+        : availableSources.length === 1
+          ? availableSources[0]
+          : undefined;
+      if (!matchedAvailable) continue;
+      const sourceId = String(matchedAvailable.id);
+      if (seen.has(sourceId)) continue;
+      seen.add(sourceId);
+      const isConflictRow = Boolean(
+        activeSources.length > 1 &&
+          requestedSourceId !== null &&
+          target.key === `source:${requestedSourceId}`,
+      );
+      const key = isConflictRow ? `source:${sourceId}` : `session:${sessionId}`;
+      const inProgress =
+        !isConflictRow &&
+        Boolean(
+          ctx.db
+            .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
+            .get(sessionId),
+        );
+      results.push({
+        key,
+        sessionId,
+        sourceId,
+        path: String(matchedAvailable.path),
+        root: String(matchedAvailable.root),
+        identity: matchedAvailable.identity === null ? null : String(matchedAvailable.identity),
+        isConflictRow,
+        inProgress,
+      });
+    }
+    return results;
+  });
+}
+
 export function deleteHomeSessions(
   ctx: StorageHomeContext,
-  input:
-    | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-    | {
-        allMatching: true;
-        query?: string;
-        cwd?: string;
-        kind?: HomeSessionDeleteKind;
-        model?: string;
-        provider?: string;
-      },
+  input: HomeSessionDeleteInput,
+  options: DeleteHomeSessionsOptions = {},
 ): {
   deleted: string[];
   purged: Array<{ sessionId: string; sourceId: string; path: string }>;
   blocked: string[];
 } {
   ctx.home();
+  const skipKeySet = new Set(options.skipKeys ?? []);
+  const skipSessionSet = new Set(options.skipSessions ?? []);
+  const archivedPiFiles = options.archivedPiFiles ?? {};
   const targets = Array.isArray(input)
     ? input
     : ctx
@@ -172,6 +264,8 @@ export function deleteHomeSessions(
     for (const target of targets) {
       const sessionId = target.sessionId;
       if (!sessionId) continue;
+      if (skipSessionSet.has(sessionId)) continue;
+      if (target.key && skipKeySet.has(target.key)) continue;
       const requestedSourceId =
         typeof target.sourceId === 'string' && target.sourceId ? target.sourceId : null;
       const activeSources = ctx.db
@@ -203,6 +297,8 @@ export function deleteHomeSessions(
       if (matchedAvailable) {
         const sourceId = String(matchedAvailable.id);
         const key = isConflictRow ? `source:${sourceId}` : `session:${sessionId}`;
+        if (skipKeySet.has(key)) continue;
+        const archivedMeta = archivedPiFiles[sourceId];
         const existingRow = ctx.db
           .prepare('SELECT summary FROM home_session_rows WHERE key=?')
           .get(key);
@@ -254,6 +350,7 @@ export function deleteHomeSessions(
               trashKind: 'pi',
               deletedAt,
               expiresAt,
+              ...(archivedMeta ? { piFileArchived: archivedMeta } : {}),
             }
           : {
               key,
@@ -276,6 +373,7 @@ export function deleteHomeSessions(
               trashKind: 'pi',
               deletedAt,
               expiresAt,
+              ...(archivedMeta ? { piFileArchived: archivedMeta } : {}),
             };
         const costSnapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow);
         if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
@@ -492,16 +590,28 @@ export function restoreTrashedSession(
   return restored;
 }
 
+function extractArchivedFileName(summaryRaw: string | null | undefined): string | undefined {
+  if (!summaryRaw) return undefined;
+  try {
+    const parsed = JSON.parse(summaryRaw) as { piFileArchived?: { archiveName?: unknown } };
+    const name = parsed.piFileArchived?.archiveName;
+    return typeof name === 'string' && name ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function purgeTrashEntriesInTransaction(
   ctx: StorageHomeContext,
-  items: Array<{ key: string; kind: string; sessionId: string }>,
+  items: Array<{ key: string; kind: string; sessionId: string; summary?: string | null }>,
   nowIso: string,
-): { purged: string[]; blocked: string[] } {
+): { purged: string[]; blocked: string[]; archivedFiles: string[] } {
   const deletedBodies: RecordBodies[] = [];
   const piBodyIds: number[] = [];
   const touchedSessions = new Set<string>();
   const purged: string[] = [];
   const blocked: string[] = [];
+  const archivedFiles: string[] = [];
   const removeRecords = ctx.db.prepare(
     'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
   );
@@ -580,6 +690,8 @@ function purgeTrashEntriesInTransaction(
         .run(`session:${sessionId}`, 'clones:global', 'clones:group');
     }
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
+    const archivedName = extractArchivedFileName(item.summary);
+    if (archivedName) archivedFiles.push(archivedName);
     touchedSessions.add(sessionId);
     purged.push(key);
   }
@@ -589,22 +701,13 @@ function purgeTrashEntriesInTransaction(
     if (piBodyIds.length) ctx.content.release(piBodyIds);
     ctx.home().refreshSessions([...touchedSessions]);
   }
-  return { purged, blocked };
+  return { purged, blocked, archivedFiles };
 }
 
 export function purgeTrashedSessions(
   ctx: StorageHomeContext,
-  input:
-    | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
-    | {
-        allMatching: true;
-        query?: string;
-        cwd?: string;
-        kind?: HomeSessionDeleteKind;
-        model?: string;
-        provider?: string;
-      },
-): { purged: string[]; blocked: string[] } {
+  input: HomeSessionDeleteInput,
+): { purged: string[]; blocked: string[]; archivedFiles: string[] } {
   ctx.home();
   const nowIso = new Date().toISOString();
   const result = ctx.transaction(() => {
@@ -621,13 +724,16 @@ export function purgeTrashedSessions(
             input.provider ?? '',
           );
     const seen = new Set<string>();
-    const items: Array<{ key: string; kind: string; sessionId: string }> = [];
-    const byKey = ctx.db.prepare('SELECT key, kind, session_id FROM session_trash WHERE key=?');
+    const items: Array<{ key: string; kind: string; sessionId: string; summary: string | null }> =
+      [];
+    const byKey = ctx.db.prepare(
+      'SELECT key, kind, session_id, summary FROM session_trash WHERE key=?',
+    );
     const bySource = ctx.db.prepare(
-      'SELECT key, kind, session_id FROM session_trash WHERE source_id=?',
+      'SELECT key, kind, session_id, summary FROM session_trash WHERE source_id=?',
     );
     const bySession = ctx.db.prepare(
-      'SELECT key, kind, session_id FROM session_trash WHERE session_id=? LIMIT 1',
+      'SELECT key, kind, session_id, summary FROM session_trash WHERE session_id=? LIMIT 1',
     );
     for (const target of targets) {
       const row =
@@ -638,7 +744,12 @@ export function purgeTrashedSessions(
       const key = String(row.key);
       if (seen.has(key)) continue;
       seen.add(key);
-      items.push({ key, kind: String(row.kind), sessionId: String(row.session_id) });
+      items.push({
+        key,
+        kind: String(row.kind),
+        sessionId: String(row.session_id),
+        summary: row.summary === null ? null : String(row.summary),
+      });
     }
     return purgeTrashEntriesInTransaction(ctx, items, nowIso);
   });
@@ -650,30 +761,34 @@ export function purgeExpiredTrash(
   ctx: StorageHomeContext,
   nowIso = new Date().toISOString(),
   limit = 50,
-): { purged: number; remaining: number } {
+): { purged: number; remaining: number; archivedFiles: string[] } {
   ctx.home();
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
     throw new Error('Invalid trash purge limit');
   let purgedCount = 0;
+  let archivedFiles: string[] = [];
   const remaining = ctx.transaction(() => {
     const expired = ctx.db
       .prepare(
-        'SELECT key, kind, session_id FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
+        'SELECT key, kind, session_id, summary FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
       )
       .all(nowIso, limit)
       .map((row) => ({
         key: String(row.key),
         kind: String(row.kind),
         sessionId: String(row.session_id),
+        summary: row.summary === null ? null : String(row.summary),
       }));
-    purgedCount = purgeTrashEntriesInTransaction(ctx, expired, nowIso).purged.length;
+    const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
+    purgedCount = purgedResult.purged.length;
+    archivedFiles = purgedResult.archivedFiles;
     return Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)
         ?.n ?? 0,
     );
   });
   if (purgedCount > 0) ctx.bumpOverviewRevision();
-  return { purged: purgedCount, remaining };
+  return { purged: purgedCount, remaining, archivedFiles };
 }
 
 export function sessionRecordPage(

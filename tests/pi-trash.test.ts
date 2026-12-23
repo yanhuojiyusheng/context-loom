@@ -1,0 +1,345 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import {
+  archiveAndRemovePiFile,
+  piTrashDir,
+  removeArchivedPiFile,
+  restoreArchivedPiFile,
+} from '../src/pi-trash.ts';
+import { createLoomServer } from '../src/server.ts';
+
+function piSessionJsonl(sessionId: string, cwd: string, prompt: string, reply: string): string {
+  return [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: sessionId,
+      timestamp: '2026-04-01T00:00:00.000Z',
+      cwd,
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'u1',
+      parentId: null,
+      timestamp: '2026-04-01T00:00:01.000Z',
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+      },
+    }),
+    JSON.stringify({
+      type: 'message',
+      id: 'a1',
+      parentId: 'u1',
+      timestamp: '2026-04-01T00:00:02.000Z',
+      message: {
+        role: 'assistant',
+        model: 'gpt-5',
+        provider: 'openai',
+        content: [{ type: 'text', text: reply }],
+        usage: { input: 100, output: 20, totalTokens: 120 },
+      },
+    }),
+  ].join('\n');
+}
+
+async function listen(server: ReturnType<typeof createLoomServer>): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as AddressInfo;
+  return `http://127.0.0.1:${addr.port}`;
+}
+
+test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlinks/tamper', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-unit-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const sub = join(root, 'workspace-a');
+  const file = join(sub, 'sess-1.jsonl');
+  const content = piSessionJsonl('sess-1', '/repo/a', 'hello', 'world');
+  await mkdir(sub, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(file, content, 'utf8');
+
+  try {
+    // Reject non-.jsonl
+    const txt = join(sub, 'note.txt');
+    await writeFile(txt, 'hi', 'utf8');
+    await assert.rejects(
+      () => archiveAndRemovePiFile({ dataDir, roots: [root], resolvedRoot: root, filePath: txt }),
+      /\.jsonl/,
+    );
+
+    // Reject path outside root
+    const outside = join(dir, 'outside.jsonl');
+    await writeFile(outside, content, 'utf8');
+    await assert.rejects(
+      () =>
+        archiveAndRemovePiFile({ dataDir, roots: [root], resolvedRoot: root, filePath: outside }),
+      /越界/,
+    );
+
+    // Reject symlink (on platforms supporting symlinks)
+    const linkPath = join(sub, 'link.jsonl');
+    let linkCreated = false;
+    try {
+      await symlink(file, linkPath);
+      linkCreated = true;
+    } catch {
+      // Windows without symlink privilege
+    }
+    if (linkCreated) {
+      await assert.rejects(
+        () =>
+          archiveAndRemovePiFile({
+            dataDir,
+            roots: [root],
+            resolvedRoot: root,
+            filePath: linkPath,
+          }),
+        /普通文件/,
+      );
+      await rm(linkPath, { force: true });
+    }
+
+    // Archive and remove original
+    const meta = await archiveAndRemovePiFile({
+      dataDir,
+      roots: [root],
+      resolvedRoot: root,
+      filePath: file,
+    });
+    assert.equal(existsSync(file), false);
+    assert.equal(existsSync(join(piTrashDir(dataDir), meta.archiveName)), true);
+    assert.equal(meta.originalBytes, Buffer.byteLength(content, 'utf8'));
+
+    // Refuse overwrite if a new file exists at original path
+    await writeFile(file, 'conflict-content', 'utf8');
+    await assert.rejects(
+      () =>
+        restoreArchivedPiFile({
+          dataDir,
+          roots: [root],
+          resolvedRoot: root,
+          filePath: file,
+          archive: meta,
+        }),
+      /拒绝覆盖/,
+    );
+    await rm(file);
+
+    // Refuse restore on tampered SHA-256
+    await assert.rejects(
+      () =>
+        restoreArchivedPiFile({
+          dataDir,
+          roots: [root],
+          resolvedRoot: root,
+          filePath: file,
+          archive: { ...meta, sha256: '0'.repeat(64) },
+        }),
+      /校验失败/,
+    );
+    assert.equal(existsSync(file), false);
+
+    // Remove parent directory to confirm restore recreates it and restores byte-for-byte
+    await rm(dirname(file), { recursive: true, force: true });
+    const restored = await restoreArchivedPiFile({
+      dataDir,
+      roots: [root],
+      resolvedRoot: root,
+      filePath: file,
+      archive: meta,
+    });
+    assert.equal(restored.configuredRoot, root);
+    assert.equal(await readFile(file, 'utf8'), content);
+
+    await removeArchivedPiFile(dataDir, meta.archiveName);
+    assert.equal(existsSync(join(piTrashDir(dataDir), meta.archiveName)), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('home delete archives Pi files into Loom trash, blocks running Pi sessions, restores in place, and purges archive', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-e2e-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const sub = join(root, 'repo');
+  await mkdir(sub, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const fileA = join(sub, 'sess-a.jsonl');
+  const fileB = join(sub, 'sess-b.jsonl');
+  const contentA = piSessionJsonl('sess-a', '/repo', 'first task', 'done A');
+  const contentB = piSessionJsonl('sess-b', '/repo', 'active task', 'done B');
+  await writeFile(fileA, contentA, 'utf8');
+  await writeFile(fileB, contentB, 'utf8');
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+
+    // Sync Pi sessions and wait until both sessions appear in Home summary
+    const syncRes = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.ok(syncRes.status === 200 || syncRes.status === 202);
+    type SummaryRow = {
+      key: string;
+      sessionId: string;
+      sourceId: string | null;
+      piFileArchived?: { archiveName: string };
+    };
+    let rowA: SummaryRow | undefined;
+    let rowB: SummaryRow | undefined;
+    for (let i = 0; i < 80; i++) {
+      const listRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+      const listData = (await listRes.json()) as { rows: SummaryRow[] };
+      rowA = listData.rows.find((r) => r.sessionId === 'sess-a');
+      rowB = listData.rows.find((r) => r.sessionId === 'sess-b');
+      if (rowA?.sourceId && rowB?.sourceId) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(rowA?.sourceId && rowB?.sourceId);
+
+    // 1) Mark sess-b as actively running in a live Pi process via heartbeat poll
+    const pollRes = await fetch(`${base}/api/pi/current/poll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        instanceId: 'pi-live-1',
+        sessionId: 'sess-b',
+        revision: 1,
+        branchId: null,
+        supported: true,
+      }),
+    });
+    assert.equal(pollRes.status, 200);
+
+    // Attempting to archive-delete running sess-b must be blocked with 409
+    const blockedRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: rowB.key, sessionId: 'sess-b', sourceId: rowB.sourceId }],
+        archivePiFiles: true,
+      }),
+    });
+    assert.equal(blockedRes.status, 409);
+    const blockedBody = (await blockedRes.json()) as {
+      error: string;
+      activeBlocked: string[];
+    };
+    assert.deepEqual(blockedBody.activeBlocked, ['sess-b']);
+    assert.match(blockedBody.error, /运行/);
+    assert.equal(existsSync(fileB), true);
+
+    // 2) Archive-delete idle sess-a -> removes fileA from Pi dir and stores archive in pi-trash
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: rowA.key, sessionId: 'sess-a', sourceId: rowA.sourceId }],
+        archivePiFiles: true,
+      }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as {
+      ok: boolean;
+      archivedPiCount: number;
+      piFileErrors: unknown[];
+    };
+    assert.equal(delBody.archivedPiCount, 1);
+    assert.equal(delBody.piFileErrors.length, 0);
+    assert.equal(existsSync(fileA), false);
+
+    // Trash list exposes piFileArchived metadata
+    const trashRes = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&format=summary&view=trash`,
+    );
+    const trashData = (await trashRes.json()) as {
+      rows: Array<{
+        key: string;
+        sessionId: string;
+        sourceId: string | null;
+        piFileArchived?: { archiveName: string; sha256: string };
+      }>;
+    };
+    const trashedA = trashData.rows.find((r) => r.sessionId === 'sess-a');
+    assert.ok(trashedA?.piFileArchived?.archiveName);
+    assert.equal(existsSync(join(piTrashDir(dataDir), trashedA.piFileArchived.archiveName)), true);
+
+    // 3) Restore sess-a from Trash -> restores fileA byte-for-byte and removes archive
+    const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        key: trashedA.key,
+        sessionId: 'sess-a',
+        sourceId: trashedA.sourceId,
+      }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreBody = (await restoreRes.json()) as { ok: boolean; piFileRestored?: boolean };
+    assert.equal(restoreBody.piFileRestored, true);
+    assert.equal(existsSync(fileA), true);
+    assert.equal(await readFile(fileA, 'utf8'), contentA);
+    assert.equal(existsSync(join(piTrashDir(dataDir), trashedA.piFileArchived.archiveName)), false);
+
+    // 4) Archive-delete sess-a again, then permanently purge Trash -> archive file is deleted
+    const listAfterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const listAfter = (await listAfterRes.json()) as {
+      rows: Array<{ key: string; sessionId: string; sourceId: string | null }>;
+    };
+    const restoredRowA = listAfter.rows.find((r) => r.sessionId === 'sess-a');
+    assert.ok(restoredRowA?.sourceId);
+
+    const delAgainRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: restoredRowA.key, sessionId: 'sess-a', sourceId: restoredRowA.sourceId }],
+        archivePiFiles: true,
+      }),
+    });
+    assert.equal(delAgainRes.status, 200);
+    assert.equal(existsSync(fileA), false);
+    const trashFilesBeforePurge = await readdir(piTrashDir(dataDir));
+    assert.equal(trashFilesBeforePurge.length, 1);
+
+    const purgeRes = await fetch(`${base}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: restoredRowA.key, sessionId: 'sess-a', sourceId: restoredRowA.sourceId }],
+      }),
+    });
+    assert.equal(purgeRes.status, 200);
+    const trashFilesAfterPurge = await readdir(piTrashDir(dataDir));
+    assert.equal(trashFilesAfterPurge.length, 0);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

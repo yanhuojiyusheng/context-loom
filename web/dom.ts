@@ -187,10 +187,12 @@ interface ConfirmModalElements {
   step: HTMLElement;
   message: HTMLElement;
   options: HTMLElement;
+  extra: HTMLElement | null;
   details: HTMLElement;
   cancel: HTMLButtonElement;
   ok: HTMLButtonElement;
   optionInputs: HTMLInputElement[];
+  extraInput: HTMLInputElement | null;
 }
 
 let confirmEls: ConfirmModalElements | null = null;
@@ -270,6 +272,40 @@ function renderActiveConfirmStep(preserveOptions = false): void {
       confirmEls.options.replaceChildren();
     }
   }
+  if (confirmEls.extra) {
+    const extra = step.extraOption;
+    if (extra) {
+      confirmEls.extra.hidden = false;
+      const existing = confirmEls.extraInput;
+      if (preserveOptions && existing && existing.dataset.optionId === extra.id) {
+        existing.checked = extra.checked;
+        existing.disabled = Boolean(extra.disabled);
+      } else {
+        const label = node('label', undefined, 'modal-extra-option');
+        const main = node('span', undefined, 'modal-option-main');
+        const checkbox = node('input') as HTMLInputElement;
+        checkbox.id = `confirm-modal-extra-${extra.id}`;
+        checkbox.type = 'checkbox';
+        checkbox.checked = extra.checked;
+        checkbox.disabled = Boolean(extra.disabled);
+        checkbox.value = extra.id;
+        checkbox.dataset.optionId = extra.id;
+        checkbox.addEventListener('change', () => {
+          extra.onToggle(checkbox.checked);
+          renderActiveConfirmStep(true);
+        });
+        main.append(checkbox, node('span', extra.label));
+        label.append(main);
+        if (extra.hint) label.append(node('small', extra.hint, 'modal-extra-hint'));
+        confirmEls.extraInput = checkbox;
+        confirmEls.extra.replaceChildren(label);
+      }
+    } else {
+      confirmEls.extra.hidden = true;
+      confirmEls.extra.replaceChildren();
+      confirmEls.extraInput = null;
+    }
+  }
   const details = step.details?.filter(Boolean) ?? [];
   if (details.length) {
     confirmEls.details.hidden = false;
@@ -303,6 +339,11 @@ function closeConfirmDialog(accepted: boolean): void {
   confirmEls.options.hidden = true;
   confirmEls.options.replaceChildren();
   confirmEls.optionInputs = [];
+  if (confirmEls.extra) {
+    confirmEls.extra.hidden = true;
+    confirmEls.extra.replaceChildren();
+  }
+  confirmEls.extraInput = null;
   confirmEls.ok.disabled = false;
   if (typeof document.removeEventListener === 'function') {
     document.removeEventListener('keydown', onConfirmModalKeydown);
@@ -315,12 +356,15 @@ function closeConfirmDialog(accepted: boolean): void {
 
 function confirmFocusables(): HTMLElement[] {
   if (!confirmEls || confirmEls.modal.hidden) return [];
-  const { cancel, ok, options, optionInputs } = confirmEls;
+  const { cancel, ok, options, optionInputs, extra, extraInput } = confirmEls;
   const controls: HTMLElement[] = [];
   if (!options.hidden) {
     for (const input of optionInputs) {
       if (!input.disabled) controls.push(input);
     }
+  }
+  if (extra && !extra.hidden && extraInput && !extraInput.disabled) {
+    controls.push(extraInput);
   }
   if (!cancel.disabled) controls.push(cancel);
   if (!ok.disabled) controls.push(ok);
@@ -362,13 +406,16 @@ export function initConfirmModal(): void {
     step: el('confirm-modal-step'),
     message: el('confirm-modal-message'),
     options: el('confirm-modal-options'),
+    extra: document.getElementById('confirm-modal-extra'),
     details: el('confirm-modal-details'),
     cancel: el('confirm-modal-cancel') as HTMLButtonElement,
     ok: el('confirm-modal-ok') as HTMLButtonElement,
     optionInputs: [],
+    extraInput: null,
   };
   elements.modal.hidden = true;
   elements.options.hidden = true;
+  if (elements.extra) elements.extra.hidden = true;
   elements.cancel.addEventListener('click', () => {
     closeConfirmDialog(false);
   });

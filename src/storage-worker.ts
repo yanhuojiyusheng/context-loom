@@ -146,6 +146,11 @@ port.on(
         case 'delete':
           result = storage.delete(args[0] as string);
           break;
+        case 'resolveHomeDeletePiSources':
+          result = storage.resolveHomeDeletePiSources(
+            ...(args as Parameters<Storage['resolveHomeDeletePiSources']>),
+          );
+          break;
         case 'deleteHomeSessions':
           result = storage.deleteHomeSessions(
             ...(args as Parameters<Storage['deleteHomeSessions']>),

@@ -259,22 +259,6 @@ export function createLoomServer({
     state === 'in_progress' && !active.has(id)
       ? { state: 'interrupted', error: '响应记录尚未写入或已缺失' }
       : { state, error };
-  const homeRoutes = createHomeRoutes({
-    storage,
-    sync,
-    readTimeoutMs,
-    overviewTimeoutMs,
-    readRequestBody,
-    sendJson,
-    warnError,
-    displayState,
-    isShuttingDown: () => shuttingDown,
-    isPiMutation: () => piMutation,
-    setPiMutation: (next) => {
-      piMutation = next;
-    },
-    isSyncStarted: () => syncStarted,
-  });
   const piRoutes = createPiRoutes({
     storage,
     sync,
@@ -293,6 +277,26 @@ export function createLoomServer({
     setCleanupActivity: (activity) => {
       cleanupActivity = activity;
     },
+    isShuttingDown: () => shuttingDown,
+    isPiMutation: () => piMutation,
+    setPiMutation: (next) => {
+      piMutation = next;
+    },
+    isSyncStarted: () => syncStarted,
+  });
+  const homeRoutes = createHomeRoutes({
+    storage,
+    sync,
+    dataDir,
+    roots,
+    readTimeoutMs,
+    overviewTimeoutMs,
+    readRequestBody,
+    sendJson,
+    warnError,
+    displayState,
+    isPiSessionActive: (sessionId) =>
+      sessionRequests.has(sessionId) || piRoutes.hasLivePiClient(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {

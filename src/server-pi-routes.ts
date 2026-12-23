@@ -827,5 +827,9 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     return false;
   };
 
-  return { handle, readCurrentRequest };
+  return {
+    handle,
+    readCurrentRequest,
+    hasLivePiClient: (sessionId: string) => piCurrent.hasLiveClient(sessionId),
+  };
 }

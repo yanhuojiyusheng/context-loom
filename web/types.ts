@@ -299,6 +299,12 @@ export interface HomeSessionRow {
   trashKind?: 'loom' | 'pi';
   deletedAt?: string;
   expiresAt?: string;
+  piFileArchived?: {
+    archiveName: string;
+    sha256: string;
+    originalBytes: number;
+    compressedBytes: number;
+  };
 }
 
 export interface BackendProfile {
@@ -472,6 +478,15 @@ export interface ConfirmDialogOption {
   checked: boolean;
 }
 
+export interface ConfirmDialogExtraOption {
+  id: string;
+  label: string;
+  hint?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onToggle(checked: boolean): void;
+}
+
 export interface ConfirmDialogStep {
   title: string;
   message: string;
@@ -479,6 +494,7 @@ export interface ConfirmDialogStep {
   optionsTitle?: string;
   options?: ConfirmDialogOption[];
   onOptionToggle?: (id: string, checked: boolean) => void;
+  extraOption?: ConfirmDialogExtraOption;
   confirmLabel?: string;
   cancelLabel?: string;
   confirmDisabled?: boolean;

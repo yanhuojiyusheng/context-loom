@@ -2321,6 +2321,38 @@ button.danger:hover:not(:disabled) {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.modal-extra {
+  margin-top: 10px;
+}
+.modal-extra[hidden] {
+  display: none;
+}
+.modal-extra-option {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  font-size: var(--text-sm);
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+.modal-extra-option input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--danger);
+  cursor: pointer;
+}
+.modal-extra-hint {
+  padding-left: 23px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  line-height: 1.45;
+}
 .modal-details {
   margin: 12px 0 0;
   padding: 10px 14px 10px 28px;

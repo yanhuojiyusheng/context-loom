@@ -457,8 +457,8 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
       node(
         'p',
         t(
-          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 历史同步全程只读，编辑仅在代理层生效。',
-          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi history sync is read-only and context edits apply solely at the proxy layer.',
+          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 历史同步默认只读、编辑仅在代理层生效（仅在首页删除会话时显式勾选才将 Pi 文件移入 7 天回收站）。',
+          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi history sync is read-only by default and context edits apply solely at the proxy layer (Pi files are only moved into 7-day Trash when explicitly opted in during session deletion).',
         ),
         'settings-card-desc muted',
       ),
