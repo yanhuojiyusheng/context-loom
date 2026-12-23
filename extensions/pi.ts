@@ -12,8 +12,12 @@ import {
   ensureService,
   findService,
   reportStartupConfigurationError,
+  type ServiceInfo,
+  type StoppedService,
   serviceOptions,
+  stopService,
 } from '../src/service.ts';
+import { createLoomCommand, type PiCommandDefinition, type PiNotifyLevel } from './pi-command.ts';
 import { PiCurrentReporter } from './pi-current.ts';
 import { type BypassReason, installPiProxyTransport } from './pi-transport.ts';
 
@@ -111,6 +115,9 @@ export interface PiExtensionContext {
     registerProvider?(provider: string, config: LegacyProviderConfig): void;
     unregisterProvider?(provider: string): void;
   };
+  ui?: {
+    notify?(message: string, type?: PiNotifyLevel): void;
+  };
   sessionManager: {
     getSessionId(): string;
     getLeafId(): string | null;
@@ -135,6 +142,7 @@ export interface PiExtensionApi {
     namespace?: unknown;
   }[];
   getThinkingLevel?(): string;
+  registerCommand?(name: string, command: PiCommandDefinition): void;
   registerProvider(provider: PiProvider): void;
   on(
     event:
@@ -190,7 +198,16 @@ export function getPiProxyBaseUrl(upstreamBaseUrl: string, base = loomUrl()): st
 export function createPiProxyExtension(
   pi: PiExtensionApi,
   ensure?: () => Promise<unknown>,
-  options: { journal?: PiRequestJournal | false; check?: () => Promise<boolean> } = {},
+  options: {
+    journal?: PiRequestJournal | false;
+    check?: () => Promise<boolean>;
+    command?: {
+      find?: () => Promise<ServiceInfo | null>;
+      stop?: () => Promise<StoppedService | null>;
+      openUrl?: (url: string) => Promise<void>;
+      agentDir?: () => string;
+    };
+  } = {},
 ): void {
   const customEnsure = ensure !== undefined;
   const ensureFn = ensure ?? (() => ensureService());
@@ -827,6 +844,27 @@ export function createPiProxyExtension(
     current.update(ctx);
     routeModels(ctx, (event as { model?: PiExtensionModel }).model ?? ctx.model);
   });
+  pi.registerCommand?.(
+    'loom',
+    createLoomCommand<PiExtensionContext>({
+      baseUrl: config.baseUrl,
+      dataDir: config.dataDir,
+      isReady: () => ready && !stopped,
+      setReady: (value, ctx) => {
+        lastCtx = ctx;
+        setReady(value, ctx);
+      },
+      find: options.command?.find ?? (() => findService(config.baseUrl, 1_500)),
+      ensure: ensureFn,
+      stop: options.command?.stop ?? (() => stopService(config)),
+      onStarted: (ctx) => {
+        current.update(ctx);
+        replay();
+      },
+      openUrl: options.command?.openUrl,
+      agentDir: options.command?.agentDir,
+    }),
+  );
 }
 
 export default function piExtension(pi: PiExtensionApi): void {

@@ -84,21 +84,50 @@ pi -e npm:context-loom
 
 1. **Activate the extension**: Start a new `pi` session (or run `/reload` in an already running Pi session).
 2. **Automatic service startup**: The extension automatically reuses or launches the local background service on `session_start` — no manual daemon setup needed.
-3. **Open the web UI**: Visit **`http://127.0.0.1:18900`** in your browser.
+3. **Open the web UI**: Run **`/loom open`** inside Pi, or visit **`http://127.0.0.1:18900`** in your browser.
    - Your existing `~/.pi/agent/sessions` history is synced read-only automatically.
    - Send any message in Pi to see live captured requests, token breakdown, cache hit-rate charts, and cost analytics.
+   - Use **`/loom`** inside Pi anytime to manage the service: `/loom` (or `/loom status`), `/loom open`, `/loom start`, `/loom stop`, `/loom restart`, `/loom help`.
 
 > **Uninstall**: Run `pi remove npm:context-loom` and restart Pi (or `/reload`). Your recorded history in `~/.context-loom/` is preserved.
 
-### Option 2: Install the Global `loom` CLI (Optional)
+### Option 2: Use the `loom` Terminal CLI (Optional)
 
-`pi install` handles starting the background service automatically. If you also want CLI maintenance commands (`loom status`, `loom logs`, `loom backup`, `loom prune`, `loom stop`), install the package globally:
+For routine use, `/loom` inside Pi covers status, opening the web UI, and restarting. If you also want terminal maintenance commands (`loom status`, `loom logs`, `loom backup`, `loom prune`, `loom storage ...`), choose one of the following:
 
-```sh
-npm install -g context-loom
-# or: pnpm add -g context-loom
-```
+- **Reuse the copy already installed by `pi install` (Recommended — no duplicate install, stays in sync with `pi update`)**:
+  `pi install npm:context-loom` already places the `loom` binary under `~/.pi/agent/npm/node_modules/.bin` (or `$PI_CODING_AGENT_DIR/npm/node_modules/.bin`). Add it to your `PATH` (or symlink just `loom`):
 
+  ```sh
+  # macOS / Linux — add to ~/.zshrc or ~/.bashrc:
+  export PATH="$HOME/.pi/agent/npm/node_modules/.bin:$PATH"
+
+  # Or symlink only `loom` into ~/.local/bin (ensure ~/.local/bin is in PATH):
+  mkdir -p ~/.local/bin
+  ln -sf "$HOME/.pi/agent/npm/node_modules/.bin/loom" "$HOME/.local/bin/loom"
+  ```
+
+  ```powershell
+  # Windows (PowerShell) — add to user Path (reopen terminal to take effect):
+  $bin = "$env:USERPROFILE\.pi\agent\npm\node_modules\.bin"
+  $p = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ($p -notlike "*$bin*") { [Environment]::SetEnvironmentVariable("Path", "$p;$bin", "User") }
+  ```
+
+- **One-off without changing `PATH`**:
+
+  ```sh
+  npx context-loom status
+  ```
+
+- **Standalone global install**:
+
+  ```sh
+  npm install -g context-loom
+  # or: pnpm add -g context-loom
+  ```
+
+  > Note: Installing globally alongside `pi install` keeps two separate copies on disk; update both (`pi update` and `npm install -g context-loom@latest`) to keep versions aligned.
 ### Option 3: Install from Source (Development)
 
 Requires **Node.js 24+** and **pnpm 11** (with pnpm's global bin directory in `PATH`):

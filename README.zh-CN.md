@@ -84,21 +84,50 @@ pi -e npm:context-loom
 
 1. **加载扩展**：新开一个 `pi` 会话（如果 Pi 正在运行，输入 `/reload` 或重启 Pi）。
 2. **自动启动服务**：扩展会在会话启动时自动复用或拉起本地后台服务，无需手动执行启动命令。
-3. **打开网页面板**：在浏览器访问 **`http://127.0.0.1:18900`**。
+3. **打开网页面板**：在 Pi 中直接输入 **`/loom open`**，或在浏览器访问 **`http://127.0.0.1:18900`**。
    - 首页会自动只读同步你现有的 `~/.pi/agent/sessions` 历史会话。
    - 在 Pi 中发送任意一条消息，即可在面板中实时看到捕获的请求、Token 分布、缓存命中率与费用。
+   - 日常可直接在 Pi 中用 **`/loom`** 管理服务：`/loom`（或 `/loom status`）、`/loom open`、`/loom start`、`/loom stop`、`/loom restart`、`/loom help`。
 
 > **卸载**：执行 `pi remove npm:context-loom` 并重启 Pi（或 `/reload`）。卸载扩展**不会删除** `~/.context-loom/` 中的历史记录。
 
-### 方式二：安装全局 `loom` 运维 CLI（可选）
+### 方式二：在终端使用 `loom` 运维 CLI（可选）
 
-使用 `pi install` 时，Pi 扩展已自动管理后台服务的启停。如果你还需要使用 `loom status`、`loom logs`、`loom backup`、`loom prune` 等命令行运维工具，可以额外全局安装 CLI：
+日常看状态、打开面板和重启可以直接用 Pi 内的 `/loom`。如果还需要终端里的运维命令（`loom status`、`loom logs`、`loom backup`、`loom prune`、`loom storage ...`），可任选以下一种方式：
 
-```sh
-npm install -g context-loom
-# 或 pnpm add -g context-loom
-```
+- **直接复用 `pi install` 已装好的 `loom`（推荐：不重复安装，跟随 `pi update` 自动同步版本）**：
+  `pi install npm:context-loom` 已经把 `loom` 可执行文件生成在 `~/.pi/agent/npm/node_modules/.bin`（若自定义了 `PI_CODING_AGENT_DIR` 则在该目录下）。将其加入 `PATH`（或单独建一条软链）即可在终端直接使用：
 
+  ```sh
+  # macOS / Linux — 写入 ~/.zshrc 或 ~/.bashrc 后执行 source 生效：
+  export PATH="$HOME/.pi/agent/npm/node_modules/.bin:$PATH"
+
+  # 或只软链 loom 到 ~/.local/bin（需确保 ~/.local/bin 在 PATH 中）：
+  mkdir -p ~/.local/bin
+  ln -sf "$HOME/.pi/agent/npm/node_modules/.bin/loom" "$HOME/.local/bin/loom"
+  ```
+
+  ```powershell
+  # Windows (PowerShell) — 永久写入当前用户 Path（重开终端生效）：
+  $bin = "$env:USERPROFILE\.pi\agent\npm\node_modules\.bin"
+  $p = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ($p -notlike "*$bin*") { [Environment]::SetEnvironmentVariable("Path", "$p;$bin", "User") }
+  ```
+
+- **不改 `PATH` 临时执行**：
+
+  ```sh
+  npx context-loom status
+  ```
+
+- **单独全局安装 CLI**：
+
+  ```sh
+  npm install -g context-loom
+  # 或 pnpm add -g context-loom
+  ```
+
+  > 提示：同时使用 `pi install` 与 `npm install -g` 会在本机保存两份副本，后续升级请两边同步更新（`pi update` 与 `npm install -g context-loom@latest`）。
 ### 方式三：从源码安装（开发 / 贡献者）
 
 需要 **Node.js 24+** 与 **pnpm 11**（确保 pnpm 全局可执行目录在 `PATH` 中）：
