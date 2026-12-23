@@ -22,20 +22,23 @@ export type HomeSessionQuickFilter =
   | 'duplicates'
   | 'dead_workspace'
   | 'empty_failed'
-  | 'subagent';
+  | 'subagent'
+  | 'anomalous';
 export type HomeSessionDeleteFilter =
   | ''
   | 'duplicates_older'
   | 'dead_workspace'
   | 'empty_failed'
-  | 'subagent';
+  | 'subagent'
+  | 'anomalous';
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
   return (
     value === '' ||
     value === 'duplicates' ||
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
-    value === 'subagent'
+    value === 'subagent' ||
+    value === 'anomalous'
   );
 }
 export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionDeleteFilter {
@@ -44,7 +47,8 @@ export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionD
     value === 'duplicates_older' ||
     value === 'dead_workspace' ||
     value === 'empty_failed' ||
-    value === 'subagent'
+    value === 'subagent' ||
+    value === 'anomalous'
   );
 }
 export const noWorkspaceFilter = '__none__';
@@ -146,6 +150,11 @@ function createRowQuickFilterMatcher(
     }
     if (filter === 'subagent') {
       return { matched: isAutomatedSession(row) };
+    }
+    if (filter === 'anomalous') {
+      const noSource = !row.source;
+      const unavailableSource = Boolean(row.source && row.source.status !== 'available');
+      return { matched: row.conflict === true || noSource || unavailableSource };
     }
     return { matched: false };
   };

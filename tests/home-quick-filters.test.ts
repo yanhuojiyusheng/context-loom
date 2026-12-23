@@ -327,3 +327,85 @@ test('GET /api/home/sessions?filter=subagent matches subagent and goal-audit ses
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/home/sessions?filter=anomalous matches Loom-only, missing Pi file, and conflicting sessions', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-qf-anomalous-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const repoDir = join(root, 'repo');
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  await writeFile(
+    join(repoDir, 'healthy.jsonl'),
+    piSessionJsonl('healthy-1', process.cwd(), 'Healthy Pi session', '2026-04-04T10:00:00.000Z'),
+  );
+  // Two files with the same sessionId create conflicting source rows
+  await writeFile(
+    join(repoDir, 'conflict-a.jsonl'),
+    piSessionJsonl('conflict-1', process.cwd(), 'Conflict A', '2026-04-03T10:00:00.000Z'),
+  );
+  await writeFile(
+    join(repoDir, 'conflict-b.jsonl'),
+    piSessionJsonl('conflict-1', process.cwd(), 'Conflict B', '2026-04-02T10:00:00.000Z'),
+  );
+
+  // Seed one Loom-only session without any Pi source file
+  const seed = new Storage(join(dataDir, 'loom.sqlite'));
+  seed.create({
+    id: 'req-loom-only',
+    sessionId: 'loom-only-1',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    request: {
+      protocol: 'openai',
+      endpoint: '/v1/chat/completions',
+      method: 'POST',
+      url: 'https://example.test/v1/chat/completions',
+      headers: {},
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Proxy only session' }] },
+    },
+    summary: { model: 'gpt-5', firstUser: 'Proxy only session' },
+  });
+  seed.complete('req-loom-only', { status: 'complete', response: { ok: true } });
+  seed.close();
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    // 1 healthy + 3 conflict-split rows + 1 loom-only = 5 rows
+    await syncAndWait(base, 5);
+
+    const res = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=anomalous`,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { total: number; rows: Array<{ sessionId: string }> };
+    assert.equal(body.total, 4);
+    assert.ok(!body.rows.some((r) => r.sessionId === 'healthy-1'));
+    assert.ok(body.rows.some((r) => r.sessionId === 'loom-only-1'));
+    assert.ok(body.rows.filter((r) => r.sessionId === 'conflict-1').length >= 2);
+
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, filter: 'anomalous' }),
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const afterBody = (await afterRes.json()) as {
+      total: number;
+      rows: Array<{ sessionId: string }>;
+    };
+    assert.equal(afterBody.total, 1);
+    assert.equal(afterBody.rows[0]?.sessionId, 'healthy-1');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -10086,3 +10086,61 @@ test('quick filter subagent toggles active state and requests filter=subagent', 
   assert.match(btn.textContent, /子代理\/自动任务 \(1\)/);
   assert.match(app.el('sessions').text(), /子 agent/);
 });
+
+test('quick filter anomalous shows missing Pi file badge and requests filter=anomalous', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const anomalousPath = `${activePath}&filter=anomalous`;
+  const rowMissingPi = {
+    key: 'session:anom-1',
+    sessionId: 'anom-1',
+    sourceId: 'src-anom-1',
+    source: { id: 'src-anom-1', sessionId: 'anom-1', status: 'missing', replies: 2 },
+    conflict: false,
+    requests: 2,
+    interrupted: 0,
+    tokens: 300,
+    tokenCount: 2,
+    cost: { amount: 0.004, covered: 2, count: 2 },
+    model: 'gpt-5',
+    updated: '2026-04-02T10:00:00.000Z',
+    sessionName: null,
+    firstUser: 'Missing Pi source session',
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowMissingPi],
+    }),
+    [anomalousPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowMissingPi],
+    }),
+  });
+
+  const btn = app.el('quick-filter-anomalous');
+  btn.listeners.click?.();
+  await tick();
+  await tick();
+
+  assert.equal(btn.attributes['aria-pressed'], 'true');
+  assert.match(btn.textContent, /异常来源 \(1\)/);
+  assert.match(app.el('sessions').text(), /Pi 文件缺失/);
+});
