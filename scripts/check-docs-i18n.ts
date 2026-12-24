@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Verify bilingual docs pairing/links/switchers/purity/headings; optionally scan runtime strings.
 // Usage: node scripts/check-docs-i18n.ts [--allow-missing-en] [--runtime]
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ZH = 'docs/zh-CN';
@@ -161,8 +161,19 @@ function checkRuntime(c: Ctx): number {
   }
   return scanned;
 }
-const entry = process.argv[1];
-if (entry && import.meta.url === pathToFileURL(resolve(entry)).href) {
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const canonical = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  return canonical(fileURLToPath(import.meta.url)) === canonical(resolve(entry));
+}
+if (isDirectExecution()) {
   const args = process.argv.slice(2);
   const runtime = args.includes('--runtime');
   const c: Ctx = { root: DEFAULT_ROOT, allow: args.includes('--allow-missing-en'), issues: [] };

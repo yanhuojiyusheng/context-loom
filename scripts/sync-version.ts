@@ -4,9 +4,9 @@
  * Hooked into npm/pnpm's `version` lifecycle so `pnpm version patch|minor|major` updates every tracked
  * version in one command and includes the README changes in the release commit.
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const README_VERSION_FILES = ['README.md', 'README.zh-CN.md'] as const;
 export const CHANGELOG_FILE = 'CHANGELOG.md';
@@ -150,7 +150,15 @@ export function syncVersion({
 
 function isDirectExecution(): boolean {
   const entry = process.argv[1];
-  return entry !== undefined && import.meta.url === pathToFileURL(resolve(entry)).href;
+  if (!entry) return false;
+  const canonical = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  return canonical(fileURLToPath(import.meta.url)) === canonical(resolve(entry));
 }
 
 if (isDirectExecution()) {

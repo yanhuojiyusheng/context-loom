@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -31,4 +31,25 @@ test('documentation checks distinguish incomplete translations, broken links and
   assert.equal(check().status, 0);
   writeFileSync(join(root, 'src/example.ts'), '// 注释\nthrow new Error("错误");');
   assert.match(check('--runtime').stderr, /example.ts:2: Chinese string/);
+
+  // Reproduces macOS tmpdir (/var -> /private/var) where argv[1] traverses a symlink.
+  const aliasParent = mkdtempSync(join(tmpdir(), 'loom-docs-link-'));
+  t.after(() => rmSync(aliasParent, { recursive: true, force: true }));
+  const symlinkedRoot = join(aliasParent, 'linked');
+  let linked = false;
+  try {
+    symlinkSync(root, symlinkedRoot, 'dir');
+    linked = true;
+  } catch {
+    // Windows without symlink privilege
+  }
+  if (linked) {
+    const viaLink = spawnSync(
+      process.execPath,
+      [join(symlinkedRoot, 'scripts/check-docs-i18n.ts'), '--runtime'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(viaLink.status, 1);
+    assert.match(viaLink.stderr, /example.ts:2: Chinese string/);
+  }
 });
