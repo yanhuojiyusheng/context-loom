@@ -8,7 +8,7 @@
 
 **面向 [Pi](https://pi.dev) Coding Agent 的本地 HTTP 代理、实时上下文透视与代理侧上下文编辑工具。**
 
-Status: **v0.1.3** — 本地回环代理（OpenAI Chat / Responses、Anthropic Messages、Google Interactions）、实时 Token 与缓存命中分析、Pi 历史只读同步，以及带缓存回本预览的代理侧上下文编辑。
+Status: **v0.1.4** — 本地回环代理（OpenAI Chat / Responses、Anthropic Messages、Google Interactions）、实时 Token 与缓存命中分析、Pi 历史只读同步，以及带缓存回本预览的代理侧上下文编辑。
 
 Context Loom 通过本地回环 HTTP 代理透明转发模型请求：完整保留流式输出，将每次请求的**真实上下文、实际转发内容、原始响应、Token 分布、前缀缓存命中率与费用**持久化到本机 SQLite，并提供网页端**草稿编辑、缓存影响预览与代理侧生效**——绝不修改你的任何 Pi 本地会话文件。
 

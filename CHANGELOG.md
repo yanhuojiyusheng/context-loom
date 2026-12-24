@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-24
+
 ### Added
 
 - Added an English contribution guide and a complete Simplified Chinese mirror of the technical documentation and benchmark reports.

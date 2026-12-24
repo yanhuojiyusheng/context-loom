@@ -1,6 +1,6 @@
 {
   "name": "context-loom",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Local HTTP proxy, real-time context inspector, and proxy-side context editor for Pi coding agent",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
