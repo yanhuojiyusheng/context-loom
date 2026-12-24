@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Fixed cost estimation for dated DeepSeek V4.1 Flash snapshots (such as `opendesign/deepseek-v4.1-flash-1214`), Xiaomi MiMo V2.6 (`xiaomi/mimo-v2.6-flash` / `mimo-v2.6-pro`), and Google Gemini replies that omit `cached_tokens` on zero-cache turns; also prevented gateway-prefixed dynamic Pi price entries (such as `magpie/xiaomi/...` or `magpie/opendesign/...`) from shadowing or colliding with built-in canonical provider pricing rules.
 - Fixed Home page session rows and top overview costs failing to refresh after Pi model-price sync or session mutations: `setPiModelPrices` now unconditionally invalidates `HomeIndex` and awaits read-worker catalog updates, read-only workers load persisted Pi model prices on startup, bulk dirty seeding prioritizes newest sessions first, and `nextTotalsBatch` / `warmHomeCache` no longer leave the freshly computed overview stuck in a 30-second `stale` state.
 
 ## [0.1.3] - 2026-12-23

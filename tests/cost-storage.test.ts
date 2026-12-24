@@ -1199,7 +1199,7 @@ test('captured usage that reports cached_tokens is priced instead of cached as u
   }
 });
 
-test('old unavailable Google costs are recalculated only when cached_tokens is present', () => {
+test('old unavailable Google costs are recalculated including turns that omit cached_tokens', () => {
   const storage = new Storage(':memory:');
   try {
     storage.create({
@@ -1258,20 +1258,29 @@ test('old unavailable Google costs are recalculated only when cached_tokens is p
     ).run('g-missing-cache', oldVersion);
     const rows = storage.list(['s']);
     const pricedRow = rows.find((row) => row.id === 'g-complete');
-    const unpricedRow = rows.find((row) => row.id === 'g-missing-cache');
+    const noCacheRow = rows.find((row) => row.id === 'g-missing-cache');
     const expected = (2049 * 1.5 + 123986 * 0.075 + 135 * 7.5) / 1_000_000;
+    const expectedNoCache = (11089 * 1.5 + 5 * 7.5) / 1_000_000;
     assert.ok(
       Math.abs(
         ((pricedRow?.summary.cost as { amount?: number } | undefined)?.amount ?? 0) - expected,
       ) < 1e-12,
     );
-    assert.equal(unpricedRow?.summary.cost, undefined);
+    assert.ok(
+      Math.abs(
+        ((noCacheRow?.summary.cost as { amount?: number } | undefined)?.amount ?? 0) -
+          expectedNoCache,
+      ) < 1e-12,
+    );
     const totals = storage.listSessionCostTotals();
     assert.equal(
       totals.reduce((sum, item) => sum + item.covered, 0),
-      1,
+      2,
     );
-    assert.ok(Math.abs(totals.reduce((sum, item) => sum + item.amount, 0) - expected) < 1e-12);
+    assert.ok(
+      Math.abs(totals.reduce((sum, item) => sum + item.amount, 0) - (expected + expectedNoCache)) <
+        1e-12,
+    );
     assert.deepEqual(storage.get('g-complete'), before);
   } finally {
     storage.close();

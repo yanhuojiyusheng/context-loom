@@ -83,6 +83,7 @@ test('DeepSeek V4.1 Flash variants use DeepSeek official Flash pricing', () => {
     'deepseek/deepseek-v4.1-flash-1017-cm',
     'workbuddy/deepseek-v4.1-flash',
     'opendesign/deepseek-v4.1-flash',
+    'opendesign/deepseek-v4.1-flash-1214',
     'deepseek-v4.1-flash',
     // 同一模型的 Eco 变体与 Flash 同价；无前缀写法取自误配的模型名。
     'opendesign/deepseek-v4.1-flash-eco',
@@ -187,6 +188,7 @@ test('DeepSeek captured replies price known usage without a separate cache-write
   };
   for (const model of [
     'opendesign/deepseek-v4.1-flash',
+    'opendesign/deepseek-v4.1-flash-1214',
     'deepseek-flash',
     'commandcode/deepseek/deepseek-v4.1-flash',
   ]) {
@@ -395,14 +397,15 @@ test('Google captured replies price known usage without a separate cache-write c
   assert.equal(cost?.model, 'gemini-4-hydrogen');
   const expected = (2049 * 1.5 + 123986 * 0.075 + 135 * 7.5) / 1_000_000;
   assert.ok(Math.abs((cost?.amount ?? 0) - expected) < 1e-12);
-  assert.equal(
-    snapshotCapturedReply(
-      'google/models/gemini-4-hydrogen',
-      { prompt_tokens: 11089, completion_tokens: 5, total_tokens: 11124 },
-      timestamp,
-    ),
-    null,
+  const noCacheHit = snapshotCapturedReply(
+    'google/models/gemini-4-hydrogen',
+    { prompt_tokens: 11089, completion_tokens: 5, total_tokens: 11124 },
+    timestamp,
   );
+  assert.equal(noCacheHit?.provider, 'google');
+  assert.equal(noCacheHit?.model, 'gemini-4-hydrogen');
+  const expectedNoCache = (11089 * 1.5 + 5 * 7.5) / 1_000_000;
+  assert.ok(Math.abs((noCacheHit?.amount ?? 0) - expectedNoCache) < 1e-12);
   assert.equal(
     snapshotCapturedReply(
       'google/models/gemini-4-hydrogen',
@@ -427,6 +430,78 @@ test('Google captured replies price known usage without a separate cache-write c
     ),
     null,
   );
+});
+
+test('Xiaomi MiMo V2.6 captured replies price without cache_write_tokens and resist gateway dynamic collisions', () => {
+  const timestamp = '2026-12-11T08:00:00Z';
+  const overlay = normalizePiModelPrices([
+    {
+      provider: 'magpie',
+      id: 'xiaomi/mimo-v2.6-flash',
+      cost: { input: 0.14, output: 0.28, cacheRead: 0.0028, cacheWrite: 0 },
+    },
+    {
+      provider: 'magpie',
+      id: 'opendesign/deepseek-v4.1-flash-1214',
+      cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+    },
+    {
+      provider: 'magpie',
+      id: 'google/models/gemini-4-hydrogen',
+      cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+    },
+  ]);
+  setDynamicPriceCatalog(overlay);
+  try {
+    assert.equal(officialPrice('xiaomi/mimo-v2.6-flash')?.provider, 'xiaomi');
+    assert.equal(officialPrice('opendesign/deepseek-v4.1-flash-1214')?.provider, 'deepseek');
+    assert.equal(officialPrice('google/models/gemini-4-hydrogen')?.provider, 'google');
+    const googleNoCache = snapshotCapturedReply(
+      'google/models/gemini-4-hydrogen',
+      { prompt_tokens: 76133, completion_tokens: 326, total_tokens: 77289 },
+      timestamp,
+      'magpie',
+    );
+    assert.equal(googleNoCache?.provider, 'google');
+    assert.equal(googleNoCache?.model, 'gemini-4-hydrogen');
+    assert.ok(
+      Math.abs((googleNoCache?.amount ?? 0) - (76133 * 1.5 + 326 * 7.5) / 1_000_000) < 1e-12,
+    );
+
+    const mimoCost = snapshotCapturedReply(
+      'xiaomi/mimo-v2.6-flash',
+      {
+        prompt_tokens: 109736,
+        completion_tokens: 339,
+        prompt_tokens_details: { cached_tokens: 108352 },
+      },
+      timestamp,
+      'magpie',
+    );
+    assert.equal(mimoCost?.provider, 'xiaomi');
+    assert.equal(mimoCost?.model, 'mimo-v2.6-flash');
+    const expectedMimo = (1384 * 0.14 + 108352 * 0.0028 + 339 * 0.28) / 1_000_000;
+    assert.ok(Math.abs((mimoCost?.amount ?? 0) - expectedMimo) < 1e-12);
+
+    // Peak hour in Beijing (10:00 BJT = 02:00Z on weekday 2026-12-23) must still use DeepSeek peak rate, not shadowed by magpie.
+    const dsCost = snapshotCapturedReply(
+      'opendesign/deepseek-v4.1-flash-1214',
+      {
+        prompt_tokens: 665982,
+        completion_tokens: 960,
+        prompt_tokens_details: { cached_tokens: 665088 },
+      },
+      '2026-12-23T02:00:00Z',
+      'magpie',
+    );
+    assert.equal(dsCost?.provider, 'deepseek');
+    assert.equal(dsCost?.model, 'deepseek-flash');
+    assert.equal(dsCost?.period, 'peak');
+    const expectedDs = (894 * 0.3 + 665088 * 0.006 + 960 * 1.2) / 1_000_000;
+    assert.ok(Math.abs((dsCost?.amount ?? 0) - expectedDs) < 1e-12);
+  } finally {
+    setDynamicPriceCatalog(null);
+  }
 });
 
 test('OpenAI latest GPT-6.2, specialized, and Codex models use official Standard pricing', () => {

@@ -39,7 +39,7 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
@@ -157,10 +157,14 @@ export function normalizePiModelPrices(
   return { revision, updatedAt, providers };
 }
 
+const DEEPSEEK_FLASH_PATTERN =
+  /^(?:deepseek\/)?deepseek(?:-v4\.1|-4\.1)-flash(?:-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))?(?:-cm)?(?:-eco)?$/i;
+
 function buildCatalogIndex(dynamic: DynamicPriceCatalog | null) {
   const byModel = new Map<string, CatalogEntry[]>();
   const byQualified = new Map<string, CatalogEntry[]>();
   const builtinOwnerByModel = new Map<string, string>();
+  const builtinQualifiedKeys = new Set<string>();
   const setOrAppend = (map: Map<string, CatalogEntry[]>, key: string, entry: CatalogEntry) => {
     const bucket = map.get(key);
     if (!bucket) {
@@ -179,8 +183,10 @@ function buildCatalogIndex(dynamic: DynamicPriceCatalog | null) {
     for (const [id, rates] of Object.entries(models)) {
       const entry: CatalogEntry = { provider, model: id, version: catalog.revision, rates };
       const modelLower = id.toLowerCase();
+      const qualifiedLower = `${provider}/${id}`.toLowerCase();
       setOrAppend(byModel, modelLower, entry);
-      setOrAppend(byQualified, `${provider}/${id}`.toLowerCase(), entry);
+      setOrAppend(byQualified, qualifiedLower, entry);
+      builtinQualifiedKeys.add(qualifiedLower);
       if (!builtinOwnerByModel.has(modelLower))
         builtinOwnerByModel.set(modelLower, provider.toLowerCase());
     }
@@ -201,9 +207,22 @@ function buildCatalogIndex(dynamic: DynamicPriceCatalog | null) {
         const entry: CatalogEntry = { provider, model: id, version: dynamicVersion, rates };
         const modelLower = id.toLowerCase();
         setOrAppend(byQualified, `${provider}/${id}`.toLowerCase(), entry);
-        // 内置已归属某原厂的模型 ID，不让第三方通道或聚合商覆盖其未限定名，避免歧义。
+        // 内置已归属某原厂的模型 ID 或限定名，不让第三方网关/聚合商覆盖其未限定索引，
+        // 避免如 `magpie` 下的 `xiaomi/mimo-v2.6-flash` 或 `opendesign/deepseek-v4.1-flash-1214` 屏蔽原厂规则。
         const builtinOwner = builtinOwnerByModel.get(modelLower);
-        if (!builtinOwner || builtinOwner === providerLower) {
+        const shadowsBuiltinQualified = builtinQualifiedKeys.has(modelLower);
+        const parsedId = modelLower.includes('/') ? splitQualifiedModel(id) : null;
+        const parsedTailLower = parsedId ? parsedId.model.toLowerCase() : '';
+        const shadowsBuiltinViaGateway =
+          parsedId !== null &&
+          (DEEPSEEK_FLASH_PATTERN.test(parsedTailLower) ||
+            builtinOwnerByModel.has(parsedTailLower) ||
+            builtinQualifiedKeys.has(parsedTailLower));
+        if (
+          (!builtinOwner || builtinOwner === providerLower) &&
+          !shadowsBuiltinQualified &&
+          !shadowsBuiltinViaGateway
+        ) {
           setOrAppend(byModel, modelLower, entry);
         }
       }
@@ -246,9 +265,6 @@ const GOOGLE_MODEL_ALIASES: Record<string, string> = {
   'gemini-3-flash': 'google/gemini-3-flash-preview',
   'gemini-3.1-pro': 'google/gemini-3.1-pro-preview',
 };
-
-const DEEPSEEK_FLASH_PATTERN =
-  /^(?:deepseek\/)?deepseek(?:-v4\.1|-4\.1)-flash(?:-1017)?(?:-cm)?(?:-eco)?$/i;
 
 export interface QualifiedModel {
   /** Provider prefix before `/`, when explicitly encoded in the model string. */
@@ -335,13 +351,17 @@ function lookupCatalog(candidate: string): CatalogEntry | null {
     : name.startsWith('z-ai/')
       ? `zai/${name.slice(5)}`
       : (GOOGLE_MODEL_ALIASES[name] ?? name);
-  // 同一目录名可能同时命中未限定名和 provider/id；按对象去重后仍要求唯一候选。
-  const candidates = [
-    ...new Set([
-      ...(catalogIndex.byModel.get(canonical) ?? []),
-      ...(catalogIndex.byQualified.get(canonical) ?? []),
-    ]),
-  ];
+  // 精确限定名优先命中 byQualified，避免网关型动态条目在 byModel 中造成歧义。
+  const qualified = canonical.includes('/') ? (catalogIndex.byQualified.get(canonical) ?? []) : [];
+  const candidates =
+    qualified.length === 1
+      ? qualified
+      : [
+          ...new Set([
+            ...(catalogIndex.byModel.get(canonical) ?? []),
+            ...(catalogIndex.byQualified.get(canonical) ?? []),
+          ]),
+        ];
   if (candidates.length !== 1) return null;
   const result = candidates[0];
   if (!result) return null;
@@ -682,21 +702,23 @@ export function snapshotCapturedReply(
   const details = asObject(usage.prompt_tokens_details);
   const prompt = usage.prompt_tokens;
   const output = usage.completion_tokens;
+  const provider = officialPrice(model)?.provider;
   // usage 汇总与网页早已支持 cached_tokens；费用解析必须认同一个别名。
+  // Google Gemini 无缓存命中时会省略 cachedContentTokenCount / cached_tokens，缺省按 0 处理。
   const cacheRead =
     details.cached_tokens ??
     usage.prompt_cache_hit_tokens ??
     usage.cached_read_tokens ??
-    usage.cached_tokens;
-  // DeepSeek and Google Gemini bill cache hits, cache misses and output; no separate cache-write counter is needed.
+    usage.cached_tokens ??
+    (provider === 'google' ? 0 : undefined);
+  // DeepSeek, Google Gemini, and Xiaomi MiMo bill cache hits, cache misses, and output without a separate cache-write fee.
   // https://api-docs.deepseek.com/quick_start/pricing
   // https://ai.google.dev/gemini-api/docs/pricing
-  const provider = officialPrice(model)?.provider;
   const cacheWrite =
     details.cache_write_tokens ??
     usage.cache_creation_input_tokens ??
     usage.cache_write_tokens ??
-    (provider === 'deepseek' || provider === 'google' ? 0 : undefined);
+    (provider === 'deepseek' || provider === 'google' || provider === 'xiaomi' ? 0 : undefined);
   const values = [prompt, output, cacheRead, cacheWrite];
   if (
     !values.every((value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
