@@ -73,7 +73,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
-  let overviewRefreshedAt = 0;
+  let overviewDirtyWhileRunning = false;
   const homeController = new AbortController();
 
   const backgroundRead = <T>(work: () => Promise<T>) =>
@@ -128,17 +128,22 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   const warmHomeCache = () => {
     if (isShuttingDown() || homeCachePending || homeCacheTimer) return;
     let hasMore = false;
-    const warmStartedAt = Date.now();
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
+      let anyUpdated = false;
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
       for (let i = 0; i < 8 && !isShuttingDown(); i++) {
         const refreshed = await storage.refreshHomeCache(1);
         signal?.throwIfAborted();
-        if (refreshed.updated && overviewSnapshot && overviewRefreshedAt < warmStartedAt)
-          overviewSnapshot = { ...overviewSnapshot, stale: true };
+        if (refreshed.updated) anyUpdated = true;
         hasMore = refreshed.pending > 0;
         if (!hasMore) break;
+      }
+      if (anyUpdated && overviewSnapshot && !overviewSnapshot.stale && !costTotalsPending) {
+        const current = await storage.homeOverviewSnapshot();
+        signal?.throwIfAborted();
+        if (current.stale && overviewSnapshot)
+          overviewSnapshot = { ...overviewSnapshot, stale: true };
       }
       homeCacheRetryMs = 0;
     })
@@ -180,20 +185,21 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       if (!overviewTimer) scheduleHomeOverview(wait);
       return false;
     }
-    const refreshStartedAt = Date.now();
+    overviewDirtyWhileRunning = false;
     costTotalsPending = overviewRead(async () => {
       const signal = readScope.getStore();
       const totals = await storage.listSessionCostTotals();
       signal?.throwIfAborted();
       const snapshot = await storage.homeOverviewSnapshot();
       signal?.throwIfAborted();
-      overviewSnapshot = snapshot;
-      overviewRefreshedAt = refreshStartedAt;
+      const rerun = overviewDirtyWhileRunning;
+      overviewDirtyWhileRunning = false;
+      overviewSnapshot = rerun ? { ...snapshot, stale: true } : snapshot;
       overviewError = null;
       overviewRetryMs = 1000;
       overviewErrorRetryMs = 30_000;
       overviewHistoryChanged = false;
-      overviewNextAt = Date.now() + 30_000;
+      overviewNextAt = rerun ? 0 : Date.now() + 30_000;
       return totals;
     })
       .catch((error) => {
@@ -225,6 +231,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     if (isShuttingDown()) return;
     if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
     if (!overviewHistoryChanged) overviewNextAt = 0;
+    if (costTotalsPending) overviewDirtyWhileRunning = true;
     warmHomeCache();
     refreshHomeOverview();
   };
