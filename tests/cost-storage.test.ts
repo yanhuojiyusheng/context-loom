@@ -1784,3 +1784,207 @@ test('legacy home cost sorting keeps a parent session ranked after it becomes a 
     storage.close();
   }
 });
+
+test('partial Pi history purge removes leaves and keeps history reads valid', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/p',
+      root: '/',
+      identity: 'p',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 300,
+      entries: Array.from({ length: 300 }, (_, n) => ({
+        id: `e${n}`,
+        parentId: n === 0 ? null : `e${n - 1}`,
+        type: 'message',
+        timestamp,
+        offset: n,
+        raw,
+      })),
+    });
+    storage.create({ id: 'capture', sessionId: 's', createdAt: timestamp, request: {} });
+    let purged = 0;
+    for (;;) {
+      const count = storage.purgeCapturedPiHistory(32);
+      if (!count) break;
+      purged += count;
+      const entries = storage.listPiEntries('p');
+      const ids = new Set(entries.map((entry) => entry.id));
+      for (const entry of entries) {
+        if (entry.parentId !== null) assert.ok(ids.has(entry.parentId));
+      }
+      assert.doesNotThrow(() => storage.listPiSources('p'));
+      assert.ok(storage.listSessionCostTotals().length > 0);
+    }
+    assert.equal(purged, 300);
+    assert.equal(storage.listPiEntries('p').length, 0);
+  } finally {
+    storage.close();
+  }
+});
+
+test('Pi history purge invalidates row and clone cost caches', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    for (const [id, path, parent] of [
+      ['p', '/a', undefined],
+      ['c', '/b', '/a'],
+    ] as const) {
+      storage.putPiSource({
+        id,
+        sessionId: id,
+        path,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        checkpoint: {
+          hash: id,
+          header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+        },
+        entries: [{ id: 'shared', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+      });
+    }
+    const initial = storage.listPiSources(['p', 'c']);
+    const parentCost = (initial.find((row) => row.id === 'p')?.sessionCosts as { amount?: number })
+      ?.amount;
+    const childClone = initial.find((row) => row.id === 'c')?.cloneCosts as
+      | { inherited?: { amount?: number }; current?: { amount?: number } }
+      | undefined;
+    assert.ok((parentCost ?? 0) > 0);
+    assert.ok((childClone?.inherited?.amount ?? 0) > 0);
+
+    assert.equal(storage.purgeCapturedPiHistory(10, 'c'), 1);
+    const afterChild = storage.listPiSources(['c'])[0];
+    assert.equal(
+      (afterChild?.cloneCosts as { inherited?: { amount?: number } } | undefined)?.inherited
+        ?.amount ?? 0,
+      0,
+    );
+    assert.equal((afterChild?.sessionCosts as { amount?: number } | undefined)?.amount ?? 0, 0);
+
+    assert.equal(storage.purgeCapturedPiHistory(10, 'p'), 1);
+    const afterParent = storage.listPiSources(['p'])[0];
+    assert.equal((afterParent?.sessionCosts as { amount?: number } | undefined)?.amount ?? 0, 0);
+    assert.equal(
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0),
+      0,
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('an in-flight totals batch does not publish pre-purge Pi costs', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/p',
+      root: '/',
+      identity: 'p',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'e0', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    storage.create({ id: 'capture', sessionId: 's', createdAt: timestamp, request: {} });
+    assert.ok(storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0) > 0);
+    let step = storage.nextTotalsBatch('race');
+    assert.equal(step.done, false);
+    assert.equal(storage.purgeCapturedPiHistory(10), 1);
+    while (!step.done) step = storage.nextTotalsBatch('race');
+    assert.equal(step.result, null);
+  } finally {
+    storage.close();
+  }
+});
+
+test('Pi history purge invalidates the standalone source cost cache', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model: 'codex/gpt-6.1-terra',
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 's',
+      path: '/p',
+      root: '/',
+      identity: 'p',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'e0', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    assert.ok(storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0) > 0);
+    const { db } = storage as unknown as { db: DatabaseSync };
+    assert.ok(db.prepare("SELECT 1 FROM session_cost_totals WHERE scope = 'source:p'").get());
+    assert.equal(storage.purgeCapturedPiHistory(10, 'p'), 1);
+    assert.equal(
+      db.prepare("SELECT 1 FROM session_cost_totals WHERE scope = 'source:p'").get(),
+      undefined,
+    );
+    assert.equal(
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0),
+      0,
+    );
+  } finally {
+    storage.close();
+  }
+});

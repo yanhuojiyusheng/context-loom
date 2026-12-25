@@ -524,6 +524,63 @@ test('watchdog restart does not mark other in-progress requests as interrupted',
   }
 });
 
+test('closing terminates a worker stuck on an in-flight write instead of hanging', async () => {
+  const store = new AsyncStorage(':memory:');
+  await store.waitUntilReady();
+  const worker = (store as unknown as { worker: Worker }).worker;
+  const target = worker as unknown as {
+    postMessage: (message: unknown) => void;
+    terminate: () => Promise<number>;
+  };
+  const post = target.postMessage.bind(worker);
+  const terminate = target.terminate.bind(worker);
+  let swallowed = false;
+  let terminated = false;
+  target.postMessage = (message) => {
+    if (!swallowed && (message as { method: string }).method === 'create') {
+      swallowed = true;
+      return;
+    }
+    post(message);
+  };
+  target.terminate = () => {
+    terminated = true;
+    return terminate();
+  };
+  const stuck = store.create({ id: 'stuck', createdAt: 'now', request: {} }, 50);
+  const stuckRejection = assert.rejects(
+    stuck,
+    (error: Error) => error.name === 'StorageDeadlineError',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const started = performance.now();
+  const closing = store.close().then(
+    () => 'resolved',
+    () => 'rejected',
+  );
+  const outcome = await Promise.race([
+    closing,
+    new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 3000)),
+  ]);
+  if (outcome === 'timeout') {
+    target.terminate = terminate;
+    void terminate();
+    await closing;
+    assert.fail('close waited forever behind the stuck worker');
+  }
+  const elapsed = performance.now() - started;
+  assert.equal(outcome, 'rejected', 'closing cannot claim success after losing the stuck write');
+  assert.ok(elapsed < 3000, `close settled in ${Math.round(elapsed)} ms`);
+  assert.equal(terminated, true, 'the watchdog terminates the stuck worker during shutdown');
+  await stuckRejection;
+  const state = store as unknown as {
+    pending: Map<number, unknown>;
+    inFlightWatchdog?: unknown;
+  };
+  assert.equal(state.pending.size, 0);
+  assert.equal(state.inFlightWatchdog, undefined);
+});
+
 test('a cold home index worker can inspect an initialized database during a write transaction', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-home-refresh-open-'));
   const path = join(dir, 'loom.sqlite');

@@ -47,12 +47,26 @@ export function isTransientStorageError(error: unknown): boolean {
   return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
 }
 
-/** A queued write expired before it reached the worker; no write was started. */
+/**
+ * A queued write expired before it reached the worker (no write was started), or after dispatch
+ * where its outcome is unknown. Callers must not replay the dispatched case blindly.
+ */
 export class StorageDeadlineError extends Error {
-  constructor() {
-    super('Storage write deadline expired before dispatch');
+  /** True when the write may already have reached storage; its result is unknown. */
+  readonly dispatched: boolean;
+  constructor(dispatched = false) {
+    super(
+      dispatched
+        ? 'Storage write deadline expired while running'
+        : 'Storage write deadline expired before dispatch',
+    );
     this.name = 'StorageDeadlineError';
+    this.dispatched = dispatched;
   }
+}
+
+export function isDispatchedDeadlineError(error: unknown): boolean {
+  return (error as { dispatched?: unknown } | undefined)?.dispatched === true;
 }
 
 /** Missing bodies must be reported instead of displaying a silently shortened history. */

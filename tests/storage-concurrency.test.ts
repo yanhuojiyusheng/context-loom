@@ -294,6 +294,36 @@ test('simultaneous sessions, history sync and lists commit while an external rea
   }
 });
 
+test('a read-only payload read keeps one WAL snapshot while another connection prunes it', async () => {
+  const { dir, path } = await temporary();
+  const writer = new Storage(path);
+  const reader = new Storage(path, { readOnly: true });
+  const key = '0123456789abcdef';
+  const at = 123;
+  const body = '{"messages":[{"role":"user","content":"keep"}]}';
+  try {
+    writer.putPiPayload(key, body, at);
+    const content = (reader as unknown as { content: { read: (id: number) => string } }).content;
+    const original = content.read.bind(content);
+    let deleted = false;
+    content.read = (id) => {
+      if (!deleted) {
+        deleted = true;
+        writer.deletePiPayloads([{ key, at }]);
+      }
+      return original(id);
+    };
+    assert.equal(reader.readPiPayload(key), body);
+    assert.equal(writer.listPiPayloads().length, 0);
+    assert.equal(reader.readPiPayload(key), undefined);
+    assert.equal(writer.checkpoint('truncate', 100).busy, false);
+  } finally {
+    reader.close();
+    writer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 function storedRows(path: string, id: string): number {
   const db = new DatabaseSync(path);
   try {

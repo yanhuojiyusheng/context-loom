@@ -1,5 +1,5 @@
 import type { Completion, CreateRecord, QueuedRecordWrite } from './storage.ts';
-import { isTransientStorageError } from './storage-errors.ts';
+import { isDispatchedDeadlineError, isTransientStorageError } from './storage-errors.ts';
 
 /** A rejected payload carries the limit that actually stopped it and the state at that moment. */
 export type QueueFull = {
@@ -51,6 +51,7 @@ type Job = {
   bytes: number;
   resolve: (result: WriteResult) => void;
   deadline: number;
+  attempts: number;
   materialize: () => QueuedRecordWrite;
   dependency: Promise<WriteResult> | undefined;
 };
@@ -167,6 +168,7 @@ export class WriteQueue {
       bytes,
       resolve,
       deadline,
+      attempts: 0,
       materialize,
       dependency,
     });
@@ -234,19 +236,17 @@ export class WriteQueue {
    * The remaining budget bounds SQLite's own lock wait. A started operation is never abandoned:
    * its result decides, because a write that already committed must not be reported as lost.
    */
-  private async execute(
-    write: QueuedRecordWrite,
-    deadline: number,
-    dependency?: Promise<WriteResult>,
-  ): Promise<WriteResult> {
-    if (dependency && !(await dependency).ok) {
+  private async execute(job: Job): Promise<WriteResult> {
+    if (job.dependency && !(await job.dependency).ok) {
       this.counters.dependencyFailed++;
       return { ok: false, reason: 'dependency' };
     }
-    for (let attempt = 1; ; attempt++) {
+    const write = job.materialize();
+    for (;;) {
       if (this.timedOut) return this.timedOutResult();
-      const remaining = deadline - performance.now();
+      const remaining = job.deadline - performance.now();
       if (remaining <= 0) return this.timedOutResult();
+      job.attempts++;
       try {
         if (write.method === 'create') await this.storage.create(write.input, remaining);
         else await this.storage.complete(write.id, write.input, remaining);
@@ -257,13 +257,17 @@ export class WriteQueue {
           return this.timedOutResult();
         // Only a rolled-back BUSY/LOCKED transaction is worth repeating; anything else would
         // either fail the same way again or hide a real problem behind retry latency.
-        if (!isTransientStorageError(error) || attempt >= this.maxAttempts) {
+        if (!isTransientStorageError(error) || job.attempts >= this.maxAttempts) {
           this.counters.failed++;
           return { ok: false, reason: 'failed', error };
         }
-        const left = deadline - performance.now();
+        const left = job.deadline - performance.now();
         if (left <= 0 || this.timedOut) return this.timedOutResult();
-        const pause = Math.min(this.retryDelayMs * 2 ** (attempt - 1), this.maxRetryDelayMs, left);
+        const pause = Math.min(
+          this.retryDelayMs * 2 ** (job.attempts - 1),
+          this.maxRetryDelayMs,
+          left,
+        );
         this.counters.retrying++;
         try {
           if (pause > 0) await this.sleepRetry(pause);
@@ -311,27 +315,28 @@ export class WriteQueue {
       let bytes = first.bytes;
       if (this.storage.writeRecordBatch) {
         const now = performance.now();
-        const firstHealthy = first.deadline - now >= 250;
-        // Completion dependencies belong to earlier create batches.
-        for (const job of this.jobs) {
-          if (
-            batch.length >= maxBatchItems ||
-            bytes + job.bytes > maxBatchBytes ||
-            job.method !== first.method ||
-            (firstHealthy && job.deadline - now < 250)
-          )
-            break;
-          batch.push(job);
-          bytes += job.bytes;
+        // A near-expired head would give the batch a tiny shared budget and risk dropping
+        // every job in it after dispatch; run it alone instead.
+        if (first.deadline - now >= 250) {
+          // Completion dependencies belong to earlier create batches.
+          for (const job of this.jobs) {
+            if (
+              batch.length >= maxBatchItems ||
+              bytes + job.bytes > maxBatchBytes ||
+              job.method !== first.method ||
+              job.deadline - now < 250
+            )
+              break;
+            batch.push(job);
+            bytes += job.bytes;
+          }
         }
       }
       const remaining = batch.length > 1 ? await this.runBatch(batch) : batch;
       for (const job of remaining) {
         let result: WriteResult;
         try {
-          result = this.timedOut
-            ? this.timedOutResult()
-            : await this.execute(job.materialize(), job.deadline, job.dependency);
+          result = this.timedOut ? this.timedOutResult() : await this.execute(job);
         } catch (error) {
           this.counters.failed++;
           result = { ok: false, reason: 'failed', error };
@@ -358,9 +363,11 @@ export class WriteQueue {
     }
     if (writes.length < 2) return writes;
     const materialized = writes.map((job) => job.materialize());
-    for (let attempt = 0; attempt < 2 && !this.timedOut; attempt++) {
+    for (;;) {
+      if (this.timedOut) break;
       const budget = Math.min(...writes.map((job) => job.deadline)) - performance.now();
       if (budget <= 0 || !this.storage.writeRecordBatch) break;
+      for (const job of writes) job.attempts++;
       try {
         await this.storage.writeRecordBatch(materialized, budget);
         this.counters.succeeded += writes.length;
@@ -368,21 +375,39 @@ export class WriteQueue {
         return [];
       } catch (error) {
         if ((error as Error)?.name === 'StorageDeadlineError') {
-          // A deadline error may mean the batch timed out after dispatch; do not replay the
-          // same batch individually and risk duplicate inserts or partial dependency failures.
-          for (const job of writes) this.finish(job, this.timedOutResult());
-          return [];
-        }
-        if (attempt === 0 && isTransientStorageError(error) && !this.timedOut) {
-          const left = Math.min(...writes.map((job) => job.deadline)) - performance.now();
-          const pause = Math.min(this.retryDelayMs, Math.floor(left / 2));
-          if (pause > 0) {
-            await this.sleepRetry(pause);
-            continue;
+          if (isDispatchedDeadlineError(error)) {
+            // The batch may have timed out after dispatch; do not replay it individually and
+            // risk duplicate inserts or partial dependency failures.
+            for (const job of writes) this.finish(job, this.timedOutResult());
+            return [];
           }
+          // Expired before dispatch: nothing reached storage, so each job keeps its own budget.
+          break;
         }
-        // Retry individually after the transaction rolls back, with each job's own deadline.
-        break;
+        // A rolled-back batch may still fail on just one row; retry individually so the others
+        // commit, while a shared BUSY/LOCKED retry keeps the job's own attempt budget.
+        if (!isTransientStorageError(error)) break;
+        const exhausted = writes.filter((job) => job.attempts >= this.maxAttempts);
+        if (exhausted.length) {
+          for (const job of exhausted) {
+            this.counters.failed++;
+            this.finish(job, { ok: false, reason: 'failed', error });
+          }
+          const remaining = writes.filter((job) => job.attempts < this.maxAttempts);
+          writes.length = 0;
+          writes.push(...remaining);
+          break;
+        }
+        const left = Math.min(...writes.map((job) => job.deadline)) - performance.now();
+        if (left <= 0 || this.timedOut) break;
+        const attempts = Math.max(...writes.map((job) => job.attempts));
+        const pause = Math.min(this.retryDelayMs * 2 ** (attempts - 1), this.maxRetryDelayMs, left);
+        this.counters.retrying++;
+        try {
+          if (pause > 0) await this.sleepRetry(pause);
+        } finally {
+          this.counters.retrying--;
+        }
       }
     }
     return writes;

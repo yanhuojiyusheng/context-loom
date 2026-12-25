@@ -74,8 +74,10 @@ export function putPiPayload(
 
 export function readPiPayload(ctx: StoragePiContext, key: string): string | undefined {
   if (!/^[a-f0-9]{16}$/.test(key)) return undefined;
-  const row = ctx.db.prepare('SELECT body FROM pi_payloads WHERE key=?').get(key);
-  return row ? ctx.content.read(Number(row.body)) : undefined;
+  return ctx.readTransaction(() => {
+    const row = ctx.db.prepare('SELECT body FROM pi_payloads WHERE key=?').get(key);
+    return row ? ctx.content.read(Number(row.body)) : undefined;
+  });
 }
 
 export function listPiPayloads(ctx: StoragePiContext): { key: string; at: number }[] {
@@ -178,6 +180,7 @@ export function purgeCapturedPiHistory(
             (SELECT 1 FROM records r WHERE r.session_id=s.session_id))`
             : 'e.source_id=?'
         }
+        ORDER BY e.offset DESC, e.rowid DESC
         LIMIT ?`)
       .all(...(sourceId === undefined ? [limit] : [sourceId, limit]));
     if (!rows.length) return 0;
@@ -202,8 +205,27 @@ export function purgeCapturedPiHistory(
     ctx.db
       .prepare('DELETE FROM pi_cost_views WHERE source_id IN (SELECT value FROM json_each(?))')
       .run(ids);
+    const sessions = JSON.stringify(
+      ctx.db
+        .prepare(
+          'SELECT DISTINCT session_id FROM pi_sources WHERE id IN (SELECT value FROM json_each(?))',
+        )
+        .all(ids)
+        .map((row) => String(row.session_id)),
+    );
+    ctx.db
+      .prepare(
+        `DELETE FROM session_cost_totals
+          WHERE scope IN ('clones:global', 'clones:group')
+            OR scope LIKE 'clone:source:%'
+            OR scope IN (SELECT 'source:' || value FROM json_each(?))
+            OR scope IN (SELECT 'row:source:' || value FROM json_each(?))
+            OR scope IN (SELECT 'session:' || value FROM json_each(?))`,
+      )
+      .run(ids, ids, sessions);
     for (const source of sources) ctx.costState.cloneIdentities.delete(source);
     ctx.costState.costBatches.clear();
+    ctx.costState.totalsBatches.clear();
     ctx.clearOverviewSnapshot();
     ctx.content.release(rows.flatMap((row) => (row.body == null ? [] : [Number(row.body)])));
     return rows.length;

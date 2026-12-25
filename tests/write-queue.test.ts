@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { StorageDeadlineError } from '../src/storage-errors.ts';
 import { defaultWriteQueueLimits, WriteQueue } from '../src/write-queue.ts';
 
 const record = (id: string) => ({ id, createdAt: '2026-01-01', request: { messages: [] } });
@@ -302,6 +303,162 @@ test('timeout discards waiting jobs and reports active write separately', async 
   release();
   assert.equal((await first.done).ok, true);
   assert.equal(await queue.close(), false);
+});
+
+test('a batch that expired before dispatch still writes later jobs within their own budget', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(input.id);
+        return input.id === 'hold' ? gate : undefined;
+      },
+      complete() {},
+      async writeRecordBatch() {
+        calls.push('batch');
+        throw new StorageDeadlineError();
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const hold = queue.create(record('hold'));
+  await new Promise((resolve) => setImmediate(resolve));
+  const old = queue.create(record('old'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const young = queue.create(record('young'));
+  release();
+  assert.equal((await hold.done).ok, true);
+  assert.deepEqual(await old.done, { ok: true });
+  assert.deepEqual(await young.done, { ok: true });
+  assert.deepEqual(calls, ['hold', 'batch', 'old', 'young']);
+  assert.equal(queue.stats.timedOut, 0);
+  assert.equal(await queue.close(), true);
+});
+
+test('a near-expired head does not batch fresh jobs into a dispatched timeout', async (t) => {
+  let now = 10_000;
+  const clock = t.mock.method(performance, 'now', () => now);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const batches: string[][] = [];
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(input.id);
+        return input.id === 'hold' ? gate : undefined;
+      },
+      complete() {},
+      async writeRecordBatch(writes) {
+        batches.push(
+          writes.map((write) => (write.method === 'create' ? write.input.id : write.id)),
+        );
+        throw new StorageDeadlineError(true);
+      },
+    },
+    { deadlineMs: 1500 },
+  );
+  try {
+    const hold = queue.create(record('hold'));
+    await new Promise((resolve) => setImmediate(resolve));
+    const old = queue.create(record('old'));
+    now += 1400;
+    const fresh = queue.create(record('fresh'));
+    release();
+    assert.equal((await hold.done).ok, true);
+    assert.equal((await old.done).ok, true);
+    assert.deepEqual(await fresh.done, { ok: true });
+    assert.deepEqual(batches, [], 'a fresh job must not join the near-expired head batch');
+    assert.deepEqual(calls, ['hold', 'old', 'fresh']);
+  } finally {
+    release();
+    clock.mock.restore();
+    await queue.close();
+  }
+});
+
+test('a batch that timed out after dispatch is not replayed individually', async () => {
+  const calls: string[] = [];
+  const queue = new WriteQueue(
+    {
+      create(input) {
+        calls.push(input.id);
+      },
+      complete() {},
+      async writeRecordBatch() {
+        throw new StorageDeadlineError(true);
+      },
+    },
+    { deadlineMs: 500 },
+  );
+  const first = queue.create(record('a'));
+  const second = queue.create(record('b'));
+  assert.deepEqual(await first.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(await second.done, { ok: false, reason: 'timeout' });
+  assert.deepEqual(calls, [], 'a dispatched batch must not be replayed after an unknown result');
+  assert.equal(queue.stats.timedOut, 2);
+  assert.equal(await queue.close(), true);
+});
+
+test('batch retries obey maxAttempts and never restart individual attempt budgets', async () => {
+  let batches = 0;
+  let creates = 0;
+  const queue = new WriteQueue(
+    {
+      create() {
+        creates++;
+        throw locked();
+      },
+      complete() {},
+      async writeRecordBatch() {
+        batches++;
+        throw locked();
+      },
+    },
+    { maxAttempts: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+  );
+  const first = queue.create(record('a'));
+  const second = queue.create(record('b'));
+  const [firstResult, secondResult] = await Promise.all([first.done, second.done]);
+  assert.equal(firstResult.ok, false);
+  assert.equal(secondResult.ok, false);
+  assert.equal(batches, 2);
+  assert.equal(creates, 0, 'the shared attempt budget was not reset for individual retries');
+  assert.equal(queue.stats.failed, 2);
+  assert.equal(await queue.close(), true);
+});
+
+test('batch retry waits respect maxRetryDelayMs and count as retrying', async () => {
+  let batches = 0;
+  const queue = new WriteQueue(
+    {
+      create() {},
+      complete() {},
+      async writeRecordBatch() {
+        batches++;
+        if (batches < 3) throw locked();
+      },
+    },
+    { maxAttempts: 4, retryDelayMs: 1000, maxRetryDelayMs: 60, deadlineMs: 2000 },
+  );
+  const started = performance.now();
+  const first = queue.create(record('a'));
+  const second = queue.create(record('b'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(queue.stats.retrying, 1, 'a batch backoff wait is reported as retrying');
+  assert.equal((await first.done).ok, true);
+  assert.equal((await second.done).ok, true);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 500, `batch backoff ignored maxRetryDelayMs (${Math.round(elapsed)} ms)`);
+  assert.equal(batches, 3);
+  assert.equal(queue.stats.retrying, 0);
+  assert.equal(await queue.close(), true);
 });
 
 test('queued data and record identifier are isolated from caller mutations', async () => {

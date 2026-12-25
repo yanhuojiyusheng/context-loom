@@ -283,8 +283,10 @@ export class AsyncStorage {
         const delay = Math.min(0x7fffffff, Math.max(0, remaining ?? 0) + workerWatchdogGraceMs);
         this.inFlightWatchdog = setTimeout(() => {
           this.inFlightWatchdog = undefined;
-          if (this.closing || this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
-          const error = new StorageDeadlineError();
+          if (this.worker !== dispatchedWorker || this.inFlight !== job.id) return;
+          // During shutdown the writer cannot restart, but a stuck worker must still be
+          // terminated and pending callers rejected so close() cannot hang behind it.
+          const error = new StorageDeadlineError(true);
           error.message = this.canRestartWriter()
             ? 'Storage write deadline expired while running; worker restarted'
             : 'Storage write deadline expired while running';
