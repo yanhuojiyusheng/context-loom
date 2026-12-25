@@ -1466,8 +1466,10 @@ export function homeSessionPage(
     sort === 'model'
       ? `, COALESCE(${latestModel('responseModel')}, ${latestModel('model')}) AS model`
       : '';
+  const hiddenRecordIds = JSON.stringify(capturedTrashRecordIds(ctx.db));
   const cte = `WITH loom_trashed AS (
-      SELECT DISTINCT session_id FROM session_trash WHERE kind = 'loom'
+      SELECT DISTINCT session_id FROM session_trash
+      WHERE kind = 'loom' AND key = 'session:' || session_id
     ), source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
@@ -1482,6 +1484,7 @@ export function homeSessionPage(
       SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
       FROM records WHERE session_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM loom_trashed lt WHERE lt.session_id = records.session_id)
+        AND records.id NOT IN (SELECT value FROM json_each(?))
       GROUP BY session_id
     ), normal_ids AS (
       SELECT session_id FROM captured UNION SELECT session_id FROM source_rows WHERE n=1
@@ -1566,7 +1569,7 @@ export function homeSessionPage(
   let sorted: PageRow[];
   let total: number;
   if (sort === 'cost') {
-    const rows = pageQuery('').all() as unknown as PageRow[];
+    const rows = pageQuery('').all(hiddenRecordIds) as unknown as PageRow[];
     const fallback = new Map<string, number | null>();
     for (const row of rows) {
       if (row.sortKey !== null || (row.costScope !== null && Number(row.cloneParticipant) !== 1))
@@ -1614,11 +1617,18 @@ export function homeSessionPage(
     total = rows.length;
     sorted = rows.slice(page * limit, page * limit + limit);
   } else {
-    sorted = pageQuery('LIMIT ? OFFSET ?').all(limit, page * limit) as unknown as PageRow[];
+    sorted = pageQuery('LIMIT ? OFFSET ?').all(
+      hiddenRecordIds,
+      limit,
+      page * limit,
+    ) as unknown as PageRow[];
     const first = sorted[0];
     total = first
       ? Number(first.total)
-      : Number(ctx.db.prepare(`${cte} SELECT COUNT(*) AS total FROM rows`).get()?.total ?? 0);
+      : Number(
+          ctx.db.prepare(`${cte} SELECT COUNT(*) AS total FROM rows`).get(hiddenRecordIds)?.total ??
+            0,
+        );
   }
   // 只有分页出现的少量行需要合并来源的最近回复时间。
   const sourceIds = sorted.flatMap((row) =>

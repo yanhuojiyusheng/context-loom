@@ -793,6 +793,74 @@ test('restoring captured trash disambiguates colliding pi keys and allows re-del
   });
 });
 
+test('non-summary home pages order and count post-snapshot captures instead of whole trashed sessions', () => {
+  fixture((store) => {
+    const record = (id: string, sessionId: string, createdAt: string, promptTokens: number) => {
+      store.create({
+        id,
+        sessionId,
+        createdAt,
+        request: { messages: [{ role: 'user', content: `Title ${sessionId}` }] },
+        summary: { firstUser: `Title ${sessionId}`, model: 'route' },
+      });
+      const usage = {
+        prompt_tokens: promptTokens,
+        completion_tokens: 0,
+        prompt_tokens_details: { cached_tokens: 0 },
+      };
+      store.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: {
+          model: 'deepseek-flash',
+          usage,
+          messages: [{ role: 'assistant', content: 'response' }],
+        },
+        summary: { responseModel: 'deepseek-flash', usage, complete: true },
+      });
+    };
+    record('s-old', 's', '2026-11-15T00:00:00.000Z', 10_000);
+    for (const id of ['one', 'two'])
+      store.putPiSource({
+        id,
+        sessionId: 's',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 's', key: 'session:s' }]);
+    store.deleteHomeSessions([{ sessionId: 's', sourceId: 'one', key: 'source:one' }]);
+    drain(store);
+    record('s-new-1', 's', '2026-11-17T00:00:00.000Z', 100);
+    record('s-new-2', 's', '2026-11-18T00:00:00.000Z', 104);
+    record('other-1', 'other', '2026-11-16T00:00:00.000Z', 500);
+    drain(store);
+    const expected: Record<string, string[]> = {
+      updated: ['s', 'other'],
+      requests: ['s', 'other'],
+      tokens: ['other', 's'],
+    };
+    for (const sort of ['updated', 'requests', 'tokens'] as const) {
+      assert.deepEqual(
+        store.homeSummaryPage(0, 20, sort, 'desc').rows.map((row) => row.sessionId),
+        expected[sort],
+        `summary ${sort}`,
+      );
+      const page = store.homeSessionPage(0, 20, sort, 'desc');
+      assert.deepEqual(
+        page.rows.map((row) => row.sessionId),
+        expected[sort],
+        `plain ${sort}`,
+      );
+      assert.equal(page.total, 2);
+    }
+    const plainUpdated = store.homeSessionPage(0, 20, 'updated', 'desc');
+    assert.equal(plainUpdated.rows[0]?.updated, '2026-11-18T00:00:00.000Z');
+  });
+});
+
 test('session summary pages are bounded and preserve old full-list reads', () => {
   fixture((store) => {
     for (let n = 0; n < 8; n++) add(store, 'a', n);
