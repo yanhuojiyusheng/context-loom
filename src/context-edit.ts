@@ -657,6 +657,7 @@ export function previewContextEdit(
         ageFromLatestTurn >= rule.keepRecentTurns
       ) {
         reasoningStrippedByMsg.add(i);
+        let removedBlocks = false;
         if (Array.isArray(workingContents[i])) {
           const blocks = workingContents[i] as unknown[];
           const remaining = blocks.filter((block) => {
@@ -666,9 +667,21 @@ export function previewContextEdit(
           if (remaining.length !== blocks.length) {
             workingContents[i] = remaining;
             blockChanged.add(i);
+            removedBlocks = true;
           }
         }
-        if (itemActions[i]?.status === 'unchanged') {
+        const emptyAfterStrip =
+          isEmptyMessageContent(workingContents[i]) && extractToolCallIds(msg).length === 0;
+        if (emptyAfterStrip) {
+          if (removedBlocks) blockChanged.add(i);
+          if (itemActions[i]?.status !== 'deleted') {
+            itemActions[i] = {
+              status: 'deleted',
+              source: 'preset',
+              effectiveText: '',
+            };
+          }
+        } else if (itemActions[i]?.status === 'unchanged') {
           itemActions[i] = {
             status: 'reasoning-stripped',
             source: 'preset',
@@ -914,7 +927,37 @@ export function previewContextEdit(
       } else if (op.op === 'strip_reasoning') {
         if (hasReasoningBlock(msg)) {
           reasoningStrippedByMsg.add(i);
-          if (itemActions[i]?.status === 'unchanged') {
+          let removedBlocks = false;
+          if (Array.isArray(workingContents[i])) {
+            const blocks = workingContents[i] as unknown[];
+            const remaining = blocks.filter((block) => {
+              const type = object(block).type;
+              return type !== 'thinking' && type !== 'redacted_thinking';
+            });
+            if (remaining.length !== blocks.length) {
+              workingContents[i] = remaining;
+              blockChanged.add(i);
+              removedBlocks = true;
+            }
+          }
+          const emptyAfterStrip = isEmptyMessageContent(workingContents[i]) && calls.length === 0;
+          if (emptyAfterStrip) {
+            if (removedBlocks) blockChanged.add(i);
+            if (itemActions[i]?.status !== 'deleted') {
+              itemActions[i] = {
+                status: 'deleted',
+                opId: op.id,
+                source: 'manual',
+                effectiveText: '',
+              };
+              if (anchor.kind === 'tool_result') recordPairedDelete(anchor.callId, op.id);
+              for (const callId of toolResultBlockIds(msg.content))
+                recordPairedDelete(callId, op.id);
+              for (const callId of toolResultBlockIds(workingContents[i]))
+                recordPairedDelete(callId, op.id);
+              for (const call of calls) recordPairedDelete(call.id, op.id);
+            }
+          } else if (itemActions[i]?.status === 'unchanged') {
             itemActions[i] = { status: 'reasoning-stripped', opId: op.id, source: 'manual' };
           }
         }
@@ -1661,6 +1704,10 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+            deletedIndices.add(i);
+            if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
+          }
           markChange(i);
         }
       }
@@ -1686,6 +1733,7 @@ function rewriteOpenAiChat(
                 tokens,
               });
         msg.content = replaceTextInContent(msg.content, placeholderText, 'text');
+        deletedIndices.delete(i);
         addPlaceholder(i, 1);
         markChange(i);
       } else if (op.op === 'replace_text') {
@@ -1709,6 +1757,7 @@ function rewriteOpenAiChat(
             markChange(i);
           }
         } else {
+          deletedIndices.delete(i);
           addModified(i, 1);
           markChange(i);
         }
@@ -1719,6 +1768,10 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+            deletedIndices.add(i);
+            if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
+          }
           markChange(i);
         }
       }
@@ -1967,6 +2020,24 @@ function rewriteAnthropic(
     };
   });
 
+  const originalToolResultIds = messages.map((msg) => {
+    if (!Array.isArray(msg.content)) return [] as string[];
+    const ids: string[] = [];
+    for (const block of msg.content) {
+      const entry = object(block);
+      if (
+        entry.type === 'tool_result' &&
+        typeof entry.tool_use_id === 'string' &&
+        entry.tool_use_id
+      ) {
+        ids.push(entry.tool_use_id);
+      }
+    }
+    return ids;
+  });
+  const originalHasToolCalls = messages.map((msg) => extractToolCallIds(msg).length > 0);
+  const originalToolResultOnly = messages.map((msg) => isToolResultOnlyMessage(msg));
+
   const toolNameByCallId = new Map<string, string>();
   for (const msg of messages) {
     for (const call of extractToolCallIds(msg)) {
@@ -1994,30 +2065,15 @@ function rewriteAnthropic(
     if (!piCurrentIndexing) return wireIndex + indexOffset;
     let index = indexOffset;
     for (let j = 0; j < wireIndex; j++) {
-      const content = messages[j]?.content;
-      if (Array.isArray(content)) {
-        const results = content.filter((b) => object(b).type === 'tool_result').length;
-        index += Math.max(1, results);
-      } else {
-        index += 1;
-      }
+      index += Math.max(1, originalToolResultIds[j]?.length ?? 0);
     }
     return index;
   };
   const canonicalBlockIndex = (wireIndex: number, callId: string): number => {
     const base = canonicalStartIndex(wireIndex);
     if (!piCurrentIndexing) return base;
-    const content = messages[wireIndex]?.content;
-    if (!Array.isArray(content)) return base;
-    let offset = 0;
-    for (const block of content) {
-      const entry = object(block);
-      if (entry.type === 'tool_result') {
-        if (String(entry.tool_use_id) === callId) return base + offset;
-        offset++;
-      }
-    }
-    return base;
+    const offset = (originalToolResultIds[wireIndex] ?? []).indexOf(callId);
+    return offset >= 0 ? base + offset : base;
   };
 
   const deletedMessages = new Set<number>();
@@ -2168,12 +2224,14 @@ function rewriteAnthropic(
           !manualList.some((op) => op.op === 'delete' || op.op === 'strip_reasoning')
         ) {
           if (Array.isArray(msg.content)) {
-            msg.content = msg.content.filter((b) => {
+            const remaining = msg.content.filter((b) => {
               const type = object(b).type;
               return type !== 'thinking' && type !== 'redacted_thinking';
             });
+            msg.content = remaining;
             addStripped(i, 1);
             markChange(canonicalStartIndex(i));
+            if (remaining.length === 0) deletedMessages.add(i);
           }
         }
       }
@@ -2208,6 +2266,7 @@ function rewriteAnthropic(
           for (const call of extractToolCallIds(msg)) dropCallIds.add(call.id);
           markChange(canonicalStartIndex(i));
         } else {
+          deletedMessages.delete(i);
           addModified(i, 1);
           markChange(canonicalStartIndex(i));
         }
@@ -2232,15 +2291,18 @@ function rewriteAnthropic(
           msg.content = replaceTextInContent(msg.content, text, 'text');
           addPlaceholder(i, 1);
         }
+        deletedMessages.delete(i);
         markChange(canonicalStartIndex(i));
       } else if (op.op === 'strip_reasoning') {
         if (Array.isArray(msg.content) && hasReasoningBlock(msg)) {
-          msg.content = msg.content.filter((b) => {
+          const remaining = msg.content.filter((b) => {
             const type = object(b).type;
             return type !== 'thinking' && type !== 'redacted_thinking';
           });
+          msg.content = remaining;
           addStripped(i, 1);
           markChange(canonicalStartIndex(i));
+          if (remaining.length === 0) deletedMessages.add(i);
         }
       }
     }
@@ -2320,35 +2382,22 @@ function rewriteAnthropic(
   // Anthropic's tool_use -> tool_result adjacency is preserved.
   const resolvedInserts = new Map<number, Extract<ContextEditOp, { op: 'insert_after' }>[]>();
   for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i] as Record<string, unknown>;
     const anchor = msgAnchors[i] as ContextAnchor;
     const afterLists: Extract<ContextEditOp, { op: 'insert_after' }>[] = [];
     if (anchor.kind !== 'system') {
       const afterList = inserts.get(anchorKey(anchor));
       if (afterList) afterLists.push(...afterList);
     }
-    if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        const entry = object(block);
-        if (
-          entry.type !== 'tool_result' ||
-          typeof entry.tool_use_id !== 'string' ||
-          !entry.tool_use_id
-        )
-          continue;
-        const blockKey = `tool_result:${entry.tool_use_id}`;
-        if (blockKey === anchorKey(anchor)) continue;
-        const afterList = inserts.get(blockKey);
-        if (afterList) afterLists.push(...afterList);
-      }
+    for (const callId of originalToolResultIds[i] ?? []) {
+      const blockKey = `tool_result:${callId}`;
+      if (blockKey === anchorKey(anchor)) continue;
+      const afterList = inserts.get(blockKey);
+      if (afterList) afterLists.push(...afterList);
     }
     if (afterLists.length === 0) continue;
     let target = i;
-    if (extractToolCallIds(msg).length > 0 || isToolResultOnlyMessage(msg)) {
-      while (
-        target + 1 < messages.length &&
-        isToolResultOnlyMessage(messages[target + 1] as Record<string, unknown>)
-      ) {
+    if (originalHasToolCalls[i] || originalToolResultOnly[i]) {
+      while (target + 1 < messages.length && originalToolResultOnly[target + 1]) {
         target++;
       }
     }
@@ -2357,9 +2406,7 @@ function rewriteAnthropic(
     else resolvedInserts.set(target, [...afterLists]);
   }
   const mergedToolResultExtra = (index: number): number => {
-    const targetMsg = messages[index] as Record<string, unknown> | undefined;
-    if (!targetMsg || !Array.isArray(targetMsg.content)) return 0;
-    const blocks = targetMsg.content.filter((b) => object(b).type === 'tool_result').length;
+    const blocks = originalToolResultIds[index]?.length ?? 0;
     return Math.max(0, blocks - 1);
   };
 
@@ -2833,6 +2880,20 @@ function rewriteOpenAiResponsesGrouped(
   };
 
   const pairedCallIds = new Set<string>();
+  const markGroupStripped = (g: ResponsesRewriteGroup) => {
+    if (!g.hasReasoning) return;
+    g.stripped = true;
+    const hasRemainingCalls = g.calls.some(
+      (call) =>
+        !g.deletedItems.has(call.index) &&
+        !g.deletedCalls.has(call.cid) &&
+        !pairedCallIds.has(call.cid),
+    );
+    if (!assistantHasContent(g) && !hasRemainingCalls) {
+      g.deleted = true;
+      for (const call of g.calls) pairedCallIds.add(call.cid);
+    }
+  };
   const groupManualOps = (g: ResponsesRewriteGroup) =>
     plan.ops.filter(
       (op): op is Exclude<ContextEditOp, { op: 'insert_after' }> =>
@@ -2872,7 +2933,7 @@ function rewriteOpenAiResponsesGrouped(
           age >= rule.keepRecentTurns &&
           !manualList.some((op) => op.op === 'delete' || op.op === 'strip_reasoning')
         ) {
-          g.stripped = true;
+          markGroupStripped(g);
           markChange(gi + indexOffset);
         }
       }
@@ -2881,7 +2942,11 @@ function rewriteOpenAiResponsesGrouped(
     for (const op of manualList) {
       matchedOpIds.add(op.id);
       if (op.op === 'keep') continue;
-      if (g.deleted) continue;
+      if (
+        g.deleted &&
+        !(g.kind === 'assistant' && (op.op === 'replace_text' || op.op === 'placeholder'))
+      )
+        continue;
       if (g.kind === 'assistant') {
         if (op.op === 'delete') {
           g.deleted = true;
@@ -2896,6 +2961,7 @@ function rewriteOpenAiResponsesGrouped(
                   tokens: approxTokens(visibleText),
                 });
           applyAssistantText(g, text);
+          g.deleted = false;
           g.placeholderContrib += 1;
           markChange(gi + indexOffset);
         } else if (op.op === 'replace_text') {
@@ -2910,12 +2976,13 @@ function rewriteOpenAiResponsesGrouped(
             g.deleted = true;
             for (const call of g.calls) pairedCallIds.add(call.cid);
           } else {
+            g.deleted = false;
             g.modifiedContrib += 1;
           }
           markChange(gi + indexOffset);
         } else if (op.op === 'strip_reasoning') {
           if (g.hasReasoning) {
-            g.stripped = true;
+            markGroupStripped(g);
             markChange(gi + indexOffset);
           }
         }

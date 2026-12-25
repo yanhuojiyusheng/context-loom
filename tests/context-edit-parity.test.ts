@@ -825,3 +825,340 @@ test('Legacy ambiguous Anthropic latest-request clear-text keeps thinking-only m
     false,
   );
 });
+
+test('Anthropic strip_reasoning + clear_text compound ops delete the empty assistant on both baselines in both orders', () => {
+  const { canonical, anthropic } = thinkingAssistantFixture();
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const canonicalMessages =
+      baselineSource === 'latest-request' ? anthropicMessages(anthropic) : canonical;
+    const baseline = previewContextEdit(
+      canonicalMessages,
+      { presetIds: [], ops: [] },
+      { baselineSource },
+    );
+    const anchor = baseline.items.find(
+      (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+    )?.anchor;
+    assert(anchor);
+    for (const ops of [
+      [
+        { id: 'strip', op: 'strip_reasoning' as const, anchor },
+        { id: 'clear', op: 'replace_text' as const, anchor, text: '' },
+      ],
+      [
+        { id: 'clear', op: 'replace_text' as const, anchor, text: '' },
+        { id: 'strip', op: 'strip_reasoning' as const, anchor },
+      ],
+    ]) {
+      const plan: ContextEditPlan = { presetIds: [], ops };
+      const preview = previewContextEdit(canonicalMessages, plan, { baselineSource });
+      const rewritten = rewriteRequestPayload(anthropic, plan, {
+        appliedRevision: 1,
+        baselineSource,
+      });
+      assertParity(preview, rewritten);
+      assert.equal(preview.deletedCount, 1);
+      assert.equal(preview.modifiedCount, 0);
+      assert.equal(preview.strippedReasoningCount, 0);
+      assert.equal(preview.unmatchedOps, 0);
+      const messages = rewritten.payload.messages as Array<Record<string, unknown>>;
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0]?.role, 'user');
+    }
+  }
+});
+
+test('strip_reasoning on a reasoning-only assistant deletes the empty turn consistently on both baselines', () => {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }],
+    },
+  ]);
+  const anthropic = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'plan', signature: 'sig' }],
+      },
+    ],
+  };
+  const chat = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: '', reasoning_content: 'plan' },
+    ],
+  };
+  const responses = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+    ],
+  };
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    for (const [payload, expectedDeleted] of [
+      [anthropic, 1],
+      [chat, 1],
+      [responses, baselineSource === 'pi-current' ? 1 : 0],
+    ] as const) {
+      const canonicalMessages =
+        baselineSource === 'latest-request'
+          ? (requestContext(payload).messages as Record<string, unknown>[])
+          : canonicalOf(snapshot);
+      const baseline = previewContextEdit(
+        canonicalMessages,
+        { presetIds: [], ops: [] },
+        { baselineSource },
+      );
+      const anchor = baseline.items.find(
+        (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+      )?.anchor;
+      assert(anchor);
+      const plan: ContextEditPlan = {
+        presetIds: [],
+        ops: [{ id: 'strip', op: 'strip_reasoning', anchor }],
+      };
+      const preview = previewContextEdit(canonicalMessages, plan, { baselineSource });
+      const rewritten = rewriteRequestPayload(payload, plan, {
+        appliedRevision: 1,
+        baselineSource,
+      });
+      assertParity(preview, rewritten);
+      assert.equal(preview.deletedCount, expectedDeleted);
+      assert.equal(preview.strippedReasoningCount, 1 - expectedDeleted);
+      assert.equal(preview.unmatchedOps, 0);
+    }
+  }
+});
+
+test('Anthropic delete tool_result block + insert_after same anchor inserts after surviving results on both baselines', () => {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+        { type: 'toolCall', id: 'call_1', name: 'read', arguments: {} },
+        { type: 'toolCall', id: 'call_2', name: 'bash', arguments: {} },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'out 1' }],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_2',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'out 2' }],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'final' }] },
+  ]);
+  const anthropic = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig' },
+          { type: 'tool_use', id: 'call_1', name: 'read', input: {} },
+          { type: 'tool_use', id: 'call_2', name: 'bash', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'call_1', content: 'out 1' },
+          { type: 'tool_result', tool_use_id: 'call_2', content: 'out 2' },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'final' }] },
+    ],
+  };
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const canonicalMessages =
+      baselineSource === 'latest-request' ? anthropicMessages(anthropic) : canonicalOf(snapshot);
+    const plan: ContextEditPlan = {
+      presetIds: [],
+      ops: [
+        { id: 'del', op: 'delete', anchor: { kind: 'tool_result', callId: 'call_1' } },
+        {
+          id: 'ins',
+          op: 'insert_after',
+          anchor: { kind: 'tool_result', callId: 'call_1' },
+          role: 'user',
+          text: 'INSERTED',
+        },
+      ],
+    };
+    const preview = previewContextEdit(canonicalMessages, plan, { baselineSource });
+    const rewritten = rewriteRequestPayload(anthropic, plan, {
+      appliedRevision: 1,
+      baselineSource,
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.unmatchedOps, 0);
+    assert.equal(rewritten.summary.insertedCount, 1);
+    assert.equal(rewritten.summary.unmatchedOps, 0);
+    const messages = rewritten.payload.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    assert.equal(messages.length, 4);
+    assert.deepEqual(
+      messages[1]?.content.map((block) => block.id ?? block.type),
+      ['thinking', 'call_2'],
+    );
+    assert.deepEqual(messages[2]?.content, [
+      { type: 'tool_result', tool_use_id: 'call_2', content: 'out 2' },
+      { type: 'text', text: 'INSERTED' },
+    ]);
+    assert.equal(JSON.stringify(rewritten.payload).includes('call_1'), false);
+  }
+});
+
+test('strip_reasoning followed by content-adding ops keeps reasoning-only assistant across protocols and baselines', () => {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }],
+    },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+  ]);
+  const anthropic = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'plan', signature: 'sig' }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ],
+  };
+  const chat = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: '', reasoning_content: 'plan' },
+      { role: 'user', content: 'next' },
+    ],
+  };
+  const responses = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+    ],
+  };
+  const payloads = [anthropic, chat, responses] as const;
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    for (const payload of payloads) {
+      const canonicalMessages =
+        baselineSource === 'latest-request'
+          ? (requestContext(payload).messages as Record<string, unknown>[])
+          : canonicalOf(snapshot);
+      const baseline = previewContextEdit(
+        canonicalMessages,
+        { presetIds: [], ops: [] },
+        { baselineSource },
+      );
+      const anchor = baseline.items.find(
+        (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+      )?.anchor;
+      assert(anchor);
+      const strip = { id: 'strip', op: 'strip_reasoning' as const, anchor };
+      const plans: Array<{
+        name: string;
+        plan: ContextEditPlan;
+        expect: 'modified' | 'placeholder';
+      }> = [
+        {
+          name: 'strip+replace',
+          plan: {
+            presetIds: [],
+            ops: [strip, { id: 'edit', op: 'replace_text', anchor, text: 'X' }],
+          },
+          expect: 'modified',
+        },
+        {
+          name: 'replace+strip',
+          plan: {
+            presetIds: [],
+            ops: [{ id: 'edit', op: 'replace_text', anchor, text: 'X' }, strip],
+          },
+          expect: 'modified',
+        },
+        {
+          name: 'strip+placeholder',
+          plan: {
+            presetIds: [],
+            ops: [strip, { id: 'ph', op: 'placeholder', anchor, text: 'X' }],
+          },
+          expect: 'placeholder',
+        },
+        {
+          name: 'placeholder+strip',
+          plan: {
+            presetIds: [],
+            ops: [{ id: 'ph', op: 'placeholder', anchor, text: 'X' }, strip],
+          },
+          expect: 'placeholder',
+        },
+        {
+          name: 'preset strip+replace',
+          plan: {
+            presetIds: ['builtin-strip-old-reasoning'],
+            ops: [{ id: 'edit', op: 'replace_text', anchor, text: 'X' }],
+          },
+          expect: 'modified',
+        },
+        {
+          name: 'preset strip+placeholder',
+          plan: {
+            presetIds: ['builtin-strip-old-reasoning'],
+            ops: [{ id: 'ph', op: 'placeholder', anchor, text: 'X' }],
+          },
+          expect: 'placeholder',
+        },
+      ];
+      for (const { name, plan, expect } of plans) {
+        const preview = previewContextEdit(canonicalMessages, plan, { baselineSource });
+        const rewritten = rewriteRequestPayload(payload, plan, {
+          appliedRevision: 1,
+          baselineSource,
+        });
+        assertParity(preview, rewritten);
+        assert.equal(preview.deletedCount, 0, `${name} deleted`);
+        assert.equal(preview.strippedReasoningCount, 1, `${name} stripped`);
+        assert.equal(preview.modifiedCount, expect === 'modified' ? 1 : 0, `${name} modified`);
+        assert.equal(
+          preview.placeholderCount,
+          expect === 'placeholder' ? 1 : 0,
+          `${name} placeholder`,
+        );
+        assert.equal(preview.unmatchedOps, 0, `${name} unmatched`);
+        const out = JSON.stringify(rewritten.payload);
+        assert.equal(out.includes('plan'), false, `${name} reasoning remains`);
+        assert.equal(out.includes('X'), true, `${name} edited text missing`);
+      }
+    }
+  }
+});
