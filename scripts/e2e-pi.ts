@@ -16,12 +16,28 @@ const root = await mkdtemp(join(tmpdir(), 'loom-e2e-'));
 const agentDir = join(root, 'agent with spaces');
 const dataDir = join(root, 'records');
 const sessionDir = join(agentDir, 'sessions');
+const withLoopbackNoProxy = (value: string | undefined) => {
+  const entries = (value ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  for (const host of ['localhost', '127.0.0.1']) {
+    if (!entries.includes(host)) entries.push(host);
+  }
+  return entries.join(',');
+};
+const noProxy = withLoopbackNoProxy(process.env.NO_PROXY);
+const noProxyLower = withLoopbackNoProxy(process.env.no_proxy);
+process.env.NO_PROXY = noProxy;
+process.env.no_proxy = noProxyLower;
 const isolatedEnv = {
   ...process.env,
   HOME: root,
   PI_CODING_AGENT_DIR: agentDir,
   LOOM_PI_SESSION_DIRS: sessionDir,
   LOOM_DATA_DIR: dataDir,
+  NO_PROXY: noProxy,
+  no_proxy: noProxyLower,
 };
 await mkdir(sessionDir, { recursive: true });
 let servicePid: number | undefined;
