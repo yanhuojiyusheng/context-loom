@@ -27,7 +27,26 @@ test('documentation checks distinguish incomplete translations, broken links and
   assert.equal(result.status, 1);
   for (const text of ['heading mismatch', 'broken link', 'Chinese text'])
     assert.ok(result.stderr.includes(text), result.stderr);
-  writeFileSync(en, `${header}## Example\n\n"继续" and \`[example](gone.json)\``);
+  writeFileSync(
+    en,
+    `${header}## Example\n\n### Extra detail\n\n"继续" and \`[example](gone.json)\``,
+  );
+  const missingLevel = check();
+  assert.equal(missingLevel.status, 1);
+  assert.match(missingLevel.stderr, /heading mismatch/);
+  const zh = join(root, 'docs/zh-CN/a.md');
+  writeFileSync(
+    zh,
+    '# 中文\n\n[English](../a.md) | **简体中文**\n\n## 示例\n\n#### 标题级别不一致',
+  );
+  const levelOnly = check();
+  assert.equal(levelOnly.status, 1);
+  assert.match(levelOnly.stderr, /heading mismatch/);
+  writeFileSync(zh, '# 中文\n\n[English](../a.md) | **简体中文**\n\n## 示例\n\n### 中文细节');
+  writeFileSync(
+    en,
+    `${header}## Example\n\n### Extra detail\n\n"继续" and \`[example](gone.json)\``,
+  );
   assert.equal(check().status, 0);
   writeFileSync(join(root, 'src/example.ts'), '// 注释\nthrow new Error("错误");');
   assert.match(check('--runtime').stderr, /example.ts:2: Chinese string/);

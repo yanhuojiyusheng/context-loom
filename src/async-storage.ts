@@ -7,6 +7,7 @@ import {
   readScope,
   waitForRead,
 } from './read-deadline.ts';
+import { runtimeSiblingUrl } from './runtime-paths.ts';
 import type {
   CheckpointState,
   Completion,
@@ -120,7 +121,7 @@ export class AsyncStorage {
       reject: (error: Error) => void;
     },
   ): void {
-    const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
+    const worker = new Worker(runtimeSiblingUrl('./storage-worker', import.meta.url), {
       workerData:
         this.readOnly || restarted
           ? { path: this.path, readOnly: this.readOnly, ...(restarted ? { restarted: true } : {}) }
@@ -625,7 +626,7 @@ export class AsyncStorage {
     return done;
   }
   private spawnHome(): Worker {
-    const worker = new Worker(new URL('./storage-worker.ts', import.meta.url), {
+    const worker = new Worker(runtimeSiblingUrl('./storage-worker', import.meta.url), {
       workerData: { path: this.path, readOnly: false, home: true },
     });
     const forget = () => {

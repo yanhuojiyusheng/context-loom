@@ -8,6 +8,7 @@ import type {
 import type { piHistoryThinking } from './pi-thinking.ts';
 import type { decodeResponse } from './protocol.ts';
 import { runRead } from './read-deadline.ts';
+import { runtimeSiblingUrl } from './runtime-paths.ts';
 import type { TokenEstimate } from './tokens.ts';
 
 type CurrentTokenResult = { tokens: TokenEstimate; bytes: number };
@@ -95,7 +96,7 @@ export class DetailService {
   }
 
   private spawn(lane: 'ui' | 'decode'): Worker {
-    const worker = new Worker(new URL('./pi-detail-worker.ts', import.meta.url));
+    const worker = new Worker(runtimeSiblingUrl('./pi-detail-worker', import.meta.url));
     // A background helper must never keep the process alive on its own.
     worker.unref();
     const activeMap = lane === 'decode' ? this.decodeActive : this.active;

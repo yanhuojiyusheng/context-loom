@@ -64,6 +64,75 @@ test('default test runner outputs only a one-line summary on pass and suppresses
     const filtered = await runRunner(['-t', 'alpha', '-j', '2', file]);
     assert.equal(filtered.code, 0, filtered.stderr);
     assert.match(filtered.stdout.trim(), /^PASS 1 passed \(0 skipped\)/);
+
+    // pnpm may forward the `--` separator; options after it must still be parsed.
+    const forwardedVerbose = await runRunner(['--', '-v', file]);
+    assert.equal(forwardedVerbose.code, 0, forwardedVerbose.stderr);
+    assert.match(forwardedVerbose.stdout, /alpha passes quietly/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('default test runner fails when a suite hook throws', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-runner-suite-'));
+  const file = join(dir, 'suite.test.ts');
+  await writeFile(
+    file,
+    [
+      "import { after, describe, test } from 'node:test';",
+      "describe('suite', () => {",
+      "  test('passes', () => {});",
+      "  after(() => { throw new Error('suite hook boom'); });",
+      '});',
+    ].join('\n'),
+  );
+  try {
+    const result = await runRunner([file]);
+    assert.equal(result.code, 1);
+    assert.match(result.stdout.trim(), /^FAIL 1 failed, 1 passed \(0 skipped\)/);
+    assert.match(result.stderr, /suite hook boom/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('default test runner reports suite hook failures alongside test failures and cancellations', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-runner-suite-mixed-'));
+  const afterFile = join(dir, 'after-fail.test.ts');
+  const beforeFile = join(dir, 'before-fail.test.ts');
+  await writeFile(
+    afterFile,
+    [
+      "import assert from 'node:assert/strict';",
+      "import { after, describe, test } from 'node:test';",
+      "describe('suite', () => {",
+      "  test('fails', () => { assert.equal(1, 2); });",
+      "  after(() => { throw new Error('after hook boom'); });",
+      '});',
+    ].join('\n'),
+  );
+  await writeFile(
+    beforeFile,
+    [
+      "import { before, describe, test } from 'node:test';",
+      "describe('suite', () => {",
+      "  before(() => { throw new Error('before hook boom'); });",
+      "  test('cancelled', () => {});",
+      '});',
+    ].join('\n'),
+  );
+  try {
+    const afterResult = await runRunner([afterFile]);
+    assert.equal(afterResult.code, 1);
+    assert.match(afterResult.stdout.trim(), /^FAIL 2 failed, 0 passed \(0 skipped\)/);
+    assert.match(afterResult.stderr, /1 !== 2/);
+    assert.match(afterResult.stderr, /after hook boom/);
+
+    const beforeResult = await runRunner([beforeFile]);
+    assert.equal(beforeResult.code, 1);
+    assert.match(beforeResult.stdout.trim(), /^FAIL 2 failed, 0 passed \(0 skipped\)/);
+    assert.match(beforeResult.stderr, /before hook boom/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

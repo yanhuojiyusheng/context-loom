@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { AsyncStorage } from './async-storage.ts';
 import {
   type ContextPreset,
@@ -11,12 +10,13 @@ import {
 } from './context-edit.ts';
 import { object, requestContext } from './protocol.ts';
 import { compareContextText } from './request-diff.ts';
+import { projectRoot } from './runtime-paths.ts';
 import { ID, json, type RequestBodyReader } from './server-http.ts';
 import { storageReport } from './storage-space.ts';
 
 function readPackageVersion(): string {
   try {
-    const raw = readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8');
+    const raw = readFileSync(join(projectRoot, 'package.json'), 'utf8');
     const parsed = JSON.parse(raw) as { version?: unknown };
     return typeof parsed.version === 'string' && parsed.version.trim()
       ? parsed.version.trim()

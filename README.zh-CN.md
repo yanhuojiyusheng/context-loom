@@ -136,7 +136,7 @@ pi -e npm:context-loom
 git clone https://github.com/yanhuojiyusheng/context-loom.git
 cd context-loom
 pnpm install --frozen-lockfile
-pnpm build            # 编译网页前端资源到 dist/web/
+pnpm build            # 编译服务端/扩展 JS、网页资源与运行时资源到 dist/
 pnpm add --global .   # 将 `loom` 命令安装到全局 PATH
 loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历史同步
 ```
@@ -230,7 +230,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 ## 开发与验证
 
-全栈（服务端、浏览器交互、Pi 扩展、测试）均使用 TypeScript，无服务端或前端框架；运行时依赖仅 `gpt-tokenizer` 与 `image-size`。修改 `web/` 下 TS 后需运行 `pnpm build`。
+全栈（服务端、浏览器交互、Pi 扩展、测试）均使用 TypeScript，无服务端或前端框架；运行时依赖仅 `gpt-tokenizer` 与 `image-size`。修改服务端、扩展或 `web/` 源码后需运行 `pnpm build`。源码工作区直接运行 TypeScript CLI，npm 安装包则运行 `dist/` 下编译后的 JavaScript。
 
 ```sh
 pnpm start         # 编译网页并启动服务

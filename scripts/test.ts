@@ -74,8 +74,8 @@ function parseArgs(argv: readonly string[]): CliOptions {
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index] as string;
     if (arg === '--') {
-      options.targets.push(...argv.slice(index + 1));
-      break;
+      // pnpm forwards the `--` separator on some versions; keep parsing options after it.
+      continue;
     }
     if (arg === '-v' || arg === '--verbose') {
       options.verbose = true;
@@ -351,7 +351,9 @@ async function main(): Promise<void> {
   let failedCount = 0;
   let skipped = 0;
   let sawSummary = false;
+  let summarySuccess = true;
   let coverageLine: string | undefined;
+  const suiteFailures: FailureRecord[] = [];
 
   for await (const event of stream) {
     switch (event.type) {
@@ -369,17 +371,30 @@ async function main(): Promise<void> {
         break;
       }
       case 'test:fail': {
-        if (event.data.details.type === 'suite') break;
         const absFile = event.data.file ? canonicalFile(event.data.file) : undefined;
-        if (!sawSummary) failedCount++;
-        failures.push({
+        const record: FailureRecord = {
           file: absFile,
           line: event.data.line,
           column: event.data.column,
           name: event.data.name,
           durationMs: event.data.details.duration_ms,
           error: event.data.details.error,
-        });
+        };
+        if (event.data.details.type === 'suite') {
+          // Node emits an aggregate suite failure for failing subtests; the failed
+          // subtests are already recorded individually. Hook and other suite-level
+          // failures are not included in Node 24's global summary counts.
+          const failureType =
+            typeof record.error === 'object' &&
+            record.error !== null &&
+            'failureType' in record.error
+              ? (record.error as { failureType?: unknown }).failureType
+              : undefined;
+          if (failureType !== 'subtestsFailed') suiteFailures.push(record);
+          break;
+        }
+        if (!sawSummary) failedCount++;
+        failures.push(record);
         break;
       }
       case 'test:summary': {
@@ -389,6 +404,7 @@ async function main(): Promise<void> {
           if (event.data.success) fileOutput.delete(absFile);
         } else {
           sawSummary = true;
+          summarySuccess = event.data.success;
           passed = event.data.counts.passed;
           failedCount = event.data.counts.failed + event.data.counts.cancelled;
           skipped = event.data.counts.skipped + event.data.counts.todo;
@@ -408,6 +424,11 @@ async function main(): Promise<void> {
   if (fileDurations.size > 0 && !options.patterns.length) {
     for (const [file, ms] of fileDurations) timings[file] = Math.round(ms);
     saveTimings(timings);
+  }
+
+  if (suiteFailures.length > 0) {
+    failures.push(...suiteFailures);
+    failedCount += suiteFailures.length;
   }
 
   if (failures.length > 0) {
@@ -438,7 +459,7 @@ async function main(): Promise<void> {
       ? `FAIL ${failedCount} failed, ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`
       : `PASS ${passed} passed (${skipped} skipped) in ${elapsed} [${ordered.length} files, ${workers} workers]\n`;
   process.stdout.write(summary);
-  if (failedCount > 0) process.exitCode = 1;
+  if (failedCount > 0 || !summarySuccess) process.exitCode = 1;
 }
 
 await main();

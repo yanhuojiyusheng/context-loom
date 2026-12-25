@@ -11,10 +11,10 @@ Thanks for your interest in improving Context Loom. This guide covers the develo
 git clone https://github.com/yanhuojiyusheng/context-loom.git
 cd context-loom
 pnpm install --frozen-lockfile
-pnpm build            # Compile browser assets into dist/web/
+pnpm build            # Compile server/extension JS, browser assets and runtime resources into dist/
 ```
 
-Run `pnpm build` after editing any file under `web/`. For a local run against Pi, see "Option 3: Install from Source" in the [README](README.md) (or the [Chinese README](README.zh-CN.md)).
+Run `pnpm build` after editing any file under `src/`, `extensions/`, or `web/`. Source checkouts run the TypeScript CLI directly; npm packages ship compiled JavaScript under `dist/`. For a local run against Pi, see "Option 3: Install from Source" in the [README](README.md) (or the [Chinese README](README.zh-CN.md)).
 
 ## Verification Commands
 
@@ -25,7 +25,7 @@ pnpm typecheck     # Type-check server + browser TypeScript
 pnpm lint          # Biome lint and formatting check
 pnpm docs:check    # Check document pairs, links, and language switches
 pnpm version:check # package.json version matches README status markers
-pnpm build         # Compile web assets
+pnpm build         # Compile server/extension JS, web assets and runtime resources
 pnpm test          # Full test suite (pass `-v` for verbose output)
 pnpm test:pi       # End-to-end check against real Pi CLI (optional; needs network or PI_CLI)
 ```

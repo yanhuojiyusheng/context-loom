@@ -8,7 +8,7 @@ Related docs: [Pi Current & Historical Request Reconstruction](pi-current.md) ·
 
 ## Installation and Uninstallation
 
-- **Install**: `loom install pi` writes a managed entry file to `~/.pi/agent/extensions/context-loom.ts` (first line marker `// Managed by Context Loom`), which only re-exports `extensions/pi.ts` from this repository.
+- **Install**: `loom install pi` writes a managed entry file to `~/.pi/agent/extensions/context-loom.ts` (first line marker `// Managed by Context Loom`), which only re-exports `extensions/pi.ts` from a source checkout (or `dist/extensions/pi.js` from an npm package).
   - First install creates the entry exclusively; updates only accept a regular file whose first line exactly matches the management marker, rejecting symlinks and entries replaced during inspection.
   - Installation preserves Pi's `settings.json`; set `PI_CODING_AGENT_DIR` to install into another config directory.
   - Before scheduling sync it checks whether `capabilities` in `/api/status` include `pi-session-sync-v1`; reusing an old server that does not support sync fails and prompts to run `loom restart` first. The command only confirms that sync is "scheduled"; importing happens in the background.

@@ -136,7 +136,7 @@ Requires **Node.js 24+** and **pnpm 11** (with pnpm's global bin directory in `P
 git clone https://github.com/yanhuojiyusheng/context-loom.git
 cd context-loom
 pnpm install --frozen-lockfile
-pnpm build            # Compile browser assets into dist/web/
+pnpm build            # Compile server/extension JS, browser assets and runtime resources into dist/
 pnpm add --global .   # Expose the `loom` CLI in PATH
 loom install pi       # Register managed Pi extension, start service, schedule history sync
 ```
@@ -230,7 +230,7 @@ Available when `loom` is installed globally (offline database commands require `
 
 ## Development & Testing
 
-Everything (server, browser UI, Pi extension, and tests) is written in TypeScript with zero web or backend frameworks and only two runtime dependencies (`gpt-tokenizer` and `image-size`). Run `pnpm build` after editing files in `web/`.
+Everything (server, browser UI, Pi extension, and tests) is written in TypeScript with zero web or backend frameworks and only two runtime dependencies (`gpt-tokenizer` and `image-size`). Run `pnpm build` after editing server, extension, or `web/` sources. Source checkouts run the TypeScript CLI directly, while npm packages ship compiled JavaScript under `dist/`.
 
 ```sh
 pnpm start         # Build web assets and start the service

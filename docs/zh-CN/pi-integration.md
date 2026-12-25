@@ -8,7 +8,7 @@
 
 ## 安装与卸载
 
-- **安装**：`loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写入受管入口文件（首行标记 `// Managed by Context Loom`），仅 re-export 本仓库的 `extensions/pi.ts`。
+- **安装**：`loom install pi` 在 `~/.pi/agent/extensions/context-loom.ts` 写入受管入口文件（首行标记 `// Managed by Context Loom`），仅 re-export 源码工作区的 `extensions/pi.ts`（npm 安装包中为 `dist/extensions/pi.js`）。
   - 首次安装以独占方式创建入口；更新仅接受首行精确匹配管理标记的普通文件，拒绝符号链接和检查期间被替换的入口。
   - 安装保留 Pi 的 `settings.json`；设置 `PI_CODING_AGENT_DIR` 可安装到其他配置目录。
   - 在调度同步前会检查 `/api/status` 的 `capabilities` 是否包含 `pi-session-sync-v1`；复用不支持同步的旧服务时会失败并提示先 `loom restart`。命令仅确认同步「已调度」，导入在后台进行。

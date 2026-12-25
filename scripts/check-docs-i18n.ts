@@ -79,7 +79,10 @@ function checkPurity(c: Ctx, rel: string, raw: string) {
 }
 function headings(raw: string): string {
   const clean = blankFences(raw);
-  return `${(clean.match(/^#\s+\S/gm) ?? []).length}/${(clean.match(/^##\s+\S/gm) ?? []).length}`;
+  return Array.from(
+    { length: 6 },
+    (_, index) => (clean.match(new RegExp(`^#{${index + 1}}[ \\t]+\\S`, 'gm')) ?? []).length,
+  ).join('/');
 }
 const relFiles = (root: string, dir: string) => {
   const base = join(root, dir);

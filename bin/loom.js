@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Thin launcher so `loom` works before any build step: Node 24 runs the TS CLI directly.
+// Source checkouts run the TS CLI directly; npm packages ship compiled JS in dist/.
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 if (Number(process.versions.node.split('.')[0]) < 24) {
@@ -8,7 +9,13 @@ if (Number(process.versions.node.split('.')[0]) < 24) {
   process.exit(1);
 }
 
-const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+const sourceCli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+const builtCli = fileURLToPath(new URL('../dist/src/cli.js', import.meta.url));
+const cli = existsSync(sourceCli) ? sourceCli : builtCli;
+if (!existsSync(cli)) {
+  console.error('Context Loom CLI is missing. Run "pnpm build" in a source checkout.');
+  process.exit(1);
+}
 const child = spawn(process.execPath, [cli, ...process.argv.slice(2)], { stdio: 'inherit' });
 const signals =
   process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
