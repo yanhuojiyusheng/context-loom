@@ -11,6 +11,7 @@ import {
 import type { HomeIndex } from './home-index.ts';
 import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
 import type { ContentStore } from './storage-content.ts';
+import { capturedTrashRecordIds } from './storage-requests.ts';
 import {
   type CostSnapshot,
   costCaptureBatch,
@@ -310,20 +311,6 @@ export function listPiCostEntries(
       };
     });
   return ctx.deferCostWrites ? mapRows() : ctx.transaction(mapRows);
-}
-
-/** Session ids whose captured requests are held by a captured recycle-bin row. */
-export function capturedTrashSessions(db: DatabaseSync): Set<string> {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get())
-    return new Set();
-  return new Set(
-    db
-      .prepare(
-        "SELECT session_id FROM session_trash WHERE kind='loom' AND key='captured:' || session_id",
-      )
-      .all()
-      .map((row) => String(row.session_id)),
-  );
 }
 
 /** Compact, durable index of the latest history branch for cost reconciliation. */
@@ -879,9 +866,30 @@ function* sessionCostTotalsSteps(
           .map((row) => String(row.key))
       : [],
   );
-  const recordsCoveredByTrash = (session: string) =>
-    (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) ||
-    (trashedLoomKeys.has(`captured:${session}`) && deletedCostKeys.has(`captured:${session}`));
+  const sessionLoomCovered = (session: string) =>
+    trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`);
+  const capturedCovered = (session: string) =>
+    trashedLoomKeys.has(`captured:${session}`) && deletedCostKeys.has(`captured:${session}`);
+  // Records kept for a captured recycle-bin snapshot are excluded from active cost scopes, while
+  // requests created after the snapshot remain active.
+  const capturedHidden = new Set(capturedTrashRecordIds(ctx.db));
+  const capturedHiddenArg = JSON.stringify([...capturedHidden]);
+  const visibleCaptureCheck = ctx.db.prepare(
+    `SELECT 1 AS present FROM records WHERE session_id=?
+      AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
+  );
+  const visibleCaptureCache = new Map<string, boolean>();
+  const hasVisibleCaptures = (session: string) => {
+    const cached = visibleCaptureCache.get(session);
+    if (cached !== undefined) return cached;
+    const visible = Boolean(visibleCaptureCheck.get(session, capturedHiddenArg));
+    visibleCaptureCache.set(session, visible);
+    return visible;
+  };
+  const filterCaptured = (session: string, records: Captures): Captures =>
+    capturedCovered(session) && capturedHidden.size
+      ? records.filter((record) => !capturedHidden.has(String(record.id)))
+      : records;
   const unscoped = ctx.db
     .prepare('SELECT 1 AS present FROM records WHERE session_id IS NULL LIMIT 1')
     .get();
@@ -896,14 +904,16 @@ function* sessionCostTotalsSteps(
     }
     for (const [session, records] of grouped) {
       recordSessions.add(session);
-      if (recordsCoveredByTrash(session)) continue;
+      if (sessionLoomCovered(session)) continue;
+      const visibleCaptures = filterCaptured(session, records);
+      if (capturedCovered(session) && !visibleCaptures.length) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
         scope: `session:${session}`,
         source: matching.length === 1 ? matching[0] : undefined,
         session: null,
-        captures: records,
+        captures: visibleCaptures,
       });
     }
   } else {
@@ -916,7 +926,8 @@ function* sessionCostTotalsSteps(
     for (const row of rows) {
       const session = String(row.session);
       recordSessions.add(session);
-      if (recordsCoveredByTrash(session)) continue;
+      if (sessionLoomCovered(session)) continue;
+      if (capturedCovered(session) && !hasVisibleCaptures(session)) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
@@ -934,7 +945,7 @@ function* sessionCostTotalsSteps(
     if (
       sourcesBySession.get(session)?.length === 1 &&
       recordSessions.has(session) &&
-      !recordsCoveredByTrash(session)
+      (!capturedCovered(session) || hasVisibleCaptures(session))
     )
       continue;
     scopes.push({
@@ -1034,6 +1045,7 @@ function* sessionCostTotalsSteps(
           records = pendingCaptures.get(session) ?? [];
           pendingCaptures.delete(session);
         }
+        if (item.session !== null) records = filterCaptured(item.session, records);
         const index = source ? indexById.get(String(source.id)) : undefined;
         const history = index === undefined ? [] : (historyBySource[index] ?? []);
         const keys = new Map(
@@ -1085,6 +1097,7 @@ function* sessionCostTotalsSteps(
       }
       records = ctx.list([item.session as string], true);
     }
+    if (item.session !== null) records = filterCaptured(item.session, records);
     const actual = records.map(toActual);
     fingerprint ??= createHash('sha256')
       .update(

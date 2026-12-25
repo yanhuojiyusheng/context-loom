@@ -2088,3 +2088,179 @@ test('captured trash keeps row display costs from double counting trashed captur
     storage.close();
   }
 });
+
+test('captured trash keeps requests added after its snapshot in row and overview costs', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const later = '2026-11-02T00:00:00Z';
+    const latest = '2026-11-03T00:00:00Z';
+    const model = 'workbuddy/deepseek-v4.1-flash';
+    const usage = {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 0 },
+    };
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model,
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    const drain = () => {
+      for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+      assert.fail('home cache did not drain');
+    };
+    const rows = () => [
+      ...storage.homeSummaryPage(0, 20).rows,
+      ...storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows,
+    ];
+    const lineSum = () => rows().reduce((sum, row) => sum + Number(row.cost?.amount ?? 0), 0);
+    const overview = () =>
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const costsByKey = () =>
+      Object.fromEntries(rows().map((row) => [row.key, Number(row.cost?.amount ?? 0)]));
+    const near = (actual: number, expected: number) =>
+      assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+    const sourceCosts = (id: string) =>
+      storage.listPiSources(id)[0]?.sessionCosts as
+        | { amount: number; covered: number; count: number }
+        | undefined;
+    const capture = (id: string, sessionId: string, createdAt: string) => {
+      storage.create({
+        id,
+        sessionId,
+        createdAt,
+        request: { messages: [{ role: 'user', content: id }] },
+        summary: { firstUser: id, model },
+      });
+      storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+        summary: { responseModel: model, usage, complete: true },
+      });
+    };
+    const single = 0.15;
+    capture('cap-old', 'a', timestamp);
+    for (const id of ['one', 'two']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        entries: [{ id: `e-${id}`, parentId: null, type: 'message', timestamp, offset: 0, raw }],
+      });
+    }
+    storage.putPiSource({
+      id: 'p',
+      sessionId: 'p',
+      path: '/p',
+      root: '/',
+      identity: 'p',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'p',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'e-p', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    drain();
+    near(overview(), 4 * single);
+    near(lineSum(), overview());
+
+    // Prime the totals cache while the captured snapshot still covers every capture.
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), 4 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['captured:a'] ?? -1, single);
+
+    capture('cap-new', 'a', later);
+    drain();
+    near(overview(), 5 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, single);
+    near(sourceCosts('one')?.amount ?? -1, single);
+    near(sourceCosts('two')?.amount ?? -1, single);
+
+    // Multiple sources collapse to the remaining source: the active row reconciles its history
+    // with only the captures created after the snapshot.
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain();
+    near(overview(), 5 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, 2 * single);
+    near(sourceCosts('two')?.amount ?? -1, 2 * single);
+    assert.equal(sourceCosts('two')?.covered, 2);
+    assert.equal(sourceCosts('two')?.count, 2);
+
+    assert.equal(storage.restoreTrashedSession('captured:a'), true);
+    drain();
+    near(overview(), 5 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, 3 * single);
+    near(sourceCosts('two')?.amount ?? -1, 3 * single);
+    assert.equal(sourceCosts('two')?.covered, 3);
+    assert.equal(sourceCosts('two')?.count, 3);
+
+    // A second source lets session deletion create a fresh snapshot covering both restored
+    // records; requests created after that snapshot stay active through source removals.
+    storage.putPiSource({
+      id: 'three',
+      sessionId: 'a',
+      path: '/three',
+      root: '/',
+      identity: 'three',
+      status: 'available',
+    });
+    storage.commitPiBatch({
+      sourceId: 'three',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'e-three', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    drain();
+    near(overview(), 6 * single);
+    near(lineSum(), overview());
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), 6 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['captured:a'] ?? -1, 2 * single);
+    capture('cap-latest', 'a', latest);
+    drain();
+    near(overview(), 7 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, single);
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'source:two' }]);
+    drain();
+    near(overview(), 7 * single);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, 2 * single);
+    near(sourceCosts('three')?.amount ?? -1, 2 * single);
+    assert.equal(sourceCosts('three')?.covered, 2);
+    assert.equal(sourceCosts('three')?.count, 2);
+    const switched = costsByKey();
+    near(switched['session:a'] ?? -1, 2 * single);
+    near(switched['captured:a'] ?? -1, 2 * single);
+    near(switched['source:one'] ?? -1, single);
+    near(switched['source:two'] ?? -1, single);
+    near(switched['session:p'] ?? -1, single);
+  } finally {
+    storage.close();
+  }
+});
