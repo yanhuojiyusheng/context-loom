@@ -27,6 +27,7 @@ Related docs: [Incremental context storage (schema 12)](storage-incremental.md) 
 - `GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded`: compares messages, tool references, and parameters between two requests in the same session without decompressing bodies.
 - `POST /api/pi/payload` / `GET /api/pi/payload/:key`: receives (limit 32 MiB) and reads Pi original request copies; `key` accepts only a 16-character hexadecimal content hash.
 - `GET /api/pi/sync` / `POST /api/pi/sync`: queries sync status and triggers a full sync or retries by failure source.
+- `GET /api/context-presets`, `GET|PUT /api/sessions/:id/context-edit`, and `POST /api/sessions/:id/context-edit/apply`: lists built-in/custom presets and manages context edit plans. Built-in presets are currently API-only (no web UI toggles); `PUT` accepts `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}` (`apply` is optional; without it the plan stays a draft until the `/apply` call).
 
 ## Storage, queue, and read budgets
 
@@ -53,4 +54,4 @@ Related docs: [Incremental context storage (schema 12)](storage-incremental.md) 
   - Responses are always forwarded in full, but locally only the first **32 MiB** is captured (marked incomplete when exceeded); invalid upstream response headers return `502` and mark the record incomplete.
 - **Same-origin response header isolation**:
   - Proxy responses share the web UI's origin; only body-related headers are passed through (media type, encoding, length, language, `Retry-After`, download filename), with `nosniff`, `no-store`, and a sandbox CSP always added; `Set-Cookie`, `Location`, `Refresh`, CORS, and custom headers are not passed through; non-model media (such as `text/html`) is relabeled `text/plain`.
-- **Boundaries not yet implemented**: context editing, compression policies, and other agent integrations remain for later; records already keep `request` and `forwardedRequest` separately, covering model request content but not capturing Pi local UI actions.
+- **Boundaries not yet implemented**: compression policies and other agent integrations remain for later; records already keep `request` and `forwardedRequest` separately, covering model request content but not capturing Pi local UI actions.

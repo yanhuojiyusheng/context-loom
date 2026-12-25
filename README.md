@@ -158,7 +158,7 @@ Restart any running Pi session and open `http://127.0.0.1:18900`. To remove the 
 
 Switch to **Edit Mode** inside any session to curate the context sent on upcoming requests:
 
-1. **Draft edits without side effects**: Delete messages or individual tool calls/results (automatically cleaning up paired `tool_use` / `tool_result` blocks to avoid upstream 400 errors), replace large tool outputs with placeholders, strip old reasoning, insert steering notes, or toggle built-in cleanup presets.
+1. **Draft edits without side effects**: Delete messages or individual tool calls/results (automatically cleaning up paired `tool_use` / `tool_result` blocks to avoid upstream 400 errors), replace large tool outputs with placeholders, strip old reasoning, or insert steering notes. Built-in cleanup presets are available through the HTTP API rather than web UI toggles: `GET /api/context-presets` lists them (such as `builtin-slim-old-tools` and `builtin-strip-old-reasoning`), and `PUT /api/sessions/<sessionId>/context-edit` accepts `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}` (omit `apply` to keep a draft, then `POST /api/sessions/<sessionId>/context-edit/apply`).
 2. **Preview token & cache impact**: See estimated token reduction, prompt-cache invalidation boundary, and **break-even turns** before applying.
 3. **Apply on demand**: Drafts take effect starting from the **next model request** once applied; already sent requests remain untouched.
 4. **Original vs. forwarded diff**: Every rewritten request stores both the original payload received by the proxy and the actual forwarded payload for side-by-side verification.

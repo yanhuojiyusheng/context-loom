@@ -27,6 +27,7 @@
 - `GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded`：比较同会话两次请求的消息、工具引用和参数，不解压正文。
 - `POST /api/pi/payload` / `GET /api/pi/payload/:key`：接收（上限 32 MiB）并读取 Pi 原始请求副本；`key` 仅接受 16 位十六进制内容哈希。
 - `GET /api/pi/sync` / `POST /api/pi/sync`：查询同步状态、触发全量同步或按失败来源重试。
+- `GET /api/context-presets`、`GET|PUT /api/sessions/:id/context-edit` 与 `POST /api/sessions/:id/context-edit/apply`：列出内置／自定义预设并管理上下文编辑方案。内置预设目前仅通过 API 切换（网页无切换入口）；`PUT` 接受 `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}`（`apply` 可省略；省略时仅保存草稿，需再调用 `/apply` 应用）。
 
 ## 存储、队列与读取预算
 
@@ -53,4 +54,4 @@
   - 响应保持完整转发，但本地最多捕获前 **32 MiB**（超限标为残缺）；上游响应头无效时返回 `502` 并标残缺。
 - **同源响应头隔离**：
   - 代理响应与网页同源，仅透传正文相关头（媒体类型、编码、长度、语言、`Retry-After`、下载文件名），统一附带 `nosniff`、`no-store` 与沙箱 CSP；`Set-Cookie`、`Location`、`Refresh`、CORS 及自定义头不会透传；非模型媒体（如 `text/html`）改标为 `text/plain`。
-- **尚未实现的边界**：上下文编辑、压缩策略和其他 agent 接入留待后续；记录已分别保留 `request` 与 `forwardedRequest`，覆盖模型请求内容但不捕获 Pi 本地 UI 操作。
+- **尚未实现的边界**：压缩策略和其他 agent 接入留待后续；记录已分别保留 `request` 与 `forwardedRequest`，覆盖模型请求内容但不捕获 Pi 本地 UI 操作。

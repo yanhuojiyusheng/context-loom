@@ -158,7 +158,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 在会话页切换到 **「编辑模式」** 即可对即将发送给模型的上下文进行精细管理：
 
-1. **按需编辑（自动存草稿）**：支持整条消息或单个工具调用/结果块的删除（自动配对清理 `tool_use` / `tool_result`，避免上游 400）、工具输出一键替换为占位符、剥离历史推理（`thinking` / `reasoning`）、在指定位置插入消息，以及一键启用内置精简预设。
+1. **按需编辑（自动存草稿）**：支持整条消息或单个工具调用/结果块的删除（自动配对清理 `tool_use` / `tool_result`，避免上游 400）、工具输出一键替换为占位符、剥离历史推理（`thinking` / `reasoning`）、在指定位置插入消息。内置精简预设目前未提供网页切换入口，需通过 HTTP API 使用：`GET /api/context-presets` 列出内置预设（如 `builtin-slim-old-tools`、`builtin-strip-old-reasoning`），`PUT /api/sessions/<会话ID>/context-edit` 接受 `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}`（省略 `apply` 时仅保存草稿，再调用 `POST /api/sessions/<会话ID>/context-edit/apply` 应用）。
 2. **预览缓存与成本影响**：实时计算预计节省的 Token 数、前缀缓存失效范围以及**预计回本轮数**，避免“为了省小钱打断大前缀缓存”。
 3. **点击应用，下一次请求生效**：草稿仅在点击「应用到下一次请求」（或开启自动应用）后生效，已发送的历史请求不受影响。
 4. **原始版 vs 实际转发版对比**：每次被改写的请求都会同时保存代理收到的原始请求与实际发往上游的转发请求，随时可对照核验。
