@@ -477,5 +477,10 @@ export function validateContextEditPlan(input: unknown): ContextEditPlan {
       throw new Error(`Unsupported edit operation: ${String(kind)}`);
     }
   }
-  return { ops, presetIds, ...(baselineSource ? { baselineSource } : {}) };
+  const hasEdits = ops.length > 0 || presetIds.length > 0;
+  return {
+    ops,
+    presetIds,
+    ...(hasEdits && baselineSource ? { baselineSource } : {}),
+  };
 }

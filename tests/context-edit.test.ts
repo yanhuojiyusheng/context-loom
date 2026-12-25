@@ -867,7 +867,11 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     );
     assert.equal(saveDraftRes.status, 200);
     const saveDraftBody = (await saveDraftRes.json()) as {
-      state: { enabled: boolean; draft: { baselineSource?: string }; active: { baselineSource?: string } };
+      state: {
+        enabled: boolean;
+        draft: { baselineSource?: string };
+        active: { baselineSource?: string };
+      };
       preview: { placeholderCount: number; modifiedCount: number; tokenDelta: number };
     };
     assert.equal(saveDraftBody.state.enabled, false);
@@ -985,6 +989,69 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     const upstreamTurn4Msgs = receivedBodies[3]?.messages as Record<string, unknown>[];
     assert.equal(upstreamTurn4Msgs[1]?.content, 'Check logs');
     assert.match(String(upstreamTurn4Msgs[3]?.content), /HUGE LOG OUTPUT/);
+
+    // An empty plan must not retain a baseline source, otherwise draft and active never compare equal.
+    const emptyPlan: ContextEditPlan = { ops: [], presetIds: [] };
+    const putPlan = async (plan: unknown, source: '' | '?source=latest', apply = false) => {
+      const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit${source}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(apply ? { plan, apply: true } : { plan }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as {
+        state: { enabled: boolean; draft: ContextEditPlan; active: ContextEditPlan };
+      };
+    };
+    const resetEdits = async (target: 'active' | 'empty') => {
+      const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/reset`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as {
+        state: { enabled: boolean; draft: ContextEditPlan; active: ContextEditPlan };
+      };
+    };
+    const assertCleanEmpty = (state: { draft: ContextEditPlan; active: ContextEditPlan }) => {
+      assert.deepEqual(state.draft, emptyPlan);
+      assert.deepEqual(state.active, emptyPlan);
+      assert.equal('baselineSource' in state.draft, false);
+      assert.equal('baselineSource' in state.active, false);
+      assert.deepEqual(state.draft, state.active);
+    };
+
+    // Clearing an applied plan through the latest-request view must stay clean.
+    const cleared = await putPlan(emptyPlan, '?source=latest', true);
+    assert.equal(cleared.state.enabled, false);
+    assertCleanEmpty(cleared.state);
+
+    // Saving empty plans under either baseline view keeps draft and active equal.
+    assertCleanEmpty((await putPlan(emptyPlan, '?source=latest')).state);
+    assertCleanEmpty((await putPlan(emptyPlan, '')).state);
+
+    // Switching baseline views must not mutate the clean empty draft/active state.
+    for (const source of ['', '?source=latest']) {
+      const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit${source}`);
+      assert.equal(res.status, 200);
+      assertCleanEmpty(
+        ((await res.json()) as { state: { draft: ContextEditPlan; active: ContextEditPlan } })
+          .state,
+      );
+    }
+
+    // Resetting a non-empty draft to the empty active plan stays clean.
+    await putPlan(draftPlan, '?source=latest');
+    const resetActive = await resetEdits('active');
+    assert.equal(resetActive.state.enabled, false);
+    assertCleanEmpty(resetActive.state);
+
+    // Resetting to empty clears both plans even after applying a latest-request baseline.
+    await putPlan(draftPlan, '?source=latest', true);
+    const resetEmpty = await resetEdits('empty');
+    assert.equal(resetEmpty.state.enabled, false);
+    assertCleanEmpty(resetEmpty.state);
 
     // Preview sanity check
     const preview = previewContextEdit(baseMessages, draftPlan, {

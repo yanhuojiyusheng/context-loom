@@ -379,8 +379,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
           const baseline = await loadBaseline(sessionId, preferredSource, signal);
           const { baselineSource: _ignored, ...planFields } = planInput as Record<string, unknown>;
           planInput =
-            baseline.baselineSource === 'pi-current' ||
-            baseline.baselineSource === 'latest-request'
+            baseline.baselineSource === 'pi-current' || baseline.baselineSource === 'latest-request'
               ? { ...planFields, baselineSource: baseline.baselineSource }
               : planFields;
         }
