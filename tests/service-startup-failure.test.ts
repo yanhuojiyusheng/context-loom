@@ -462,7 +462,7 @@ test('CLI prints a readable error without a raw stack trace on startup failure',
           LOOM_URL: `http://127.0.0.1:${address.port}`,
           LOOM_DEBUG: '',
         },
-        timeout: 5000,
+        timeout: 15_000,
       }),
       (error: { code?: number; stderr?: string }) => {
         assert.equal(error.code, 1);

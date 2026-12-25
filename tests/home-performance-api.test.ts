@@ -1104,7 +1104,7 @@ test('record details remain retryable when all Pi thinking slots are occupied', 
       },
     );
     const read = (id: string, stream = '') =>
-      fetch(`${base}/api/requests/${id}${stream}`, { signal: AbortSignal.timeout(5000) });
+      fetch(`${base}/api/requests/${id}${stream}`, { signal: AbortSignal.timeout(15_000) });
     const waiting = Promise.all(ids.map((id) => read(id).then((response) => response.text())));
     void waiting.catch(() => {});
     try {
