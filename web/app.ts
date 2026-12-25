@@ -51,6 +51,7 @@ import {
 import {
   homeEnv,
   homeState,
+  homeVisibleHistoryCount,
   initHomeControls,
   invalidateHomeSnapshot,
   refreshHomeCosts,
@@ -268,6 +269,7 @@ piEnv.onSwitchToHistory = () => {
   setMetaText('');
   piState.detailKey = '';
   renderPiBar();
+  renderChart();
   void renderPiHistory();
 };
 piEnv.onInvalidateHomeSnapshot = () => invalidateHomeSnapshot();
@@ -796,7 +798,7 @@ chartEnv.getHomeCostState = () => ({
   error: homeState.costError,
   stale: homeState.costStale,
   generatedAt: homeState.overviewGeneratedAt,
-  visibleHistoryCount: piState.sources.filter((source) => !source.hidden).length,
+  visibleHistoryCount: homeVisibleHistoryCount(),
 });
 chartEnv.onSyncHomeModelFilter = syncHomeModelFilter;
 chartEnv.onRenderHomeOverview = renderHomeOverview;
@@ -1136,6 +1138,27 @@ function currentRecords(): Summary[] {
 }
 
 let remainingMetadataPending: number | undefined;
+function applySessionListUpdate(next: Summary[], afterRender?: () => void): void {
+  const key = JSON.stringify(next);
+  if (key === listKey) return;
+  const previousSelected = records.find((record) => record.id === selected);
+  const followingLatest =
+    !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
+  replaceSessionRecords(next);
+  listKey = key;
+  const latestId = next.find((record) => record.sessionId === sessionId)?.id;
+  if (followingLatest && selected && latestId !== selected && !piState.historyViewLeaf)
+    selected = null;
+  renderList();
+  afterRender?.();
+  if (
+    !piState.historyViewLeaf &&
+    selected &&
+    selected === previousSelected?.id &&
+    JSON.stringify(previousSelected) !== JSON.stringify(next.find((item) => item.id === selected))
+  )
+    void select(selected, true, true);
+}
 async function loadRemainingSessionMetadata(revision: string, seq: number) {
   if (remainingMetadataPending === seq || sessionId === null) return;
   remainingMetadataPending = seq;
@@ -1147,9 +1170,7 @@ async function loadRemainingSessionMetadata(revision: string, seq: number) {
     clearOperationError('list');
     sessionRevision = result.revision;
     sessionMetadataComplete = !result.limited;
-    replaceSessionRecords(result.records);
-    listKey = JSON.stringify(records);
-    renderList();
+    applySessionListUpdate(result.records);
   } catch (error) {
     if (seq === listSequence) showError(error, 'list');
   } finally {
@@ -1337,30 +1358,15 @@ async function refresh() {
       sessionRevision = response.revision;
       sessionMetadataComplete = !response.limited;
     } else sessionMetadataComplete = true;
-    const key = JSON.stringify(next);
-    if (key === listKey) {
+    if (JSON.stringify(next) === listKey) {
       if (!Array.isArray(response) && response.limited)
         void loadRemainingSessionMetadata(response.revision, seq);
       return;
     }
-    const previousSelected = records.find((record) => record.id === selected);
-    const followingLatest =
-      !selected || selected === records.find((record) => record.sessionId === sessionId)?.id;
-    replaceSessionRecords(next);
-    listKey = key;
-    const latestId = next.find((record) => record.sessionId === sessionId)?.id;
-    if (followingLatest && selected && latestId !== selected && !piState.historyViewLeaf)
-      selected = null;
-    renderList();
-    if (!Array.isArray(response) && response.limited)
-      void loadRemainingSessionMetadata(response.revision, seq);
-    if (
-      !piState.historyViewLeaf &&
-      selected &&
-      selected === previousSelected?.id &&
-      JSON.stringify(previousSelected) !== JSON.stringify(next.find((item) => item.id === selected))
-    )
-      void select(selected, true, true);
+    applySessionListUpdate(next, () => {
+      if (!Array.isArray(response) && response.limited)
+        void loadRemainingSessionMetadata(response.revision, seq);
+    });
   } catch (error) {
     if (seq === listSequence) showError(error, 'list');
   }
@@ -1370,6 +1376,7 @@ el('conversation').addEventListener('click', () => {
   cancelPiCurrent();
   mode = 'conversation';
   renderTabs();
+  if (fromCurrent) renderChart();
   const latest = currentRecords()[0];
   if (latest) {
     waitingForLatest = false;
@@ -1408,6 +1415,7 @@ el('raw').addEventListener('click', () => {
   mode = 'raw';
   waitingForLatest = false;
   renderTabs();
+  if (fromCurrent) renderChart();
   if (!piState.historyViewLeaf && selected) {
     if (!fromCurrent && detail?.id === selected) render();
     else void select(selected);
@@ -1461,6 +1469,7 @@ el('pi-current').addEventListener('click', () => {
       node('p', t('正在读取 Pi 当前上下文…', 'Reading Pi current context…'), 'empty is-loading'),
     );
   }
+  renderChart();
   void renderPiCurrent();
   if (sessionId) void loadSessionEditState(sessionId, { silent: true });
 });

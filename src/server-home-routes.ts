@@ -704,7 +704,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       for (const archiveName of archivedFiles) {
         await removeArchivedPiFile(dataDir, archiveName);
       }
-      const publicBody = activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
+      const publicBody =
+        activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
       if (publicResult.blocked.length > 0 && publicResult.purged.length === 0) {
         json(res, 409, {
           error:

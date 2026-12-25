@@ -114,6 +114,10 @@ let homeDuplicateSessionTotal = 0;
 let homeOlderDuplicateTotal = 0;
 let homeOlderDuplicatePiTotal: number | null = null;
 let homeOlderDuplicateLoomTotal: number | null = null;
+let homeOlderDuplicatePiOnlyGroupTotal = 0;
+let homeOlderDuplicatePiOnlyNewestPiTotal = 0;
+let homeOlderDuplicateLoomOnlyGroupTotal = 0;
+let homeOlderDuplicateLoomOnlyNewestPiTotal = 0;
 const expandedDuplicateGroups = new Set<string>();
 let homeGroupCheckboxes = new Map<string, { checkbox: HTMLInputElement; rowKeys: string[] }>();
 let selectOlderDuplicatesMatching = false;
@@ -125,6 +129,7 @@ let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
 let homeSelectablePiTotal: number | null = null;
 let homeSelectableLoomTotal: number | null = null;
+let homePiHistoryTotal: number | null = null;
 
 const sessionSortColumns: { key: SessionSort; id: string }[] = [
   { key: 'requests', id: 'sort-requests' },
@@ -374,6 +379,10 @@ function setHomeView(next: HomeView): void {
     homeOlderDuplicateTotal = 0;
     homeOlderDuplicatePiTotal = null;
     homeOlderDuplicateLoomTotal = null;
+    homeOlderDuplicatePiOnlyGroupTotal = 0;
+    homeOlderDuplicatePiOnlyNewestPiTotal = 0;
+    homeOlderDuplicateLoomOnlyGroupTotal = 0;
+    homeOlderDuplicateLoomOnlyNewestPiTotal = 0;
     expandedDuplicateGroups.clear();
   }
   selectAllMatching = false;
@@ -593,6 +602,266 @@ function applyPendingHomeDeletes(
   };
 }
 
+function duplicateGroupStats(groups: HomeDuplicateGroup[]): {
+  groups: number;
+  sessions: number;
+  older: number;
+  pi: number;
+  loom: number;
+  olderPi: number;
+  olderLoom: number;
+} {
+  let sessions = 0;
+  let pi = 0;
+  let older = 0;
+  let olderPi = 0;
+  for (const group of groups) {
+    sessions += group.rows.length;
+    for (const [index, row] of group.rows.entries()) {
+      const isPi = row.source?.status === 'available';
+      if (isPi) pi++;
+      if (index > 0) {
+        older++;
+        if (isPi) olderPi++;
+      }
+    }
+  }
+  return {
+    groups: groups.length,
+    sessions,
+    older,
+    pi,
+    loom: Math.max(0, sessions - pi),
+    olderPi,
+    olderLoom: Math.max(0, older - olderPi),
+  };
+}
+
+function duplicateCollapseStats(groups: HomeDuplicateGroup[]): {
+  piOnlyGroups: number;
+  piOnlyNewestPi: number;
+  loomOnlyGroups: number;
+  loomOnlyNewestPi: number;
+} {
+  let piOnlyGroups = 0;
+  let piOnlyNewestPi = 0;
+  let loomOnlyGroups = 0;
+  let loomOnlyNewestPi = 0;
+  for (const group of groups) {
+    if (group.rows.length < 2) continue;
+    const newestPi = group.rows[0]?.source?.status === 'available';
+    const older = group.rows.slice(1);
+    if (older.every((row) => row.source?.status === 'available')) {
+      piOnlyGroups++;
+      if (newestPi) piOnlyNewestPi++;
+    } else if (older.every((row) => row.source?.status !== 'available')) {
+      loomOnlyGroups++;
+      if (newestPi) loomOnlyNewestPi++;
+    }
+  }
+  return { piOnlyGroups, piOnlyNewestPi, loomOnlyGroups, loomOnlyNewestPi };
+}
+
+function applyPendingDuplicateGroups(
+  groups: HomeDuplicateGroup[],
+  query: string,
+  workspace: string,
+  model: string,
+  provider: string,
+): {
+  groups: HomeDuplicateGroup[];
+  removed: { total: number; pi: number; loom: number };
+  deletingAllOlder: boolean;
+} {
+  const filterKey = allFilterKey(query, workspace, model, provider, 'duplicates_older');
+  const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
+  const deletingOlder = deleting.loom || deleting.pi;
+  const deletingAllOlder = deleting.loom && deleting.pi;
+  if (!pendingHomeDeletes.size && !deletingOlder) {
+    return { groups, removed: { total: 0, pi: 0, loom: 0 }, deletingAllOlder: false };
+  }
+  let removedTotal = 0;
+  let removedPi = 0;
+  let removedLoom = 0;
+  const nextGroups: HomeDuplicateGroup[] = [];
+  for (const group of groups) {
+    const newest = [...group.rows].sort(
+      (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
+    )[0];
+    const rows: HomeSessionRow[] = [];
+    for (const row of group.rows) {
+      const isPi = row.source?.status === 'available';
+      const remove =
+        pendingHomeDeletes.has(row.key) ||
+        (deletingOlder && row.key !== newest?.key && (isPi ? deleting.pi : deleting.loom));
+      if (remove) {
+        removedTotal++;
+        if (isPi) removedPi++;
+        else removedLoom++;
+        continue;
+      }
+      rows.push(row);
+    }
+    if (rows.length < 2) continue;
+    let totalRequests = 0;
+    let totalTokens = 0;
+    let totalCost = 0;
+    let costCovered = 0;
+    let latestUpdated: string | null = null;
+    for (const row of rows) {
+      totalRequests += row.requests;
+      totalTokens += row.tokens ?? 0;
+      if (row.cost.covered > 0) {
+        totalCost += row.cost.amount;
+        costCovered += row.cost.covered;
+      }
+      if (row.updated && (!latestUpdated || row.updated > latestUpdated))
+        latestUpdated = row.updated;
+    }
+    nextGroups.push({
+      ...group,
+      rows,
+      count: rows.length,
+      totalRequests,
+      totalTokens,
+      totalCost,
+      costCovered,
+      latestUpdated,
+    });
+  }
+  return {
+    groups: nextGroups,
+    removed: { total: removedTotal, pi: removedPi, loom: removedLoom },
+    deletingAllOlder,
+  };
+}
+
+function duplicatePendingCounts(input: {
+  groupTotal: number;
+  sessionTotal: number;
+  olderTotal: number;
+  olderPiTotal: number | null;
+  olderLoomTotal: number | null;
+  olderDuplicatePiOnlyGroupTotal: number;
+  olderDuplicatePiOnlyNewestPiTotal: number;
+  olderDuplicateLoomOnlyGroupTotal: number;
+  olderDuplicateLoomOnlyNewestPiTotal: number;
+  selectableTotal: number;
+  selectablePiTotal: number | null;
+  selectableLoomTotal: number | null;
+  trashTotal: number;
+  deleting: { loom: boolean; pi: boolean };
+  deletingAllOlder: boolean;
+  pageRemovedTotal: number;
+  pageDelta: {
+    groups: number;
+    sessions: number;
+    older: number;
+    olderPi: number;
+    olderLoom: number;
+    pi: number;
+    loom: number;
+  };
+}): {
+  groupTotal: number;
+  sessionTotal: number;
+  olderTotal: number;
+  olderPiTotal: number | null;
+  olderLoomTotal: number | null;
+  selectableTotal: number;
+  selectablePiTotal: number | null;
+  selectableLoomTotal: number | null;
+  trashTotal: number;
+} {
+  const {
+    groupTotal,
+    sessionTotal,
+    olderTotal,
+    olderPiTotal,
+    olderLoomTotal,
+    olderDuplicatePiOnlyGroupTotal,
+    olderDuplicatePiOnlyNewestPiTotal,
+    olderDuplicateLoomOnlyGroupTotal,
+    olderDuplicateLoomOnlyNewestPiTotal,
+    selectableTotal,
+    selectablePiTotal,
+    selectableLoomTotal,
+    trashTotal,
+    deleting,
+    deletingAllOlder,
+    pageRemovedTotal,
+    pageDelta,
+  } = input;
+  if (deletingAllOlder) {
+    return {
+      groupTotal: 0,
+      sessionTotal: 0,
+      olderTotal: 0,
+      olderPiTotal: olderPiTotal === null ? null : 0,
+      olderLoomTotal: olderLoomTotal === null ? null : 0,
+      selectableTotal: 0,
+      selectablePiTotal: selectablePiTotal === null ? null : 0,
+      selectableLoomTotal: selectableLoomTotal === null ? null : 0,
+      trashTotal: trashTotal + olderTotal,
+    };
+  }
+  const deletingOneOlder = deleting.loom || deleting.pi;
+  if (!deletingOneOlder) {
+    return {
+      groupTotal: Math.max(0, groupTotal - pageDelta.groups),
+      sessionTotal: Math.max(0, sessionTotal - pageDelta.sessions),
+      olderTotal: Math.max(0, olderTotal - pageDelta.older),
+      olderPiTotal: olderPiTotal === null ? null : Math.max(0, olderPiTotal - pageDelta.olderPi),
+      olderLoomTotal:
+        olderLoomTotal === null ? null : Math.max(0, olderLoomTotal - pageDelta.olderLoom),
+      selectableTotal: Math.max(0, selectableTotal - pageDelta.sessions),
+      selectablePiTotal:
+        selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - pageDelta.pi),
+      selectableLoomTotal:
+        selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - pageDelta.loom),
+      trashTotal: trashTotal + pageRemovedTotal,
+    };
+  }
+  const fallbackOlder = deleting.pi ? pageDelta.olderPi : pageDelta.olderLoom;
+  const globalOlder = deleting.pi
+    ? (olderPiTotal ?? fallbackOlder)
+    : (olderLoomTotal ?? fallbackOlder);
+  const removedOlder = Math.max(0, globalOlder);
+  const collapseGroups = Math.max(
+    0,
+    deleting.pi ? olderDuplicatePiOnlyGroupTotal : olderDuplicateLoomOnlyGroupTotal,
+  );
+  const collapseNewestPi = Math.max(
+    0,
+    Math.min(
+      collapseGroups,
+      deleting.pi ? olderDuplicatePiOnlyNewestPiTotal : olderDuplicateLoomOnlyNewestPiTotal,
+    ),
+  );
+  const collapseNewestLoom = Math.max(0, collapseGroups - collapseNewestPi);
+  const nextSession = Math.max(0, sessionTotal - removedOlder - collapseGroups);
+  return {
+    groupTotal: Math.max(0, groupTotal - collapseGroups),
+    sessionTotal: nextSession,
+    olderTotal: Math.max(0, olderTotal - removedOlder),
+    olderPiTotal: olderPiTotal === null ? null : deleting.pi ? 0 : olderPiTotal,
+    olderLoomTotal: olderLoomTotal === null ? null : deleting.loom ? 0 : olderLoomTotal,
+    selectableTotal: nextSession,
+    selectablePiTotal:
+      selectablePiTotal === null
+        ? null
+        : Math.max(0, selectablePiTotal - (deleting.pi ? removedOlder : 0) - collapseNewestPi),
+    selectableLoomTotal:
+      selectableLoomTotal === null
+        ? null
+        : Math.max(
+            0,
+            selectableLoomTotal - (deleting.loom ? removedOlder : 0) - collapseNewestLoom,
+          ),
+    trashTotal: trashTotal + removedOlder,
+  };
+}
+
 function syncHomeSelectionControls(): void {
   const {
     selectAllSessions,
@@ -753,10 +1022,19 @@ function syncHomeSelectionControls(): void {
 
 async function deleteSelectedHomeSessions(): Promise<void> {
   if (homeSessionActionPending) return;
-  const isTrashPurge = homeView === 'trash';
+  // 冻结打开确认框时的筛选范围，避免确认期间搜索防抖或筛选变化扩大提交范围。
+  const scope = {
+    view: homeView,
+    query: sessionQuery,
+    workspace: sessionWorkspace,
+    model: sessionModelFilter,
+    provider: sessionProviderFilter,
+    quickFilter: sessionQuickFilter,
+  };
+  const isTrashPurge = scope.view === 'trash';
   const isOlderDuplicatesAll =
     !isTrashPurge &&
-    sessionQuickFilter === 'duplicates' &&
+    scope.quickFilter === 'duplicates' &&
     selectOlderDuplicatesMatching &&
     homeOlderDuplicateTotal > 0;
   const allTotal = isOlderDuplicatesAll
@@ -787,17 +1065,14 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
   let archivePiFiles = false;
-  const displayedModelLabel = sessionModelFilter
-    ? formatSessionModelLabel(
-        displayModel(sessionModelFilter),
-        displayProvider(sessionProviderFilter),
-      )
+  const displayedModelLabel = scope.model
+    ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
     : '';
-  const activeSpec = homeView === 'active' ? quickFilterSpec(sessionQuickFilter) : undefined;
+  const activeSpec = scope.view === 'active' ? quickFilterSpec(scope.quickFilter) : undefined;
   const filterScopeText = [
-    sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
+    scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
-    sessionQuery ? `匹配「${sessionQuery}」的` : '',
+    scope.query ? `匹配「${scope.query}」的` : '',
     isOlderDuplicatesAll
       ? '重复标题中保留最新后的旧'
       : activeSpec && activeSpec.key !== 'duplicates'
@@ -805,9 +1080,9 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         : '',
   ].join('');
   const filterScopePartsEn = [
-    sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
+    scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
-    sessionQuery ? `matching "${sessionQuery}"` : '',
+    scope.query ? `matching "${scope.query}"` : '',
     isOlderDuplicatesAll
       ? '(older duplicates, keeping latest per title)'
       : activeSpec && activeSpec.key !== 'duplicates'
@@ -1118,14 +1393,14 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     : chosen.filter((item) => (item.hasPiHistory ? finalState.includePi : finalState.includeLoom));
   if (!isAllMatching && !targetChosen.length) return;
   const expiresAt = new Date(Date.now() + trashRetentionDays * 86_400_000).toISOString();
-  const activeQuery = sessionQuery;
-  const activeWorkspace = sessionWorkspace;
-  const activeModel = sessionModelFilter;
-  const activeProvider = sessionProviderFilter;
+  const activeQuery = scope.query;
+  const activeWorkspace = scope.workspace;
+  const activeModel = scope.model;
+  const activeProvider = scope.provider;
   const activeDeleteFilter = isOlderDuplicatesAll
     ? 'duplicates_older'
-    : homeView === 'active' && sessionQuickFilter !== '' && sessionQuickFilter !== 'duplicates'
-      ? sessionQuickFilter
+    : scope.view === 'active' && scope.quickFilter !== '' && scope.quickFilter !== 'duplicates'
+      ? scope.quickFilter
       : '';
   const filterKey = allFilterKey(
     activeQuery,
@@ -1134,7 +1409,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     activeProvider,
     activeDeleteFilter,
   );
-  const actionView = homeView;
+  const actionView = scope.view;
   selectAllMatching = false;
   selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
@@ -1163,27 +1438,86 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     }
   }
   if (homeState.rows !== undefined) {
-    const effective = applyPendingHomeDeletes(
-      homeState.rows,
-      homeSessionTotal,
-      homeTrashTotal,
-      homeSelectableTotal,
-      homeSelectablePiTotal,
-      homeSelectableLoomTotal,
-      activeQuery,
-      activeWorkspace,
-      actionView,
-      activeModel,
-      activeProvider,
-      actionView === 'active' ? sessionQuickFilter : '',
-    );
-    homeState.rows = effective.rows;
-    homeSessionTotal = effective.total;
-    homeTrashTotal = effective.trashTotal;
-    homeSelectableTotal = effective.selectableTotal;
-    homeSelectablePiTotal = effective.selectablePiTotal;
-    homeSelectableLoomTotal = effective.selectableLoomTotal;
-    renderHomeList();
+    if (actionView === 'active' && scope.quickFilter === 'duplicates') {
+      const before = homeDuplicateGroups;
+      const filtered = applyPendingDuplicateGroups(
+        before,
+        activeQuery,
+        activeWorkspace,
+        activeModel,
+        activeProvider,
+      );
+      const beforeStats = duplicateGroupStats(before);
+      const afterStats = duplicateGroupStats(filtered.groups);
+      homeDuplicateGroups = filtered.groups;
+      homeState.rows = filtered.groups.flatMap((group) => group.rows);
+      const duplicateFilterKey = allFilterKey(
+        activeQuery,
+        activeWorkspace,
+        activeModel,
+        activeProvider,
+        'duplicates_older',
+      );
+      const counts = duplicatePendingCounts({
+        groupTotal: homeSessionTotal,
+        sessionTotal: homeDuplicateSessionTotal,
+        olderTotal: homeOlderDuplicateTotal,
+        olderPiTotal: homeOlderDuplicatePiTotal,
+        olderLoomTotal: homeOlderDuplicateLoomTotal,
+        olderDuplicatePiOnlyGroupTotal: homeOlderDuplicatePiOnlyGroupTotal,
+        olderDuplicatePiOnlyNewestPiTotal: homeOlderDuplicatePiOnlyNewestPiTotal,
+        olderDuplicateLoomOnlyGroupTotal: homeOlderDuplicateLoomOnlyGroupTotal,
+        olderDuplicateLoomOnlyNewestPiTotal: homeOlderDuplicateLoomOnlyNewestPiTotal,
+        selectableTotal: homeSelectableTotal,
+        selectablePiTotal: homeSelectablePiTotal,
+        selectableLoomTotal: homeSelectableLoomTotal,
+        trashTotal: homeTrashTotal,
+        deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
+        deletingAllOlder: filtered.deletingAllOlder,
+        pageDelta: {
+          groups: Math.max(0, beforeStats.groups - afterStats.groups),
+          sessions: Math.max(0, beforeStats.sessions - afterStats.sessions),
+          older: Math.max(0, beforeStats.older - afterStats.older),
+          olderPi: Math.max(0, beforeStats.olderPi - afterStats.olderPi),
+          olderLoom: Math.max(0, beforeStats.olderLoom - afterStats.olderLoom),
+          pi: Math.max(0, beforeStats.pi - afterStats.pi),
+          loom: Math.max(0, beforeStats.loom - afterStats.loom),
+        },
+        pageRemovedTotal: filtered.removed.total,
+      });
+      homeSessionTotal = counts.groupTotal;
+      homeDuplicateSessionTotal = counts.sessionTotal;
+      homeOlderDuplicateTotal = counts.olderTotal;
+      homeOlderDuplicatePiTotal = counts.olderPiTotal;
+      homeOlderDuplicateLoomTotal = counts.olderLoomTotal;
+      homeSelectableTotal = counts.selectableTotal;
+      homeSelectablePiTotal = counts.selectablePiTotal;
+      homeSelectableLoomTotal = counts.selectableLoomTotal;
+      homeTrashTotal = counts.trashTotal;
+      renderHomeList();
+    } else {
+      const effective = applyPendingHomeDeletes(
+        homeState.rows,
+        homeSessionTotal,
+        homeTrashTotal,
+        homeSelectableTotal,
+        homeSelectablePiTotal,
+        homeSelectableLoomTotal,
+        activeQuery,
+        activeWorkspace,
+        actionView,
+        activeModel,
+        activeProvider,
+        actionView === 'active' ? scope.quickFilter : '',
+      );
+      homeState.rows = effective.rows;
+      homeSessionTotal = effective.total;
+      homeTrashTotal = effective.trashTotal;
+      homeSelectableTotal = effective.selectableTotal;
+      homeSelectablePiTotal = effective.selectablePiTotal;
+      homeSelectableLoomTotal = effective.selectableLoomTotal;
+      renderHomeList();
+    }
   } else {
     syncHomeViewControls();
     syncHomeSelectionControls();
@@ -1226,17 +1560,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (result.activeBlocked?.length) {
-        homeEnv.onShowError(
-          new Error(
-            t(
-              `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
-              `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
-            ),
-          ),
-          errorScope,
-        );
-      } else if (result.piFileErrors?.length) {
+      if (result.piFileErrors?.length) {
         const firstReason = result.piFileErrors[0]?.error ?? '';
         homeEnv.onShowError(
           new Error(
@@ -1244,6 +1568,21 @@ async function deleteSelectedHomeSessions(): Promise<void> {
               `${result.piFileErrors.length} 个 Pi 会话文件未能移入回收站${firstReason ? `：${firstReason}` : '。'}`,
               `${result.piFileErrors.length} Pi session ${result.piFileErrors.length === 1 ? 'file' : 'files'} could not be moved to Trash${firstReason ? `: ${firstReason}` : '.'}`,
             ),
+          ),
+          errorScope,
+        );
+      } else if (result.activeBlocked?.length) {
+        homeEnv.onShowError(
+          new Error(
+            isTrashPurge
+              ? t(
+                  `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法永久清空，请先在 Pi 中关闭或切换会话。`,
+                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be purged. Close or switch away in Pi first.`,
+                )
+              : t(
+                  `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
+                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
+                ),
           ),
           errorScope,
         );
@@ -1303,6 +1642,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
 
 async function restoreSelectedTrashedSessions(): Promise<void> {
   if (homeSessionActionPending || homeView !== 'trash') return;
+  const scope = {
+    query: sessionQuery,
+    workspace: sessionWorkspace,
+    model: sessionModelFilter,
+    provider: sessionProviderFilter,
+  };
   const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
   const isAllMatching = selectAllMatching && allTotal > 0;
   const chosen = [...selectedHomeSessions.values()];
@@ -1325,21 +1670,18 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
       availableLoomCount > 0) ||
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
-  const displayedModelLabel = sessionModelFilter
-    ? formatSessionModelLabel(
-        displayModel(sessionModelFilter),
-        displayProvider(sessionProviderFilter),
-      )
+  const displayedModelLabel = scope.model
+    ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
     : '';
   const filterScopeText = [
-    sessionWorkspace ? `路径「${workspaceFilterLabel(sessionWorkspace)}」中` : '',
+    scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
-    sessionQuery ? `匹配「${sessionQuery}」的` : '',
+    scope.query ? `匹配「${scope.query}」的` : '',
   ].join('');
   const filterScopePartsEn = [
-    sessionWorkspace ? `in workspace "${workspaceFilterLabel(sessionWorkspace)}"` : '',
+    scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
-    sessionQuery ? `matching "${sessionQuery}"` : '',
+    scope.query ? `matching "${scope.query}"` : '',
   ].filter(Boolean);
   const filterScopeSuffixEn = filterScopePartsEn.length ? ` ${filterScopePartsEn.join(' ')}` : '';
   const resolveCategoryState = () => {
@@ -1506,11 +1848,11 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
   const payload = isAllMatching
     ? {
         allMatching: true,
-        query: sessionQuery,
-        ...(sessionWorkspace ? { cwd: sessionWorkspace } : {}),
+        query: scope.query,
+        ...(scope.workspace ? { cwd: scope.workspace } : {}),
         ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
-        ...(sessionModelFilter ? { model: sessionModelFilter } : {}),
-        ...(sessionProviderFilter ? { provider: sessionProviderFilter } : {}),
+        ...(scope.model ? { model: scope.model } : {}),
+        ...(scope.provider ? { provider: scope.provider } : {}),
       }
     : {
         sessions: targetChosen.map((item) => ({
@@ -1793,8 +2135,21 @@ export function initHomeControls(): void {
   renderSessionSort();
 }
 
+function homePageCapturedCount(): number {
+  return homeState.rows?.reduce((sum, row) => sum + row.requests, 0) ?? 0;
+}
+
+export function homeVisibleHistoryCount(): number {
+  if (homeState.rows !== undefined) {
+    if (homePiHistoryTotal !== null) return Math.max(0, homePiHistoryTotal);
+    return Math.max(0, homeSelectablePiTotal ?? 0);
+  }
+  return piState.sources.filter((source) => !source.hidden).length;
+}
+
 export function renderHomeOverview(): void {
-  if (homeState.rows !== undefined || !homeState.pageReady) renderOverview([], [], true);
+  if (homeState.rows !== undefined || !homeState.pageReady)
+    renderOverview([], [], true, [], homePageCapturedCount());
   else renderHomeList();
 }
 
@@ -2028,7 +2383,7 @@ function renderHomeSummary(): void {
     typeof window !== 'undefined' && typeof window.scrollTo === 'function'
       ? { left: window.scrollX, top: window.scrollY }
       : null;
-  renderOverview([], [], true);
+  renderOverview([], [], true, [], homePageCapturedCount());
   syncHomeViewControls();
   renderWorkspaceOptions();
   renderSessionModelFilterChip();
@@ -2625,7 +2980,7 @@ function renderHomeSummary(): void {
 
 export function renderHomeList(): void {
   if (!homeState.pageReady) {
-    renderOverview([], [], true);
+    renderOverview([], [], true, [], 0);
     el('session-count').textContent = t('正在加载会话列表…', 'Loading sessions…');
     return;
   }
@@ -2937,6 +3292,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const page = await api<{
     total: number;
     trashTotal?: number;
+    activePiTotal?: number;
+    trashPiTotal?: number;
     selectableTotal?: number;
     selectablePiTotal?: number;
     selectableLoomTotal?: number;
@@ -2945,6 +3302,10 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     olderDuplicateTotal?: number;
     olderDuplicatePiTotal?: number;
     olderDuplicateLoomTotal?: number;
+    olderDuplicatePiOnlyGroupTotal?: number;
+    olderDuplicatePiOnlyNewestPiTotal?: number;
+    olderDuplicateLoomOnlyGroupTotal?: number;
+    olderDuplicateLoomOnlyNewestPiTotal?: number;
     groups?: HomeDuplicateGroup[];
     workspaces?: HomeWorkspaceSummary[];
     sources: PiSource[];
@@ -2976,6 +3337,11 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           : Math.max(0, page.total - page.rows.filter((row) => row.loomDeleted).length);
     const rawSelectablePi =
       typeof page.selectablePiTotal === 'number' ? page.selectablePiTotal : null;
+    const rawPiHistoryTotal =
+      typeof page.activePiTotal === 'number' || typeof page.trashPiTotal === 'number'
+        ? (typeof page.activePiTotal === 'number' ? page.activePiTotal : 0) +
+          (typeof page.trashPiTotal === 'number' ? page.trashPiTotal : 0)
+        : null;
     const rawSelectableLoom =
       typeof page.selectableLoomTotal === 'number'
         ? page.selectableLoomTotal
@@ -2983,29 +3349,146 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           ? Math.max(0, rawSelectable - rawSelectablePi)
           : null;
     const nextWorkspaces = Array.isArray(page.workspaces) ? page.workspaces : [];
-    const nextGroups =
+    const duplicateFilter =
       requestQuickFilter === 'duplicates' && Array.isArray(page.groups)
-        ? page.groups
-            .map((group) => {
-              const remainingRows = group.rows.filter((row) => !pendingHomeDeletes.has(row.key));
-              return { ...group, rows: remainingRows, count: remainingRows.length };
-            })
-            .filter((group) => group.rows.length >= 2)
-        : [];
-    const effective =
-      requestQuickFilter === 'duplicates'
+        ? applyPendingDuplicateGroups(
+            page.groups,
+            requestQuery,
+            requestWorkspace,
+            requestModel,
+            requestProvider,
+          )
+        : null;
+    const nextGroups = duplicateFilter?.groups ?? [];
+    const duplicateBeforeStats =
+      duplicateFilter && Array.isArray(page.groups) ? duplicateGroupStats(page.groups) : null;
+    const duplicateAfterStats = duplicateFilter ? duplicateGroupStats(nextGroups) : null;
+    const duplicateDelta =
+      duplicateBeforeStats && duplicateAfterStats
         ? {
-            rows: nextGroups.flatMap((group) => group.rows),
-            total:
+            groups: Math.max(0, duplicateBeforeStats.groups - duplicateAfterStats.groups),
+            sessions: Math.max(0, duplicateBeforeStats.sessions - duplicateAfterStats.sessions),
+            older: Math.max(0, duplicateBeforeStats.older - duplicateAfterStats.older),
+            pi: Math.max(0, duplicateBeforeStats.pi - duplicateAfterStats.pi),
+            loom: Math.max(0, duplicateBeforeStats.loom - duplicateAfterStats.loom),
+            olderPi: Math.max(0, duplicateBeforeStats.olderPi - duplicateAfterStats.olderPi),
+            olderLoom: Math.max(0, duplicateBeforeStats.olderLoom - duplicateAfterStats.olderLoom),
+          }
+        : { groups: 0, sessions: 0, older: 0, pi: 0, loom: 0, olderPi: 0, olderLoom: 0 };
+    const duplicateDeletingAllOlder = Boolean(duplicateFilter?.deletingAllOlder);
+    const duplicateFilterKey = allFilterKey(
+      requestQuery,
+      requestWorkspace,
+      requestModel,
+      requestProvider,
+      'duplicates_older',
+    );
+    const duplicateSpansMultiplePages =
+      (typeof page.duplicateGroupTotal === 'number' ? page.duplicateGroupTotal : page.total) >
+      (Array.isArray(page.groups) ? page.groups.length : 0);
+    const pageCollapse = Array.isArray(page.groups) ? duplicateCollapseStats(page.groups) : null;
+    const fallbackCollapse = duplicateSpansMultiplePages ? null : pageCollapse;
+    const pagePiOnlyGroupTotal =
+      typeof page.olderDuplicatePiOnlyGroupTotal === 'number'
+        ? page.olderDuplicatePiOnlyGroupTotal
+        : (fallbackCollapse?.piOnlyGroups ?? 0);
+    const pagePiOnlyNewestPiTotal =
+      typeof page.olderDuplicatePiOnlyNewestPiTotal === 'number'
+        ? page.olderDuplicatePiOnlyNewestPiTotal
+        : (fallbackCollapse?.piOnlyNewestPi ?? 0);
+    const pageLoomOnlyGroupTotal =
+      typeof page.olderDuplicateLoomOnlyGroupTotal === 'number'
+        ? page.olderDuplicateLoomOnlyGroupTotal
+        : (fallbackCollapse?.loomOnlyGroups ?? 0);
+    const pageLoomOnlyNewestPiTotal =
+      typeof page.olderDuplicateLoomOnlyNewestPiTotal === 'number'
+        ? page.olderDuplicateLoomOnlyNewestPiTotal
+        : (fallbackCollapse?.loomOnlyNewestPi ?? 0);
+    const duplicateCounts =
+      requestQuickFilter === 'duplicates' && duplicateFilter && Array.isArray(page.groups)
+        ? duplicatePendingCounts({
+            groupTotal:
               typeof page.duplicateGroupTotal === 'number' ? page.duplicateGroupTotal : page.total,
-            trashTotal: rawTrashTotal,
+            sessionTotal:
+              typeof page.duplicateSessionTotal === 'number'
+                ? page.duplicateSessionTotal
+                : (duplicateBeforeStats?.sessions ??
+                  nextGroups.reduce((sum, g) => sum + g.count, 0)),
+            olderTotal:
+              typeof page.olderDuplicateTotal === 'number'
+                ? page.olderDuplicateTotal
+                : (duplicateBeforeStats?.older ?? 0),
+            olderPiTotal:
+              typeof page.olderDuplicatePiTotal === 'number' ? page.olderDuplicatePiTotal : null,
+            olderLoomTotal:
+              typeof page.olderDuplicateLoomTotal === 'number'
+                ? page.olderDuplicateLoomTotal
+                : null,
+            olderDuplicatePiOnlyGroupTotal: pagePiOnlyGroupTotal,
+            olderDuplicatePiOnlyNewestPiTotal: pagePiOnlyNewestPiTotal,
+            olderDuplicateLoomOnlyGroupTotal: pageLoomOnlyGroupTotal,
+            olderDuplicateLoomOnlyNewestPiTotal: pageLoomOnlyNewestPiTotal,
             selectableTotal:
               typeof page.duplicateSessionTotal === 'number'
                 ? page.duplicateSessionTotal
-                : nextGroups.reduce((sum, g) => sum + g.count, 0),
+                : (duplicateBeforeStats?.sessions ??
+                  nextGroups.reduce((sum, g) => sum + g.count, 0)),
             selectablePiTotal: rawSelectablePi,
             selectableLoomTotal: rawSelectableLoom,
-          }
+            trashTotal: rawTrashTotal,
+            deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
+            deletingAllOlder: duplicateDeletingAllOlder,
+            pageRemovedTotal: duplicateFilter.removed.total,
+            pageDelta: duplicateDelta,
+          })
+        : null;
+    const effective =
+      requestQuickFilter === 'duplicates'
+        ? duplicateCounts
+          ? {
+              rows: nextGroups.flatMap((group) => group.rows),
+              total: duplicateCounts.groupTotal,
+              trashTotal: duplicateCounts.trashTotal,
+              selectableTotal: duplicateCounts.selectableTotal,
+              selectablePiTotal: duplicateCounts.selectablePiTotal,
+              selectableLoomTotal: duplicateCounts.selectableLoomTotal,
+            }
+          : {
+              rows: nextGroups.flatMap((group) => group.rows),
+              total: duplicateDeletingAllOlder
+                ? 0
+                : Math.max(
+                    0,
+                    (typeof page.duplicateGroupTotal === 'number'
+                      ? page.duplicateGroupTotal
+                      : page.total) - duplicateDelta.groups,
+                  ),
+              trashTotal:
+                rawTrashTotal +
+                (duplicateDeletingAllOlder
+                  ? (page.olderDuplicateTotal ?? 0)
+                  : (duplicateFilter?.removed.total ?? 0)),
+              selectableTotal: duplicateDeletingAllOlder
+                ? 0
+                : Math.max(
+                    0,
+                    (typeof page.duplicateSessionTotal === 'number'
+                      ? page.duplicateSessionTotal
+                      : nextGroups.reduce((sum, g) => sum + g.count, 0)) - duplicateDelta.sessions,
+                  ),
+              selectablePiTotal:
+                rawSelectablePi === null
+                  ? null
+                  : duplicateDeletingAllOlder
+                    ? 0
+                    : Math.max(0, rawSelectablePi - duplicateDelta.pi),
+              selectableLoomTotal:
+                rawSelectableLoom === null
+                  ? null
+                  : duplicateDeletingAllOlder
+                    ? 0
+                    : Math.max(0, rawSelectableLoom - duplicateDelta.loom),
+            }
         : applyPendingHomeDeletes(
             page.rows,
             page.total,
@@ -3021,31 +3504,99 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
             requestQuickFilter,
           );
     const nextDuplicateSessionTotal =
-      requestQuickFilter === 'duplicates'
-        ? typeof page.duplicateSessionTotal === 'number'
-          ? page.duplicateSessionTotal
-          : nextGroups.reduce((sum, g) => sum + g.count, 0)
-        : 0;
+      requestQuickFilter === 'duplicates' ? effective.selectableTotal : 0;
     const nextOlderDuplicateTotal =
       requestQuickFilter === 'duplicates'
-        ? typeof page.olderDuplicateTotal === 'number'
-          ? page.olderDuplicateTotal
-          : Math.max(0, nextDuplicateSessionTotal - effective.total)
+        ? duplicateCounts
+          ? duplicateCounts.olderTotal
+          : duplicateDeletingAllOlder
+            ? 0
+            : typeof page.olderDuplicateTotal === 'number'
+              ? Math.max(0, page.olderDuplicateTotal - duplicateDelta.older)
+              : Math.max(0, nextDuplicateSessionTotal - effective.total)
         : 0;
     const nextOlderDuplicatePiTotal =
       requestQuickFilter === 'duplicates'
-        ? typeof page.olderDuplicatePiTotal === 'number'
-          ? page.olderDuplicatePiTotal
-          : null
+        ? duplicateCounts
+          ? duplicateCounts.olderPiTotal
+          : duplicateDeletingAllOlder
+            ? rawSelectablePi === null
+              ? null
+              : 0
+            : typeof page.olderDuplicatePiTotal === 'number'
+              ? Math.max(0, page.olderDuplicatePiTotal - duplicateDelta.olderPi)
+              : null
         : null;
     const nextOlderDuplicateLoomTotal =
       requestQuickFilter === 'duplicates'
-        ? typeof page.olderDuplicateLoomTotal === 'number'
-          ? page.olderDuplicateLoomTotal
-          : nextOlderDuplicatePiTotal !== null
-            ? Math.max(0, nextOlderDuplicateTotal - nextOlderDuplicatePiTotal)
-            : null
+        ? duplicateCounts
+          ? duplicateCounts.olderLoomTotal
+          : duplicateDeletingAllOlder
+            ? rawSelectableLoom === null
+              ? null
+              : 0
+            : typeof page.olderDuplicateLoomTotal === 'number'
+              ? Math.max(0, page.olderDuplicateLoomTotal - duplicateDelta.olderLoom)
+              : nextOlderDuplicatePiTotal !== null
+                ? Math.max(0, nextOlderDuplicateTotal - nextOlderDuplicatePiTotal)
+                : null
         : null;
+    const pageCollapseAfter = Array.isArray(page.groups)
+      ? duplicateCollapseStats(nextGroups)
+      : { piOnlyGroups: 0, piOnlyNewestPi: 0, loomOnlyGroups: 0, loomOnlyNewestPi: 0 };
+    const collapseBefore = pageCollapse ?? {
+      piOnlyGroups: 0,
+      piOnlyNewestPi: 0,
+      loomOnlyGroups: 0,
+      loomOnlyNewestPi: 0,
+    };
+    const collapsePageDelta = {
+      piOnlyGroups: Math.max(0, collapseBefore.piOnlyGroups - pageCollapseAfter.piOnlyGroups),
+      piOnlyNewestPi: Math.max(0, collapseBefore.piOnlyNewestPi - pageCollapseAfter.piOnlyNewestPi),
+      loomOnlyGroups: Math.max(0, collapseBefore.loomOnlyGroups - pageCollapseAfter.loomOnlyGroups),
+      loomOnlyNewestPi: Math.max(
+        0,
+        collapseBefore.loomOnlyNewestPi - pageCollapseAfter.loomOnlyNewestPi,
+      ),
+    };
+    const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
+    const nextPiOnlyGroupTotal =
+      requestQuickFilter !== 'duplicates'
+        ? 0
+        : duplicateCounts && pendingDeleting.pi
+          ? 0
+          : Math.max(
+              0,
+              pagePiOnlyGroupTotal - (duplicateCounts ? collapsePageDelta.piOnlyGroups : 0),
+            );
+    const nextPiOnlyNewestPiTotal =
+      requestQuickFilter !== 'duplicates'
+        ? 0
+        : duplicateCounts && pendingDeleting.pi
+          ? 0
+          : Math.max(
+              0,
+              pagePiOnlyNewestPiTotal - (duplicateCounts ? collapsePageDelta.piOnlyNewestPi : 0),
+            );
+    const nextLoomOnlyGroupTotal =
+      requestQuickFilter !== 'duplicates'
+        ? 0
+        : duplicateCounts && pendingDeleting.loom
+          ? 0
+          : Math.max(
+              0,
+              pageLoomOnlyGroupTotal - (duplicateCounts ? collapsePageDelta.loomOnlyGroups : 0),
+            );
+    const nextLoomOnlyNewestPiTotal =
+      requestQuickFilter !== 'duplicates'
+        ? 0
+        : duplicateCounts && pendingDeleting.loom
+          ? 0
+          : Math.max(
+              0,
+              pageLoomOnlyNewestPiTotal -
+                (duplicateCounts ? collapsePageDelta.loomOnlyNewestPi : 0),
+            );
     const changed =
       JSON.stringify([
         homeState.rows,
@@ -3054,11 +3605,16 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeOlderDuplicateTotal,
         homeOlderDuplicatePiTotal,
         homeOlderDuplicateLoomTotal,
+        homeOlderDuplicatePiOnlyGroupTotal,
+        homeOlderDuplicatePiOnlyNewestPiTotal,
+        homeOlderDuplicateLoomOnlyGroupTotal,
+        homeOlderDuplicateLoomOnlyNewestPiTotal,
         homeSessionTotal,
         homeTrashTotal,
         homeSelectableTotal,
         homeSelectablePiTotal,
         homeSelectableLoomTotal,
+        homePiHistoryTotal,
         homeWorkspaces,
         homeState.rowsStale,
         homeState.rowsPending,
@@ -3077,11 +3633,16 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         nextOlderDuplicateTotal,
         nextOlderDuplicatePiTotal,
         nextOlderDuplicateLoomTotal,
+        nextPiOnlyGroupTotal,
+        nextPiOnlyNewestPiTotal,
+        nextLoomOnlyGroupTotal,
+        nextLoomOnlyNewestPiTotal,
         effective.total,
         effective.trashTotal,
         effective.selectableTotal,
         effective.selectablePiTotal,
         effective.selectableLoomTotal,
+        rawPiHistoryTotal,
         nextWorkspaces,
         page.stale,
         page.pending,
@@ -3099,11 +3660,16 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeOlderDuplicateTotal = nextOlderDuplicateTotal;
     homeOlderDuplicatePiTotal = nextOlderDuplicatePiTotal;
     homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
+    homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
+    homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
+    homeOlderDuplicateLoomOnlyGroupTotal = nextLoomOnlyGroupTotal;
+    homeOlderDuplicateLoomOnlyNewestPiTotal = nextLoomOnlyNewestPiTotal;
     homeSessionTotal = effective.total;
     homeTrashTotal = effective.trashTotal;
     homeSelectableTotal = effective.selectableTotal;
     homeSelectablePiTotal = effective.selectablePiTotal;
     homeSelectableLoomTotal = effective.selectableLoomTotal;
+    homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;
     homeState.rowsStale = page.stale ?? false;
     homeState.rowsPending = page.pending ?? 0;

@@ -768,6 +768,16 @@ export class HomeIndex {
       const pending = Number(
         this.db.prepare('SELECT COUNT(*) AS n FROM home_cache_dirty').get()?.n ?? 0,
       );
+      const globalPiCounts = this.db
+        .prepare(
+          `SELECT
+            COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
+            COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total
+          FROM home_session_rows`,
+        )
+        .get() as { active_pi_total?: number; trash_pi_total?: number } | undefined;
+      const globalActivePiTotal = Number(globalPiCounts?.active_pi_total ?? 0);
+      const globalTrashPiTotal = Number(globalPiCounts?.trash_pi_total ?? 0);
       if (duplicateMode) {
         let activeTotal = 0;
         let trashTotal = 0;
@@ -901,6 +911,22 @@ export class HomeIndex {
           0,
         );
         const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicatePiTotal);
+        const olderDuplicatePiOnlyGroups = allGroups.filter(
+          (g) =>
+            g.rows.length >= 2 && g.rows.slice(1).every((r) => r.source?.status === 'available'),
+        );
+        const olderDuplicateLoomOnlyGroups = allGroups.filter(
+          (g) =>
+            g.rows.length >= 2 && g.rows.slice(1).every((r) => r.source?.status !== 'available'),
+        );
+        const olderDuplicatePiOnlyGroupTotal = olderDuplicatePiOnlyGroups.length;
+        const olderDuplicatePiOnlyNewestPiTotal = olderDuplicatePiOnlyGroups.filter(
+          (g) => g.rows[0]?.source?.status === 'available',
+        ).length;
+        const olderDuplicateLoomOnlyGroupTotal = olderDuplicateLoomOnlyGroups.length;
+        const olderDuplicateLoomOnlyNewestPiTotal = olderDuplicateLoomOnlyGroups.filter(
+          (g) => g.rows[0]?.source?.status === 'available',
+        ).length;
         const pagedGroups = allGroups.slice(page * limit, (page + 1) * limit);
         const workspaces: HomeWorkspaceSummary[] = [...workspaceBuckets.entries()]
           .map(([bucketCwd, bucket]) => ({
@@ -920,6 +946,8 @@ export class HomeIndex {
           total: allGroups.length,
           activeTotal,
           trashTotal,
+          activePiTotal: globalActivePiTotal,
+          trashPiTotal: globalTrashPiTotal,
           selectableTotal: duplicateSessionTotal,
           selectablePiTotal,
           selectableLoomTotal,
@@ -928,6 +956,10 @@ export class HomeIndex {
           olderDuplicateTotal,
           olderDuplicatePiTotal,
           olderDuplicateLoomTotal,
+          olderDuplicatePiOnlyGroupTotal,
+          olderDuplicatePiOnlyNewestPiTotal,
+          olderDuplicateLoomOnlyGroupTotal,
+          olderDuplicateLoomOnlyNewestPiTotal,
           unresolvedTitleSessions,
           groups: pagedGroups,
           workspaces,
@@ -999,6 +1031,8 @@ export class HomeIndex {
           total: view === 'trash' ? trashTotal : activeTotal,
           activeTotal,
           trashTotal,
+          activePiTotal: globalActivePiTotal,
+          trashPiTotal: globalTrashPiTotal,
           selectableTotal,
           selectablePiTotal,
           selectableLoomTotal,
@@ -1098,6 +1132,8 @@ export class HomeIndex {
         total: view === 'trash' ? trashTotal : activeTotal,
         activeTotal,
         trashTotal,
+        activePiTotal: globalActivePiTotal,
+        trashPiTotal: globalTrashPiTotal,
         selectableTotal,
         selectablePiTotal,
         selectableLoomTotal,

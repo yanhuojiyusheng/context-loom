@@ -620,8 +620,7 @@ test('captured trash plus one remaining Pi source keeps both costs in overview t
     addPi('one', 1_000_000);
     addPi('two', 2_000_000);
     drain(store);
-    const amount = () =>
-      store.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const amount = () => store.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
     const before = amount();
     assert.ok(before > 0);
     store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);

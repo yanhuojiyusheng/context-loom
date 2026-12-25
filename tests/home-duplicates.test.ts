@@ -129,6 +129,10 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
       olderDuplicateTotal: number;
       olderDuplicatePiTotal: number;
       olderDuplicateLoomTotal: number;
+      olderDuplicatePiOnlyGroupTotal: number;
+      olderDuplicatePiOnlyNewestPiTotal: number;
+      olderDuplicateLoomOnlyGroupTotal: number;
+      olderDuplicateLoomOnlyNewestPiTotal: number;
       groups: Array<{
         groupKey: string;
         title: string;
@@ -144,6 +148,10 @@ test('GET /api/home/sessions?filter=duplicates groups duplicate titles with coun
     assert.equal(dupBody.olderDuplicateTotal, 3);
     assert.equal(dupBody.olderDuplicatePiTotal, 3);
     assert.equal(dupBody.olderDuplicateLoomTotal, 0);
+    assert.equal(dupBody.olderDuplicatePiOnlyGroupTotal, 2);
+    assert.equal(dupBody.olderDuplicatePiOnlyNewestPiTotal, 2);
+    assert.equal(dupBody.olderDuplicateLoomOnlyGroupTotal, 0);
+    assert.equal(dupBody.olderDuplicateLoomOnlyNewestPiTotal, 0);
     assert.equal(dupBody.groups.length, 2);
     // "Refactor CI" has newest update (Apr 4) so it comes first, followed by "Fix login bug" (Apr 3)
     assert.equal(dupBody.groups[0]?.groupKey, 'refactor ci');

@@ -1150,6 +1150,52 @@ test('session selects the first bounded page before filling metadata and polls b
   assert.equal(app.calls.filter((call) => call.path === rest).length, 1);
 });
 
+test('metadata completion re-reads the selected request detail when it changed', async () => {
+  const pending = {
+    ...request,
+    state: 'in_progress',
+    response: { ...request.response, complete: false, usage: undefined },
+  };
+  const completed = {
+    ...request,
+    state: 'complete',
+    response: { ...request.response, complete: true },
+  };
+  let detailCalls = 0;
+  const first = '/api/requests?session=session&view=page&limit=100';
+  const rest = '/api/requests?session=session&view=page&limit=0';
+  const app = await page('?session=session', [], undefined, [], {
+    [first]: {
+      records: [pending],
+      revision: 'r1',
+      total: 101,
+      limited: true,
+      unchanged: false,
+    },
+    [rest]: { records: [completed], revision: 'r2', total: 101, limited: false, unchanged: false },
+    [`${rest}&since=r2`]: {
+      records: [],
+      revision: 'r2',
+      total: 101,
+      limited: false,
+      unchanged: true,
+    },
+    '/api/requests/request-1': () => {
+      detailCalls += 1;
+      return detailCalls === 1 ? pending : completed;
+    },
+  });
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(detailCalls, 2, '补载列表发现选中请求变化后应重读详情');
+  assert.match(app.el('content').text(), /代理请求/);
+  assert.doesNotMatch(app.el('content').text(), /请求进行中/);
+  await app.poll();
+  assert.ok(app.calls.some((call) => call.path === `${rest}&since=r2`));
+  assert.equal(detailCalls, 2);
+});
+
 test('timed-out list bodies and status requests release polling and recover the connection', async () => {
   const deadlines: AbortController[] = [];
   const pending = (signal?: AbortSignal) =>
@@ -7200,6 +7246,152 @@ test('home search filters session titles, resets pagination, preserves sort, and
     app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
     basePath,
   );
+});
+
+test('home batch confirmation freezes the search scope when debounce or filters change mid-dialog', async () => {
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath = `${basePath}&view=trash`;
+  const searchPath = `${basePath}&q=foo`;
+  const trashSearchPath = `${basePath}&q=foo&view=trash`;
+  const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const activeRow = {
+    key: 'session:foo-1',
+    sessionId: 'foo-1',
+    sourceId: null,
+    conflict: false,
+    sessionName: 'foo one',
+    firstUser: null,
+    question: null,
+    requests: 2,
+    interrupted: 0,
+    tokens: 50,
+    tokenCount: 2,
+    model: 'test',
+    updated: '2026-11-15T00:00:00Z',
+    cost: { amount: 0, covered: 0, count: 2 },
+  };
+  const trashRow = { ...activeRow, loomDeleted: true, trashKind: 'loom' as const, expiresAt };
+  const summary = (total: number, rows: unknown[]) => ({
+    format: 'summary',
+    total,
+    trashTotal: total,
+    selectableTotal: total,
+    selectablePiTotal: 0,
+    selectableLoomTotal: total,
+    stale: false,
+    pending: 0,
+    hidden: [],
+    rows,
+  });
+  const selectMatching = async (app: Awaited<ReturnType<typeof page>>, query: string) => {
+    const input = app.el('session-search');
+    input.value = query;
+    input.listeners.keydown?.({ key: 'Enter' } as unknown as TestMouseEvent);
+    await tick();
+    const selectAll = app.el('select-all-sessions');
+    selectAll.checked = true;
+    selectAll.listeners.change?.();
+    selectAll.checked = false;
+    selectAll.listeners.change?.();
+  };
+  const clearSearchAndRunDebounce = async (app: Awaited<ReturnType<typeof page>>) => {
+    const input = app.el('session-search');
+    input.value = '';
+    input.listeners.input?.();
+    await app.poll();
+    await tick();
+  };
+
+  // Delete: clearing search during the confirmation keeps query=foo in the payload.
+  {
+    const app = await page('', [], undefined, [], {
+      [basePath]: summary(120, [activeRow]),
+      [searchPath]: summary(120, [activeRow]),
+      '/api/home/sessions/delete': { ok: true, deleted: [], purged: [], blocked: [] },
+    });
+    await selectMatching(app, 'foo');
+    const deleteButton = app.el('delete-sessions');
+    assert.equal(deleteButton.textContent, '删除全部匹配 (120)');
+    deleteButton.listeners.click?.();
+    assert.equal(app.el('confirm-modal').hidden, false);
+    assert.match(app.el('confirm-modal-message').textContent, /匹配「foo」/);
+    await clearSearchAndRunDebounce(app);
+    assert.equal(
+      app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
+      basePath,
+    );
+    assert.match(app.el('confirm-modal-message').textContent, /匹配「foo」/);
+    app.el('confirm-modal-ok').listeners.click?.();
+    app.el('confirm-modal-ok').listeners.click?.();
+    await tick();
+    await tick();
+    const call = app.calls.find((entry) => entry.path === '/api/home/sessions/delete');
+    assert(call);
+    assert.deepEqual(JSON.parse(call.body ?? '{}'), { allMatching: true, query: 'foo' });
+  }
+
+  // Purge: same race must not widen a trashed search scope to the whole recycle bin.
+  {
+    const app = await page('', [], undefined, [], {
+      [basePath]: summary(120, [activeRow]),
+      [trashPath]: summary(120, [trashRow]),
+      [trashSearchPath]: summary(120, [trashRow]),
+      '/api/home/sessions/purge': { ok: true, purged: [], blocked: [] },
+    });
+    app.el('home-view-trash').listeners.click?.();
+    await tick();
+    await tick();
+    await selectMatching(app, 'foo');
+    const deleteButton = app.el('delete-sessions');
+    assert.equal(deleteButton.textContent, '永久清空全部匹配 (120)');
+    deleteButton.listeners.click?.();
+    assert.equal(app.el('confirm-modal').hidden, false);
+    assert.match(app.el('confirm-modal-message').textContent, /回收站中匹配「foo」/);
+    await clearSearchAndRunDebounce(app);
+    assert.equal(
+      app.calls.filter((call) => call.path.startsWith('/api/home/sessions?')).at(-1)?.path,
+      trashPath,
+    );
+    assert.equal(app.el('confirm-modal').hidden, false);
+    app.el('confirm-modal-ok').listeners.click?.();
+    app.el('confirm-modal-ok').listeners.click?.();
+    await tick();
+    await tick();
+    await tick();
+    const call = app.calls.find((entry) => entry.path === '/api/home/sessions/purge');
+    assert(call);
+    assert.deepEqual(JSON.parse(call.body ?? '{}'), { allMatching: true, query: 'foo' });
+  }
+
+  // Restore: batch restore uses the same frozen query snapshot.
+  {
+    const app = await page('', [], undefined, [], {
+      [basePath]: summary(120, [activeRow]),
+      [trashPath]: summary(120, [trashRow]),
+      [trashSearchPath]: summary(120, [trashRow]),
+      '/api/home/sessions/restore': {
+        ok: true,
+        restored: [{ key: 'session:foo-1', sessionId: 'foo-1' }],
+        failed: [],
+      },
+    });
+    app.el('home-view-trash').listeners.click?.();
+    await tick();
+    await tick();
+    await selectMatching(app, 'foo');
+    const restoreButton = app.el('restore-sessions');
+    assert.equal(restoreButton.textContent, '恢复全部匹配 (120)');
+    restoreButton.listeners.click?.();
+    assert.equal(app.el('confirm-modal').hidden, false);
+    assert.match(app.el('confirm-modal-message').textContent, /回收站中匹配「foo」/);
+    await clearSearchAndRunDebounce(app);
+    app.el('confirm-modal-ok').listeners.click?.();
+    await tick();
+    await tick();
+    const call = app.calls.find((entry) => entry.path === '/api/home/sessions/restore');
+    assert(call);
+    assert.deepEqual(JSON.parse(call.body ?? '{}'), { allMatching: true, query: 'foo' });
+  }
 });
 
 test('home checkboxes select all, delete selected sessions, and double-click restores deleted Pi sessions', async () => {

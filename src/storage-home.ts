@@ -1071,7 +1071,7 @@ export function purgeExpiredTrash(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
     throw new Error('Invalid trash purge limit');
   let purgedCount = 0;
-  let archivedFiles: string[] = [];
+  const archivedFiles: string[] = [];
   const remaining = ctx.transaction(() => {
     const firstPage = ctx.db.prepare(
       'SELECT key, kind, session_id, summary, expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',

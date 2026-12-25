@@ -2050,8 +2050,17 @@ test('home sessions can be listed, filtered, deleted, and purged by workspace cw
         // Filtering by __none__ returns only the session without cwd.
         const noneRes = (await (
           await fetch(`${base}/api/home/sessions?format=summary&sort=updated&dir=desc&cwd=__none__`)
-        ).json()) as { total: number; rows: Array<{ sessionId: string }> };
+        ).json()) as {
+          total: number;
+          activePiTotal: number;
+          trashPiTotal: number;
+          selectablePiTotal: number;
+          rows: Array<{ sessionId: string }>;
+        };
         assert.equal(noneRes.total, 1);
+        assert.equal(noneRes.selectablePiTotal, 0);
+        assert.equal(noneRes.activePiTotal, 2);
+        assert.equal(noneRes.trashPiTotal, 0);
         assert.deepEqual(
           noneRes.rows.map((r) => r.sessionId),
           ['loom-no-cwd'],
@@ -2506,4 +2515,32 @@ test('HomeIndex.refresh does not overwrite fresher rows written concurrently by 
   const afterAba = index2.page(0, 10, 'updated', 'desc', '', 'trash');
   assert.equal(afterAba.total, 2);
   assert.equal(index2.page(0, 10, 'updated', 'desc', '', 'active').total, 0);
+});
+
+test('captured purge blocked by active Pi sources reports the active-session hint', async () => {
+  await fixture(async (storage, base) => {
+    await add(storage, 's', 0);
+    for (const id of ['one', 'two']) {
+      await storage.putPiSource({
+        id,
+        sessionId: 's',
+        path: `/${id}.jsonl`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    await storage.deleteHomeSessions([{ sessionId: 's', key: 'session:s' }]);
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+    const purgeRes = await fetch(`${base}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessions: [{ sessionId: 's', key: 'captured:s' }] }),
+    });
+    assert.equal(purgeRes.status, 409);
+    const body = (await purgeRes.json()) as { error: string; activeBlocked: string[] };
+    assert.deepEqual(body.activeBlocked, ['s']);
+    assert.match(body.error, /active in a running Pi process/);
+  });
 });
