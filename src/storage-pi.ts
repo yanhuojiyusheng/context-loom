@@ -1523,7 +1523,7 @@ export function rebindCleanedPiSource(
       ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(row.session_id);
     }
     ctx.db
-      .prepare('INSERT INTO pi_generations (source_id, generation) VALUES (?, 0)')
+      .prepare('INSERT OR IGNORE INTO pi_generations (source_id, generation) VALUES (?, 0)')
       .run(sourceId);
     return true;
   });

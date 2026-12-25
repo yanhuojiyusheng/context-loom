@@ -4,6 +4,7 @@ import { reconcileClonedHistorySteps } from './clone-usage.ts';
 import { snapshotPiReply } from './cost.ts';
 import {
   type CostRecord,
+  type ModelUsage,
   modelUsageByDay,
   reconcileSessionRecords,
   sumUsage,
@@ -67,7 +68,13 @@ export type StorageCostContext = {
   state: StorageCostState;
   home(): HomeIndex;
   transaction<T>(fn: () => T, budgetMs?: number): T;
-  list(sessionIds?: string[], persist?: boolean, limit?: number): RecordSummary[];
+  list(
+    sessionIds?: string[],
+    persist?: boolean,
+    limit?: number,
+    excludeCapturedTrash?: boolean,
+    includeTrashRecords?: boolean,
+  ): RecordSummary[];
   getOverviewRevision(): number;
   bumpOverviewRevision(): void;
   getPiHistoryBackfill(): PiHistoryBackfill | undefined;
@@ -416,6 +423,169 @@ export function listPiCostRecords(
   return JSON.parse(encoded) as Array<Record<string, unknown>>;
 }
 
+export function piHistoryRecordKey(record: Record<string, unknown>): string {
+  return JSON.stringify([record.id, record.contentHash]);
+}
+
+export function isArchivedPiHistoryRecord(
+  summary: Record<string, unknown>,
+  archivedHistory: ArchivedHistoryCoverage,
+): boolean {
+  const meta = summary.piHistory;
+  if (!meta || typeof meta !== 'object') return false;
+  const { sourceId, entryId, contentHash } = meta as Record<string, unknown>;
+  if (
+    typeof sourceId !== 'string' ||
+    typeof entryId !== 'string' ||
+    typeof contentHash !== 'string'
+  )
+    return false;
+  const coverage = archivedHistory.get(sourceId);
+  if (coverage === undefined) return false;
+  if (coverage === null) return true;
+  return coverage.has(JSON.stringify([entryId, contentHash]));
+}
+
+export type ArchivedHistoryCoverage = Map<string, Set<string> | null>;
+
+// Coverage entries are stored as a JSON array. Legacy entries are piHistoryRecordKey values
+// belonging to the row's primary source_id; multi-source entries are [sourceId, id, hash]
+// (or [sourceId] for "all history") so one archived cost row can keep coverage for several
+// sources without losing either source's history filter.
+export function decodeArchivedHistoryCoverage(
+  raw: unknown,
+  primarySourceId: string | null,
+): ArchivedHistoryCoverage {
+  const coverage: ArchivedHistoryCoverage = new Map();
+  if (raw === null || raw === undefined || raw === '') {
+    if (primarySourceId) coverage.set(primarySourceId, null);
+    return coverage;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch {
+    if (primarySourceId) coverage.set(primarySourceId, null);
+    return coverage;
+  }
+  if (!Array.isArray(parsed)) {
+    if (primarySourceId) coverage.set(primarySourceId, null);
+    return coverage;
+  }
+  for (const entry of parsed) {
+    if (typeof entry !== 'string') continue;
+    let nested: unknown;
+    try {
+      nested = JSON.parse(entry);
+    } catch {
+      nested = undefined;
+    }
+    if (Array.isArray(nested) && nested.length === 3 && typeof nested[0] === 'string') {
+      const sourceId = nested[0];
+      const key = JSON.stringify([nested[1], nested[2]]);
+      const existing = coverage.get(sourceId);
+      if (existing === undefined) coverage.set(sourceId, new Set([key]));
+      else if (existing !== null) existing.add(key);
+    } else if (Array.isArray(nested) && nested.length === 1 && typeof nested[0] === 'string') {
+      coverage.set(nested[0], null);
+    } else if (primarySourceId) {
+      const existing = coverage.get(primarySourceId);
+      if (existing === undefined) coverage.set(primarySourceId, new Set([entry]));
+      else if (existing !== null) existing.add(entry);
+    }
+  }
+  if (primarySourceId && !coverage.has(primarySourceId)) coverage.set(primarySourceId, new Set());
+  return coverage;
+}
+
+export function mergeArchivedHistoryCoverage(
+  target: ArchivedHistoryCoverage,
+  source: ArchivedHistoryCoverage,
+): void {
+  for (const [sourceId, coverage] of source) {
+    if (!target.has(sourceId)) {
+      target.set(sourceId, coverage === null ? null : new Set(coverage));
+      continue;
+    }
+    const existing = target.get(sourceId);
+    if (existing === null || coverage === null) target.set(sourceId, null);
+    else if (existing && coverage) for (const key of coverage) existing.add(key);
+  }
+}
+
+export function encodeArchivedHistoryCoverage(
+  coverage: ArchivedHistoryCoverage,
+  preferredPrimary: string | null,
+  omitPrimary = false,
+): { sourceId: string | null; coverage: string | null } {
+  const sources = [...coverage.keys()].sort();
+  const primary =
+    preferredPrimary && coverage.has(preferredPrimary) ? preferredPrimary : (sources[0] ?? null);
+  if (!primary) return { sourceId: null, coverage: null };
+  if (!omitPrimary && sources.length === 1 && coverage.get(primary) === null) {
+    return { sourceId: primary, coverage: null };
+  }
+  const entries: string[] = [];
+  for (const sourceId of sources) {
+    const keys = coverage.get(sourceId);
+    if (keys === null) {
+      entries.push(JSON.stringify([sourceId]));
+      continue;
+    }
+    if (!keys) continue;
+    for (const key of [...keys].sort()) {
+      if (sourceId === primary && !omitPrimary) {
+        entries.push(key);
+        continue;
+      }
+      let nested: unknown;
+      try {
+        nested = JSON.parse(key);
+      } catch {
+        nested = undefined;
+      }
+      if (Array.isArray(nested) && nested.length === 2) {
+        entries.push(JSON.stringify([sourceId, nested[0], nested[1]]));
+      } else {
+        entries.push(JSON.stringify([sourceId, key, null]));
+      }
+    }
+  }
+  return { sourceId: omitPrimary ? null : primary, coverage: JSON.stringify(entries) };
+}
+
+export function sourceHistoryCoverage(ctx: StorageCostContext, sourceId: string): string[] {
+  const keys = new Set<string>();
+  try {
+    for (const record of listPiCostRecords(ctx, sourceId)) keys.add(piHistoryRecordKey(record));
+  } catch {
+    // Requests storage keeps imported Pi history in records instead of pi_entries.
+  }
+  try {
+    const rows = ctx.db
+      .prepare(
+        `SELECT summary FROM records
+          WHERE json_extract(summary, '$.piHistory.sourceId') = ?`,
+      )
+      .all(sourceId) as Array<{ summary?: unknown }>;
+    for (const row of rows) {
+      try {
+        const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
+        const meta = summary.piHistory;
+        if (!meta || typeof meta !== 'object') continue;
+        const { entryId, contentHash } = meta as Record<string, unknown>;
+        if (typeof entryId !== 'string' || typeof contentHash !== 'string') continue;
+        keys.add(piHistoryRecordKey({ id: entryId, contentHash }));
+      } catch {
+        // Ignore malformed record summaries.
+      }
+    }
+  } catch {
+    // Ignore databases without recoverable record summaries.
+  }
+  return [...keys];
+}
+
 function sessionCostSources(ctx: StorageCostContext) {
   return ctx.db
     .prepare(`SELECT s.id, s.session_id AS sessionId, s.active_generation AS generation,
@@ -438,6 +608,52 @@ function cloneParticipantSources(sources: ReturnType<typeof sessionCostSources>)
   );
 }
 
+function historyCoverageFingerprint(coverage: Set<string> | null | undefined): string {
+  if (coverage === undefined) return '';
+  if (coverage === null) return 'all';
+  return createHash('sha256')
+    .update(JSON.stringify([...coverage].sort()))
+    .digest('hex');
+}
+
+function loadArchivedHistory(ctx: StorageCostContext): {
+  coverage: Map<string, Set<string> | null>;
+  totals: SessionCostTotal[];
+} {
+  const coverage = new Map<string, Set<string> | null>();
+  const totals: SessionCostTotal[] = [];
+  if (
+    !ctx.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_session_costs'")
+      .get()
+  )
+    return { coverage, totals };
+  const hasCoverage = ctx.db
+    .prepare('PRAGMA table_info(deleted_session_costs)')
+    .all()
+    .some((column) => column.name === 'coverage');
+  for (const row of ctx.db
+    .prepare(
+      `SELECT key, source_id, summary${hasCoverage ? ', coverage' : ', NULL AS coverage'}
+        FROM deleted_session_costs`,
+    )
+    .all()) {
+    const primary =
+      row.source_id !== null && row.source_id !== undefined ? String(row.source_id) : null;
+    mergeArchivedHistoryCoverage(coverage, decodeArchivedHistoryCoverage(row.coverage, primary));
+    try {
+      const summary = JSON.parse(String(row.summary)) as SessionCostTotal & {
+        rescanCosts?: unknown;
+      };
+      delete summary.rescanCosts;
+      totals.push(summary);
+    } catch {
+      /* Ignore malformed rows. */
+    }
+  }
+  return { coverage, totals };
+}
+
 /**
  * Only sources participating in a parent/child clone link share deduplication state; regular
  * sessions keep their own per-session cache entries and do not invalidate the clone group.
@@ -446,6 +662,7 @@ function cloneGroupFingerprint(
   ctx: StorageCostContext,
   sources: ReturnType<typeof sessionCostSources>,
   cloneSources: ReturnType<typeof sessionCostSources>,
+  archivedHistory: Map<string, Set<string> | null> = loadArchivedHistory(ctx).coverage,
 ): string {
   const counts = new Map<string, number>();
   for (const source of sources) {
@@ -455,8 +672,14 @@ function cloneGroupFingerprint(
   const sessionRevisions = [...new Set(cloneSources.map((source) => String(source.sessionId)))]
     .sort()
     .map((session) => [session, counts.get(session) ?? 0, ctx.home().revision(session)]);
+  const cloneCoverage = cloneSources.map((source) => [
+    String(source.id),
+    historyCoverageFingerprint(archivedHistory.get(String(source.id))),
+  ]);
   return createHash('sha256')
-    .update(JSON.stringify([getSessionTotalsVersion(), cloneSources, sessionRevisions]))
+    .update(
+      JSON.stringify([getSessionTotalsVersion(), cloneSources, sessionRevisions, cloneCoverage]),
+    )
     .digest('hex');
 }
 
@@ -467,7 +690,12 @@ export function sessionCostPreparation(ctx: StorageCostContext) {
   const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
   let clonesCached = false;
   if (cloneSources.length) {
-    const fingerprint = cloneGroupFingerprint(ctx, sources, cloneSources);
+    const fingerprint = cloneGroupFingerprint(
+      ctx,
+      sources,
+      cloneSources,
+      loadArchivedHistory(ctx).coverage,
+    );
     const cached = ctx.db
       .prepare('SELECT fingerprint FROM session_cost_totals WHERE scope = ?')
       .get('clones:group');
@@ -729,7 +957,7 @@ export function listSessionCostTotals(ctx: StorageCostContext): SessionCostTotal
   }
 }
 
-function summarizeCostRecords(records: readonly CostRecord[]): SessionCostTotal {
+export function summarizeCostRecords(records: readonly CostRecord[]): SessionCostTotal {
   let amount = 0,
     covered = 0;
   for (const record of records) {
@@ -810,6 +1038,74 @@ export function snapshotSessionCostTotal(
   return summarizeCostRecords(reconcileSessionRecords(history, actual));
 }
 
+export function mergeSessionCostTotals(
+  left: SessionCostTotal,
+  right: SessionCostTotal,
+): SessionCostTotal {
+  const modelUsage = new Map<string, ModelUsage>();
+  for (const item of [...(left.modelUsage ?? []), ...(right.modelUsage ?? [])]) {
+    const key = JSON.stringify([item.day, item.provider, item.model]);
+    const bucket = modelUsage.get(key);
+    if (bucket) {
+      bucket.tokens += item.tokens;
+      bucket.tokenCount += item.tokenCount;
+      bucket.amount += item.amount;
+      bucket.costCount += item.costCount;
+      bucket.count += item.count;
+    } else {
+      modelUsage.set(key, { ...item });
+    }
+  }
+  return {
+    amount: left.amount + right.amount,
+    covered: left.covered + right.covered,
+    count: left.count + right.count,
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    cachedTokens: left.cachedTokens + right.cachedTokens,
+    pairedInputTokens: left.pairedInputTokens + right.pairedInputTokens,
+    inputCount: left.inputCount + right.inputCount,
+    outputCount: left.outputCount + right.outputCount,
+    totalCount: left.totalCount + right.totalCount,
+    cachedCount: left.cachedCount + right.cachedCount,
+    modelUsage: [...modelUsage.values()].sort(
+      (a, b) =>
+        a.day.localeCompare(b.day) ||
+        a.provider.localeCompare(b.provider) ||
+        a.model.localeCompare(b.model),
+    ),
+  };
+}
+
+export function snapshotSessionRecordsCostTotal(
+  ctx: StorageCostContext,
+  sessionId: string,
+  sourceId: string | null,
+  recordIds: ReadonlySet<string>,
+  providedHistory?: Array<Record<string, unknown>>,
+): SessionCostTotal {
+  const archivedHistory = loadArchivedHistory(ctx).coverage;
+  const actual = ctx
+    .list([sessionId], !ctx.deferCostWrites, undefined, false, true)
+    .filter((record) => recordIds.has(String(record.id)))
+    .map((record) => ({
+      ...record.summary,
+      branchId: record.branchId,
+      createdAt: record.createdAt,
+    }))
+    .filter((record) => !isArchivedPiHistoryRecord(record, archivedHistory));
+  let history: Array<Record<string, unknown>> = providedHistory ?? [];
+  if (!providedHistory && sourceId) {
+    try {
+      history = listPiCostRecords(ctx, sourceId);
+    } catch {
+      history = [];
+    }
+  }
+  return summarizeCostRecords(reconcileSessionRecords(history, actual));
+}
+
 function* sessionCostTotalsSteps(
   ctx: StorageCostContext,
   preparedOnly = false,
@@ -834,44 +1130,23 @@ function* sessionCostTotalsSteps(
   const recordSessions = new Set<string>();
   // Captures without a session have no per-session index to resume from, and current databases
   // no longer produce them; keep the original materialization only for those legacy rows.
-  const deletedCostKeys = new Set<string>();
-  const deletedCostTotals: SessionCostTotal[] = [];
-  if (
-    ctx.db
-      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deleted_session_costs'")
-      .get()
-  ) {
-    for (const row of ctx.db.prepare('SELECT key, summary FROM deleted_session_costs').all()) {
-      deletedCostKeys.add(String(row.key));
-      try {
-        deletedCostTotals.push(JSON.parse(String(row.summary)) as SessionCostTotal);
-      } catch {
-        /* Ignore malformed rows. */
-      }
-    }
-  }
-  const trashedLoomSessions = new Set<string>(
-    ctx.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get()
-      ? ctx.db
-          .prepare("SELECT session_id FROM session_trash WHERE kind='loom'")
-          .all()
-          .map((row) => String(row.session_id))
-      : [],
-  );
-  const trashedLoomKeys = new Set<string>(
-    ctx.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get()
-      ? ctx.db
-          .prepare("SELECT key FROM session_trash WHERE kind='loom'")
-          .all()
-          .map((row) => String(row.key))
-      : [],
-  );
-  const sessionLoomCovered = (session: string) =>
-    trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`);
-  const capturedCovered = (session: string) =>
-    trashedLoomKeys.has(`captured:${session}`) && deletedCostKeys.has(`captured:${session}`);
-  // Records kept for a captured recycle-bin snapshot are excluded from active cost scopes, while
-  // requests created after the snapshot remain active.
+  const archivedState = loadArchivedHistory(ctx);
+  const archivedHistory = archivedState.coverage;
+  const deletedCostTotals = archivedState.totals;
+  const coverageFingerprint = (sourceId: string | undefined): string =>
+    sourceId ? historyCoverageFingerprint(archivedHistory.get(sourceId)) : '';
+  const filterArchivedHistory = (
+    sourceId: string,
+    history: Array<Record<string, unknown>>,
+  ): Array<Record<string, unknown>> => {
+    const coverage = archivedHistory.get(sourceId);
+    if (coverage === undefined) return history;
+    if (coverage === null) return [];
+    return history.filter((record) => !coverage.has(piHistoryRecordKey(record)));
+  };
+  // Records held by a Loom recycle-bin snapshot stay in the database for restore, but active
+  // scopes only count requests that are not hidden by any snapshot. The deleted snapshot itself
+  // contributes the hidden records' costs, so requests added after a snapshot remain visible.
   const capturedHidden = new Set(capturedTrashRecordIds(ctx.db));
   const capturedHiddenArg = JSON.stringify([...capturedHidden]);
   const visibleCaptureCheck = ctx.db.prepare(
@@ -886,8 +1161,8 @@ function* sessionCostTotalsSteps(
     visibleCaptureCache.set(session, visible);
     return visible;
   };
-  const filterCaptured = (session: string, records: Captures): Captures =>
-    capturedCovered(session) && capturedHidden.size
+  const filterCaptured = (_session: string, records: Captures): Captures =>
+    capturedHidden.size
       ? records.filter((record) => !capturedHidden.has(String(record.id)))
       : records;
   const unscoped = ctx.db
@@ -904,9 +1179,8 @@ function* sessionCostTotalsSteps(
     }
     for (const [session, records] of grouped) {
       recordSessions.add(session);
-      if (sessionLoomCovered(session)) continue;
       const visibleCaptures = filterCaptured(session, records);
-      if (capturedCovered(session) && !visibleCaptures.length) continue;
+      if (!visibleCaptures.length) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
@@ -926,8 +1200,7 @@ function* sessionCostTotalsSteps(
     for (const row of rows) {
       const session = String(row.session);
       recordSessions.add(session);
-      if (sessionLoomCovered(session)) continue;
-      if (capturedCovered(session) && !hasVisibleCaptures(session)) continue;
+      if (!hasVisibleCaptures(session)) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
@@ -940,12 +1213,11 @@ function* sessionCostTotalsSteps(
   }
   for (const source of sources) {
     const session = String(source.sessionId);
-    if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
     if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
     if (
       sourcesBySession.get(session)?.length === 1 &&
       recordSessions.has(session) &&
-      (!capturedCovered(session) || hasVisibleCaptures(session))
+      hasVisibleCaptures(session)
     )
       continue;
     scopes.push({
@@ -978,7 +1250,7 @@ function* sessionCostTotalsSteps(
   }
   const totals: SessionCostTotal[] = [];
   if (cloneSources.length) {
-    const groupFingerprint = cloneGroupFingerprint(ctx, sources, cloneSources);
+    const groupFingerprint = cloneGroupFingerprint(ctx, sources, cloneSources, archivedHistory);
     const cached = readCache.get('clones:group');
     if (cached?.fingerprint === groupFingerprint) {
       totals.push(...(JSON.parse(String(cached.summary)) as SessionCostTotal[]));
@@ -986,7 +1258,12 @@ function* sessionCostTotalsSteps(
     } else {
       const historyBySource: ReturnType<typeof listPiCostRecords>[] = [];
       for (const source of cloneSources) {
-        historyBySource.push(listPiCostRecords(ctx, String(source.id), undefined, preparedOnly));
+        historyBySource.push(
+          filterArchivedHistory(
+            String(source.id),
+            listPiCostRecords(ctx, String(source.id), undefined, preparedOnly),
+          ),
+        );
         yield;
       }
       // Clone files contain all branches, including replies no longer on the parent's current branch.
@@ -1054,7 +1331,9 @@ function* sessionCostTotalsSteps(
             entry.globalKey,
           ]),
         );
-        const actual = records.map(toActual);
+        const actual = records
+          .map(toActual)
+          .filter((record) => !isArchivedPiHistoryRecord(record, archivedHistory));
         const matched = reconcileSessionRecords(history, actual);
         const unique = matched.filter((record) => {
           const raw = record as Record<string, unknown>;
@@ -1085,20 +1364,32 @@ function* sessionCostTotalsSteps(
             source?.id,
             source?.generation,
             source?.offset,
+            coverageFingerprint(source ? String(source.id) : undefined),
             ctx.home().revision(item.session as string),
           ]),
         )
         .digest('hex');
       const cached = readCache.get(scope);
       if (cached?.fingerprint === fingerprint) {
-        totals.push(JSON.parse(String(cached.summary)) as SessionCostTotal);
+        const cachedTotal = JSON.parse(String(cached.summary)) as SessionCostTotal;
+        if (
+          !(
+            source &&
+            archivedHistory.has(String(source.id)) &&
+            cachedTotal.count === 0 &&
+            cachedTotal.amount === 0
+          )
+        )
+          totals.push(cachedTotal);
         yield;
         continue;
       }
       records = ctx.list([item.session as string], true);
     }
     if (item.session !== null) records = filterCaptured(item.session, records);
-    const actual = records.map(toActual);
+    const actual = records
+      .map(toActual)
+      .filter((record) => !isArchivedPiHistoryRecord(record, archivedHistory));
     fingerprint ??= createHash('sha256')
       .update(
         JSON.stringify([
@@ -1106,20 +1397,33 @@ function* sessionCostTotalsSteps(
           source?.id,
           source?.generation,
           source?.offset,
+          coverageFingerprint(source ? String(source.id) : undefined),
           actual,
         ]),
       )
       .digest('hex');
     const cached = readCache.get(scope);
     if (cached?.fingerprint === fingerprint) {
-      totals.push(JSON.parse(String(cached.summary)) as SessionCostTotal);
+      const cachedTotal = JSON.parse(String(cached.summary)) as SessionCostTotal;
+      if (
+        !(
+          source &&
+          archivedHistory.has(String(source.id)) &&
+          cachedTotal.count === 0 &&
+          cachedTotal.amount === 0
+        )
+      )
+        totals.push(cachedTotal);
       yield;
       continue;
     }
     const history = source
       ? listPiCostRecords(ctx, String(source.id), undefined, preparedOnly)
       : [];
-    const matched = reconcileSessionRecords(history, actual);
+    const matched = reconcileSessionRecords(
+      source ? filterArchivedHistory(String(source.id), history) : history,
+      actual,
+    );
     const total = summarizeCostRecords(matched);
     // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
     // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
@@ -1136,6 +1440,8 @@ function* sessionCostTotalsSteps(
       requests === 0 ? '' : updated,
     ].join(':');
     writeCache.run(scope, fingerprint, JSON.stringify(total), revision);
+    if (source && archivedHistory.has(String(source.id)) && total.count === 0 && total.amount === 0)
+      continue;
     totals.push(total);
     yield;
   }

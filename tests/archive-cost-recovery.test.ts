@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { PiSync } from '../src/pi-sync.ts';
+import { archiveAndRemovePiFile } from '../src/pi-trash.ts';
 import { createLoomServer } from '../src/server.ts';
 
 const SESSION_ID = 'sess-archive-cost-recovery';
@@ -224,6 +227,69 @@ test('archiving and restoring a priced Pi session keeps its cost single-counted'
       server.close((error) => (error ? reject(error) : resolve())),
     );
     await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive restore re-imports requests when the restored file reuses the archived inode', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-archive-cost-reuse-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(root, { recursive: true });
+  const file = join(root, `${SESSION_ID}.jsonl`);
+  const backup = join(dir, 'inode-backup.jsonl');
+  await writeFile(file, `${pricedPiSessionJsonl(SESSION_ID, '/repo/test')}\n`, 'utf8');
+  // Keep the original inode alive so the restored file gets the same dev:ino, like filesystems
+  // that hand the just-freed inode to the next file created in the same directory.
+  await link(file, backup);
+
+  const storage = new AsyncStorage(join(dataDir, 'loom.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  try {
+    await sync.scan('all');
+    await storage.refreshHomeSessions([SESSION_ID]);
+    const initial = (
+      await storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'active')
+    ).rows.find((row) => row.sessionId === SESSION_ID);
+    assert.ok(initial?.sourceId, 'priced active row before archive');
+    near(Number(initial.cost?.amount), SINGLE_COST, 'initial active row cost');
+    const sourceId = initial.sourceId;
+    const identity = String(initial.source?.identity ?? '');
+    assert.ok(identity, 'source identity present');
+
+    const archive = await archiveAndRemovePiFile({
+      dataDir,
+      roots: [root],
+      resolvedRoot: root,
+      filePath: file,
+      expectedIdentity: identity,
+    });
+    const deleted = await storage.deleteHomeSessions(
+      [{ key: initial.key, sessionId: SESSION_ID, sourceId }],
+      { archivedPiFiles: { [sourceId]: archive } },
+    );
+    assert.equal(deleted.blocked.length, 0, JSON.stringify(deleted));
+    assert.equal(existsSync(file), false, 'archive delete removes the Pi session file');
+
+    await link(backup, file);
+    const trashed = await storage.getTrashedSession({ sessionId: SESSION_ID });
+    assert.ok(trashed?.key, 'trashed Pi row exists');
+    assert.equal(await storage.restoreTrashedSession(trashed.key, identity), true);
+    sync.forgetSource(sourceId, file);
+    await sync.scan('all', { root, path: file, allowCleanedSession: true });
+    await storage.refreshHomeSessions([SESSION_ID]);
+
+    const restored = (
+      await storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'active')
+    ).rows.find((row) => row.sessionId === SESSION_ID);
+    assert.ok(restored?.sourceId, 'restored priced active row');
+    near(Number(restored.cost?.amount), SINGLE_COST, 'restored active row cost');
+    assert.equal(restored.cost?.covered, 1);
+    assert.equal(restored.cost?.count, 1);
+  } finally {
+    await sync.stop();
+    await storage.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

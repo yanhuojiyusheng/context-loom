@@ -56,6 +56,14 @@ export function isHomeSessionDeleteFilter(value: unknown): value is HomeSessionD
   );
 }
 export const noWorkspaceFilter = '__none__';
+const trashRowKeyPrefix = 'trash:';
+function homeRowStorageKey(row: Pick<HomeSessionRow, 'key' | 'loomDeleted'>): string {
+  return row.loomDeleted ? `${trashRowKeyPrefix}${row.key}` : row.key;
+}
+function publicHomeRowKey(key: unknown): string {
+  const stored = String(key);
+  return stored.startsWith(trashRowKeyPrefix) ? stored.slice(trashRowKeyPrefix.length) : stored;
+}
 
 export interface HomeDuplicateGroup {
   groupKey: string;
@@ -106,7 +114,7 @@ export interface HomeSessionRow {
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
-  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2`;
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2`;
 }
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;
@@ -205,7 +213,7 @@ export function createHomeSchema(db: DatabaseSync): void {
   CREATE INDEX IF NOT EXISTS session_trash_expires ON session_trash(expires_at);
   CREATE TABLE IF NOT EXISTS deleted_session_costs (
     key TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT,
-    summary TEXT NOT NULL, deleted_at TEXT NOT NULL
+    summary TEXT NOT NULL, deleted_at TEXT NOT NULL, coverage TEXT
   );
   CREATE INDEX IF NOT EXISTS deleted_session_costs_session ON deleted_session_costs(session_id);`);
   // Migrate any legacy pi_deleted_sessions rows into session_trash seamlessly.
@@ -281,6 +289,13 @@ export function createHomeSchema(db: DatabaseSync): void {
       .some((column) => column.name === 'record_ids')
   )
     db.exec('ALTER TABLE session_trash ADD COLUMN record_ids TEXT');
+  if (
+    !db
+      .prepare('PRAGMA table_info(deleted_session_costs)')
+      .all()
+      .some((column) => column.name === 'coverage')
+  )
+    db.exec('ALTER TABLE deleted_session_costs ADD COLUMN coverage TEXT');
   if (
     !db
       .prepare('PRAGMA table_info(home_cache_dirty)')
@@ -514,7 +529,7 @@ export class HomeIndex {
           for (const row of rows) {
             const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : null;
             insert.run(
-              row.key,
+              homeRowStorageKey(row),
               row.sessionId,
               row.sourceId,
               cwd,
@@ -578,7 +593,7 @@ export class HomeIndex {
         for (const row of rows) {
           const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : null;
           insert.run(
-            row.key,
+            homeRowStorageKey(row),
             row.sessionId,
             row.sourceId,
             cwd,
@@ -718,7 +733,7 @@ export class HomeIndex {
         }
       }
       targets.push({
-        key: String(row.key),
+        key: publicHomeRowKey(row.key),
         sessionId: String(row.session_id),
         sourceId: row.source_id === null ? null : String(row.source_id),
       });

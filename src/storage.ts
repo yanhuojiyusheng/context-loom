@@ -35,6 +35,8 @@ import {
   saveRequestCost as saveRequestCostImpl,
   sessionCostPreparation as sessionCostPreparationImpl,
   snapshotSessionCostTotal as snapshotSessionCostTotalImpl,
+  snapshotSessionRecordsCostTotal as snapshotSessionRecordsCostTotalImpl,
+  sourceHistoryCoverage as sourceHistoryCoverageImpl,
 } from './storage-costs.ts';
 import {
   applySessionContextEdit as applySessionContextEditImpl,
@@ -683,7 +685,8 @@ export class Storage {
       state: this.costState,
       home: () => this.home(),
       transaction: (fn, budgetMs) => this.transaction(fn, budgetMs),
-      list: (sessionIds, persist, limit) => this.list(sessionIds, persist, limit),
+      list: (sessionIds, persist, limit, excludeCapturedTrash, includeTrashRecords) =>
+        this.list(sessionIds, persist, limit, excludeCapturedTrash, includeTrashRecords),
       getOverviewRevision: () => this.overviewRevision,
       bumpOverviewRevision: () => {
         this.overviewRevision++;
@@ -721,8 +724,21 @@ export class Storage {
     return savePiCostImpl(this.costContext(), sourceId, entryId, contentHash, snapshot);
   }
 
-  list(sessionIds?: string[], persist = false, limit?: number, excludeCapturedTrash = false) {
-    return listRecordsImpl(this.requestContext(), sessionIds, persist, limit, excludeCapturedTrash);
+  list(
+    sessionIds?: string[],
+    persist = false,
+    limit?: number,
+    excludeCapturedTrash = false,
+    includeTrashRecords = false,
+  ) {
+    return listRecordsImpl(
+      this.requestContext(),
+      sessionIds,
+      persist,
+      limit,
+      excludeCapturedTrash,
+      includeTrashRecords,
+    );
   }
 
   auditBranchId(sessionId: string, info: AuditInfo, createdAt: string): string {
@@ -905,8 +921,12 @@ export class Storage {
       releaseRecordBodies: (records) => this.releaseRecordBodies(records),
       snapshotSessionCostTotal: (key, sessionId, sourceId, isConflictRow) =>
         this.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow),
-      list: (sessionIds, persist, limit, excludeCapturedTrash) =>
-        this.list(sessionIds, persist, limit, excludeCapturedTrash),
+      snapshotSessionRecordsCostTotal: (sessionId, sourceId, recordIds, providedHistory) =>
+        this.snapshotSessionRecordsCostTotal(sessionId, sourceId, recordIds, providedHistory),
+      sourceHistoryCoverage: (sourceId) => sourceHistoryCoverageImpl(this.costContext(), sourceId),
+      listPiCostRecords: (sourceId) => listPiCostRecordsImpl(this.costContext(), sourceId),
+      list: (sessionIds, persist, limit, excludeCapturedTrash, includeTrashRecords) =>
+        this.list(sessionIds, persist, limit, excludeCapturedTrash, includeTrashRecords),
       listPiSources: (filter) => this.listPiSources(filter),
       restore: (snapshot) => this.restore(snapshot),
     };
@@ -1244,6 +1264,21 @@ export class Storage {
       sessionId,
       sourceId,
       isConflictRow,
+    );
+  }
+
+  private snapshotSessionRecordsCostTotal(
+    sessionId: string,
+    sourceId: string | null,
+    recordIds: ReadonlySet<string>,
+    providedHistory?: Array<Record<string, unknown>>,
+  ): SessionCostTotal {
+    return snapshotSessionRecordsCostTotalImpl(
+      this.costContext(),
+      sessionId,
+      sourceId,
+      recordIds,
+      providedHistory,
     );
   }
 

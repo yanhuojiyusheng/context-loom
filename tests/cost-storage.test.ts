@@ -2264,3 +2264,799 @@ test('captured trash keeps requests added after its snapshot in row and overview
     storage.close();
   }
 });
+
+test('Loom trash keeps requests added after its snapshot in row and overview costs', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const later = '2026-11-02T00:00:00Z';
+    const model = 'workbuddy/deepseek-v4.1-flash';
+    const usage = {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 0 },
+    };
+    const drain = () => {
+      for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+      assert.fail('home cache did not drain');
+    };
+    const rows = () => [
+      ...storage.homeSummaryPage(0, 20).rows,
+      ...storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows,
+    ];
+    const overview = () =>
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const costsByKey = () =>
+      Object.fromEntries(rows().map((row) => [row.key, Number(row.cost?.amount ?? 0)]));
+    const near = (actual: number, expected: number) =>
+      assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+    const capture = (id: string, createdAt: string) => {
+      storage.create({
+        id,
+        sessionId: 'a',
+        createdAt,
+        request: { messages: [{ role: 'user', content: id }] },
+        summary: { firstUser: id, model },
+      });
+      storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+        summary: { responseModel: model, usage, complete: true },
+      });
+    };
+    const single = 0.15;
+    capture('cap-old', timestamp);
+    drain();
+    near(overview(), single);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), single);
+    capture('cap-new', later);
+    drain();
+    near(overview(), 2 * single);
+    near(costsByKey()['session:a'] ?? -1, single);
+    assert.equal(storage.homeSummaryPage(0, 20).rows[0]?.requests, 1);
+    assert.equal(
+      storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows[0]?.requests,
+      1,
+    );
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 2 * single);
+    const restored = storage.homeSummaryPage(0, 20).rows;
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0]?.requests, 2);
+    near(Number(restored[0]?.cost.amount ?? 0), 2 * single);
+  } finally {
+    storage.close();
+  }
+});
+
+test('repeated Loom deletion refreshes snapshot metadata, costs, restore, and purge', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const later = '2026-11-02T00:00:00Z';
+    const model = 'workbuddy/deepseek-v4.1-flash';
+    const usage = {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 0 },
+    };
+    const drain = () => {
+      for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+      assert.fail('home cache did not drain');
+    };
+    const overview = () =>
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const trashRow = () =>
+      storage
+        .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+        .rows.find((row) => row.key === 'session:a');
+    const near = (actual: number, expected: number) =>
+      assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+    const capture = (id: string, createdAt: string) => {
+      storage.create({
+        id,
+        sessionId: 'a',
+        createdAt,
+        request: { messages: [{ role: 'user', content: id }] },
+        summary: { firstUser: id, model },
+      });
+      storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+        summary: { responseModel: model, usage, complete: true },
+      });
+    };
+    const single = 0.15;
+    capture('cap-old', timestamp);
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.equal(trashRow()?.requests, 1);
+    capture('cap-new', later);
+    drain();
+    near(overview(), 2 * single);
+    assert.equal(trashRow()?.requests, 1);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), 2 * single);
+    const snapshot = trashRow();
+    assert.equal(snapshot?.requests, 2);
+    assert.equal(snapshot?.updated?.slice(0, 10), '2026-11-02');
+    near(Number(snapshot?.cost.amount ?? 0), 2 * single);
+    assert.equal(storage.homeSummaryPage(0, 20).total, 0);
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 2 * single);
+    assert.equal(storage.list(['a']).length, 2);
+    assert.equal(storage.homeSummaryPage(0, 20).rows[0]?.requests, 2);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['session:a']);
+    assert.deepEqual(purged.blocked, []);
+    assert.equal(storage.list(['a']).length, 0);
+    near(overview(), 2 * single);
+  } finally {
+    storage.close();
+  }
+});
+
+test('repeated Loom deletion reuses the existing trash key and ownership', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const later = `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}T00:00:00Z`;
+    const model = 'workbuddy/deepseek-v4.1-flash';
+    const usage = {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 0 },
+    };
+    const drain = () => {
+      for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+      assert.fail('home cache did not drain');
+    };
+    const overview = () =>
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const near = (actual: number, expected: number) =>
+      assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+    const capture = (id: string, createdAt: string) => {
+      storage.create({
+        id,
+        sessionId: 'a',
+        createdAt,
+        request: { messages: [{ role: 'user', content: id }] },
+        summary: { firstUser: id, model },
+      });
+      storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+        summary: { responseModel: model, usage, complete: true },
+      });
+    };
+    const single = 0.15;
+    capture('cap-old', timestamp);
+    for (const id of ['one', 'two'])
+      storage.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'session:a' }]);
+    drain();
+    capture('cap-new', later);
+    drain();
+    const activeCost = Number(storage.homeSummaryPage(0, 20).rows[0]?.cost.amount ?? 0);
+    assert.ok(activeCost > 0);
+    const combined = single + activeCost;
+    near(overview(), combined);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), combined);
+    const trash = storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows;
+    const loom = trash.filter((row) => row.sessionId === 'a' && row.trashKind === 'loom');
+    assert.equal(loom.length, 1);
+    assert.equal(loom[0]?.key, 'captured:a');
+    assert.equal(loom[0]?.requests, 2);
+    near(Number(loom[0]?.cost.amount ?? 0), combined);
+    assert.equal(storage.homeSummaryPage(0, 20).total, 0);
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'captured:a' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['captured:a']);
+    assert.equal(storage.list(['a']).length, 0);
+    near(overview(), combined);
+  } finally {
+    storage.close();
+  }
+});
+
+function missingPiLoomFixture() {
+  const storage = new Storage(':memory:');
+  const timestamp = '2026-11-01T00:00:00Z';
+  const later = '2026-11-02T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const usage = {
+    prompt_tokens: 1_000_000,
+    completion_tokens: 0,
+    prompt_tokens_details: { cached_tokens: 0 },
+  };
+  const raw = {
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+    },
+  };
+  const drain = () => {
+    for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+    assert.fail('home cache did not drain');
+  };
+  const rows = () => [
+    ...storage.homeSummaryPage(0, 20).rows,
+    ...storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows,
+  ];
+  const lineSum = () => rows().reduce((sum, row) => sum + Number(row.cost?.amount ?? 0), 0);
+  const overview = () =>
+    storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+  const near = (actual: number, expected: number) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+  const capture = (id: string, createdAt: string) => {
+    storage.create({
+      id,
+      sessionId: 'a',
+      createdAt,
+      request: { messages: [{ role: 'user', content: id }] },
+      summary: { firstUser: id, model },
+    });
+    storage.complete(id, {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+      summary: { responseModel: model, usage, complete: true },
+    });
+  };
+  const source = (status: 'missing' | 'available') =>
+    storage.putPiSource({
+      id: 'p1',
+      sessionId: 'a',
+      path: '/p1',
+      root: '/',
+      identity: 'p1',
+      status,
+    });
+  const addPiHistory = () => {
+    source('available');
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: 'e-p1', parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+    source('missing');
+  };
+  const addPiHistoryEntry = (
+    id: string,
+    entryTimestamp: string,
+    expectedOffset: number,
+    offset: number,
+    parentId: string | null = null,
+  ) => {
+    source('available');
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset,
+      offset,
+      entries: [
+        {
+          id,
+          parentId,
+          type: 'message',
+          timestamp: entryTimestamp,
+          offset: expectedOffset,
+          raw,
+        },
+      ],
+    });
+    source('missing');
+  };
+  const trashRow = (key: string) =>
+    storage
+      .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+      .rows.find((row) => row.key === key);
+  return {
+    storage,
+    timestamp,
+    later,
+    drain,
+    lineSum,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  };
+}
+
+test('missing Pi source with Loom snapshot keeps repeated-delete and post-snapshot costs consistent', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    lineSum,
+    overview,
+    near,
+    capture,
+    addPiHistory,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    near(overview(), 2 * single);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), 2 * single);
+    near(lineSum(), 2 * single);
+    assert.equal(trashRow('session:a')?.requests, 1);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.equal(trashRow('session:a')?.requests, 1);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    near(overview(), 2 * single);
+    near(lineSum(), 2 * single);
+    capture('cap-r2', later);
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    const active = storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a');
+    assert.equal(active?.requests, 1);
+    near(Number(active?.cost.amount ?? -1), single);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.equal(trashRow('session:a')?.requests, 2);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 3 * single);
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    assert.equal(storage.homeSummaryPage(0, 20).total, 0);
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['session:a']);
+    assert.equal(storage.list(['a']).length, 0);
+    near(overview(), 3 * single);
+    near(lineSum(), 0);
+  } finally {
+    storage.close();
+  }
+});
+
+test('deleting an active Pi source next to a Loom snapshot preserves the Loom row and its records', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    lineSum,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    source('available');
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    assert.equal(
+      storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a')?.requests,
+      1,
+    );
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    assert.equal(storage.homeSummaryPage(0, 20).total, 0);
+    const loom = trashRow('session:a');
+    assert.equal(loom?.trashKind, 'loom');
+    assert.equal(loom?.requests, 1);
+    near(Number(loom?.cost.amount ?? -1), 2 * single);
+    const pi = trashRow('source:p1');
+    assert.equal(pi?.trashKind, 'pi');
+    assert.equal(pi?.requests, 1);
+    near(Number(pi?.cost.amount ?? -1), single);
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    assert.equal(storage.list(['a']).length, 1);
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    assert.equal(
+      storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a')?.requests,
+      1,
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('deleting an active Pi source snapshots uncovered history and Loom restore transfers covered history', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    lineSum,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), 2 * single);
+    near(lineSum(), 2 * single);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    assert.equal(trashRow('session:a')?.trashKind, 'loom');
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    assert.equal(trashRow('source:p1')?.trashKind, 'pi');
+    near(Number(trashRow('source:p1')?.cost.amount ?? -1), single);
+    assert.equal(storage.list(['a']).length, 1);
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    const active = storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a');
+    assert.equal(active?.requests, 1);
+    near(Number(active?.cost.amount ?? -1), single);
+    near(Number(trashRow('source:p1')?.cost.amount ?? -1), 2 * single);
+    assert.equal(storage.restoreTrashedSession('source:p1'), true);
+    drain();
+    near(overview(), 3 * single);
+    near(lineSum(), 3 * single);
+    const restored = storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a');
+    assert.equal(restored?.requests, 1);
+    near(Number(restored?.cost.amount ?? -1), 3 * single);
+  } finally {
+    storage.close();
+  }
+});
+
+test('post-snapshot Pi capture and history stay accounted across Pi delete, Loom restore and Pi purge', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    lineSum,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    near(overview(), 4 * single);
+    near(lineSum(), 4 * single);
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    near(overview(), 4 * single);
+    near(lineSum(), 4 * single);
+    assert.equal(trashRow('session:a')?.trashKind, 'loom');
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    assert.equal(trashRow('source:p1')?.trashKind, 'pi');
+    assert.equal(trashRow('source:p1')?.requests, 1);
+    near(Number(trashRow('source:p1')?.cost.amount ?? -1), 2 * single);
+    assert.equal(storage.list(['a']).length, 1);
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 4 * single);
+    near(lineSum(), 4 * single);
+    const usageRows = storage.listSessionCostTotals().flatMap((item) => item.modelUsage ?? []);
+    near(
+      usageRows.reduce((sum, row) => sum + row.amount, 0),
+      4 * single,
+    );
+    assert.equal(
+      usageRows.reduce((sum, row) => sum + row.tokens, 0),
+      4_000_000,
+    );
+    const active = storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a');
+    assert.equal(active?.requests, 1);
+    near(Number(active?.cost.amount ?? -1), single);
+    near(Number(trashRow('source:p1')?.cost.amount ?? -1), 3 * single);
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'source:p1' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['source:p1']);
+    near(overview(), 4 * single);
+    near(lineSum(), single);
+    assert.equal(storage.list(['a']).length, 1);
+    assert.equal(trashRow('source:p1'), undefined);
+  } finally {
+    storage.close();
+  }
+});
+
+test('purging a Pi row beside a Loom snapshot preserves covered history for Loom restore', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    near(overview(), 4 * single);
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'source:p1' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['source:p1']);
+    near(overview(), 4 * single);
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 4 * single);
+    assert.equal(storage.list(['a']).length, 1);
+    assert.equal(trashRow('session:a'), undefined);
+  } finally {
+    storage.close();
+  }
+});
+
+test('repeated deletion of a cleaned Pi source keeps Loom snapshot coverage and cost', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    const before = overview();
+    const loomBefore = Number(trashRow('session:a')?.cost.amount ?? -1);
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    near(overview(), before);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), loomBefore);
+    assert.equal(trashRow('session:a')?.trashKind, 'loom');
+  } finally {
+    storage.close();
+  }
+});
+
+test('purging a Loom snapshot preserves Pi history for a remaining Pi trash row', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    const before = overview();
+    const purged = storage.purgeTrashedSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    assert.deepEqual(purged.purged, ['session:a']);
+    near(overview(), before);
+    assert.equal(storage.restoreTrashedSession('source:p1'), true);
+    drain();
+    near(overview(), before);
+    assert.equal(trashRow('session:a'), undefined);
+  } finally {
+    storage.close();
+  }
+});
+
+test('reviving a cleaned Pi source keeps Loom-referenced history and Pi trash rows', () => {
+  const {
+    storage,
+    timestamp,
+    later,
+    drain,
+    overview,
+    near,
+    capture,
+    source,
+    addPiHistory,
+    addPiHistoryEntry,
+    trashRow,
+  } = missingPiLoomFixture();
+  try {
+    const single = 0.15;
+    capture('cap-r1', timestamp);
+    addPiHistory();
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    capture('cap-r2', later);
+    addPiHistoryEntry('e-p2', later, 1, 2, 'e-p1');
+    source('available');
+    drain();
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    const before = overview();
+    near(before, 4 * single);
+    capture('cap-r3', new Date(Date.now() + 60_000).toISOString());
+    drain();
+    const activeCost = Number(
+      storage.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a')?.cost.amount ?? 0,
+    );
+    assert.ok(activeCost > 0);
+    near(overview(), before + activeCost);
+    near(Number(trashRow('session:a')?.cost.amount ?? -1), 2 * single);
+    near(Number(trashRow('source:p1')?.cost.amount ?? -1), 2 * single);
+  } finally {
+    storage.close();
+  }
+});
+
+test('archiving a clone session excludes inherited history from overview and snapshot cost', () => {
+  const storage = new Storage(':memory:');
+  const timestamp = '2026-11-01T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const raw = {
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+    },
+  };
+  const drain = () => {
+    for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+    assert.fail('home cache did not drain');
+  };
+  const overview = () =>
+    storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+  const rows = (view?: string) =>
+    storage.homeSummaryPage(0, 20, 'updated', 'desc', '', view as never).rows;
+  const lineSum = () =>
+    [...rows(), ...rows('trash')].reduce((sum, row) => sum + Number(row.cost?.amount ?? 0), 0);
+  const put = (id: string, sessionId: string, path: string, status: 'available' | 'missing') =>
+    storage.putPiSource({ id, sessionId, path, root: '/', identity: id, status });
+  const commit = (id: string, entries: string[], parent?: string) =>
+    storage.commitPiBatch({
+      sourceId: id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: entries.length,
+      checkpoint: {
+        hash: id,
+        header: { type: 'session', id, version: 3, ...(parent ? { parentSession: parent } : {}) },
+      },
+      entries: entries.map((entryId, index) => ({
+        id: entryId,
+        parentId: index > 0 ? (entries[index - 1] ?? null) : null,
+        type: 'message',
+        timestamp,
+        offset: index,
+        raw,
+      })),
+    });
+  try {
+    put('p3', 'b', '/p3', 'available');
+    put('p4', 'd', '/p4', 'available');
+    commit('p3', ['e1', 'e2']);
+    commit('p4', ['e3'], '/p3');
+    put('p3', 'b', '/p3', 'missing');
+    put('p4', 'd', '/p4', 'missing');
+    drain();
+    assert.ok(Math.abs(overview() - 0.45) < 1e-9);
+    assert.ok(Math.abs(lineSum() - 0.45) < 1e-9);
+    storage.deleteHomeSessions([{ sessionId: 'd', key: 'session:d' }]);
+    drain();
+    assert.ok(Math.abs(overview() - 0.45) < 1e-9, 'overview must stay 0.45 after archiving clone');
+    assert.ok(Math.abs(lineSum() - 0.45) < 1e-9, 'row sum must stay 0.45');
+    const trash = rows('trash').find((row) => row.key === 'session:d');
+    assert.ok(Math.abs(Number(trash?.cost?.amount ?? 0) - 0.15) < 1e-9);
+  } finally {
+    storage.close();
+  }
+});

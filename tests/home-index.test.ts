@@ -431,6 +431,33 @@ test('home rows identify a temporary workspace from the Pi header rather than th
   });
 });
 
+test('active and Loom trash rows keep independent visibility after new records arrive', () => {
+  fixture((store) => {
+    add(store, 'a', 1);
+    drain(store);
+    assert.equal(store.sessionRecordPage('a', 10).firstUser, 'Title a');
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    add(store, 'a', 2);
+    drain(store);
+    assert.equal(store.sessionRecordPage('a', 10).firstUser, 'Title a');
+    const active = store.homeSummaryPage(0, 20);
+    assert.equal(active.total, 1);
+    assert.equal(active.rows[0]?.key, 'session:a');
+    assert.equal(active.rows[0]?.requests, 1);
+    assert.equal(active.rows[0]?.loomDeleted, undefined);
+    const trash = store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash');
+    assert.equal(trash.total, 1);
+    assert.equal(trash.rows[0]?.key, 'session:a');
+    assert.equal(trash.rows[0]?.trashKind, 'loom');
+    assert.equal(trash.rows[0]?.requests, 1);
+    assert.equal(store.restoreTrashedSession('session:a'), true);
+    drain(store);
+    assert.equal(store.homeSummaryPage(0, 20).rows[0]?.requests, 2);
+    assert.equal(store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').total, 0);
+    assert.equal(store.sessionRecordPage('a', 10).firstUser, 'Title a');
+  });
+});
+
 test('hidden sessions and conflicting Pi sources retain their original row semantics', () => {
   fixture((store) => {
     add(store, 'a', 1);

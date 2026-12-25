@@ -118,20 +118,76 @@ function classifyCleanedSessionWrite(
 }
 
 function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): void {
-  ctx.db
-    .prepare("DELETE FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
-    .run(sessionId);
+  const cleanedSources = ctx.db
+    .prepare("SELECT id FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
+    .all(sessionId)
+    .map((row) => String(row.id));
+  const preservedSources = new Set<string>();
+  if (
+    cleanedSources.length > 0 &&
+    hasTable(ctx.db, 'deleted_session_costs') &&
+    hasTable(ctx.db, 'session_trash')
+  ) {
+    const archivedRows = ctx.db
+      .prepare(
+        `SELECT source_id, coverage FROM deleted_session_costs
+          WHERE key IN (SELECT key FROM session_trash WHERE session_id = ? AND kind = 'loom')`,
+      )
+      .all(sessionId) as Array<{ source_id?: unknown; coverage?: unknown }>;
+    const rowCovers = (
+      row: { source_id?: unknown; coverage?: unknown },
+      sourceId: string,
+    ): boolean => {
+      const primary =
+        row.source_id !== null && row.source_id !== undefined ? String(row.source_id) : null;
+      if (primary === sourceId) return true;
+      if (row.coverage === null || row.coverage === undefined || row.coverage === '') return false;
+      try {
+        const parsed = JSON.parse(String(row.coverage));
+        if (!Array.isArray(parsed)) return false;
+        for (const entry of parsed) {
+          if (typeof entry !== 'string') continue;
+          let nested: unknown;
+          try {
+            nested = JSON.parse(entry);
+          } catch {
+            nested = undefined;
+          }
+          if (Array.isArray(nested) && typeof nested[0] === 'string' && nested[0] === sourceId)
+            return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    };
+    for (const sourceId of cleanedSources) {
+      if (archivedRows.some((row) => rowCovers(row, sourceId))) preservedSources.add(sourceId);
+    }
+  }
+  for (const sourceId of cleanedSources) {
+    if (preservedSources.has(sourceId)) {
+      ctx.db.prepare("UPDATE pi_sources SET status = 'available' WHERE id = ?").run(sourceId);
+    } else {
+      ctx.db.prepare('DELETE FROM pi_sources WHERE id = ?').run(sourceId);
+    }
+  }
   if (hasTable(ctx.db, 'pi_cleaned_sessions')) {
     ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(sessionId);
   }
   if (hasTable(ctx.db, 'session_trash')) {
-    const piTrashKeys = ctx.db
-      .prepare("SELECT key FROM session_trash WHERE session_id = ? AND kind = 'pi'")
-      .all(sessionId)
+    const piTrashRows = ctx.db
+      .prepare("SELECT key, source_id FROM session_trash WHERE session_id = ? AND kind = 'pi'")
+      .all(sessionId) as Array<{ key?: unknown; source_id?: unknown }>;
+    const piTrashKeys = piTrashRows
+      .filter((row) => row.source_id == null || !preservedSources.has(String(row.source_id)))
       .map((row) => String(row.key));
-    ctx.db.prepare("DELETE FROM session_trash WHERE session_id = ? AND kind = 'pi'").run(sessionId);
-    const removeCost = ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key = ?');
-    for (const key of piTrashKeys) removeCost.run(key);
+    const removeTrash = ctx.db.prepare('DELETE FROM session_trash WHERE key = ?');
+    for (const key of piTrashKeys) removeTrash.run(key);
+    if (hasTable(ctx.db, 'deleted_session_costs')) {
+      const removeCost = ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key = ?');
+      for (const key of piTrashKeys) removeCost.run(key);
+    }
   }
   ctx.clearOverviewSnapshot(false);
 }
@@ -719,8 +775,77 @@ export function loomTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): str
   return hidden;
 }
 
+export function piTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+  const schema = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get() as { sql?: unknown } | undefined;
+  if (!schema) return [];
+  const withRecordIds = String(schema.sql ?? '').includes('record_ids');
+  if (!withRecordIds) return [];
+  const rows = (
+    sessionIds
+      ? db
+          .prepare(
+            `SELECT record_ids FROM session_trash
+              WHERE kind='pi' AND session_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(sessionIds))
+      : db.prepare("SELECT record_ids FROM session_trash WHERE kind='pi'").all()
+  ) as Array<{ record_ids?: unknown }>;
+  const hidden: string[] = [];
+  for (const row of rows) {
+    if (row.record_ids == null) continue;
+    try {
+      const parsed = JSON.parse(String(row.record_ids));
+      if (Array.isArray(parsed)) for (const id of parsed) hidden.push(String(id));
+    } catch {
+      /* Ignore malformed legacy values. */
+    }
+  }
+  return hidden;
+}
+
+export function trashOwnedRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+  return [...new Set([...loomTrashRecordIds(db, sessionIds), ...piTrashRecordIds(db, sessionIds)])];
+}
+
 export function capturedTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
-  return loomTrashRecordIds(db, sessionIds);
+  return trashOwnedRecordIds(db, sessionIds);
+}
+
+/** Records owned by trash rows other than the row at excludeKey. */
+export function trashOwnedRecordIdsExceptKey(
+  db: DatabaseSync,
+  sessionIds: string[],
+  excludeKey: string,
+): string[] {
+  const schema = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get() as { sql?: unknown } | undefined;
+  if (!schema) return [];
+  const withRecordIds = String(schema.sql ?? '').includes('record_ids');
+  const rows = db
+    .prepare(
+      `SELECT key, kind, session_id, ${withRecordIds ? 'record_ids' : 'NULL AS record_ids'}, deleted_at
+         FROM session_trash WHERE session_id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify(sessionIds)) as Array<TrashOwnershipRow & { kind?: unknown }>;
+  const hidden: string[] = [];
+  for (const row of rows) {
+    if (String(row.key) === excludeKey) continue;
+    if (row.kind === 'loom') {
+      hidden.push(...loomTrashOwnedRecordIds(db, row));
+      continue;
+    }
+    if (row.record_ids == null) continue;
+    try {
+      const parsed = JSON.parse(String(row.record_ids));
+      if (Array.isArray(parsed)) for (const id of parsed) hidden.push(String(id));
+    } catch {
+      /* Ignore malformed legacy values. */
+    }
+  }
+  return [...new Set(hidden)];
 }
 
 export function listRecords(
@@ -729,8 +854,16 @@ export function listRecords(
   persist = false,
   limit?: number,
   excludeCapturedTrash = false,
+  includeTrashRecords = false,
 ): RecordSummary[] {
-  const hidden = excludeCapturedTrash ? capturedTrashRecordIds(ctx.db, sessionIds) : [];
+  const hidden = includeTrashRecords
+    ? []
+    : [
+        ...new Set([
+          ...piTrashRecordIds(ctx.db, sessionIds),
+          ...(excludeCapturedTrash ? loomTrashRecordIds(ctx.db, sessionIds) : []),
+        ]),
+      ];
   const where: string[] = [];
   const whereArgs: string[] = [];
   if (sessionIds) {
