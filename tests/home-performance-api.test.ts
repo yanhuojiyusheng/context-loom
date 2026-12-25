@@ -2606,6 +2606,119 @@ test('active session detail hides captured-trash records until new records or re
   });
 });
 
+test('active session detail hides Loom-only session trash records until restore', async () => {
+  await fixture(async (storage, base) => {
+    const id = randomUUID();
+    const session = 'loom-only-detail-session';
+    await storage.create({
+      id,
+      sessionId: session,
+      createdAt: '2026-11-14T00:00:11Z',
+      request: { model: 'gpt-5', messages: [{ role: 'user', content: 'loom only question' }] },
+      summary: { firstUser: 'Loom 独占会话' },
+    });
+    await storage.complete(id, {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: {
+        model: 'gpt-5',
+        messages: [{ role: 'assistant', content: 'reply' }],
+        usage: {
+          prompt_tokens: 2000,
+          completion_tokens: 400,
+          total_tokens: 2400,
+          prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 },
+        },
+      },
+      summary: {
+        responseModel: 'gpt-5',
+        complete: true,
+        usage: {
+          prompt_tokens: 2000,
+          completion_tokens: 400,
+          total_tokens: 2400,
+          prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 },
+        },
+      },
+    });
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+    const overview = async () => {
+      const totals = await storage.listSessionCostTotals();
+      return {
+        amount: Number(totals.reduce((acc, item) => acc + item.amount, 0).toFixed(8)),
+        covered: totals.reduce((acc, item) => acc + item.covered, 0),
+        count: totals.reduce((acc, item) => acc + item.count, 0),
+        totalTokens: totals.reduce((acc, item) => acc + (item.totalTokens ?? 0), 0),
+      };
+    };
+    const baseline = await overview();
+    assert.ok(baseline.amount > 0);
+
+    const delRes = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: `session:${session}`, sessionId: session, sourceId: null }],
+      }),
+    });
+    assert.equal(delRes.status, 200);
+
+    // The raw storage read keeps records for the recycle bin and cost history.
+    assert.equal((await storage.list([session])).length, 1);
+    assert.deepEqual(await overview(), baseline);
+
+    // Active detail views hide the whole Loom-only session while it is in the recycle bin.
+    const page = (await (
+      await fetch(`${base}/api/requests?session=${session}&view=page&limit=10`)
+    ).json()) as {
+      total: number;
+      records: Array<{ id: string }>;
+    };
+    assert.equal(page.total, 0);
+    assert.deepEqual(page.records, []);
+    const legacy = (await (
+      await fetch(`${base}/api/requests?session=${session}`)
+    ).json()) as Array<{
+      id: string;
+    }>;
+    assert.deepEqual(legacy, []);
+
+    // Direct lookup by record id stays available for already-linked URLs.
+    const detailRes = await fetch(`${base}/api/requests/${id}`);
+    assert.equal(detailRes.status, 200);
+    const detail = (await detailRes.json()) as { id: string };
+    assert.equal(detail.id, id);
+
+    // Restoring the session makes its records visible in active detail views again.
+    const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: `session:${session}`, sessionId: session, sourceId: null }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const pageRestored = (await (
+      await fetch(`${base}/api/requests?session=${session}&view=page&limit=10`)
+    ).json()) as {
+      total: number;
+      records: Array<{ id: string }>;
+    };
+    assert.equal(pageRestored.total, 1);
+    assert.deepEqual(
+      pageRestored.records.map((row) => row.id),
+      [id],
+    );
+    const legacyRestored = (await (
+      await fetch(`${base}/api/requests?session=${session}`)
+    ).json()) as Array<{ id: string }>;
+    assert.deepEqual(
+      legacyRestored.map((row) => row.id),
+      [id],
+    );
+    assert.deepEqual(await overview(), baseline);
+  });
+});
+
 test('captured purge blocked by active Pi sources reports the active-session hint', async () => {
   await fixture(async (storage, base) => {
     await add(storage, 's', 0);
