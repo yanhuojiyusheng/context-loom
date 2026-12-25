@@ -125,8 +125,13 @@ function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): 
     ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(sessionId);
   }
   if (hasTable(ctx.db, 'session_trash')) {
-    ctx.db.prepare('DELETE FROM session_trash WHERE session_id = ?').run(sessionId);
-    ctx.db.prepare('DELETE FROM deleted_session_costs WHERE session_id = ?').run(sessionId);
+    const piTrashKeys = ctx.db
+      .prepare("SELECT key FROM session_trash WHERE session_id = ? AND kind = 'pi'")
+      .all(sessionId)
+      .map((row) => String(row.key));
+    ctx.db.prepare("DELETE FROM session_trash WHERE session_id = ? AND kind = 'pi'").run(sessionId);
+    const removeCost = ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key = ?');
+    for (const key of piTrashKeys) removeCost.run(key);
   }
   ctx.clearOverviewSnapshot(false);
 }
@@ -648,52 +653,74 @@ function summarizeRecordRow(row: Row): RecordSummary {
   };
 }
 
-// Records held by a captured-trash row stay in the database for restore/cost history,
-// but the active session view must not expose them. New records created after the
-// trash snapshot are not part of record_ids and remain visible.
-export function capturedTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+type TrashOwnershipRow = {
+  key?: unknown;
+  session_id?: unknown;
+  record_ids?: unknown;
+  deleted_at?: unknown;
+};
+
+// A Loom trash row owns the records present when it was created (or the legacy
+// snapshot before deleted_at). Records created afterwards stay active and must
+// never be hidden, purged, or fenced by the old row.
+export function loomTrashOwnedRecordIds(db: DatabaseSync, row: TrashOwnershipRow): string[] {
+  let parsed: unknown;
+  if (row.record_ids != null) {
+    try {
+      parsed = JSON.parse(String(row.record_ids));
+    } catch {
+      parsed = undefined;
+    }
+  }
+  if (Array.isArray(parsed)) return parsed.map((id) => String(id));
+  const key = typeof row.key === 'string' ? row.key : '';
+  const session =
+    row.session_id != null
+      ? String(row.session_id)
+      : key.startsWith('captured:')
+        ? key.slice('captured:'.length)
+        : key.startsWith('session:')
+          ? key.slice('session:'.length)
+          : '';
+  if (!session || row.deleted_at == null) return [];
+  const legacy = db
+    .prepare(
+      'SELECT id FROM records WHERE session_id=? AND created_at<=? ORDER BY created_at DESC, id DESC',
+    )
+    .all(session, String(row.deleted_at)) as Array<{ id?: unknown }>;
+  return legacy.map((item) => String(item.id));
+}
+
+// Records held by any Loom-trash row stay in the database for restore/cost history,
+// but the active session view must not expose them.
+export function loomTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
   const schema = db
     .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
     .get() as { sql?: unknown } | undefined;
-  if (!schema || !String(schema.sql ?? '').includes('record_ids')) return [];
+  if (!schema) return [];
+  const withRecordIds = String(schema.sql ?? '').includes('record_ids');
+  const selectIds = withRecordIds ? 'record_ids' : 'NULL AS record_ids';
   const rows = (
     sessionIds
       ? db
           .prepare(
-            `SELECT key, record_ids, deleted_at FROM session_trash
-              WHERE kind='loom' AND key IN (SELECT 'captured:' || value FROM json_each(?))`,
+            `SELECT key, session_id, ${selectIds}, deleted_at FROM session_trash
+              WHERE kind='loom' AND session_id IN (SELECT value FROM json_each(?))`,
           )
           .all(JSON.stringify(sessionIds))
       : db
           .prepare(
-            `SELECT key, record_ids, deleted_at FROM session_trash
-              WHERE kind='loom' AND key LIKE 'captured:%'`,
+            `SELECT key, session_id, ${selectIds}, deleted_at FROM session_trash WHERE kind='loom'`,
           )
           .all()
-  ) as Array<{ key?: unknown; record_ids?: unknown; deleted_at?: unknown }>;
-  if (!rows.length) return [];
-  const fallback = db.prepare(
-    'SELECT id FROM records WHERE session_id=? AND created_at<=? ORDER BY created_at DESC, id DESC',
-  );
+  ) as TrashOwnershipRow[];
   const hidden: string[] = [];
-  for (const row of rows) {
-    let parsed: unknown;
-    if (row.record_ids != null) {
-      try {
-        parsed = JSON.parse(String(row.record_ids));
-      } catch {
-        parsed = undefined;
-      }
-    }
-    if (Array.isArray(parsed)) {
-      hidden.push(...parsed.map((id) => String(id)));
-      continue;
-    }
-    const session = String(row.key).slice('captured:'.length);
-    const legacy = fallback.all(session, String(row.deleted_at)) as Array<{ id?: unknown }>;
-    hidden.push(...legacy.map((item) => String(item.id)));
-  }
+  for (const row of rows) hidden.push(...loomTrashOwnedRecordIds(db, row));
   return hidden;
+}
+
+export function capturedTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+  return loomTrashRecordIds(db, sessionIds);
 }
 
 export function listRecords(

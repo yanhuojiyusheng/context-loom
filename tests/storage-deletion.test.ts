@@ -377,6 +377,94 @@ test('expired trash purge preserves hidden state after retention pruning removes
   }
 });
 
+test('purging a Loom trash row removes only the records it owns', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const old = record();
+    storage.create(old);
+    storage.complete(old.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    const fresh = { ...record(), createdAt: '2026-11-17T00:00:00Z' };
+    storage.create(fresh);
+    storage.complete(fresh.id, completion);
+    assert.deepEqual(
+      storage.sessionRecordPage('session').records.map((item) => item.id),
+      [fresh.id],
+    );
+    const result = storage.purgeTrashedSessions([{ sessionId: 'session', key: 'session:session' }]);
+    assert.deepEqual(result.purged, ['session:session']);
+    assert.equal(storage.get(old.id), undefined);
+    assert.equal(storage.get(fresh.id)?.status, 'complete');
+    assert.deepEqual(
+      storage.sessionRecordPage('session').records.map((item) => item.id),
+      [fresh.id],
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('expired Loom trash purge preserves same-session records created after deletion', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const old = record();
+    storage.create(old);
+    storage.complete(old.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    const fresh = { ...record(), createdAt: '2026-11-17T00:00:00Z' };
+    storage.create(fresh);
+    storage.complete(fresh.id, completion);
+    const result = storage.purgeExpiredTrash('2099-01-01T00:00:00.000Z');
+    assert.equal(result.purged, 1);
+    assert.equal(storage.get(old.id), undefined);
+    assert.equal(storage.get(fresh.id)?.status, 'complete');
+    assert.equal(storage.sessionRecordPage('session').total, 1);
+  } finally {
+    storage.close();
+  }
+});
+
+test('reviving a cleaned session preserves captured trash ownership of older records', () => {
+  const storage = new Storage(':memory:');
+  try {
+    for (const id of ['s1', 's2']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'session',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    const old = record();
+    storage.create(old);
+    storage.complete(old.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'source:s1' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's2', key: 'session:session' }]);
+    const fresh = {
+      ...record(),
+      createdAt: new Date(Date.now() + 5_000).toISOString(),
+    };
+    storage.create(fresh);
+    storage.complete(fresh.id, completion);
+    assert.equal(
+      storage.listTrashedSessions([{ sessionId: 'session', key: 'captured:session' }]).length,
+      1,
+    );
+    assert.deepEqual(
+      storage.sessionRecordPage('session').records.map((item) => item.id),
+      [fresh.id],
+    );
+    storage.purgeTrashedSessions([{ sessionId: 'session', key: 'captured:session' }]);
+    assert.equal(storage.get(old.id), undefined);
+    assert.equal(storage.get(fresh.id)?.status, 'complete');
+  } finally {
+    storage.close();
+  }
+});
+
 test('purging a Loom trash row preserves hidden state after a missing Pi source becomes available', () => {
   const storage = new Storage(':memory:');
   try {
