@@ -635,6 +635,124 @@ test('Bug4: Anthropic pi-current legacy draft editing a later message keeps earl
   );
 });
 
+test('Responses latest-request clearing a reasoning item deletes it from preview and forwarded input', () => {
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const reasoningAnchor = baseline.items[2]?.anchor;
+  assert(reasoningAnchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-reasoning', op: 'replace_text', anchor: reasoningAnchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.items[2]?.status, 'deleted');
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 0);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(
+    input.some((item) => item.type === 'reasoning'),
+    false,
+  );
+  assert.equal(
+    input.some((item) => item.type === 'message' && item.role === 'assistant'),
+    true,
+  );
+});
+
+test('Responses pi-current clearing a reasoning-only assistant deletes it in preview and rewrite', () => {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }] },
+  ]);
+  const canonical = canonicalOf(snapshot);
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-reasoning', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'pi-current',
+  });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 0);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(
+    input.some((item) => item.type === 'reasoning' || (item.type === 'message' && item.role === 'assistant')),
+    false,
+  );
+});
+
+test('Anthropic pi-current inserts after merged tool_result history keep earliestChangedIndex aligned', () => {
+  const { canonical, payload } = anthropicPiToolFixture(true);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const finalAssistant = baseline.items[5]?.anchor;
+  const mergedToolResult = baseline.items[4]?.anchor;
+  assert(finalAssistant);
+  assert(mergedToolResult);
+  for (const anchor of [finalAssistant, mergedToolResult]) {
+    const plan: ContextEditPlan = {
+      presetIds: [],
+      ops: [{ id: 'insert', op: 'insert_after', anchor, role: 'user', text: 'inserted' }],
+    };
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'pi-current',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(JSON.stringify(rewritten.payload).includes('inserted'), true);
+  }
+  const tailPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'tail', op: 'insert_after', anchor: { kind: 'tail' }, role: 'user', text: 'tail' }],
+  };
+  const tailPreview = previewContextEdit(canonical, tailPlan, { baselineSource: 'pi-current' });
+  const tailRewrite = rewriteRequestPayload(payload, tailPlan, {
+    appliedRevision: 1,
+    baselineSource: 'pi-current',
+  });
+  assertParity(tailPreview, tailRewrite);
+  const tailMessages = tailRewrite.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(tailMessages.at(-1)?.content, 'tail');
+});
+
 test('Legacy ambiguous Responses latest-request draft stays on per-item path and avoids over-delete', () => {
   const { payload } = responsesToolFixture();
   const latestCanonical = requestContext(payload).messages as Record<string, unknown>[];

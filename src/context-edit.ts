@@ -250,7 +250,7 @@ function replaceTextInContent(content: unknown, newText: string, textPartType = 
     }
     preserved.push(item);
   }
-  if (!replaced && (newText.length > 0 || preserved.length === 0)) {
+  if (!replaced && newText.length > 0) {
     // Anthropic Messages requires leading tool_result (user) and thinking/redacted_thinking
     // (assistant) blocks to stay first; insert new text after any leading constrained blocks.
     let insertAt = 0;
@@ -2381,7 +2381,9 @@ function rewriteAnthropic(
         matchedOpIds.add(ins.id);
         rawFinal.push({ role: ins.role === 'system' ? 'user' : ins.role, content: ins.text });
         insertedCount++;
-        markChange(i + 1 + indexOffset + extra);
+        markChange(
+          piCurrent ? canonicalStartIndex(i) + extra + 1 : i + 1 + indexOffset + extra,
+        );
       }
     }
   }
@@ -2391,7 +2393,7 @@ function rewriteAnthropic(
       matchedOpIds.add(ins.id);
       rawFinal.push({ role: ins.role === 'system' ? 'user' : ins.role, content: ins.text });
       insertedCount++;
-      markChange(messages.length + indexOffset);
+      markChange(canonicalStartIndex(messages.length));
     }
   }
 
@@ -3413,7 +3415,14 @@ function rewriteOpenAiResponses(
             markChange(i + indexOffset);
             continue;
           }
-        } else if (item.type === 'reasoning' || item.type === 'function_call') {
+        } else if (item.type === 'reasoning') {
+          if (isEmptyMessageContent(op.text)) {
+            deletedIndices.add(i);
+            markChange(i + indexOffset);
+            continue;
+          }
+          placeholderMessages.set(i, op.text);
+        } else if (item.type === 'function_call') {
           placeholderMessages.set(i, op.text);
         } else {
           const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
