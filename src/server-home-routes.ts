@@ -1249,7 +1249,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           });
       }
       const ids = result.rows.filter((row) => !row.conflict).map((row) => String(row.sessionId));
-      const records = (await storage.list(ids)).map((row) => ({
+      const records = (await storage.list(ids, false, undefined, true)).map((row) => ({
         id: row.id,
         sessionId: row.sessionId,
         branchId: row.branchId,

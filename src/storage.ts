@@ -721,8 +721,8 @@ export class Storage {
     return savePiCostImpl(this.costContext(), sourceId, entryId, contentHash, snapshot);
   }
 
-  list(sessionIds?: string[], persist = false, limit?: number) {
-    return listRecordsImpl(this.requestContext(), sessionIds, persist, limit);
+  list(sessionIds?: string[], persist = false, limit?: number, excludeCapturedTrash = false) {
+    return listRecordsImpl(this.requestContext(), sessionIds, persist, limit, excludeCapturedTrash);
   }
 
   auditBranchId(sessionId: string, info: AuditInfo, createdAt: string): string {
@@ -905,7 +905,8 @@ export class Storage {
       releaseRecordBodies: (records) => this.releaseRecordBodies(records),
       snapshotSessionCostTotal: (key, sessionId, sourceId, isConflictRow) =>
         this.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow),
-      list: (sessionIds, persist, limit) => this.list(sessionIds, persist, limit),
+      list: (sessionIds, persist, limit, excludeCapturedTrash) =>
+        this.list(sessionIds, persist, limit, excludeCapturedTrash),
       listPiSources: (filter) => this.listPiSources(filter),
       restore: (snapshot) => this.restore(snapshot),
     };

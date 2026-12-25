@@ -648,12 +648,72 @@ function summarizeRecordRow(row: Row): RecordSummary {
   };
 }
 
+// Records held by a captured-trash row stay in the database for restore/cost history,
+// but the active session view must not expose them. New records created after the
+// trash snapshot are not part of record_ids and remain visible.
+export function capturedTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+  const schema = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get() as { sql?: unknown } | undefined;
+  if (!schema || !String(schema.sql ?? '').includes('record_ids')) return [];
+  const rows = (
+    sessionIds
+      ? db
+          .prepare(
+            `SELECT key, record_ids, deleted_at FROM session_trash
+              WHERE kind='loom' AND key IN (SELECT 'captured:' || value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(sessionIds))
+      : db
+          .prepare(
+            `SELECT key, record_ids, deleted_at FROM session_trash
+              WHERE kind='loom' AND key LIKE 'captured:%'`,
+          )
+          .all()
+  ) as Array<{ key?: unknown; record_ids?: unknown; deleted_at?: unknown }>;
+  if (!rows.length) return [];
+  const fallback = db.prepare(
+    'SELECT id FROM records WHERE session_id=? AND created_at<=? ORDER BY created_at DESC, id DESC',
+  );
+  const hidden: string[] = [];
+  for (const row of rows) {
+    let parsed: unknown;
+    if (row.record_ids != null) {
+      try {
+        parsed = JSON.parse(String(row.record_ids));
+      } catch {
+        parsed = undefined;
+      }
+    }
+    if (Array.isArray(parsed)) {
+      hidden.push(...parsed.map((id) => String(id)));
+      continue;
+    }
+    const session = String(row.key).slice('captured:'.length);
+    const legacy = fallback.all(session, String(row.deleted_at)) as Array<{ id?: unknown }>;
+    hidden.push(...legacy.map((item) => String(item.id)));
+  }
+  return hidden;
+}
+
 export function listRecords(
   ctx: StorageRequestContext,
   sessionIds?: string[],
   persist = false,
   limit?: number,
+  excludeCapturedTrash = false,
 ): RecordSummary[] {
+  const hidden = excludeCapturedTrash ? capturedTrashRecordIds(ctx.db, sessionIds) : [];
+  const where: string[] = [];
+  const whereArgs: string[] = [];
+  if (sessionIds) {
+    where.push('r.session_id IN (SELECT value FROM json_each(?))');
+    whereArgs.push(JSON.stringify(sessionIds));
+  }
+  if (hidden.length) {
+    where.push('r.id NOT IN (SELECT value FROM json_each(?))');
+    whereArgs.push(JSON.stringify(hidden));
+  }
   const selectRows =
     ctx.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
         r.question,
@@ -662,14 +722,14 @@ export function listRecords(
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_usage END AS actual_usage
         FROM records r LEFT JOIN request_costs c ON c.record_id = r.id
         LEFT JOIN request_cost_unavailable u ON u.record_id = r.id
-        ${sessionIds ? 'WHERE r.session_id IN (SELECT value FROM json_each(?))' : ''}
+        ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
         ORDER BY r.created_at DESC, r.id DESC ${limit === undefined ? '' : 'LIMIT ?'}`);
   const activeCostVersion = effectiveCostCacheVersion();
   const readRows = () =>
     selectRows.all(
-      ...(sessionIds
-        ? [activeCostVersion, activeCostVersion, JSON.stringify(sessionIds)]
-        : [activeCostVersion, activeCostVersion]),
+      activeCostVersion,
+      activeCostVersion,
+      ...whereArgs,
       ...(limit === undefined ? [] : [limit]),
     );
   const insert = ctx.db.prepare(

@@ -605,17 +605,17 @@ export function createLoomServer({
           });
           return;
         }
-        const records = (await storage.list(session === null ? undefined : [session])).map(
-          (row) => ({
-            id: row.id,
-            sessionId: row.sessionId,
-            branchId: row.branchId,
-            createdAt: row.createdAt,
-            question: row.question ?? null,
-            ...row.summary,
-            ...displayState(row.id, row.status, row.error),
-          }),
-        );
+        const records = (
+          await storage.list(session === null ? undefined : [session], false, undefined, true)
+        ).map((row) => ({
+          id: row.id,
+          sessionId: row.sessionId,
+          branchId: row.branchId,
+          createdAt: row.createdAt,
+          question: row.question ?? null,
+          ...row.summary,
+          ...displayState(row.id, row.status, row.error),
+        }));
         await sendJson(res, 200, records);
         return;
       }

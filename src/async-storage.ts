@@ -506,8 +506,8 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['savePiCost']>> {
     return this.call('savePiCost', args);
   }
-  list(sessionIds?: string[]): Promise<ReturnType<Storage['list']>> {
-    return this.read('list', [sessionIds]);
+  list(...args: Parameters<Storage['list']>): Promise<ReturnType<Storage['list']>> {
+    return this.read('list', args);
   }
   backfillAudit(): Promise<ReturnType<Storage['backfillAudit']>> {
     return this.call('backfillAudit', [], 'background');

@@ -2517,6 +2517,95 @@ test('HomeIndex.refresh does not overwrite fresher rows written concurrently by 
   assert.equal(index2.page(0, 10, 'updated', 'desc', '', 'active').total, 0);
 });
 
+test('active session detail hides captured-trash records until new records or restore', async () => {
+  await fixture(async (storage, base) => {
+    const oldIds = [await add(storage, 's', 1), await add(storage, 's', 2)];
+    for (const id of ['one', 'two']) {
+      await storage.putPiSource({
+        id,
+        sessionId: 's',
+        path: `/${id}.jsonl`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+    await storage.deleteHomeSessions([{ sessionId: 's', key: 'session:s' }]);
+    await storage.deleteHomeSessions([{ sessionId: 's', sourceId: 'one', key: 'source:one' }]);
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+
+    // The raw storage read keeps records for the recycle bin and cost history.
+    assert.equal((await storage.list(['s'])).length, 2);
+    const page = (await (
+      await fetch(`${base}/api/requests?session=s&view=page&limit=10`)
+    ).json()) as {
+      total: number;
+      records: Array<{ id: string }>;
+    };
+    assert.equal(page.total, 0);
+    assert.deepEqual(page.records, []);
+    const legacy = (await (await fetch(`${base}/api/requests?session=s`)).json()) as Array<{
+      id: string;
+    }>;
+    assert.deepEqual(legacy, []);
+    const homeBefore = (await (await fetch(`${base}/api/home/sessions`)).json()) as {
+      records: Array<{ id: string; sessionId: string }>;
+    };
+    assert.deepEqual(
+      homeBefore.records.filter((row) => row.sessionId === 's'),
+      [],
+    );
+
+    // A newly recorded request after the trash snapshot is not part of the hidden snapshot.
+    const newId = randomUUID();
+    await storage.create({
+      id: newId,
+      sessionId: 's',
+      createdAt: new Date().toISOString(),
+      request: { messages: [{ role: 'user', content: 'question new' }] },
+      summary: { firstUser: 'Title' },
+    });
+    await storage.complete(newId, {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model: 'test', messages: [{ role: 'assistant', content: 'reply' }], usage: null },
+      summary: { responseModel: 'test', complete: true },
+    });
+    await storage.homeSummaryPage(0, 20);
+    while ((await storage.refreshHomeCache(10)).pending) {}
+    const pageNew = (await (
+      await fetch(`${base}/api/requests?session=s&view=page&limit=10`)
+    ).json()) as {
+      total: number;
+      records: Array<{ id: string }>;
+    };
+    assert.equal(pageNew.total, 1);
+    assert.deepEqual(
+      pageNew.records.map((row) => row.id),
+      [newId],
+    );
+
+    // Restoring the captured trash row makes the original records visible again.
+    const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'captured:s', sessionId: 's', sourceId: null }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const pageRestored = (await (
+      await fetch(`${base}/api/requests?session=s&view=page&limit=10`)
+    ).json()) as {
+      total: number;
+      records: Array<{ id: string }>;
+    };
+    assert.equal(pageRestored.total, 3);
+    assert.deepEqual(pageRestored.records.map((row) => row.id).sort(), [...oldIds, newId].sort());
+  });
+});
+
 test('captured purge blocked by active Pi sources reports the active-session hint', async () => {
   await fixture(async (storage, base) => {
     await add(storage, 's', 0);

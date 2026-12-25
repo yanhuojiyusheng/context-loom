@@ -197,7 +197,8 @@ export function createHomeSchema(db: DatabaseSync): void {
   CREATE TABLE IF NOT EXISTS session_trash (
     key TEXT PRIMARY KEY, kind TEXT NOT NULL, session_id TEXT NOT NULL, source_id TEXT,
     path TEXT, root TEXT, identity TEXT,
-    summary TEXT NOT NULL, deleted_at TEXT NOT NULL, expires_at TEXT NOT NULL
+    summary TEXT NOT NULL, deleted_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    record_ids TEXT
   );
   CREATE INDEX IF NOT EXISTS session_trash_session ON session_trash(session_id);
   CREATE INDEX IF NOT EXISTS session_trash_source ON session_trash(source_id);
@@ -273,6 +274,13 @@ export function createHomeSchema(db: DatabaseSync): void {
       WHERE cwd IS NULL`);
   }
   db.exec('CREATE INDEX IF NOT EXISTS home_rows_cwd ON home_session_rows(cwd);');
+  if (
+    !db
+      .prepare('PRAGMA table_info(session_trash)')
+      .all()
+      .some((column) => column.name === 'record_ids')
+  )
+    db.exec('ALTER TABLE session_trash ADD COLUMN record_ids TEXT');
   if (
     !db
       .prepare('PRAGMA table_info(home_cache_dirty)')

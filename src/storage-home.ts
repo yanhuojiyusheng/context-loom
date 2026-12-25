@@ -23,6 +23,7 @@ import {
   titlePreview,
 } from './session-title.ts';
 import type { ContentStore } from './storage-content.ts';
+import { capturedTrashRecordIds } from './storage-requests.ts';
 import {
   getPiCostViewVersion,
   type HomeSessionSort,
@@ -52,7 +53,12 @@ export type StorageHomeContext = {
     sourceId: string | null,
     isConflictRow: boolean,
   ): SessionCostTotal;
-  list(sessionIds?: string[], persist?: boolean, limit?: number): RecordSummary[];
+  list(
+    sessionIds?: string[],
+    persist?: boolean,
+    limit?: number,
+    excludeCapturedTrash?: boolean,
+  ): RecordSummary[];
   listPiSources(filter?: string | string[]): Array<Record<string, unknown>>;
   restore(snapshot: string | number): RequestBody;
 };
@@ -254,12 +260,13 @@ export function deleteHomeSessions(
       );
   };
   const upsertTrash = ctx.db.prepare(
-    `INSERT INTO session_trash(key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO session_trash(key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at,record_ids)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET
         kind=excluded.kind,session_id=excluded.session_id,source_id=excluded.source_id,
         path=excluded.path,root=excluded.root,identity=excluded.identity,
-        summary=excluded.summary,deleted_at=excluded.deleted_at,expires_at=excluded.expires_at`,
+        summary=excluded.summary,deleted_at=excluded.deleted_at,expires_at=excluded.expires_at,
+        record_ids=excluded.record_ids`,
   );
   const upsertDeletedCost = ctx.db.prepare(
     `INSERT INTO deleted_session_costs(key,session_id,source_id,summary,deleted_at)
@@ -463,6 +470,7 @@ export function deleteHomeSessions(
           JSON.stringify(homeSnapshot),
           deletedAt,
           expiresAt,
+          null,
         );
         purged.push({ sessionId, sourceId, path: String(matchedAvailable.path) });
         touchedSessions.add(sessionId);
@@ -540,6 +548,16 @@ export function deleteHomeSessions(
         );
       }
       clearCostTotals(sessionId);
+      const capturedRecordIds =
+        key === `captured:${sessionId}`
+          ? (
+              ctx.db
+                .prepare(
+                  'SELECT id FROM records WHERE session_id=? ORDER BY created_at DESC, id DESC',
+                )
+                .all(sessionId) as Array<{ id?: unknown }>
+            ).map((row) => String(row.id))
+          : null;
       upsertTrash.run(
         key,
         'loom',
@@ -551,6 +569,7 @@ export function deleteHomeSessions(
         JSON.stringify(homeSnapshot),
         deletedAt,
         expiresAt,
+        capturedRecordIds ? JSON.stringify(capturedRecordIds) : null,
       );
       deleted.push(sessionId);
       touchedSessions.add(sessionId);
@@ -643,6 +662,7 @@ export function deleteHomeSessions(
         JSON.stringify(homeSnapshot),
         deletedAt,
         expiresAt,
+        null,
       );
       touchedSessions.add(sessionId);
       mutated = true;
@@ -1134,8 +1154,14 @@ export function sessionRecordPage(
     throw new Error('Invalid record page limit');
   return ctx.readTransaction(() => {
     const revision = ctx.home().revision(session);
+    const hidden = capturedTrashRecordIds(ctx.db, [session]);
     const total = Number(
-      ctx.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(session)?.n ?? 0,
+      ctx.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM records WHERE session_id=?
+            AND id NOT IN (SELECT value FROM json_each(?))`,
+        )
+        .get(session, JSON.stringify(hidden))?.n ?? 0,
     );
     const cached = ctx.db
       .prepare('SELECT summary FROM home_session_rows WHERE session_id=?')
@@ -1148,9 +1174,10 @@ export function sessionRecordPage(
       Boolean(
         ctx.db
           .prepare(`SELECT 1 FROM records WHERE session_id=?
+            AND id NOT IN (SELECT value FROM json_each(?))
             AND COALESCE(json_extract(summary,'$.piCapture'), '') NOT IN ('memory', 'standalone')
             UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
-          .get(session, session),
+          .get(session, JSON.stringify(hidden), session),
       );
     return {
       firstUser,
@@ -1159,7 +1186,7 @@ export function sessionRecordPage(
       total,
       unchanged,
       limited: limit > 0 && total > limit,
-      records: unchanged ? [] : ctx.list([session], false, limit || undefined),
+      records: unchanged ? [] : ctx.list([session], false, limit || undefined, true),
     };
   });
 }
@@ -1376,7 +1403,10 @@ export function buildHomeRows(
     const capturedTrashed = deletedRows.some(
       (item) => item.kind === 'loom' && item.key === `captured:${session}`,
     );
-    const visibleRecords: typeof records = capturedTrashed ? [] : records;
+    const hidden = capturedTrashed ? new Set(capturedTrashRecordIds(ctx.db, [session])) : undefined;
+    const visibleRecords: typeof records = hidden
+      ? records.filter((record) => !hidden.has(record.id))
+      : records;
     const activeRows =
       sources.length <= 1
         ? visibleRecords.length || sources.length
