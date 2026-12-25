@@ -59,6 +59,8 @@ export class ContextEditRuntimeCache {
   private readonly storage: AsyncStorage;
   private readonly sessions = new Map<string, CachedProxyEdit>();
   private readonly maxEntries = 256;
+  private epoch = 0;
+  private readonly sessionEpochs = new Map<string, number>();
 
   constructor(storage: AsyncStorage) {
     this.storage = storage;
@@ -67,6 +69,8 @@ export class ContextEditRuntimeCache {
   async getForProxy(sessionId: string): Promise<CachedProxyEdit | undefined> {
     const cached = this.sessions.get(sessionId);
     if (cached) return cached;
+    const epoch = this.epoch;
+    const sessionEpoch = this.sessionEpochs.get(sessionId) ?? 0;
     try {
       const value = await Promise.race([
         this.storage.getActiveContextEditForProxy(sessionId),
@@ -75,6 +79,10 @@ export class ContextEditRuntimeCache {
           timer.unref();
         }),
       ]);
+      // Any invalidation of this session (or all sessions) while the storage read was in
+      // flight makes its result stale; unrelated session invalidations must not drop it.
+      if (epoch !== this.epoch) return undefined;
+      if (sessionEpoch !== (this.sessionEpochs.get(sessionId) ?? 0)) return undefined;
       if (!value) return undefined;
       this.sessions.delete(sessionId);
       this.sessions.set(sessionId, value);
@@ -90,10 +98,13 @@ export class ContextEditRuntimeCache {
   }
 
   invalidateSession(sessionId: string): void {
+    this.sessionEpochs.set(sessionId, (this.sessionEpochs.get(sessionId) ?? 0) + 1);
     this.sessions.delete(sessionId);
   }
 
   invalidateAll(): void {
+    this.epoch++;
+    this.sessionEpochs.clear();
     this.sessions.clear();
   }
 }
@@ -342,17 +353,29 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     if (!action && req.method === 'PUT') {
       const body = await readRequestBody(req, res, EDIT_BODY_LIMIT, 'Edit plan exceeds 4 MiB');
       if (!body) return true;
-      let parsed: Record<string, unknown>;
+      let raw: unknown;
       try {
-        parsed = object(JSON.parse(body.toString('utf8')));
+        raw = JSON.parse(body.toString('utf8'));
       } catch {
         json(res, 400, { error: 'Invalid JSON body' });
         return true;
       }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        json(res, 400, { error: 'Expected a context edit plan object' });
+        return true;
+      }
+      const parsed = raw as Record<string, unknown>;
       try {
+        const hasPlan = Object.hasOwn(parsed, 'plan');
+        let planInput: unknown = parsed;
+        if (hasPlan) {
+          if (!parsed.plan || typeof parsed.plan !== 'object' || Array.isArray(parsed.plan))
+            throw new Error('plan must be a context edit plan object');
+          planInput = parsed.plan;
+        }
         const settings = await storage.getLoomSettings();
         const autoApply = parsed.apply === true || settings.edit.defaultApplyMode === 'auto';
-        const state = await storage.saveSessionContextEditDraft(sessionId, parsed.plan ?? parsed, {
+        const state = await storage.saveSessionContextEditDraft(sessionId, planInput, {
           autoApply,
         });
         cache.invalidateSession(sessionId);

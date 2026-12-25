@@ -59,7 +59,7 @@ export interface LoomSettingsResponse {
 export type ContextAnchor =
   | { kind: 'system' }
   | { kind: 'tool_result'; callId: string; toolName?: string }
-  | { kind: 'tool_call'; callId: string; toolName?: string }
+  | { kind: 'tool_call'; callId: string; toolName?: string; block?: boolean }
   | {
       kind: 'message';
       role: string;
@@ -71,7 +71,7 @@ export type ContextAnchor =
 export type ContextEditOp =
   | { id: string; op: 'delete'; anchor: ContextAnchor }
   | { id: string; op: 'placeholder'; anchor: ContextAnchor; text?: string }
-  | { id: string; op: 'replace_text'; anchor: ContextAnchor; text: string }
+  | { id: string; op: 'replace_text'; anchor: ContextAnchor; text: string; partIndex?: number }
   | { id: string; op: 'strip_reasoning'; anchor: ContextAnchor }
   | { id: string; op: 'keep'; anchor: ContextAnchor }
   | {
@@ -143,6 +143,8 @@ export interface ContextEditPreviewItem {
   isToolResult: boolean;
   originalText: string;
   effectiveText: string;
+  /** Structured content after block/part-level edits, when the item changed. */
+  effectiveContent?: unknown;
   originalTokens: number;
   effectiveTokens: number;
   status:
@@ -244,8 +246,8 @@ export type ContextEditCardAction =
   | { kind: 'revert_round'; messageIndexes: number[] }
   | { kind: 'revert_thinking'; messageIndex: number }
   | { kind: 'revert_call'; messageIndex: number; callId: string }
-  | { kind: 'revert_text'; messageIndex: number }
-  | { kind: 'replace_text'; messageIndex: number; text: string }
+  | { kind: 'revert_text'; messageIndex: number; partIndex?: number }
+  | { kind: 'replace_text'; messageIndex: number; text: string; partIndex?: number }
   | { kind: 'replace_section'; messageIndex: number; start: number; end: number; text: string };
 
 export interface ContextEditRenderHooks {

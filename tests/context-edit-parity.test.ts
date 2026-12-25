@@ -1,0 +1,624 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  type ContextAnchor,
+  type ContextEditPlan,
+  previewContextEdit,
+  rewriteRequestPayload,
+} from '../src/context-edit.ts';
+import type { PiNativeContext } from '../src/pi-current.ts';
+import { piCurrentRequest } from '../src/pi-current-context.ts';
+import { requestContext } from '../src/protocol.ts';
+
+function snapshotOf(systemPrompt: string, messages: unknown[]): PiNativeContext {
+  return {
+    capturedAt: '2026-01-01T00:00:00Z',
+    branchId: null,
+    systemPrompt,
+    messages,
+    tools: [],
+    model: null,
+    thinkingLevel: null,
+  };
+}
+
+function canonicalOf(snapshot: PiNativeContext): Record<string, unknown>[] {
+  return piCurrentRequest(snapshot).messages as Record<string, unknown>[];
+}
+
+function anthropicMessages(payload: Record<string, unknown>): Record<string, unknown>[] {
+  return requestContext(payload).messages as Record<string, unknown>[];
+}
+
+function assertParity(
+  preview: ReturnType<typeof previewContextEdit>,
+  rewritten: ReturnType<typeof rewriteRequestPayload>,
+) {
+  if (!rewritten.changed) {
+    assert.equal(preview.changedCount, 0);
+  }
+  assert.equal(preview.deletedCount, rewritten.summary.deletedCount);
+  assert.equal(preview.modifiedCount, rewritten.summary.modifiedCount);
+  assert.equal(preview.placeholderCount, rewritten.summary.placeholderCount);
+  assert.equal(preview.strippedReasoningCount, rewritten.summary.strippedReasoningCount);
+  assert.equal(preview.unmatchedOps, rewritten.summary.unmatchedOps);
+  assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
+}
+
+function withoutBaseline(anchor: ContextAnchor): ContextAnchor {
+  const legacy = { ...anchor } as Record<string, unknown>;
+  delete legacy.baseline;
+  return legacy as unknown as ContextAnchor;
+}
+
+function thinkingAssistantFixture() {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+        { type: 'text', text: 'answer' },
+      ],
+    },
+  ]);
+  return {
+    canonical: canonicalOf(snapshot),
+    anthropic: {
+      model: 'claude-test',
+      system: 'sys',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan', signature: 'sig' },
+            { type: 'text', text: 'answer' },
+          ],
+        },
+      ],
+    },
+    chat: {
+      model: 'gpt-test',
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'answer' }],
+          reasoning_content: 'plan',
+        },
+      ],
+    },
+    responses: {
+      model: 'gpt-test',
+      instructions: 'sys',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }] },
+      ],
+    },
+  };
+}
+
+test('Bug1: clearing thinking+text assistant keeps preview/rewrite parity and drops the empty turn on all protocols', () => {
+  const { canonical, anthropic, chat, responses } = thinkingAssistantFixture();
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor, text: '' }],
+  };
+
+  const anthropicPreview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const anthropicRewrite = rewriteRequestPayload(anthropic, plan, { appliedRevision: 1 });
+  assertParity(anthropicPreview, anthropicRewrite);
+  assert.equal(anthropicPreview.items[2]?.status, 'deleted');
+  assert.equal(anthropicPreview.deletedCount, 1);
+  assert.equal(anthropicPreview.modifiedCount, 0);
+  assert.equal(anthropicRewrite.changed, true);
+  const anthropicMessagesOut = anthropicRewrite.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(anthropicMessagesOut.length, 1);
+  assert.equal(anthropicMessagesOut[0]?.role, 'user');
+  assert.equal(
+    anthropicMessagesOut.some(
+      (message) =>
+        Array.isArray(message.content) &&
+        message.content.some((block) => (block as Record<string, unknown>).type === 'thinking'),
+    ),
+    false,
+  );
+
+  const chatPreview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const chatRewrite = rewriteRequestPayload(chat, plan, { appliedRevision: 1 });
+  assertParity(chatPreview, chatRewrite);
+  assert.equal(chatPreview.items[2]?.status, 'deleted');
+  assert.equal(chatRewrite.summary.deletedCount, 1);
+  const chatMessages = chatRewrite.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(chatMessages.length, 2);
+  assert.equal(
+    chatMessages.some((message) => message.role === 'assistant'),
+    false,
+  );
+
+  const responsesPreview = previewContextEdit(canonical, plan, {
+    baselineSource: 'pi-current',
+  });
+  const responsesRewrite = rewriteRequestPayload(responses, plan, { appliedRevision: 1 });
+  assertParity(responsesPreview, responsesRewrite);
+  assert.equal(responsesPreview.items[2]?.status, 'deleted');
+  assert.equal(responsesRewrite.summary.deletedCount, 1);
+  const input = responsesRewrite.payload.input as Array<Record<string, unknown>>;
+  assert.deepEqual(input, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+  ]);
+});
+
+test('Bug1 adjacent: clearing assistant text keeps thinking and tool_use blocks', () => {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'run' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+        { type: 'text', text: 'answer' },
+        { type: 'toolCall', id: 'call_a', name: 'bash', arguments: { command: 'ls' } },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_a',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'out a' }],
+    },
+  ]);
+  const canonical = canonicalOf(snapshot);
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig' },
+          { type: 'text', text: 'answer' },
+          { type: 'tool_use', id: 'call_a', name: 'bash', input: { command: 'ls' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call_a', content: 'out a' }],
+      },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.items[2]?.status, 'modified');
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.modifiedCount, 1);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  const assistant = messages.find((message) => message.role === 'assistant');
+  assert(assistant);
+  assert.deepEqual(
+    assistant.content.map((block) => block.type),
+    ['thinking', 'tool_use'],
+  );
+  assert.equal(assistant.content[1]?.id, 'call_a');
+});
+
+function responsesToolFixture() {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+        { type: 'text', text: 'running' },
+        { type: 'toolCall', id: 'call_a', name: 'bash', arguments: {} },
+        { type: 'toolCall', id: 'call_b', name: 'read', arguments: {} },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_a',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'out a' }],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'call_b',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'out b' }],
+    },
+  ]);
+  return {
+    canonical: canonicalOf(snapshot),
+    payload: {
+      model: 'gpt-test',
+      instructions: 'sys',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'running' }] },
+        { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+        { type: 'function_call', id: 'fc_b', call_id: 'call_b', name: 'read', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+        { type: 'function_call_output', call_id: 'call_b', output: 'out b' },
+      ],
+    },
+  };
+}
+
+test('Bug2: Responses pi-current legacy draft without baseline metadata deletes the whole grouped assistant turn', () => {
+  const { canonical, payload } = responsesToolFixture();
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const legacyAnchor = withoutBaseline(anchor);
+  assert.equal('baseline' in (legacyAnchor as Record<string, unknown>), false);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-assistant', op: 'delete', anchor: legacyAnchor }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 3);
+  assert.equal(preview.modifiedCount, 0);
+  assert.equal(preview.unmatchedOps, 0);
+  assert.equal(rewritten.summary.deletedCount, 3);
+  assert.equal(rewritten.summary.unmatchedOps, 0);
+  assert.deepEqual(rewritten.payload.input, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+  ]);
+});
+
+test('Bug2: Responses pi-current legacy draft strip_reasoning removes the reasoning item', () => {
+  const { canonical, payload } = responsesToolFixture();
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'strip', op: 'strip_reasoning', anchor: withoutBaseline(anchor) }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.strippedReasoningCount, 1);
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.modifiedCount, 0);
+  assert.equal(preview.unmatchedOps, 0);
+  assert.equal(rewritten.summary.strippedReasoningCount, 1);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(input.filter((item) => item.type === 'reasoning').length, 0);
+  assert.equal(input.filter((item) => item.type === 'function_call').length, 2);
+  assert.equal(input.filter((item) => item.type === 'function_call_output').length, 2);
+  assert.equal(
+    input.filter((item) => item.type === 'message' && item.role === 'assistant').length,
+    1,
+  );
+});
+
+test('Bug2 adjacent: Responses pi-current legacy block tool_call delete keeps sibling call and reasoning', () => {
+  const { canonical, payload } = responsesToolFixture();
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'del-call-b',
+        op: 'delete',
+        anchor: { kind: 'tool_call', callId: 'call_b', block: true },
+      },
+    ],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.unmatchedOps, 0);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  const callIds = input.filter((item) => item.type === 'function_call').map((item) => item.call_id);
+  const outputIds = input
+    .filter((item) => item.type === 'function_call_output')
+    .map((item) => item.call_id);
+  assert.deepEqual(callIds, ['call_a']);
+  assert.deepEqual(outputIds, ['call_a']);
+  assert.equal(input.filter((item) => item.type === 'reasoning').length, 1);
+  assert.equal(
+    input.filter((item) => item.type === 'message' && item.role === 'assistant').length,
+    1,
+  );
+});
+
+test('Bug3: Anthropic strip-old-reasoning preset plus clearing assistant text deletes the empty message in preview and rewrite', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig' },
+          { type: 'text', text: 'answer' },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: ['builtin-strip-old-reasoning'],
+    ops: [{ id: 'clear', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.items[2]?.status, 'deleted');
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 0);
+  assert.equal(preview.strippedReasoningCount, 0);
+  assert.equal(rewritten.summary.deletedCount, 1);
+  assert.equal(rewritten.summary.modifiedCount, 0);
+  assert.equal(rewritten.summary.strippedReasoningCount, 0);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  assert.equal(messages.length, 2);
+  assert.deepEqual(
+    messages.map((message) => message.role),
+    ['user', 'assistant'],
+  );
+  assert.equal(
+    messages.some((message) => message.content.some((block) => block.type === 'thinking')),
+    false,
+  );
+});
+
+test('Bug3 adjacent: Anthropic strip-old-reasoning plus clearing assistant text keeps remaining tool_use', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig' },
+          { type: 'text', text: 'running' },
+          { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu_a', content: 'out a' }],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: ['builtin-strip-old-reasoning'],
+    ops: [{ id: 'clear', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.items[2]?.status, 'modified');
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.modifiedCount, 1);
+  assert.equal(preview.strippedReasoningCount, 1);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  const assistant = messages.find(
+    (message) =>
+      message.role === 'assistant' && message.content.some((block) => block.type === 'tool_use'),
+  );
+  assert(assistant);
+  assert.deepEqual(
+    assistant.content.map((block) => block.type),
+    ['tool_use'],
+  );
+  assert.equal(assistant.content[0]?.id, 'tu_a');
+});
+
+function anthropicPiToolFixture(withFinalAssistant: boolean) {
+  const snapshot = snapshotOf('sys', [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'running' },
+        { type: 'toolCall', id: 'tu_a', name: 'bash', arguments: {} },
+        { type: 'toolCall', id: 'tu_b', name: 'read', arguments: {} },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'tu_a',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'out a' }],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'tu_b',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'out b' }],
+    },
+    ...(withFinalAssistant
+      ? [{ role: 'assistant', content: [{ type: 'text', text: 'final' }] }]
+      : []),
+  ]);
+  const messages: Array<Record<string, unknown>> = [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'running' },
+        { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+        { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tu_a', content: 'out a' },
+        { type: 'tool_result', tool_use_id: 'tu_b', content: 'out b' },
+      ],
+    },
+    ...(withFinalAssistant
+      ? [
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'final' }],
+          },
+        ]
+      : []),
+  ];
+  return {
+    canonical: canonicalOf(snapshot),
+    payload: { model: 'claude-test', system: 'sys', messages },
+  };
+}
+
+test('Bug4: Anthropic pi-current legacy draft deleting assistant with parallel calls matches preview counts and payload', () => {
+  const { canonical, payload } = anthropicPiToolFixture(false);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del', op: 'delete', anchor: withoutBaseline(anchor) }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 3);
+  assert.equal(preview.modifiedCount, 0);
+  assert.equal(rewritten.summary.deletedCount, 3);
+  const messages = rewritten.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.role, 'user');
+});
+
+test('Bug4: Anthropic pi-current legacy draft deleting one merged tool_result keeps sibling call and matches counts', () => {
+  const { canonical, payload } = anthropicPiToolFixture(false);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[3]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-a', op: 'delete', anchor: withoutBaseline(anchor) }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.unmatchedOps, 0);
+  assert.equal(preview.deletedCount + preview.modifiedCount, 2);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  assert.equal(messages.length, 3);
+  const assistant = messages[1];
+  assert(assistant);
+  assert.deepEqual(
+    assistant.content.filter((block) => block.type === 'tool_use').map((block) => block.id),
+    ['tu_b'],
+  );
+  const results = messages[2]?.content.filter((block) => block.type === 'tool_result') ?? [];
+  assert.deepEqual(
+    results.map((block) => block.tool_use_id),
+    ['tu_b'],
+  );
+});
+
+test('Bug4: Anthropic pi-current legacy draft editing a later message keeps earliestChangedIndex aligned', () => {
+  const { canonical, payload } = anthropicPiToolFixture(true);
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[5]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'edit-final', op: 'replace_text', anchor: withoutBaseline(anchor), text: 'changed' },
+    ],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  const finalAssistant = messages.at(-1);
+  assert(finalAssistant);
+  assert.equal(finalAssistant.role, 'assistant');
+  assert.equal(
+    finalAssistant.content.some((block) => block.text === 'changed'),
+    true,
+  );
+});

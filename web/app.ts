@@ -806,6 +806,7 @@ chartEnv.getSessionContext = () => ({
   records: currentRecords(),
   piSource: currentPiSource(),
   piChart: piState.chart,
+  editing: mode === 'pi-current',
 });
 chartEnv.onSelectRequest = (id, updateChart) => {
   void select(id, updateChart);

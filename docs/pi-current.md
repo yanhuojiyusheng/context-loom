@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/pi-current.md)
 
-The third tab on the session page, "Pi Current", reads Pi's own session files directly. Sync converts model calls in those files into Loom's request format. These two read paths are independent of each other.
+The third tab on the session page, "Edit Mode" (headed "Edit Mode · Current Context"), reads Pi's own session files directly. Sync converts model calls in those files into Loom's request format. These two read paths are independent of each other.
 
 ## Pi Current: Read-Only Files, No Database Writes
 

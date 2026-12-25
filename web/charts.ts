@@ -30,6 +30,7 @@ export interface SessionChartContext {
   records: Summary[];
   piSource: PiSource | undefined;
   piChart: { sourceId: string; items: Summary[] } | undefined;
+  editing: boolean;
 }
 
 export const chartEnv: {
@@ -55,6 +56,7 @@ export const chartEnv: {
     records: [],
     piSource: undefined,
     piChart: undefined,
+    editing: false,
   }),
   onSelectRequest: () => {},
   onJumpToChartPoint: () => {},
@@ -1598,7 +1600,7 @@ export function renderMetricChart(
   actualCount: number,
   hasHistory: boolean,
 ): number {
-  const { selected } = chartEnv.getSessionContext();
+  const { selected, editing } = chartEnv.getSessionContext();
   const section = el(`${metric}-chart`);
   const title =
     metric === 'cache'
@@ -1630,8 +1632,9 @@ export function renderMetricChart(
       ] as const) {
         const button = node('button', label);
         button.type = 'button';
-        button.disabled = !target;
-        if (target) button.addEventListener('click', () => chartEnv.onSelectRequest(target.id));
+        button.disabled = !target || editing;
+        if (target && !editing)
+          button.addEventListener('click', () => chartEnv.onSelectRequest(target.id));
         controls.append(button);
       }
       section.append(controls);
@@ -1931,8 +1934,9 @@ export function renderMetricChart(
     dot.setAttribute('cy', String(cy));
     dot.setAttribute('r', item.id === selected ? '5' : dip ? '3.5' : '2.5');
     dot.dataset.id = item.id;
-    dot.setAttribute('tabindex', '0');
+    dot.setAttribute('tabindex', editing ? '-1' : '0');
     dot.setAttribute('role', 'button');
+    if (editing) dot.setAttribute('aria-disabled', 'true');
     const title = svg('title');
     const pointStats = stats[index];
     const cachedShare =
@@ -1969,28 +1973,30 @@ export function renderMetricChart(
         ),
       );
     chartDots.push({ element: dot, item, dip, unknown });
-    if (!item.history) {
-      dot.addEventListener('click', () => {
-        chartEnv.onSelectRequest(item.id, false);
-        refreshChartDots();
-      });
-      dot.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
-        event.preventDefault();
-        if (event.ctrlKey || event.metaKey) chartEnv.onJumpToChartPoint(item);
-        else {
+    if (!editing) {
+      if (!item.history) {
+        dot.addEventListener('click', () => {
           chartEnv.onSelectRequest(item.id, false);
           refreshChartDots();
-        }
-      });
-    } else {
-      dot.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
-        event.preventDefault();
-        chartEnv.onJumpToChartPoint(item);
-      });
+        });
+        dot.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          if (event.ctrlKey || event.metaKey) chartEnv.onJumpToChartPoint(item);
+          else {
+            chartEnv.onSelectRequest(item.id, false);
+            refreshChartDots();
+          }
+        });
+      } else {
+        dot.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          chartEnv.onJumpToChartPoint(item);
+        });
+      }
+      dot.addEventListener('dblclick', () => chartEnv.onJumpToChartPoint(item));
     }
-    dot.addEventListener('dblclick', () => chartEnv.onJumpToChartPoint(item));
     chart.append(dot);
   }
   const dotsHidden = !showDots || (visibleUnknownCount > 0 && !showUnknownDots);

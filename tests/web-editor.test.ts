@@ -587,6 +587,42 @@ test('设置保存失败：保留模板输入框中未保存的文本', async ()
   assert.equal(page.findById('setting-placeholder-template')?.value, '自定义占位 {name}');
 });
 
+test('模板保存返回前继续输入：保留后续输入且不覆盖草稿', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  let release!: (value: unknown) => void;
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') {
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    }
+    return Promise.resolve(ok(settingsResponse()));
+  });
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  const templateInput = page.findById('setting-placeholder-template');
+  const saveTemplate = page.findByText('保存模板');
+  assert.ok(templateInput && saveTemplate);
+  templateInput.value = '模板 A {name}';
+  saveTemplate.click();
+  await settle();
+  templateInput.value = '模板 B {tokens}';
+  templateInput.fire('input');
+  release(
+    ok({
+      settings: {
+        edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '模板 A {name}' },
+        pi: settings.pi,
+      },
+    }),
+  );
+  await settle();
+  await settle();
+  assert.equal(settingsModule.getCachedSettings()?.edit.toolPlaceholderTemplate, '模板 A {name}');
+  assert.equal(page.findById('setting-placeholder-template')?.value, '模板 B {tokens}');
+});
+
 test('设置页展示真实服务与存储信息、代理地址生成器且不含开发占位文案', async () => {
   const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
   setFetch(() =>
@@ -688,4 +724,414 @@ test('勾选消息后点击仅看保留内容与打开行内编辑时点击应�
   assert.equal(editor.hasActiveInlineEditor(), false);
   assert.equal(redraws, 2);
   assert.equal(forceFlags[1], true);
+});
+
+test('编辑子块工具调用写入 block 锚点，仅删除选中的并行调用', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const messages: Record<string, unknown>[] = [
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        { id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } },
+        { id: 'b', type: 'function', function: { name: 'g', arguments: '{}' } },
+      ],
+    },
+    { role: 'tool', tool_call_id: 'a', content: 'A' },
+    { role: 'tool', tool_call_id: 'b', content: 'B' },
+  ];
+  const items: ContextEditPreviewItem[] = [
+    previewItem(0, 'user', 'go'),
+    {
+      index: 1,
+      anchor: { kind: 'tool_call', callId: 'a', toolName: 'f' },
+      role: 'assistant',
+      hasReasoning: false,
+      hasToolCalls: true,
+      isToolResult: false,
+      originalText: '',
+      effectiveText: '',
+      originalTokens: 10,
+      effectiveTokens: 10,
+      status: 'unchanged',
+    },
+    {
+      index: 2,
+      anchor: { kind: 'tool_result', callId: 'a', toolName: 'f' },
+      role: 'tool',
+      callId: 'a',
+      toolName: 'f',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: true,
+      originalText: 'A',
+      effectiveText: 'A',
+      originalTokens: 1,
+      effectiveTokens: 1,
+      status: 'unchanged',
+    },
+    {
+      index: 3,
+      anchor: { kind: 'tool_result', callId: 'b', toolName: 'g' },
+      role: 'tool',
+      callId: 'b',
+      toolName: 'g',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: true,
+      originalText: 'B',
+      effectiveText: 'B',
+      originalTokens: 1,
+      effectiveTokens: 1,
+      status: 'unchanged',
+    },
+  ];
+  setFetch(async () => ok(editResponse('session-a', items)));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  const panel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(hooks);
+  assert.ok(panel);
+  const units = editor.getSelectableUnitsForIndexes([1]);
+  const callA = units.find((unit) => unit.kind === 'call' && unit.callId === 'a');
+  assert.ok(callA);
+  hooks.toggleUnits([callA], true);
+  const deleteBtn = panel.findByText('删除所选');
+  assert.ok(deleteBtn);
+  deleteBtn.click();
+  await settle();
+
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as {
+    plan: { ops: Array<{ op: string; anchor: Record<string, unknown> }> };
+  };
+  assert.equal(body.plan.ops[0]?.op, 'delete');
+  assert.deepEqual(body.plan.ops[0]?.anchor, {
+    kind: 'tool_call',
+    callId: 'a',
+    block: true,
+  });
+});
+
+test('从联动删除的结果卡片撤销时同时移除父消息的删除操作', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const parentAnchor = {
+    kind: 'message' as const,
+    role: 'assistant',
+    contentHash: 'parent-hash',
+    occurrence: 0,
+  };
+  const messages: Record<string, unknown>[] = [
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: 'intro',
+      tool_calls: [{ id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'a', content: 'A' },
+  ];
+  const items: ContextEditPreviewItem[] = [
+    previewItem(0, 'user', 'go'),
+    {
+      index: 1,
+      anchor: parentAnchor,
+      role: 'assistant',
+      hasReasoning: false,
+      hasToolCalls: true,
+      isToolResult: false,
+      originalText: 'intro',
+      effectiveText: '',
+      originalTokens: 10,
+      effectiveTokens: 0,
+      status: 'deleted',
+      opId: 'del-parent',
+      pairedWithCallIds: ['a'],
+    },
+    {
+      index: 2,
+      anchor: { kind: 'tool_result', callId: 'a', toolName: 'f' },
+      role: 'tool',
+      callId: 'a',
+      toolName: 'f',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: true,
+      originalText: 'A',
+      effectiveText: '',
+      originalTokens: 1,
+      effectiveTokens: 0,
+      status: 'paired-deleted',
+    },
+  ];
+  const response = editResponse('session-a', items);
+  response.state.draft.ops = [{ id: 'del-parent', op: 'delete', anchor: parentAnchor }];
+  response.state.draftRevision = 1;
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_message', messageIndex: 2 });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+function multiToolResultFixture() {
+  const assistantAnchor = {
+    kind: 'message' as const,
+    role: 'assistant',
+    contentHash: 'assistant-hash',
+    occurrence: 0,
+  };
+  const resultAnchor = { kind: 'tool_result' as const, callId: 'a', toolName: 'f' };
+  const messages: Record<string, unknown>[] = [
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: 'intro',
+      tool_calls: [
+        { id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } },
+        { id: 'b', type: 'function', function: { name: 'g', arguments: '{}' } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'a', content: 'A' },
+        { type: 'tool_result', tool_use_id: 'b', content: 'B' },
+      ],
+    },
+  ];
+  const items: ContextEditPreviewItem[] = [
+    previewItem(0, 'user', 'go'),
+    {
+      index: 1,
+      anchor: assistantAnchor,
+      role: 'assistant',
+      hasReasoning: false,
+      hasToolCalls: true,
+      isToolResult: false,
+      originalText: 'intro',
+      effectiveText: '',
+      originalTokens: 10,
+      effectiveTokens: 0,
+      status: 'paired-deleted',
+      opId: 'del-a',
+      pairedWithCallIds: ['a', 'b'],
+    },
+    {
+      index: 2,
+      anchor: resultAnchor,
+      role: 'user',
+      callId: 'a',
+      toolName: 'f',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: true,
+      originalText: 'A\nB',
+      effectiveText: '',
+      originalTokens: 2,
+      effectiveTokens: 0,
+      status: 'paired-deleted',
+      opId: 'del-a',
+      pairedWithCallIds: ['a', 'b'],
+    },
+  ];
+  const response = editResponse('session-a', items);
+  response.state.draft.ops = [
+    { id: 'del-a', op: 'delete', anchor: { kind: 'tool_call', callId: 'a', block: true } },
+    { id: 'del-b', op: 'delete', anchor: { kind: 'tool_call', callId: 'b', block: true } },
+    {
+      id: 'ins-a',
+      op: 'insert_after',
+      anchor: { kind: 'tool_result', callId: 'a' },
+      role: 'user',
+      text: 'note after result a',
+    },
+  ];
+  response.state.draftRevision = 1;
+  return { messages, items, response };
+}
+
+test('多块 tool_result 联动删除卡片撤销时移除全部相关删除操作', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiToolResultFixture();
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_message', messageIndex: 2 });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('多块 tool_result 联动删除轮次撤销时移除全部相关删除操作', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiToolResultFixture();
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_round', messageIndexes: [1, 2] });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('轮次撤销移除锚定在该轮工具结果上的插入操作但保留 tail 插入', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiToolResultFixture();
+  response.state.draft.ops = [
+    ...response.state.draft.ops,
+    {
+      id: 'ins-tail',
+      op: 'insert_after',
+      anchor: { kind: 'tail' },
+      role: 'user',
+      text: 'tail note',
+    },
+  ];
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_round', messageIndexes: [1, 2] });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, [
+    {
+      id: 'ins-tail',
+      op: 'insert_after',
+      anchor: { kind: 'tail' },
+      role: 'user',
+      text: 'tail note',
+    },
+  ]);
+});
+
+function multiPartSystemFixture() {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'system' },
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'part0\npart1',
+    effectiveText: 'edited\npart1',
+    effectiveContent: [
+      { type: 'text', text: 'edited' },
+      { type: 'text', text: 'part1' },
+    ],
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'modified',
+  };
+  const response = editResponse('session-sys', [item]);
+  response.state.draft.ops = [
+    { id: 'legacy-op', op: 'replace_text', anchor: { kind: 'system' }, text: 'edited' },
+  ];
+  response.state.draftRevision = 1;
+  const messages: Record<string, unknown>[] = [
+    {
+      role: 'system',
+      content: [
+        { type: 'text', text: 'part0' },
+        { type: 'text', text: 'part1' },
+      ],
+    },
+  ];
+  return { messages, response };
+}
+
+test('多段 system 旧无 partIndex 操作可恢复 part0', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiPartSystemFixture();
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-sys', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_text', messageIndex: 0, partIndex: 0 });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('多段 system 再编辑 part0 会移除旧无 partIndex 操作', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiPartSystemFixture();
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-sys', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const replaced = await hooks.onAction({
+    kind: 'replace_text',
+    messageIndex: 0,
+    partIndex: 0,
+    text: 'updated',
+  });
+  await settle();
+  assert.equal(replaced, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as {
+    plan: {
+      ops: Array<{ id: string; op: string; anchor: unknown; text: string; partIndex?: number }>;
+    };
+  };
+  assert.equal(body.plan.ops.length, 1);
+  const op = body.plan.ops[0];
+  assert.ok(op);
+  assert.notEqual(op.id, 'legacy-op');
+  assert.equal(op.op, 'replace_text');
+  assert.equal(op.text, 'updated');
+  assert.equal(op.partIndex, 0);
+  assert.deepEqual(op.anchor, { kind: 'system' });
+});
+
+test('changed:false 且无错误/跳过原因时隐藏应用差异横幅', async () => {
+  const { editor } = await loadEditor();
+  const base = {
+    appliedRevision: 1,
+    protocol: 'openai-chat' as const,
+    changed: false,
+    matchedOps: 0,
+    unmatchedOps: 0,
+    deletedCount: 0,
+    modifiedCount: 0,
+    placeholderCount: 0,
+    strippedReasoningCount: 0,
+    insertedCount: 0,
+    earliestChangedIndex: null,
+    presetIds: [],
+  };
+  assert.equal(editor.buildAppliedEditBanner('r1', true, base), null);
+  assert.ok(editor.buildAppliedEditBanner('r1', true, { ...base, changed: true }));
+  assert.ok(editor.buildAppliedEditBanner('r1', true, { ...base, skippedReason: 'no match' }));
+  assert.ok(editor.buildAppliedEditBanner('r1', true, { ...base, error: 'boom' }));
+  assert.ok(editor.buildAppliedEditBanner('r1', false, base));
 });

@@ -845,6 +845,28 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     assert.equal(saveDraftBody.preview.modifiedCount, 1);
     assert.ok(saveDraftBody.preview.tokenDelta < 0);
 
+    // Invalid PUT bodies must be rejected rather than clearing the draft/active plan.
+    for (const body of ['[]', '{"plan":null,"apply":true}', '{"plan":"invalid"}']) {
+      const invalidRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(invalidRes.status, 400);
+    }
+    const afterInvalidRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(afterInvalidRes.status, 200);
+    const afterInvalid = (await afterInvalidRes.json()) as {
+      state: {
+        enabled: boolean;
+        draft: { ops: unknown[] };
+        active: { ops: unknown[] };
+      };
+    };
+    assert.equal(afterInvalid.state.draft.ops.length, 2);
+    assert.equal(afterInvalid.state.active.ops.length, 0);
+    assert.equal(afterInvalid.state.enabled, false);
+
     // Turn 2 BEFORE apply: must still be sent unmodified!
     await sendTurn([...baseMessages, { role: 'user', content: 'Follow-up before apply' }]);
     const upstreamTurn2Msgs = receivedBodies[1]?.messages as Record<string, unknown>[];
@@ -1549,6 +1571,427 @@ test('Anthropic deleting one tool_use removes paired tool_result from multi-bloc
   assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
 });
 
+test('Anthropic 并行 tool_use 全部删除时多块 tool_result 预览带出撤销所需锚点', () => {
+  const payload = {
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run both' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'read', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'grep', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: 'result a' },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: 'result b' },
+        ],
+      },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'del-a', op: 'delete', anchor: { kind: 'tool_call', callId: 'tu_a', block: true } },
+      { id: 'del-b', op: 'delete', anchor: { kind: 'tool_call', callId: 'tu_b', block: true } },
+    ],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(preview.items[1]?.status, 'paired-deleted');
+  assert.equal(preview.items[2]?.status, 'paired-deleted');
+  assert.deepEqual(preview.items[2]?.pairedWithCallIds, ['tu_a', 'tu_b']);
+  assert.equal(preview.items[2]?.opId, 'del-a');
+  const msgs = rewritten.payload.messages as Array<{ role: string }>;
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]?.role, 'user');
+  assertCountsMatch(preview, rewritten.summary);
+});
+
+test('清空单文本消息在 Chat/Anthropic/Responses 预览与转发中均删除消息', () => {
+  const chatPayload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'hi' },
+    ],
+  };
+  const chatMessages = requestContext(chatPayload).messages as Record<string, unknown>[];
+  const chatAnchor = previewContextEdit(
+    chatMessages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  ).items[0]?.anchor;
+  assert(chatAnchor);
+  const chatPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor: chatAnchor, text: '' }],
+  };
+  const chatPreview = previewContextEdit(chatMessages, chatPlan, {
+    baselineSource: 'latest-request',
+  });
+  const chatRewrite = rewriteRequestPayload(chatPayload, chatPlan, { appliedRevision: 1 });
+  assert.equal(chatPreview.items[0]?.status, 'deleted');
+  const chatMessagesOut = chatRewrite.payload.messages as Array<{ role: string }>;
+  assert.equal(chatMessagesOut.length, 1);
+  assert.equal(chatMessagesOut[0]?.role, 'assistant');
+  assertCountsMatch(chatPreview, chatRewrite.summary);
+
+  const anthropicPayload = {
+    model: 'claude-test',
+    system: 'rules',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
+    ],
+  };
+  const anthropicCanonical = anthropicMessages(anthropicPayload);
+  const anthropicUser = previewContextEdit(
+    anthropicCanonical,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  ).items.find((item) => item.role === 'user');
+  assert(anthropicUser);
+  const anthropicPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor: anthropicUser.anchor, text: '' }],
+  };
+  const anthropicPreview = previewContextEdit(anthropicCanonical, anthropicPlan, {
+    baselineSource: 'latest-request',
+  });
+  const anthropicRewrite = rewriteRequestPayload(anthropicPayload, anthropicPlan, {
+    appliedRevision: 1,
+  });
+  assert.equal(anthropicPreview.items[anthropicUser.index]?.status, 'deleted');
+  const anthropicMessagesOut = anthropicRewrite.payload.messages as Array<{ role: string }>;
+  assert.equal(anthropicMessagesOut.length, 1);
+  assert.equal(anthropicMessagesOut[0]?.role, 'assistant');
+  assertCountsMatch(anthropicPreview, anthropicRewrite.summary);
+
+  const responsesPayload = {
+    model: 'gpt-test',
+    instructions: 'rules',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+    ],
+  };
+  const responsesCanonical = requestContext(responsesPayload).messages as Record<string, unknown>[];
+  const responsesUser = previewContextEdit(
+    responsesCanonical,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  ).items.find((item) => item.role === 'user');
+  assert(responsesUser);
+  const responsesPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor: responsesUser.anchor, text: '' }],
+  };
+  const responsesPreview = previewContextEdit(responsesCanonical, responsesPlan, {
+    baselineSource: 'latest-request',
+  });
+  const responsesRewrite = rewriteRequestPayload(responsesPayload, responsesPlan, {
+    appliedRevision: 1,
+  });
+  assert.equal(responsesPreview.items[responsesUser.index]?.status, 'deleted');
+  const responsesInput = responsesRewrite.payload.input as Array<{ role?: string }>;
+  assert.equal(responsesInput.length, 1);
+  assert.equal(responsesInput[0]?.role, 'assistant');
+  assertCountsMatch(responsesPreview, responsesRewrite.summary);
+});
+
+test('清空工具结果与带 tool_calls 消息时联动清理配对，预览与转发一致', () => {
+  // Chat: clearing a tool result drops its assistant tool_call as well.
+  const chatToolPayload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'run' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'f', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_a', content: 'result' },
+    ],
+  };
+  const chatToolMessages = requestContext(chatToolPayload).messages as Record<string, unknown>[];
+  const chatToolBase = previewContextEdit(
+    chatToolMessages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const chatResultAnchor = chatToolBase.items.find(
+    (item) => item.anchor.kind === 'tool_result',
+  )?.anchor;
+  assert(chatResultAnchor);
+  const chatToolPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-result', op: 'replace_text', anchor: chatResultAnchor, text: '' }],
+  };
+  const chatToolPreview = previewContextEdit(chatToolMessages, chatToolPlan, {
+    baselineSource: 'latest-request',
+  });
+  const chatToolRewrite = rewriteRequestPayload(chatToolPayload, chatToolPlan, {
+    appliedRevision: 1,
+  });
+  assert.equal(chatToolPreview.items[1]?.status, 'paired-deleted');
+  assert.equal(chatToolPreview.items[2]?.status, 'deleted');
+  assertCountsMatch(chatToolPreview, chatToolRewrite.summary);
+  const chatToolOut = chatToolRewrite.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(chatToolOut.length, 1);
+  assert.equal(chatToolOut[0]?.role, 'user');
+
+  // Chat: clearing assistant text alongside tool_calls keeps calls and tool results.
+  const chatAssistantPayload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'run' },
+      {
+        role: 'assistant',
+        content: 'checking',
+        tool_calls: [{ id: 'call_b', type: 'function', function: { name: 'g', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_b', content: 'result' },
+    ],
+  };
+  const chatAssistantMessages = requestContext(chatAssistantPayload).messages as Record<
+    string,
+    unknown
+  >[];
+  const chatAssistantBase = previewContextEdit(
+    chatAssistantMessages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const chatAssistantAnchor = chatAssistantBase.items[1]?.anchor;
+  assert(chatAssistantAnchor);
+  const chatAssistantPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-assistant', op: 'replace_text', anchor: chatAssistantAnchor, text: '' }],
+  };
+  const chatAssistantPreview = previewContextEdit(chatAssistantMessages, chatAssistantPlan, {
+    baselineSource: 'latest-request',
+  });
+  const chatAssistantRewrite = rewriteRequestPayload(chatAssistantPayload, chatAssistantPlan, {
+    appliedRevision: 1,
+  });
+  assert.equal(chatAssistantPreview.items[1]?.status, 'modified');
+  assert.equal(chatAssistantPreview.items[1]?.effectiveText, '');
+  assert.equal(chatAssistantPreview.items[2]?.status, 'unchanged');
+  assert.equal(chatAssistantPreview.deletedCount, 0);
+  assert.equal(chatAssistantPreview.modifiedCount, 1);
+  assertCountsMatch(chatAssistantPreview, chatAssistantRewrite.summary);
+  const chatAssistantOut = chatAssistantRewrite.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(chatAssistantOut.length, 3);
+  assert.equal(chatAssistantOut[0]?.role, 'user');
+  assert.equal(chatAssistantOut[1]?.content, '');
+  const chatAssistantCalls = chatAssistantOut[1]?.tool_calls;
+  assert.ok(Array.isArray(chatAssistantCalls));
+  assert.equal(chatAssistantCalls.length, 1);
+  assert.equal(chatAssistantOut[2]?.role, 'tool');
+  assert.equal(chatAssistantOut[2]?.tool_call_id, 'call_b');
+
+  // Responses: clearing function_call_output removes the paired function_call.
+  const responsesPayload = {
+    model: 'gpt-test',
+    instructions: 'base',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      { type: 'function_call', call_id: 'fc_1', name: 'f', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'fc_1', output: 'result' },
+    ],
+  };
+  const responsesMessages = requestContext(responsesPayload).messages as Record<string, unknown>[];
+  const responsesBase = previewContextEdit(
+    responsesMessages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const responsesResultItem = responsesBase.items.find(
+    (item) => item.anchor.kind === 'tool_result',
+  );
+  const responsesAssistantIndex = responsesBase.items.find((item) => item.hasToolCalls)?.index;
+  assert(responsesResultItem?.anchor);
+  assert(responsesAssistantIndex !== undefined);
+  const responsesPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-output', op: 'replace_text', anchor: responsesResultItem.anchor, text: '' }],
+  };
+  const responsesPreview = previewContextEdit(responsesMessages, responsesPlan, {
+    baselineSource: 'latest-request',
+  });
+  const responsesRewrite = rewriteRequestPayload(responsesPayload, responsesPlan, {
+    appliedRevision: 1,
+  });
+  assert.equal(responsesPreview.items[responsesAssistantIndex]?.status, 'paired-deleted');
+  assert.equal(responsesPreview.items[responsesResultItem.index]?.status, 'deleted');
+  assertCountsMatch(responsesPreview, responsesRewrite.summary);
+  const responsesOut = responsesRewrite.payload.input as Array<Record<string, unknown>>;
+  assert.equal(responsesOut.length, 1);
+  assert.equal(responsesOut[0]?.role, 'user');
+});
+
+test('Responses pi-current 清空 assistant 文本时保留 reasoning 与 tool call，且预览与转发一致', () => {
+  const canonical = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'running' }],
+      reasoning_content: 'plan',
+      tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'bash', arguments: '{}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_a', name: 'bash', content: 'out a' },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'running' }] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    {
+      baselineSource: 'pi-current',
+    },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  assert.equal(preview.items[2]?.status, 'modified');
+  assert.equal(preview.items[2]?.effectiveText, '');
+  assert.equal(preview.items[2]?.textCleared, true);
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.modifiedCount, 1);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertCountsMatch(preview, rewritten.summary);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(input.length, 4);
+  assert.equal(input.filter((item) => item.type === 'reasoning').length, 1);
+  assert.equal(input.filter((item) => item.type === 'function_call').length, 1);
+  assert.equal(input.filter((item) => item.type === 'function_call_output').length, 1);
+  assert.equal(
+    input.filter((item) => item.type === 'message' && item.role === 'assistant').length,
+    0,
+  );
+});
+
+test('Responses pi-current 分组路径清空 instructions 时预览与转发一致', () => {
+  const canonical = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+  ];
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const anchor = baseline.items[0]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear-sys', op: 'replace_text', anchor, text: '' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 0);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  assert.equal(rewritten.payload.instructions, undefined);
+  assert.equal(rewritten.summary.deletedCount, 1);
+  assert.equal(rewritten.summary.modifiedCount, 0);
+  assertCountsMatch(preview, rewritten.summary);
+});
+
+test('Anthropic pi-current 删除含多个 tool_use 的 assistant 消息时计数与预览一致', () => {
+  const canonical = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'running' },
+        { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+        { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+      ],
+    },
+    { role: 'tool', tool_call_id: 'tu_a', content: 'out a' },
+    { role: 'tool', tool_call_id: 'tu_b', content: 'out b' },
+  ];
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'running' },
+          { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: 'out a' },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: 'out b' },
+        ],
+      },
+    ],
+  };
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    {
+      baselineSource: 'pi-current',
+    },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del', op: 'delete', anchor }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
+  assert.deepEqual(
+    preview.items.map((item) => item.status),
+    ['unchanged', 'unchanged', 'deleted', 'paired-deleted', 'paired-deleted'],
+  );
+  assert.equal(preview.deletedCount, 3);
+  assert.equal(preview.modifiedCount, 0);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertCountsMatch(preview, rewritten.summary);
+  const messages = rewritten.payload.messages as Array<Record<string, unknown>>;
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.role, 'user');
+});
+
 test('system-anchored insert_after is unmatched in preview and all rewriters', () => {
   const plan: ContextEditPlan = {
     presetIds: [],
@@ -2214,4 +2657,304 @@ test('Anthropic adjacent merge keeps leading thinking and tool_result blocks fir
     ['text', 'image_url'],
   );
   assert.equal(parts?.[0]?.text, '[omitted]');
+});
+
+test('仅删除并行工具调用中的一个块时保留同消息的其它调用及结果', () => {
+  const chat = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } },
+          { id: 'b', type: 'function', function: { name: 'g', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'a', content: 'A' },
+      { role: 'tool', tool_call_id: 'b', content: 'B' },
+    ],
+  };
+  const chatMessages = requestContext(chat).messages as Record<string, unknown>[];
+  const chatPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-a', op: 'delete', anchor: { kind: 'tool_call', callId: 'a', block: true } }],
+  };
+  const chatPreview = previewContextEdit(chatMessages, chatPlan, {
+    baselineSource: 'latest-request',
+  });
+  assert.equal(chatPreview.items[1]?.status, 'modified');
+  assert.deepEqual(chatPreview.items[1]?.deletedCallIds, ['a']);
+  assert.equal(chatPreview.items[2]?.status, 'paired-deleted');
+  assert.equal(chatPreview.items[3]?.status, 'unchanged');
+  const chatRewritten = rewriteRequestPayload(chat, chatPlan, { appliedRevision: 1 });
+  const rewrittenChatMessages = chatRewritten.payload.messages as Record<string, unknown>[];
+  assert.deepEqual(
+    rewrittenChatMessages.map((m) => m.role),
+    ['user', 'assistant', 'tool'],
+  );
+  const secondAssistant = rewrittenChatMessages[1] as {
+    tool_calls?: Array<{ id: string }>;
+  };
+  assert.deepEqual(
+    (secondAssistant.tool_calls ?? []).map((c) => c.id),
+    ['b'],
+  );
+  assert.equal(rewrittenChatMessages[2]?.tool_call_id, 'b');
+
+  const anthropic = {
+    model: 'claude-test',
+    max_tokens: 16,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'a', name: 'f', input: {} },
+          { type: 'tool_use', id: 'b', name: 'g', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'a', content: 'A' },
+          { type: 'tool_result', tool_use_id: 'b', content: 'B' },
+        ],
+      },
+    ],
+  };
+  const anthropicPreview = previewContextEdit(
+    requestContext(anthropic).messages as Record<string, unknown>[],
+    chatPlan,
+    { baselineSource: 'latest-request' },
+  );
+  assert.equal(anthropicPreview.items[1]?.status, 'modified');
+  assert.deepEqual(anthropicPreview.items[1]?.deletedCallIds, ['a']);
+  const anthropicRewritten = rewriteRequestPayload(anthropic, chatPlan, { appliedRevision: 1 });
+  const anthropicMessagesOut = anthropicRewritten.payload.messages as Array<{
+    role: string;
+    content: Array<{ type: string; id?: string; tool_use_id?: string }>;
+  }>;
+  assert.deepEqual(
+    anthropicMessagesOut[1]?.content.map((b) => b.id),
+    ['b'],
+  );
+  assert.deepEqual(
+    anthropicMessagesOut[2]?.content.map((b) => b.tool_use_id),
+    ['b'],
+  );
+});
+
+test('Responses 系统指令删除与 developer 锚点一致，且保留 system 以外消息', () => {
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'base',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'policy' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
+  assert.equal(base.items[0]?.anchor.kind, 'system');
+  assert.equal(base.items[1]?.anchor.kind, 'message');
+  assert.equal(base.items[1]?.anchor.role, 'developer');
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-sys', op: 'delete', anchor: base.items[0]!.anchor }],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.items[0]?.status, 'deleted');
+  assert.equal(preview.items[1]?.status, 'unchanged');
+  assert.equal(preview.items[2]?.status, 'unchanged');
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.payload.instructions, undefined);
+  const input = rewritten.payload.input as Array<{
+    role?: string;
+    content?: Array<{ text?: string }>;
+  }>;
+  assert.equal(input.length, 2);
+  assert.equal(input[0]?.role, 'developer');
+  assert.equal(input[0]?.content?.[0]?.text, 'policy');
+  assert.equal(input[1]?.role, 'user');
+});
+
+test('Responses function_call_output 替换文本时保留图片块', () => {
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'base',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{}' },
+      {
+        type: 'function_call_output',
+        call_id: 'c1',
+        output: [
+          { type: 'input_text', text: 'old' },
+          { type: 'input_image', image_url: 'data:image/png;base64,AAA' },
+        ],
+      },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
+  const resultAnchor = base.items.find((item) => item.anchor.kind === 'tool_result')?.anchor;
+  assert(resultAnchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'rep', op: 'replace_text', anchor: resultAnchor, text: 'new' }],
+  };
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const input = rewritten.payload.input as Array<{ type: string; output?: unknown[] }>;
+  const outputItem = input.find((item) => item.type === 'function_call_output');
+  assert.deepEqual(outputItem?.output, [
+    { type: 'input_text', text: 'new' },
+    { type: 'input_image', image_url: 'data:image/png;base64,AAA' },
+  ]);
+});
+
+test('Chat 插入到发起工具调用的 assistant 之后时落在所有结果之后，预览同步', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } },
+          { id: 'b', type: 'function', function: { name: 'g', arguments: '{}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'a', content: 'A' },
+      { role: 'tool', tool_call_id: 'b', content: 'B' },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
+  const callAnchor = base.items[1]?.anchor;
+  assert(callAnchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'ins', op: 'insert_after', anchor: callAnchor, role: 'user', text: 'note' }],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.earliestChangedIndex, 4);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const output = rewritten.payload.messages as Array<{ role: string; content: unknown }>;
+  assert.deepEqual(
+    output.map((m) => m.role),
+    ['user', 'assistant', 'tool', 'tool', 'user'],
+  );
+  assert.equal(output[4]?.content, 'note');
+
+  // 插入到并行工具结果中的非末条结果之后，也必须落到整组结果之后。
+  const firstResultAnchor = base.items[2]?.anchor;
+  assert(firstResultAnchor);
+  const resultPlan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'ins-result',
+        op: 'insert_after',
+        anchor: firstResultAnchor,
+        role: 'user',
+        text: 'after',
+      },
+    ],
+  };
+  const resultPreview = previewContextEdit(messages, resultPlan, {
+    baselineSource: 'latest-request',
+  });
+  assert.equal(resultPreview.earliestChangedIndex, 4);
+  const resultRewritten = rewriteRequestPayload(payload, resultPlan, { appliedRevision: 1 });
+  const resultOutput = resultRewritten.payload.messages as Array<{
+    role: string;
+    content: unknown;
+  }>;
+  assert.deepEqual(
+    resultOutput.map((m) => m.role),
+    ['user', 'assistant', 'tool', 'tool', 'user'],
+  );
+  assert.equal(resultOutput[4]?.content, 'after');
+});
+
+test('Responses 仅 developer 无 instructions 时系统锚点预览与转发一致', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'policy' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
+  assert.equal(base.items[0]?.anchor.kind, 'system');
+  assert.equal(base.items[1]?.anchor.kind, 'message');
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-sys', op: 'delete', anchor: base.items[0]!.anchor }],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.items[0]?.status, 'deleted');
+  assert.equal(preview.items[1]?.status, 'unchanged');
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const input = rewritten.payload.input as Array<{ role?: string }>;
+  assert.equal(input.length, 1);
+  assert.equal(input[0]?.role, 'user');
+});
+
+test('Chat strip_reasoning 同时清理 reasoning 与 reasoning_text 别名', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', reasoning: 'abc', reasoning_text: 'abc', content: 'answer' },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    {
+      baselineSource: 'latest-request',
+    },
+  );
+  assert.equal(base.items[1]?.hasReasoning, true);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'strip', op: 'strip_reasoning', anchor: base.items[1]!.anchor }],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.items[1]?.status, 'reasoning-stripped');
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const output = rewritten.payload.messages as Array<Record<string, unknown>>;
+  assert.equal('reasoning' in output[1]!, false);
+  assert.equal('reasoning_text' in output[1]!, false);
+  assert.equal(output[1]?.content, 'answer');
 });

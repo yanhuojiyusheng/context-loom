@@ -1,0 +1,767 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type {
+  ContextEditCardAction,
+  ContextEditOp,
+  ContextEditPreviewItem,
+  ContextEditRenderHooks,
+} from '../web/types.ts';
+import { loadWebAppSource, runWebApp } from './load-web-app.ts';
+
+class FakeNode {
+  tagName: string;
+  children: FakeNode[] = [];
+  listeners = new Map<string, Array<(event?: unknown) => void>>();
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  attributes: Record<string, string> = {};
+  className = '';
+  value = '';
+  title = '';
+  hidden = false;
+  disabled = false;
+  checked = false;
+  private text = '';
+  classList = {
+    add: () => {},
+    remove: () => {},
+    toggle: () => {},
+    contains: () => false,
+  };
+  constructor(tag = '') {
+    this.tagName = tag;
+  }
+  get textContent(): string {
+    return this.text + this.children.map((child) => child.textContent).join('');
+  }
+  set textContent(value: string) {
+    this.text = value;
+  }
+  private toNode(item: FakeNode | string): FakeNode {
+    if (typeof item !== 'string') return item;
+    const node = new FakeNode('text');
+    node.textContent = item;
+    return node;
+  }
+  append(...items: (FakeNode | string)[]) {
+    this.children.push(...items.map((item) => this.toNode(item)));
+  }
+  replaceChildren(...items: (FakeNode | string)[]) {
+    this.children = items.map((item) => this.toNode(item));
+  }
+  setAttribute(name: string, value: string) {
+    this.attributes[name] = value;
+  }
+  addEventListener(name: string, listener: (event?: unknown) => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]);
+  }
+  fire(name: string, event: Record<string, unknown>) {
+    for (const listener of this.listeners.get(name) ?? []) listener(event);
+  }
+  focus() {}
+}
+
+function descendants(root: FakeNode, out: FakeNode[] = []): FakeNode[] {
+  out.push(root);
+  for (const child of root.children) descendants(child, out);
+  return out;
+}
+
+async function renderEditableMessage(
+  message: Record<string, unknown>,
+  item: ContextEditPreviewItem,
+  draftOps: ContextEditOp[] = [],
+): Promise<{ root: FakeNode; actions: ContextEditCardAction[] }> {
+  const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
+  const documentStub = {
+    getElementById: () => new FakeNode('div'),
+    createElement: (tag: string) => new FakeNode(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeNode(tag),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const sandbox: Record<string, unknown> = {
+    document: documentStub,
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      innerWidth: 1200,
+      scrollY: 0,
+      scrollTo: () => {},
+      location: { href: '', search: '' },
+    },
+    location: { search: '', href: '' },
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    requestAnimationFrame: (callback: () => void) => callback(),
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    setTimeout,
+    clearTimeout,
+  };
+  runWebApp(`${source}\nglobalThis.__messages = __exports;`, sandbox);
+  const messages = sandbox.__messages as typeof import('../web/messages.ts');
+  const actions: ContextEditCardAction[] = [];
+  const hooks: ContextEditRenderHooks = {
+    active: true,
+    previewOnly: false,
+    itemsByIndex: new Map([[0, item]]),
+    draftOps,
+    isUnitSelected: () => false,
+    toggleUnits: () => {},
+    registerCheckbox: () => {},
+    setInlineEditing: () => {},
+    onAction: async (action: ContextEditCardAction) => {
+      actions.push(action);
+      return true;
+    },
+  };
+  const root = messages.renderMessage(
+    message,
+    0,
+    new Map(),
+    true,
+    false,
+    undefined,
+    false,
+    false,
+    hooks,
+  ) as unknown as FakeNode;
+  return { root, actions };
+}
+
+test('混合 tool_result 与 text 消息只以内联编辑器编辑顶层文本', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'A\nnote',
+    effectiveText: 'A\nnote',
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'unchanged',
+  };
+  const { root, actions } = await renderEditableMessage(
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'call-1',
+          content: [{ type: 'text', text: 'A' }],
+        },
+        { type: 'text', text: 'note' },
+      ],
+    },
+    item,
+  );
+  const textBlocks = descendants(root).filter((node) => node.dataset.blockKind === 'text');
+  assert.equal(textBlocks.length, 1);
+  const body = textBlocks[0]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+
+  const textarea = descendants(textBlocks[0]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, 'note');
+  textarea.value = 'note edited';
+  textarea.fire('keydown', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ctrlKey: true,
+    metaKey: false,
+    key: 'Enter',
+    target: textarea,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, 'replace_text');
+  assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].text : undefined, 'note edited');
+});
+
+test('多文本块消息双击任一块时以内联编辑器展示合并文本并提交完整内容', async () => {
+  const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
+  const documentStub = {
+    getElementById: () => new FakeNode('div'),
+    createElement: (tag: string) => new FakeNode(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeNode(tag),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const sandbox: Record<string, unknown> = {
+    document: documentStub,
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      innerWidth: 1200,
+      scrollY: 0,
+      scrollTo: () => {},
+      location: { href: '', search: '' },
+    },
+    location: { search: '', href: '' },
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    requestAnimationFrame: (callback: () => void) => callback(),
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    setTimeout,
+    clearTimeout,
+  };
+  runWebApp(`${source}\nglobalThis.__messages = __exports;`, sandbox);
+  const messages = sandbox.__messages as typeof import('../web/messages.ts');
+  const message = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'alpha' },
+      { type: 'text', text: 'beta' },
+    ],
+  };
+  const actions: ContextEditCardAction[] = [];
+  const hooks = {
+    active: true,
+    previewOnly: false,
+    itemsByIndex: new Map([
+      [
+        0,
+        {
+          index: 0,
+          anchor: {
+            kind: 'message' as const,
+            role: 'user',
+            contentHash: 'hash',
+            occurrence: 0,
+          },
+          role: 'user',
+          hasReasoning: false,
+          hasToolCalls: false,
+          isToolResult: false,
+          originalText: 'alpha\nbeta',
+          effectiveText: 'alpha\nbeta',
+          originalTokens: 3,
+          effectiveTokens: 3,
+          status: 'unchanged' as const,
+        },
+      ],
+    ]),
+    draftOps: [],
+    isUnitSelected: () => false,
+    toggleUnits: () => {},
+    registerCheckbox: () => {},
+    setInlineEditing: () => {},
+    onAction: async (action: ContextEditCardAction) => {
+      actions.push(action);
+      return true;
+    },
+  };
+  const root = messages.renderMessage(
+    message,
+    0,
+    new Map(),
+    true,
+    false,
+    undefined,
+    false,
+    false,
+    hooks as unknown as ContextEditRenderHooks,
+  ) as unknown as FakeNode;
+  const blocks = descendants(root).filter((node) => node.dataset.blockKind === 'text');
+  assert.equal(blocks.length, 2);
+  const secondBody = blocks[1]?.children.find((child) => child.className === 'block-body');
+  assert(secondBody);
+  secondBody.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: secondBody,
+  });
+
+  const textarea = descendants(blocks[1]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, 'alpha\nbeta');
+  textarea.value = 'alpha\nBETA';
+  textarea.fire('keydown', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ctrlKey: true,
+    metaKey: false,
+    key: 'Enter',
+    target: textarea,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, 'replace_text');
+  assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].text : undefined, 'alpha\nBETA');
+});
+
+test('混合消息修改后正文只显示顶层替换文本，不把工具结果文本并入正文', async () => {
+  const anchor = {
+    kind: 'message' as const,
+    role: 'user',
+    contentHash: 'hash',
+    occurrence: 0,
+  };
+  const op: ContextEditOp = { id: 'rt', op: 'replace_text', anchor, text: 'note edited' };
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'A\nnote',
+    effectiveText: 'A\nnote edited',
+    originalTokens: 4,
+    effectiveTokens: 5,
+    status: 'modified',
+    opId: 'rt',
+    source: 'manual',
+  };
+  const { root } = await renderEditableMessage(
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'call-1',
+          content: [{ type: 'text', text: 'A' }],
+        },
+        { type: 'text', text: 'note' },
+      ],
+    },
+    item,
+    [op],
+  );
+  const textBlock = descendants(root).find((node) => node.dataset.blockKind === 'text');
+  const body = textBlock?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  assert.equal(body.textContent.trim(), 'note edited');
+});
+
+test('多 tool_result 消息块级修改按 effectiveContent 渲染且不产生幻影文本块', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'RESULT-ONE\nRESULT-TWO',
+    effectiveText: 'EDITED-ONE\nRESULT-TWO',
+    effectiveContent: [
+      { type: 'tool_result', tool_use_id: 'call-1', content: 'EDITED-ONE' },
+      { type: 'tool_result', tool_use_id: 'call-2', content: 'RESULT-TWO' },
+    ],
+    originalTokens: 6,
+    effectiveTokens: 6,
+    status: 'modified',
+  };
+  const { root } = await renderEditableMessage(
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'call-1', content: 'RESULT-ONE' },
+        { type: 'tool_result', tool_use_id: 'call-2', content: 'RESULT-TWO' },
+      ],
+    },
+    item,
+  );
+  assert.equal(descendants(root).filter((node) => node.dataset.blockKind === 'text').length, 0);
+  assert.equal(descendants(root).filter((node) => node.dataset.blockKind === 'result').length, 2);
+  assert.match(root.textContent, /EDITED-ONE/);
+  assert.match(root.textContent, /RESULT-TWO/);
+  assert.doesNotMatch(root.textContent, /RESULT-ONE/);
+});
+
+test('多 tool_result 消息块级删除只渲染剩余块且不追加文本块', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'RESULT-ONE\nRESULT-TWO',
+    effectiveText: 'RESULT-TWO',
+    effectiveContent: [{ type: 'tool_result', tool_use_id: 'call-2', content: 'RESULT-TWO' }],
+    originalTokens: 6,
+    effectiveTokens: 3,
+    status: 'modified',
+  };
+  const { root } = await renderEditableMessage(
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'call-1', content: 'RESULT-ONE' },
+        { type: 'tool_result', tool_use_id: 'call-2', content: 'RESULT-TWO' },
+      ],
+    },
+    item,
+  );
+  assert.equal(descendants(root).filter((node) => node.dataset.blockKind === 'text').length, 0);
+  assert.equal(descendants(root).filter((node) => node.dataset.blockKind === 'result').length, 1);
+  assert.match(root.textContent, /RESULT-TWO/);
+  assert.doesNotMatch(root.textContent, /RESULT-ONE/);
+});
+
+test('多段 system 只修改 part0 时仅该段显示恢复按钮', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'system' },
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'part0\npart1',
+    effectiveText: 'edited\npart1',
+    effectiveContent: [
+      { type: 'text', text: 'edited' },
+      { type: 'text', text: 'part1' },
+    ],
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'modified',
+  };
+  const draftOps: ContextEditOp[] = [
+    { id: 'op-1', op: 'replace_text', anchor: { kind: 'system' }, text: 'edited', partIndex: 0 },
+  ];
+  const { root } = await renderEditableMessage(
+    {
+      role: 'system',
+      content: [
+        { type: 'text', text: 'part0' },
+        { type: 'text', text: 'part1' },
+      ],
+    },
+    item,
+    draftOps,
+  );
+  const blocks = descendants(root).filter((node) => node.dataset.blockKind === 'system');
+  assert.equal(blocks.length, 2);
+  const secondBody = blocks[1]?.children.find((child) => child.className === 'block-body');
+  assert(secondBody);
+  secondBody.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: secondBody,
+  });
+  assert(
+    !descendants(blocks[1]!).some(
+      (node) => node.tagName === 'button' && /恢复原内容|Revert/.test(node.textContent),
+    ),
+  );
+  const firstBody = blocks[0]?.children.find((child) => child.className === 'block-body');
+  assert(firstBody);
+  firstBody.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: firstBody,
+  });
+  assert(
+    descendants(blocks[0]!).some(
+      (node) => node.tagName === 'button' && /恢复原内容|Revert/.test(node.textContent),
+    ),
+  );
+});
+
+test('预设来源消息隐藏单条恢复按钮并提示移除预设', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'hello',
+    effectiveText: 'edited',
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'modified',
+    opId: 'preset-op',
+    source: 'preset',
+  };
+  const { root } = await renderEditableMessage({ role: 'user', content: 'hello' }, item);
+  const buttons = descendants(root).filter((node) => node.tagName === 'button');
+  assert(!buttons.some((button) => /恢复整条|撤销删除/.test(button.textContent)));
+  assert.match(root.textContent, /由预设规则生成，请移除对应预设后恢复/);
+});
+
+test('预设整轮删除与手动+预设混合改动显示准确提示', async () => {
+  const makeItem = (
+    index: number,
+    role: string,
+    text: string,
+    status: ContextEditPreviewItem['status'],
+    source: 'manual' | 'preset',
+  ): ContextEditPreviewItem => ({
+    index,
+    anchor: { kind: 'message', role, contentHash: `h${index}`, occurrence: 0 },
+    role,
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: text,
+    effectiveText: status === 'deleted' ? '' : `${text} edited`,
+    originalTokens: 1,
+    effectiveTokens: status === 'deleted' ? 0 : 2,
+    status,
+    opId: `${source}-${index}`,
+    source,
+  });
+  const request = {
+    messages: [
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'hi' },
+    ],
+  };
+  const presetDeletedRoot = await renderContextForTest(
+    request,
+    [
+      makeItem(0, 'user', 'hello', 'deleted', 'preset'),
+      makeItem(1, 'assistant', 'hi', 'deleted', 'preset'),
+    ],
+    [],
+  );
+  assert.match(presetDeletedRoot.textContent, /预设已删除整轮.*移除预设可恢复/);
+  assert(
+    !descendants(presetDeletedRoot).some(
+      (node) => node.tagName === 'button' && /撤销/.test(node.textContent),
+    ),
+  );
+  const mixedRoot = await renderContextForTest(
+    request,
+    [
+      makeItem(0, 'user', 'hello', 'deleted', 'preset'),
+      makeItem(1, 'assistant', 'hi', 'modified', 'manual'),
+    ],
+    [],
+  );
+  assert.match(mixedRoot.textContent, /已删改 2.*（含预设）/);
+  assert(
+    descendants(mixedRoot).some(
+      (node) => node.tagName === 'button' && /撤销/.test(node.textContent),
+    ),
+  );
+});
+
+async function renderContextForTest(
+  request: Record<string, unknown>,
+  items: ContextEditPreviewItem[],
+  draftOps: ContextEditOp[],
+): Promise<FakeNode> {
+  const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
+  const documentStub = {
+    getElementById: () => new FakeNode('div'),
+    createElement: (tag: string) => new FakeNode(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeNode(tag),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const sandbox: Record<string, unknown> = {
+    document: documentStub,
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      innerWidth: 1200,
+      scrollY: 0,
+      scrollTo: () => {},
+      location: { href: '', search: '' },
+    },
+    location: { search: '', href: '' },
+    URLSearchParams,
+    AbortController,
+    AbortSignal,
+    requestAnimationFrame: (callback: () => void) => callback(),
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    setTimeout,
+    clearTimeout,
+  };
+  runWebApp(`${source}\nglobalThis.__messages = __exports;`, sandbox);
+  const messages = sandbox.__messages as typeof import('../web/messages.ts');
+  const root = new FakeNode('div');
+  const hooks: ContextEditRenderHooks = {
+    active: true,
+    previewOnly: false,
+    itemsByIndex: new Map(items.map((item) => [item.index, item])),
+    draftOps,
+    isUnitSelected: () => false,
+    toggleUnits: () => {},
+    registerCheckbox: () => {},
+    setInlineEditing: () => {},
+    onAction: async () => true,
+  };
+  messages.renderContext(root as unknown as HTMLElement, request, [], { edit: hooks });
+  await new Promise((resolve) => setImmediate(resolve));
+  return root;
+}
+
+test('Anthropic 合并 tool_result 消息的块锚点插入卡片渲染在消息之后', async () => {
+  const items: ContextEditPreviewItem[] = [
+    {
+      index: 0,
+      anchor: { kind: 'message', role: 'user', contentHash: 'h0', occurrence: 0 },
+      role: 'user',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: false,
+      originalText: 'hello',
+      effectiveText: 'hello',
+      originalTokens: 1,
+      effectiveTokens: 1,
+      status: 'unchanged',
+    },
+    {
+      index: 1,
+      anchor: { kind: 'tool_call', callId: 'tu_a', toolName: 'bash' },
+      role: 'assistant',
+      hasReasoning: false,
+      hasToolCalls: true,
+      isToolResult: false,
+      originalText: '',
+      effectiveText: '',
+      originalTokens: 2,
+      effectiveTokens: 2,
+      status: 'unchanged',
+    },
+    {
+      index: 2,
+      anchor: { kind: 'message', role: 'user', contentHash: 'h2', occurrence: 0 },
+      role: 'user',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: true,
+      originalText: 'out a\nout b',
+      effectiveText: 'out a\nout b',
+      originalTokens: 4,
+      effectiveTokens: 4,
+      status: 'unchanged',
+    },
+  ];
+  const root = await renderContextForTest(
+    {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+            { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_a', content: 'out a' },
+            { type: 'tool_result', tool_use_id: 'tu_b', content: 'out b' },
+          ],
+        },
+      ],
+    },
+    items,
+    [
+      {
+        id: 'ins-merged',
+        op: 'insert_after',
+        anchor: { kind: 'tool_result', callId: 'tu_a' },
+        role: 'user',
+        text: 'merged note',
+      },
+    ],
+  );
+  const articles = descendants(root).filter(
+    (node) => node.tagName === 'article' && node.className.split(' ').includes('message'),
+  );
+  const inserted = articles.filter((node) => node.className.includes('message-edit-inserted'));
+  assert.equal(inserted.length, 1);
+  assert.match(inserted[0]?.textContent ?? '', /merged note/);
+  assert.equal(articles.indexOf(inserted[0]!), articles.length - 1);
+  const resultIndex = articles.findIndex((node) => node.textContent.includes('out a'));
+  assert(resultIndex >= 0 && articles.indexOf(inserted[0]!) > resultIndex);
+});
+
+test('非 tail 的 insert_after 渲染在锚点之后并保留真实 role，仅 tail 渲染在末尾', async () => {
+  const items: ContextEditPreviewItem[] = [
+    {
+      index: 0,
+      anchor: { kind: 'message', role: 'user', contentHash: 'h0', occurrence: 0 },
+      role: 'user',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: false,
+      originalText: 'hello',
+      effectiveText: 'hello',
+      originalTokens: 1,
+      effectiveTokens: 1,
+      status: 'unchanged',
+    },
+    {
+      index: 1,
+      anchor: { kind: 'message', role: 'assistant', contentHash: 'h1', occurrence: 0 },
+      role: 'assistant',
+      hasReasoning: false,
+      hasToolCalls: false,
+      isToolResult: false,
+      originalText: 'hi',
+      effectiveText: 'hi',
+      originalTokens: 1,
+      effectiveTokens: 1,
+      status: 'unchanged',
+    },
+  ];
+  const draftOps: ContextEditOp[] = [
+    {
+      id: 'ins-0',
+      op: 'insert_after',
+      anchor: { kind: 'message', role: 'user', contentHash: 'h0', occurrence: 0 },
+      role: 'assistant',
+      text: 'inserted note',
+    },
+    {
+      id: 'ins-tail',
+      op: 'insert_after',
+      anchor: { kind: 'tail' },
+      role: 'user',
+      text: 'tail note',
+    },
+  ];
+  const root = await renderContextForTest(
+    {
+      messages: [
+        { role: 'user', content: 'hello' },
+        { role: 'assistant', content: 'hi' },
+      ],
+    },
+    items,
+    draftOps,
+  );
+  const articles = descendants(root).filter(
+    (node) => node.tagName === 'article' && node.className.split(' ').includes('message'),
+  );
+  const inserted = articles.filter((node) => node.className.includes('message-edit-inserted'));
+  assert.equal(inserted.length, 2);
+  assert.equal(inserted[0]?.dataset.role, 'assistant');
+  assert.match(inserted[0]?.textContent ?? '', /插入.*assistant.*备忘/);
+  assert.doesNotMatch(inserted[0]?.textContent ?? '', /追加/);
+  assert.equal(inserted[1]?.dataset.role, 'user');
+  assert.match(inserted[1]?.textContent ?? '', /追加.*user.*备忘/);
+  assert.doesNotMatch(inserted[1]?.textContent ?? '', /插入/);
+  const helloIndex = articles.findIndex(
+    (node) =>
+      !node.className.includes('message-edit-inserted') && node.textContent.includes('hello'),
+  );
+  const hiIndex = articles.findIndex(
+    (node) => !node.className.includes('message-edit-inserted') && node.textContent.includes('hi'),
+  );
+  assert(helloIndex >= 0 && hiIndex >= 0);
+  const insertedIndex = articles.indexOf(inserted[0]!);
+  const tailIndex = articles.indexOf(inserted[1]!);
+  assert(insertedIndex > helloIndex && insertedIndex < hiIndex);
+  assert.equal(tailIndex, articles.length - 1);
+});

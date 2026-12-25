@@ -47,6 +47,7 @@ import type {
   BackendProfile,
   BlockDiffInfo,
   BlockSelectUnit,
+  ContextAnchor,
   ContextDiffIndex,
   ContextEditPreviewItem,
   ContextEditRenderHooks,
@@ -271,6 +272,7 @@ function blockLabel(kind: string): string {
 }
 
 interface InlineEditConfig {
+  initialText?: string;
   canRevert?: boolean;
   onEditingChange: (editing: boolean) => void;
   onSave: (nextText: string) => Promise<boolean>;
@@ -298,39 +300,72 @@ function approxEditorTokens(text: string): number {
   return text.length ? Math.max(1, Math.round(text.length / 4)) : 0;
 }
 
-function replaceMessageContentText(value: unknown, effectiveText: string): unknown {
-  if (typeof value === 'string') return effectiveText;
+function replaceMessageContentText(
+  value: unknown,
+  effectiveText: string,
+  includeToolResult = false,
+): unknown {
+  if (typeof value === 'string' || value == null) return effectiveText;
   if (!Array.isArray(value)) return effectiveText;
   const out: unknown[] = [];
   let replaced = false;
   for (const part of value) {
-    if (typeof part === 'string') {
-      if (!replaced) {
-        out.push(effectiveText);
-        replaced = true;
-      }
-      continue;
-    }
     const obj = object(part);
     const type = String(obj?.type ?? '');
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
-      if (!replaced) {
-        out.push({ ...obj, text: effectiveText });
-        replaced = true;
-      }
+      if (!replaced && effectiveText.length > 0) out.push({ ...obj, text: effectiveText });
+      replaced = true;
       continue;
     }
-    if (type === 'tool_result') {
-      if (!replaced) {
-        out.push({ ...obj, content: replaceMessageContentText(obj?.content, effectiveText) });
-        replaced = true;
-      }
+    if (includeToolResult && type === 'tool_result' && !replaced) {
+      out.push({ ...obj, content: replaceMessageContentText(obj?.content, effectiveText, true) });
+      replaced = true;
       continue;
     }
     out.push(part);
   }
-  if (!replaced) out.unshift({ type: 'text', text: effectiveText });
+  if (!replaced && (effectiveText.length > 0 || out.length === 0)) {
+    let insertAt = 0;
+    while (insertAt < out.length) {
+      const type = String(object(out[insertAt])?.type ?? '');
+      if (type === 'thinking' || type === 'redacted_thinking' || type === 'tool_result') {
+        insertAt++;
+      } else {
+        break;
+      }
+    }
+    out.splice(insertAt, 0, { type: 'text', text: effectiveText });
+  }
   return out;
+}
+
+function textSegmentsOfContent(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (!Array.isArray(value)) return [];
+  const segments: string[] = [];
+  for (const item of value) {
+    const part = object(item);
+    const type = String(part?.type ?? '');
+    if (
+      part &&
+      (type === 'text' || type === 'input_text' || type === 'output_text') &&
+      typeof part.text === 'string'
+    ) {
+      segments.push(part.text);
+    }
+  }
+  return segments;
+}
+
+/** Use the exact draft replacement text for display; effectiveText also contains tool-result text. */
+function editedText(
+  editItem: ContextEditPreviewItem | undefined,
+  edit: ContextEditRenderHooks | undefined,
+): string {
+  const op = editItem?.opId
+    ? edit?.draftOps.find((candidate) => candidate.id === editItem.opId)
+    : undefined;
+  return op?.op === 'replace_text' ? op.text : (editItem?.effectiveText ?? '');
 }
 
 function buildInlineBlockEditor(options: {
@@ -794,7 +829,7 @@ export function block(
     }
     if (editing && inlineEdit) {
       const editor = buildInlineBlockEditor({
-        initialText: textOfValue(),
+        initialText: inlineEdit.initialText ?? textOfValue(),
         canRevert: inlineEdit.canRevert,
         onSave: inlineEdit.onSave,
         onRevert: inlineEdit.onRevert,
@@ -1227,6 +1262,7 @@ function buildGroupEditState(
     return { tag: null, undoBtn: null, allDeleted: false, units: [] };
   }
   let changed = 0;
+  let manualChanged = 0;
   let deletedMsgs = 0;
   let delta = 0;
   for (const idx of indexes) {
@@ -1235,6 +1271,7 @@ function buildGroupEditState(
     if (info.status === 'deleted' || info.status === 'paired-deleted') deletedMsgs++;
     if (info.status === 'unchanged') continue;
     changed++;
+    if (info.source !== 'preset') manualChanged++;
     delta += info.effectiveTokens - info.originalTokens;
   }
   const allDeleted = indexes.length > 0 && deletedMsgs === indexes.length;
@@ -1244,17 +1281,42 @@ function buildGroupEditState(
       : delta > 0
         ? ` · ≈+${formatTokens(delta)} tok`
         : '';
-  const tag = allDeleted
-    ? node('span', t(`整轮已删除${deltaText}`, `Turn deleted${deltaText}`), 'edit-tag is-deleted')
-    : changed > 0
+  const presetOnly = changed > 0 && manualChanged === 0;
+  const hasPreset = changed > manualChanged;
+  const presetSuffix = hasPreset ? t('（含预设）', ' (incl. preset)') : '';
+  const tag =
+    allDeleted && presetOnly
       ? node(
           'span',
-          t(`已删改 ${changed}${deltaText}`, `${changed} edited${deltaText}`),
-          'edit-tag',
+          t(
+            `预设已删除整轮${deltaText}（移除预设可恢复）`,
+            `Preset deleted turn${deltaText} (remove preset to restore)`,
+          ),
+          'edit-tag is-deleted',
         )
-      : null;
+      : allDeleted
+        ? node(
+            'span',
+            t(`整轮已删除${deltaText}${presetSuffix}`, `Turn deleted${deltaText}${presetSuffix}`),
+            'edit-tag is-deleted',
+          )
+        : changed > 0
+          ? node(
+              'span',
+              presetOnly
+                ? t(
+                    `预设已应用 ${changed}${deltaText}（移除预设可恢复）`,
+                    `Preset applied ${changed}${deltaText} (remove preset to restore)`,
+                  )
+                : t(
+                    `已删改 ${changed}${deltaText}${presetSuffix}`,
+                    `${changed} edited${deltaText}${presetSuffix}`,
+                  ),
+              'edit-tag',
+            )
+          : null;
   const undoBtn =
-    edit.active && changed > 0
+    edit.active && manualChanged > 0
       ? makeUndoButton(
           allDeleted ? t('撤销整轮删除', 'Undo Turn Delete') : t('撤销本轮改动', 'Undo Turn Edits'),
           () => edit.onAction({ kind: 'revert_round', messageIndexes: indexes }),
@@ -1343,12 +1405,25 @@ function applyMessageEditUI(
         ),
       );
     }
-    actions.append(
-      makeUndoButton(
-        isDeleted ? t('撤销删除', 'Undo Delete') : t('恢复整条', 'Revert Message'),
-        () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
-      ),
-    );
+    if (preview.source === 'preset') {
+      actions.append(
+        node(
+          'span',
+          t(
+            '由预设规则生成，请移除对应预设后恢复',
+            'Generated by a preset rule; remove the preset to restore',
+          ),
+          'muted editor-paired-hint',
+        ),
+      );
+    } else {
+      actions.append(
+        makeUndoButton(
+          isDeleted ? t('撤销删除', 'Undo Delete') : t('恢复整条', 'Revert Message'),
+          () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+        ),
+      );
+    }
     heading.append(actions);
   }
 
@@ -1416,7 +1491,7 @@ function applyMessageEditUI(
         eff.dataset.view = 'editing';
         const editor = buildInlineBlockEditor({
           initialText: preview.effectiveText,
-          canRevert: true,
+          canRevert: preview.source !== 'preset',
           onSave: (nextText) =>
             edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
           onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
@@ -1459,7 +1534,7 @@ function applyMessageEditUI(
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
       sum.append(node('span', t('已删除', 'Deleted'), 'editor-status-badge is-danger'));
-      if (edit.active) {
+      if (edit.active && preview.source !== 'preset') {
         sum.append(
           makeUndoButton(t('撤销', 'Undo'), () =>
             edit.onAction({ kind: 'revert_thinking', messageIndex: index }),
@@ -1474,7 +1549,7 @@ function applyMessageEditUI(
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
       sum.append(node('span', t('已删除', 'Deleted'), 'editor-status-badge is-danger'));
-      if (edit.active) {
+      if (edit.active && preview.source !== 'preset') {
         sum.append(
           makeUndoButton(t('撤销', 'Undo'), () =>
             edit.onAction({ kind: 'revert_call', messageIndex: index, callId }),
@@ -1489,7 +1564,7 @@ function applyMessageEditUI(
       if (edit.previewOnly) continue;
       addClass(child, 'block-edit-deleted');
       sum.append(node('span', t('已清空', 'Cleared'), 'editor-status-badge is-danger'));
-      if (edit.active) {
+      if (edit.active && preview.source !== 'preset') {
         sum.append(
           makeUndoButton(t('撤销', 'Undo'), () =>
             edit.onAction({ kind: 'revert_text', messageIndex: index }),
@@ -1541,6 +1616,122 @@ function applyMessageEditUI(
   }
 }
 
+type InsertAfterOp = Extract<ContextEditRenderHooks['draftOps'][number], { op: 'insert_after' }>;
+
+function editAnchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
+  switch (anchor.kind) {
+    case 'system':
+      return 'system';
+    case 'tail':
+      return 'tail';
+    case 'tool_result':
+      return `tool_result:${anchor.callId}`;
+    case 'tool_call':
+      return `tool_call:${anchor.callId}${anchor.block ? ':block' : ''}`;
+    case 'message':
+      return `message:${anchor.role}:${anchor.contentHash}:${anchor.occurrence}`;
+  }
+}
+
+function messageHasToolCalls(message: Record<string, unknown>): boolean {
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some((block) => {
+    const entry = object(block) ?? {};
+    return entry.type === 'tool_use' && typeof entry.id === 'string' && entry.id.length > 0;
+  });
+}
+
+function isToolResultOnlyMessage(message: Record<string, unknown>): boolean {
+  const role = String(message.role ?? 'assistant');
+  if (role === 'tool') return true;
+  return (
+    role === 'user' &&
+    Array.isArray(message.content) &&
+    message.content.length > 0 &&
+    message.content.every((block) => object(block)?.type === 'tool_result')
+  );
+}
+
+function insertOpsAfterIndex(
+  index: number,
+  messages: readonly Record<string, unknown>[],
+  edit?: ContextEditRenderHooks,
+): InsertAfterOp[] {
+  if (!edit) return [];
+  const opsByKey = new Map<string, InsertAfterOp[]>();
+  for (const op of edit.draftOps) {
+    if (op.op !== 'insert_after' || op.anchor.kind === 'tail') continue;
+    const key = editAnchorKey(op.anchor);
+    const list = opsByKey.get(key) ?? [];
+    list.push(op);
+    opsByKey.set(key, list);
+  }
+  const ops: InsertAfterOp[] = [];
+  const seen = new Set<string>();
+  const collect = (messageIndex: number) => {
+    const item = edit.itemsByIndex.get(messageIndex);
+    const anchor = item?.anchor;
+    if (!anchor || anchor.kind === 'system') return;
+    const keys = [editAnchorKey(anchor)];
+    const message = messages[messageIndex] ?? {};
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        const entry = object(block) ?? {};
+        if (
+          entry.type !== 'tool_result' ||
+          typeof entry.tool_use_id !== 'string' ||
+          !entry.tool_use_id
+        )
+          continue;
+        const key = `tool_result:${entry.tool_use_id}`;
+        if (!keys.includes(key)) keys.push(key);
+      }
+    }
+    for (const key of keys) {
+      for (const op of opsByKey.get(key) ?? []) {
+        if (seen.has(op.id)) continue;
+        seen.add(op.id);
+        ops.push(op);
+      }
+    }
+  };
+  const current = messages[index] ?? {};
+  const next = messages[index + 1] ?? {};
+  if (isToolResultOnlyMessage(current)) {
+    if (!isToolResultOnlyMessage(next)) {
+      let start = index;
+      while (start > 0 && isToolResultOnlyMessage(messages[start - 1] ?? {})) start--;
+      if (start > 0 && messageHasToolCalls(messages[start - 1] ?? {})) start--;
+      for (let i = start; i <= index; i++) collect(i);
+    }
+  } else if (!messageHasToolCalls(current) || !isToolResultOnlyMessage(next)) {
+    collect(index);
+  }
+  return ops;
+}
+
+function makeInsertCard(ins: InsertAfterOp, tail: boolean): HTMLElement {
+  const card = node('article', undefined, 'message message-edit-inserted');
+  card.dataset.role = ins.role;
+  const verbZh = tail ? '追加' : '插入';
+  const verbEn = tail ? 'Append' : 'Insert';
+  const h = node('h3', t(`+ ${verbZh}  ${ins.role} 备忘`, `+ ${verbEn}  ${ins.role} note`));
+  h.append(node('span', t('新增消息', 'Added'), 'editor-status-badge is-ok'));
+  card.append(h, node('pre', ins.text, 'message-edit-effective-text'));
+  return card;
+}
+
+function appendInsertCardsAfter(
+  body: HTMLElement,
+  index: number,
+  messages: readonly Record<string, unknown>[],
+  edit?: ContextEditRenderHooks,
+): void {
+  for (const ins of insertOpsAfterIndex(index, messages, edit))
+    body.append(makeInsertCard(ins, false));
+}
+
 // The leading instructions fold as one unit, like the tool definitions: pi folds every plugin section
 // (skills, mcp, memory, project instructions) into the leading system/developer text, so the whole
 // prefix is one block on the page.
@@ -1575,10 +1766,22 @@ export function instructionsBlock(
     (body) => {
       messages.forEach((message, index) => {
         const st = edit?.itemsByIndex.get(index)?.status;
-        if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) return;
-        body.append(
-          renderMessage(message, index, calls, index === lastUser, false, diff, false, false, edit),
-        );
+        if (!(edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted'))) {
+          body.append(
+            renderMessage(
+              message,
+              index,
+              calls,
+              index === lastUser,
+              false,
+              diff,
+              false,
+              false,
+              edit,
+            ),
+          );
+        }
+        appendInsertCardsAfter(body, index, messages, edit);
       });
       for (const item of deleted) {
         body.append(deletedMessageCard(item.change, item.index, calls));
@@ -1702,24 +1905,26 @@ export function roundBlock(
       }
       for (const index of indexes) {
         const st = edit?.itemsByIndex.get(index)?.status;
-        if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) continue;
-        for (const item of deletedByPos.get(index) ?? []) {
-          body.append(deletedMessageCard(item.change, item.index, calls));
+        if (!(edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted'))) {
+          for (const item of deletedByPos.get(index) ?? []) {
+            body.append(deletedMessageCard(item.change, item.index, calls));
+          }
+          const initialNew = diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
+          body.append(
+            renderMessage(
+              messages[index] ?? {},
+              index,
+              calls,
+              index === lastUser || Boolean(diff?.appendedMessages.has(index)),
+              false,
+              diff,
+              false,
+              initialNew,
+              edit,
+            ),
+          );
         }
-        const initialNew = diff?.status === 'no-previous' && lastUser >= 0 && index >= lastUser;
-        body.append(
-          renderMessage(
-            messages[index] ?? {},
-            index,
-            calls,
-            index === lastUser || Boolean(diff?.appendedMessages.has(index)),
-            false,
-            diff,
-            false,
-            initialNew,
-            edit,
-          ),
-        );
+        appendInsertCardsAfter(body, index, messages, edit);
       }
       for (const item of trailingDeleted) {
         body.append(deletedMessageCard(item.change, item.index, calls));
@@ -1904,14 +2109,25 @@ export function renderMessage(
     rawValue: unknown = value,
     path?: string,
     sectionRange?: { start: number; end: number },
+    partIndex?: number,
   ) => {
     let inlineEdit: InlineEditConfig | undefined;
     if (canEditBlocks && edit && editItem && typeof value === 'string') {
       if (['system', 'memory', 'skills', 'mcp', 'plugin'].includes(kind)) {
+        const partEdited =
+          partIndex === undefined ||
+          edit.draftOps.some(
+            (op) =>
+              op.op === 'replace_text' &&
+              (op.partIndex === partIndex || (partIndex === 0 && op.partIndex === undefined)) &&
+              editAnchorKey(op.anchor) === editAnchorKey(editItem.anchor),
+          );
+        const canRevertPart =
+          editItem.status === 'modified' && editItem.source !== 'preset' && partEdited;
         if (sectionRange) {
           const { start, end } = sectionRange;
           inlineEdit = {
-            canRevert: editItem.status === 'modified',
+            canRevert: canRevertPart,
             onEditingChange: edit.setInlineEditing,
             onSave: (nextText) =>
               edit.onAction({
@@ -1956,11 +2172,21 @@ export function renderMessage(
           };
         } else {
           inlineEdit = {
-            canRevert: editItem.status === 'modified',
+            canRevert: canRevertPart,
             onEditingChange: edit.setInlineEditing,
             onSave: (nextText) =>
-              edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
-            onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
+              edit.onAction({
+                kind: 'replace_text',
+                messageIndex: index,
+                text: nextText,
+                ...(partIndex !== undefined ? { partIndex } : {}),
+              }),
+            onRevert: () =>
+              edit.onAction(
+                partIndex !== undefined
+                  ? { kind: 'revert_text', messageIndex: index, partIndex }
+                  : { kind: 'revert_message', messageIndex: index },
+              ),
             ...(edit.estimateInlineCacheHint
               ? {
                   estimateCacheHint: (nextText: string) =>
@@ -1971,7 +2197,8 @@ export function renderMessage(
         }
       } else if (kind === 'text' || kind === 'result') {
         inlineEdit = {
-          canRevert: editItem.status === 'modified',
+          ...(mergedContentText !== undefined ? { initialText: mergedContentText } : {}),
+          canRevert: editItem.status === 'modified' && editItem.source !== 'preset',
           onEditingChange: edit.setInlineEditing,
           onSave: (nextText) =>
             edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
@@ -2040,10 +2267,10 @@ export function renderMessage(
       path,
     );
   };
-  function content(value: unknown, envelope?: unknown, path?: string) {
+  function content(value: unknown, envelope?: unknown, path?: string, partIndex?: number) {
     if (Array.isArray(value)) {
       value.forEach((part, position) => {
-        content(part, undefined, path === undefined ? undefined : `${path}[${position}]`);
+        content(part, undefined, path === undefined ? undefined : `${path}[${position}]`, position);
       });
       return;
     }
@@ -2053,7 +2280,7 @@ export function renderMessage(
       if (role === 'system' || role === 'developer') {
         // A structured part is one source object, even when its text contains section markers.
         if (envelope !== undefined) {
-          add('system', value, '', undefined, path);
+          add('system', value, '', undefined, path, undefined, partIndex);
           return;
         }
         // Explicit section delimiters only. Untagged plugin additions cannot be attributed.
@@ -2111,7 +2338,7 @@ export function renderMessage(
     const part = object(value);
     const type = String(part?.type ?? 'unknown');
     if (type === 'text' && typeof part?.text === 'string') {
-      content(part.text, part, path);
+      content(part.text, part, path, partIndex);
     } else {
       if (['thinking', 'reasoning', 'redacted_thinking'].includes(type)) {
         addReasoning(value, type, path);
@@ -2136,7 +2363,13 @@ export function renderMessage(
   }
   // Reasoning is generated before the visible answer, and JSON members carry no order of their own,
   // so show it first even when an upstream serialized `content` ahead of `reasoning_content`.
-  const reasoning = ['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'];
+  const reasoning = [
+    'reasoning',
+    'reasoning_content',
+    'reasoning_text',
+    'thinking',
+    'reasoning_details',
+  ];
   const duplicateReplyReasoningKeys = new Set<string>();
   if (isReply) {
     const seenReasoning = new Set<string>();
@@ -2147,6 +2380,7 @@ export function renderMessage(
       else seenReasoning.add(value);
     }
   }
+  let mergedContentText: string | undefined;
   const rank = (key: string) =>
     reasoning.includes(key)
       ? 0
@@ -2161,16 +2395,34 @@ export function renderMessage(
     // The heading already shows which call a result answers.
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
+      const changedText = editedText(editItem, edit);
       const effectiveContent =
-        editItem?.status === 'modified' && !editItem.textCleared
-          ? replaceMessageContentText(value, editItem.effectiveText)
-          : value;
+        editItem?.effectiveContent !== undefined &&
+        (editItem.status === 'modified' || editItem.status === 'placeholder')
+          ? editItem.effectiveContent
+          : editItem?.status === 'modified' && !editItem.textCleared
+            ? replaceMessageContentText(value, changedText, editItem.anchor.kind === 'tool_result')
+            : value;
+      const segments = textSegmentsOfContent(effectiveContent);
+      mergedContentText = segments.length > 1 ? segments.join('\n') : undefined;
       if (effectiveContent !== null) content(effectiveContent, undefined, `${base}.content`);
     } else if (key === 'output') {
       const effectiveOutput =
-        editItem?.status === 'modified' && !editItem.textCleared ? editItem.effectiveText : value;
+        editItem?.status === 'modified' && !editItem.textCleared
+          ? editedText(editItem, edit)
+          : value;
+      const segments = textSegmentsOfContent(effectiveOutput);
+      mergedContentText = segments.length > 1 ? segments.join('\n') : undefined;
       add('result', effectiveOutput, association, effectiveOutput, `${base}.${key}`);
-    } else if (['reasoning', 'reasoning_content', 'thinking', 'reasoning_details'].includes(key)) {
+    } else if (
+      [
+        'reasoning',
+        'reasoning_content',
+        'reasoning_text',
+        'thinking',
+        'reasoning_details',
+      ].includes(key)
+    ) {
       addReasoning(value, key, `${base}.${key}`);
     } else if (key === 'tool_calls' && Array.isArray(value)) {
       for (const [position, call] of value.entries()) {
@@ -2693,20 +2945,22 @@ export function renderContext(
   }
   for (const index of leading) {
     const st = edit?.itemsByIndex.get(index)?.status;
-    if (edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted')) continue;
-    received.append(
-      renderMessage(
-        messages[index] ?? {},
-        index,
-        calls,
-        index === lastUser || Boolean(diff?.appendedMessages.has(index)),
-        false,
-        diff,
-        false,
-        false,
-        edit,
-      ),
-    );
+    if (!(edit?.previewOnly && (st === 'deleted' || st === 'paired-deleted'))) {
+      received.append(
+        renderMessage(
+          messages[index] ?? {},
+          index,
+          calls,
+          index === lastUser || Boolean(diff?.appendedMessages.has(index)),
+          false,
+          diff,
+          false,
+          false,
+          edit,
+        ),
+      );
+    }
+    appendInsertCardsAfter(received, index, messages, edit);
   }
   for (const item of leadingDeleted) {
     received.append(deletedMessageCard(item.change, item.index, calls));
@@ -2718,8 +2972,10 @@ export function renderContext(
         const st = edit.itemsByIndex.get(idx)?.status;
         return st === 'deleted' || st === 'paired-deleted';
       })
-    )
+    ) {
+      for (const idx of indexes) appendInsertCardsAfter(received, idx, messages, edit);
       return;
+    }
     const newest = position === rounds.length - 1;
     const tokens = messageTokens(indexes);
     received.append(
@@ -2739,21 +2995,10 @@ export function renderContext(
     );
   });
   if (edit) {
-    const tailInserts = edit.draftOps.filter((op) => op.op === 'insert_after');
-    for (const ins of tailInserts) {
-      if (ins.op !== 'insert_after') continue;
-      const card = node('article', undefined, 'message message-edit-inserted');
-      card.dataset.role = ins.role;
-      const h = node(
-        'h3',
-        ins.role === 'system'
-          ? t('+ 追加  system 备忘', '+ Append  system note')
-          : t('+ 追加  user 备忘', '+ Append  user note'),
-      );
-      h.append(node('span', t('新增消息', 'Added'), 'editor-status-badge is-ok'));
-      card.append(h, node('pre', ins.text, 'message-edit-effective-text'));
-      received.append(card);
-    }
+    const tailInserts = edit.draftOps.filter(
+      (op): op is InsertAfterOp => op.op === 'insert_after' && op.anchor.kind === 'tail',
+    );
+    for (const ins of tailInserts) received.append(makeInsertCard(ins, true));
   }
   for (const item of orphanDeleted) {
     received.append(deletedMessageCard(item.change, item.index, calls));

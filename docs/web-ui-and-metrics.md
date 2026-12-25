@@ -27,7 +27,7 @@ Related docs: [Context model and cache impact](context-model.md) · [Home page a
   - The prompt-cache hit rate vertical axis is 0–100% (gridlines every 25%); missing cache data is marked with a purple solid line and purple dot (one-to-one with the context chart and still unknown, not filled in as zero); a hit rate more than 5 percentage points below the previous valid request is marked as a drop (warm-colored filled dot + dashed vertical line). Incomplete records use dots with dashed borders.
   - Supports mouse drag-to-zoom on a range (continuous zooming) and "Reset zoom" to restore the full chart; when dense, dots are hidden automatically while keeping the line; supports keyboard focus and assistive-technology button semantics, and can switch with "Previous request / Next request".
   - Double-clicking a proxy request point locates that request's context; double-clicking a history-only point locates the Pi history; when viewing the latest request it follows new records automatically, and when an old request is selected it stays in place.
-- **Three tabs**: "Context" (shows saved requests by default), "Raw · Request / Response", and "Pi Current" (parses local Pi records directly, independent of whether Pi is online or writing to the database).
+- **Three tabs**: "Context" (shows saved requests by default), "Raw · Request / Response", and "Edit Mode" (headed "Edit Mode · Current Context"; parses local Pi records directly, independent of whether Pi is online or writing to the database).
 
 ## Request context chunking and display
 

@@ -111,6 +111,8 @@ async function savePatch(patch: Partial<LoomSettings>, successMessage: string): 
     return false;
   }
   savingSettings = true;
+  const submittedTemplateDraft =
+    patch.edit?.toolPlaceholderTemplate === undefined ? undefined : templateDraftValue;
   try {
     const result = await api<{ settings: LoomSettings }>('/api/settings', {
       method: 'PUT',
@@ -118,9 +120,13 @@ async function savePatch(patch: Partial<LoomSettings>, successMessage: string): 
       body: JSON.stringify(patch),
     });
     currentData = { ...(currentData ?? { settings: result.settings }), settings: result.settings };
-    if (patch.edit?.toolPlaceholderTemplate !== undefined) templateDraftValue = null;
+    if (
+      patch.edit?.toolPlaceholderTemplate !== undefined &&
+      templateDraftValue === submittedTemplateDraft
+    )
+      templateDraftValue = null;
     settingsEnv.onSettingsChanged(result.settings);
-    if (settingsOpen) renderSettingsPage(patch.edit?.toolPlaceholderTemplate === undefined);
+    if (settingsOpen) renderSettingsPage(true);
     showToast(successMessage);
     return true;
   } catch (error) {

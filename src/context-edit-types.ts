@@ -99,22 +99,31 @@ export function validateLoomSettingsPatch(input: unknown): Record<string, unknow
   return updates;
 }
 
+export type ContextBaseline = 'pi-current' | 'latest-request';
+
 export type ContextAnchor =
-  | { kind: 'system' }
-  | { kind: 'tool_result'; callId: string; toolName?: string }
-  | { kind: 'tool_call'; callId: string; toolName?: string }
+  | { kind: 'system'; baseline?: ContextBaseline }
+  | { kind: 'tool_result'; callId: string; toolName?: string; baseline?: ContextBaseline }
+  | {
+      kind: 'tool_call';
+      callId: string;
+      toolName?: string;
+      block?: boolean;
+      baseline?: ContextBaseline;
+    }
   | {
       kind: 'message';
       role: string;
       contentHash: string;
       occurrence: number;
       piEntryId?: string;
+      baseline?: ContextBaseline;
     };
 
 export type ContextEditOp =
   | { id: string; op: 'delete'; anchor: ContextAnchor }
   | { id: string; op: 'placeholder'; anchor: ContextAnchor; text?: string }
-  | { id: string; op: 'replace_text'; anchor: ContextAnchor; text: string }
+  | { id: string; op: 'replace_text'; anchor: ContextAnchor; text: string; partIndex?: number }
   | { id: string; op: 'strip_reasoning'; anchor: ContextAnchor }
   | { id: string; op: 'keep'; anchor: ContextAnchor }
   | {
@@ -186,6 +195,8 @@ export interface ContextEditPreviewItem {
   isToolResult: boolean;
   originalText: string;
   effectiveText: string;
+  /** Structured content after block/part-level edits, when the item changed. */
+  effectiveContent?: unknown;
   originalTokens: number;
   effectiveTokens: number;
   status:
@@ -335,7 +346,7 @@ export function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
     case 'tool_result':
       return `tool_result:${anchor.callId}`;
     case 'tool_call':
-      return `tool_call:${anchor.callId}`;
+      return `tool_call:${anchor.callId}${anchor.block ? ':block' : ''}`;
     case 'message':
       return `message:${anchor.role}:${anchor.contentHash}:${anchor.occurrence}`;
   }
@@ -345,7 +356,11 @@ function validateAnchor(value: unknown): ContextAnchor {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('Invalid edit anchor');
   const raw = value as Record<string, unknown>;
-  if (raw.kind === 'system') return { kind: 'system' };
+  const baseline: { baseline?: ContextBaseline } =
+    raw.baseline === 'pi-current' || raw.baseline === 'latest-request'
+      ? { baseline: raw.baseline }
+      : {};
+  if (raw.kind === 'system') return { kind: 'system', ...baseline };
   if (raw.kind === 'tool_result' || raw.kind === 'tool_call') {
     if (typeof raw.callId !== 'string' || !raw.callId || raw.callId.length > 512)
       throw new Error(`Invalid ${raw.kind} callId`);
@@ -355,6 +370,8 @@ function validateAnchor(value: unknown): ContextAnchor {
       ...(typeof raw.toolName === 'string' && raw.toolName
         ? { toolName: raw.toolName.slice(0, 200) }
         : {}),
+      ...(raw.kind === 'tool_call' && raw.block === true ? { block: true } : {}),
+      ...baseline,
     };
   }
   if (raw.kind === 'message') {
@@ -377,6 +394,7 @@ function validateAnchor(value: unknown): ContextAnchor {
       ...(typeof raw.piEntryId === 'string' && raw.piEntryId
         ? { piEntryId: raw.piEntryId.slice(0, 256) }
         : {}),
+      ...baseline,
     };
   }
   throw new Error('Unsupported anchor kind');
@@ -419,11 +437,20 @@ export function validateContextEditPlan(input: unknown): ContextEditPlan {
     } else if (kind === 'replace_text') {
       if (typeof opObj.text !== 'string' || opObj.text.length > 2_000_000)
         throw new Error('Invalid replace_text content');
+      if (
+        opObj.partIndex !== undefined &&
+        (typeof opObj.partIndex !== 'number' ||
+          !Number.isSafeInteger(opObj.partIndex) ||
+          opObj.partIndex < 0 ||
+          opObj.partIndex > 10_000)
+      )
+        throw new Error('Invalid replace_text partIndex');
       ops.push({
         id,
         op: 'replace_text',
         anchor: validateAnchor(opObj.anchor),
         text: opObj.text,
+        ...(opObj.partIndex !== undefined ? { partIndex: opObj.partIndex } : {}),
       });
     } else if (kind === 'insert_after') {
       if (opObj.role !== 'user' && opObj.role !== 'assistant' && opObj.role !== 'system')

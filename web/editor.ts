@@ -58,7 +58,7 @@ function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
     case 'tool_result':
       return `tool_result:${anchor.callId}`;
     case 'tool_call':
-      return `tool_call:${anchor.callId}`;
+      return `tool_call:${anchor.callId}${anchor.block ? ':block' : ''}`;
     case 'message':
       return `message:${anchor.role}:${anchor.contentHash}:${anchor.occurrence}`;
   }
@@ -1015,7 +1015,13 @@ function deleteSelectedUnits(): void {
         nextOps.push({ id: makeOpId(), op: 'strip_reasoning', anchor: preview.anchor });
         added++;
       } else if (unit.kind === 'call') {
-        const callAnchor: ContextAnchor = { kind: 'tool_call', callId: unit.callId };
+        const baseline = (preview.anchor as ContextAnchor & { baseline?: 'pi-current' }).baseline;
+        const callAnchor: ContextAnchor & { baseline?: 'pi-current' } = {
+          kind: 'tool_call',
+          callId: unit.callId,
+          block: true,
+          ...(baseline ? { baseline } : {}),
+        };
         const cKey = anchorKey(callAnchor);
         nextOps = nextOps.filter((op) => op.op === 'insert_after' || anchorKey(op.anchor) !== cKey);
         nextOps.push({ id: makeOpId(), op: 'delete', anchor: callAnchor });
@@ -1057,8 +1063,18 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       if (p.callId) callIdsToDrop.add(p.callId);
       for (const cid of p.pairedWithCallIds ?? []) callIdsToDrop.add(cid);
     }
+    const relatedOpIds = new Set<string>();
+    for (const item of editorData.preview.items) {
+      if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
+      if (
+        (item.callId && callIdsToDrop.has(item.callId)) ||
+        item.pairedWithCallIds?.some((callId) => callIdsToDrop.has(callId))
+      ) {
+        relatedOpIds.add(item.opId);
+      }
+    }
     const nextOps = draft.ops.filter((op) => {
-      if (op.op === 'insert_after') return true;
+      if (relatedOpIds.has(op.id)) return false;
       if (keysToDrop.has(anchorKey(op.anchor))) return false;
       if (
         (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
@@ -1069,7 +1085,7 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
     });
     return mutateDraft(
       { ...draft, ops: nextOps },
-      t('已撤销该轮的全部改动', 'Reverted all edits in this turn'),
+      t('已撤销该轮的手动改动', 'Reverted manual edits in this turn'),
     );
   }
 
@@ -1082,8 +1098,20 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       ...(preview.callId ? [preview.callId] : []),
       ...(preview.pairedWithCallIds ?? []),
     ]);
+    // Undoing a paired-deleted result card must also drop the parent message delete op that
+    // triggered the paired deletion, otherwise the draft keeps the whole group deleted.
+    const relatedOpIds = new Set<string>();
+    for (const item of editorData.preview.items) {
+      if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
+      if (
+        (item.callId && callIds.has(item.callId)) ||
+        item.pairedWithCallIds?.some((callId) => callIds.has(callId))
+      ) {
+        relatedOpIds.add(item.opId);
+      }
+    }
     const nextOps = draft.ops.filter((op) => {
-      if (op.op === 'insert_after') return true;
+      if (relatedOpIds.has(op.id)) return false;
       if (anchorKey(op.anchor) === aKey) return false;
       if (
         (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
@@ -1103,32 +1131,52 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
   }
 
   if (action.kind === 'revert_call') {
-    const nextOps = draft.ops.filter((op) => {
-      if (op.op === 'insert_after') return true;
-      return !(
-        (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
-        op.anchor.callId === action.callId
-      );
-    });
+    const nextOps = draft.ops.filter(
+      (op) =>
+        !(
+          (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
+          op.anchor.callId === action.callId
+        ),
+    );
     return mutateDraft({ ...draft, ops: nextOps }, t('已恢复工具调用块', 'Tool call restored'));
   }
 
   if (action.kind === 'revert_text') {
     const nextOps = draft.ops.filter(
-      (op) => !(op.op === 'replace_text' && anchorKey(op.anchor) === aKey),
+      (op) =>
+        !(
+          op.op === 'replace_text' &&
+          anchorKey(op.anchor) === aKey &&
+          (op.partIndex === action.partIndex ||
+            (action.partIndex === 0 && op.partIndex === undefined))
+        ),
     );
     return mutateDraft({ ...draft, ops: nextOps }, t('已恢复文本块', 'Text block restored'));
   }
 
   if (action.kind === 'replace_text') {
-    const nextOps = draft.ops.filter(
-      (op) =>
-        !((op.op === 'replace_text' || op.op === 'placeholder') && anchorKey(op.anchor) === aKey),
-    );
-    if (action.text === preview.originalText) {
+    const nextOps = draft.ops.filter((op) => {
+      if (anchorKey(op.anchor) !== aKey) return true;
+      if (action.partIndex !== undefined) {
+        return !(
+          op.op === 'placeholder' ||
+          (op.op === 'replace_text' &&
+            (op.partIndex === action.partIndex ||
+              (action.partIndex === 0 && op.partIndex === undefined)))
+        );
+      }
+      return !(op.op === 'replace_text' || op.op === 'placeholder');
+    });
+    if (action.partIndex === undefined && action.text === preview.originalText) {
       return mutateDraft({ ...draft, ops: nextOps }, t('已恢复原内容', 'Reverted to original'));
     }
-    nextOps.push({ id: makeOpId(), op: 'replace_text', anchor: preview.anchor, text: action.text });
+    nextOps.push({
+      id: makeOpId(),
+      op: 'replace_text',
+      anchor: preview.anchor,
+      text: action.text,
+      ...(action.partIndex !== undefined ? { partIndex: action.partIndex } : {}),
+    });
     return mutateDraft(
       { ...draft, ops: nextOps },
       t('已保存内容修改（草稿已保存）', 'Content updated (draft saved)'),
@@ -1448,6 +1496,15 @@ export function buildAppliedEditBanner(
   summary: AppliedContextEditSummary | undefined,
 ): HTMLElement | null {
   if (forwardedSame !== false && !summary) return null;
+  if (
+    forwardedSame !== false &&
+    summary &&
+    !summary.error &&
+    !summary.skippedReason &&
+    summary.changed === false
+  ) {
+    return null;
+  }
   const wrap = node('section', undefined, 'applied-edit-banner');
   const head = node('div', undefined, 'applied-edit-head');
   const info = node('div', undefined, 'applied-edit-info');
