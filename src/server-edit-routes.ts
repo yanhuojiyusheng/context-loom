@@ -375,6 +375,15 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         }
         const settings = await storage.getLoomSettings();
         const autoApply = parsed.apply === true || settings.edit.defaultApplyMode === 'auto';
+        if (planInput && typeof planInput === 'object' && !Array.isArray(planInput)) {
+          const baseline = await loadBaseline(sessionId, preferredSource, signal);
+          const { baselineSource: _ignored, ...planFields } = planInput as Record<string, unknown>;
+          planInput =
+            baseline.baselineSource === 'pi-current' ||
+            baseline.baselineSource === 'latest-request'
+              ? { ...planFields, baselineSource: baseline.baselineSource }
+              : planFields;
+        }
         const state = await storage.saveSessionContextEditDraft(sessionId, planInput, {
           autoApply,
         });

@@ -284,6 +284,7 @@ test('Bug2: Responses pi-current legacy draft without baseline metadata deletes 
   assert.equal('baseline' in (legacyAnchor as Record<string, unknown>), false);
   const plan: ContextEditPlan = {
     presetIds: [],
+    baselineSource: 'pi-current',
     ops: [{ id: 'del-assistant', op: 'delete', anchor: legacyAnchor }],
   };
   const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
@@ -310,6 +311,7 @@ test('Bug2: Responses pi-current legacy draft strip_reasoning removes the reason
   assert(anchor);
   const plan: ContextEditPlan = {
     presetIds: [],
+    baselineSource: 'pi-current',
     ops: [{ id: 'strip', op: 'strip_reasoning', anchor: withoutBaseline(anchor) }],
   };
   const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
@@ -334,6 +336,7 @@ test('Bug2 adjacent: Responses pi-current legacy block tool_call delete keeps si
   const { canonical, payload } = responsesToolFixture();
   const plan: ContextEditPlan = {
     presetIds: [],
+    baselineSource: 'pi-current',
     ops: [
       {
         id: 'del-call-b',
@@ -545,7 +548,10 @@ test('Bug4: Anthropic pi-current legacy draft deleting assistant with parallel c
     ops: [{ id: 'del', op: 'delete', anchor: withoutBaseline(anchor) }],
   };
   const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
-  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'pi-current',
+  });
   assertParity(preview, rewritten);
   assert.equal(preview.deletedCount, 3);
   assert.equal(preview.modifiedCount, 0);
@@ -569,7 +575,10 @@ test('Bug4: Anthropic pi-current legacy draft deleting one merged tool_result ke
     ops: [{ id: 'del-a', op: 'delete', anchor: withoutBaseline(anchor) }],
   };
   const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
-  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'pi-current',
+  });
   assertParity(preview, rewritten);
   assert.equal(preview.unmatchedOps, 0);
   assert.equal(preview.deletedCount + preview.modifiedCount, 2);
@@ -607,7 +616,10 @@ test('Bug4: Anthropic pi-current legacy draft editing a later message keeps earl
     ],
   };
   const preview = previewContextEdit(canonical, plan, { baselineSource: 'pi-current' });
-  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'pi-current',
+  });
   assertParity(preview, rewritten);
   assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
   const messages = rewritten.payload.messages as Array<{
@@ -620,5 +632,73 @@ test('Bug4: Anthropic pi-current legacy draft editing a later message keeps earl
   assert.equal(
     finalAssistant.content.some((block) => block.text === 'changed'),
     true,
+  );
+});
+
+test('Legacy ambiguous Responses latest-request draft stays on per-item path and avoids over-delete', () => {
+  const { payload } = responsesToolFixture();
+  const latestCanonical = requestContext(payload).messages as Record<string, unknown>[];
+  const baseline = previewContextEdit(
+    latestCanonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = baseline.items.filter(
+    (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+  )[1]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'del-assistant', op: 'delete', anchor: withoutBaseline(anchor) }],
+  };
+  const preview = previewContextEdit(latestCanonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 0);
+  const input = rewritten.payload.input as Array<Record<string, unknown>>;
+  assert.equal(input.filter((item) => item.type === 'reasoning').length, 1);
+  assert.equal(input.filter((item) => item.type === 'function_call').length, 2);
+  assert.equal(input.filter((item) => item.type === 'function_call_output').length, 2);
+  assert.equal(
+    input.filter((item) => item.type === 'message' && item.role === 'assistant').length,
+    0,
+  );
+});
+
+test('Legacy ambiguous Anthropic latest-request clear-text keeps thinking-only message and matches preview', () => {
+  const { anthropic } = thinkingAssistantFixture();
+  const latestCanonical = anthropicMessages(anthropic);
+  const baseline = previewContextEdit(
+    latestCanonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = baseline.items.find(
+    (item) => item.anchor.kind === 'message' && item.anchor.role === 'assistant',
+  )?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [{ id: 'clear', op: 'replace_text', anchor: withoutBaseline(anchor), text: '' }],
+  };
+  const preview = previewContextEdit(latestCanonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(anthropic, plan, { appliedRevision: 1 });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 0);
+  assert.equal(preview.modifiedCount, 1);
+  assert.equal(preview.unmatchedOps, 0);
+  const messages = rewritten.payload.messages as Array<{
+    role: string;
+    content: Array<Record<string, unknown>>;
+  }>;
+  assert.equal(messages.length, 2);
+  assert.equal(
+    messages[1]?.content.some((block) => block.type === 'thinking'),
+    true,
+  );
+  assert.equal(
+    messages[1]?.content.some((block) => block.type === 'text'),
+    false,
   );
 });

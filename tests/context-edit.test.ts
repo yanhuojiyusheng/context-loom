@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -705,7 +705,30 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     });
   });
 
-  const loom = createLoomServer({ dataDir: dir, piRoots: [] });
+  const piDir = await realpath(await mkdtemp(join(tmpdir(), 'loom-context-edit-pi-')));
+  const sessionId = 'sess-edit-e2e';
+  const piJsonl = (...items: unknown[]) =>
+    `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+  await writeFile(
+    join(piDir, `${sessionId}.jsonl`),
+    piJsonl(
+      { type: 'session', version: 3, id: sessionId },
+      {
+        type: 'message',
+        id: 'u',
+        parentId: null,
+        message: { role: 'user', content: 'Pi current user' },
+      },
+      {
+        type: 'message',
+        id: 'a',
+        parentId: 'u',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Pi current reply' }] },
+      },
+    ),
+  );
+
+  const loom = createLoomServer({ dataDir: dir, piRoots: [piDir] });
   try {
     await loom.ready();
     const upstreamBase = await listen(upstream);
@@ -745,7 +768,6 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     };
     assert.equal(updatedSettings.settings.pi.writebackEnabled, true);
 
-    const sessionId = 'sess-edit-e2e';
     const proxyUrl = `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/chat/completions`;
     const sendTurn = async (messages: Record<string, unknown>[]) => {
       const res = await fetch(proxyUrl, {
@@ -783,7 +805,7 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     const r1 = await sendTurn(baseMessages);
     assert.ok(r1);
     const waitRecord = async (recordId: string) => {
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; i < 200; i++) {
         const res = await fetch(`${loomBase}/api/requests/${recordId}`);
         if (res.status === 200) {
           const data = (await res.json()) as Record<string, unknown>;
@@ -795,10 +817,13 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     };
     await waitRecord(r1);
 
-    // 2. Fetch edit state -> baseline should synthesize Turn 1 request + reply-1
-    const editGetRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    // 2. Fetch edit state -> latest baseline should synthesize Turn 1 request + reply-1
+    const editGetRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+    );
     assert.equal(editGetRes.status, 200);
     const editGet = (await editGetRes.json()) as {
+      state: { draft: { baselineSource?: string }; active: { baselineSource?: string } };
       preview: {
         baselineSource: string;
         items: Array<{ anchor: { kind: string; callId?: string } }>;
@@ -806,6 +831,8 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     };
     assert.equal(editGet.preview.baselineSource, 'latest-request');
     assert.equal(editGet.preview.items.length, 5); // 4 request messages + 1 assistant reply
+    assert.equal(editGet.state.draft.baselineSource, undefined);
+    assert.equal(editGet.state.active.baselineSource, undefined);
 
     // 3. Save draft ONLY (manual mode -> NOT active yet!)
     const draftPlan: ContextEditPlan = {
@@ -830,17 +857,22 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
       ],
       presetIds: [],
     };
-    const saveDraftRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ plan: draftPlan }),
-    });
+    const saveDraftRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plan: draftPlan }),
+      },
+    );
     assert.equal(saveDraftRes.status, 200);
     const saveDraftBody = (await saveDraftRes.json()) as {
-      state: { enabled: boolean };
+      state: { enabled: boolean; draft: { baselineSource?: string }; active: { baselineSource?: string } };
       preview: { placeholderCount: number; modifiedCount: number; tokenDelta: number };
     };
     assert.equal(saveDraftBody.state.enabled, false);
+    assert.equal(saveDraftBody.state.draft.baselineSource, 'latest-request');
+    assert.equal(saveDraftBody.state.active.baselineSource, undefined);
     assert.equal(saveDraftBody.preview.placeholderCount, 1);
     assert.equal(saveDraftBody.preview.modifiedCount, 1);
     assert.ok(saveDraftBody.preview.tokenDelta < 0);
@@ -867,6 +899,33 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     assert.equal(afterInvalid.state.active.ops.length, 0);
     assert.equal(afterInvalid.state.enabled, false);
 
+    // Viewing another baseline source must not mutate draft/active plans or applied forwarding.
+    const piViewRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(piViewRes.status, 200);
+    const piView = (await piViewRes.json()) as {
+      state: {
+        draft: { baselineSource?: string; ops: unknown[] };
+        active: { baselineSource?: string; ops: unknown[] };
+      };
+      preview: { baselineSource: string };
+    };
+    assert.equal(piView.preview.baselineSource, 'pi-current');
+    assert.equal(piView.state.draft.baselineSource, 'latest-request');
+    assert.equal(piView.state.draft.ops.length, 2);
+    assert.equal(piView.state.active.baselineSource, undefined);
+    assert.equal(piView.state.active.ops.length, 0);
+    const latestViewRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+    );
+    assert.equal(latestViewRes.status, 200);
+    const latestView = (await latestViewRes.json()) as {
+      state: { draft: { baselineSource?: string }; active: { baselineSource?: string } };
+      preview: { baselineSource: string };
+    };
+    assert.equal(latestView.preview.baselineSource, 'latest-request');
+    assert.equal(latestView.state.draft.baselineSource, 'latest-request');
+    assert.equal(latestView.state.active.baselineSource, undefined);
+
     // Turn 2 BEFORE apply: must still be sent unmodified!
     await sendTurn([...baseMessages, { role: 'user', content: 'Follow-up before apply' }]);
     const upstreamTurn2Msgs = receivedBodies[1]?.messages as Record<string, unknown>[];
@@ -874,10 +933,16 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     assert.match(String(upstreamTurn2Msgs[3]?.content), /HUGE LOG OUTPUT/);
 
     // 4. Apply edits -> Turn 3 MUST be rewritten before reaching upstream!
-    const applyRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit/apply`, {
-      method: 'POST',
-    });
+    const applyRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit/apply?source=latest`,
+      { method: 'POST' },
+    );
     assert.equal(applyRes.status, 200);
+    const applyBody = (await applyRes.json()) as {
+      state: { draft: { baselineSource?: string }; active: { baselineSource?: string } };
+    };
+    assert.equal(applyBody.state.draft.baselineSource, 'latest-request');
+    assert.equal(applyBody.state.active.baselineSource, 'latest-request');
 
     const r3 = await sendTurn([
       ...baseMessages,
@@ -933,6 +998,7 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     upstream.closeAllConnections();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
+    await rm(piDir, { recursive: true, force: true });
   }
 });
 

@@ -154,6 +154,8 @@ export interface ContextPreset {
 export interface ContextEditPlan {
   ops: ContextEditOp[];
   presetIds: string[];
+  /** Actual baseline source this plan's legacy anchors were created/previewed against. */
+  baselineSource?: ContextBaseline;
 }
 
 export interface SessionContextEditState {
@@ -415,6 +417,10 @@ export function validateContextEditPlan(input: unknown): ContextEditPlan {
     if (typeof id !== 'string' || !id || id.length > 128) throw new Error('Invalid preset ID');
     if (!presetIds.includes(id)) presetIds.push(id);
   }
+  const baselineSource =
+    raw.baselineSource === 'pi-current' || raw.baselineSource === 'latest-request'
+      ? raw.baselineSource
+      : undefined;
   const ops: ContextEditOp[] = [];
   for (const item of rawOps) {
     if (!item || typeof item !== 'object' || Array.isArray(item))
@@ -471,5 +477,5 @@ export function validateContextEditPlan(input: unknown): ContextEditPlan {
       throw new Error(`Unsupported edit operation: ${String(kind)}`);
     }
   }
-  return { ops, presetIds };
+  return { ops, presetIds, ...(baselineSource ? { baselineSource } : {}) };
 }

@@ -5,6 +5,7 @@ import {
   builtinContextPresets,
   type CachePaybackStatus,
   type ContextAnchor,
+  type ContextBaseline,
   type ContextCacheImpact,
   type ContextEditOp,
   type ContextEditPlan,
@@ -119,12 +120,25 @@ function hasOnlyReasoningBlocks(content: unknown): boolean {
   );
 }
 
-function isPiCurrentEditAnchor(anchor: ContextAnchor | { kind: 'tail' }): boolean {
-  if (anchor.kind === 'tail') return false;
-  if (anchor.baseline === 'pi-current') return true;
-  if (anchor.baseline === 'latest-request') return false;
-  if (anchor.kind === 'message' || anchor.kind === 'system') return true;
-  return anchor.toolName !== undefined;
+function resolveEditBaselineSource(
+  plan: ContextEditPlan,
+  explicit?: ContextBaseline,
+): ContextBaseline | undefined {
+  if (explicit === 'pi-current' || explicit === 'latest-request') return explicit;
+  if (plan.baselineSource === 'pi-current' || plan.baselineSource === 'latest-request') {
+    return plan.baselineSource;
+  }
+  let hasPiCurrent = false;
+  let hasLatestRequest = false;
+  for (const op of plan.ops) {
+    if (op.anchor.kind === 'tail') continue;
+    if (op.anchor.baseline === 'pi-current') hasPiCurrent = true;
+    else if (op.anchor.baseline === 'latest-request') hasLatestRequest = true;
+  }
+  if (hasPiCurrent && hasLatestRequest) return undefined;
+  if (hasPiCurrent) return 'pi-current';
+  if (hasLatestRequest) return 'latest-request';
+  return undefined;
 }
 
 function extractToolCallIds(message: Record<string, unknown>): { id: string; name?: string }[] {
@@ -1493,11 +1507,13 @@ export function rewriteRequestPayload(
     appliedRevision: number;
     settings?: LoomSettings;
     presets?: readonly ContextPreset[];
+    baselineSource?: ContextBaseline;
   },
 ): ContextRewriteResult {
   const settings = options.settings ?? defaultLoomSettings();
   const presets = options.presets ?? builtinContextPresets();
   const protocol = detectProtocol(payload);
+  const baselineSource = resolveEditBaselineSource(plan, options.baselineSource);
   const rules = resolveActiveRules(plan, presets);
   const baseSummary: AppliedContextEditSummary = {
     appliedRevision: options.appliedRevision,
@@ -1543,9 +1559,9 @@ export function rewriteRequestPayload(
     return rewriteOpenAiChat(payload, plan, rules, settings, baseSummary);
   }
   if (protocol === 'anthropic') {
-    return rewriteAnthropic(payload, plan, rules, settings, baseSummary);
+    return rewriteAnthropic(payload, plan, rules, settings, baseSummary, baselineSource);
   }
-  return rewriteOpenAiResponses(payload, plan, rules, settings, baseSummary);
+  return rewriteOpenAiResponses(payload, plan, rules, settings, baseSummary, baselineSource);
 }
 
 function rewriteOpenAiChat(
@@ -1849,6 +1865,7 @@ function rewriteAnthropic(
   rules: readonly ContextPresetRule[],
   settings: LoomSettings,
   base: AppliedContextEditSummary,
+  baselineSource: ContextBaseline | undefined,
 ): ContextRewriteResult {
   const { byAnchor, inserts } = indexManualOps(plan.ops);
   const matchedOpIds = new Set<string>();
@@ -1971,9 +1988,8 @@ function rewriteAnthropic(
     msgAnchors.push(canonicalMessageAnchor(msg, false, seen, toolNameByCallId));
   }
   const { turnOf, totalTurns } = computeTurnNumbers(logicalRoles);
-  const piCurrentIndexing = plan.ops.some(
-    (op) => op.anchor.kind !== 'tail' && isPiCurrentEditAnchor(op.anchor),
-  );
+  const piCurrent = baselineSource === 'pi-current';
+  const piCurrentIndexing = piCurrent;
   const canonicalStartIndex = (wireIndex: number): number => {
     if (!piCurrentIndexing) return wireIndex + indexOffset;
     let index = indexOffset;
@@ -2052,13 +2068,12 @@ function rewriteAnthropic(
           let blockHandled = false;
           for (const op of blockOps) {
             matchedOpIds.add(op.id);
-            const piCurrentAnchor = isPiCurrentEditAnchor(op.anchor);
             if (op.op === 'keep') {
               blockHandled = true;
             } else if (op.op === 'delete') {
               dropCallIds.add(callId);
               removed = true;
-              if (piCurrentAnchor) {
+              if (piCurrent) {
                 removedPiCurrentBlocks++;
               } else {
                 removedBlocks++;
@@ -2086,7 +2101,7 @@ function rewriteAnthropic(
               if (isEmptyMessageContent(entry.content)) {
                 dropCallIds.add(callId);
                 removed = true;
-                if (piCurrentAnchor) {
+                if (piCurrent) {
                   removedPiCurrentBlocks++;
                 } else {
                   removedBlocks++;
@@ -2172,7 +2187,7 @@ function rewriteAnthropic(
         for (const callId of toolResultBlockIds(msg.content)) dropCallIds.add(callId);
         for (const call of extractToolCallIds(msg)) {
           dropCallIds.add(call.id);
-          if (isPiCurrentEditAnchor(op.anchor)) piCurrentDroppedCallIds.add(call.id);
+          if (piCurrent) piCurrentDroppedCallIds.add(call.id);
         }
         markChange(canonicalStartIndex(i));
       } else if (op.op === 'replace_text') {
@@ -2185,7 +2200,7 @@ function rewriteAnthropic(
         if (systemLike) systemContentEdited = true;
         if (
           isEmptyMessageContent(msg.content) ||
-          (isPiCurrentEditAnchor(op.anchor) && hasOnlyReasoningBlocks(msg.content))
+          (piCurrent && hasOnlyReasoningBlocks(msg.content))
         ) {
           deletedMessages.add(i);
           if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
@@ -2243,7 +2258,7 @@ function rewriteAnthropic(
             if (op.op === 'delete') {
               matchedOpIds.add(op.id);
               dropCallIds.add(call.id);
-              if (isPiCurrentEditAnchor(op.anchor)) {
+              if (piCurrent) {
                 piCurrentDroppedCallIds.add(call.id);
               }
               markChange(canonicalStartIndex(i));
@@ -2501,65 +2516,24 @@ function responsesReasoningText(item: Record<string, unknown>): string {
 }
 
 function shouldUseGroupedResponsesRewrite(
-  items: readonly Record<string, unknown>[],
   plan: ContextEditPlan,
+  baselineSource: ContextBaseline | undefined,
 ): boolean {
-  let hasLatestRequestBaseline = false;
+  if (baselineSource === 'pi-current') return true;
+  if (baselineSource === 'latest-request') return false;
+  // Legacy drafts without baseline metadata are ambiguous: message/tool anchors can match
+  // both the merged Pi-current turn and a latest-request item. Composite Pi call ids
+  // (shortId|itemId) only exist in the Pi-current canonical baseline, so they remain a
+  // structural signal; everything else stays on the per-item path to avoid over-deletion.
   for (const op of plan.ops) {
-    if (op.anchor.kind === 'tail') continue;
-    if (op.anchor.baseline === 'pi-current') return true;
-    if (op.anchor.baseline === 'latest-request') {
-      hasLatestRequestBaseline = true;
-      continue;
-    }
     if (
       (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
       op.anchor.callId.includes('|')
-    )
+    ) {
       return true;
-  }
-  if (hasLatestRequestBaseline) return false;
-  // Latest-request previews anchor each Responses item independently (reasoning, message,
-  // function_call, function_call_output). Grouped rewrite merges consecutive assistant items,
-  // so only use it when the plan explicitly targets the merged Pi-current baseline (or
-  // composite Pi call ids), or when legacy drafts have no baseline metadata and the payload
-  // clearly comes from Pi current (split reasoning/function_call items with ids).
-  let looksLikePiCurrent = false;
-  for (const item of items) {
-    if (
-      item.type === 'function_call' &&
-      typeof item.id === 'string' &&
-      item.id.length > 0 &&
-      typeof item.call_id === 'string' &&
-      item.id !== item.call_id
-    ) {
-      looksLikePiCurrent = true;
-      break;
-    }
-    if (
-      item.type === 'reasoning' &&
-      ((typeof item.id === 'string' && item.id.length > 0) ||
-        (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0))
-    ) {
-      looksLikePiCurrent = true;
-      break;
     }
   }
-  if (plan.ops.length > 0) {
-    if (!looksLikePiCurrent) return false;
-    const hasLegacyMessageAnchor = plan.ops.some(
-      (op) =>
-        op.anchor.kind !== 'tail' &&
-        op.anchor.baseline === undefined &&
-        (op.anchor.kind === 'message' || op.anchor.kind === 'system'),
-    );
-    if (hasLegacyMessageAnchor) return true;
-    // Single-call Responses payloads with explicit latest-request manual anchors use the
-    // per-item path; legacy Pi-current drafts with grouped assistant turns use grouped.
-    const callCount = items.filter((item) => item.type === 'function_call').length;
-    return callCount > 1;
-  }
-  return looksLikePiCurrent;
+  return false;
 }
 
 function rewriteOpenAiResponsesGrouped(
@@ -3199,6 +3173,7 @@ function rewriteOpenAiResponses(
   rules: readonly ContextPresetRule[],
   settings: LoomSettings,
   base: AppliedContextEditSummary,
+  baselineSource: ContextBaseline | undefined,
 ): ContextRewriteResult {
   const rawInput = Array.isArray(payload.input)
     ? payload.input
@@ -3206,7 +3181,7 @@ function rewriteOpenAiResponses(
       ? [{ type: 'message', role: 'user', content: payload.input }]
       : [];
   const initialItems = rawInput.map((item) => ({ ...object(item) }));
-  if (shouldUseGroupedResponsesRewrite(initialItems, plan)) {
+  if (shouldUseGroupedResponsesRewrite(plan, baselineSource)) {
     return rewriteOpenAiResponsesGrouped(payload, initialItems, plan, rules, settings, base);
   }
 

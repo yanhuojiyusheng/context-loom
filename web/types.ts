@@ -102,6 +102,7 @@ export interface ContextPreset {
 export interface ContextEditPlan {
   ops: ContextEditOp[];
   presetIds: string[];
+  baselineSource?: 'pi-current' | 'latest-request';
 }
 
 export interface SessionContextEditState {
