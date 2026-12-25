@@ -151,6 +151,19 @@ export function decodeResponse(raw: string, streaming: boolean) {
           }
         }
       }
+      // Legacy Chat Completions streams function calls on `delta.function_call` instead of
+      // `delta.tool_calls`; reconstruct the same `function_call` field the JSON body carries.
+      const legacyCall = object(delta.function_call);
+      if (Object.keys(legacyCall).length > 0) {
+        const call: Record<string, unknown> = Object.hasOwn(message, 'function_call')
+          ? object(message.function_call)
+          : { name: '', arguments: '' };
+        message.function_call = call;
+        for (const key of ['name', 'arguments']) {
+          if (typeof legacyCall[key] === 'string')
+            call[key] = String(call[key] ?? '') + legacyCall[key];
+        }
+      }
     }
   };
   if (streaming) {
@@ -185,9 +198,15 @@ export function decodeResponse(raw: string, streaming: boolean) {
       parseError = true;
     }
   }
-  if (anthropic.seen) return anthropic.result(parseError);
-  if (googleInteractions.seen) return googleInteractions.result(parseError);
-  if (responses.seen) return responses.result(parseError);
+  const withUpstreamError = <T extends { complete: boolean; upstreamError: string | null }>(
+    result: T,
+  ): T =>
+    upstreamError
+      ? ({ ...result, complete: false, upstreamError: result.upstreamError ?? upstreamError } as T)
+      : result;
+  if (anthropic.seen) return withUpstreamError(anthropic.result(parseError));
+  if (googleInteractions.seen) return withUpstreamError(googleInteractions.result(parseError));
+  if (responses.seen) return withUpstreamError(responses.result(parseError));
   return {
     messages,
     complete: complete && !parseError && !upstreamError,

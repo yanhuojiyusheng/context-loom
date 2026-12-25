@@ -27,7 +27,7 @@ function insideSurrogate(text: string, index: number): boolean {
 }
 
 function tokenizeInline(text: string): string[] {
-  return text.match(/[A-Za-z0-9_]+|\r\n|\n|\r|[ \t]+|[^\sA-Za-z0-9_]/gu) ?? [];
+  return text.match(/[A-Za-z0-9_]+|\r\n|\n|\r|[^\S\r\n]+|[^\sA-Za-z0-9_]/gu) ?? [];
 }
 
 function buildTextChange(

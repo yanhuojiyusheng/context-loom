@@ -8,9 +8,9 @@
 
 ## 代理入口与协议支持
 
-- **入口格式**：`/proxy/<encodeURIComponent(上游 base URL)>`，按协议追加 `/chat/completions`、`/responses` 或 `/messages`。
+- **入口格式**：`/proxy/<encodeURIComponent(上游 base URL)>`，按协议追加 `/chat/completions`、`/responses`、`/messages` 或 `/interactions`。
   - 上游 base URL 包含原本的 `/v1` 等路径前缀，不含接口后缀；拒绝带凭据、查询参数或 fragment 的 URL。
-- **支持协议**：OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 的 JSON/SSE 流式与非流式响应；不支持 WebSocket 或压缩编码响应。
+- **支持协议**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Google Interactions 的 JSON/SSE 流式与非流式响应；不支持 WebSocket 或压缩编码响应。
   - 代理请求上游时声明不接受压缩编码；若上游仍返回压缩内容，字节照常转发，但本地记录标为残缺并提示不支持的编码。
   - 截获响应按 UTF-8 增量解码；SSE 解析兼容 CRLF、LF、单 CR 及其混用，转发与存档保持上游原始字节。
   - Responses 与 Anthropic 请求仅在查看和分词时转换展示，存储与转发保留原生请求；Anthropic 输入用量计为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`，缓存命中取读取用量。

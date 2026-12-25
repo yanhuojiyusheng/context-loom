@@ -8,9 +8,9 @@ Related docs: [Incremental context storage (schema 12)](storage-incremental.md) 
 
 ## Proxy entry and protocol support
 
-- **Entry format**: `/proxy/<encodeURIComponent(upstream base URL)>`, appended with `/chat/completions`, `/responses`, or `/messages` according to the protocol.
+- **Entry format**: `/proxy/<encodeURIComponent(upstream base URL)>`, appended with `/chat/completions`, `/responses`, `/messages`, or `/interactions` according to the protocol.
   - The upstream base URL includes its original path prefix such as `/v1`, without the endpoint suffix; URLs with credentials, query parameters, or fragments are rejected.
-- **Supported protocols**: OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages, with JSON/SSE streaming and non-streaming responses; WebSocket and compressed response encodings are not supported.
+- **Supported protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions, with JSON/SSE streaming and non-streaming responses; WebSocket and compressed response encodings are not supported.
   - The proxy tells upstream it does not accept compressed encodings; if upstream still returns compressed content, the bytes are forwarded as-is, but the local record is marked incomplete and notes the unsupported encoding.
   - Captured responses are decoded incrementally as UTF-8; SSE parsing supports CRLF, LF, a single CR, and mixed line endings, while forwarding and archiving preserve upstream raw bytes.
   - Responses and Anthropic requests are converted for display only when viewing and tokenizing; storage and forwarding keep the native request. Anthropic input usage is counted as `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, and cache hits use the read usage.

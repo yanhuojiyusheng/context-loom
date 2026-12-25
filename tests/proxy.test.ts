@@ -1387,6 +1387,31 @@ test('reconstructs split tool calls and marks a stream without DONE as incomplet
   assert.equal(decodeResponse(`${raw}data: [DONE]\n\n`, true).complete, true);
 });
 
+test('reconstructs legacy Chat Completions function_call deltas', () => {
+  const raw = [
+    {
+      choices: [
+        {
+          index: 0,
+          delta: { role: 'assistant', function_call: { name: 'weather', arguments: '' } },
+        },
+      ],
+    },
+    { choices: [{ index: 0, delta: { function_call: { arguments: '{"city":"Paris"}' } } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'function_call' }] },
+  ]
+    .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+    .join('')
+    .concat('data: [DONE]\n\n');
+  const decoded = decodeResponse(raw, true);
+  assert.equal(decoded.complete, true);
+  assert.equal(decoded.parseError, false);
+  assert.equal(decoded.upstreamError, null);
+  assert.deepEqual(decoded.messages, [
+    { role: 'assistant', function_call: { name: 'weather', arguments: '{"city":"Paris"}' } },
+  ]);
+});
+
 // pi 收到 [DONE] 就挂断，而本地网关在 [DONE] 之后还开着连接；这种「客户端先关」不是中断。
 test('a client hanging up after the terminal chunk still records a complete response', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-test-'));
@@ -1533,7 +1558,7 @@ test('a blocked request write delays neither upstream nor the stream, then lands
     assert.ok(status.storage.pending >= 1, 'the blocked write is still reported as pending');
 
     release();
-    const detail = await latestRecord(base);
+    const detail = await latestRecord(base, 'complete');
     assert.equal(detail.error, null);
     assert.equal(detail.response.complete, true);
     assert.equal(detail.response.messages[0]?.content, '前半后半');

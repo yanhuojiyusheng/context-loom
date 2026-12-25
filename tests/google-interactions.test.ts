@@ -191,6 +191,22 @@ test('Google Interactions request converts steps, images, thoughts and tools wit
     { role: 'user', content: 'Now summarize' },
   ]);
 
+  // Google Interactions string input still carries its system instruction.
+  const googleString = {
+    model: 'gemini-4-hydrogen',
+    input: 'hi',
+    system_instruction: 'Be concise.',
+  };
+  assert.equal(isGoogleInteractionsRequest(googleString), true);
+  assert.deepEqual(requestContext(googleString).messages, [
+    { role: 'system', content: 'Be concise.' },
+    { role: 'user', content: 'hi' },
+  ]);
+  assert.equal(
+    isGoogleInteractionsRequest({ model: 'gpt-5', input: 'hi', instructions: 'Follow rules' }),
+    false,
+  );
+
   // OpenAI Responses input must not be intercepted by Google Interactions detection.
   const openAiResponses = {
     model: 'gpt-5',
@@ -478,6 +494,57 @@ test('Google Interactions keeps argument deltas without step.start and accepts c
     {
       role: 'assistant',
       tool_calls: [{ id: 'call_9', type: 'function', function: { name: 'read', arguments: '{}' } }],
+    },
+  ]);
+});
+
+test('Google Interactions merges terminal output metadata into streamed tool calls', () => {
+  const metadata = decodeResponse(
+    sse([
+      {
+        event_type: 'step.delta',
+        index: 0,
+        delta: { type: 'arguments_delta', arguments: '{"x":1}' },
+      },
+      {
+        event_type: 'interaction.completed',
+        interaction: {
+          status: 'requires_action',
+          outputs: [{ type: 'function_call', id: 'a', name: 'f', arguments: { x: 1 } }],
+        },
+      },
+    ]),
+    true,
+  );
+  assert.equal(metadata.complete, true);
+  assert.deepEqual(metadata.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [{ id: 'a', type: 'function', function: { name: 'f', arguments: '{"x":1}' } }],
+    },
+  ]);
+
+  const placeholder = decodeResponse(
+    sse([
+      {
+        event_type: 'step.delta',
+        index: 0,
+        delta: { type: 'arguments_delta', arguments: '{"x":1}' },
+      },
+      {
+        event_type: 'interaction.completed',
+        interaction: {
+          status: 'requires_action',
+          outputs: [{ type: 'function_call', id: 'b', name: 'g', arguments: {} }],
+        },
+      },
+    ]),
+    true,
+  );
+  assert.deepEqual(placeholder.messages, [
+    {
+      role: 'assistant',
+      tool_calls: [{ id: 'b', type: 'function', function: { name: 'g', arguments: '{"x":1}' } }],
     },
   ]);
 });

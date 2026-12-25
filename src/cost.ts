@@ -39,12 +39,12 @@ const catalog = JSON.parse(readFileSync(new URL('./prices.json', import.meta.url
   providers: Record<string, Record<string, CostRates>>;
 };
 
-export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1`;
+export const costCacheVersion = `${catalog.revision}:deepseek-calendar-2026-2027-v2:lookup-v5:reconcile-v1:clone-v2:deepseek-cache-write-v1:google-pricing-2026-11-18-v1:openai-pricing-2026-11-18-v1:deepseek-flash-eco-v1:qualified-split-v2:pi-recorded-cost-v1:deepseek-flash-date-v1:google-cache-read-v1:xiaomi-cache-write-v1:anthropic-cache-1h-v1:magpie-qualified-v1:google-streaming-window-v1:routing-group-price-v1`;
 
 type CatalogEntry = { provider: string; model: string; version: string; rates: CostRates };
 
 // Google 模型在 googleRatesForTime 中有精确的历史调价时间窗，动态目录不能覆盖其 2026-12 前基准价。
-const TIME_WINDOWED_GOOGLE_MODELS = new Set([
+export const TIME_WINDOWED_GOOGLE_MODELS: ReadonlySet<string> = new Set([
   'gemini-2.5-pro',
   'gemini-3.6-flash',
   'gemini-3.7-flash',
@@ -52,6 +52,7 @@ const TIME_WINDOWED_GOOGLE_MODELS = new Set([
   'gemini-4-argon',
   'gemini-4-carbon',
   'gemini-robotics-er-2-preview',
+  'gemini-robotics-er-2-streaming-preview',
 ]);
 
 const catalogProviders = new Set(Object.keys(catalog.providers).map((p) => p.toLowerCase()));
@@ -379,10 +380,20 @@ function lookupCatalog(candidate: string): CatalogEntry | null {
 
 // 先按完整限定名精确匹配，再按 `<provider>/<model>` 拆出模型部分匹配原厂价格目录。
 export function officialPrice(model: string): CatalogEntry | null {
+  const parsed = splitQualifiedModel(model);
+  // 路由组是虚拟分组，任何目录（含动态同步）都不能为其定价。
+  if (parsed.routingGroup) return null;
   const direct = lookupCatalog(model);
   if (direct) return direct;
-  const parsed = splitQualifiedModel(model);
-  if (parsed.routingGroup) return null;
+  // `magpie/` 网关包裹原厂限定名时，先尝试解包后的完整限定名，保持跨厂限制不变。
+  const trimmed = model.trim();
+  if (trimmed.toLowerCase().startsWith('magpie/')) {
+    const inner = trimmed.slice('magpie/'.length).trim();
+    if (inner.includes('/')) {
+      const unwrapped = lookupCatalog(inner);
+      if (unwrapped) return unwrapped;
+    }
+  }
   if (parsed.googleResource) {
     const tail = parsed.model.toLowerCase();
     const result = lookupCatalog(GOOGLE_MODEL_ALIASES[tail] ?? `google/${tail}`);
@@ -726,10 +737,14 @@ export function snapshotCapturedReply(
     return null;
   const [p, o, r, w] = values as [number, number, number, number];
   if (r + w > p) return null;
-  const longWrite = piUsage.cacheWrite1h;
+  const nativeLongWrite = asObject(usage.cache_creation).ephemeral_1h_input_tokens;
+  const longWrite = piUsage.cacheWrite1h !== undefined ? piUsage.cacheWrite1h : nativeLongWrite;
   if (
     longWrite !== undefined &&
-    (typeof longWrite !== 'number' || !Number.isSafeInteger(longWrite) || longWrite < 0)
+    (typeof longWrite !== 'number' ||
+      !Number.isSafeInteger(longWrite) ||
+      longWrite < 0 ||
+      longWrite > w)
   )
     return null;
   const costUsage: CostUsage = {

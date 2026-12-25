@@ -14,11 +14,15 @@ function isInteractionsStep(value: unknown): boolean {
 }
 
 export function isGoogleInteractionsRequest(request: RecordValue): boolean {
-  if (Array.isArray(request.messages) || !Array.isArray(request.input)) return false;
+  if (
+    Array.isArray(request.messages) ||
+    (!Array.isArray(request.input) && typeof request.input !== 'string')
+  )
+    return false;
   if (Object.hasOwn(request, 'system_instruction') || Object.hasOwn(request, 'generation_config')) {
     return true;
   }
-  return request.input.some(isInteractionsStep);
+  return Array.isArray(request.input) && request.input.some(isInteractionsStep);
 }
 
 function convertPart(value: unknown): unknown {
@@ -155,8 +159,12 @@ export function googleInteractionsRequest(request: RecordValue): RecordValue {
   ) {
     messages.push({ role: 'system', content: convertContent(system) });
   }
-  for (const step of request.input as unknown[]) {
-    messages.push(convertStepToMessage(step));
+  if (typeof request.input === 'string') {
+    messages.push({ role: 'user', content: request.input });
+  } else {
+    for (const step of request.input as unknown[]) {
+      messages.push(convertStepToMessage(step));
+    }
   }
   const tools = Array.isArray(request.tools)
     ? request.tools.map((value) => {
@@ -352,6 +360,54 @@ export class GoogleInteractionsResponse {
     }
   }
 
+  private mergeStep(index: number, existing: DecodedStep, step: RecordValue): void {
+    const type = typeof step.type === 'string' ? step.type : '';
+    if (type === 'function_call' && existing.kind === 'tool_call') {
+      const rawArgs =
+        typeof step.arguments === 'string'
+          ? step.arguments
+          : step.arguments && typeof step.arguments === 'object'
+            ? stringifyArguments(step.arguments)
+            : '';
+      const finalArgs = isPlaceholderArguments(rawArgs) ? '' : rawArgs;
+      const id =
+        typeof step.id === 'string' && step.id
+          ? step.id
+          : typeof step.call_id === 'string' && step.call_id
+            ? step.call_id
+            : '';
+      const name = typeof step.name === 'string' ? step.name : '';
+      this.steps.set(index, {
+        kind: 'tool_call',
+        id: id || existing.id,
+        name: name || existing.name,
+        arguments: finalArgs || existing.arguments,
+      });
+      return;
+    }
+    if (type === 'thought' && existing.kind === 'thought') {
+      const text = extractTextList(step.summary);
+      const signature = typeof step.signature === 'string' ? step.signature : '';
+      this.steps.set(index, {
+        kind: 'thought',
+        text: text || existing.text,
+        signature: signature || existing.signature,
+      });
+      return;
+    }
+    if ((type === 'model_output' || type === 'text') && existing.kind === 'text') {
+      const text =
+        type === 'text'
+          ? typeof step.text === 'string'
+            ? step.text
+            : ''
+          : extractTextList(step.content);
+      this.steps.set(index, { kind: 'text', text: text || existing.text });
+      return;
+    }
+    this.recordStep(index, step);
+  }
+
   private consumeInteraction(interaction: RecordValue): void {
     if (typeof interaction.id === 'string' && interaction.id) this.id = interaction.id;
     if (typeof interaction.model === 'string' && interaction.model) this.model = interaction.model;
@@ -362,9 +418,12 @@ export class GoogleInteractionsResponse {
       : Array.isArray(interaction.steps)
         ? interaction.steps
         : null;
-    if (list && this.steps.size === 0) {
+    if (list) {
       list.forEach((item, index) => {
-        this.recordStep(index, record(item));
+        const step = record(item);
+        const existing = this.steps.get(index);
+        if (existing) this.mergeStep(index, existing, step);
+        else this.recordStep(index, step);
       });
     }
     const status = typeof interaction.status === 'string' ? interaction.status : '';

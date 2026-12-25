@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { CostRates } from '../src/cost.ts';
 
 interface PricesFile {
@@ -21,6 +22,7 @@ const TIME_WINDOWED_GOOGLE_MODELS = new Set([
   'gemini-4-argon',
   'gemini-4-carbon',
   'gemini-robotics-er-2-preview',
+  'gemini-robotics-er-2-streaming-preview',
 ]);
 
 function validRate(value: unknown): value is number {
@@ -80,7 +82,7 @@ if (!dataDirArg) {
 }
 
 const dataDir = resolve(dataDirArg);
-const pricesPath = resolve(new URL('../src/prices.json', import.meta.url).pathname);
+const pricesPath = fileURLToPath(new URL('../src/prices.json', import.meta.url));
 const current = JSON.parse(readFileSync(pricesPath, 'utf8')) as PricesFile;
 
 // Build canonical model-id ownership map so third-party resellers (e.g. minimax/DeepSeek-Flash)

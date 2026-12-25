@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { AnthropicResponse } from '../src/anthropic.ts';
 import {
   costCacheVersion,
   deepSeekPeriod,
@@ -700,5 +701,99 @@ test('dynamic Pi model price overlay adds new models, updates rates, and preserv
   } finally {
     setDynamicPriceCatalog(null);
     assert.equal(effectiveCostCacheVersion(), costCacheVersion);
+  }
+});
+
+test('Anthropic native 1h cache writes use the long-write rate', () => {
+  const response = new AnthropicResponse();
+  assert.equal(
+    response.consume({
+      type: 'message',
+      id: 'msg-1',
+      model: 'claude-sonnet-4-6',
+      stop_reason: 'end_turn',
+      content: [{ type: 'text', text: 'ok' }],
+      usage: {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        cache_read_input_tokens: 2_000,
+        cache_creation_input_tokens: 10_000,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10_000 },
+      },
+    }),
+    true,
+  );
+  const decoded = response.result(false);
+  const cost = snapshotCapturedReply(decoded.model, decoded.usage, '2026-12-24T01:00:00Z');
+  assert.ok(cost);
+  assert.equal(cost.provider, 'anthropic');
+  assert.equal(cost.amount, (1_000 * 3 + 100 * 15 + 2_000 * 0.3 + 10_000 * 3 * 2) / 1_000_000);
+  // 1h 写入量不能超过缓存写入总数。
+  assert.equal(
+    snapshotCapturedReply(
+      'claude-sonnet-4-6',
+      {
+        prompt_tokens: 13_000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 2_000 },
+        cache_write_tokens: 10_000,
+        cache_creation: { ephemeral_1h_input_tokens: 10_001 },
+      },
+      '2026-12-24T01:00:00Z',
+    ),
+    null,
+  );
+});
+
+test('magpie-wrapped official qualified names resolve without cross-provider borrowing', () => {
+  assert.deepEqual(officialPrice('magpie/openai/gpt-5.4'), officialPrice('openai/gpt-5.4'));
+  assert.deepEqual(
+    officialPrice('magpie/google/gemini-2.5-pro'),
+    officialPrice('google/gemini-2.5-pro'),
+  );
+  assert.deepEqual(
+    officialPrice('magpie/deepseek/deepseek-flash'),
+    officialPrice('deepseek/deepseek-flash'),
+  );
+  assert.equal(officialPrice('magpie/openai/gemini-2.5-pro'), null);
+  assert.equal(officialPrice('magpie/google/deepseek-flash'), null);
+  assert.equal(officialPrice('magpie/group/sol'), null);
+});
+
+test('dynamic catalog preserves Google time windows and never prices routing groups', () => {
+  const overlay = normalizePiModelPrices([
+    {
+      provider: 'google',
+      id: 'gemini-robotics-er-2-streaming-preview',
+      cost: { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 },
+    },
+    {
+      provider: 'magpie',
+      id: 'group/sol',
+      cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+    },
+  ]);
+  assert.ok(overlay);
+  setDynamicPriceCatalog(overlay);
+  try {
+    const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const before = makeCostSnapshot(
+      'gemini-robotics-er-2-streaming-preview',
+      '2027-01-01T07:59:59Z',
+      usage,
+    );
+    assert.equal(before?.rates.input, 1);
+    assert.equal(before?.amount, 1);
+    const after = makeCostSnapshot(
+      'gemini-robotics-er-2-streaming-preview',
+      '2027-01-01T08:00:00Z',
+      usage,
+    );
+    assert.equal(after?.rates.input, 2);
+    assert.equal(after?.amount, 2);
+    assert.equal(officialPrice('group/sol'), null);
+    assert.equal(officialPrice('magpie/group/sol'), null);
+  } finally {
+    setDynamicPriceCatalog(null);
   }
 });

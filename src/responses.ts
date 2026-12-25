@@ -106,7 +106,7 @@ export class ResponsesResponse {
     const type = typeof chunk.type === 'string' ? chunk.type : '';
     if (
       !type.startsWith('response.') &&
-      !(type === 'error' && this.seen) &&
+      !(type === 'error' && (this.seen || !Object.hasOwn(chunk, 'error'))) &&
       chunk.object !== 'response' &&
       !Array.isArray(chunk.output)
     )
@@ -118,14 +118,28 @@ export class ResponsesResponse {
     if (response.usage) {
       const usage = record(response.usage);
       const details = record(usage.input_tokens_details);
+      const cachedTokens =
+        typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
+      const detailWriteTokens =
+        typeof details.cache_write_tokens === 'number' ? details.cache_write_tokens : undefined;
+      const cacheWriteTokens =
+        detailWriteTokens ??
+        (typeof usage.cache_creation_input_tokens === 'number'
+          ? usage.cache_creation_input_tokens
+          : undefined) ??
+        (typeof usage.cache_write_tokens === 'number' ? usage.cache_write_tokens : undefined);
+      const promptTokensDetails = {
+        ...(cachedTokens !== undefined ? { cached_tokens: cachedTokens } : {}),
+        ...(detailWriteTokens !== undefined ? { cache_write_tokens: detailWriteTokens } : {}),
+      };
       this.usage = {
         ...usage,
         prompt_tokens: usage.input_tokens,
         completion_tokens: usage.output_tokens,
-        ...(typeof details.cached_tokens === 'number'
-          ? { prompt_tokens_details: { cached_tokens: details.cached_tokens } }
+        ...(Object.keys(promptTokensDetails).length > 0
+          ? { prompt_tokens_details: promptTokensDetails }
           : {}),
-        cache_write_tokens: usage.cache_write_tokens ?? usage.cache_creation_input_tokens ?? 0,
+        ...(cacheWriteTokens !== undefined ? { cache_write_tokens: cacheWriteTokens } : {}),
       };
     }
     if (Array.isArray(response.output) && (response.output.length > 0 || this.output.size === 0))

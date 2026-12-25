@@ -194,6 +194,29 @@ test('Responses partial tool arguments and reasoning remain available without a 
   assert.match(incomplete.upstreamError ?? '', /max_output_tokens/);
 });
 
+test('Responses error frames are recorded before and after streaming starts', () => {
+  const first = protocol.decodeResponse(
+    `data: ${JSON.stringify({ type: 'error', code: 'server_error', message: 'failed', sequence_number: 0 })}\n\n`,
+    true,
+  );
+  assert.equal(first.complete, false);
+  assert.equal(first.parseError, false);
+  assert.equal(first.upstreamError, 'failed');
+
+  const mid = [
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'partial' },
+    { error: { message: 'failed mid-stream' } },
+    { type: 'response.completed', response: { id: 'resp-mid', status: 'completed', output: [] } },
+  ]
+    .map((item) => `data: ${JSON.stringify(item)}\n\n`)
+    .join('');
+  const decoded = protocol.decodeResponse(mid, true);
+  assert.equal(decoded.complete, false);
+  assert.equal(decoded.parseError, false);
+  assert.match(decoded.upstreamError ?? '', /failed mid-stream/);
+  assert.equal(decoded.messages[0]?.content, 'partial');
+});
+
 test('opening a session catches new native requests before the six-hour scan', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-active-session-'));
   const path = join(dir, 'session.jsonl');
