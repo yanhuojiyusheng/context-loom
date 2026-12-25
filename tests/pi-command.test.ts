@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   createPiProxyExtension,
@@ -13,7 +12,7 @@ import {
   type PiCommandDefinition,
   type PiNotifyLevel,
 } from '../extensions/pi-command.ts';
-import type { ServiceInfo, StoppedService } from '../src/service.ts';
+import { configuredDataDir, type ServiceInfo, type StoppedService } from '../src/service.ts';
 
 function makeContext(sessionId = 'sess-123') {
   const notices: Array<{ message: string; level: PiNotifyLevel | undefined }> = [];
@@ -58,7 +57,7 @@ test('createPiProxyExtension registers /loom command and syncs readiness on star
         service: 'context-loom',
         protocolVersion: 1,
         pid: 4321,
-        dataDir: join(process.env.LOOM_DATA_DIR || '/tmp/loom-cmd-test'),
+        dataDir: configuredDataDir(),
       };
       return running;
     },
@@ -136,6 +135,7 @@ test('createPiProxyExtension registers /loom command and syncs readiness on star
 test('createLoomCommand handles edge cases: open failure, stop receipts, dataDir mismatch, invalid args', async () => {
   let ready = false;
   let startedCount = 0;
+  let openCalls = 0;
   let running: ServiceInfo | null = {
     service: 'context-loom',
     protocolVersion: 1,
@@ -171,6 +171,7 @@ test('createLoomCommand handles edge cases: open failure, stop receipts, dataDir
       startedCount++;
     },
     openUrl: async () => {
+      openCalls++;
       throw new Error('xdg-open ENOENT');
     },
   });
@@ -184,10 +185,11 @@ test('createLoomCommand handles edge cases: open failure, stop receipts, dataDir
   assert.match(notices.at(-1)?.message ?? '', /dataDir mismatch/);
   assert.match(notices.at(-1)?.message ?? '', /Panel: http:\/\/127\.0\.0\.1:18900\n/);
 
-  // open falls back to manual URL notice when browser launch fails
+  // open refuses a service running with another dataDir instead of opening it
   await cmd.handler('open', ctx);
+  assert.equal(openCalls, 0);
   assert.equal(notices.at(-1)?.level, 'warning');
-  assert.match(notices.at(-1)?.message ?? '', /Open manually: http:\/\/127\.0\.0\.1:18900/);
+  assert.match(notices.at(-1)?.message ?? '', /dataDir mismatch/);
 
   // stop with unconfirmed receipt warns
   await cmd.handler('stop', ctx);
@@ -199,8 +201,11 @@ test('createLoomCommand handles edge cases: open failure, stop receipts, dataDir
   assert.equal(notices.at(-1)?.level, 'info');
   assert.match(notices.at(-1)?.message ?? '', /not running/i);
 
-  // open auto-starts when stopped
+  // open auto-starts when stopped and falls back to a manual URL notice when browser launch fails
   await cmd.handler('open', ctx);
+  assert.equal(openCalls, 1);
+  assert.equal(notices.at(-1)?.level, 'warning');
+  assert.match(notices.at(-1)?.message ?? '', /Open manually: http:\/\/127\.0\.0\.1:18900/);
   assert.equal(ready, true);
   assert.equal(startedCount, 1);
 

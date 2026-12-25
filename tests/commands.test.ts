@@ -59,8 +59,9 @@ test('launcher forwards a signal sent only to its parent PID and waits for grace
   const token = join(dir, '.shutdown-token');
   let servicePid: number | undefined;
   try {
-    for (let attempt = 0; attempt < 600 && !existsSync(token); attempt++)
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    const tokenDeadline = Date.now() + 15000;
+    while (!existsSync(token) && Date.now() < tokenDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
     assert.ok(existsSync(token));
     const status = await (await fetch(`${base}/api/status`)).json();
     assert.equal(status.dataDir, dir);
@@ -1457,6 +1458,181 @@ test('logs rejects invalid options and unsafe raw combinations', async () => {
       );
       assert.equal(run.output, '');
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('start and install refuse a running service in a different data directory', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-dir-mismatch-'));
+  const dataDir = join(dir, 'data');
+  const otherDataDir = join(dir, 'other');
+  let syncs = 0;
+  const server = createServer((req, res) => {
+    if (req.url === '/api/status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          service: 'context-loom',
+          protocolVersion: 1,
+          pid: process.pid,
+          dataDir: otherDataDir,
+          capabilities: ['pi-session-sync-v1'],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/pi/sync' && req.method === 'POST') syncs++;
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  try {
+    for (const args of [['start'], ['install', 'pi']]) {
+      const result = await runWithHome(address.port, dataDir, dir, ...args, {
+        HOME: dir,
+        USERPROFILE: dir,
+      });
+      assert.notEqual(result.code, 0, `${args.join(' ')}: ${result.output}`);
+      assert.match(result.output, /different data directory/i, args.join(' '));
+    }
+    assert.equal(
+      syncs,
+      0,
+      'install must not schedule sync on a service from another data directory',
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('status reports a starting service separately from a stopped one', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-status-starting-'));
+  const server = createServer((req, res) => {
+    if (req.url === '/api/status') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          service: 'context-loom',
+          protocolVersion: 1,
+          starting: true,
+          pid: process.pid,
+          dataDir: dir,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  try {
+    const result = await run(address.port, dir, 'status');
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, /service: starting ·/);
+    assert.match(result.output, new RegExp(`pid ${process.pid}`));
+    assert.doesNotMatch(result.output, /not running/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('port 0 is rejected for non-serve entrypoints even through LOOM_URL', async () => {
+  for (const args of [['start'], ['status'], ['restart']]) {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-port-zero-url-'));
+    const dataDir = join(dir, 'data');
+    try {
+      const result = await runWithHome(0, dataDir, dir, ...args, {
+        LOOM_URL: 'http://127.0.0.1:0',
+        LOOM_PORT: '',
+        HOME: dir,
+        USERPROFILE: dir,
+      });
+      assert.notEqual(result.code, 0, `${args.join(' ')}: ${result.output}`);
+      const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+      assert.equal(lines.length, 1, `${args.join(' ')}: ${JSON.stringify(lines)}`);
+      assert.equal(lines[0]?.reason, 'invalid_port');
+      assert.equal(lines[0]?.stage, 'configuration');
+      assert.equal((lines[0]?.error as { code?: string } | undefined)?.code, 'LOOM_INVALID_PORT');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('managed storage startup failure produces one child_exited event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-storage-failure-'));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir, { recursive: true });
+  const db = new DatabaseSync(join(dataDir, 'loom.sqlite'));
+  db.exec('PRAGMA user_version = 999');
+  db.close();
+  const port = await freePort();
+  try {
+    const result = await runWithHome(port, dataDir, dir, 'start', {
+      HOME: dir,
+      USERPROFILE: dir,
+    });
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /Unsupported database version 999/);
+    const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]?.event, 'startup_failed');
+    assert.equal(lines[0]?.stage, 'child_exited');
+    assert.equal(lines[0]?.reason, 'child_exited');
+    assert.equal(JSON.stringify(lines).includes('configuration'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('install pi and serve reject extra arguments', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-extra-args-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePort();
+  try {
+    const install = await runWithHome(port, dataDir, dir, 'install', 'pi', 'extra', {
+      HOME: dir,
+      USERPROFILE: dir,
+    });
+    assert.equal(install.code, 1, install.output);
+    assert.match(install.output, /Usage: loom install pi/);
+    const serve = await runWithHome(port, dataDir, dir, 'serve', 'extra', {
+      HOME: dir,
+      USERPROFILE: dir,
+    });
+    assert.equal(serve.code, 1, serve.output);
+    assert.match(serve.output, /Usage: loom serve/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a child that exits before listening still yields startup diagnostics', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-child-exit-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePort();
+  try {
+    const result = await runWithHome(port, dataDir, dir, 'start', {
+      LOOM_QUEUE_MAX_ITEMS: 'x',
+      HOME: dir,
+      USERPROFILE: dir,
+    });
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /LOOM_QUEUE_MAX_ITEMS/);
+    const lines = await readEvents(join(dataDir, 'startup.jsonl'));
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]?.event, 'startup_failed');
+    assert.equal(lines[0]?.stage, 'child_exited');
+    assert.equal(lines[0]?.reason, 'child_exited');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

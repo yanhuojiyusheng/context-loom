@@ -210,11 +210,19 @@ export function createLoomCommand<TCtx extends PiCommandContext>(
 
         if (subcommand === 'open') {
           const existing = await deps.find();
+          if (existing && resolve(existing.dataDir) !== resolve(deps.dataDir)) {
+            notify(
+              ctx,
+              `Context Loom is running with a dataDir mismatch (${existing.dataDir}); not opening it for this session. Run /loom status to inspect it.`,
+              'warning',
+            );
+            return;
+          }
           if (!existing) {
             await deps.ensure();
             deps.setReady(true, typedCtx);
             deps.onStarted(typedCtx);
-          } else if (resolve(existing.dataDir) === resolve(deps.dataDir) && !deps.isReady()) {
+          } else if (!deps.isReady()) {
             deps.setReady(true, typedCtx);
             deps.onStarted(typedCtx);
           }

@@ -1,11 +1,17 @@
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-/** Hold a process-scoped SQLite file lock until storage has shut down. */
-export function lockDataDirectory(dataDir: string): () => void {
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const lockPath = join(dataDir, '.loom-lock.sqlite');
+function openLockDatabase(lockPath: string, dataDir: string): DatabaseSync {
   const db = new DatabaseSync(lockPath);
   if (process.platform !== 'win32') {
     try {
@@ -17,6 +23,7 @@ export function lockDataDirectory(dataDir: string): () => void {
   try {
     // Rollback journal mode provides an exclusive OS lock, released even on SIGKILL.
     db.exec('PRAGMA busy_timeout = 0; PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
+    return db;
   } catch (error) {
     db.close();
     if (isLockedError(error)) {
@@ -29,6 +36,47 @@ export function lockDataDirectory(dataDir: string): () => void {
       );
     }
     throw error;
+  }
+}
+
+/**
+ * The lock file contains no user data, only SQLite lock state. If it is corrupt, preserve its
+ * bytes next to it and reset it in place so every launcher still contends on the same inode.
+ */
+function resetCorruptLock(lockPath: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(lockPath, 'r+');
+    const content = readFileSync(fd);
+    if (content.length > 0) {
+      try {
+        writeFileSync(`${lockPath}.corrupt-${Date.now()}-${process.pid}`, content, {
+          flag: 'wx',
+          mode: 0o600,
+        });
+      } catch {
+        /* best-effort preservation; the lock file is not user data */
+      }
+    }
+    ftruncateSync(fd, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Hold a process-scoped SQLite file lock until storage has shut down. */
+export function lockDataDirectory(dataDir: string): () => void {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const lockPath = join(dataDir, '.loom-lock.sqlite');
+  let db: DatabaseSync;
+  try {
+    db = openLockDatabase(lockPath, dataDir);
+  } catch (error) {
+    if (!isCorruptDatabaseError(error)) throw error;
+    resetCorruptLock(lockPath);
+    db = openLockDatabase(lockPath, dataDir);
   }
   let released = false;
   return () => {
@@ -59,7 +107,7 @@ export function dataDirectoryLocked(dataDir: string): boolean {
     return false;
   } catch (error) {
     if (isLockedError(error)) return true;
-    if (isMissingDatabaseError(error)) return false;
+    if (isMissingDatabaseError(error) || isCorruptDatabaseError(error)) return false;
     throw error;
   } finally {
     db?.close();
@@ -80,4 +128,12 @@ function isMissingDatabaseError(error: unknown): boolean {
   return typeof errcode === 'number'
     ? (errcode & 0xff) === 14
     : /unable to open database file/i.test(error instanceof Error ? error.message : String(error));
+}
+
+function isCorruptDatabaseError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | undefined)?.errcode;
+  if (typeof errcode === 'number' && [11, 26].includes(errcode & 0xff)) return true;
+  return /file is not a database|database disk image is malformed|malformed database schema/i.test(
+    error instanceof Error ? error.message : String(error),
+  );
 }

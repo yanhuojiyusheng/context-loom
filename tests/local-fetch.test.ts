@@ -359,3 +359,34 @@ test('localFetch bypasses third-party globalThis.fetch wrappers while pi-transpo
     await closeServer(loom);
   }
 });
+
+test('localHttpFetch cancels an unread upload stream when the server answers early', async () => {
+  let cancelled = false;
+  const server = createServer((req, res) => {
+    req.once('data', () => {
+      res.writeHead(413, { connection: 'close' });
+      res.end('too large');
+    });
+  });
+  const { baseUrl } = await listen(server);
+  try {
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ === 0) controller.enqueue(new TextEncoder().encode('first chunk'));
+        else return new Promise<void>(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = await localHttpFetch(`${baseUrl}/upload`, { method: 'POST', body });
+    assert.equal(response.status, 413);
+    assert.equal(await response.text(), 'too large');
+    for (let attempt = 0; attempt < 100 && !cancelled; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(cancelled, true, 'server rejection must cancel the unread upload source');
+  } finally {
+    await closeServer(server);
+  }
+});

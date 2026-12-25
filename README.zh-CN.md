@@ -187,18 +187,18 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 安装全局 `loom` CLI 后可使用以下运维命令（所有离线数据库命令均需先 `loom stop`）：
 
-| 命令                                                    | 说明                                                                                            |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `loom` / `loom start`                                   | 启动后台服务（已在运行时复用并打印面板地址与 PID）                                              |
-| `loom status`                                           | 查看运行状态、数据目录与磁盘占用（不会启动服务）                                                |
-| `loom stop`                                             | 核对身份后优雅停止服务（排空在途响应与写入队列）                                                |
-| `loom restart`                                          | 优雅重启服务，打印原 PID 与新 PID                                                               |
-| `loom serve`                                            | 前台运行服务，便于调试查看日志（支持 `LOOM_PORT=0`）                                            |
-| `loom logs`                                             | 实时追踪启动、保存、直连与补录诊断日志（支持 `--source`、`--since`、`--id`、`--json`、`--raw`） |
-| `loom backup <file>`                                    | 停服时执行 `VACUUM INTO` + 完整性校验并原子生成整库备份                                         |
-| `loom prune --before <日期> \| --keep <n>`              | 停服时预览或清理（加 `--confirm`）旧已结束记录                                                  |
-| `loom storage report \| backups \| migrate \| rollback` | 查看存储占用、备份管理及旧 schema 离线迁移/回退                                                 |
-| `loom install pi` / `loom uninstall pi`                 | 安装或卸载受管 Pi 扩展入口（源码安装方式使用）                                                  |
+| 命令                                                    | 说明                                                                                                     |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `loom` / `loom start`                                   | 启动后台服务（已在运行时复用并打印面板地址与 PID）                                                       |
+| `loom status`                                           | 查看运行状态、数据目录与磁盘占用（不会启动服务）                                                         |
+| `loom stop`                                             | 核对身份后优雅停止服务（排空在途响应与写入队列）                                                         |
+| `loom restart`                                          | 优雅重启服务，打印原 PID 与新 PID                                                                        |
+| `loom serve`                                            | 前台运行服务，便于调试查看日志（支持 `LOOM_PORT=0`）                                                     |
+| `loom logs`                                             | 实时追踪启动、保存、直连与补录诊断日志（支持 `--source`、`--since`、`--id`、`--dir`、`--json`、`--raw`） |
+| `loom backup <file>`                                    | 停服时执行 `VACUUM INTO` + 完整性校验并原子生成整库备份                                                  |
+| `loom prune --before <日期> \| --keep <n>`              | 停服时预览或清理（加 `--confirm`）旧已结束记录                                                           |
+| `loom storage report \| backups \| migrate \| rollback` | 查看存储占用、备份管理及旧 schema 离线迁移/回退                                                          |
+| `loom install pi` / `loom uninstall pi`                 | 安装或卸载受管 Pi 扩展入口（源码安装方式使用）                                                           |
 
 ---
 

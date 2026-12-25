@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { connect, createServer as createTcpServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { localTransport } from '../src/local-fetch.ts';
 import { shutdownTokenPath, stopService } from '../src/service.ts';
@@ -217,6 +219,58 @@ test('stop refuses a same-directory managed replacement before the first probe',
   }
 });
 
+test('CLI stop refuses a raw TCP listener and stays idempotent on a free port', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-raw-tcp-'));
+  const sockets = new Set<Socket>();
+  const server = createTcpServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.resume();
+  });
+  const closeServer = async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const env = {
+      ...process.env,
+      LOOM_URL: baseUrl,
+      LOOM_DATA_DIR: dir,
+      HOME: dir,
+      USERPROFILE: dir,
+    };
+    await assert.rejects(
+      runCli(process.execPath, [cli, 'stop'], { env, timeout: 5000 }),
+      (error: Error & { code?: number; stdout?: string; stderr?: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(`${error.stdout ?? ''}\n${error.stderr ?? ''}`, /occupied|incompatible/i);
+        return true;
+      },
+    );
+    assert.equal(server.listening, true, 'the foreign listener must be left running');
+    const connected = await new Promise<boolean>((resolve) => {
+      const socket = connect(address.port, '127.0.0.1');
+      socket.once('connect', () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once('error', () => resolve(false));
+    });
+    assert.equal(connected, true, 'the foreign listener must still accept connections');
+    await closeServer();
+    const stopped = await runCli(process.execPath, [cli, 'stop'], { env, timeout: 5000 });
+    assert.match(stopped.stdout, /service: not running/);
+  } finally {
+    if (server.listening) await closeServer();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('CLI stop reports exit and receipt when the accepted shutdown loses its HTTP response', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-stop-lost-reply-'));
   const listener = await startListener(dir, 0, 'fixture-token', true);
@@ -386,6 +440,182 @@ for (const result of ['late', 'missing', 'failed', 'locked cooldown'] as const) 
     }
   });
 }
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const { port } = address;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+async function waitForFile(path: string): Promise<string> {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return readFile(path, 'utf8');
+    await delay(20);
+  }
+  throw new Error(`timed out waiting for ${path}`);
+}
+
+function spawnCli(args: string[], env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (data) => {
+    output += data;
+  });
+  child.stderr.on('data', (data) => {
+    output += data;
+  });
+  return {
+    child,
+    exited: once(child, 'exit').then(([code, signal]) => ({ code, signal, output })),
+  };
+}
+
+test('CLI stop and restart can stop a managed service during startup', async () => {
+  for (const command of ['stop', 'restart'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `loom-${command}-starting-`));
+    const dataDir = join(dir, 'data');
+    const port = await freePort();
+    const gate = join(dir, 'gate');
+    const entered = join(dir, 'entered');
+    const preload = join(dir, 'gate.mjs');
+    const asyncStorage = pathToFileURL(
+      join(import.meta.dirname, '..', 'src', 'async-storage.ts'),
+    ).href;
+    await writeFile(gate, '1');
+    await writeFile(
+      preload,
+      `import { existsSync, writeFileSync } from 'node:fs';
+import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
+const original = AsyncStorage.prototype.waitUntilReady;
+AsyncStorage.prototype.waitUntilReady = async function (...args) {
+  if (existsSync(${JSON.stringify(gate)})) {
+    writeFileSync(${JSON.stringify(entered)}, String(process.pid));
+    while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return original.apply(this, args);
+};
+`,
+    );
+    const env = {
+      ...process.env,
+      LOOM_URL: `http://127.0.0.1:${port}`,
+      LOOM_PORT: String(port),
+      LOOM_DATA_DIR: dataDir,
+      HOME: dir,
+      USERPROFILE: dir,
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+    };
+    let starter: ReturnType<typeof spawnCli> | undefined;
+    let newPid: number | undefined;
+    try {
+      starter = spawnCli(['start'], env);
+      const startingPid = Number((await waitForFile(entered)).trim());
+      assert.ok(startingPid > 0);
+      const status = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+      assert.match(status.stdout, /service: starting/);
+      const action = runCli(process.execPath, [cli, command], { env, timeout: 15000 });
+      void action.catch(() => undefined);
+      await delay(200);
+      await rm(gate, { force: true });
+      const result = await action;
+      assert.match(result.stdout, new RegExp(`service: stopped · pid ${startingPid}`));
+      if (command === 'stop') {
+        const after = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+        assert.match(after.stdout, /service: not running/);
+      } else {
+        assert.match(result.stdout, /restarted/);
+        const after = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+        assert.match(after.stdout, /running/);
+        const pid = /pid (\d+)/.exec(after.stdout)?.[1];
+        newPid = Number(pid);
+        assert.notEqual(newPid, startingPid);
+      }
+      await starter.exited;
+    } finally {
+      await rm(gate, { force: true }).catch(() => undefined);
+      if (starter && starter.child.exitCode === null && starter.child.signalCode === null)
+        starter.child.kill('SIGKILL');
+      await starter?.exited.catch(() => undefined);
+      if (newPid !== undefined)
+        await stopService({
+          baseUrl: `http://127.0.0.1:${port}`,
+          dataDir,
+          expectedPid: newPid,
+        }).catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('CLI stop can stop a foreground serve during startup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-foreground-starting-'));
+  const dataDir = join(dir, 'data');
+  const port = await freePort();
+  const gate = join(dir, 'gate');
+  const entered = join(dir, 'entered');
+  const preload = join(dir, 'gate.mjs');
+  const asyncStorage = pathToFileURL(
+    join(import.meta.dirname, '..', 'src', 'async-storage.ts'),
+  ).href;
+  await writeFile(gate, '1');
+  await writeFile(
+    preload,
+    `import { existsSync, writeFileSync } from 'node:fs';
+import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
+const original = AsyncStorage.prototype.waitUntilReady;
+AsyncStorage.prototype.waitUntilReady = async function (...args) {
+  if (existsSync(${JSON.stringify(gate)})) {
+    writeFileSync(${JSON.stringify(entered)}, String(process.pid));
+    while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return original.apply(this, args);
+};
+`,
+  );
+  const env = {
+    ...process.env,
+    LOOM_URL: `http://127.0.0.1:${port}`,
+    LOOM_PORT: String(port),
+    LOOM_DATA_DIR: dataDir,
+    HOME: dir,
+    USERPROFILE: dir,
+    NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+  };
+  let serve: ReturnType<typeof spawnCli> | undefined;
+  try {
+    serve = spawnCli(['serve'], env);
+    const startingPid = Number((await waitForFile(entered)).trim());
+    assert.ok(startingPid > 0);
+    const status = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+    assert.match(status.stdout, /service: starting/);
+    assert.equal(existsSync(join(dataDir, '.shutdown-token')), true);
+    const action = runCli(process.execPath, [cli, 'stop'], { env, timeout: 15000 });
+    void action.catch(() => undefined);
+    await delay(200);
+    await rm(gate, { force: true });
+    const result = await action;
+    assert.match(result.stdout, new RegExp(`service: stopped · pid ${startingPid}`));
+    const exited = await serve.exited;
+    assert.equal(exited.code, 0);
+    const after = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+    assert.match(after.stdout, /service: not running/);
+    assert.equal(existsSync(join(dataDir, '.shutdown-token')), false);
+  } finally {
+    await rm(gate, { force: true }).catch(() => undefined);
+    if (serve && serve.child.exitCode === null && serve.child.signalCode === null)
+      serve.child.kill('SIGKILL');
+    await serve?.exited.catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('stop preserves the cooldown until the child exits even if a listener stays on the port', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-stop-busy-port-'));

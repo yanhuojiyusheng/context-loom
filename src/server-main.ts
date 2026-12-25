@@ -18,7 +18,6 @@ const port = Number(new URL(options.baseUrl).port || 80);
 const queueOptions = storageQueueOptions();
 let stopping = false;
 let stopRequested = false;
-let tokenWritten: Promise<void> = Promise.resolve();
 let server: Awaited<ReturnType<typeof listen>> | undefined;
 async function stop() {
   if (!server) {
@@ -28,7 +27,6 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   // Remove our token while we still hold the data-directory lock.
-  await tokenWritten.catch(() => {});
   await rm(shutdownTokenPath(options.dataDir), { force: true }).catch((error: unknown) => {
     console.error('Could not remove shutdown token:', error);
   });
@@ -67,12 +65,17 @@ async function reportStartupFailure(error: unknown): Promise<void> {
       ? { stage: 'directory_locked' as const, code: 'LOOM_DIRECTORY_LOCKED' }
       : undefined;
   const signal = bound ?? locked;
-  if (signal && process.channel && process.connected && process.send) {
-    try {
-      process.send(signal);
+  if (process.channel && process.connected && process.send) {
+    if (signal) {
+      try {
+        process.send(signal);
+        return;
+      } catch {
+        // Fall through: a broken channel still gets a local diagnostic.
+      }
+    } else {
+      // A managed child's launcher records the single child_exited event after it exits.
       return;
-    } catch {
-      // Fall through: a broken channel still gets a local diagnostic.
     }
   }
   await writeStartupFailure(
@@ -107,15 +110,4 @@ try {
 }
 if (stopRequested) {
   await stop();
-}
-tokenWritten = writeFile(shutdownTokenPath(options.dataDir), shutdownToken, { mode: 0o600 });
-try {
-  await tokenWritten;
-} catch (error) {
-  console.error(
-    'Could not write shutdown token:',
-    error instanceof Error ? error.message : String(error),
-  );
-  if (!stopping && server) await shutdownServer(server).catch(() => {});
-  process.exit(1);
 }

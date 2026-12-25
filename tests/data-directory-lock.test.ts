@@ -2,7 +2,7 @@ import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -71,6 +71,29 @@ async function startReady(dir: string): Promise<{ child: ChildProcess; port: num
   }
   throw new Error('no free port could be bound');
 }
+
+test('a corrupt lock file is preserved and startup recovers in place', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-lock-corrupt-'));
+  const corrupt = Buffer.from('not a sqlite database');
+  let owner: ChildProcess | undefined;
+  try {
+    await writeFile(join(dir, '.loom-lock.sqlite'), corrupt);
+    const started = await startReady(dir);
+    owner = started.child;
+    const backups = (await readdir(dir)).filter((name) =>
+      name.startsWith('.loom-lock.sqlite.corrupt-'),
+    );
+    assert.equal(backups.length, 1);
+    assert.deepEqual(await readFile(join(dir, backups[0] ?? '')), corrupt);
+  } finally {
+    if (owner && owner.exitCode === null && owner.signalCode === null) {
+      const exited = once(owner, 'exit');
+      owner.kill('SIGKILL');
+      await exited;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('different ports cannot share a data directory and a crash releases its lock', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-lock-'));

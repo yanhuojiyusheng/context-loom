@@ -170,7 +170,17 @@ export async function localHttpFetch(
     const stopBody = () => {
       const reader = bodyReader;
       bodyReader = undefined;
-      if (reader) void reader.cancel().catch(() => undefined);
+      if (reader)
+        void reader
+          .cancel()
+          .catch(() => undefined)
+          .finally(() => {
+            try {
+              reader.releaseLock();
+            } catch {
+              /* lock already released */
+            }
+          });
     };
     const req = httpRequest(url, {
       method,
@@ -194,7 +204,9 @@ export async function localHttpFetch(
     };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
+    req.on('close', stopBody);
     req.on('error', (error) => {
+      stopBody();
       rejectOnce(
         signal?.aborted ? abortReason(signal) : new TypeError('fetch failed', { cause: error }),
       );

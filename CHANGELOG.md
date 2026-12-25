@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed service lifecycle and CLI: startup and shutdown failures preserve errors and drain writes, locks recover safely, occupied ports and invalid listeners are rejected, timed-out TCP probes no longer make stop/restart report a free port as occupied, stop/restart authenticate during slow startup for foreground and managed launches with the shutdown token published and cleaned under the data-directory lock, and status, serve, and startup cleanup behave consistently.
+
 ## [0.1.4] - 2026-12-24
 
 ### Added

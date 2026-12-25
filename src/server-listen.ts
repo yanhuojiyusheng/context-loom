@@ -1,10 +1,11 @@
 import { timingSafeEqual } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
 import { createLoomServer, isLocalhostHost } from './server.ts';
-import type { ServiceOptions } from './service.ts';
+import { type ServiceOptions, shutdownTokenPath } from './service.ts';
 import type { WriteQueueOptions } from './write-queue.ts';
 
 function tokensEqual(received: string | string[] | undefined, expected: string): boolean {
@@ -119,6 +120,10 @@ export async function listen({
   let releaseLock: (() => void) | undefined;
   try {
     releaseLock = lockDataDirectory(dataDir);
+    // Publish the token while holding the data-directory lock so `loom stop` can authenticate
+    // during slow startup, including foreground and non-Linux launches. A losing contender must
+    // never touch the winner's token.
+    if (shutdownToken) await writeFile(shutdownTokenPath(dataDir), shutdownToken, { mode: 0o600 });
     loom = createLoomServer({ dataDir, ...(queueOptions && { queueOptions }) });
     await loom.ready();
     loom.startSync();
@@ -130,12 +135,28 @@ export async function listen({
     settleStartup();
     try {
       await loom?.shutdown();
+    } catch (cleanupError) {
+      console.error(
+        'Loom cleanup failed after startup error:',
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      );
     } finally {
       try {
-        releaseLock?.();
+        if (releaseLock && shutdownToken) {
+          await rm(shutdownTokenPath(dataDir), { force: true }).catch((cleanupError: unknown) => {
+            console.error(
+              'Loom shutdown token cleanup failed after startup error:',
+              cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+            );
+          });
+        }
       } finally {
-        server.closeAllConnections();
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        try {
+          releaseLock?.();
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
       }
     }
     throw error;
@@ -158,7 +179,11 @@ export async function listen({
       try {
         await loom.shutdown(timeoutMs);
       } finally {
-        releaseLock?.();
+        try {
+          if (shutdownToken) await rm(shutdownTokenPath(dataDir), { force: true });
+        } finally {
+          releaseLock?.();
+        }
       }
     },
   });

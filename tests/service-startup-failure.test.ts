@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { shortLine } from '../src/diagnostic-view.ts';
-import { ensureService, findService } from '../src/service.ts';
+import { ensureService, findService, stopService } from '../src/service.ts';
 
 test('a failed Loom startup reports its cause instead of an incompatible listener', async () => {
   const cause = 'Database schema version 10 requires an explicit offline migration to version 12';
@@ -120,6 +120,122 @@ createServer().listen(Number(process.env.LOOM_PORT), '127.0.0.1', () => {
   } finally {
     connect.mock.restore();
     syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopService treats a timed-out TCP probe on a free port as not running', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-stop-timeout-'));
+  const reservation = createServer();
+  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
+  const address = reservation.address();
+  assert(address && typeof address !== 'string');
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  const connect = t.mock.method(net, 'createConnection', () => {
+    const socket = new net.Socket();
+    queueMicrotask(() => socket.emit('timeout'));
+    return socket;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(
+      await stopService({ baseUrl: `http://127.0.0.1:${address.port}`, dataDir: dir }),
+      null,
+    );
+  } finally {
+    connect.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a non-HTTP TCP listener is reported as occupied, not ready_timeout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-raw-listener-'));
+  const sockets = new Set<net.Socket>();
+  const raw = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => raw.listen(0, '127.0.0.1', resolve));
+  const address = raw.address();
+  assert(address && typeof address !== 'string');
+  try {
+    await assert.rejects(
+      ensureService({
+        baseUrl: `http://127.0.0.1:${address.port}`,
+        cliPath: join(dir, 'unused.mjs'),
+        dataDir: dir,
+        initialTimeoutMs: 1200,
+      }),
+      (error: Error & { code?: string }) => {
+        assert.equal(error.code, 'LOOM_PORT_OCCUPIED');
+        assert.match(error.message, /non-HTTP|incompatible/i);
+        return true;
+      },
+    );
+    const lines = (await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim().split('\n');
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    const log = JSON.parse(lines[0] ?? '{}');
+    assert.equal(log.event, 'startup_failed');
+    assert.equal(log.stage, 'probe');
+    assert.equal(log.reason, 'port_occupied');
+    assert.equal(log.listenProbe, 'connected');
+    assert.equal(log.error.code, 'LOOM_PORT_OCCUPIED');
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a starting service whose observed process exits is reported as child_exited', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-starting-exited-'));
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const pid = child.pid;
+  assert.ok(pid);
+  const server = createServer((_req, res) => {
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        service: 'context-loom',
+        protocolVersion: 1,
+        starting: true,
+        failed: false,
+        pid,
+        dataDir: dir,
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 250);
+  try {
+    await assert.rejects(
+      ensureService({
+        baseUrl: `http://127.0.0.1:${address.port}`,
+        cliPath: join(dir, 'unused.mjs'),
+        dataDir: dir,
+        initialTimeoutMs: 5000,
+      }),
+      (error: Error) => {
+        assert.match(error.message, /exited before becoming ready/);
+        assert.doesNotMatch(error.message, /still initializing storage/);
+        return true;
+      },
+    );
+    const log = JSON.parse((await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim());
+    assert.equal(log.event, 'startup_failed');
+    assert.equal(log.stage, 'child_exited');
+    assert.equal(log.reason, 'child_exited');
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -300,6 +416,29 @@ test('readiness deadline uses monotonic clock and ignores forward Date.now() jum
     mockNow.mock.restore();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureService rejects a port-0 base URL before probing or spawning', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-ensure-port-zero-'));
+  try {
+    await assert.rejects(
+      ensureService({
+        baseUrl: 'http://127.0.0.1:0',
+        cliPath: join(dir, 'unused.mjs'),
+        dataDir: dir,
+      }),
+      (error: { code?: string; message?: string }) => {
+        assert.equal(error.code, 'LOOM_INVALID_PORT');
+        assert.match(error.message ?? '', /port 0/i);
+        return true;
+      },
+    );
+    const log = JSON.parse((await readFile(join(dir, 'startup.jsonl'), 'utf8')).trim());
+    assert.equal(log.reason, 'invalid_port');
+    assert.equal(log.stage, 'configuration');
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -3,10 +3,10 @@ import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
 import { localFetch } from './local-fetch.ts';
+import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
 import {
   coordinateServiceStart,
   managedServiceProcess,
@@ -17,7 +17,8 @@ import {
 } from './service-startup.ts';
 import { defaultWriteQueueLimits } from './write-queue.ts';
 
-export const projectRoot = fileURLToPath(new URL('../', import.meta.url));
+export { projectRoot };
+
 function localAddress(value: string): URL {
   const url = new URL(value);
   if (
@@ -37,12 +38,20 @@ function localAddress(value: string): URL {
   return url;
 }
 export function configuredDataDir(): string {
-  return resolve(process.env.LOOM_DATA_DIR ?? join(homedir(), '.context-loom'));
+  const configured = process.env.LOOM_DATA_DIR;
+  return resolve(
+    configured === undefined || configured.trim() === ''
+      ? join(homedir(), '.context-loom')
+      : configured,
+  );
 }
 
 export function serviceOptions() {
-  const explicit = process.env.LOOM_URL;
-  const port = Number(process.env.LOOM_PORT ?? 18900);
+  const explicit = process.env.LOOM_URL || undefined;
+  const configuredPort = process.env.LOOM_PORT;
+  const port = Number(
+    configuredPort === undefined || configuredPort.trim() === '' ? 18900 : configuredPort,
+  );
   // 0 asks the OS for a free port. Only a foreground `serve` may use it: it reports the real
   // address once bound, and a fixed port would race any other process between probe and bind.
   if (!explicit && (!Number.isInteger(port) || port < 0 || port > 65535))
@@ -50,7 +59,7 @@ export function serviceOptions() {
   return {
     baseUrl: localAddress(explicit ?? `http://127.0.0.1:${port}`).origin,
     dataDir: configuredDataDir(),
-    cliPath: join(projectRoot, 'src', 'cli.ts'),
+    cliPath: runtimeModulePath('src/cli'),
   };
 }
 export function storageQueueOptions(env: NodeJS.ProcessEnv = process.env) {
@@ -83,7 +92,7 @@ export interface ServiceOptions {
   dataDir: string;
   cliPath?: string;
 }
-type ProbeResult =
+export type ProbeResult =
   | { kind: 'ready'; info: ServiceInfo }
   | { kind: 'starting'; pid?: number; dataDir?: string }
   | { kind: 'none' };
@@ -326,14 +335,20 @@ async function reportIfLaunchFailure(error: unknown, baseUrl: string): Promise<v
   );
 }
 
-/** `findService()` fails when the port belongs to another program: that never launched ours. */
-export async function findServiceReportingFailure(baseUrl: string): Promise<ServiceInfo | null> {
+/** `probeState()` fails when the port belongs to another program: that never launched ours. */
+export async function probeServiceReportingFailure(baseUrl: string): Promise<ProbeResult> {
   try {
-    return await findService(baseUrl);
+    return await probeState(probeOptions(baseUrl));
   } catch (error) {
     await reportIfLaunchFailure(error, baseUrl);
     throw error;
   }
+}
+
+/** `findService()` fails when the port belongs to another program: that never launched ours. */
+export async function findServiceReportingFailure(baseUrl: string): Promise<ServiceInfo | null> {
+  const result = await probeServiceReportingFailure(baseUrl);
+  return result.kind === 'ready' ? result.info : null;
 }
 
 /**
@@ -374,6 +389,11 @@ async function ensureServiceReady(
 ): Promise<ServiceInfo> {
   const address = localAddress(options.baseUrl);
   trace.port = Number(address.port || 80);
+  if (trace.port === 0) {
+    throw Object.assign(new Error('Port 0 requires the foreground `loom serve` command'), {
+      code: 'LOOM_INVALID_PORT',
+    });
+  }
   trace.stage = 'probe';
   const checkDirectory = (info: ServiceInfo) => {
     if (options.dataDir && resolve(info.dataDir) !== dataDir) {
@@ -390,6 +410,7 @@ async function ensureServiceReady(
   }
   const logPath = join(dataDir, 'service.log');
   let startup: { pid: number; logStart: number } | undefined;
+  let launchedHere = false;
   let launchOutput: { dev: number; ino: number } | undefined;
   let spawnError: Error | undefined;
   let waitingForDirectory = false;
@@ -453,7 +474,12 @@ async function ensureServiceReady(
       const result = await probeOrChildEvidence();
       if (result.kind === 'ready') {
         const confirmed = checkDirectory(result.info);
-        await reportStartupReady(dataDir, trace.port, startup?.pid, confirmed);
+        await reportStartupReady(
+          dataDir,
+          trace.port,
+          launchedHere ? startup?.pid : undefined,
+          confirmed,
+        );
         return confirmed;
       }
       if (result.kind === 'starting') {
@@ -525,6 +551,7 @@ async function ensureServiceReady(
             child.unref();
             spawned = child;
             if (!child.pid) throw new Error('Unable to launch Loom process');
+            launchedHere = true;
             return { pid: child.pid, logStart };
           } finally {
             await log.close();
@@ -542,7 +569,7 @@ async function ensureServiceReady(
           await Promise.race([
             signalReceived,
             new Promise((resolve) => {
-              ipcTimer = setTimeout(resolve, 300).unref();
+              ipcTimer = setTimeout(resolve, 300);
             }),
           ]);
         } finally {
@@ -555,18 +582,29 @@ async function ensureServiceReady(
   } finally {
     releaseChild();
   }
+  const startingExited = sawStarting && startingPid !== undefined && !processAlive(startingPid);
+  const incompatibleListener =
+    !startup &&
+    !sawStarting &&
+    !waitingForDirectory &&
+    !childSignal &&
+    trace.listenProbe === 'connected';
   trace.stage = childSignal
     ? childSignal.stage
     : waitingForDirectory
       ? 'directory_locked'
-      : startup && !processAlive(startup.pid)
+      : (startup && !processAlive(startup.pid)) || startingExited
         ? 'child_exited'
-        : 'ready_timeout';
+        : incompatibleListener
+          ? 'probe'
+          : 'ready_timeout';
   let diagnostic = waitingForDirectory
     ? `Data directory is still in use: ${dataDir}; another service or offline Loom command may still be using it`
-    : sawStarting
-      ? `Service is still initializing storage after ${Math.round((performance.now() - startedAt) / 1000)}s${startingPid ? ` (pid ${startingPid})` : ''}`
-      : '';
+    : startingExited
+      ? `Service process ${startingPid} exited before becoming ready`
+      : sawStarting
+        ? `Service is still initializing storage after ${Math.round((performance.now() - startedAt) / 1000)}s${startingPid ? ` (pid ${startingPid})` : ''}`
+        : '';
   if (!diagnostic && probeFailure && !childSignal)
     diagnostic = probeFailure instanceof Error ? probeFailure.message : String(probeFailure);
   if (startup) {
@@ -585,6 +623,11 @@ async function ensureServiceReady(
       }
   }
   releaseChild();
+  if (incompatibleListener)
+    throw Object.assign(
+      new Error(`Port occupied by a non-HTTP or incompatible service: ${address.origin}`),
+      { code: 'LOOM_PORT_OCCUPIED' },
+    );
   const logHint = startup
     ? `inspect ${logPath}`
     : 'inspect startup diagnostics with loom logs --source startup';
@@ -662,7 +705,17 @@ export async function stopService(
             dataDir: probed.dataDir,
           }
         : null;
-  if (!existing) return null;
+  if (!existing) {
+    if (probed.kind === 'none') {
+      const listener = await probeListener(new URL(baseUrl));
+      if (listener === 'connected')
+        throw Object.assign(
+          new Error(`Port occupied by a non-HTTP or incompatible service: ${baseUrl}`),
+          { code: 'LOOM_PORT_OCCUPIED' },
+        );
+    }
+    return null;
+  }
   const { pid } = existing;
   if (resolve(existing.dataDir) !== dataDir)
     throw new Error('Refusing to stop Loom with a different data directory');
@@ -686,10 +739,18 @@ export async function stopService(
   await rm(resultPath, { force: true });
   const outcome = token ? await requestShutdown(baseUrl, pid, token) : 'rejected';
   if (outcome !== 'accepted') {
-    const listener = await probe(baseUrl).catch((error: unknown) => {
+    const listenerState = await probeState(baseUrl).catch((error: unknown) => {
       if (outcome !== 'unknown') throw error;
       return null;
     });
+    const listener =
+      listenerState?.kind === 'ready'
+        ? listenerState.info
+        : listenerState?.kind === 'starting' &&
+            listenerState.pid !== undefined &&
+            listenerState.dataDir !== undefined
+          ? { pid: listenerState.pid, dataDir: listenerState.dataDir }
+          : null;
     const matches = listener?.pid === pid && resolve(listener.dataDir) === dataDir;
     if (matches && managed()) {
       try {

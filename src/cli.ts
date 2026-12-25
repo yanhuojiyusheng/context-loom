@@ -8,11 +8,13 @@ import { followDiagnostics, parseDiagnosticViewArgs } from './diagnostic-view.ts
 import { followLogs } from './follow-logs.ts';
 import { installPi, uninstallPi } from './install.ts';
 import { localFetch } from './local-fetch.ts';
+import { runtimeModulePath } from './runtime-paths.ts';
 import {
   configuredDataDir,
   ensureService,
   findService,
   findServiceReportingFailure,
+  probeServiceReportingFailure,
   projectRoot,
   reportServiceProbeFailure,
   reportStartupConfigurationError,
@@ -319,22 +321,20 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
-  // Only the foreground `serve` may ask the OS for a port: `start` must know the address before it
-  // spawns the child, and cannot probe port 0. Checked here so it is reported as a configuration
-  // failure instead of a raw stack.
-  if (command !== 'serve' && !process.env.LOOM_URL && process.env.LOOM_PORT === '0') {
-    const error = Object.assign(
-      new Error('LOOM_PORT=0 requires the foreground `loom serve` command'),
-      { code: 'LOOM_INVALID_PORT' },
-    );
-    await reportStartupConfigurationError(error);
-    throw error;
-  }
-
   // A bad credential-free setting (LOOM_PORT/LOOM_URL) is a startup failure even here, where
   // nothing starts a service: without this the raw stack is the only trace, so `loom logs` --
   // the command that exists to explain startup problems -- would show nothing.
   const options = await serviceOptionsReportingFailure();
+  // Only the foreground `serve` may ask the OS for a port: `start` must know the address before it
+  // spawns the child, and cannot probe port 0. Checked after parsing so a port-0 LOOM_URL is
+  // rejected too, and reported as a configuration failure instead of a raw stack.
+  if (command !== 'serve' && Number(new URL(options.baseUrl).port || 80) === 0) {
+    const error = Object.assign(new Error('Port 0 requires the foreground `loom serve` command'), {
+      code: 'LOOM_INVALID_PORT',
+    });
+    await reportStartupConfigurationError(error);
+    throw error;
+  }
   if (command === 'storage') {
     await storageCommand(options, args.slice(1));
     return;
@@ -351,7 +351,8 @@ async function main(args: string[]): Promise<void> {
     if (target !== 'pi') {
       throw new Error(`Only "loom install pi" is supported (got: ${target ?? '<missing target>'})`);
     }
-    const extensionFile = join(projectRoot, 'extensions', 'pi.ts');
+    if (args.length !== 2) throw new Error('Usage: loom install pi');
+    const extensionFile = runtimeModulePath('extensions/pi');
     const installed = await installPi(extensionFile);
     console.log(`pi extension: ${installed}`);
   } else if (
@@ -368,20 +369,32 @@ async function main(args: string[]): Promise<void> {
   }
 
   if (command === 'serve') {
+    noArgs('serve', args);
     await import('./server-main.ts');
     return;
   }
 
   if (command === 'status') {
     noArgs('status', args);
-    const info = await findServiceReportingFailure(options.baseUrl);
-    if (!info) {
+    const probed = await probeServiceReportingFailure(options.baseUrl);
+    if (probed.kind === 'ready') {
+      report(probed.info, options, 'running');
+    } else if (probed.kind === 'starting') {
+      const pid = probed.pid === undefined ? '' : `pid ${probed.pid} · `;
+      console.log(`service: starting · ${pid}port ${portOf(options)}`);
+      console.log(`panel: ${options.baseUrl}`);
+      console.log(`records: ${probed.dataDir ?? options.dataDir}`);
+    } else {
       console.log(`service: not running · port ${portOf(options)}`);
       console.log(`records: ${options.dataDir}`);
-    } else {
-      report(info, options, 'running');
     }
-    await reportDataSize(info?.dataDir ?? options.dataDir);
+    await reportDataSize(
+      probed.kind === 'ready'
+        ? probed.info.dataDir
+        : probed.kind === 'starting' && probed.dataDir !== undefined
+          ? probed.dataDir
+          : options.dataDir,
+    );
     return;
   }
 
@@ -411,7 +424,10 @@ async function main(args: string[]): Promise<void> {
 
   if (command === 'start') noArgs('start', args);
   const running = await findServiceReportingFailure(options.baseUrl);
-  const service = running ?? (await ensureService(options));
+  const service =
+    running && resolve(running.dataDir) === resolve(options.dataDir)
+      ? running
+      : await ensureService(options);
   if (command === 'install') {
     if (
       !Array.isArray(service.capabilities) ||

@@ -187,18 +187,18 @@ Switch to **Edit Mode** inside any session to curate the context sent on upcomin
 
 Available when `loom` is installed globally (offline database commands require `loom stop` first):
 
-| Command                                                 | Description                                                                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `loom` / `loom start`                                   | Start the background service (or reuse an existing one) and print the panel URL                   |
-| `loom status`                                           | Show running service status, data directory, and disk usage (never starts the service)            |
-| `loom stop`                                             | Verify service identity and gracefully drain in-flight responses and writes before stopping       |
-| `loom restart`                                          | Gracefully stop and restart the service                                                           |
-| `loom serve`                                            | Run the service in the foreground (supports `LOOM_PORT=0`)                                        |
-| `loom logs`                                             | Stream startup, write, failover, and replay diagnostics (`--source`, `--since`, `--id`, `--json`) |
-| `loom backup <file>`                                    | Offline `VACUUM INTO` snapshot with integrity verification and atomic publish                     |
-| `loom prune --before <date> \| --keep <n>`              | Offline preview or deletion (`--confirm`) of older finished records                               |
-| `loom storage report \| backups \| migrate \| rollback` | Inspect storage footprint, manage backups, and run offline schema migrations/rollbacks            |
-| `loom install pi` / `loom uninstall pi`                 | Install or remove the managed Pi extension entry (source installs)                                |
+| Command                                                 | Description                                                                                                         |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `loom` / `loom start`                                   | Start the background service (or reuse an existing one) and print the panel URL                                     |
+| `loom status`                                           | Show running service status, data directory, and disk usage (never starts the service)                              |
+| `loom stop`                                             | Verify service identity and gracefully drain in-flight responses and writes before stopping                         |
+| `loom restart`                                          | Gracefully stop and restart the service                                                                             |
+| `loom serve`                                            | Run the service in the foreground (supports `LOOM_PORT=0`)                                                          |
+| `loom logs`                                             | Stream startup, write, failover, and replay diagnostics (`--source`, `--since`, `--id`, `--dir`, `--json`, `--raw`) |
+| `loom backup <file>`                                    | Offline `VACUUM INTO` snapshot with integrity verification and atomic publish                                       |
+| `loom prune --before <date> \| --keep <n>`              | Offline preview or deletion (`--confirm`) of older finished records                                                 |
+| `loom storage report \| backups \| migrate \| rollback` | Inspect storage footprint, manage backups, and run offline schema migrations/rollbacks                              |
+| `loom install pi` / `loom uninstall pi`                 | Install or remove the managed Pi extension entry (source installs)                                                  |
 
 ---
 

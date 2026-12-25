@@ -1,16 +1,19 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { lockDataDirectory } from '../src/data-directory-lock.ts';
 import { PiSync } from '../src/pi-sync.ts';
 import { listen, shutdownServer } from '../src/server-listen.ts';
-import { findService } from '../src/service.ts';
+import { findService, shutdownTokenPath } from '../src/service.ts';
+import { Storage } from '../src/storage.ts';
 
 test('requests during storage startup receive a response and later requests are served normally', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-listen-startup-'));
@@ -339,9 +342,16 @@ test('a starting service answers with its identity instead of looking foreign', 
     await originalReady.call(this);
   };
   let started: Awaited<ReturnType<typeof listen>> | undefined;
-  const starting = listen({ baseUrl, port: address.port, dataDir: dir });
+  const starting = listen({
+    baseUrl,
+    port: address.port,
+    dataDir: dir,
+    shutdownToken: 'startup-token',
+  });
   try {
     await waiting;
+    // The token is published under the data-directory lock before storage is ready.
+    assert.equal(await readFile(shutdownTokenPath(dir), 'utf8'), 'startup-token');
     // A concurrent `loom start` probes here while the winner is still opening storage.
     // It must see "not ready" rather than an incompatible-listener error.
     assert.equal(await findService(baseUrl), null);
@@ -362,7 +372,98 @@ test('a starting service answers with its identity instead of looking foreign', 
     release();
     started ??= await starting.catch(() => undefined);
     if (started) await shutdownServer(started);
+    assert.equal(existsSync(shutdownTokenPath(dir)), false);
     AsyncStorage.prototype.waitUntilReady = originalReady;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('listen purges expired recycle-bin sessions on startup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-listen-trash-cleanup-'));
+  let server: Awaited<ReturnType<typeof listen>> | undefined;
+  let seed: Storage | undefined = new Storage(join(dir, 'loom.sqlite'));
+  try {
+    seed.create({
+      id: 'req-expired-trash',
+      sessionId: 'expired-trash-session',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      request: {
+        protocol: 'openai',
+        endpoint: '/v1/chat/completions',
+        method: 'POST',
+        url: 'https://example.test/v1/chat/completions',
+        headers: {},
+        body: { model: 'gpt-5', messages: [{ role: 'user', content: 'expired trash' }] },
+      },
+      summary: { model: 'gpt-5', firstUser: 'expired trash' },
+    });
+    seed.complete('req-expired-trash', { status: 'complete', response: { ok: true } });
+    const deleted = seed.deleteHomeSessions([{ sessionId: 'expired-trash-session' }]);
+    assert.deepEqual(deleted.deleted, ['expired-trash-session']);
+    seed.close();
+    seed = undefined;
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    try {
+      const updated = db
+        .prepare('UPDATE session_trash SET expires_at = ? WHERE session_id = ?')
+        .run('2020-01-01T00:00:00.000Z', 'expired-trash-session');
+      assert.equal(Number(updated.changes), 1);
+    } finally {
+      db.close();
+    }
+    server = await listen({ baseUrl: 'http://127.0.0.1:0', port: 0, dataDir: dir });
+    let trashTotal = -1;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const response: Response = await fetch(
+        `${server.origin}/api/home/sessions?page=0&limit=20&format=summary&view=trash`,
+        { signal: AbortSignal.timeout(5_000) },
+      );
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as { total: number };
+      trashTotal = body.total;
+      if (trashTotal === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(trashTotal, 0, 'expired trash must be purged by startup cleanup');
+  } finally {
+    seed?.close();
+    if (server) await shutdownServer(server);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a startup failure keeps the original error when cleanup also rejects', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-listen-cleanup-failure-'));
+  const logged: string[] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => {
+    logged.push(args.map((arg) => (arg instanceof Error ? arg.message : String(arg))).join(' '));
+  });
+  const originalReady = AsyncStorage.prototype.waitUntilReady;
+  const originalStop = PiSync.prototype.stop;
+  t.mock.method(AsyncStorage.prototype, 'waitUntilReady', async function (this: AsyncStorage) {
+    await originalReady.call(this);
+    throw new Error('ORIGINAL startup failure');
+  });
+  t.mock.method(PiSync.prototype, 'stop', async function (this: PiSync) {
+    await originalStop.call(this);
+    throw new Error('CLEANUP failure');
+  });
+  try {
+    await assert.rejects(
+      listen({ baseUrl: 'http://127.0.0.1:0', port: 0, dataDir: dir }),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.equal(error.message, 'ORIGINAL startup failure');
+        return true;
+      },
+    );
+    assert.ok(
+      logged.some((line) => line.includes('CLEANUP failure')),
+      `cleanup failure was not logged: ${logged.join('\n')}`,
+    );
+    const release = lockDataDirectory(dir);
+    release();
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

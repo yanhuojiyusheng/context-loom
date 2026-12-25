@@ -2,7 +2,7 @@ import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -105,7 +105,7 @@ test('concurrent starts converge on one service process', async () => {
   const port = await freePort();
   let pid: number | undefined;
   try {
-    const results = await Promise.all([run(port, dir), run(port, dir), run(port, dir)]);
+    const results = await Promise.all(Array.from({ length: 5 }, () => run(port, dir)));
     for (const result of results) {
       assert.equal(result.code, 0, result.output);
       assert.match(result.output, /pid \d+/);
@@ -118,6 +118,16 @@ test('concurrent starts converge on one service process', async () => {
     const status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
     assert.equal(status.pid, pid);
     assert.equal(status.dataDir, dir);
+    const events = (await readFile(join(dir, 'startup.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(
+      events.filter((event) => event.event === 'startup_ready').length,
+      1,
+      JSON.stringify(events),
+    );
   } finally {
     // The pid every contender reported must match the listener, or stopService refuses it.
     const baseUrl = `http://127.0.0.1:${port}`;
