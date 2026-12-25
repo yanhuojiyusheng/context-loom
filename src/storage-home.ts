@@ -1539,6 +1539,7 @@ export function homeSessionPage(
     field: 'responseModel' | 'model',
   ) => `(SELECT json_extract(r.summary, '$.${field}') FROM records r
       WHERE r.session_id = records.session_id
+        AND r.id NOT IN (SELECT id FROM hidden_records)
         AND json_type(r.summary, '$.${field}') = 'text'
         AND trim(json_extract(r.summary, '$.${field}')) <> ''
       ORDER BY r.created_at DESC, r.id DESC LIMIT 1)`;
@@ -1546,7 +1547,10 @@ export function homeSessionPage(
     sort === 'model'
       ? `, COALESCE(${latestModel('responseModel')}, ${latestModel('model')}) AS model`
       : '';
-  const cte = `WITH source_counts AS (
+  const hiddenTrashIds = JSON.stringify(loomTrashRecordIds(ctx.db));
+  const cte = `WITH hidden_records AS (
+      SELECT value AS id FROM json_each(?)
+    ), source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
       SELECT s.id, s.session_id, s.path, c.n, s.active_generation AS generation,
@@ -1559,7 +1563,7 @@ export function homeSessionPage(
     ), captured AS (
       SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
       FROM records WHERE session_id IS NOT NULL
-        AND id NOT IN (SELECT value FROM json_each(?))
+        AND id NOT IN (SELECT id FROM hidden_records)
       GROUP BY session_id
     ), normal_ids AS (
       SELECT session_id FROM captured UNION SELECT session_id FROM source_rows WHERE n=1
@@ -1603,7 +1607,6 @@ export function homeSessionPage(
       ORDER BY e.offset DESC LIMIT 1)`;
   const costRevisionExpr = `rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
           CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END`;
-  const hiddenTrashIds = JSON.stringify(loomTrashRecordIds(ctx.db));
   const sortKeys: Record<HomeSessionSort, string> = {
     updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
     requests: `MAX(COALESCE(c.requests, 0), COALESCE(${sourceReplies}, 0))`,
@@ -1647,6 +1650,22 @@ export function homeSessionPage(
   if (sort === 'cost') {
     const rows = pageQuery('').all(hiddenTrashIds) as unknown as PageRow[];
     const fallback = new Map<string, number | null>();
+    const hiddenSessions = new Set(
+      (
+        ctx.db
+          .prepare(
+            `SELECT DISTINCT session_id FROM records
+              WHERE session_id IS NOT NULL AND id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(hiddenTrashIds) as Array<{ session_id?: unknown }>
+      ).map((row) => String(row.session_id)),
+    );
+    const visibleActual = (sessionId: string) =>
+      ctx.list([sessionId], false, undefined, true).map((record) => ({
+        ...record.summary,
+        branchId: record.branchId,
+        createdAt: record.createdAt,
+      }));
     for (const row of rows) {
       if (row.sortKey !== null || (row.costScope !== null && Number(row.cloneParticipant) !== 1))
         continue;
@@ -1657,10 +1676,28 @@ export function homeSessionPage(
       const key = useSourceScope ? `source:${String(sourceId)}` : `session:${sessionId}`;
       let amount = fallback.get(key);
       if (amount === undefined) {
-        // clone 参与来源只写 clones:group 缓存，或原有单行缓存失效时，按行只读回退计算。
-        // 首页排序可能跑在只读 read worker 上，快照按 deferCostWrites 走只读计算。
-        const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
-        amount = snapshot.covered > 0 ? snapshot.amount : null;
+        if (hiddenSessions.has(sessionId) && !conflict) {
+          const source = sourceId
+            ? ctx.listPiSources(sourceId).find((item) => item.id === sourceId)
+            : undefined;
+          const sessionCosts = source?.sessionCosts as
+            | { amount?: unknown; covered?: unknown }
+            | undefined;
+          if (sessionCosts) {
+            amount =
+              typeof sessionCosts.amount === 'number' && Number(sessionCosts.covered) > 0
+                ? sessionCosts.amount
+                : null;
+          } else {
+            const snapshot = sumSessionCosts([], visibleActual(sessionId) as CostRecord[]);
+            amount = snapshot.covered > 0 ? snapshot.amount : null;
+          }
+        } else {
+          // clone 参与来源只写 clones:group 缓存，或原有单行缓存失效时，按行只读回退计算。
+          // 首页排序可能跑在只读 read worker 上，快照按 deferCostWrites 走只读计算。
+          const snapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, conflict);
+          amount = snapshot.covered > 0 ? snapshot.amount : null;
+        }
         fallback.set(key, amount);
       }
       row.sortKey = amount;

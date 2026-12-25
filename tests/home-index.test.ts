@@ -861,6 +861,162 @@ test('non-summary home pages order and count post-snapshot captures instead of w
   });
 });
 
+test('non-summary home model sorting ignores captured-trash records', () => {
+  fixture((store) => {
+    const record = (
+      id: string,
+      sessionId: string,
+      createdAt: string,
+      model: string,
+      responseModel?: string,
+    ) => {
+      store.create({
+        id,
+        sessionId,
+        createdAt,
+        request: { messages: [{ role: 'user', content: `Title ${sessionId}` }] },
+        summary: { firstUser: `Title ${sessionId}`, model },
+      });
+      store.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: {
+          model: responseModel ?? model,
+          messages: [{ role: 'assistant', content: 'response' }],
+        },
+        summary: {
+          ...(responseModel ? { responseModel } : {}),
+          complete: true,
+        },
+      });
+    };
+    record('s-old', 's', '2026-11-15T00:00:00.000Z', 'alpha-old', 'alpha-old');
+    for (const id of ['one', 'two'])
+      store.putPiSource({
+        id,
+        sessionId: 's',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 's', key: 'session:s' }]);
+    store.deleteHomeSessions([{ sessionId: 's', sourceId: 'one', key: 'source:one' }]);
+    drain(store);
+    record('s-new', 's', '2026-11-17T00:00:00.000Z', 'zeta-new');
+    record('other-1', 'other', '2026-11-16T00:00:00.000Z', 'middle', 'middle');
+    drain(store);
+    const keyOf = (row: { sessionId: string; sourceId: string | null; conflict: number }) =>
+      row.conflict === 1 ? `source:${String(row.sourceId)}` : `session:${row.sessionId}`;
+    for (const direction of ['desc', 'asc'] as const) {
+      const summary = store.homeSummaryPage(0, 20, 'model', direction).rows.map((row) => row.key);
+      const plain = store.homeSessionPage(0, 20, 'model', direction).rows.map(keyOf);
+      assert.deepEqual(plain, summary, `plain model ${direction}`);
+    }
+  });
+});
+
+test('non-summary home cost fallback ignores captured-trash records', () => {
+  const timestamp = '2026-11-01T00:00:00Z';
+  const model = 'workbuddy/deepseek-v4.1-flash';
+  const usage = (tokens: number) => ({
+    prompt_tokens: tokens,
+    completion_tokens: 0,
+    prompt_tokens_details: { cached_tokens: 0 },
+  });
+  const raw = {
+    type: 'message',
+    message: {
+      role: 'assistant',
+      model,
+      usage: {
+        input: 1_000_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 1_000_000,
+      },
+    },
+  };
+  const capture = (
+    store: Storage,
+    id: string,
+    sessionId: string,
+    createdAt: string,
+    tokens: number,
+  ) => {
+    const recordUsage = usage(tokens);
+    store.create({
+      id,
+      sessionId,
+      createdAt,
+      request: { messages: [{ role: 'user', content: id }] },
+      summary: { firstUser: id, model },
+    });
+    store.complete(id, {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model, usage: recordUsage, messages: [{ role: 'assistant', content: 'reply' }] },
+      summary: { responseModel: model, usage: recordUsage, complete: true },
+    });
+  };
+  const source = (store: Storage, id: string, sessionId: string) => {
+    store.putPiSource({
+      id,
+      sessionId,
+      path: `/${id}`,
+      root: '/',
+      identity: id,
+      status: 'available',
+    });
+    store.commitPiBatch({
+      sourceId: id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [{ id: `e-${id}`, parentId: null, type: 'message', timestamp, offset: 0, raw }],
+    });
+  };
+  const keyOf = (row: { sessionId: string; sourceId: string | null; conflict: number }) =>
+    row.conflict === 1 ? `source:${String(row.sourceId)}` : `session:${row.sessionId}`;
+  // Multi-source session row (sourceId=null) and single-source session row (sourceId!=null)
+  // both fall back to snapshot cost when the cached totals row is absent.
+  fixture((store) => {
+    capture(store, 'm-old', 'm', timestamp, 1_000_000);
+    source(store, 'm-one', 'm');
+    source(store, 'm-two', 'm');
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 'm', key: 'session:m' }]);
+    drain(store);
+    capture(store, 'm-new', 'm', '2026-11-02T00:00:00Z', 1_000_000);
+    capture(store, 'z-multi', 'z-multi', '2026-11-02T00:00:00Z', 1_500_000);
+    drain(store);
+    for (const direction of ['desc', 'asc'] as const) {
+      const summary = store.homeSummaryPage(0, 20, 'cost', direction).rows.map((row) => row.key);
+      const plain = store.homeSessionPage(0, 20, 'cost', direction).rows.map(keyOf);
+      assert.deepEqual(plain, summary, `multi-source plain cost ${direction}`);
+    }
+  });
+  fixture((store) => {
+    capture(store, 's-old', 's', timestamp, 1_000_000);
+    source(store, 's-one', 's');
+    source(store, 's-two', 's');
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 's', key: 'session:s' }]);
+    drain(store);
+    capture(store, 's-new', 's', '2026-11-02T00:00:00Z', 1_000_000);
+    store.deleteHomeSessions([{ sessionId: 's', sourceId: 's-one', key: 'source:s-one' }]);
+    capture(store, 'z-single', 'z-single', '2026-11-02T00:00:00Z', 2_500_000);
+    drain(store);
+    for (const direction of ['desc', 'asc'] as const) {
+      const summary = store.homeSummaryPage(0, 20, 'cost', direction).rows.map((row) => row.key);
+      const plain = store.homeSessionPage(0, 20, 'cost', direction).rows.map(keyOf);
+      assert.deepEqual(plain, summary, `single-source plain cost ${direction}`);
+    }
+  });
+});
+
 test('session summary pages are bounded and preserve old full-list reads', () => {
   fixture((store) => {
     for (let n = 0; n < 8; n++) add(store, 'a', n);
