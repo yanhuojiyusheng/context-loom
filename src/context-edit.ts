@@ -2381,9 +2381,7 @@ function rewriteAnthropic(
         matchedOpIds.add(ins.id);
         rawFinal.push({ role: ins.role === 'system' ? 'user' : ins.role, content: ins.text });
         insertedCount++;
-        markChange(
-          piCurrent ? canonicalStartIndex(i) + extra + 1 : i + 1 + indexOffset + extra,
-        );
+        markChange(piCurrent ? canonicalStartIndex(i) + extra + 1 : i + 1 + indexOffset + extra);
       }
     }
   }

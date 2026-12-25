@@ -678,7 +678,10 @@ test('Responses latest-request clearing a reasoning item deletes it from preview
 test('Responses pi-current clearing a reasoning-only assistant deletes it in preview and rewrite', () => {
   const snapshot = snapshotOf('sys', [
     { role: 'user', content: [{ type: 'text', text: 'hello' }] },
-    { role: 'assistant', content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }],
+    },
   ]);
   const canonical = canonicalOf(snapshot);
   const payload = {
@@ -710,7 +713,9 @@ test('Responses pi-current clearing a reasoning-only assistant deletes it in pre
   assert.equal(preview.modifiedCount, 0);
   const input = rewritten.payload.input as Array<Record<string, unknown>>;
   assert.equal(
-    input.some((item) => item.type === 'reasoning' || (item.type === 'message' && item.role === 'assistant')),
+    input.some(
+      (item) => item.type === 'reasoning' || (item.type === 'message' && item.role === 'assistant'),
+    ),
     false,
   );
 });
