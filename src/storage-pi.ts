@@ -8,7 +8,7 @@ import { projectPiEntry } from './pi-entry-projection.ts';
 import { piScanStamp, segmentFingerprint } from './pi-integrity.ts';
 import { jsonHash } from './storage-codec.ts';
 import type { ContentStore } from './storage-content.ts';
-import type { StorageCostState } from './storage-costs.ts';
+import { capturedTrashSessions, type StorageCostState } from './storage-costs.ts';
 import { PiEntryBodyMissingError, PiRevisionMismatchError } from './storage-errors.ts';
 import type {
   CostSnapshot,
@@ -413,6 +413,7 @@ export function listPiSources(
   const captures = ctx.list(
     ids === null ? undefined : sources.map((source) => String(source.sessionId)),
   );
+  const trashedCaptures = capturedTrashSessions(ctx.db);
   const parentEntries = new Map<string, Set<string>>();
   const readCache = ctx.db.prepare(
     'SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?',
@@ -439,7 +440,9 @@ export function listPiSources(
         (candidate) => candidate.sessionId === source.sessionId && candidate.status !== 'cleaned',
       ).length === 1;
     const actual = (
-      uniqueSession ? captures.filter((record) => record.sessionId === source.sessionId) : []
+      uniqueSession && !trashedCaptures.has(String(source.sessionId))
+        ? captures.filter((record) => record.sessionId === source.sessionId)
+        : []
     ).map((record) => ({
       ...record.summary,
       branchId: record.branchId,

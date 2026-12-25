@@ -312,6 +312,20 @@ export function listPiCostEntries(
   return ctx.deferCostWrites ? mapRows() : ctx.transaction(mapRows);
 }
 
+/** Session ids whose captured requests are held by a captured recycle-bin row. */
+export function capturedTrashSessions(db: DatabaseSync): Set<string> {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get())
+    return new Set();
+  return new Set(
+    db
+      .prepare(
+        "SELECT session_id FROM session_trash WHERE kind='loom' AND key='captured:' || session_id",
+      )
+      .all()
+      .map((row) => String(row.session_id)),
+  );
+}
+
 /** Compact, durable index of the latest history branch for cost reconciliation. */
 export function listPiCostRecords(
   ctx: StorageCostContext,

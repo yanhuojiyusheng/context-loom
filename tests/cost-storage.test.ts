@@ -1988,3 +1988,103 @@ test('Pi history purge invalidates the standalone source cost cache', () => {
     storage.close();
   }
 });
+
+test('captured trash keeps row display costs from double counting trashed captures', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const timestamp = '2026-11-01T00:00:00Z';
+    const model = 'workbuddy/deepseek-v4.1-flash';
+    const usage = {
+      prompt_tokens: 1_000_000,
+      completion_tokens: 0,
+      prompt_tokens_details: { cached_tokens: 0 },
+    };
+    const raw = {
+      type: 'message',
+      message: {
+        role: 'assistant',
+        model,
+        usage: { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000 },
+      },
+    };
+    const drain = () => {
+      for (let i = 0; i < 100; i++) if (!storage.refreshHomeCache(10).pending) return;
+      assert.fail('home cache did not drain');
+    };
+    const rows = () => [
+      ...storage.homeSummaryPage(0, 20).rows,
+      ...storage.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows,
+    ];
+    const lineSum = () => rows().reduce((sum, row) => sum + Number(row.cost?.amount ?? 0), 0);
+    const overview = () =>
+      storage.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const costsByKey = () =>
+      Object.fromEntries(rows().map((row) => [row.key, Number(row.cost?.amount ?? 0)]));
+    const near = (actual: number, expected: number) =>
+      assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+    const sourceCosts = (id: string) =>
+      storage.listPiSources(id)[0]?.sessionCosts as
+        | { amount: number; covered: number; count: number }
+        | undefined;
+    const single = 0.15;
+    const total = 3 * single;
+    storage.create({
+      id: 'capture',
+      sessionId: 'a',
+      createdAt: timestamp,
+      request: { messages: [{ role: 'user', content: 'hello' }] },
+      summary: { firstUser: 'capture', model },
+    });
+    storage.complete('capture', {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+      summary: { responseModel: model, usage, complete: true },
+    });
+    for (const id of ['one', 'two']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      storage.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        entries: [{ id: `e-${id}`, parentId: null, type: 'message', timestamp, offset: 0, raw }],
+      });
+    }
+    drain();
+    near(overview(), total);
+    near(lineSum(), overview());
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), total);
+    near(lineSum(), overview());
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain();
+    near(overview(), total);
+    near(lineSum(), overview());
+    const trashed = costsByKey();
+    near(trashed['session:a'] ?? -1, single);
+    near(trashed['captured:a'] ?? -1, single);
+    near(trashed['source:one'] ?? -1, single);
+    near(sourceCosts('two')?.amount ?? -1, single);
+    assert.equal(sourceCosts('two')?.covered, 1);
+    assert.equal(sourceCosts('two')?.count, 1);
+    assert.equal(storage.restoreTrashedSession('captured:a'), true);
+    drain();
+    near(overview(), total);
+    near(lineSum(), overview());
+    near(costsByKey()['session:a'] ?? -1, 2 * single);
+    near(sourceCosts('two')?.amount ?? -1, 2 * single);
+    assert.equal(sourceCosts('two')?.covered, 2);
+    assert.equal(sourceCosts('two')?.count, 2);
+  } finally {
+    storage.close();
+  }
+});
