@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { link, lstat, mkdir, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { link, lstat, mkdir, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createGzip } from 'node:zlib';
@@ -108,15 +108,34 @@ export async function archiveAndRemovePiFile(options: {
     },
   });
 
+  const unchanged = (info: {
+    isFile(): boolean;
+    dev: number;
+    ino: number;
+    size: number;
+    mtimeMs: number;
+    ctimeMs: number;
+  }) =>
+    info.isFile() &&
+    fileIdentity(info) === beforeIdentity &&
+    info.size === beforeStat.size &&
+    info.mtimeMs === beforeStat.mtimeMs &&
+    info.ctimeMs === beforeStat.ctimeMs;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
+    handle = await open(actualPath, 'r');
+    if (!unchanged(await handle.stat())) {
+      throw new Error('Pi session file changed during archiving; removal cancelled');
+    }
     await pipeline(
-      createReadStream(actualPath),
+      handle.createReadStream({ autoClose: false }),
       tap,
       createGzip({ level: 6 }),
       createWriteStream(tmpPath, { flags: 'wx' }),
     );
+    const afterHandleStat = await handle.stat();
     const afterStat = await lstat(actualPath);
-    if (!afterStat.isFile() || fileIdentity(afterStat) !== beforeIdentity) {
+    if (originalBytes !== beforeStat.size || !unchanged(afterHandleStat) || !unchanged(afterStat)) {
       throw new Error('Pi session file changed during archiving; removal cancelled');
     }
     const tmpStat = await stat(tmpPath);
@@ -133,6 +152,27 @@ export async function archiveAndRemovePiFile(options: {
       }
       throw error;
     }
+    // unlink itself updates ctime, so only content-changing fields are compared here.
+    const postStat = await handle.stat();
+    if (postStat.size !== beforeStat.size || postStat.mtimeMs !== beforeStat.mtimeMs) {
+      let restored: string | undefined;
+      try {
+        restored = await restoreFromHandle(handle, actualPath);
+      } catch {
+        // The archive is kept when restoring fails so the read bytes are not lost.
+      }
+      if (restored !== undefined) await rm(archivePath, { force: true }).catch(() => {});
+      if (restored === undefined) {
+        throw new Error(
+          'Pi session file changed during archiving; removal cancelled and original could not be restored',
+        );
+      }
+      throw new Error(
+        restored === actualPath
+          ? 'Pi session file changed during archiving; removal cancelled'
+          : `Pi session file changed during archiving; removal cancelled (original preserved at ${restored})`,
+      );
+    }
     return {
       archiveName,
       sha256: hash.digest('hex'),
@@ -142,6 +182,33 @@ export async function archiveAndRemovePiFile(options: {
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function restoreFromHandle(
+  handle: Awaited<ReturnType<typeof open>>,
+  targetPath: string,
+): Promise<string> {
+  const dir = dirname(targetPath);
+  const tmp = join(dir, `.loom-recover-${randomUUID()}.tmp`);
+  try {
+    await pipeline(
+      handle.createReadStream({ autoClose: false, start: 0 }),
+      createWriteStream(tmp, { flags: 'wx' }),
+    );
+    try {
+      await link(tmp, targetPath);
+      return targetPath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const recovery = join(dir, `${basename(targetPath)}.recovered-${randomUUID()}`);
+      await link(tmp, recovery);
+      return recovery;
+    }
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
   }
 }
 

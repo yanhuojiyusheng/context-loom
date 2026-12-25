@@ -128,6 +128,7 @@ export async function listen({
     await loom.ready();
     loom.startSync();
     loom.startOfflineReplay();
+    loom.startTrashCleanup();
     readyLoom = loom;
     settleStartup();
   } catch (error) {

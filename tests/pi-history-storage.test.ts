@@ -545,6 +545,70 @@ test('hide baselines require matching committed activity and support manual rest
   }
 });
 
+test('cleaned sibling sources do not block hidden-session activity restoration', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    storage.putPiSource({
+      ...source,
+      id: 'cleaned-sibling',
+      path: '/synthetic/cleaned',
+      identity: 'device:cleaned',
+      status: 'cleaned',
+    });
+    storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 0,
+      offset: 10,
+      entries: [entry('old', 0)],
+    });
+    storage.hidePiSession('session', {
+      sourceId: source.id,
+      generation: 0,
+      identity: source.identity,
+      offset: 20,
+      hash: 'baseline-hash',
+    });
+    storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 10,
+      offset: 30,
+      entries: [entry('existing', 10), entry('new', 20)],
+    });
+    storage.activatePiGeneration(source.id, 0, {
+      sessionId: 'session',
+      baselineGeneration: 0,
+      identity: source.identity,
+      offset: 20,
+      hash: 'baseline-hash',
+    });
+    assert.equal(storage.listHiddenPiSessions().length, 0);
+
+    storage.hidePiSession('session', {
+      sourceId: source.id,
+      generation: 0,
+      identity: source.identity,
+      offset: 30,
+      hash: 'baseline-hash',
+    });
+    storage.commitPiBatch({
+      sourceId: source.id,
+      generation: 0,
+      expectedOffset: 30,
+      offset: 40,
+      entries: [entry('newer', 30)],
+    });
+    assert.equal(
+      storage.restorePiSessionForActivity('session', source.id, 0, source.identity, 30),
+      true,
+    );
+  } finally {
+    storage.close();
+  }
+});
+
 test('worker persists pi progress and state across reopen', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-pi-storage-'));
   const path = join(dir, 'db.sqlite');

@@ -501,3 +501,106 @@ test('a shared file worker crash surfaces the exit reason and does not cascade t
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('full scan demotes deleted corrupt-file failures and failed retry clears them while keeping live evidence', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-deleted-failures-')));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const first = join(root, 'first.jsonl');
+  const second = join(root, 'second.jsonl');
+  const third = join(root, 'third.jsonl');
+  for (const path of [first, second, third]) await writeFile(path, '{not json}\n');
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [root] });
+  try {
+    await sync.scan();
+    const initial = await storage.getPiSyncState();
+    assert.equal(initial?.phase, 'failed');
+    assert.equal(initial?.failed, 3);
+    const secondError = initial?.failures?.find((item) => item.path === second)?.error;
+    const thirdError = initial?.failures?.find((item) => item.path === third)?.error;
+    assert.match(secondError ?? '', /invalid-json/);
+    assert.match(thirdError ?? '', /invalid-json/);
+
+    await rm(first);
+    await sync.scan();
+    const afterFull = await storage.getPiSyncState();
+    assert.equal(afterFull?.phase, 'failed');
+    assert.equal(afterFull?.failed, 2);
+    assert.equal(afterFull?.failures?.find((item) => item.path === first)?.status, 'pending');
+    assert.equal(afterFull?.failures?.find((item) => item.path === second)?.status, 'failed');
+    assert.equal(afterFull?.failures?.find((item) => item.path === third)?.status, 'failed');
+    assert.equal(afterFull?.failures?.find((item) => item.path === second)?.error, secondError);
+    assert.equal(afterFull?.failures?.find((item) => item.path === third)?.error, thirdError);
+
+    await rm(second);
+    await sync.scan('failed', { root, path: second });
+    const afterRetry = await storage.getPiSyncState();
+    assert.equal(afterRetry?.phase, 'failed');
+    assert.equal(afterRetry?.failed, 1);
+    assert.equal(
+      afterRetry?.failures?.some((item) => item.path === second),
+      false,
+    );
+    assert.equal(afterRetry?.failures?.find((item) => item.path === first)?.status, 'pending');
+    assert.equal(afterRetry?.failures?.find((item) => item.path === third)?.status, 'pending');
+    assert.equal(afterRetry?.failures?.find((item) => item.path === third)?.error, thirdError);
+
+    await rm(third);
+    await sync.scan('failed');
+    const repaired = await storage.getPiSyncState();
+    assert.equal(repaired?.phase, 'idle');
+    assert.equal(repaired?.failed, 0);
+    assert.equal(repaired?.error, null);
+    assert.deepEqual(repaired?.failures, []);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('removing a configured sync root drops its retained failure and keeps active root failures', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-removed-root-')));
+  const removedRoot = join(dir, 'removed');
+  const keptRoot = join(dir, 'kept');
+  await mkdir(removedRoot);
+  await mkdir(keptRoot);
+  const removedPath = join(removedRoot, 'bad.jsonl');
+  const keptPath = join(keptRoot, 'bad.jsonl');
+  await writeFile(removedPath, '{not json}\n');
+  await writeFile(keptPath, '{not json}\n');
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [removedRoot, keptRoot] });
+  let next: PiSync | undefined;
+  try {
+    await sync.scan();
+    const initial = await storage.getPiSyncState();
+    assert.equal(initial?.failed, 2);
+    await sync.stop();
+
+    next = new PiSync(storage, { roots: [keptRoot] });
+    await next.scan('failed');
+    const afterRemoval = await storage.getPiSyncState();
+    assert.equal(afterRemoval?.phase, 'failed');
+    assert.equal(afterRemoval?.failed, 1);
+    assert.deepEqual(
+      afterRemoval?.failures?.map((item) => item.root),
+      [keptRoot],
+    );
+    assert.match(afterRemoval?.failures?.[0]?.error ?? '', /invalid-json/);
+
+    await writeFile(keptPath, session('kept'));
+    await next.scan();
+    const repaired = await storage.getPiSyncState();
+    assert.equal(repaired?.phase, 'idle');
+    assert.equal(repaired?.failed, 0);
+    assert.equal(repaired?.error, null);
+    assert.deepEqual(repaired?.failures, []);
+  } finally {
+    await next?.stop();
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

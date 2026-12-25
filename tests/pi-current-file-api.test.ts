@@ -236,8 +236,6 @@ test('current-context HTTP upload accepts more than 32 MiB under the explicit 51
       supported: true,
     };
     await post('poll', hello);
-    await fetch(`${base}/api/pi/current?session=large`);
-    const demand = (await (await post('poll', hello)).json()) as { requestId: string };
     const snapshot = {
       capturedAt: new Date().toISOString(),
       branchId: 'leaf',
@@ -247,10 +245,18 @@ test('current-context HTTP upload accepts more than 32 MiB under the explicit 51
       model: null,
       thinkingLevel: null,
     };
-    assert.equal(
-      (await post('publish', { ...hello, requestId: demand.requestId, snapshot })).status,
-      200,
-    );
+    // Serialize the large snapshot before refreshing the short-lived demand, so only the HTTP
+    // upload and parse have to fit inside its five-second window under parallel test load.
+    const placeholder = '__PI_REQUEST_ID__';
+    const payload = JSON.stringify({ ...hello, requestId: placeholder, snapshot });
+    await fetch(`${base}/api/pi/current?session=large`);
+    const demand = (await (await post('poll', hello)).json()) as { requestId: string };
+    const response = await fetch(`${base}/api/pi/current/publish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload.replace(JSON.stringify(placeholder), JSON.stringify(demand.requestId)),
+    });
+    assert.equal(response.status, 200, await response.text());
     assert.deepEqual(await storage.list(), []);
     assert.deepEqual(await storage.listPiPayloads(), []);
   });

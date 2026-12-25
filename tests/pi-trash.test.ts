@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import {
+import { appendFileSync, existsSync, readdirSync } from 'node:fs';
+import fsPromises, {
   mkdir,
   mkdtemp,
   readdir,
@@ -10,6 +10,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -63,6 +64,46 @@ async function listen(server: ReturnType<typeof createLoomServer>): Promise<stri
   const addr = server.address() as AddressInfo;
   return `http://127.0.0.1:${addr.port}`;
 }
+
+test('pi-trash cancels removal when the session file grows during archiving', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-race-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  const file = join(root, 'sess-race.jsonl');
+  await mkdir(root, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const base = `${Array.from({ length: 50_000 }, (_, index) =>
+    JSON.stringify({ index, text: `line-${index}-${(index * 2654435761) % 1000003}` }),
+  ).join('\n')}\n`;
+  const appended = `${JSON.stringify({ appended: true })}\n`;
+  await writeFile(file, base, 'utf8');
+  let appendedDuringArchive = false;
+  const timer = setInterval(() => {
+    if (appendedDuringArchive) return;
+    if (
+      existsSync(piTrashDir(dataDir)) &&
+      readdirSync(piTrashDir(dataDir)).some((name) => name.endsWith('.tmp'))
+    ) {
+      appendedDuringArchive = true;
+      appendFileSync(file, appended);
+    }
+  }, 1);
+  try {
+    await assert.rejects(
+      () => archiveAndRemovePiFile({ dataDir, roots: [root], resolvedRoot: root, filePath: file }),
+      /changed during archiving/,
+    );
+  } finally {
+    clearInterval(timer);
+  }
+  try {
+    assert.equal(appendedDuringArchive, true);
+    assert.equal(await readFile(file, 'utf8'), base + appended);
+    assert.deepEqual(await readdir(piTrashDir(dataDir)).catch(() => []), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('pi-trash archives, restores byte-for-byte, refuses overwrite/escape/symlinks/tamper', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-unit-')));
@@ -335,6 +376,158 @@ test('home delete archives Pi files into Loom trash, blocks running Pi sessions,
     assert.equal(purgeRes.status, 200);
     const trashFilesAfterPurge = await readdir(piTrashDir(dataDir));
     assert.equal(trashFilesAfterPurge.length, 0);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('home archive delete preserves a recoverable trash reference when rollback fails after a new file appears', async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-rollback-race-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  await mkdir(root, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const file = join(root, 'sess-rollback.jsonl');
+  const originalContent = `${piSessionJsonl('sess-rollback', '/repo', 'rollback prompt', 'rollback reply')}\n`;
+  const newContent = 'new-session-content\n';
+  await writeFile(file, originalContent, 'utf8');
+
+  const server = createLoomServer({ dataDir, piRoots: [root] });
+  try {
+    await server.ready();
+    const base = await listen(server);
+    const syncRes = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.ok(syncRes.status === 200 || syncRes.status === 202);
+    type SummaryRow = {
+      key: string;
+      sessionId: string;
+      sourceId: string | null;
+      conflict?: boolean;
+      piFileArchived?: { archiveName: string; sha256: string };
+    };
+    let row: SummaryRow | undefined;
+    for (let i = 0; i < 300; i++) {
+      const listRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+      const listData = (await listRes.json()) as { rows: SummaryRow[] };
+      row = listData.rows.find((item) => item.sessionId === 'sess-rollback');
+      if (row?.sourceId) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(row?.sourceId);
+
+    let triggered = false;
+    const originalUnlink = fsPromises.unlink.bind(fsPromises);
+    const unlinkMock = t.mock.method(fsPromises, 'unlink', async (path: unknown) => {
+      await originalUnlink(path as Parameters<typeof fsPromises.unlink>[0]);
+      if (!triggered && path === file) {
+        triggered = true;
+        await writeFile(file, newContent, 'utf8');
+        const pollRes = await fetch(`${base}/api/pi/current/poll`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            instanceId: 'pi-rollback-race',
+            sessionId: 'sess-rollback',
+            revision: 1,
+            branchId: null,
+            supported: true,
+          }),
+        });
+        assert.equal(pollRes.status, 200);
+      }
+    });
+    syncBuiltinESMExports();
+    let deleteRes: Response;
+    try {
+      deleteRes = await fetch(`${base}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ key: row.key, sessionId: 'sess-rollback', sourceId: row.sourceId }],
+          archivePiFiles: true,
+        }),
+      });
+    } finally {
+      unlinkMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(triggered, true);
+    assert.equal(deleteRes.status, 409);
+    const deleteBody = (await deleteRes.json()) as {
+      error: string;
+      activeBlocked: string[];
+      piFileErrors: Array<{ sessionId: string; error: string }>;
+      archivedPiCount: number;
+    };
+    assert.ok(deleteBody.activeBlocked.includes('sess-rollback'));
+    assert.equal(deleteBody.archivedPiCount, 0);
+    assert.equal(deleteBody.piFileErrors.length, 1);
+    assert.equal(deleteBody.piFileErrors[0]?.sessionId, 'sess-rollback');
+    assert.match(deleteBody.piFileErrors[0]?.error ?? '', /refusing to overwrite/);
+    assert.equal(deleteBody.error, deleteBody.piFileErrors[0]?.error);
+    assert.equal(await readFile(file, 'utf8'), newContent);
+
+    const trashRes = await fetch(
+      `${base}/api/home/sessions?page=0&limit=20&format=summary&view=trash`,
+    );
+    const trashData = (await trashRes.json()) as { rows: SummaryRow[] };
+    const preserved = trashData.rows.find(
+      (item) => item.sessionId === 'sess-rollback' && item.key.startsWith('archive:'),
+    );
+    assert.ok(preserved?.piFileArchived?.archiveName);
+    const archivePath = join(piTrashDir(dataDir), preserved.piFileArchived.archiveName);
+    assert.equal(existsSync(archivePath), true);
+
+    const conflictRestore = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        key: preserved.key,
+        sessionId: preserved.sessionId,
+        sourceId: preserved.sourceId,
+      }),
+    });
+    assert.equal(conflictRestore.status, 409);
+    assert.equal(await readFile(file, 'utf8'), newContent);
+    assert.equal(existsSync(archivePath), true);
+
+    await rm(file, { force: true });
+    const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        key: preserved.key,
+        sessionId: preserved.sessionId,
+        sourceId: preserved.sourceId,
+      }),
+    });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(await readFile(file, 'utf8'), originalContent);
+    assert.equal(existsSync(archivePath), false);
+
+    const restoredListRes = await fetch(`${base}/api/home/sessions?page=0&limit=20&format=summary`);
+    const restoredList = (await restoredListRes.json()) as { rows: SummaryRow[] };
+    const restoredRows = restoredList.rows.filter((item) => item.sessionId === 'sess-rollback');
+    assert.equal(restoredRows.length, 1);
+    assert.equal(restoredRows[0]?.conflict, false);
+    assert.ok(restoredRows[0]?.sourceId);
+
+    const restoredSync = (await (await fetch(`${base}/api/pi/sync`)).json()) as {
+      phase: string;
+      failed: number;
+      failures?: Array<{ error?: string }>;
+    };
+    assert.notEqual(restoredSync.phase, 'failed');
+    assert.equal(restoredSync.failed, 0);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) =>

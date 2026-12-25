@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -212,6 +212,241 @@ test('canonical append restores only new activity after a hidden deletion baseli
       'a verified new response is activity',
     );
     assert.deepEqual(await storage.listPiEntries(String(source.id)), []);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ambiguous pre-baseline replies do not clear a hidden session without new activity', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-canonical-hidden-ambiguous-'));
+  const path = join(dir, 'session.jsonl');
+  const base = [
+    { type: 'session', version: 3, id: 'session' },
+    { type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'question' } },
+    ...['a', 'b'].map((id) => ({
+      type: 'message',
+      id,
+      parentId: 'u',
+      timestamp: '2026-11-14T00:00:00Z',
+      message: {
+        role: 'assistant',
+        model: 'model',
+        content: [{ type: 'text', text: 'same answer' }],
+        stopReason: 'stop',
+      },
+    })),
+  ];
+  const serialize = (values: unknown[]) =>
+    `${values.map((value) => JSON.stringify(value)).join('\n')}\n`;
+  await writeFile(path, serialize(base));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  let sync = new PiSync(storage, { roots: [dir] });
+  try {
+    await sync.scan();
+    const source = (await storage.listPiSourceRefs())[0];
+    assert.ok(source);
+    assert.equal(
+      (await storage.list()).filter((row) => row.summary.source === 'pi-history').length,
+      2,
+    );
+    await storage.hidePiSession('session');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    await sync.scan();
+    assert.equal((await storage.listHiddenPiSessions()).length, 1);
+    await sync.stop();
+    sync = new PiSync(storage, { roots: [dir] });
+    await sync.scan();
+    assert.equal((await storage.listHiddenPiSessions()).length, 1);
+    await writeFile(
+      path,
+      serialize([
+        ...base,
+        {
+          type: 'message',
+          id: 'u2',
+          parentId: 'b',
+          message: { role: 'user', content: 'next' },
+        },
+        {
+          type: 'message',
+          id: 'a2',
+          parentId: 'u2',
+          timestamp: '2026-11-14T00:02:00Z',
+          message: {
+            role: 'assistant',
+            model: 'model',
+            responseId: 'r2',
+            content: [{ type: 'text', text: 'new answer' }],
+            stopReason: 'stop',
+          },
+        },
+      ]),
+    );
+    await sync.scan();
+    assert.equal((await storage.listHiddenPiSessions()).length, 0);
+    assert.equal(
+      (await storage.list()).filter((row) => row.summary.source === 'pi-history').length,
+      3,
+    );
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('captured proxy activity restores a hidden session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-canonical-hidden-captured-'));
+  const path = join(dir, 'session.jsonl');
+  await writeFile(path, jsonl());
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const sync = new PiSync(storage, { roots: [dir] });
+  try {
+    await sync.scan();
+    const source = (await storage.listPiSourceRefs())[0];
+    assert.ok(source);
+    await storage.hidePiSession('session');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    await storage.create({
+      id: 'captured-r3',
+      sessionId: 'session',
+      branchId: 'u3',
+      createdAt: '2026-11-14T00:02:00Z',
+      request: { messages: [{ role: 'user', content: 'new activity' }] },
+    });
+    await storage.complete('captured-r3', {
+      status: 'complete',
+      response: { messages: [{ role: 'assistant', content: 'new answer' }] },
+      rawResponse: 'new answer',
+      summary: { responseId: 'r3' },
+    });
+    await appendFile(
+      path,
+      [
+        {
+          type: 'message',
+          id: 'u3',
+          parentId: 'a2',
+          message: { role: 'user', content: 'new activity' },
+        },
+        {
+          type: 'message',
+          id: 'a3',
+          parentId: 'u3',
+          timestamp: '2026-11-14T00:02:00Z',
+          message: {
+            role: 'assistant',
+            model: 'model',
+            responseId: 'r3',
+            content: [{ type: 'text', text: 'new answer' }],
+            stopReason: 'stop',
+          },
+        },
+      ]
+        .map((value) => JSON.stringify(value))
+        .join('\n') + '\n',
+    );
+    await sync.scan();
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+    assert.equal((await storage.listHiddenPiSessions()).length, 0);
+    assert.ok(await storage.get('captured-r3'));
+    assert.equal((await storage.list()).filter((row) => row.summary.responseId === 'r3').length, 1);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('completing a half-written assistant line restores a hidden session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-canonical-hidden-partial-'));
+  const path = join(dir, 'session.jsonl');
+  const header = `${JSON.stringify({ type: 'session', version: 3, id: 'session' })}\n`;
+  const user = `${JSON.stringify({
+    type: 'message',
+    id: 'u',
+    parentId: null,
+    message: { role: 'user', content: 'question' },
+  })}\n`;
+  const assistant = JSON.stringify({
+    type: 'message',
+    id: 'a',
+    parentId: 'u',
+    timestamp: '2026-11-14T00:00:00Z',
+    message: {
+      role: 'assistant',
+      model: 'model',
+      responseId: 'r1',
+      content: [{ type: 'text', text: 'answer' }],
+      stopReason: 'stop',
+    },
+  });
+  const split = Math.floor(assistant.length / 2);
+  await writeFile(path, `${header}${user}${assistant.slice(0, split)}`);
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const sync = new PiSync(storage, { roots: [dir] });
+  try {
+    await sync.scan();
+    const source = (await storage.listPiSourceRefs())[0];
+    assert.ok(source);
+    assert.equal((await storage.list()).length, 0);
+    await storage.hidePiSession('session');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    await sync.scan();
+    assert.equal((await storage.listHiddenPiSessions()).length, 1);
+    await appendFile(path, `${assistant.slice(split)}\n`);
+    await sync.scan();
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+    assert.equal((await storage.listHiddenPiSessions()).length, 0);
+    const records = (await storage.list()).filter((row) => row.summary.source === 'pi-history');
+    assert.equal(records.length, 1);
+    assert.equal(records[0]?.summary.responseId, 'r1');
+    await sync.scan();
+    assert.equal((await storage.listHiddenPiSessions()).length, 0);
+    assert.equal(
+      (await storage.list()).filter((row) => row.summary.source === 'pi-history').length,
+      1,
+    );
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('hide baseline uses the verified active offset when the file grows before the baseline read', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-hidden-append-race-'));
+  const path = join(dir, 'session.jsonl');
+  const initial = `${lines
+    .slice(0, 3)
+    .map((value) => JSON.stringify(value))
+    .join('\n')}\n`;
+  await writeFile(path, initial);
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const sync = new PiSync(storage, { roots: [dir] });
+  try {
+    await sync.scan();
+    const source = (await storage.listPiSourceRefs())[0];
+    assert.ok(source);
+    const active = (await storage.listPiGenerations(String(source.id))).find(
+      (value) => value.active,
+    );
+    assert.equal(active?.checkpoint?.requestFormat, 'requests');
+    const appended = `${lines
+      .slice(3)
+      .map((value) => JSON.stringify(value))
+      .join('\n')}\n`;
+    await writeFile(path, initial + appended);
+    await storage.hidePiSession('session');
+    assert.equal(await sync.establishHideBaseline(String(source.id)), true);
+    const hidden = (await storage.listHiddenPiSessions())[0];
+    assert.equal(hidden?.baselineOffset, Buffer.byteLength(initial));
+    await sync.scan();
+    assert.equal((await storage.getPiSyncState())?.failed, 0);
+    assert.equal((await storage.list()).length, 2);
+    assert.equal((await storage.listHiddenPiSessions()).length, 0);
   } finally {
     await sync.stop();
     await storage.close();

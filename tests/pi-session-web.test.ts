@@ -2950,6 +2950,22 @@ test('Pi 当前 explains offline state and requires an explicit runtime choice f
   await tick();
   assert(view.calls.some(({ path }) => path.includes('instance=instance-b')));
   assert.match(view.el('content').text(), /运行时最新问题/);
+
+  // Selected instance disappears while another instance remains: clear stale selection on next poll.
+  view.setPiCurrent({
+    state: 'offline',
+    sessionId: 'session',
+    instances: [{ instanceId: 'instance-a', branchId: 'a' }],
+  });
+  await view.poll();
+  const before = view.calls.length;
+  await view.poll();
+  const nextCall = view.calls.slice(before).find(({ path }) => path.startsWith('/api/pi/current?'));
+  assert(nextCall);
+  assert.doesNotMatch(nextCall.path, /instance=instance-b/);
+  view.setPiCurrent({ ...nativeCurrent, instanceId: 'instance-a' });
+  await view.poll();
+  assert.match(view.el('content').text(), /运行时最新问题/);
 });
 
 test('request-first Pi sources explain their policy instead of showing an empty complete history', async () => {

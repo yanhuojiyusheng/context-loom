@@ -892,6 +892,7 @@ export function activatePiGeneration(
     offset: number;
     hash: string;
     requestIds?: readonly string[];
+    capturedActivity?: boolean;
   },
 ): void {
   ctx.transaction(() => {
@@ -905,12 +906,13 @@ export function activatePiGeneration(
         .prepare(`DELETE FROM pi_hidden WHERE session_id = ? AND source_id = ?
           AND generation = ? AND baseline_identity = ? AND baseline_offset = ? AND baseline_hash = ?
           AND EXISTS (SELECT 1 FROM pi_sources WHERE id = ? AND session_id = ? AND identity = ? AND active_generation = ? AND status = 'available')
-          AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id) = 1
+          AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id AND status <> 'cleaned') = 1
           AND (EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset >= ?
             AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))
             OR EXISTS (SELECT 1 FROM records WHERE id IN (SELECT value FROM json_each(?))
               AND session_id = ? AND json_extract(summary,'$.source')='pi-history'
-              AND json_extract(summary,'$.piHistory.sourceId') = ?))`)
+              AND json_extract(summary,'$.piHistory.sourceId') = ?)
+            OR ? = 1)`)
         .run(
           proof.sessionId,
           sourceId,
@@ -928,6 +930,7 @@ export function activatePiGeneration(
           JSON.stringify(proof.requestIds ?? []),
           proof.sessionId,
           sourceId,
+          proof.capturedActivity ? 1 : 0,
         );
     }
   });
@@ -1267,7 +1270,7 @@ export function restorePiSessionForActivity(
         .prepare(`DELETE FROM pi_hidden WHERE session_id = ? AND source_id = ? AND generation = ?
       AND baseline_identity = ? AND baseline_offset IS NOT NULL AND baseline_offset <= ?
       AND EXISTS (SELECT 1 FROM pi_sources WHERE id = ? AND session_id = ? AND identity = ? AND active_generation = ? AND status = 'available')
-      AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id) = 1
+      AND (SELECT COUNT(*) FROM pi_sources WHERE session_id = pi_hidden.session_id AND status <> 'cleaned') = 1
       AND EXISTS (SELECT 1 FROM pi_entries WHERE source_id = ? AND generation = ? AND offset = ?
         AND type IN ('message', 'custom_message', 'branch_summary', 'compaction', 'context_edit'))`)
         .run(
@@ -1343,7 +1346,11 @@ function stagePiCleanup(
   const sessionId = String(source.session_id);
   if (
     Number(
-      ctx.db.prepare('SELECT COUNT(*) AS n FROM pi_sources WHERE session_id = ?').get(sessionId)?.n,
+      ctx.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM pi_sources WHERE session_id = ? AND status <> 'cleaned'",
+        )
+        .get(sessionId)?.n,
     ) !== 1
   )
     return false;

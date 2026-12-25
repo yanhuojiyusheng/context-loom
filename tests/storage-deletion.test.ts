@@ -238,6 +238,40 @@ test('cleaned Pi sessions suppress stale pre-cleanup writes and auto-revive on n
   }
 });
 
+test('restoring captured trash keeps the cleaned-session fence while sources remain cleaned', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 's1',
+      sessionId: 'session',
+      path: '/a',
+      root: '/',
+      identity: 's1',
+      status: 'available',
+    });
+    storage.putPiSource({
+      id: 's2',
+      sessionId: 'session',
+      path: '/b',
+      root: '/',
+      identity: 's2',
+      status: 'available',
+    });
+    const first = record();
+    storage.create(first);
+    storage.complete(first.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'source:s1' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's2', key: 'session:session' }]);
+    assert.equal(storage.restoreTrashedSession('captured:session'), true);
+    const stale = record();
+    assert.deepEqual(storage.replayPiRequestOutcome(stale), { kind: 'suppressed' });
+    assert.throws(() => storage.create(stale), /Pi session was cleaned/);
+  } finally {
+    storage.close();
+  }
+});
+
 test('legacy cleaned Pi sources without pi_cleaned_sessions metadata auto-revive cleanly on resume', () => {
   const dir = mkdtempSync(join(tmpdir(), 'loom-legacy-cleaned-'));
   const path = join(dir, 'loom.sqlite');

@@ -594,6 +594,13 @@ export async function renderPiCurrent(force = false): Promise<void> {
     });
     if (version !== piState.currentVersion) return;
     piEnv.onClearOperationError('pi-current');
+    if (
+      piState.currentInstance &&
+      !result.instances.some((item) => item.instanceId === piState.currentInstance)
+    ) {
+      piState.currentInstance = undefined;
+      piState.currentKey = '';
+    }
     if (result.state === 'ready' && result.snapshot) {
       const changedSnapshot = piState.currentSnapshotId !== result.snapshotId;
       piState.currentSnapshot = result.snapshot;

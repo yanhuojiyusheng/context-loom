@@ -903,6 +903,50 @@ test('paged session lists report hidden and conflict state per session', async (
   });
 });
 
+test('home summary hidden rows keep source shape and restore by source id', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-hid', 'session-hid');
+    await storage.hidePiSession('session-hid', {
+      sourceId: 'source-hid',
+      generation: 0,
+      offset: 30,
+      identity: 'synthetic-source-hid',
+    });
+    const summary = await json(base, '/api/home/sessions?format=summary');
+    assert.equal(summary.status, 200);
+    assert.equal(summary.body.hidden.length, 1);
+    const hidden = summary.body.hidden[0];
+    assert.equal(hidden.id, 'source-hid');
+    assert.equal(hidden.path, join(dir, 'source-hid.jsonl'));
+    assert.equal(hidden.hidden, true);
+    assert.equal(hidden.hiddenBaselineEstablished, false);
+    const restored = await json(base, `/api/pi/sessions/${hidden.id}/restore`, post());
+    assert.equal(restored.status, 200);
+  });
+});
+
+test('home summary keeps hidden sessions without a verified baseline and restores them', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    await seed(storage, dir, 'source-null', 'session-null', 'null');
+    const hide = await json(base, '/api/pi/sessions/source-null/hide', post());
+    assert.equal(hide.status, 200);
+    assert.equal(hide.body.baselineEstablished, false);
+    assert.equal((await storage.listHiddenPiSessions())[0]?.sourceId, null);
+    const summary = await json(base, '/api/home/sessions?format=summary');
+    assert.equal(summary.status, 200);
+    assert.equal(summary.body.hidden.length, 1);
+    const hidden = summary.body.hidden[0];
+    assert.equal(hidden.id, 'source-null');
+    assert.equal(hidden.sessionId, 'session-null');
+    assert.equal(hidden.path, join(dir, 'source-null.jsonl'));
+    assert.equal(hidden.hidden, true);
+    assert.equal(hidden.hiddenBaselineEstablished, false);
+    const restored = await json(base, `/api/pi/sessions/${hidden.id}/restore`, post());
+    assert.equal(restored.status, 200);
+    assert.deepEqual(await storage.listHiddenPiSessions(), []);
+  });
+});
+
 test('detail estimates reuse the cache instead of reloading the previous record', async () => {
   await fixture(async ({ base, storage }) => {
     const request = { model: 'test', messages: [{ role: 'user', content: 'hello' }] };
@@ -2006,17 +2050,26 @@ test('cleanup refuses a new request that reached terminal storage after the scan
       await gate;
       return cleanup(...args);
     };
+    const upstream = createServer((_req, res) => {
+      res.destroy();
+    });
+    upstream.on('connection', (socket) => socket.destroy());
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const address = upstream.address();
+    assert.ok(address && typeof address !== 'string');
     const deleting = json(base, path, post({ confirm: true }));
     try {
       await started;
       // The proxy never refuses a model request because history cleanup is running; only the
-      // unreachable upstream fails here.
+      // unreachable upstream fails here. A local server that resets immediately avoids waiting
+      // for the OS connect timeout on a closed loopback port.
       const forwarded = await json(
         base,
-        `/proxy/${encodeURIComponent('http://127.0.0.1:1')}/chat/completions`,
+        `/proxy/${encodeURIComponent(`http://127.0.0.1:${address.port}`)}/chat/completions`,
         {
           ...post({ messages: [] }),
           headers: { 'content-type': 'application/json', 'x-loom-session': 'cleanup-session' },
+          signal: AbortSignal.timeout(5000),
         },
       );
       assert.equal(forwarded.status, 502);
@@ -2034,6 +2087,8 @@ test('cleanup refuses a new request that reached terminal storage after the scan
     } finally {
       release();
       await deleting.catch(() => {});
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
     const refused = await deleting;
     assert.equal(refused.status, 409, refused.text);
@@ -2140,5 +2195,49 @@ test('hide and restore preserve history and reject deletion of available sources
     assert.equal(restored.status, 200);
     assert.match(restored.text, /right-one/);
     assert.equal((await storage.listPiEntries('source-one')).length, 3);
+  });
+});
+
+test('hide and restore proceed after a deleted corrupt session failure clears', async () => {
+  await fixture(async ({ base, storage, dir }) => {
+    const root = join(dir, 'agent', 'sessions');
+    const keep = join(root, 'keep.jsonl');
+    const bad = join(root, 'bad.jsonl');
+    await writeFile(
+      keep,
+      `${JSON.stringify({ type: 'session', id: 'keep-session', version: 3 })}\n${JSON.stringify({
+        type: 'message',
+        id: 'u',
+        parentId: null,
+        message: { role: 'user', content: 'keep-me' },
+      })}\n`,
+    );
+    await writeFile(bad, '{bad json}\n');
+    assert.equal((await json(base, '/api/pi/sync', post({ mode: 'all' }))).status, 202);
+    const waitFor = async (
+      predicate: (value: Awaited<ReturnType<typeof storage.getPiSyncState>>) => boolean,
+    ) => {
+      for (let n = 0; n < 500; n++) {
+        const state = await storage.getPiSyncState();
+        if (predicate(state)) return state;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail('sync did not reach the expected state');
+    };
+    await waitFor((state) => state?.phase === 'failed' && state.failed === 1);
+    const source = (await storage.listPiSources()).find(
+      (item) => item.sessionId === 'keep-session',
+    );
+    assert.ok(source);
+
+    await rm(bad);
+    const hide = await json(base, `/api/pi/sessions/${source.id}/hide`, post());
+    assert.equal(hide.status, 200, hide.text);
+    const restored = await json(base, `/api/pi/sessions/${source.id}/restore`, post());
+    assert.equal(restored.status, 200, restored.text);
+    const state = await storage.getPiSyncState();
+    assert.equal(state?.phase, 'idle');
+    assert.equal(state?.failed, 0);
+    assert.equal(state?.error, null);
   });
 });

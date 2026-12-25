@@ -36,7 +36,12 @@ type Client = Hello & {
     error?: string;
   };
 };
-type Demand = { id: string; until: number; instanceId: string | undefined };
+type Demand = {
+  id: string;
+  sessionId: string;
+  until: number;
+  instanceId: string | undefined;
+};
 export type PiCurrentView = {
   state: 'offline' | 'waiting' | 'conflict' | 'unsupported' | 'ready' | 'error';
   sessionId: string;
@@ -70,14 +75,24 @@ export class PiCurrentBroker {
     this.now = options.now ?? (() => performance.now());
     this.maxBytes = options.maxBytes ?? piCurrentMaxBytes;
   }
+  private demandKey(sessionId: string, instanceId?: string): string {
+    return JSON.stringify([sessionId, instanceId ?? null]);
+  }
+  private sessionDemandUntil(sessionId: string): number {
+    let until = 0;
+    for (const demand of this.demands.values()) {
+      if (demand.sessionId === sessionId && demand.until > until) until = demand.until;
+    }
+    return until;
+  }
   private prune(): void {
     const now = this.now();
     for (const [id, client] of this.clients) {
       if (client.seen < now - 12000) this.clients.delete(id);
-      else if ((this.demands.get(client.sessionId)?.until ?? 0) < now - 15000) delete client.result;
+      else if (this.sessionDemandUntil(client.sessionId) < now - 15000) delete client.result;
     }
-    for (const [session, demand] of this.demands)
-      if (demand.until < now - 15000) this.demands.delete(session);
+    for (const [key, demand] of this.demands)
+      if (demand.until < now - 15000) this.demands.delete(key);
   }
   private live(sessionId: string): Client[] {
     return [...this.clients.values()].filter((client) => client.sessionId === sessionId);
@@ -118,10 +133,26 @@ export class PiCurrentBroker {
     this.clients.delete(instanceId);
     this.clients.set(instanceId, client);
     while (this.clients.size > 64) this.clients.delete(this.clients.keys().next().value ?? '');
-    const demand = this.demands.get(sessionId);
-    if (!client.supported || !demand || demand.until < this.now()) return { wanted: false };
-    if (demand.instanceId ? demand.instanceId !== instanceId : this.live(sessionId).length !== 1)
-      return { wanted: false };
+    const specific = this.demands.get(this.demandKey(sessionId, instanceId));
+    let demand =
+      specific &&
+      specific.until >= this.now() &&
+      specific.sessionId === sessionId &&
+      specific.instanceId === instanceId
+        ? specific
+        : undefined;
+    if (!demand) {
+      const unscoped = this.demands.get(this.demandKey(sessionId));
+      if (
+        unscoped &&
+        unscoped.until >= this.now() &&
+        unscoped.sessionId === sessionId &&
+        unscoped.instanceId === undefined &&
+        this.live(sessionId).length === 1
+      )
+        demand = unscoped;
+    }
+    if (!client.supported || !demand) return { wanted: false };
     const result = client.result;
     const wanted = result?.requestId !== demand.id || result.revision !== client.revision;
     return { wanted, ...(wanted ? { requestId: demand.id } : {}) };
@@ -130,21 +161,64 @@ export class PiCurrentBroker {
     identifier(sessionId);
     this.prune();
     const live = this.live(sessionId);
-    let demand = this.demands.get(sessionId);
-    if (!demand || refresh || demand.until < this.now() || demand.instanceId !== instanceId) {
-      demand = { id: randomUUID(), until: this.now() + 5000, instanceId };
-    } else demand.until = this.now() + 5000;
+    const now = this.now();
+    const unscopedKey = this.demandKey(sessionId);
+    const requestedInstanceId = instanceId || undefined;
+    // A single live instance owns unqualified views, so switching between an explicit and an
+    // implicit view of that instance keeps one demand instead of racing two request ids.
+    const targetInstanceId =
+      requestedInstanceId ?? (live.length === 1 ? live[0]?.instanceId : undefined);
+    let demandKey =
+      targetInstanceId !== undefined ? this.demandKey(sessionId, targetInstanceId) : unscopedKey;
+    let demand = this.demands.get(demandKey);
+    if (
+      demand &&
+      !refresh &&
+      demand.until >= now &&
+      demand.sessionId === sessionId &&
+      demand.instanceId === targetInstanceId
+    ) {
+      demand.until = now + 5000;
+    } else {
+      demand = undefined;
+      if (!refresh && live.length === 1 && targetInstanceId !== undefined) {
+        // Adopt a demand created before the instance registered (or by an unqualified view).
+        const unscoped = this.demands.get(unscopedKey);
+        if (
+          unscoped &&
+          unscoped.until >= now &&
+          unscoped.sessionId === sessionId &&
+          unscoped.instanceId === undefined
+        ) {
+          demand = unscoped;
+          this.demands.delete(unscopedKey);
+          demand.instanceId = targetInstanceId;
+          demand.until = now + 5000;
+          demandKey = this.demandKey(sessionId, targetInstanceId);
+        }
+      }
+      if (!demand) {
+        demand = {
+          id: randomUUID(),
+          sessionId,
+          until: now + 5000,
+          instanceId: targetInstanceId,
+        };
+      }
+    }
     // Reinsert on use so the bounded map evicts the least recently viewed demand.
-    this.demands.delete(sessionId);
-    this.demands.set(sessionId, demand);
+    this.demands.delete(demandKey);
+    this.demands.set(demandKey, demand);
     while (this.demands.size > 32) this.demands.delete(this.demands.keys().next().value ?? '');
     const base = {
       sessionId,
       instances: live.map(({ instanceId: id, branchId }) => ({ instanceId: id, branchId })),
     };
     if (!live.length) return { ...base, state: 'offline' };
-    if (!instanceId && live.length > 1) return { ...base, state: 'conflict' };
-    const client = instanceId ? live.find((item) => item.instanceId === instanceId) : live[0];
+    if (!requestedInstanceId && live.length > 1) return { ...base, state: 'conflict' };
+    const client = requestedInstanceId
+      ? live.find((item) => item.instanceId === requestedInstanceId)
+      : live[0];
     if (!client) return { ...base, state: 'offline' };
     if (!client.supported) return { ...base, state: 'unsupported', instanceId: client.instanceId };
     const result = client.result;
@@ -165,6 +239,7 @@ export class PiCurrentBroker {
   cachedSnapshot(
     sessionId: string,
     instanceId?: string,
+    options: { current?: boolean } = {},
   ): { snapshotId: string; snapshot: PiNativeContext } | undefined {
     identifier(sessionId);
     this.prune();
@@ -176,6 +251,13 @@ export class PiCurrentBroker {
         : undefined;
     const result = client?.result;
     if (!result?.snapshot) return undefined;
+    if (options.current !== false) {
+      // A heartbeat that advanced the revision or branch invalidates the old snapshot as a
+      // current baseline; the previous bytes stay readable only when addressed by snapshotId.
+      if (!client?.supported || result.error) return undefined;
+      if (result.revision !== client.revision) return undefined;
+      if (result.snapshot.branchId !== client.branchId) return undefined;
+    }
     return { snapshotId: result.id, snapshot: result.snapshot };
   }
   publish(value: unknown): void {
@@ -183,14 +265,17 @@ export class PiCurrentBroker {
     const data = record(value);
     const instanceId = identifier(data.instanceId);
     const sessionId = identifier(data.sessionId);
-    const demand = this.demands.get(sessionId);
+    const demand = [...this.demands.values()].find(
+      (item) => item.sessionId === sessionId && item.id === data.requestId,
+    );
     const client = this.clients.get(instanceId);
-    if (!demand || demand.id !== data.requestId || demand.until < this.now())
-      throw new Error('Pi current expired request');
+    if (!demand || demand.until < this.now()) throw new Error('Pi current expired request');
     if (
       !client ||
       client.sessionId !== sessionId ||
-      (demand.instanceId ? demand.instanceId !== instanceId : this.live(sessionId).length !== 1)
+      (demand.instanceId !== undefined
+        ? demand.instanceId !== instanceId
+        : this.live(sessionId).length !== 1)
     )
       throw new Error('Pi current reply is not from the requested instance');
     if (data.revision !== client.revision) throw new Error('Pi current revision changed');

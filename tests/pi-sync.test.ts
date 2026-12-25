@@ -1414,6 +1414,37 @@ test('deduplicates hard links, isolates duplicate session ids and preserves data
   }
 });
 
+test('cleaned source tombstones do not keep remaining duplicate-session files in conflict', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-pi-cleaned-conflict-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  const first = join(root, 'a.jsonl');
+  const second = join(root, 'b.jsonl');
+  try {
+    await writeFile(first, header('s') + entry('a'));
+    await writeFile(second, header('s') + entry('b'));
+    const sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    const sources = await store.listPiSources();
+    assert.equal(sources.length, 2);
+    const removed = sources.find((source) => source.path === first) ?? sources[0];
+    assert.ok(removed);
+    await store.deleteHomeSessions([
+      { sessionId: 's', sourceId: String(removed.id), key: `source:${removed.id}` },
+    ]);
+    await sync.scan();
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    const active = (await store.listPiSources()).filter((source) => source.status !== 'cleaned');
+    assert.equal(active.length, 1);
+    await store.hidePiSession('s');
+    await sync.stop();
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('marks a source missing only after a complete root scan and restores it when found', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pi-sync-missing-'));
   const root = join(dir, 'sessions');
@@ -1545,6 +1576,92 @@ test('reused inode with a different session id imports under a separate source',
     assert.equal(
       (await store.listPiSources()).filter((source) => source.sessionId === 'new-session').length,
       1,
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('cleaned identity does not block a reused inode from another session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-cleaned-inode-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'new.jsonl');
+  await writeFile(file, header('new-session') + entry('new-entry'));
+  const fileStat = await stat(file);
+  const identity = `${fileStat.dev}:${fileStat.ino}`;
+  const id = createHash('sha256').update(identity).digest('hex');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await store.putPiSource({
+      id,
+      identity,
+      sessionId: 'old-session',
+      path: join(root, 'old.jsonl'),
+      root,
+      status: 'cleaned',
+    });
+    await new PiSync(store, { roots: [root] }).scan();
+    const sources = await store.listPiSources();
+    const imported = sources.find((source) => source.sessionId === 'new-session');
+    assert.ok(imported);
+    assert.notEqual(imported.id, id);
+    assert.equal(imported.status, 'available');
+    assert.deepEqual(
+      (await store.listPiEntries(String(imported.id))).map((item) => item.id),
+      ['new-entry'],
+    );
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('cleaned identity still fences its own session unless allowCleanedSession targets it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-cleaned-own-session-'));
+  const root = join(dir, 'sessions');
+  await mkdir(root);
+  const file = join(root, 'late.jsonl');
+  await writeFile(file, header('old-session') + entry('late-entry'));
+  const fileStat = await stat(file);
+  const identity = `${fileStat.dev}:${fileStat.ino}`;
+  const id = createHash('sha256').update(identity).digest('hex');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await store.putPiSource({
+      id,
+      identity,
+      sessionId: 'old-session',
+      path: file,
+      root,
+      status: 'cleaned',
+    });
+    const sync = new PiSync(store, { roots: [root] });
+    await sync.scan();
+    let source = (await store.listPiSources()).find((item) => item.id === id);
+    assert.equal(source?.status, 'cleaned');
+    assert.deepEqual(await store.listPiEntries(id), []);
+    assert.equal((await store.getPiSyncState())?.phase, 'idle');
+    await sync.scan('all', { root, path: file, allowCleanedSession: true });
+    source = (await store.listPiSources()).find(
+      (item) => item.sessionId === 'old-session' && item.status === 'available',
+    );
+    assert.ok(source);
+    assert.notEqual(source.id, id);
+    assert.deepEqual(
+      (await store.listPiEntries(String(source.id))).map((item) => item.id),
+      ['late-entry'],
+    );
+    await sync.scan();
+    const active = (await store.listPiSources()).filter(
+      (item) => item.sessionId === 'old-session' && item.status === 'available',
+    );
+    assert.equal(active.length, 1);
+    assert.deepEqual(
+      (await store.listPiEntries(String(active[0]?.id))).map((item) => item.id),
+      ['late-entry'],
     );
   } finally {
     await store.close();

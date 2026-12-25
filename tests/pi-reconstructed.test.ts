@@ -417,6 +417,123 @@ test('identical replies on a fork without response IDs are not both absorbed by 
   }
 });
 
+test('incremental sync resolves an earlier ambiguous reply without absorbing its sibling', () => {
+  const session = { type: 'session', version: 3, id: source.sessionId };
+  const line = (value: unknown) => JSON.stringify(value);
+  const user = {
+    type: 'message',
+    id: 'user',
+    parentId: null,
+    message: { role: 'user', content: 'question' },
+  };
+  const reply = (id: string) => ({
+    type: 'message',
+    id,
+    parentId: 'user',
+    timestamp: '2026-11-14T00:00:00Z',
+    message: { role: 'assistant', model: 'model', content: [{ type: 'text', text: 'same reply' }] },
+  });
+  const firstText = `${[session, user, reply('a')].map(line).join('\n')}\n`;
+  const secondText = `${firstText}${line(reply('b'))}\n`;
+  const parsedFirst = parsePiHistory(Buffer.from(firstText));
+  const parsedSecond = parsePiHistory(Buffer.from(secondText));
+  const first = [...reconstructPiRequests(source, parsedFirst.entries)];
+  const second = [
+    ...reconstructPiRequests(source, parsedSecond.entries, Buffer.byteLength(firstText, 'utf8')),
+  ];
+  assert.ok(first[0]);
+  assert.equal(
+    (first[0].summary.piHistory as { captureFallback?: boolean } | undefined)?.captureFallback,
+    true,
+  );
+  assert.deepEqual(
+    second.map((value) => value.entryId),
+    ['a', 'b'],
+  );
+  assert.ok(
+    second.every(
+      (value) =>
+        (value.summary.piHistory as { captureFallback?: boolean } | undefined)?.captureFallback ===
+        false,
+    ),
+  );
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    assert.equal(storage.importPiRequest(first[0]), 'imported');
+    assert.equal(storage.importPiRequest(second[0]!), 'imported');
+    assert.equal(storage.importPiRequest(second[1]!), 'imported');
+    storage.create({
+      id: 'captured',
+      sessionId: source.sessionId,
+      branchId: 'user',
+      createdAt: '2026-11-14T00:00:00Z',
+      request: { messages: [] },
+    });
+    storage.complete('captured', {
+      status: 'complete',
+      rawResponse: 'actual original',
+      response: { model: 'model', messages: [{ role: 'assistant', content: 'same reply' }] },
+    });
+    assert.ok(storage.get('captured'));
+    assert.ok(storage.get(second[0]!.id));
+    assert.ok(storage.get(second[1]!.id));
+    assert.equal(storage.list().length, 3);
+  } finally {
+    storage.close();
+  }
+});
+
+test('provider and branch rewrites refresh the stored Pi request', () => {
+  const build = (provider: string, parentId: string) =>
+    parsePiHistory(
+      Buffer.from(
+        `${[
+          { type: 'session', version: 3, id: source.sessionId },
+          { type: 'model_change', id: 'mc', parentId: null, provider: 'openai', modelId: 'm' },
+          { type: 'message', id: 'u', parentId: 'mc', message: { role: 'user', content: 'q' } },
+          { type: 'message', id: 'v', parentId: 'mc', message: { role: 'user', content: 'q' } },
+          {
+            type: 'message',
+            id: 'a',
+            parentId,
+            timestamp: '2026-11-14T00:00:00Z',
+            message: {
+              role: 'assistant',
+              model: 'm',
+              provider,
+              content: [{ type: 'text', text: 'reply' }],
+            },
+          },
+        ]
+          .map((value) => JSON.stringify(value))
+          .join('\n')}\n`,
+      ),
+    );
+  const requestFor = (provider: string, parentId: string) => {
+    const [input] = [...reconstructPiRequests(source, build(provider, parentId).entries)];
+    assert.ok(input);
+    return input;
+  };
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource(source);
+    const original = requestFor('openai', 'u');
+    assert.equal(storage.importPiRequest(original), 'imported');
+    const changedProvider = requestFor('anthropic', 'u');
+    assert.notEqual(changedProvider.contentHash, original.contentHash);
+    assert.equal(storage.importPiRequest(changedProvider), 'imported');
+    const stored = storage.get(original.id);
+    assert.equal(stored?.summary.provider, 'anthropic');
+    const changedBranch = requestFor('anthropic', 'v');
+    assert.notEqual(changedBranch.contentHash, changedProvider.contentHash);
+    assert.equal(storage.importPiRequest(changedBranch), 'imported');
+    assert.equal(storage.get(original.id)?.branchId, 'v');
+  } finally {
+    storage.close();
+  }
+});
+
 test('bounded canonical batches roll back all calls on a storage failure and can retry', () => {
   const storage = new Storage(':memory:');
   try {

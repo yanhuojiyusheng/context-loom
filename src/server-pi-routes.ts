@@ -165,14 +165,9 @@ export function createPiRoutes(deps: PiRoutesDeps) {
         );
         signal?.throwIfAborted();
         controller.signal.throwIfAborted();
+        const instance = query.get('instance') || undefined;
         const view =
-          fileView ??
-          piCurrent.view(
-            session,
-            query.get('instance') ?? undefined,
-            since,
-            query.get('refresh') === '1',
-          );
+          fileView ?? piCurrent.view(session, instance, since, query.get('refresh') === '1');
         if (view.snapshot) {
           // The compact view drops only inline image payloads; token accounting keeps the same
           // part paths and exact dimensions, so the worker never receives the large snapshot.
@@ -259,7 +254,8 @@ export function createPiRoutes(deps: PiRoutesDeps) {
             ? { snapshotId: fileView.snapshotId, snapshot: fileView.snapshot }
             : undefined;
         const cached =
-          fileSnapshot ?? piCurrent.cachedSnapshot(session, query.get('instance') ?? undefined);
+          fileSnapshot ??
+          piCurrent.cachedSnapshot(session, query.get('instance') ?? undefined, { current: false });
         if (!cached) {
           json(res, 404, {
             error: 'Pi Current context is no longer available; refresh and try again',
@@ -417,7 +413,8 @@ export function createPiRoutes(deps: PiRoutesDeps) {
       let parsed: Record<string, unknown>;
       try {
         parsed = object(JSON.parse(text));
-        object(parsed.payload);
+        if (!parsed.payload || typeof parsed.payload !== 'object' || Array.isArray(parsed.payload))
+          throw new Error();
         if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) throw new Error();
         if (parsed.piRequestId !== undefined && !validPiRequestId(parsed.piRequestId))
           throw new Error();
@@ -805,7 +802,9 @@ export function createPiRoutes(deps: PiRoutesDeps) {
             }
           }
           const current = await storage.listPiSources();
-          const matching = current.filter((item) => item.sessionId === fullSource.sessionId);
+          const matching = current.filter(
+            (item) => item.sessionId === fullSource.sessionId && item.status !== 'cleaned',
+          );
           if (
             matching.length !== 1 ||
             matching[0]?.id !== fullSource.id ||

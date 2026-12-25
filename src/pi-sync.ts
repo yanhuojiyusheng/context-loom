@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   isMainThread,
@@ -964,7 +964,7 @@ export class PiSync {
 
   scan(
     mode: 'all' | 'failed' = 'all',
-    target?: { root: string; path?: string },
+    target?: { root: string; path?: string; allowCleanedSession?: boolean },
     verification?: CleanupVerification,
   ): Promise<void> {
     if (this.running) {
@@ -1084,7 +1084,8 @@ export class PiSync {
       const source = sources.find((item) => item.id === sourceId);
       if (
         source?.status !== 'available' ||
-        sources.filter((item) => item.sessionId === source.sessionId).length !== 1
+        sources.filter((item) => item.sessionId === source.sessionId && item.status !== 'cleaned')
+          .length !== 1
       )
         return false;
       const active = (await this.storage.listPiGenerations(sourceId)).find((item) => item.active);
@@ -1117,12 +1118,16 @@ export class PiSync {
         !snapshot.fullHash
       )
         return false;
+      const requests = active.checkpoint.requestFormat === 'requests';
+      const baselineOffset = requests ? active.offset : snapshot.size;
+      const baselineHash = requests ? snapshot.prefixHash : snapshot.fullHash;
+      if (!baselineHash) return false;
       await this.storage.hidePiSession(String(source.sessionId), {
         sourceId,
         generation: active.generation,
-        offset: snapshot.size,
+        offset: baselineOffset,
         identity: String(source.identity),
-        hash: snapshot.fullHash,
+        hash: baselineHash,
       });
       return true;
     } catch {
@@ -1147,7 +1152,9 @@ export class PiSync {
     if (saveBatch) return this.retryStorageWrite(() => saveBatch(inputs));
     const save = this.storage.importPiRequest?.bind(this.storage);
     if (!save) throw new Error('Storage does not support Pi request imports');
-    for (const input of inputs) await this.retryStorageWrite(() => save(input));
+    const results = [];
+    for (const input of inputs) results.push(await this.retryStorageWrite(() => save(input)));
+    return results;
   }
 
   private async promoteStoredHistory(
@@ -1265,7 +1272,7 @@ export class PiSync {
     mode: 'all' | 'failed' | 'active',
     priorityTargets?: { root: string; path: string }[],
     priorityResult?: PiSyncState[],
-    requestedTargets?: { root: string; path?: string }[],
+    requestedTargets?: { root: string; path?: string; allowCleanedSession?: boolean }[],
     verification?: CleanupVerification,
     preDiscovered?: { root: string; paths: string[] },
   ): Promise<void> {
@@ -1287,22 +1294,25 @@ export class PiSync {
     mode: 'all' | 'failed' | 'active',
     priorityTargets?: { root: string; path: string }[],
     priorityResult?: PiSyncState[],
-    requestedTargets?: { root: string; path?: string }[],
+    requestedTargets?: { root: string; path?: string; allowCleanedSession?: boolean }[],
     verification?: CleanupVerification,
     preDiscovered?: { root: string; paths: string[] },
   ): Promise<void> {
     const previousState = await this.storage.getPiSyncState();
+    const configuredRoots = new Set(this.options.roots);
+    const previousFailures = (previousState?.failures ?? []).filter(
+      (item) =>
+        configuredRoots.has(item.root) &&
+        (!item.path ||
+          !relative(item.root, item.path).split(/[\\/]/).includes('subagent-artifacts')),
+    );
     const retry =
-      priorityTargets ??
-      requestedTargets ??
-      (mode === 'failed' ? (previousState?.failures ?? []) : undefined);
-    const failures: NonNullable<PiSyncState['failures']> = (previousState?.failures ?? [])
-      .filter(
-        (item) =>
-          !item.path ||
-          !relative(item.root, item.path).split(/[\\/]/).includes('subagent-artifacts'),
-      )
-      .map((item) => ({ ...item, status: 'pending' }));
+      priorityTargets ?? requestedTargets ?? (mode === 'failed' ? previousFailures : undefined);
+    const retryAllFailed = mode === 'failed' && !priorityTargets && !requestedTargets;
+    const failures: NonNullable<PiSyncState['failures']> = previousFailures.map((item) => ({
+      ...item,
+      status: 'pending',
+    }));
     if (!previousState?.failures?.length && previousState?.failed && previousState.error)
       failures.push(
         ...this.options.roots.map((root) => ({
@@ -1345,10 +1355,14 @@ export class PiSync {
     };
     // Retained diagnostics do not invalidate a new, complete discovery proof.
     const failedThisScan = new Set<string>();
+    const retainedAbsent = new Set<string>();
     const failureKey = (root: string, path?: string) => JSON.stringify([root, path]);
     const refreshFailures = () => {
-      state.failed = failures.length;
-      state.error = failures.length ? 'One or more sources could not be synced' : null;
+      const active = failures.filter(
+        (item) => !retainedAbsent.has(failureKey(item.root, item.path)),
+      ).length;
+      state.failed = active;
+      state.error = active ? 'One or more sources could not be synced' : null;
     };
     const attempt = (root: string, path?: string) => {
       const failure = failures.find((item) => item.root === root && item.path === path);
@@ -1359,12 +1373,14 @@ export class PiSync {
     };
     const succeed = (root: string, path?: string) => {
       failedThisScan.delete(failureKey(root, path));
+      retainedAbsent.delete(failureKey(root, path));
       const index = failures.findIndex((item) => item.root === root && item.path === path);
       if (index >= 0) failures.splice(index, 1);
       refreshFailures();
     };
     const fail = (root: string, path: string | undefined, error: unknown) => {
       failedThisScan.add(failureKey(root, path));
+      retainedAbsent.delete(failureKey(root, path));
       let failure = failures.find((item) => item.root === root && item.path === path);
       if (!failure) {
         failure = { root, ...(path ? { path } : {}) };
@@ -1541,7 +1557,40 @@ export class PiSync {
               undefined,
               new Error(`Sync discovery exceeded the configured limit (${this.maxFiles})`),
             );
-          } else succeed(configured);
+          } else {
+            succeed(configured);
+            // A complete discovery proves which failed paths disappeared. Full scans retain
+            // them as non-blocking diagnostics; an explicit failed retry clears them.
+            const retryWholeRoot =
+              retryAllFailed ||
+              (mode === 'failed' && retry?.some((item) => item.root === configured && !item.path));
+            for (const failure of [...failures]) {
+              if (failure.root !== configured || !failure.path) continue;
+              if (paths.includes(failure.path)) {
+                retainedAbsent.delete(failureKey(failure.root, failure.path));
+                continue;
+              }
+              if (retryWholeRoot) {
+                succeed(configured, failure.path);
+                continue;
+              }
+              retainedAbsent.add(failureKey(failure.root, failure.path));
+            }
+            if (mode === 'failed' && partial) {
+              for (const target of retry ?? []) {
+                if (
+                  target.root === configured &&
+                  target.path &&
+                  !relative(configured, target.path)
+                    .split(/[\\/]/)
+                    .includes('subagent-artifacts') &&
+                  !paths.includes(target.path)
+                )
+                  succeed(configured, target.path);
+              }
+            }
+            refreshFailures();
+          }
           if (mode === 'active') {
             await runPriority(paths);
             const result = latestPriorityResult;
@@ -1771,22 +1820,6 @@ export class PiSync {
               fail(configured, path, error);
             }
           }
-          // A partial retry cannot certify disappearance or establish a hidden-activity proof.
-          if (partial) {
-            for (const target of retry ?? []) {
-              if (
-                target.root === configured &&
-                target.path &&
-                !relative(configured, target.path).split(/[\\/]/).includes('subagent-artifacts') &&
-                !paths.includes(target.path)
-              )
-                fail(
-                  configured,
-                  target.path,
-                  new Error('Source was not found during retry (ENOENT)'),
-                );
-            }
-          }
           if (identity(await stat(root)) !== rootIdentity || (await realpath(configured)) !== root)
             throw new Error('Sync root changed during scan');
           // A scan used to authorize cleanup must never accept a replacement binding.
@@ -1839,16 +1872,39 @@ export class PiSync {
           }
         }
       }
+      const cleanedSources = sources.filter((source) => source.status === 'cleaned');
+      const cleanedIdentityForSession = (sessionId: string, identity: string) =>
+        cleanedSources.some(
+          (source) =>
+            String(source.sessionId) === sessionId && String(source.identity) === identity,
+        ) &&
+        !sources.some(
+          (source) =>
+            source.status !== 'cleaned' &&
+            String(source.sessionId) === sessionId &&
+            String(source.identity) === identity,
+        );
       const counts = new Map<string, Set<string>>();
       for (const source of sources) {
+        if (source.status === 'cleaned') continue;
         const session = String(source.sessionId),
           id = String(source.identity);
         const set = counts.get(session) ?? new Set<string>();
         set.add(id);
         counts.set(session, set);
       }
+      const allowCleanedPaths = new Set(
+        (requestedTargets ?? [])
+          .filter((target) => target.allowCleanedSession && target.path)
+          .map((target) => resolve(String(target.path))),
+      );
       for (const candidate of candidates) {
         const { sessionId, identity: id } = candidate.snapshot;
+        if (
+          cleanedIdentityForSession(sessionId, String(id)) &&
+          !allowCleanedPaths.has(resolve(candidate.path))
+        )
+          continue;
         const set = counts.get(sessionId) ?? new Set<string>();
         set.add(id);
         counts.set(sessionId, set);
@@ -1869,7 +1925,8 @@ export class PiSync {
         // A deleted file's inode can be reused for a different session. Keep existing IDs for
         // known sources, but give the new session its own stable identity in that case.
         const id =
-          oldSource && oldSource.sessionId !== metadata.sessionId
+          oldSource &&
+          (oldSource.sessionId !== metadata.sessionId || oldSource.status === 'cleaned')
             ? createHash('sha256')
                 .update(metadata.identity)
                 .update('\0')
@@ -1877,13 +1934,24 @@ export class PiSync {
                 .digest('hex')
             : oldId;
         // Cleanup tombstones also reject late writes. Rediscovery cannot lift that fence.
+        const cleanedForSession = sources.some(
+          (source) => source.status === 'cleaned' && source.sessionId === metadata.sessionId,
+        );
+        const activeForSession = sources.some(
+          (source) => source.status !== 'cleaned' && source.sessionId === metadata.sessionId,
+        );
+        const allowCleaned = allowCleanedPaths.has(resolve(candidate.path));
+        const cleanedIdentityMatchesSession = cleanedIdentityForSession(
+          metadata.sessionId,
+          String(metadata.identity),
+        );
         if (
-          sources.some(
-            (source) => source.status === 'cleaned' && source.sessionId === metadata.sessionId,
-          )
+          (cleanedIdentityMatchesSession && !allowCleaned) ||
+          (cleanedForSession && !activeForSession && !allowCleaned)
         ) {
           this.committed.delete(id);
           this.verifiedFiles.delete(candidate.path);
+          succeed(candidate.configured, candidate.path);
           continue;
         }
         const conflicting = (counts.get(metadata.sessionId)?.size ?? 0) > 1;
@@ -1896,7 +1964,9 @@ export class PiSync {
         const completeSource = () => {
           if (!conflicting) succeed(candidate.configured, candidate.path);
         };
-        const preferRequests = canonical || requestSessions.has(metadata.sessionId);
+        const preferRequests =
+          canonical ||
+          (requestSessions.has(metadata.sessionId) && !hiddenSessions.has(metadata.sessionId));
         const existingActive = (await this.storage.listPiGenerations(id)).find(
           (item) => item.active,
         );
@@ -2074,7 +2144,7 @@ export class PiSync {
                     expectedOffset: offset,
                     offset: batch.offset,
                     entries: batch.entries,
-                    preferRequests: true,
+                    preferRequests: !hiddenSessions.has(metadata.sessionId),
                     checkpoint,
                   });
                   offset = batch.offset;
@@ -2095,7 +2165,7 @@ export class PiSync {
               expectedOffset: offset,
               offset: value.offset,
               entries: [],
-              preferRequests: true,
+              preferRequests: !hiddenSessions.has(metadata.sessionId),
               checkpoint: { ...checkpoint, hash: value.hash },
             });
           const hidden = (await this.storage.listHiddenPiSessions()).find(
@@ -2165,6 +2235,14 @@ export class PiSync {
               : undefined;
           if (this.stopped) break;
           const requestIds: string[] = [];
+          let capturedActivity = false;
+          const recordRequestId = (input: PiRequestImport, result?: unknown) => {
+            // Ambiguous calls below minOffset are re-emitted to refresh captureFallback; they
+            // predate the hidden baseline and are not evidence of new activity.
+            if (proof === undefined || input.entryOffset < proof.offset) return;
+            if (result === 'captured') capturedActivity = true;
+            else requestIds.push(input.id);
+          };
           if (canonical && (!hidden || proof)) {
             const save = this.storage.importPiRequest?.bind(this.storage);
             if (!save) throw new Error('Storage does not support canonical Pi request imports');
@@ -2199,13 +2277,15 @@ export class PiSync {
               },
               async (input) => {
                 const result = await save(input);
-                requestIds.push(input.id);
+                recordRequestId(input, result);
                 return result;
               },
               this.controller.signal,
               async (inputs) => {
                 const result = await this.savePiRequests(inputs);
-                requestIds.push(...inputs.map((input) => input.id));
+                const results = Array.isArray(result) ? result : [];
+                for (const [index, input] of inputs.entries())
+                  recordRequestId(input, results[index]);
                 return result;
               },
               (job, batch) => {
@@ -2231,7 +2311,7 @@ export class PiSync {
               expectedOffset: value.offset,
               offset: value.offset,
               entries: [],
-              preferRequests: true,
+              preferRequests: canonical || !hiddenSessions.has(metadata.sessionId),
               checkpoint: {
                 ...checkpoint,
                 ...(canonical && (!hidden || proof)
@@ -2275,11 +2355,8 @@ export class PiSync {
             await update();
             continue;
           }
-          await this.storage.activatePiGeneration(
-            id,
-            currentGeneration,
-            proof ? { ...proof, requestIds } : undefined,
-          );
+          const activationProof = proof ? { ...proof, requestIds, capturedActivity } : undefined;
+          await this.storage.activatePiGeneration(id, currentGeneration, activationProof);
           const activatedGeneration = currentGeneration;
           generation = undefined;
           const verified = this.verifiedFiles.get(candidate.path);

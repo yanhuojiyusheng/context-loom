@@ -871,6 +871,7 @@ export function createLoomServer({
     startOfflineReplay: () => {
       void replayOffline();
     },
+    startTrashCleanup: homeRoutes.startTrashCleanup,
     beginShutdown: () => {
       void stopBackground();
     },

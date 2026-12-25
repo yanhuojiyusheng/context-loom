@@ -857,6 +857,17 @@ function* sessionCostTotalsSteps(
           .map((row) => String(row.session_id))
       : [],
   );
+  const trashedLoomKeys = new Set<string>(
+    ctx.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'").get()
+      ? ctx.db
+          .prepare("SELECT key FROM session_trash WHERE kind='loom'")
+          .all()
+          .map((row) => String(row.key))
+      : [],
+  );
+  const recordsCoveredByTrash = (session: string) =>
+    (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) ||
+    (trashedLoomKeys.has(`captured:${session}`) && deletedCostKeys.has(`captured:${session}`));
   const unscoped = ctx.db
     .prepare('SELECT 1 AS present FROM records WHERE session_id IS NULL LIMIT 1')
     .get();
@@ -871,7 +882,7 @@ function* sessionCostTotalsSteps(
     }
     for (const [session, records] of grouped) {
       recordSessions.add(session);
-      if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
+      if (recordsCoveredByTrash(session)) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
@@ -891,7 +902,7 @@ function* sessionCostTotalsSteps(
     for (const row of rows) {
       const session = String(row.session);
       recordSessions.add(session);
-      if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
+      if (recordsCoveredByTrash(session)) continue;
       const matching = sourcesBySession.get(session) ?? [];
       if (matching.length === 1 && matching[0]?.hidden) continue;
       scopes.push({
@@ -906,7 +917,12 @@ function* sessionCostTotalsSteps(
     const session = String(source.sessionId);
     if (trashedLoomSessions.has(session) && deletedCostKeys.has(`session:${session}`)) continue;
     if (source.hidden && sourcesBySession.get(session)?.length === 1) continue;
-    if (sourcesBySession.get(session)?.length === 1 && recordSessions.has(session)) continue;
+    if (
+      sourcesBySession.get(session)?.length === 1 &&
+      recordSessions.has(session) &&
+      !recordsCoveredByTrash(session)
+    )
+      continue;
     scopes.push({
       scope: `source:${String(source.id)}`,
       source,

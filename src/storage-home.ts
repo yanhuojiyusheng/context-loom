@@ -80,8 +80,18 @@ export interface HomeDeletePiSourceCandidate {
   inProgress: boolean;
 }
 
+export interface PreservedPiArchive {
+  sessionId: string;
+  sourceId: string;
+  path: string;
+  root: string;
+  identity: string | null;
+  archive: ArchivedPiFileMeta;
+}
+
 export interface DeleteHomeSessionsOptions {
   archivedPiFiles?: Record<string, ArchivedPiFileMeta>;
+  preservedPiArchives?: PreservedPiArchive[];
   skipKeys?: string[];
   skipSessions?: string[];
 }
@@ -168,6 +178,7 @@ export function deleteHomeSessions(
   const skipKeySet = new Set(options.skipKeys ?? []);
   const skipSessionSet = new Set(options.skipSessions ?? []);
   const archivedPiFiles = options.archivedPiFiles ?? {};
+  const preservedPiArchives = options.preservedPiArchives ?? [];
   const targets = Array.isArray(input)
     ? input
     : ctx
@@ -265,6 +276,29 @@ export function deleteHomeSessions(
   );
   const readPiBodies = ctx.db.prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?');
   ctx.transaction(() => {
+    const sourceSnapshots = new Map<
+      string,
+      {
+        activeSources: Array<Record<string, unknown>>;
+        availableSources: Array<Record<string, unknown>>;
+      }
+    >();
+    const readSourceSnapshot = (sessionId: string) => {
+      const cached = sourceSnapshots.get(sessionId);
+      if (cached) return cached;
+      const activeSources = ctx.db
+        .prepare(
+          "SELECT id, session_id, path, root, identity, status FROM pi_sources WHERE session_id=? AND status<>'cleaned'",
+        )
+        .all(sessionId) as Array<Record<string, unknown>>;
+      const snapshot = {
+        activeSources,
+        availableSources: activeSources.filter((row) => row.status === 'available'),
+      };
+      sourceSnapshots.set(sessionId, snapshot);
+      return snapshot;
+    };
+    const cleanedSourceIds = new Set<string>();
     for (const target of targets) {
       const sessionId = target.sessionId;
       if (!sessionId) continue;
@@ -272,12 +306,7 @@ export function deleteHomeSessions(
       if (target.key && skipKeySet.has(target.key)) continue;
       const requestedSourceId =
         typeof target.sourceId === 'string' && target.sourceId ? target.sourceId : null;
-      const activeSources = ctx.db
-        .prepare(
-          "SELECT id, session_id, path, root, identity, status FROM pi_sources WHERE session_id=? AND status<>'cleaned'",
-        )
-        .all(sessionId);
-      const availableSources = activeSources.filter((row) => row.status === 'available');
+      const { activeSources, availableSources } = readSourceSnapshot(sessionId);
       const matchedAvailable = requestedSourceId
         ? availableSources.find((row) => String(row.id) === requestedSourceId)
         : availableSources.length === 1
@@ -300,6 +329,7 @@ export function deleteHomeSessions(
       }
       if (matchedAvailable) {
         const sourceId = String(matchedAvailable.id);
+        if (cleanedSourceIds.has(sourceId)) continue;
         const key = isConflictRow ? `source:${sourceId}` : `session:${sessionId}`;
         if (skipKeySet.has(key)) continue;
         const archivedMeta = archivedPiFiles[sourceId];
@@ -330,12 +360,13 @@ export function deleteHomeSessions(
           (typeof sourceCwdRow?.cwd === 'string' && sourceCwdRow.cwd.trim()
             ? sourceCwdRow.cwd.trim()
             : null);
+        const rowConflict = isConflictRow || Boolean(snapshot?.conflict);
         const homeSnapshot: HomeSessionRow = snapshot
           ? {
               key,
               sessionId,
               sourceId,
-              conflict: Boolean(snapshot.conflict),
+              conflict: rowConflict,
               ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
               sessionName: snapshot.sessionName ?? null,
               firstUser: snapshot.firstUser ?? null,
@@ -349,7 +380,7 @@ export function deleteHomeSessions(
               model: snapshot.model,
               updated: snapshot.updated,
               cost: snapshot.cost,
-              source: compactSource(snapshot.source, fallback, Boolean(snapshot.conflict)),
+              source: compactSource(snapshot.source, fallback, rowConflict),
               loomDeleted: true,
               trashKind: 'pi',
               deletedAt,
@@ -360,7 +391,7 @@ export function deleteHomeSessions(
               key,
               sessionId,
               sourceId,
-              conflict: isConflictRow,
+              conflict: rowConflict,
               ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
               sessionName: null,
               firstUser: null,
@@ -372,21 +403,33 @@ export function deleteHomeSessions(
               model: null,
               updated: null,
               cost: { amount: 0, covered: 0, count: 0 },
-              source: compactSource(undefined, fallback, isConflictRow),
+              source: compactSource(undefined, fallback, rowConflict),
               loomDeleted: true,
               trashKind: 'pi',
               deletedAt,
               expiresAt,
               ...(archivedMeta ? { piFileArchived: archivedMeta } : {}),
             };
-        const costSnapshot = ctx.snapshotSessionCostTotal(key, sessionId, sourceId, isConflictRow);
+        const capturedTrashed = Boolean(
+          ctx.db.prepare('SELECT 1 FROM session_trash WHERE key=?').get(`captured:${sessionId}`),
+        );
+        // Records held by captured trash stay in the database and remain covered by that
+        // trash row's snapshot; only the Pi history is removed with this source.
+        const costSnapshot = ctx.snapshotSessionCostTotal(
+          key,
+          sessionId,
+          sourceId,
+          isConflictRow || capturedTrashed,
+        );
         if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
           upsertDeletedCost.run(key, sessionId, sourceId, JSON.stringify(costSnapshot), deletedAt);
         }
         if (!isConflictRow) {
-          recordDeletedRequests(sessionId, true);
-          for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
-            deletedBodies.push(row);
+          if (!capturedTrashed) {
+            recordDeletedRequests(sessionId, true);
+            for (const row of removeRecords.all(sessionId) as unknown as RecordBodies[])
+              deletedBodies.push(row);
+          }
           ctx.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
         }
         for (const row of readPiBodies.all(sourceId)) {
@@ -397,6 +440,7 @@ export function deleteHomeSessions(
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
         clearCostTotals(sessionId, sourceId);
         ctx.db.prepare("UPDATE pi_sources SET status='cleaned' WHERE id=?").run(sourceId);
+        cleanedSourceIds.add(sourceId);
         if (!isConflictRow) {
           ctx.db
             .prepare(
@@ -426,8 +470,21 @@ export function deleteHomeSessions(
         continue;
       }
       // Loom-only session: move into the 7-day recycle bin so it can be restored before expiry.
-      const key = `session:${sessionId}`;
-      if (ctx.db.prepare('SELECT 1 FROM session_trash WHERE key=?').get(key)) continue;
+      const sessionKey = `session:${sessionId}`;
+      const key = availableSources.length > 0 ? `captured:${sessionId}` : sessionKey;
+      const existingTrash = ctx.db
+        .prepare('SELECT kind, source_id FROM session_trash WHERE key=?')
+        .get(key) as { kind?: unknown; source_id?: unknown } | undefined;
+      if (existingTrash) {
+        if (
+          key === sessionKey &&
+          String(existingTrash.kind) === 'pi' &&
+          existingTrash.source_id !== null
+        ) {
+          renameCollidingPiTrashRow(ctx, sessionId);
+        }
+        if (ctx.db.prepare('SELECT 1 FROM session_trash WHERE key=?').get(key)) continue;
+      }
       const hasRecords = Boolean(
         ctx.db.prepare('SELECT 1 FROM records WHERE session_id=? LIMIT 1').get(sessionId),
       );
@@ -435,11 +492,12 @@ export function deleteHomeSessions(
       if (!hasRecords && !missingSources.length) continue;
       const existingRow = ctx.db
         .prepare('SELECT summary FROM home_session_rows WHERE key=?')
-        .get(key);
+        .get(sessionKey);
       const computedRows = existingRow ? undefined : buildHomeRows(ctx, sessionId, false);
       const snapshot = existingRow
         ? (JSON.parse(String(existingRow.summary)) as HomeSessionRow)
-        : computedRows?.find((row) => row.key === key);
+        : (computedRows?.find((row) => row.key === sessionKey) ??
+          computedRows?.find((row) => row.key === key));
       const homeSnapshot: HomeSessionRow = snapshot
         ? {
             ...snapshot,
@@ -495,6 +553,97 @@ export function deleteHomeSessions(
         expiresAt,
       );
       deleted.push(sessionId);
+      touchedSessions.add(sessionId);
+      mutated = true;
+    }
+    for (const preserved of preservedPiArchives) {
+      const { sessionId, sourceId, archive } = preserved;
+      if (!sessionId || !sourceId || !archive?.archiveName) continue;
+      const key = `archive:${archive.archiveName}`;
+      const existingRow = ctx.db
+        .prepare('SELECT summary FROM home_session_rows WHERE key=?')
+        .get(`session:${sessionId}`);
+      const existingConflictRow = existingRow
+        ? undefined
+        : ctx.db
+            .prepare('SELECT summary FROM home_session_rows WHERE key=?')
+            .get(`source:${sourceId}`);
+      const computedRows =
+        existingRow || existingConflictRow ? undefined : buildHomeRows(ctx, sessionId, false);
+      const snapshot = existingRow
+        ? (JSON.parse(String(existingRow.summary)) as HomeSessionRow)
+        : existingConflictRow
+          ? (JSON.parse(String(existingConflictRow.summary)) as HomeSessionRow)
+          : (computedRows?.find((row) => row.sourceId === sourceId) ??
+            computedRows?.find((row) => row.sessionId === sessionId));
+      const fallback = {
+        id: sourceId,
+        sessionId,
+        path: preserved.path,
+        root: preserved.root,
+      };
+      const homeSnapshot: HomeSessionRow = snapshot
+        ? {
+            key,
+            sessionId,
+            sourceId,
+            conflict: Boolean(snapshot.conflict),
+            ...(typeof snapshot.cwd === 'string' && snapshot.cwd.trim()
+              ? { cwd: snapshot.cwd.trim() }
+              : {}),
+            sessionName: snapshot.sessionName ?? null,
+            firstUser: snapshot.firstUser ?? null,
+            ...(snapshot.titleResolved ? { titleResolved: true } : {}),
+            ...(snapshot.piCapture ? { piCapture: snapshot.piCapture } : {}),
+            question: snapshot.question ?? null,
+            requests: snapshot.requests,
+            interrupted: snapshot.interrupted,
+            tokens: snapshot.tokens,
+            tokenCount: snapshot.tokenCount,
+            model: snapshot.model,
+            updated: snapshot.updated,
+            cost: snapshot.cost,
+            source: compactSource(snapshot.source, fallback, Boolean(snapshot.conflict)),
+            loomDeleted: true,
+            trashKind: 'pi',
+            deletedAt,
+            expiresAt,
+            piFileArchived: archive,
+          }
+        : {
+            key,
+            sessionId,
+            sourceId,
+            conflict: false,
+            sessionName: null,
+            firstUser: null,
+            question: null,
+            requests: 0,
+            interrupted: 0,
+            tokens: null,
+            tokenCount: 0,
+            model: null,
+            updated: null,
+            cost: { amount: 0, covered: 0, count: 0 },
+            source: compactSource(undefined, fallback, false),
+            loomDeleted: true,
+            trashKind: 'pi',
+            deletedAt,
+            expiresAt,
+            piFileArchived: archive,
+          };
+      upsertTrash.run(
+        key,
+        'pi',
+        sessionId,
+        sourceId,
+        preserved.path,
+        preserved.root,
+        preserved.identity,
+        JSON.stringify(homeSnapshot),
+        deletedAt,
+        expiresAt,
+      );
       touchedSessions.add(sessionId);
       mutated = true;
     }
@@ -615,12 +764,43 @@ export function listTrashedSessions(
   });
 }
 
+function renameCollidingPiTrashRow(ctx: StorageHomeContext, sessionId: string): void {
+  const sessionKey = `session:${sessionId}`;
+  const row = ctx.db
+    .prepare(
+      "SELECT key, source_id, summary FROM session_trash WHERE key=? AND kind='pi' AND session_id=?",
+    )
+    .get(sessionKey, sessionId) as
+    | { key?: unknown; source_id?: unknown; summary?: unknown }
+    | undefined;
+  if (!row || row.source_id === null || row.source_id === undefined) return;
+  const sourceKey = `source:${String(row.source_id)}`;
+  if (ctx.db.prepare('SELECT 1 FROM session_trash WHERE key=?').get(sourceKey)) return;
+  let summary = row.summary === null || row.summary === undefined ? null : String(row.summary);
+  if (summary) {
+    try {
+      const parsed = JSON.parse(summary) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        parsed.key = sourceKey;
+        summary = JSON.stringify(parsed);
+      }
+    } catch {
+      // Keep the stored summary untouched when it is not valid JSON.
+    }
+  }
+  ctx.db
+    .prepare('UPDATE session_trash SET key=?, summary=? WHERE key=?')
+    .run(sourceKey, summary, sessionKey);
+  ctx.db.prepare('UPDATE deleted_session_costs SET key=? WHERE key=?').run(sourceKey, sessionKey);
+}
+
 export function restoreTrashedSession(
   ctx: StorageHomeContext,
   key: string,
   currentIdentity?: string,
 ): boolean {
   ctx.home();
+  const piBodyIds: number[] = [];
   const restored = ctx.transaction(() => {
     const trashed = ctx.db
       .prepare('SELECT kind, session_id, source_id, identity FROM session_trash WHERE key=?')
@@ -630,7 +810,6 @@ export function restoreTrashedSession(
     ctx.clearOverviewSnapshot(false);
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
     ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
-    ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id=?').run(sessionId);
     if (trashed.kind === 'pi' && trashed.source_id !== null) {
       const sourceId = String(trashed.source_id);
       const sameIdentity = !currentIdentity || currentIdentity === String(trashed.identity);
@@ -646,14 +825,48 @@ export function restoreTrashedSession(
             .run(sourceId);
         }
       } else {
-        ctx.db.prepare("DELETE FROM pi_sources WHERE id=? AND status='cleaned'").run(sourceId);
+        for (const row of ctx.db
+          .prepare('SELECT body FROM pi_entry_bodies WHERE source_id=?')
+          .all(sourceId)) {
+          if (row.body != null) piBodyIds.push(Number(row.body));
+        }
+        ctx.db.prepare('DELETE FROM pi_sources WHERE id=?').run(sourceId);
+        ctx.db
+          .prepare(
+            `DELETE FROM pi_hidden WHERE session_id=?
+              AND (source_id=? OR NOT EXISTS (
+                SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned'
+              ))`,
+          )
+          .run(sessionId, sourceId, sessionId);
+        ctx.db
+          .prepare(
+            `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+          )
+          .run(
+            `source:${sourceId}`,
+            `row:source:${sourceId}`,
+            `session:${sessionId}`,
+            'clones:global',
+            'clones:group',
+          );
       }
     } else {
+      renameCollidingPiTrashRow(ctx, sessionId);
       ctx.home().refreshSessions([sessionId]);
     }
+    ctx.db
+      .prepare(
+        `DELETE FROM pi_cleaned_sessions WHERE session_id=?
+          AND NOT EXISTS (SELECT 1 FROM pi_sources WHERE session_id=? AND status='cleaned')`,
+      )
+      .run(sessionId, sessionId);
     return true;
   });
-  if (restored) ctx.bumpOverviewRevision();
+  if (restored) {
+    if (piBodyIds.length) ctx.content.release(piBodyIds);
+    ctx.bumpOverviewRevision();
+  }
   return restored;
 }
 
@@ -672,12 +885,13 @@ function purgeTrashEntriesInTransaction(
   ctx: StorageHomeContext,
   items: Array<{ key: string; kind: string; sessionId: string; summary?: string | null }>,
   nowIso: string,
-): { purged: string[]; blocked: string[]; archivedFiles: string[] } {
+): { purged: string[]; blocked: string[]; activeBlocked: string[]; archivedFiles: string[] } {
   const deletedBodies: RecordBodies[] = [];
   const piBodyIds: number[] = [];
   const touchedSessions = new Set<string>();
   const purged: string[] = [];
   const blocked: string[] = [];
+  const activeBlocked: string[] = [];
   const archivedFiles: string[] = [];
   const removeRecords = ctx.db.prepare(
     'DELETE FROM records WHERE session_id=? RETURNING request,forwarded_request,response,raw_response',
@@ -692,6 +906,19 @@ function purgeTrashEntriesInTransaction(
           .get(sessionId)
       ) {
         blocked.push(sessionId);
+        continue;
+      }
+      // A captured row can be purged while active Pi sources still own this session. Their
+      // records must not be deleted (or fenced with deleted_requests) from under them.
+      if (
+        key === `captured:${sessionId}` &&
+        ctx.db
+          .prepare("SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1")
+          .get(sessionId) &&
+        ctx.db.prepare('SELECT 1 FROM records WHERE session_id=? LIMIT 1').get(sessionId)
+      ) {
+        blocked.push(sessionId);
+        activeBlocked.push(sessionId);
         continue;
       }
       const hasArchivedCost = Boolean(
@@ -779,13 +1006,13 @@ function purgeTrashEntriesInTransaction(
     if (piBodyIds.length) ctx.content.release(piBodyIds);
     ctx.home().refreshSessions([...touchedSessions]);
   }
-  return { purged, blocked, archivedFiles };
+  return { purged, blocked, activeBlocked, archivedFiles };
 }
 
 export function purgeTrashedSessions(
   ctx: StorageHomeContext,
   input: HomeSessionDeleteInput,
-): { purged: string[]; blocked: string[]; archivedFiles: string[] } {
+): { purged: string[]; blocked: string[]; activeBlocked: string[]; archivedFiles: string[] } {
   ctx.home();
   const nowIso = new Date().toISOString();
   const result = ctx.transaction(() => {
@@ -846,20 +1073,41 @@ export function purgeExpiredTrash(
   let purgedCount = 0;
   let archivedFiles: string[] = [];
   const remaining = ctx.transaction(() => {
-    const expired = ctx.db
-      .prepare(
-        'SELECT key, kind, session_id, summary FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?',
-      )
-      .all(nowIso, limit)
-      .map((row) => ({
+    const firstPage = ctx.db.prepare(
+      'SELECT key, kind, session_id, summary, expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
+    );
+    const nextPage = ctx.db.prepare(
+      'SELECT key, kind, session_id, summary, expires_at FROM session_trash WHERE expires_at <= ? AND (expires_at > ? OR (expires_at = ? AND key > ?)) ORDER BY expires_at ASC, key ASC LIMIT ?',
+    );
+    let cursorExpires: string | null = null;
+    let cursorKey: string | null = null;
+    while (purgedCount < limit) {
+      const batchSize = limit - purgedCount;
+      const rows = (
+        cursorExpires === null
+          ? firstPage.all(nowIso, batchSize)
+          : nextPage.all(nowIso, cursorExpires, cursorExpires, cursorKey, batchSize)
+      ) as Array<{
+        key: unknown;
+        kind: unknown;
+        session_id: unknown;
+        summary: unknown;
+        expires_at: unknown;
+      }>;
+      if (rows.length === 0) break;
+      const last = rows[rows.length - 1] as { key: unknown; expires_at: unknown };
+      cursorExpires = String(last.expires_at);
+      cursorKey = String(last.key);
+      const expired = rows.map((row) => ({
         key: String(row.key),
         kind: String(row.kind),
         sessionId: String(row.session_id),
         summary: row.summary === null ? null : String(row.summary),
       }));
-    const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
-    purgedCount = purgedResult.purged.length;
-    archivedFiles = purgedResult.archivedFiles;
+      const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
+      purgedCount += purgedResult.purged.length;
+      archivedFiles.push(...purgedResult.archivedFiles);
+    }
     return Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)
         ?.n ?? 0,
@@ -1118,13 +1366,17 @@ export function buildHomeRows(
         ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
       };
     };
+    const capturedTrashed = deletedRows.some(
+      (item) => item.kind === 'loom' && item.key === `captured:${session}`,
+    );
+    const visibleRecords: typeof records = capturedTrashed ? [] : records;
     const activeRows =
       sources.length <= 1
-        ? records.length || sources.length
-          ? [make(records, sources[0], false)]
+        ? visibleRecords.length || sources.length
+          ? [make(visibleRecords, sources[0], false)]
           : []
         : [
-            ...(records.length ? [make(records, undefined, false)] : []),
+            ...(visibleRecords.length ? [make(visibleRecords, undefined, false)] : []),
             ...sources.map((source) => make([], source, true)),
           ];
     if (!deletedRows.length) return activeRows;
@@ -1177,7 +1429,9 @@ export function homeSessionPage(
     sort === 'model'
       ? `, COALESCE(${latestModel('responseModel')}, ${latestModel('model')}) AS model`
       : '';
-  const cte = `WITH source_counts AS (
+  const cte = `WITH loom_trashed AS (
+      SELECT DISTINCT session_id FROM session_trash WHERE kind = 'loom'
+    ), source_counts AS (
       SELECT session_id, COUNT(*) AS n FROM pi_sources WHERE status <> 'cleaned' GROUP BY session_id
     ), source_rows AS (
       SELECT s.id, s.session_id, s.path, c.n, s.active_generation AS generation,
@@ -1189,7 +1443,9 @@ export function homeSessionPage(
       WHERE s.status <> 'cleaned'
     ), captured AS (
       SELECT session_id, MAX(created_at) AS updated, COUNT(*) AS requests${tokenColumns}${modelColumn}
-      FROM records WHERE session_id IS NOT NULL GROUP BY session_id
+      FROM records WHERE session_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM loom_trashed lt WHERE lt.session_id = records.session_id)
+      GROUP BY session_id
     ), normal_ids AS (
       SELECT session_id FROM captured UNION SELECT session_id FROM source_rows WHERE n=1
     ), rows AS (

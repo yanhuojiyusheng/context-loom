@@ -20,6 +20,7 @@ import { readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
+import type { PreservedPiArchive } from './storage-home.ts';
 
 export type HomeRoutesDeps = {
   storage: AsyncStorage;
@@ -372,6 +373,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         touchesPi = targets.some(
           (item) => typeof item.sourceId === 'string' && item.sourceId.length > 0,
         );
+        const resolvedCandidates = await storage.resolveHomeDeletePiSources(deleteInput);
+        if (resolvedCandidates.length > 0) touchesPi = true;
       }
       const requiresPiLock = touchesPi || archivePiFiles;
       if (requiresPiLock && isPiMutation()) {
@@ -392,6 +395,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           }
         }
         const activeBlocked: string[] = [];
+        const inProgressBlocked: string[] = [];
         const piFileErrors: Array<{
           sessionId: string;
           sourceId: string;
@@ -400,23 +404,78 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }> = [];
         const archivedPiFiles: Record<string, ArchivedPiFileMeta> = {};
         const archivedRollback: Array<{
+          sessionId: string;
           sourceId: string;
           root: string;
           path: string;
+          identity: string | null;
           meta: ArchivedPiFileMeta;
         }> = [];
+        const preservedPiArchives: PreservedPiArchive[] = [];
         const skipKeys: string[] = [];
+        const candidates =
+          touchesPi || archivePiFiles ? await storage.resolveHomeDeletePiSources(deleteInput) : [];
+        const rollbackArchived = async (sourceIds?: Set<string>) => {
+          for (let index = archivedRollback.length - 1; index >= 0; index -= 1) {
+            const entry = archivedRollback[index];
+            if (!entry) continue;
+            if (sourceIds && !sourceIds.has(entry.sourceId)) continue;
+            archivedRollback.splice(index, 1);
+            delete archivedPiFiles[entry.sourceId];
+            try {
+              await restoreArchivedPiFile({
+                dataDir,
+                roots,
+                resolvedRoot: entry.root,
+                filePath: entry.path,
+                archive: entry.meta,
+              });
+              await removeArchivedPiFile(dataDir, entry.meta.archiveName);
+            } catch (rollbackError) {
+              warnError('Failed to roll back archived Pi session file', rollbackError);
+              piFileErrors.push({
+                sessionId: entry.sessionId,
+                sourceId: entry.sourceId,
+                path: entry.path,
+                error: errorReason(rollbackError),
+              });
+              preservedPiArchives.push({
+                sessionId: entry.sessionId,
+                sourceId: entry.sourceId,
+                path: entry.path,
+                root: entry.root,
+                identity: entry.identity,
+                archive: entry.meta,
+              });
+            }
+          }
+        };
+        const persistPreservedArchives = async (entries: PreservedPiArchive[]) => {
+          if (!entries.length) return;
+          try {
+            await storage.deleteHomeSessions([], { preservedPiArchives: entries });
+          } catch (preserveError) {
+            warnError('Failed to persist preserved Pi session archive', preserveError);
+          }
+        };
 
-        if (archivePiFiles) {
-          const candidates = await storage.resolveHomeDeletePiSources(deleteInput);
+        if (candidates.length > 0) {
           for (const candidate of candidates) {
-            if (candidate.inProgress || isPiSessionActive(candidate.sessionId)) {
+            if (isPiSessionActive(candidate.sessionId)) {
               if (!activeBlocked.includes(candidate.sessionId)) {
                 activeBlocked.push(candidate.sessionId);
               }
               skipKeys.push(candidate.key);
               continue;
             }
+            if (candidate.inProgress) {
+              if (!inProgressBlocked.includes(candidate.sessionId)) {
+                inProgressBlocked.push(candidate.sessionId);
+              }
+              skipKeys.push(candidate.key);
+              continue;
+            }
+            if (!archivePiFiles) continue;
             try {
               const meta = await archiveAndRemovePiFile({
                 dataDir,
@@ -427,9 +486,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               });
               archivedPiFiles[candidate.sourceId] = meta;
               archivedRollback.push({
+                sessionId: candidate.sessionId,
                 sourceId: candidate.sourceId,
                 root: candidate.root,
                 path: candidate.path,
+                identity: candidate.identity,
                 meta,
               });
             } catch (error) {
@@ -442,42 +503,44 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               skipKeys.push(candidate.key);
             }
           }
-        }
-
-        const rollbackArchived = async (sourceIds?: Set<string>) => {
-          for (const entry of archivedRollback) {
-            if (sourceIds && !sourceIds.has(entry.sourceId)) continue;
-            try {
-              await restoreArchivedPiFile({
-                dataDir,
-                roots,
-                resolvedRoot: entry.root,
-                filePath: entry.path,
-                archive: entry.meta,
-              });
-              await removeArchivedPiFile(dataDir, entry.meta.archiveName);
-            } catch (rollbackError) {
-              warnError('Failed to roll back archived Pi session file', rollbackError);
+          if (archivePiFiles) {
+            for (const candidate of candidates) {
+              if (archivedPiFiles[candidate.sourceId] === undefined) continue;
+              if (!isPiSessionActive(candidate.sessionId)) continue;
+              await rollbackArchived(new Set([candidate.sourceId]));
+              if (!activeBlocked.includes(candidate.sessionId)) {
+                activeBlocked.push(candidate.sessionId);
+              }
+              skipKeys.push(candidate.key);
             }
           }
-        };
+        }
 
         let result: Awaited<ReturnType<AsyncStorage['deleteHomeSessions']>>;
+        const skipSessions = [...new Set([...activeBlocked, ...inProgressBlocked])];
         try {
           result = await storage.deleteHomeSessions(
             deleteInput,
-            archivePiFiles
+            archivePiFiles ||
+              skipKeys.length > 0 ||
+              skipSessions.length > 0 ||
+              preservedPiArchives.length > 0
               ? {
                   archivedPiFiles,
+                  preservedPiArchives,
                   skipKeys,
-                  skipSessions: activeBlocked,
+                  skipSessions,
                 }
               : undefined,
           );
         } catch (error) {
           if (archivedRollback.length) await rollbackArchived();
+          if (preservedPiArchives.length > 0) {
+            await persistPreservedArchives([...preservedPiArchives]);
+          }
           throw error;
         }
+        preservedPiArchives.length = 0;
 
         if (archivedRollback.length) {
           const purgedIds = new Set(result.purged.map((item) => item.sourceId));
@@ -485,15 +548,32 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             archivedRollback.filter((item) => !purgedIds.has(item.sourceId)).map((i) => i.sourceId),
           );
           if (unpurgedIds.size > 0) await rollbackArchived(unpurgedIds);
+          if (preservedPiArchives.length > 0) {
+            await persistPreservedArchives([...preservedPiArchives]);
+            preservedPiArchives.length = 0;
+          }
         }
 
         for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
-        const mergedBlocked = [...new Set([...result.blocked, ...activeBlocked])];
+        const mergedBlocked = [
+          ...new Set([...result.blocked, ...inProgressBlocked, ...activeBlocked]),
+        ];
         const archivedPiCount = result.purged.filter(
           (item) => archivedPiFiles[item.sourceId] !== undefined,
         ).length;
 
         if (!result.deleted.length && !result.purged.length) {
+          if (piFileErrors.length > 0) {
+            json(res, 409, {
+              error: piFileErrors[0]?.error ?? 'Failed to archive and remove the Pi session file.',
+              ...result,
+              blocked: mergedBlocked,
+              activeBlocked,
+              archivedPiCount: 0,
+              piFileErrors,
+            });
+            return true;
+          }
           if (activeBlocked.length > 0) {
             json(res, 409, {
               error:
@@ -506,18 +586,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             });
             return true;
           }
-          if (piFileErrors.length > 0) {
-            json(res, 409, {
-              error: piFileErrors[0]?.error ?? 'Failed to archive and remove the Pi session file.',
-              ...result,
-              blocked: mergedBlocked,
-              activeBlocked,
-              archivedPiCount: 0,
-              piFileErrors,
-            });
-            return true;
-          }
-          if (result.blocked.length > 0) {
+          if (result.blocked.length > 0 || inProgressBlocked.length > 0) {
             json(res, 409, {
               error: 'The selected session has an in-progress request and was not deleted.',
               ...result,
@@ -630,19 +699,24 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
-      const { archivedFiles, ...publicResult } = await storage.purgeTrashedSessions(purgeInput);
+      const { archivedFiles, activeBlocked, ...publicResult } =
+        await storage.purgeTrashedSessions(purgeInput);
       for (const archiveName of archivedFiles) {
         await removeArchivedPiFile(dataDir, archiveName);
       }
+      const publicBody = activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
       if (publicResult.blocked.length > 0 && publicResult.purged.length === 0) {
         json(res, 409, {
-          error: 'The selected session has an in-progress request and was not cleared.',
-          ...publicResult,
+          error:
+            activeBlocked.length > 0
+              ? 'The selected session is active in a running Pi process and was not cleared.'
+              : 'The selected session has an in-progress request and was not cleared.',
+          ...publicBody,
         });
         return true;
       }
       if (publicResult.purged.length > 0) invalidateHomeCosts();
-      json(res, 200, { ok: true, ...publicResult });
+      json(res, 200, { ok: true, ...publicBody });
       return true;
     }
     if (path === '/api/home/sessions/restore' && req.method === 'POST') {
@@ -746,10 +820,19 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }
         const loomItems = items.filter((item) => item.kind === 'loom');
         const piItems = items.filter((item) => item.kind === 'pi');
-        if (piItems.length > 0 && isPiMutation()) {
+        const needsPiLock = piItems.length > 0;
+        if (needsPiLock && isPiMutation()) {
           json(res, 409, { error: 'Session operation in progress' });
           return true;
         }
+        if (needsPiLock) setPiMutation(true);
+        let piLockHeld = needsPiLock;
+        const releasePiLock = () => {
+          if (!piLockHeld) return;
+          piLockHeld = false;
+          setPiMutation(false);
+          if (isSyncStarted()) sync.start(false);
+        };
         const restored: Array<{
           key: string;
           sessionId: string;
@@ -765,28 +848,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }> = [];
         let restoredFromArchiveCount = 0;
 
-        for (const item of loomItems) {
-          const ok = await storage.restoreTrashedSession(item.key);
-          if (ok) {
-            restored.push({
-              key: item.key,
-              sessionId: item.sessionId,
-              sourceId: item.sourceId,
-              kind: 'loom',
-            });
-          } else {
-            failed.push({
-              key: item.key,
-              sessionId: item.sessionId,
-              sourceId: item.sourceId,
-              error: 'Session record not found in trash.',
-            });
-          }
-        }
-
-        if (piItems.length > 0) {
-          setPiMutation(true);
-          try {
+        try {
+          if (piItems.length > 0) {
             await sync.stop();
             if (isShuttingDown()) {
               json(res, 503, { error: 'Context Loom is stopping', retry: true });
@@ -870,7 +933,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 restoredFromArchiveCount++;
               }
               sync.forgetSource(item.sourceId, item.path);
-              await sync.scan('all', { root: verified.configuredRoot, path: item.path });
+              await sync.scan('all', {
+                root: verified.configuredRoot,
+                path: item.path,
+                allowCleanedSession: true,
+              });
               restoredPiSessionIds.push(item.sessionId);
               restored.push({
                 key: item.key,
@@ -883,10 +950,27 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             if (restoredPiSessionIds.length > 0) {
               await storage.refreshHomeSessions(restoredPiSessionIds);
             }
-          } finally {
-            setPiMutation(false);
-            if (isSyncStarted()) sync.start(false);
           }
+          for (const item of loomItems) {
+            const ok = await storage.restoreTrashedSession(item.key);
+            if (ok) {
+              restored.push({
+                key: item.key,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                kind: 'loom',
+              });
+            } else {
+              failed.push({
+                key: item.key,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: 'Session record not found in trash.',
+              });
+            }
+          }
+        } finally {
+          releasePiLock();
         }
 
         if (restored.length === 0 && failed.length > 0) {
@@ -1006,7 +1090,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           await removeArchivedPiFile(dataDir, archivedPi.archiveName);
         }
         sync.forgetSource(trashed.sourceId, trashed.path);
-        await sync.scan('all', { root: verified.configuredRoot, path: trashed.path });
+        await sync.scan('all', {
+          root: verified.configuredRoot,
+          path: trashed.path,
+          allowCleanedSession: true,
+        });
         await storage.refreshHomeSessions([trashed.sessionId]);
         invalidateHomeCosts();
         json(res, 200, {
@@ -1090,10 +1178,45 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           filter,
         );
         warmHomeCache();
+        const hiddenRows = await storage.listHiddenPiSessions();
+        const hiddenSourceIds = hiddenRows.flatMap((row) =>
+          row.sourceId == null ? [] : [String(row.sourceId)],
+        );
+        const hiddenSources = new Map(
+          (hiddenSourceIds.length ? await storage.listPiSources(hiddenSourceIds) : []).map(
+            (source) => [String(source.id), source],
+          ),
+        );
+        const unresolvedSessions = new Set(
+          hiddenRows.filter((row) => row.sourceId == null).map((row) => String(row.sessionId)),
+        );
+        const unresolvedSources = new Map(
+          (unresolvedSessions.size ? await storage.listPiSources() : [])
+            .filter(
+              (source) =>
+                unresolvedSessions.has(String(source.sessionId)) && source.status !== 'cleaned',
+            )
+            .map((source) => [String(source.sessionId), source]),
+        );
+        const hidden = hiddenRows.flatMap((row) => {
+          const source =
+            row.sourceId == null
+              ? unresolvedSources.get(String(row.sessionId))
+              : hiddenSources.get(String(row.sourceId));
+          if (!source || source.status === 'cleaned') return [];
+          return [
+            {
+              ...source,
+              sessionId: String(row.sessionId),
+              hidden: true,
+              hiddenBaselineEstablished: row.baselineHash != null,
+            },
+          ];
+        });
         await sendJson(res, 200, {
           ...result,
           format: 'summary',
-          hidden: await storage.listHiddenPiSessions(),
+          hidden,
         });
         return true;
       }

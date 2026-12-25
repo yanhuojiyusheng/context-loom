@@ -474,7 +474,9 @@ export function* reconstructPiRequests(
   }
   let lastProjected: { parentId: string; messages: PiRecord[] } | undefined;
   for (const entry of responses) {
-    if (entry.offset < minOffset) continue;
+    // An earlier entry whose reply was ambiguous with a newer sibling must be re-emitted when a
+    // later incremental scan resolves the ambiguity, so its stored captureFallback can be updated.
+    if (entry.offset < minOffset && !ambiguous.has(entry.id)) continue;
     let messages: PiRecord[];
     if (entry.parentId === null) {
       messages = [];
@@ -562,6 +564,8 @@ export function* reconstructPiRequests(
           response: responseHash,
           captureFallback,
           createdAt,
+          provider,
+          branchId: entry.parentId,
         }),
       )
       .digest('hex');

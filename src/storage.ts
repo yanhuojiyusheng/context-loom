@@ -946,6 +946,7 @@ export class Storage {
   purgeTrashedSessions(input: HomeSessionDeleteInput): {
     purged: string[];
     blocked: string[];
+    activeBlocked: string[];
     archivedFiles: string[];
   } {
     return purgeTrashedSessionsImpl(this.homeContext(), input);

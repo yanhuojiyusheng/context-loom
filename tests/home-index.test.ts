@@ -461,6 +461,339 @@ test('hidden sessions and conflicting Pi sources retain their original row seman
   });
 });
 
+test('deleting captured requests keeps remaining conflicting Pi sources active', () => {
+  fixture((store) => {
+    add(store, 'a', 1);
+    const source = (id: string) =>
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    source('one');
+    source('two');
+    drain(store);
+    assert.equal(store.homeSummaryPage(0, 20).total, 3);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain(store);
+    assert.deepEqual(
+      store
+        .homeSummaryPage(0, 20)
+        .rows.map((row) => row.key)
+        .sort(),
+      ['source:one', 'source:two'],
+    );
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain(store);
+    const active = store.homeSummaryPage(0, 20);
+    assert.equal(active.total, 1);
+    assert.equal(active.rows[0]?.key, 'session:a');
+    assert.equal(active.rows[0]?.sourceId, 'two');
+    assert.equal(active.rows[0]?.loomDeleted, undefined);
+    const trash = store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash');
+    const byKey = new Map(trash.rows.map((row) => [row.key, row]));
+    assert.equal(byKey.get('captured:a')?.trashKind, 'loom');
+    assert.equal(byKey.get('captured:a')?.requests, 1);
+    assert.equal(byKey.get('source:one')?.trashKind, 'pi');
+    const blockedPurge = store.purgeTrashedSessions([{ sessionId: 'a', key: 'captured:a' }]);
+    drain(store);
+    assert.deepEqual(blockedPurge.blocked, ['a']);
+    assert.deepEqual(blockedPurge.activeBlocked, ['a']);
+    assert.deepEqual(blockedPurge.purged, []);
+    const afterPurge = store.homeSummaryPage(0, 20);
+    assert.equal(afterPurge.total, 1);
+    assert.equal(afterPurge.rows[0]?.sourceId, 'two');
+    assert.equal(store.list(['a']).length, 1);
+  });
+});
+
+test('purging captured trash without active Pi sources removes records', () => {
+  fixture((store) => {
+    add(store, 'a', 1);
+    for (const id of ['one', 'two']) {
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'session:a' }]);
+    drain(store);
+    const purged = store.purgeTrashedSessions([{ sessionId: 'a', key: 'captured:a' }]);
+    drain(store);
+    assert.deepEqual(purged.purged, ['captured:a']);
+    assert.deepEqual(purged.blocked, []);
+    assert.equal(store.list(['a']).length, 0);
+  });
+});
+
+test('captured trash keeps overview cost totals stable across source deletion and restore', () => {
+  fixture((store) => {
+    const summed = () => {
+      const totals = store.listSessionCostTotals();
+      return {
+        count: totals.reduce((n, item) => n + item.count, 0),
+        totalCount: totals.reduce((n, item) => n + item.totalCount, 0),
+        inputTokens: totals.reduce((n, item) => n + item.inputTokens, 0),
+        amount: totals.reduce((n, item) => n + item.amount, 0),
+      };
+    };
+    add(store, 'a', 1);
+    for (const id of ['one', 'two']) {
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    drain(store);
+    const before = summed();
+    assert.equal(before.count, 1);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain(store);
+    assert.deepEqual(summed(), before);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'session:a' }]);
+    drain(store);
+    assert.deepEqual(summed(), before);
+    assert.equal(store.restoreTrashedSession('captured:a'), true);
+    drain(store);
+    assert.deepEqual(summed(), before);
+    for (const row of store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').rows) {
+      if (row.trashKind === 'pi') store.purgeTrashedSessions([{ sessionId: 'a', key: row.key }]);
+    }
+    drain(store);
+    assert.deepEqual(summed(), before);
+    assert.equal(store.list(['a']).length, 1);
+  });
+});
+
+test('captured trash plus one remaining Pi source keeps both costs in overview totals', () => {
+  fixture((store) => {
+    const timestamp = '2026-11-14T00:00:00.000Z';
+    const addPi = (id: string, input: number) => {
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+      store.commitPiBatch({
+        sourceId: id,
+        generation: 0,
+        expectedOffset: 0,
+        offset: 1,
+        entries: [
+          {
+            id: `entry-${id}`,
+            parentId: null,
+            type: 'message',
+            timestamp,
+            offset: 0,
+            raw: {
+              type: 'message',
+              message: {
+                role: 'assistant',
+                model: 'workbuddy/deepseek-v4.1-flash',
+                usage: { input, output: 0, cacheRead: 0, cacheWrite: 0 },
+              },
+            },
+          },
+        ],
+      });
+    };
+    add(store, 'a', 1);
+    addPi('one', 1_000_000);
+    addPi('two', 2_000_000);
+    drain(store);
+    const amount = () =>
+      store.listSessionCostTotals().reduce((sum, item) => sum + item.amount, 0);
+    const before = amount();
+    assert.ok(before > 0);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain(store);
+    assert.ok(Math.abs(amount() - before) < 1e-9);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain(store);
+    assert.equal(store.list(['a']).length, 1);
+    assert.ok(Math.abs(amount() - before) < 1e-9);
+  });
+});
+
+test('expired trash purge skips blocked rows and reaches later entries', () => {
+  fixture((store, path) => {
+    for (const session of ['a', 'b']) {
+      add(store, session, 1);
+      for (const suffix of ['one', 'two']) {
+        store.putPiSource({
+          id: `source-${session}-${suffix}`,
+          sessionId: session,
+          path: `/${session}-${suffix}`,
+          root: '/',
+          identity: `${session}-${suffix}`,
+          status: 'available',
+        });
+      }
+      store.deleteHomeSessions([{ sessionId: session, key: `session:${session}` }]);
+    }
+    add(store, 'c', 1);
+    store.deleteHomeSessions([{ sessionId: 'c', key: 'session:c' }]);
+    drain(store);
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare('UPDATE session_trash SET expires_at = ?').run('2026-01-01T00:00:00.000Z');
+    } finally {
+      db.close();
+    }
+    const result = store.purgeExpiredTrash('2030-01-01T00:00:00.000Z', 2);
+    drain(store);
+    assert.equal(result.purged, 1);
+    assert.equal(result.remaining, 2);
+    assert.equal(store.list(['c']).length, 0);
+    assert.equal(store.list(['a']).length, 1);
+    assert.equal(store.list(['b']).length, 1);
+  });
+});
+
+test('deleting the last Pi source preserves records held by captured trash', () => {
+  fixture((store) => {
+    add(store, 'a', 1);
+    const source = (id: string) =>
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    source('one');
+    source('two');
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    drain(store);
+    const active = store.homeSummaryPage(0, 20);
+    assert.equal(active.rows[0]?.key, 'session:a');
+    assert.equal(active.rows[0]?.sourceId, 'two');
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'session:a' }]);
+    drain(store);
+    assert.equal(store.list(['a']).length, 1);
+    assert.equal(store.restoreTrashedSession('captured:a'), true);
+    drain(store);
+    const restored = store.homeSummaryPage(0, 20);
+    assert.equal(restored.rows.find((row) => row.key === 'session:a')?.requests, 1);
+    assert.equal(store.list(['a']).length, 1);
+  });
+});
+
+test('batch deleting a conflict session keeps captured records regardless of target order', () => {
+  for (const sourceFirst of [true, false]) {
+    fixture((store) => {
+      add(store, 'a', 1);
+      for (const id of ['one', 'two']) {
+        store.putPiSource({
+          id,
+          sessionId: 'a',
+          path: `/${id}`,
+          root: '/',
+          identity: id,
+          status: 'available',
+        });
+      }
+      drain(store);
+      const targets = [
+        { sessionId: 'a', sourceId: 'one', key: 'source:one' },
+        { sessionId: 'a', sourceId: 'two', key: 'source:two' },
+        { sessionId: 'a', key: 'session:a' },
+      ];
+      store.deleteHomeSessions(sourceFirst ? targets : [...targets].reverse());
+      drain(store);
+      const trashKeys = store
+        .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+        .rows.map((row) => row.key)
+        .sort();
+      assert.deepEqual(trashKeys, ['captured:a', 'source:one', 'source:two']);
+      assert.equal(store.list(['a']).length, 1);
+      assert.equal(store.restoreTrashedSession('captured:a'), true);
+      drain(store);
+      assert.equal(
+        store.homeSummaryPage(0, 20).rows.find((row) => row.key === 'session:a')?.requests,
+        1,
+      );
+      assert.equal(store.list(['a']).length, 1);
+    });
+  }
+});
+
+test('restoring captured trash disambiguates colliding pi keys and allows re-delete', () => {
+  fixture((store) => {
+    add(store, 'a', 1);
+    const source = (id: string) =>
+      store.putPiSource({
+        id,
+        sessionId: 'a',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    source('one');
+    source('two');
+    drain(store);
+    store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'one', key: 'source:one' }]);
+    store.deleteHomeSessions([{ sessionId: 'a', sourceId: 'two', key: 'session:a' }]);
+    drain(store);
+    assert.equal(store.restoreTrashedSession('captured:a'), true);
+    drain(store);
+    const trashKeys = store
+      .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+      .rows.map((row) => row.key)
+      .sort();
+    assert.deepEqual(trashKeys, ['source:one', 'source:two']);
+    assert.equal(store.homeSummaryPage(0, 20).rows[0]?.key, 'session:a');
+    assert.equal(
+      store.homeSessionPage(0, 20).rows.some((row) => row.sessionId === 'a'),
+      true,
+    );
+    const deleted = store.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    assert.deepEqual(deleted.deleted, ['a']);
+    drain(store);
+    assert.equal(
+      store.homeSessionPage(0, 20).rows.some((row) => row.sessionId === 'a'),
+      false,
+    );
+    assert.deepEqual(
+      store
+        .homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash')
+        .rows.map((row) => row.key)
+        .sort(),
+      ['session:a', 'source:one', 'source:two'],
+    );
+    assert.equal(store.restoreTrashedSession('session:a'), true);
+    drain(store);
+    assert.equal(
+      store.homeSessionPage(0, 20).rows.some((row) => row.sessionId === 'a'),
+      true,
+    );
+  });
+});
+
 test('session summary pages are bounded and preserve old full-list reads', () => {
   fixture((store) => {
     for (let n = 0; n < 8; n++) add(store, 'a', n);

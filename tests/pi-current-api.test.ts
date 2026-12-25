@@ -141,6 +141,14 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
         .state,
       'waiting',
     );
+    assert.equal(
+      (
+        (await (await fetch(`${base}/api/pi/current?session=session&instance=`)).json()) as {
+          state: string;
+        }
+      ).state,
+      'waiting',
+    );
     const demand = (await (await post('poll', hello)).json()) as {
       wanted: boolean;
       requestId: string;
@@ -182,6 +190,11 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
       snapshotId: string;
     };
     assert.equal(view.state, 'ready');
+    const emptyInstance = (await (
+      await fetch(`${base}/api/pi/current?session=session&instance=`)
+    ).json()) as { state: string; snapshotId: string };
+    assert.equal(emptyInstance.state, 'ready');
+    assert.equal(emptyInstance.snapshotId, view.snapshotId);
     assert.deepEqual(view.snapshot, {
       ...snapshot,
       contextFormat: 'request',
@@ -222,18 +235,30 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
     assert.deepEqual(object(compactContent[1]).image_url, { url: '' });
     assert.equal(object(object(compactContent[1]).loom).ref, 'messages[1].content[1]');
     assert((compact.tokens.imageUnits['messages[1].content[1]'] ?? 0) > 0);
-    const content = (await (
-      await fetch(
-        `${base}/api/pi/current/content?session=session&snapshot=${view.snapshotId}&path=messages[1].content[1]`,
-      )
-    ).json()) as { value: { image_url: { url: string } } };
+    const contentUrl = `${base}/api/pi/current/content?session=session&snapshot=${view.snapshotId}&path=messages[1].content[1]`;
+    const content = (await (await fetch(contentUrl)).json()) as {
+      value: { image_url: { url: string } };
+    };
     assert.equal(content.value.image_url.url, `data:image/png;base64,${image}`);
+    const editUrl = `${base}/api/sessions/session/context-edit`;
+    const baseline = (await (await fetch(editUrl)).json()) as {
+      preview: { baselineSource: string };
+    };
+    assert.equal(baseline.preview.baselineSource, 'pi-current');
     assert.deepEqual(await (await post('poll', hello)).json(), { wanted: false });
     const changed = { ...hello, revision: 2, branchId: 'compacted-leaf' };
     assert.equal(
       ((await (await post('poll', changed)).json()) as { wanted: boolean }).wanted,
       true,
     );
+    const staleBaseline = (await (await fetch(editUrl)).json()) as {
+      preview: { baselineSource: string };
+    };
+    assert.notEqual(staleBaseline.preview.baselineSource, 'pi-current');
+    const historical = (await (await fetch(contentUrl)).json()) as {
+      value: { image_url: { url: string } };
+    };
+    assert.equal(historical.value.image_url.url, `data:image/png;base64,${image}`);
     assert.equal(
       (await post('publish', { ...hello, requestId: demand.requestId, snapshot })).status,
       400,
