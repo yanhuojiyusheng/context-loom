@@ -315,3 +315,99 @@ test('legacy cleaned Pi sources without pi_cleaned_sessions metadata auto-revive
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('purge preserves hidden state for sessions with active Pi sources after single record deletion', () => {
+  const storage = new Storage(':memory:');
+  try {
+    for (const id of ['s1', 's2']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'session',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    const input = record();
+    storage.create(input);
+    storage.complete(input.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'source:s1' }]);
+    storage.hidePiSession('session');
+    assert.equal(storage.delete(input.id), true);
+    storage.purgeTrashedSessions([{ sessionId: 'session', key: 'captured:session' }]);
+    assert.deepEqual(
+      storage.listHiddenPiSessions().map((row) => row.sessionId),
+      ['session'],
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('expired trash purge preserves hidden state after retention pruning removes captured records', () => {
+  const storage = new Storage(':memory:');
+  try {
+    for (const id of ['s1', 's2']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'session',
+        path: `/${id}`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    const input = record();
+    storage.create(input);
+    storage.complete(input.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    storage.hidePiSession('session');
+    assert.equal(storage.pruneRecords({ keepLatest: 0 }).deleted, 1);
+    const result = storage.purgeExpiredTrash('2099-01-01T00:00:00.000Z');
+    assert.equal(result.purged, 1);
+    assert.equal(result.remaining, 0);
+    assert.deepEqual(
+      storage.listHiddenPiSessions().map((row) => row.sessionId),
+      ['session'],
+    );
+  } finally {
+    storage.close();
+  }
+});
+
+test('purging a Loom trash row preserves hidden state after a missing Pi source becomes available', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.putPiSource({
+      id: 's1',
+      sessionId: 'session',
+      path: '/s1',
+      root: '/',
+      identity: 's1',
+      status: 'missing',
+    });
+    const input = record();
+    storage.create(input);
+    storage.complete(input.id, completion);
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    storage.putPiSource({
+      id: 's1',
+      sessionId: 'session',
+      path: '/s1',
+      root: '/',
+      identity: 's1',
+      status: 'available',
+    });
+    storage.hidePiSession('session');
+    const result = storage.purgeTrashedSessions([{ sessionId: 'session', key: 'session:session' }]);
+    assert.deepEqual(result.purged, ['session:session']);
+    assert.deepEqual(
+      storage.listHiddenPiSessions().map((row) => row.sessionId),
+      ['session'],
+    );
+  } finally {
+    storage.close();
+  }
+});

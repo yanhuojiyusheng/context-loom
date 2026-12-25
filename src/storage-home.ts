@@ -987,7 +987,14 @@ function purgeTrashEntriesInTransaction(
           )
           .run(sessionId, nowIso);
       }
-      ctx.db.prepare('DELETE FROM pi_hidden WHERE session_id=?').run(sessionId);
+      ctx.db
+        .prepare(
+          `DELETE FROM pi_hidden WHERE session_id=?
+            AND NOT EXISTS (
+              SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned'
+            )`,
+        )
+        .run(sessionId, sessionId);
       ctx.db
         .prepare(
           `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?) OR scope LIKE 'clone:source:%'`,

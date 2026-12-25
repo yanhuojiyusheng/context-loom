@@ -11,6 +11,7 @@
 - Fixed Home page accuracy: pending deletes, cross-page duplicate-title counts, confirmation scope, overview counts, global Pi-history overlap hints, row persistence, session title and label semantics, mixed delete failure reporting (Pi file errors before active-session blocks), duplicate-group collapse counts, and selection controls when pending deletes leave no selectable rows stay consistent across refreshes.
 - Fixed billing and protocol differences: Anthropic and Responses cache-write accounting (missing Responses `cache_write_tokens` stays unknown while explicit zero is preserved), legacy Chat Completions function-call streams, upstream error completion, Google Interactions input and streaming, windowed model pricing, and paths with spaces are handled correctly.
 - Fixed storage and record queue behavior: batch heads, retry budgets, write deadlines, shutdown worker termination, Pi payload read transactions, and Pi history purge cost and cache cleanup are handled correctly.
+- Fixed Trash purge removing hidden state for sessions that still have an active Pi source, including manual purge, retention cleanup, and 7-day expiry.
 
 ## [0.1.4] - 2026-12-24
 
