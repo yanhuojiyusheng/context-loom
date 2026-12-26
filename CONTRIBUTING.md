@@ -14,7 +14,7 @@ pnpm install --frozen-lockfile
 pnpm build            # Compile server/extension JS, browser assets and runtime resources into dist/
 ```
 
-Run `pnpm build` after editing any file under `src/`, `extensions/`, or `web/`. Source checkouts run the TypeScript CLI directly; npm packages ship compiled JavaScript under `dist/`. For a local run against Pi, see "Option 3: Install from Source" in the [README](README.md) (or the [Chinese README](README.zh-CN.md)).
+Run `pnpm build` after editing any file under `src/`, `extensions/`, or `web/`. Source checkouts run the TypeScript CLI directly; npm packages ship compiled JavaScript under `dist/`. To run against Pi locally, follow the [source installation instructions](docs/cli.md#install-from-source).
 
 ## Verification Commands
 
