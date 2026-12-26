@@ -10,6 +10,8 @@
 
 Context Loom 在同一个 npm 包内同时提供 Pi 扩展与 DSH 组合包（通过 `dsh.bundle` 指向 `cordis.patch.yml`），不引入任何 `@deepseek-ai/*` 运行时依赖。
 
+- **在网页端一键接入**：打开 **设置 → Agent 接入**，可自动检测本机已安装的 Pi 与 DSH，并按 DSH profile（`web`、自定义 profile 或已初始化的 `desktop`）一键接入或断开。
+
 - **安装到 DSH profile**（以 `web` 或自定义 profile 为例）：
 
   ```sh

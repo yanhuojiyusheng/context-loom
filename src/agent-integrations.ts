@@ -1,0 +1,498 @@
+import { spawn } from 'node:child_process';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
+import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
+
+export class AgentToggleError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'AgentToggleError';
+    this.statusCode = statusCode;
+  }
+}
+
+export type AgentId = 'pi' | 'dsh';
+
+export type AgentConnectionKind =
+  | 'managed-shim'
+  | 'pi-package'
+  | 'dsh-bundle'
+  | 'unmanaged-file'
+  | 'none';
+
+export interface DshProfileIntegrationStatus {
+  name: string;
+  dir: string;
+  initialized: boolean;
+  connected: boolean;
+  installedDependency: boolean;
+  desktopManaged?: boolean;
+  dependencySpec?: string;
+}
+
+export interface AgentIntegrationStatus {
+  id: AgentId;
+  name: string;
+  installed: boolean;
+  binaryPath: string | null;
+  configDir: string;
+  configDirExists: boolean;
+  connected: boolean;
+  connectionKind: AgentConnectionKind;
+  canToggle: boolean;
+  note?: string;
+  installCommand: string;
+  uninstallCommand: string;
+  profiles?: DshProfileIntegrationStatus[];
+}
+
+export interface AgentDetectionOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  piAgentDir?: string;
+  dshHomeDir?: string;
+  projectRootDir?: string;
+  extensionFile?: string;
+  runCommand?: (
+    binaryPath: string,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}
+
+const MANAGED_PI_MARKER = '// Managed by Context Loom';
+const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
+
+export function getDshHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.DSH_HOME?.trim();
+  if (fromEnv) {
+    return resolve(fromEnv.replace(/^~(?=$|[\\/])/u, homedir()));
+  }
+  return join(homedir(), '.dsh');
+}
+
+function getEffectivePiAgentDir(env: NodeJS.ProcessEnv): string {
+  const fromEnv = env.PI_CODING_AGENT_DIR?.trim();
+  if (fromEnv) {
+    return resolve(fromEnv.replace(/^~(?=$|[\\/])/u, homedir()));
+  }
+  return env === process.env ? getPiAgentDir() : join(homedir(), '.pi', 'agent');
+}
+
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (platform === 'win32') return true;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findExecutableOnPath(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const rawPath = env.PATH ?? env.Path ?? '';
+  if (!rawPath) return null;
+  const pathSep = platform === 'win32' ? ';' : delimiter;
+  const dirs = rawPath
+    .split(pathSep)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/u, '$1'))
+    .filter(Boolean);
+  const extensions =
+    platform === 'win32'
+      ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+          .split(';')
+          .map((ext) => ext.trim())
+          .filter(Boolean)
+      : [''];
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const candidate = join(dir, ext ? `${name}${ext}` : name);
+      if (isExecutableFile(candidate, platform)) return candidate;
+      if (platform === 'win32' && ext) {
+        const lowerCandidate = join(dir, `${name}${ext.toLowerCase()}`);
+        if (lowerCandidate !== candidate && isExecutableFile(lowerCandidate, platform)) {
+          return lowerCandidate;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasPiPackageInstalled(agentDir: string): boolean {
+  const npmPkg = join(agentDir, 'npm', 'node_modules', 'context-loom', 'package.json');
+  if (existsSync(npmPkg)) return true;
+  const settings = readJsonObject(join(agentDir, 'settings.json'));
+  const packages = settings?.packages;
+  if (!Array.isArray(packages)) return false;
+  for (const entry of packages) {
+    const raw =
+      typeof entry === 'string'
+        ? entry
+        : entry &&
+            typeof entry === 'object' &&
+            typeof (entry as { source?: unknown }).source === 'string'
+          ? (entry as { source: string }).source
+          : '';
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (
+      /^npm:context-loom(?:@|$)/iu.test(trimmed) ||
+      /(?:^|[\\/])context-loom(?:[\\/]?$)/iu.test(trimmed)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function detectPiIntegration(options: AgentDetectionOptions = {}): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const binaryPath = findExecutableOnPath('pi', env, platform);
+  const configDir = options.piAgentDir ? resolve(options.piAgentDir) : getEffectivePiAgentDir(env);
+  const configDirExists = existsSync(configDir);
+  const installed = Boolean(binaryPath || configDirExists);
+
+  const shimPath = join(configDir, 'extensions', 'context-loom.ts');
+  const shimStat = lstatSync(shimPath, { throwIfNoEntry: false });
+  let connectionKind: AgentConnectionKind = 'none';
+  let connected = false;
+  let canToggle = true;
+  let note: string | undefined;
+
+  if (shimStat) {
+    let firstLine = '';
+    if (shimStat.isFile()) {
+      try {
+        firstLine = readFileSync(shimPath, 'utf8').split(/\r?\n/u, 1)[0] ?? '';
+      } catch {
+        // Unreadable shim is treated as unmanaged so Loom never clobbers it.
+      }
+    }
+    if (shimStat.isFile() && firstLine === MANAGED_PI_MARKER) {
+      connectionKind = 'managed-shim';
+      connected = true;
+      canToggle = true;
+    } else {
+      connectionKind = 'unmanaged-file';
+      connected = true;
+      canToggle = false;
+      note = `Found an unmanaged extension entry at ${shimPath}; edit or remove it manually.`;
+    }
+  } else if (hasPiPackageInstalled(configDir)) {
+    connectionKind = 'pi-package';
+    connected = true;
+    canToggle = false;
+    note = 'Managed by Pi package manager. Run "pi remove npm:context-loom" to uninstall.';
+  } else if (!installed) {
+    canToggle = false;
+    note = 'Pi was not detected on PATH or under ~/.pi/agent.';
+  }
+
+  return {
+    id: 'pi',
+    name: 'Pi',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind,
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'pi install npm:context-loom',
+    uninstallCommand: 'pi remove npm:context-loom',
+  };
+}
+
+function readDshProfileStatus(name: string, profilesDir: string): DshProfileIntegrationStatus {
+  const dir = join(profilesDir, name);
+  const pkgPath = join(dir, 'package.json');
+  const pkg = existsSync(pkgPath) ? readJsonObject(pkgPath) : null;
+  const dshField =
+    pkg?.dsh && typeof pkg.dsh === 'object' && !Array.isArray(pkg.dsh)
+      ? (pkg.dsh as Record<string, unknown>)
+      : null;
+  const profileField =
+    dshField?.profile && typeof dshField.profile === 'object' && !Array.isArray(dshField.profile)
+      ? (dshField.profile as Record<string, unknown>)
+      : null;
+  const bundles = Array.isArray(profileField?.bundles) ? profileField.bundles : [];
+  const deps =
+    pkg?.dependencies && typeof pkg.dependencies === 'object' && !Array.isArray(pkg.dependencies)
+      ? (pkg.dependencies as Record<string, unknown>)
+      : null;
+  const depSpec = typeof deps?.['context-loom'] === 'string' ? deps['context-loom'] : undefined;
+  return {
+    name,
+    dir,
+    initialized: pkg !== null,
+    connected: bundles.includes('context-loom'),
+    installedDependency: depSpec !== undefined,
+    ...(name === 'desktop' ? { desktopManaged: true } : {}),
+    ...(depSpec !== undefined ? { dependencySpec: depSpec } : {}),
+  };
+}
+
+export function detectDshIntegration(options: AgentDetectionOptions = {}): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const binaryPath = findExecutableOnPath('dsh', env, platform);
+  const configDir = options.dshHomeDir ? resolve(options.dshHomeDir) : getDshHomeDir(env);
+  const configDirExists = existsSync(configDir);
+  const installed = Boolean(binaryPath || configDirExists);
+
+  const profilesDir = join(configDir, 'profiles');
+  const discoveredNames = new Set<string>();
+  if (existsSync(profilesDir)) {
+    try {
+      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        if (!VALID_PROFILE_NAME.test(entry.name)) continue;
+        discoveredNames.add(entry.name);
+      }
+    } catch {
+      // Unreadable profiles directory degrades cleanly to default target list.
+    }
+  }
+  // Always offer the default `web` profile when DSH is installed so users can connect before first boot.
+  if (installed) discoveredNames.add('web');
+
+  const orderedNames = [...discoveredNames].sort((a, b) => {
+    if (a === 'web') return -1;
+    if (b === 'web') return 1;
+    if (a === 'desktop') return 1;
+    if (b === 'desktop') return -1;
+    return a.localeCompare(b);
+  });
+  const profiles = orderedNames.map((name) => readDshProfileStatus(name, profilesDir));
+  const connected = profiles.some((profile) => profile.connected);
+  const canToggle = Boolean(binaryPath);
+
+  let note: string | undefined;
+  if (!installed) {
+    note = 'DeepSeek Harness (dsh) was not detected on PATH or under ~/.dsh.';
+  } else if (!binaryPath) {
+    note =
+      'Found ~/.dsh data directory, but the "dsh" CLI is not on PATH. Add dsh to PATH or install via the DSH Plugins page.';
+  }
+
+  return {
+    id: 'dsh',
+    name: 'DeepSeek Harness (DSH)',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind: connected ? 'dsh-bundle' : 'none',
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'dsh plugin --profile web add context-loom',
+    uninstallCommand: 'dsh plugin --profile web remove context-loom',
+    profiles,
+  };
+}
+
+export function detectAgentIntegrations(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus[] {
+  return [detectPiIntegration(options), detectDshIntegration(options)];
+}
+
+function defaultRunCommand(
+  binaryPath: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(binaryPath);
+    const command = isWinCmd ? env.ComSpec || 'cmd.exe' : binaryPath;
+    const spawnArgs = isWinCmd ? ['/d', '/s', '/c', binaryPath, ...args] : args;
+    const child = spawn(command, spawnArgs, {
+      env,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const maxOutput = 32 * 1024;
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxOutput) stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxOutput) stderr += chunk.toString('utf8');
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      rejectPromise(new Error('Agent integration command timed out after 60s'));
+    }, 60_000);
+    timer.unref();
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      rejectPromise(error);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      resolvePromise({ exitCode: code ?? 1, stdout, stderr });
+    });
+  });
+}
+
+const activeToggles = new Set<string>();
+
+export interface ToggleAgentRequest {
+  agent: AgentId;
+  enabled: boolean;
+  profile?: string;
+}
+
+export interface ToggleAgentResult {
+  agent: AgentIntegrationStatus;
+  message: string;
+}
+
+export async function toggleAgentIntegration(
+  request: ToggleAgentRequest,
+  options: AgentDetectionOptions = {},
+): Promise<ToggleAgentResult> {
+  const lockKey = `${request.agent}:${request.profile ?? ''}`;
+  if (activeToggles.has(lockKey)) {
+    throw new AgentToggleError(
+      'Another integration operation is already running for this agent',
+      409,
+    );
+  }
+  activeToggles.add(lockKey);
+  try {
+    const env = options.env ?? process.env;
+    if (request.agent === 'pi') {
+      const current = detectPiIntegration(options);
+      if (request.enabled) {
+        if (!current.installed) {
+          throw new AgentToggleError('Pi was not detected on this machine', 400);
+        }
+        if (current.connectionKind === 'pi-package') {
+          return {
+            agent: current,
+            message: 'Pi is already connected via the Pi package manager.',
+          };
+        }
+        if (current.connectionKind === 'unmanaged-file') {
+          throw new AgentToggleError(
+            current.note ?? 'Refusing to overwrite unmanaged Pi extension file',
+            409,
+          );
+        }
+        const extensionFile = options.extensionFile ?? runtimeModulePath('extensions/pi');
+        await installPi(extensionFile, current.configDir);
+        const updated = detectPiIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected Pi via managed extension. Restart Pi or run /reload for changes to take effect.',
+        };
+      }
+      if (current.connectionKind === 'pi-package') {
+        throw new AgentToggleError(
+          'Pi is connected through the Pi package manager; run "pi remove npm:context-loom" to uninstall it.',
+          409,
+        );
+      }
+      if (current.connectionKind === 'unmanaged-file') {
+        throw new AgentToggleError(
+          current.note ?? 'Refusing to remove unmanaged Pi extension file',
+          409,
+        );
+      }
+      await uninstallPi(current.configDir);
+      const updated = detectPiIntegration(options);
+      return {
+        agent: updated,
+        message: 'Disconnected managed Pi extension. Restart Pi or run /reload to unload it.',
+      };
+    }
+
+    if (request.agent === 'dsh') {
+      const profile = (request.profile ?? 'web').trim();
+      if (!VALID_PROFILE_NAME.test(profile)) {
+        throw new AgentToggleError(`Invalid DSH profile name: "${profile}"`, 400);
+      }
+      const current = detectDshIntegration(options);
+      if (!current.binaryPath) {
+        throw new AgentToggleError('DSH CLI ("dsh") was not found on PATH', 400);
+      }
+      if (profile === 'desktop') {
+        const desktopProfile = current.profiles?.find((item) => item.name === 'desktop');
+        if (!desktopProfile?.initialized) {
+          throw new AgentToggleError(
+            'Open DeepSeek Harness Desktop once to initialize its profile, then quit Desktop before connecting.',
+            400,
+          );
+        }
+      }
+      const runCmd = options.runCommand ?? defaultRunCommand;
+      const rootDir = resolve(options.projectRootDir ?? projectRoot);
+      const args = request.enabled
+        ? ['plugin', '--profile', profile, 'add', `link:${rootDir}`]
+        : ['plugin', '--profile', profile, 'remove', 'context-loom'];
+      const childEnv: NodeJS.ProcessEnv = {
+        ...env,
+        DSH_HOME: current.configDir,
+      };
+      const outcome = await runCmd(current.binaryPath, args, childEnv);
+      if (outcome.exitCode !== 0) {
+        const detail = (outcome.stderr || outcome.stdout)
+          .trim()
+          .split(/\r?\n/u)
+          .slice(-4)
+          .join(' ');
+        throw new AgentToggleError(
+          `dsh plugin ${request.enabled ? 'add' : 'remove'} failed (exit ${outcome.exitCode})${detail ? `: ${detail}` : ''}`,
+          500,
+        );
+      }
+      const updated = detectDshIntegration(options);
+      return {
+        agent: updated,
+        message: request.enabled
+          ? `Connected DSH profile "${profile}". Restart DSH for the bundle to activate.`
+          : `Disconnected DSH profile "${profile}". Restart DSH to unload the bundle.`,
+      };
+    }
+
+    throw new AgentToggleError(`Unsupported agent: ${String(request.agent)}`, 400);
+  } finally {
+    activeToggles.delete(lockKey);
+  }
+}

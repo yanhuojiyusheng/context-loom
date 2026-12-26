@@ -60,6 +60,53 @@ export interface LoomSettingsResponse {
   };
 }
 
+export type AgentId = 'pi' | 'dsh';
+
+export type AgentConnectionKind =
+  | 'managed-shim'
+  | 'pi-package'
+  | 'dsh-bundle'
+  | 'unmanaged-file'
+  | 'none';
+
+export interface DshProfileIntegrationStatus {
+  name: string;
+  dir: string;
+  initialized: boolean;
+  connected: boolean;
+  installedDependency: boolean;
+  desktopManaged?: boolean;
+  dependencySpec?: string;
+}
+
+export interface AgentIntegrationStatus {
+  id: AgentId;
+  name: string;
+  installed: boolean;
+  binaryPath: string | null;
+  configDir: string;
+  configDirExists: boolean;
+  connected: boolean;
+  connectionKind: AgentConnectionKind;
+  canToggle: boolean;
+  note?: string;
+  installCommand: string;
+  uninstallCommand: string;
+  profiles?: DshProfileIntegrationStatus[];
+}
+
+export interface AgentsResponse {
+  agents: AgentIntegrationStatus[];
+  detectedAt: string;
+}
+
+export interface ToggleAgentResponse {
+  agent: AgentIntegrationStatus;
+  agents?: AgentIntegrationStatus[];
+  message: string;
+  detectedAt?: string;
+}
+
 export type ContextAnchor =
   | { kind: 'system' }
   | { kind: 'tool_result'; callId: string; toolName?: string }

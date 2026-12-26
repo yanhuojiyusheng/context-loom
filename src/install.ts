@@ -36,7 +36,7 @@ function sameFile(before: BigIntStats, after: BigIntStats | undefined): boolean 
 }
 
 // Mirrors pi's getAgentDir(): PI_CODING_AGENT_DIR (tilde-expanded) or ~/.pi/agent.
-function getPiAgentDir(): string {
+export function getPiAgentDir(): string {
   const fromEnv = process.env.PI_CODING_AGENT_DIR;
   if (fromEnv) return resolve(fromEnv.replace(/^~(?=$|[\\/])/, homedir()));
   return join(homedir(), '.pi', 'agent');

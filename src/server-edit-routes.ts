@@ -1,6 +1,14 @@
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
+import {
+  type AgentDetectionOptions,
+  type AgentId,
+  AgentToggleError,
+  detectAgentIntegrations,
+  type ToggleAgentRequest,
+  toggleAgentIntegration,
+} from './agent-integrations.ts';
 import type { AsyncStorage } from './async-storage.ts';
 import {
   type ContextPreset,
@@ -120,6 +128,7 @@ export type EditRoutesDeps = {
     sessionId: string,
     signal?: AbortSignal,
   ) => Promise<{ messages: Record<string, unknown>[]; modelCandidates?: string[] } | undefined>;
+  agentDetection?: AgentDetectionOptions;
 };
 
 const EDIT_BODY_LIMIT = 4 * 1024 * 1024;
@@ -136,7 +145,16 @@ function decodeSessionSegment(raw: string): string | undefined {
 }
 
 export function createEditRoutes(deps: EditRoutesDeps) {
-  const { storage, cache, dataDir, roots, readRequestBody, sendJson, readCurrentRequest } = deps;
+  const {
+    storage,
+    cache,
+    dataDir,
+    roots,
+    readRequestBody,
+    sendJson,
+    readCurrentRequest,
+    agentDetection,
+  } = deps;
 
   const loadBaseline = async (
     sessionId: string,
@@ -294,6 +312,78 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         return true;
       }
       json(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+
+    // 1b. Agent integration auto-detection and toggles
+    if (path === '/api/agents') {
+      if (req.method === 'GET') {
+        const agents = detectAgentIntegrations(agentDetection);
+        await sendJson(res, 200, {
+          agents,
+          detectedAt: new Date().toISOString(),
+        });
+        return true;
+      }
+      json(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+
+    if (path === '/api/agents/toggle') {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Method not allowed' });
+        return true;
+      }
+      const body = await readRequestBody(
+        req,
+        res,
+        SMALL_BODY_LIMIT,
+        'Agent integration payload too large',
+      );
+      if (!body) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        json(res, 400, { error: 'Expected a JSON object payload' });
+        return true;
+      }
+      const raw = parsed as Record<string, unknown>;
+      if (raw.agent !== 'pi' && raw.agent !== 'dsh') {
+        json(res, 400, { error: 'Field "agent" must be "pi" or "dsh"' });
+        return true;
+      }
+      if (typeof raw.enabled !== 'boolean') {
+        json(res, 400, { error: 'Field "enabled" must be a boolean' });
+        return true;
+      }
+      if (raw.profile !== undefined && typeof raw.profile !== 'string') {
+        json(res, 400, { error: 'Field "profile" must be a string' });
+        return true;
+      }
+      const toggleRequest: ToggleAgentRequest = {
+        agent: raw.agent as AgentId,
+        enabled: raw.enabled,
+        ...(typeof raw.profile === 'string' ? { profile: raw.profile } : {}),
+      };
+      try {
+        const result = await toggleAgentIntegration(toggleRequest, agentDetection);
+        await sendJson(res, 200, {
+          agent: result.agent,
+          agents: detectAgentIntegrations(agentDetection),
+          message: result.message,
+          detectedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        const status = error instanceof AgentToggleError ? error.statusCode : 500;
+        const message =
+          error instanceof Error ? error.message : 'Failed to update agent integration';
+        json(res, status, { error: message });
+      }
       return true;
     }
 

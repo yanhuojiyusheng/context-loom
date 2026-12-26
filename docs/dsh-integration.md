@@ -10,6 +10,8 @@ Related docs: [Pi Integration, Offline Replay & History Sync](pi-integration.md)
 
 Context Loom ships both a Pi extension and a DSH bundle (`dsh.bundle` pointing at `cordis.patch.yml`) in the same npm package with zero runtime dependencies on `@deepseek-ai/*`.
 
+- **Connect from the Web UI**: open **Settings → Agent Integrations** to auto-detect locally installed Pi and DSH runtimes and connect or disconnect individual DSH profiles (`web`, custom profiles, or initialized `desktop` profiles) in one click.
+
 - **Install into a DSH profile** (for example `web` or a custom profile):
 
   ```sh

@@ -5,8 +5,11 @@
 ### New Features
 
 - **DeepSeek Harness (DSH) bundle support**: the `context-loom` package now ships a zero-dependency Cordis bundle (`dsh.bundle` + `cordis.patch.yml`, `locale/{en,zh}.json`, `icon.svg`) alongside the Pi extension, installable via `dsh plugin --profile <name> add context-loom`.
+- **Settings Agent Integrations & auto-detection**: the Settings page now automatically detects locally installed supported agents (Pi and DeepSeek Harness), displays their CLI paths, config directories, and connection status, and provides one-click connect/disconnect controls (including per-profile toggles for DSH) with a live Re-detect action.
 
 ### Added
+
+- Added `GET /api/agents` and `POST /api/agents/toggle` endpoints for detecting installed Pi / DSH runtimes and managing local integrations safely without overwriting unmanaged extension files or running Pi packages.
 
 - Added transparent `llm/stream` + `AsyncLocalStorage` proxy capture for DSH (`deepseek-official`, `deepseek-account`, and `dsh-llm-pi-ai` routes) with automatic direct-upstream failover on `ECONNREFUSED` or unavailable Loom service and clean HMR teardown.
 - Added the `/loom` slash command (`status`, `open`, `start`, `stop`, `restart`, `help`) inside DSH when the `commands` service is mounted, plus per-profile configuration options in `cordis.patch.yml` (`enabled`, `autoStart`, `includeAuxiliary`, `baseUrl`, `dataDir`).

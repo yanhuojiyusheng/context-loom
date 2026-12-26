@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { AsyncStorage } from './async-storage.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
@@ -76,6 +77,7 @@ export function createLoomServer({
   piMaxFileBytes = configuredPiMaxFileBytes(),
   webRoot = projectRoot,
   encode,
+  agentDetection,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -92,6 +94,8 @@ export function createLoomServer({
   webRoot?: string;
   /** Slice sizes for read-response encoding; tests inject a yield to observe hand-offs. */
   encode?: EncodeOptions;
+  /** Optional overrides for host agent detection/toggling (primarily for tests). */
+  agentDetection?: AgentDetectionOptions;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -320,6 +324,7 @@ export function createLoomServer({
     readRequestBody,
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,
+    ...(agentDetection ? { agentDetection } : {}),
   });
   const proxyHandler = createProxyHandler({
     storage,

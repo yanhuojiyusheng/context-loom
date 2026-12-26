@@ -9,10 +9,20 @@ import {
   THEME_CHOICES,
   type ThemeChoice,
   themeLabel,
+  writeDeadline,
 } from './dom.js';
 import { formatBytes } from './format.js';
 import { getLang, isEn, type Lang, setLang, t } from './i18n.js';
-import type { LoomSettings, LoomSettingsResponse } from './types.js';
+import type {
+  AgentConnectionKind,
+  AgentId,
+  AgentIntegrationStatus,
+  AgentsResponse,
+  DshProfileIntegrationStatus,
+  LoomSettings,
+  LoomSettingsResponse,
+  ToggleAgentResponse,
+} from './types.js';
 
 const DEFAULT_PLACEHOLDER_ZH = '[已由 Context Loom 省略工具输出：{name}，约 {tokens} tokens]';
 const DEFAULT_PLACEHOLDER_EN = '[Tool output omitted by Context Loom: {name}, ~{tokens} tokens]';
@@ -26,10 +36,14 @@ const PROXY_PRESETS = [
 
 let settingsOpen = false;
 let currentData: LoomSettingsResponse | null = null;
+let currentAgents: AgentIntegrationStatus[] | null = null;
+let agentsError: string | null = null;
 let loadingSettings = false;
+let loadingAgents = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
 let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
+const busyAgentKeys = new Set<string>();
 
 export const settingsEnv = {
   onClose: (): void => {},
@@ -78,11 +92,140 @@ export function closeSettingsPage(): void {
   settingsEnv.onClose();
 }
 
+async function fetchAgentIntegrations(): Promise<boolean> {
+  if (loadingAgents) return false;
+  loadingAgents = true;
+  agentsError = null;
+  try {
+    const resp = await api<Partial<AgentsResponse>>('/api/agents');
+    if (Array.isArray(resp?.agents)) {
+      currentAgents = resp.agents;
+      return true;
+    }
+    currentAgents = null;
+    return false;
+  } catch (error) {
+    agentsError = error instanceof Error ? error.message : String(error);
+    return false;
+  } finally {
+    loadingAgents = false;
+  }
+}
+
+export async function reloadAgentIntegrations(notify = true): Promise<void> {
+  if (loadingAgents) return;
+  if (settingsOpen) renderSettingsPage(true);
+  const ok = await fetchAgentIntegrations();
+  if (settingsOpen) renderSettingsPage(true);
+  if (notify) {
+    if (ok) {
+      showToast(t('已重新检测本机 Agent', 'Agent detection refreshed'));
+    } else if (agentsError) {
+      showToast(t(`检测失败：${agentsError}`, `Detection failed: ${agentsError}`));
+    }
+  }
+}
+
+async function toggleAgentIntegrationAction(
+  agent: AgentId,
+  enabled: boolean,
+  profile?: string,
+): Promise<boolean> {
+  const busyKey = profile ? `${agent}:${profile}` : agent;
+  if (busyAgentKeys.has(busyKey)) {
+    showToast(t('正在执行上一项接入操作，请稍候', 'An integration action is already in progress'));
+    return false;
+  }
+  busyAgentKeys.add(busyKey);
+  if (settingsOpen) renderSettingsPage(true);
+  try {
+    const signal = writeDeadline();
+    const response = await fetch('/api/agents/toggle', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, enabled, ...(profile ? { profile } : {}) }),
+      ...(signal ? { signal } : {}),
+    });
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const serverError =
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as { error?: unknown }).error === 'string'
+          ? (payload as { error: string }).error
+          : t(`请求失败（${response.status}）`, `Request failed (${response.status})`);
+      showToast(t(`操作失败：${serverError}`, `Operation failed: ${serverError}`));
+      return false;
+    }
+    const result = payload as Partial<ToggleAgentResponse> | null;
+    if (Array.isArray(result?.agents)) {
+      currentAgents = result.agents;
+      agentsError = null;
+    } else if (result?.agent && currentAgents) {
+      const updated = result.agent;
+      currentAgents = currentAgents.map((item) => (item.id === updated.id ? updated : item));
+      agentsError = null;
+    } else {
+      await fetchAgentIntegrations();
+    }
+    if (agent === 'pi') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 Pi，重启 Pi 或执行 /reload 后生效',
+              'Connected Pi. Restart Pi or run /reload to apply.',
+            )
+          : t(
+              '已断开 Pi 受管扩展，重启 Pi 或执行 /reload 后生效',
+              'Disconnected managed Pi extension. Restart Pi or run /reload.',
+            ),
+      );
+    } else {
+      const profileName = profile ?? 'web';
+      showToast(
+        enabled
+          ? t(
+              `已接入 DSH（${profileName}），重启 DSH 后生效`,
+              `Connected DSH (${profileName}). Restart DSH to activate.`,
+            )
+          : t(
+              `已断开 DSH（${profileName}），重启 DSH 后生效`,
+              `Disconnected DSH (${profileName}). Restart DSH to unload.`,
+            ),
+      );
+    }
+    return true;
+  } catch (error) {
+    showToast(
+      t(
+        `操作失败：${error instanceof Error ? error.message : String(error)}`,
+        `Operation failed: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    return false;
+  } finally {
+    busyAgentKeys.delete(busyKey);
+    if (settingsOpen) renderSettingsPage(true);
+  }
+}
+
 export async function loadSettingsPage(): Promise<void> {
   if (loadingSettings) return;
   loadingSettings = true;
   try {
-    currentData = await api<LoomSettingsResponse>('/api/settings');
+    const [settingsResult] = await Promise.allSettled([
+      api<LoomSettingsResponse>('/api/settings'),
+      fetchAgentIntegrations(),
+    ]);
+    if (settingsResult.status === 'rejected') {
+      throw settingsResult.reason;
+    }
+    currentData = settingsResult.value;
     settingsEnv.onSettingsChanged(currentData.settings);
     if (settingsOpen) renderSettingsPage();
   } catch (error) {
@@ -200,6 +343,317 @@ function createKvRow(label: string, value: string, copyable = true): HTMLElement
   }
   row.append(valWrap);
   return row;
+}
+
+function connectionKindLabel(kind: AgentConnectionKind): string {
+  switch (kind) {
+    case 'managed-shim':
+      return t('受管扩展', 'Managed shim');
+    case 'pi-package':
+      return t('Pi 包管理', 'Pi package');
+    case 'dsh-bundle':
+      return t('DSH 组合包', 'DSH bundle');
+    case 'unmanaged-file':
+      return t('未受管文件', 'Unmanaged file');
+    default:
+      return '';
+  }
+}
+
+function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
+  if (agent.id === 'pi') {
+    if (agent.connectionKind === 'unmanaged-file') {
+      return t(
+        `检测到未受 Context Loom 管理的扩展文件（${agent.configDir}/extensions/context-loom.ts），为避免覆盖自定义扩展，请手动编辑或删除。`,
+        agent.note ??
+          'Found an unmanaged extension file; edit or remove it manually to avoid overwriting custom code.',
+      );
+    }
+    if (agent.connectionKind === 'pi-package') {
+      return t(
+        '当前通过 Pi 包管理器安装接入；如需卸载请在终端运行下方命令。',
+        'Managed by the Pi package manager. Run the command below to uninstall safely.',
+      );
+    }
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.pi/agent 中检测到 Pi。安装后点击右上角「重新检测」。',
+        'Pi was not detected on PATH or under ~/.pi/agent. Click "Re-detect" after installing.',
+      );
+    }
+    return null;
+  }
+  if (agent.id === 'dsh') {
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.dsh 中检测到 DeepSeek Harness (dsh)。安装后点击右上角「重新检测」。',
+        'DeepSeek Harness (dsh) was not detected on PATH or under ~/.dsh. Click "Re-detect" after installing.',
+      );
+    }
+    if (!agent.binaryPath) {
+      return t(
+        '检测到 ~/.dsh 数据目录，但 PATH 中未找到 dsh 命令。请将 dsh 加入 PATH，或在 DSH 插件页面中安装 context-loom。',
+        'Found ~/.dsh data directory, but the "dsh" CLI is not on PATH. Add dsh to PATH or install context-loom via the DSH Plugins page.',
+      );
+    }
+    return null;
+  }
+  return agent.note ?? null;
+}
+
+function renderDshProfileRow(
+  agent: AgentIntegrationStatus,
+  profile: DshProfileIntegrationStatus,
+): HTMLElement {
+  const row = node('div', undefined, 'agent-profile-row');
+  row.setAttribute('data-profile', profile.name);
+
+  const info = node('div', undefined, 'agent-profile-info');
+  const titleLine = node('div', undefined, 'agent-profile-title');
+  titleLine.append(node('code', profile.name, 'agent-profile-name mono'));
+
+  if (profile.connected) {
+    titleLine.append(node('span', t('已接入', 'Connected'), 'settings-badge is-ok'));
+  } else if (profile.installedDependency) {
+    titleLine.append(
+      node('span', t('已安装未启用', 'Installed (disabled)'), 'settings-badge is-warn'),
+    );
+  } else if (!profile.initialized) {
+    titleLine.append(node('span', t('未初始化', 'Not initialized'), 'settings-badge is-muted'));
+  } else {
+    titleLine.append(node('span', t('未接入', 'Not connected'), 'settings-badge is-muted'));
+  }
+  info.append(titleLine);
+
+  if (profile.desktopManaged) {
+    info.append(
+      node(
+        'div',
+        profile.initialized
+          ? t(
+              '桌面端配置：修改前请先退出 DeepSeek Harness Desktop。',
+              'Desktop profile: quit DeepSeek Harness Desktop before modifying.',
+            )
+          : t(
+              '请先启动一次 DeepSeek Harness Desktop 完成初始化，退出后再接入。',
+              'Launch DeepSeek Harness Desktop once to initialize this profile, then quit before connecting.',
+            ),
+        'agent-profile-hint muted',
+      ),
+    );
+  }
+
+  const busyKey = `dsh:${profile.name}`;
+  const isBusy = busyAgentKeys.has(busyKey);
+  const canClick = agent.canToggle && (!profile.desktopManaged || profile.initialized) && !isBusy;
+  const actionBtn = node(
+    'button',
+    isBusy
+      ? t('处理中…', 'Working…')
+      : profile.connected
+        ? t('断开接入', 'Disconnect')
+        : t('一键接入', 'Connect'),
+    profile.connected ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+  ) as HTMLButtonElement;
+  actionBtn.id = `agent-toggle-dsh-${profile.name}`;
+  actionBtn.type = 'button';
+  actionBtn.disabled = !canClick;
+  actionBtn.addEventListener('click', () => {
+    void toggleAgentIntegrationAction('dsh', !profile.connected, profile.name);
+  });
+
+  row.append(info, actionBtn);
+  return row;
+}
+
+function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement {
+  const item = node('div', undefined, 'agent-item');
+  item.setAttribute('data-agent-id', agent.id);
+
+  const head = node('div', undefined, 'agent-item-head');
+  const titleWrap = node('div', undefined, 'agent-item-title-wrap');
+  titleWrap.append(node('span', agent.name, 'agent-item-name'));
+
+  if (agent.installed) {
+    titleWrap.append(node('span', t('已安装', 'Installed'), 'settings-badge is-ok'));
+  } else {
+    titleWrap.append(node('span', t('未检测到', 'Not detected'), 'settings-badge is-muted'));
+  }
+
+  if (agent.connected) {
+    titleWrap.append(node('span', t('已接入', 'Connected'), 'settings-badge is-ok'));
+    const kindText = connectionKindLabel(agent.connectionKind);
+    if (kindText) {
+      titleWrap.append(node('span', kindText, 'settings-badge is-muted'));
+    }
+  } else if (agent.installed) {
+    titleWrap.append(node('span', t('未接入', 'Not connected'), 'settings-badge is-warn'));
+  }
+
+  head.append(titleWrap);
+
+  // Single-action toggle button for agents without per-profile targets (Pi).
+  if (agent.id === 'pi') {
+    const actions = node('div', undefined, 'agent-item-actions');
+    const isBusy = busyAgentKeys.has('pi');
+    if (agent.canToggle) {
+      const btn = node(
+        'button',
+        isBusy
+          ? t('处理中…', 'Working…')
+          : agent.connected
+            ? t('断开接入', 'Disconnect')
+            : t('一键接入', 'Connect'),
+        agent.connected ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+      ) as HTMLButtonElement;
+      btn.id = 'agent-toggle-pi';
+      btn.type = 'button';
+      btn.disabled = isBusy;
+      btn.addEventListener('click', () => {
+        void toggleAgentIntegrationAction('pi', !agent.connected);
+      });
+      actions.append(btn);
+    } else if (agent.connectionKind === 'pi-package') {
+      actions.append(node('span', t('由 Pi 包管理', 'Managed by Pi'), 'settings-badge is-muted'));
+    }
+    if (actions.children.length > 0) head.append(actions);
+  }
+
+  item.append(head);
+
+  const meta = node('div', undefined, 'agent-meta');
+  const cliLine = node('div', undefined, 'agent-meta-row');
+  cliLine.append(
+    node('span', t('命令路径', 'CLI Path'), 'agent-meta-label'),
+    node(
+      'code',
+      agent.binaryPath ?? t('未在 PATH 中检测到', 'Not found on PATH'),
+      'agent-meta-value mono',
+    ),
+  );
+  const dirLine = node('div', undefined, 'agent-meta-row');
+  dirLine.append(
+    node('span', t('配置目录', 'Config Dir'), 'agent-meta-label'),
+    node(
+      'code',
+      agent.configDirExists
+        ? agent.configDir
+        : `${agent.configDir}${t('（未创建）', ' (not created)')}`,
+      'agent-meta-value mono',
+    ),
+  );
+  meta.append(cliLine, dirLine);
+  item.append(meta);
+
+  const noteText = localizedAgentNote(agent);
+  if (noteText) {
+    item.append(node('div', noteText, 'agent-note muted'));
+  }
+
+  if (agent.id === 'dsh' && agent.profiles && agent.profiles.length > 0) {
+    const profilesWrap = node('div', undefined, 'agent-profiles');
+    profilesWrap.append(
+      node('div', t('DSH 配置文件', 'DSH Profiles'), 'agent-profiles-title muted'),
+    );
+    for (const profile of agent.profiles) {
+      profilesWrap.append(renderDshProfileRow(agent, profile));
+    }
+    item.append(profilesWrap);
+  }
+
+  const primaryConnected =
+    agent.id === 'dsh'
+      ? (agent.profiles?.find((profile) => profile.name === 'web')?.connected ?? agent.connected)
+      : agent.connected;
+  const manualCommand = primaryConnected ? agent.uninstallCommand : agent.installCommand;
+  if (manualCommand) {
+    const cmdRow = node('div', undefined, 'agent-cmd-row');
+    cmdRow.append(
+      node(
+        'span',
+        primaryConnected
+          ? t('手动卸载命令', 'Manual uninstall')
+          : t('手动接入命令', 'Manual install'),
+        'agent-cmd-label muted',
+      ),
+      node('code', manualCommand, 'agent-cmd-code mono'),
+      createCopyAction(() => manualCommand, t('复制', 'Copy'), t('已复制命令', 'Command copied')),
+    );
+    item.append(cmdRow);
+  }
+
+  return item;
+}
+
+function renderAgentIntegrationsCard(): HTMLElement | null {
+  if (currentAgents === null && agentsError === null) return null;
+
+  const card = node('section', undefined, 'settings-card');
+  card.id = 'settings-agent-integrations';
+
+  const cardHead = node('div', undefined, 'settings-card-head');
+  const headLeft = node('div', undefined, 'settings-card-head-left');
+  headLeft.append(node('h2', t('Agent 接入', 'Agent Integrations'), 'settings-card-title'));
+
+  if (currentAgents) {
+    const installedCount = currentAgents.filter((a) => a.installed).length;
+    const connectedCount = currentAgents.filter((a) => a.connected).length;
+    headLeft.append(
+      node(
+        'span',
+        t(
+          `已检测 ${installedCount} 个 · 已接入 ${connectedCount} 个`,
+          `${installedCount} detected · ${connectedCount} connected`,
+        ),
+        connectedCount > 0 ? 'settings-badge is-ok' : 'settings-badge is-muted',
+      ),
+    );
+  }
+
+  const detectBtn = node(
+    'button',
+    loadingAgents ? t('检测中…', 'Detecting…') : t('重新检测', 'Re-detect'),
+    'settings-copy-btn',
+  ) as HTMLButtonElement;
+  detectBtn.id = 'setting-agents-redetect';
+  detectBtn.type = 'button';
+  detectBtn.disabled = loadingAgents;
+  detectBtn.addEventListener('click', () => {
+    void reloadAgentIntegrations(true);
+  });
+  cardHead.append(headLeft, detectBtn);
+
+  card.append(
+    cardHead,
+    node(
+      'p',
+      t(
+        '自动检测本机已安装的受支持 Agent，并配置是否接入 Context Loom。接入或断开后，请重启对应 Agent（Pi 可执行 /reload）使更改生效。',
+        'Automatically detects supported agents installed on this machine so you can connect or disconnect Context Loom. Restart the target agent (or run /reload in Pi) after changes.',
+      ),
+      'settings-card-desc muted',
+    ),
+  );
+
+  if (agentsError) {
+    card.append(
+      node(
+        'div',
+        t(`检测本机 Agent 失败：${agentsError}`, `Failed to detect local agents: ${agentsError}`),
+        'note note-warn',
+      ),
+    );
+  }
+
+  if (currentAgents && currentAgents.length > 0) {
+    const list = node('div', undefined, 'agent-list');
+    for (const agent of currentAgents) {
+      list.append(renderAgentIntegrationItem(agent));
+    }
+    card.append(list);
+  }
+
+  return card;
 }
 
 function createStatTile(label: string, primary: string, detail: string): HTMLElement {
@@ -435,7 +889,11 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   prefCard.append(tplRow);
   container.append(prefCard);
 
-  // Card 2: Service & Storage Overview
+  // Card 2: Agent Integrations (auto-detected)
+  const agentsCard = renderAgentIntegrationsCard();
+  if (agentsCard) container.append(agentsCard);
+
+  // Card 3: Service & Storage Overview
   if (info) {
     const serviceCard = node('section', undefined, 'settings-card');
     const serviceHead = node('div', undefined, 'settings-card-head');
@@ -553,15 +1011,15 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     );
     container.append(serviceCard);
 
-    // Card 3: Proxy URL Builder
+    // Card 4: Proxy URL Builder
     const proxyCard = node('section', undefined, 'settings-card');
     proxyCard.append(
       node('h2', t('本地代理地址生成器', 'Local Proxy URL Builder'), 'settings-card-title'),
       node(
         'p',
         t(
-          'Pi 扩展会自动接管模型流量。如果你需要手动验证或将其他工具的 Base URL 经本机代理转发（支持 OpenAI Chat Completions / Responses、Anthropic Messages、Google Interactions），可在下方生成编码后的本地代理地址：',
-          'The Pi extension routes traffic automatically. To test manually or forward another client through this local proxy (OpenAI Chat Completions / Responses, Anthropic Messages, Google Interactions), build an encoded proxy URL below:',
+          'Pi 与 DSH 接入后会自动接管模型流量。如果你需要手动验证或将其他工具的 Base URL 经本机代理转发（支持 OpenAI Chat Completions / Responses、Anthropic Messages、Google Interactions），可在下方生成编码后的本地代理地址：',
+          'Pi and DSH integrations route traffic automatically. To test manually or forward another client through this local proxy (OpenAI Chat Completions / Responses, Anthropic Messages, Google Interactions), build an encoded proxy URL below:',
         ),
         'settings-card-desc muted',
       ),

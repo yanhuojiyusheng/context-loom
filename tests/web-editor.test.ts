@@ -682,7 +682,7 @@ test('设置页展示真实服务与存储信息、代理地址生成器且不�
   assert.match(fullText, /PID 24680/);
   assert.match(fullText, /2\.00 MiB/);
   assert.match(fullText, /2 份备份/);
-  assert.doesNotMatch(fullText, /下一里程碑|Hermes|DSH/);
+  assert.doesNotMatch(fullText, /下一里程碑|Hermes/);
   assert.equal(page.findById('setting-pi-writeback-enabled'), undefined);
   assert.ok(page.findById('setting-language'));
   assert.ok(page.findById('setting-theme'));
@@ -701,6 +701,135 @@ test('设置页展示真实服务与存储信息、代理地址生成器且不�
   upstreamInput.value = 'not-a-url';
   upstreamInput.fire('input');
   assert.match(page.text(), /请输入有效的 http:\/\/ 或 https:\/\/ 上游地址/);
+});
+
+test('设置页自动检测 Agent 安装状态并支持一键接入/断开与重新检测', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  let piConnected = false;
+  let dshWebConnected = false;
+  let agentGetCount = 0;
+  const toggleCalls: Array<Record<string, unknown>> = [];
+
+  const buildAgentsPayload = () => ({
+    detectedAt: '2026-12-26T00:00:00.000Z',
+    agents: [
+      {
+        id: 'pi',
+        name: 'Pi',
+        installed: true,
+        binaryPath: '/usr/local/bin/pi',
+        configDir: '/tmp/.pi/agent',
+        configDirExists: true,
+        connected: piConnected,
+        connectionKind: piConnected ? 'managed-shim' : 'none',
+        canToggle: true,
+        installCommand: 'pi install npm:context-loom',
+        uninstallCommand: 'pi remove npm:context-loom',
+      },
+      {
+        id: 'dsh',
+        name: 'DeepSeek Harness (DSH)',
+        installed: true,
+        binaryPath: '/usr/local/bin/dsh',
+        configDir: '/tmp/.dsh',
+        configDirExists: true,
+        connected: dshWebConnected,
+        connectionKind: dshWebConnected ? 'dsh-bundle' : 'none',
+        canToggle: true,
+        installCommand: 'dsh plugin --profile web add context-loom',
+        uninstallCommand: 'dsh plugin --profile web remove context-loom',
+        profiles: [
+          {
+            name: 'web',
+            dir: '/tmp/.dsh/profiles/web',
+            initialized: true,
+            connected: dshWebConnected,
+            installedDependency: dshWebConnected,
+          },
+          {
+            name: 'desktop',
+            dir: '/tmp/.dsh/profiles/desktop',
+            initialized: false,
+            connected: false,
+            installedDependency: false,
+            desktopManaged: true,
+          },
+        ],
+      },
+    ],
+  });
+
+  setFetch((input, init) => {
+    if (input === '/api/agents') {
+      agentGetCount += 1;
+      return Promise.resolve(ok(buildAgentsPayload()));
+    }
+    if (input === '/api/agents/toggle' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as {
+        agent: string;
+        enabled: boolean;
+        profile?: string;
+      };
+      toggleCalls.push(body);
+      if (body.agent === 'pi') piConnected = body.enabled;
+      if (body.agent === 'dsh' && body.profile === 'web') dshWebConnected = body.enabled;
+      const payload = buildAgentsPayload();
+      const target = payload.agents.find((item) => item.id === body.agent);
+      return Promise.resolve(ok({ agent: target, agents: payload.agents, message: 'ok' }));
+    }
+    return Promise.resolve(ok(settingsResponse()));
+  });
+
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  assert.equal(agentGetCount, 1);
+  assert.ok(page.findById('settings-agent-integrations'));
+  assert.match(page.text(), /已检测 2 个 · 已接入 0 个/);
+  assert.match(page.text(), /\/usr\/local\/bin\/pi/);
+  assert.match(page.text(), /\/usr\/local\/bin\/dsh/);
+
+  // Preserve unsaved placeholder template draft across agent toggles
+  const templateInput = page.findById('setting-placeholder-template');
+  assert.ok(templateInput);
+  templateInput.value = '保留草稿 {name}';
+  templateInput.fire('input');
+
+  // Connect Pi
+  const piBtn = page.findById('agent-toggle-pi');
+  assert.ok(piBtn);
+  assert.equal(piBtn.text(), '一键接入');
+  piBtn.click();
+  await settle();
+  await settle();
+  assert.deepEqual(toggleCalls[0], { agent: 'pi', enabled: true });
+  assert.equal(page.findById('agent-toggle-pi')?.text(), '断开接入');
+  assert.match(elements.get('toast-region')?.text() ?? '', /已接入 Pi/);
+  assert.equal(page.findById('setting-placeholder-template')?.value, '保留草稿 {name}');
+
+  // Uninitialized DSH desktop profile button is disabled; web profile is clickable
+  const dshDesktopBtn = page.findById('agent-toggle-dsh-desktop');
+  const dshWebBtn = page.findById('agent-toggle-dsh-web');
+  assert.ok(dshDesktopBtn && dshWebBtn);
+  assert.equal(dshDesktopBtn.disabled, true);
+  assert.equal(dshWebBtn.disabled, false);
+
+  dshWebBtn.click();
+  await settle();
+  await settle();
+  assert.deepEqual(toggleCalls[1], { agent: 'dsh', enabled: true, profile: 'web' });
+  assert.equal(page.findById('agent-toggle-dsh-web')?.text(), '断开接入');
+  assert.match(page.text(), /已检测 2 个 · 已接入 2 个/);
+  assert.match(elements.get('toast-region')?.text() ?? '', /已接入 DSH（web）/);
+
+  // Re-detect button triggers a fresh GET /api/agents
+  const redetectBtn = page.findById('setting-agents-redetect');
+  assert.ok(redetectBtn);
+  redetectBtn.click();
+  await settle();
+  await settle();
+  assert.equal(agentGetCount, 2);
+  assert.match(elements.get('toast-region')?.text() ?? '', /已重新检测本机 Agent/);
 });
 
 test('勾选消息后点击仅看保留内容与打开行内编辑时点击应用均能触发重绘', async () => {
