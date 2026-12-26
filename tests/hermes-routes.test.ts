@@ -82,9 +82,16 @@ test('normalizeHermesUsage maps Hermes CanonicalUsage into OpenAI-compatible tot
 test('Hermes rewrite and ingest endpoints support context editing, subagent/aux attribution, and Home agent filtering', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'loom-hermes-routes-'));
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
-  const loom = createLoomServer({ storage, dataDir: dir, piRoots: [], dshRoots: [] });
+  const loom = createLoomServer({
+    storage,
+    dataDir: dir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+  });
 
   try {
+    await storage.waitUntilReady();
     const loomBase = await listen(loom);
 
     // Status advertises hermes-ingest-v1 capability.
@@ -373,9 +380,16 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
   });
 
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
-  const loom = createLoomServer({ storage, dataDir: dir, piRoots: [], dshRoots: [] });
+  const loom = createLoomServer({
+    storage,
+    dataDir: dir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+  });
 
   try {
+    await storage.waitUntilReady();
     const upstreamBase = await listen(upstream);
     const loomBase = await listen(loom);
 

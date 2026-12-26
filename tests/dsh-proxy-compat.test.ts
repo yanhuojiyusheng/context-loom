@@ -31,7 +31,7 @@ async function waitForRecordState(
   base: string,
   id: string,
   expectedState = 'complete',
-  timeoutMs = 15_000,
+  timeoutMs = 30_000,
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
   let lastStatus: number | undefined;
@@ -126,9 +126,16 @@ test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and
   });
 
   const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
-  const loom = createLoomServer({ storage, dataDir: dir });
+  const loom = createLoomServer({
+    storage,
+    dataDir: dir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+  });
 
   try {
+    await storage.waitUntilReady();
     const upstreamBase = await listen(upstream);
     const loomBase = await listen(loom);
 

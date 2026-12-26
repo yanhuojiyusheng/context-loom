@@ -1,6 +1,6 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -498,6 +498,7 @@ test('Hermes sync, Trash restore, and deferred CLI purge enforce unified delete 
   });
 
   try {
+    await storage.waitUntilReady();
     const loomBase = await listen(loom);
 
     // 1. Trigger Hermes sync and verify both primary + profile sessions appear on Home under agent=hermes.
@@ -629,7 +630,7 @@ test('Hermes sync, Trash restore, and deferred CLI purge enforce unified delete 
     });
     assert.equal(okPurgeRes.status, 200);
     assert.equal(cliCalls.length, 2);
-    assert.equal(cliCalls[1]?.hermesHome, hermesProfile);
+    assert.equal(cliCalls[1]?.hermesHome, await realpath(hermesProfile));
 
     const trashAfterPurge = (await (
       await fetch(`${loomBase}/api/home/sessions?format=summary&view=trash&agent=hermes`)
@@ -697,6 +698,7 @@ test('Hermes live SDK capture deduplicates against slow SQLite history turns and
   });
 
   try {
+    await storage.waitUntilReady();
     const loomBase = await listen(loom);
 
     // 1. Live SDK capture arrives at t=1770010000 with dated responseModel + spaced JSON tool args.
