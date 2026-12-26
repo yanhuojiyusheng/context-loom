@@ -1,3 +1,4 @@
+import { DSH_WIRE_EXTENSION_KEYS } from './dsh-wire.ts';
 import { compareSequences } from './storage-diff.ts';
 import type { SnapshotEntry } from './storage-snapshots.ts';
 
@@ -359,6 +360,7 @@ export function compareRequestText(
   const value = (entry?: SnapshotEntry) =>
     entry?.[1] === 'refs' ? entry[2].map(readUnit) : entry?.[2];
   for (const key of new Set([...oldFields.keys(), ...newFields.keys()])) {
+    if (DSH_WIRE_EXTENSION_KEYS.has(key)) continue;
     const old = oldFields.get(key);
     const current = newFields.get(key);
     const path = fieldPath('', key);

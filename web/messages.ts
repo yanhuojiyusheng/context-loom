@@ -252,6 +252,8 @@ function blockLabel(kind: string): string {
       return t('工具结果', 'Tool Result');
     case 'image':
       return t('图片', 'Image');
+    case 'tool-change':
+      return t('工具变更', 'Tool Change');
     case 'unknown':
       return t('未知内容', 'Unknown');
     case 'system':
@@ -873,6 +875,10 @@ export function block(
       return;
     }
     const source = object(image?.source);
+    const fileId =
+      source?.type === 'file' && typeof source.file_id === 'string' && source.file_id
+        ? source.file_id
+        : undefined;
     const url =
       typeof image?.image_url === 'string' ? image.image_url : object(image?.image_url)?.url;
     const data = image?.data ?? source?.data;
@@ -883,7 +889,15 @@ export function block(
         : typeof data === 'string' && typeof mime === 'string'
           ? `data:${mime};base64,${data}`
           : '';
-    if (/^https?:\/\//i.test(src) && !remoteImageLoaded) {
+    if (fileId) {
+      body.replaceChildren(
+        node(
+          'p',
+          t(`Files API 图片引用：${fileId}`, `Files API image reference: ${fileId}`),
+          'muted',
+        ),
+      );
+    } else if (/^https?:\/\//i.test(src) && !remoteImageLoaded) {
       const load = node('button', t('加载外部图片', 'Load External Image'));
       load.setAttribute('type', 'button');
       load.addEventListener('click', () => {
@@ -2416,14 +2430,33 @@ export function renderMessage(
           ? 'result'
           : ['image', 'image_url', 'input_image'].includes(type)
             ? 'image'
-            : 'unknown';
+            : type === 'tool_addition' || type === 'tool_removal'
+              ? 'tool-change'
+              : 'unknown';
+      const toolChangeName =
+        typeof part?.name === 'string'
+          ? part.name
+          : typeof part?.tool_name === 'string'
+            ? part.tool_name
+            : typeof part?.toolName === 'string'
+              ? part.toolName
+              : '';
+      const imageSource = kind === 'image' ? object(part?.source) : undefined;
+      const imageFileId =
+        imageSource?.type === 'file' && typeof imageSource.file_id === 'string'
+          ? imageSource.file_id
+          : '';
       // 非文本分段也带上路径，分块 token 才能落到思考、工具调用、图片这些子块上。
       const description =
         kind === 'call'
           ? callDescription(value)
-          : kind === 'image' && path && tokenState.unknownImages.includes(path)
-            ? t('图片 token 未知', 'Image tokens unknown')
-            : type;
+          : kind === 'tool-change'
+            ? `${type === 'tool_removal' ? '-' : '+'} ${toolChangeName || type}`
+            : kind === 'image' && imageFileId
+              ? `file: ${imageFileId}`
+              : kind === 'image' && path && tokenState.unknownImages.includes(path)
+                ? t('图片 token 未知', 'Image tokens unknown')
+                : type;
       add(kind, value, description, value, path);
     }
   }

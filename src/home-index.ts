@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { effectiveCostCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
+import type { DshSessionOrigin, LoomClient } from './dsh-wire.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
 import {
@@ -94,6 +95,9 @@ export interface HomeSessionRow {
   firstUser: string | null;
   titleResolved?: boolean;
   titleNeedsContext?: boolean;
+  client?: LoomClient;
+  origin?: DshSessionOrigin;
+  parentSession?: string | null;
   piCapture?: PiCapture;
   question: { goalId: string; objective: string | null } | null;
   requests: number;
@@ -114,7 +118,7 @@ export interface HomeSessionRow {
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
-  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2`;
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2:client-v1`;
 }
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;

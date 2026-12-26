@@ -1186,6 +1186,11 @@ header span {
   white-space: nowrap;
   vertical-align: middle;
 }
+.client-dsh-badge {
+  background: var(--accent-soft, var(--neutral-badge-bg));
+  color: var(--accent, var(--neutral-badge-ink));
+  font-weight: 600;
+}
 .session-title-col .pi-no-history-badge {
   margin-top: 5px;
   margin-left: 0;

@@ -23,6 +23,7 @@ import {
 } from './format.js';
 import { displayModel, displayProvider, displaySessionTitle, locale, t } from './i18n.js';
 import {
+  markClientBadge,
   markNoHistorySession,
   markPiCapture,
   piState,
@@ -2806,6 +2807,7 @@ function renderHomeSummary(): void {
       title.append(badge);
     }
     if (isDeleted) title.append(node('small', formatTrashBadge(data), 'session-coverage'));
+    markClientBadge(title, data.client);
     markNoHistorySession(title, data);
     if (data.source && data.conflict)
       title.append(
@@ -3300,7 +3302,9 @@ export function renderHomeList(): void {
       badge.title = t(`工作目录：${fallbackCwd}`, `Workspace: ${fallbackCwd}`);
       title.append(badge);
     }
+    markClientBadge(title, items[0]?.client);
     markNoHistorySession(title, {
+      client: items[0]?.client,
       source,
       piCapture: items[0]?.piCapture,
       requests: items.length,

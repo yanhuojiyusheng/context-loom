@@ -482,6 +482,8 @@ function render() {
           : `HTTP ${detail.status}`,
       tone: statusTone,
     },
+    ...(detail.client === 'dsh' ? [{ text: 'DSH', tone: 'accent' as const }] : []),
+    ...(detail.purpose ? [{ text: detail.purpose, tone: 'muted' as const }] : []),
     ...(captureText ? [{ text: captureText, tone: 'accent' as const }] : []),
     {
       text: t(`分支 ${detail.branchId ?? '未提供'}`, `Branch ${detail.branchId ?? 'N/A'}`),
@@ -489,6 +491,7 @@ function render() {
     },
   ]);
   markNoHistorySession(el('meta'), {
+    client: detail.client,
     source: currentPiSource(),
     piCapture: detail.piCapture,
     requests: 1,

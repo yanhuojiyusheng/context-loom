@@ -37,10 +37,12 @@ const subagentNameRe = /^subagent-([a-z][a-z0-9_-]*?)-[0-9a-f]{8}-[0-9a-f-]{27,}
 
 export function isAutomatedSession(row: {
   sessionName?: string | null;
+  origin?: string | null;
   question?: { goalId: string; objective: string | null } | null;
   source?: Record<string, unknown>;
 }): boolean {
   if (row.question) return true;
+  if (row.origin === 'subagent') return true;
   const sourceName = typeof row.source?.sessionName === 'string' ? row.source.sessionName : null;
   const named = row.sessionName || sourceName || null;
   return Boolean(named && subagentNameRe.test(named));

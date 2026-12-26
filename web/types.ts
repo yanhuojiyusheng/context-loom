@@ -9,6 +9,10 @@ export interface Summary {
   model?: string;
   responseModel?: string | null;
   complete: boolean;
+  client?: 'pi' | 'dsh';
+  purpose?: string;
+  origin?: 'subagent' | 'side' | 'rewind';
+  parentSession?: string | null;
   source?: 'pi-history' | 'pi-offline';
   piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
@@ -289,6 +293,9 @@ export interface HomeSessionRow {
   sessionName: string | null;
   firstUser: string | null;
   question: Summary['question'];
+  client?: Summary['client'];
+  origin?: Summary['origin'];
+  parentSession?: Summary['parentSession'];
   piCapture?: Summary['piCapture'];
   requests: number;
   interrupted: number;

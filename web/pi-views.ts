@@ -207,18 +207,36 @@ export function markPiCapture(element: HTMLElement, kind: Summary['piCapture']):
   element.append(badge);
 }
 
+export function markClientBadge(element: HTMLElement, client: Summary['client']): void {
+  if (client !== 'dsh') return;
+  const badge = node('small', 'DSH', 'pi-no-history-badge client-dsh-badge');
+  badge.title = t(
+    'DeepSeek Harness（DSH）会话，由 Context Loom 代理捕获。',
+    'DeepSeek Harness (DSH) session captured by the Context Loom proxy.',
+  );
+  element.append(badge);
+}
+
 // 经过代理的请求都会入库，但会话文件可能不在 Pi 的会话目录里（例如插件自己的目录）。
 // 这类会话没有 Pi 来源，单独标出来，避免误以为历史丢了一部分。
 export function markNoHistorySession(
   element: HTMLElement,
   session: {
+    client?: Summary['client'];
     source?: PiSource | undefined;
     piCapture?: Summary['piCapture'];
     requests: number;
     conflict?: boolean;
   },
 ): void {
-  if (session.source || session.piCapture || session.conflict || session.requests <= 0) return;
+  if (
+    session.client === 'dsh' ||
+    session.source ||
+    session.piCapture ||
+    session.conflict ||
+    session.requests <= 0
+  )
+    return;
   const badge = node('small', t('无 Pi 历史', 'No Pi History'), 'pi-no-history-badge');
   badge.title = t(
     '没有找到该会话的 Pi 历史文件，请求仍完整记录；把会话目录加入 LOOM_PI_SESSION_DIRS 可同步历史。',

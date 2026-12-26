@@ -61,6 +61,11 @@ const forwardedHeaders = new Set([
   'content-language',
   'content-disposition',
   'retry-after',
+  'x-ds-trace-id',
+  'x-ds-request-id',
+  'x-deepseek-request-id',
+  'x-request-id',
+  'request-id',
 ]);
 
 export function responseHeadersForProxy(

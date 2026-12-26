@@ -8,6 +8,7 @@ import {
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
+import { parseDshOrigin, parseLoomClient, parseLoomParentSession } from './dsh-wire.ts';
 import {
   type HomeIndex,
   type HomeSessionDeleteFilter,
@@ -591,6 +592,9 @@ export function deleteHomeSessions(
               sessionName: snapshot.sessionName ?? null,
               firstUser: snapshot.firstUser ?? null,
               ...(snapshot.titleResolved ? { titleResolved: true } : {}),
+              ...(snapshot.client ? { client: snapshot.client } : {}),
+              ...(snapshot.origin ? { origin: snapshot.origin } : {}),
+              ...(snapshot.parentSession ? { parentSession: snapshot.parentSession } : {}),
               ...(snapshot.piCapture ? { piCapture: snapshot.piCapture } : {}),
               question: snapshot.question ?? null,
               requests: snapshot.requests,
@@ -1427,6 +1431,9 @@ export function deleteHomeSessions(
             sessionName: snapshot.sessionName ?? null,
             firstUser: snapshot.firstUser ?? null,
             ...(snapshot.titleResolved ? { titleResolved: true } : {}),
+            ...(snapshot.client ? { client: snapshot.client } : {}),
+            ...(snapshot.origin ? { origin: snapshot.origin } : {}),
+            ...(snapshot.parentSession ? { parentSession: snapshot.parentSession } : {}),
             ...(snapshot.piCapture ? { piCapture: snapshot.piCapture } : {}),
             question: snapshot.question ?? null,
             requests: snapshot.requests,
@@ -2526,6 +2533,7 @@ export function sessionRecordPage(
           .prepare(`SELECT 1 FROM records WHERE session_id=?
             AND id NOT IN (SELECT value FROM json_each(?))
             AND COALESCE(json_extract(summary,'$.piCapture'), '') NOT IN ('memory', 'standalone')
+            AND COALESCE(json_extract(summary,'$.client'), '') <> 'dsh'
             UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
           .get(session, JSON.stringify(hidden), session),
       );
@@ -2804,6 +2812,21 @@ export function buildHomeRows(
           .find(nonblank)
           ?.trim() ??
         (nonblank(previous.cwd) ? previous.cwd.trim() : null);
+      const rowClient =
+        actual
+          .map((item) => parseLoomClient(item.client))
+          .find((value): value is 'pi' | 'dsh' => value !== undefined) ??
+        parseLoomClient(previous.client);
+      const rowOrigin =
+        actual
+          .map((item) => parseDshOrigin(item.origin))
+          .find((value): value is 'subagent' | 'side' | 'rewind' => value !== undefined) ??
+        parseDshOrigin(previous.origin);
+      const rowParentSession =
+        actual
+          .map((item) => parseLoomParentSession(item.parentSession))
+          .find((value): value is string => value !== undefined) ??
+        parseLoomParentSession(previous.parentSession);
       return {
         key,
         sessionId: session,
@@ -2818,6 +2841,9 @@ export function buildHomeRows(
         ...(!firstUser && !titleResolved && (items.length || source)
           ? { titleNeedsContext: true }
           : {}),
+        ...(rowClient ? { client: rowClient } : {}),
+        ...(rowOrigin ? { origin: rowOrigin } : {}),
+        ...(rowParentSession ? { parentSession: rowParentSession } : {}),
         question: items.find((item) => item.question)?.question ?? null,
         ...(isPiCapture(actual[0]?.piCapture) ? { piCapture: actual[0].piCapture } : {}),
         requests: items.length,

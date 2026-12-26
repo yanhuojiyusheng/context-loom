@@ -12,6 +12,13 @@ import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
 import type { DetailService } from './detail-service.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
+import {
+  parseDshOrigin,
+  parseLoomClient,
+  parseLoomParentSession,
+  parseLoomPurpose,
+  sanitizeRequestForStorage,
+} from './dsh-wire.ts';
 import type { PiPayloadStore } from './pi-payload.ts';
 import { isPiCapture, validPiRequestId } from './pi-request-journal.ts';
 import type { PiSync } from './pi-sync.ts';
@@ -144,10 +151,16 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         return;
       }
       const sessionHeader = req.headers['x-loom-session'];
+      const client = parseLoomClient(req.headers['x-loom-client']);
+      const purpose = parseLoomPurpose(req.headers['x-loom-purpose']);
+      const origin = parseDshOrigin(req.headers['x-loom-origin']);
+      const parentSession = parseLoomParentSession(req.headers['x-loom-parent-session']);
       const captureHeader = req.headers['x-loom-pi-capture'];
       const requestId = req.headers['x-loom-request-id'];
       const piRequestId =
-        typeof sessionHeader === 'string' && validPiRequestId(requestId) ? requestId : undefined;
+        client !== 'dsh' && typeof sessionHeader === 'string' && validPiRequestId(requestId)
+          ? requestId
+          : undefined;
       const piCapture = piRequestId && isPiCapture(captureHeader) ? captureHeader : undefined;
       if (typeof sessionHeader === 'string') {
         // A cleanup that is already running must give way to this request; the cleanup re-checks
@@ -155,7 +168,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         const cleanupActivity = getCleanupActivity();
         if (cleanupActivity?.session === sessionHeader)
           Atomics.compareExchange(cleanupActivity.state, 0, 0, 1);
-        if (!piCapture) sync.prioritizeSession(sessionHeader);
+        if (!piCapture && client !== 'dsh') sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;
         releaseRequest = () => {
@@ -297,6 +310,10 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       const summary = {
         upstream: record.upstream,
         sessionName: record.sessionName,
+        ...(client ? { client } : {}),
+        ...(purpose ? { purpose } : {}),
+        ...(origin ? { origin } : {}),
+        ...(parentSession ? { parentSession } : {}),
         ...(providerHeader ? { provider: providerHeader } : {}),
         ...(cwdHeader ? { cwd: cwdHeader } : {}),
         model: payload.model,
@@ -315,13 +332,16 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
             ? { requestProtocol: 'google-interactions' }
             : {}),
       };
+      const storedRequest = sanitizeRequestForStorage(payload);
+      const storedForwardedRequest =
+        forwardedPayload === payload ? storedRequest : sanitizeRequestForStorage(forwardedPayload);
       const requestTicket = queue.create({
         id,
         sessionId: record.sessionId,
         branchId: record.branchId,
         createdAt: record.createdAt,
-        request: payload,
-        forwardedRequest: forwardedPayload,
+        request: storedRequest,
+        forwardedRequest: storedForwardedRequest,
         summary,
         question,
       });
