@@ -1132,8 +1132,16 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
   }
 
   if (action.kind === 'revert_call') {
+    const relatedOpIds = new Set<string>();
+    for (const item of editorData.preview.items) {
+      if (!item.opId || (item.status !== 'deleted' && item.status !== 'paired-deleted')) continue;
+      if (item.callId === action.callId || item.pairedWithCallIds?.includes(action.callId)) {
+        relatedOpIds.add(item.opId);
+      }
+    }
     const nextOps = draft.ops.filter(
       (op) =>
+        !relatedOpIds.has(op.id) &&
         !(
           (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
           op.anchor.callId === action.callId

@@ -555,6 +555,7 @@ async function renderContextForTest(
   request: Record<string, unknown>,
   items: ContextEditPreviewItem[],
   draftOps: ContextEditOp[],
+  options: { previewOnly?: boolean } = {},
 ): Promise<FakeNode> {
   const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
   const documentStub = {
@@ -588,7 +589,7 @@ async function renderContextForTest(
   const root = new FakeNode('div');
   const hooks: ContextEditRenderHooks = {
     active: true,
-    previewOnly: false,
+    previewOnly: options.previewOnly ?? false,
     itemsByIndex: new Map(items.map((item) => [item.index, item])),
     draftOps,
     isUnitSelected: () => false,
@@ -764,4 +765,54 @@ test('非 tail 的 insert_after 渲染在锚点之后并保留真实 role，仅 
   const tailIndex = articles.indexOf(inserted[1]!);
   assert(insertedIndex > helloIndex && insertedIndex < hiIndex);
   assert.equal(tailIndex, articles.length - 1);
+});
+
+test('清空文本块与已剥离思考块在非 previewOnly 下保留删除态和单块撤销按钮', async () => {
+  const items: ContextEditPreviewItem[] = [
+    {
+      index: 0,
+      anchor: { kind: 'tool_call', callId: 'call_1', toolName: 'bash' },
+      role: 'assistant',
+      hasReasoning: true,
+      hasToolCalls: true,
+      isToolResult: false,
+      originalText: 'planning text',
+      effectiveText: '',
+      effectiveContent: [{ type: 'tool_use', id: 'call_1', name: 'bash', input: {} }],
+      originalTokens: 10,
+      effectiveTokens: 3,
+      status: 'modified',
+      textCleared: true,
+      reasoningStripped: true,
+    },
+  ];
+  const request = {
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'internal thoughts' },
+          { type: 'text', text: 'planning text' },
+          { type: 'tool_use', id: 'call_1', name: 'bash', input: {} },
+        ],
+      },
+    ],
+  };
+
+  const fullRoot = await renderContextForTest(request, items, [], { previewOnly: false });
+  const deletedBlocks = descendants(fullRoot).filter(
+    (node) => node.tagName === 'details' && node.className.includes('block-edit-deleted'),
+  );
+  const deletedKinds = deletedBlocks.map((node) => node.dataset.blockKind);
+  assert.equal(deletedKinds.includes('thinking'), true);
+  assert.equal(deletedKinds.includes('text'), true);
+  for (const block of deletedBlocks) {
+    assert.match(block.textContent, /撤销|Undo/);
+  }
+
+  const previewRoot = await renderContextForTest(request, items, [], { previewOnly: true });
+  const previewDeleted = descendants(previewRoot).filter(
+    (node) => node.tagName === 'details' && node.className.includes('block-edit-deleted'),
+  );
+  assert.equal(previewDeleted.length, 0);
 });

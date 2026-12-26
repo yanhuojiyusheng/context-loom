@@ -2007,6 +2007,72 @@ export function piOriginalRequestBlock(key: string): HTMLDetailsElement {
   return box;
 }
 
+function mergePreservedRemovedBlocks(
+  originalValue: unknown,
+  effectiveValue: unknown,
+  editItem: ContextEditPreviewItem,
+): unknown {
+  const deletedCalls = new Set(editItem.deletedCallIds ?? []);
+  const needText = Boolean(editItem.textCleared);
+  const needThinking = Boolean(editItem.reasoningStripped);
+  const needCalls = deletedCalls.size > 0;
+  if (!needText && !needThinking && !needCalls) return effectiveValue;
+  if (typeof originalValue === 'string') {
+    if (
+      needText &&
+      (effectiveValue === '' || (Array.isArray(effectiveValue) && effectiveValue.length === 0))
+    ) {
+      return originalValue;
+    }
+    return effectiveValue;
+  }
+  if (!Array.isArray(originalValue)) return effectiveValue;
+  const effArray = Array.isArray(effectiveValue)
+    ? effectiveValue
+    : effectiveValue === '' || effectiveValue === null || effectiveValue === undefined
+      ? []
+      : [effectiveValue];
+  const isTextBlock = (block: unknown): boolean => {
+    if (typeof block === 'string') return block.length > 0;
+    const obj = object(block);
+    const type = obj?.type;
+    return type === 'text' || type === 'output_text' || type === 'input_text';
+  };
+  const isThinkingBlock = (block: unknown): boolean => {
+    const type = object(block)?.type;
+    return type === 'thinking' || type === 'redacted_thinking';
+  };
+  const deletedCallIdOf = (block: unknown): string | undefined => {
+    const obj = object(block);
+    if (obj?.type !== 'tool_use' || typeof obj.id !== 'string' || !deletedCalls.has(obj.id)) {
+      return undefined;
+    }
+    return obj.id;
+  };
+  const effHasText = effArray.some((block) => isTextBlock(block));
+  const effHasThinking = effArray.some((block) => isThinkingBlock(block));
+  const effCallIds = new Set<string>();
+  for (const block of effArray) {
+    const obj = object(block);
+    if (obj?.type === 'tool_use' && typeof obj.id === 'string') effCallIds.add(obj.id);
+  }
+  const merged: unknown[] = [];
+  let effIndex = 0;
+  for (const orig of originalValue) {
+    const restoreThinking = needThinking && !effHasThinking && isThinkingBlock(orig);
+    const restoreText = needText && !effHasText && isTextBlock(orig);
+    const removedCallId = needCalls ? deletedCallIdOf(orig) : undefined;
+    const restoreCall = Boolean(removedCallId && !effCallIds.has(removedCallId));
+    if (restoreThinking || restoreText || restoreCall) {
+      merged.push(orig);
+    } else if (effIndex < effArray.length) {
+      merged.push(effArray[effIndex++]);
+    }
+  }
+  while (effIndex < effArray.length) merged.push(effArray[effIndex++]);
+  return merged;
+}
+
 export function renderMessage(
   message: Record<string, unknown>,
   index: number,
@@ -2399,7 +2465,9 @@ export function renderMessage(
       const effectiveContent =
         editItem?.effectiveContent !== undefined &&
         (editItem.status === 'modified' || editItem.status === 'placeholder')
-          ? editItem.effectiveContent
+          ? edit?.previewOnly
+            ? editItem.effectiveContent
+            : mergePreservedRemovedBlocks(value, editItem.effectiveContent, editItem)
           : editItem?.status === 'modified' && !editItem.textCleared
             ? replaceMessageContentText(value, changedText, editItem.anchor.kind === 'tool_result')
             : value;

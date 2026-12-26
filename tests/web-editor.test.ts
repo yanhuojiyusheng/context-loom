@@ -976,6 +976,39 @@ test('多块 tool_result 联动删除卡片撤销时移除全部相关删除操�
   assert.deepEqual(body.plan.ops, []);
 });
 
+test('多块 tool_result 联动删除时点击 tool_call 单块撤销移除对应的父消息删除操作', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiToolResultFixture();
+  // Simulate deleting the multi-block user message (kind: 'message', opId: 'del-multi-user')
+  // which marks the assistant's tool_use call_a as paired-deleted.
+  response.state.draft.ops = [
+    {
+      id: 'del-multi-user',
+      op: 'delete',
+      anchor: { kind: 'message', role: 'user', contentHash: 'h-multi', occurrence: 0 },
+    },
+  ];
+  response.preview.items[2] = {
+    ...response.preview.items[2]!,
+    anchor: { kind: 'message', role: 'user', contentHash: 'h-multi', occurrence: 0 },
+    status: 'deleted',
+    opId: 'del-multi-user',
+    pairedWithCallIds: ['call_a', 'call_b'],
+  };
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'revert_call', messageIndex: 1, callId: 'call_a' });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
 test('多块 tool_result 联动删除轮次撤销时移除全部相关删除操作', async () => {
   const { editor, requests, setFetch } = await loadEditor();
   const { messages, response } = multiToolResultFixture();
