@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
   archiveAndRemovePiFile,
+  PreservedPiArchiveError,
   piTrashDir,
   removeArchivedPiFile,
   restoreArchivedPiFile,
@@ -689,6 +690,53 @@ test('POST /api/home/sessions/restore supports batch sessions and allMatching wi
       server.close((error) => (error ? reject(error) : resolve())),
     );
     await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('archiveAndRemovePiFile throws PreservedPiArchiveError when post-unlink recovery cannot link', async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-pi-trash-unrecoverable-')));
+  const dataDir = join(dir, 'data');
+  const root = join(dir, 'pi-sessions');
+  await mkdir(root, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const file = join(root, 'sess-unrec.jsonl');
+  await writeFile(file, 'initial-line\n', 'utf8');
+
+  const origUnlink = fsPromises.unlink;
+  const origLink = fsPromises.link;
+  t.after(() => {
+    fsPromises.unlink = origUnlink;
+    fsPromises.link = origLink;
+    syncBuiltinESMExports();
+  });
+
+  // Append right before unlink so postStat sees a concurrent write after archiving
+  fsPromises.unlink = async (path) => {
+    if (String(path) === file) appendFileSync(file, 'concurrent-write\n', 'utf8');
+    return origUnlink(path);
+  };
+  fsPromises.link = async () => {
+    throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' });
+  };
+  syncBuiltinESMExports();
+
+  try {
+    let caught: unknown;
+    try {
+      await archiveAndRemovePiFile({
+        dataDir,
+        roots: [root],
+        resolvedRoot: root,
+        filePath: file,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof PreservedPiArchiveError);
+    assert.match(caught.message, new RegExp(caught.archive.archiveName.replaceAll('.', '\\.')));
+    assert.equal(existsSync(join(piTrashDir(dataDir), caught.archive.archiveName)), true);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

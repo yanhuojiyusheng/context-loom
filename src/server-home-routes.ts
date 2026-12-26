@@ -12,6 +12,7 @@ import type { PiSync } from './pi-sync.ts';
 import {
   type ArchivedPiFileMeta,
   archiveAndRemovePiFile,
+  PreservedPiArchiveError,
   removeArchivedPiFile,
   restoreArchivedPiFile,
 } from './pi-trash.ts';
@@ -494,6 +495,16 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 meta,
               });
             } catch (error) {
+              if (error instanceof PreservedPiArchiveError) {
+                preservedPiArchives.push({
+                  sessionId: candidate.sessionId,
+                  sourceId: candidate.sourceId,
+                  path: candidate.path,
+                  root: candidate.root,
+                  identity: candidate.identity,
+                  archive: error.archive,
+                });
+              }
               piFileErrors.push({
                 sessionId: candidate.sessionId,
                 sourceId: candidate.sourceId,

@@ -13,6 +13,15 @@ export interface ArchivedPiFileMeta {
   compressedBytes: number;
 }
 
+export class PreservedPiArchiveError extends Error {
+  readonly archive: ArchivedPiFileMeta;
+  constructor(message: string, archive: ArchivedPiFileMeta) {
+    super(message);
+    this.name = 'PreservedPiArchiveError';
+    this.archive = archive;
+  }
+}
+
 const ARCHIVE_NAME_RE = /^[a-f0-9-]{36}\.jsonl\.gz$/;
 
 function fileIdentity(info: { dev: number; ino: number }): string {
@@ -154,17 +163,28 @@ export async function archiveAndRemovePiFile(options: {
     }
     // unlink itself updates ctime, so only content-changing fields are compared here.
     const postStat = await handle.stat();
+    const archiveMeta: ArchivedPiFileMeta = {
+      archiveName,
+      sha256: hash.digest('hex'),
+      originalBytes,
+      compressedBytes: tmpStat.size,
+    };
     if (postStat.size !== beforeStat.size || postStat.mtimeMs !== beforeStat.mtimeMs) {
       let restored: string | undefined;
       try {
-        restored = await restoreFromHandle(handle, actualPath);
+        const activeHandle = handle;
+        restored = await restoreFromHandle(activeHandle, actualPath, async () => {
+          handle = undefined;
+          await activeHandle.close();
+        });
       } catch {
         // The archive is kept when restoring fails so the read bytes are not lost.
       }
       if (restored !== undefined) await rm(archivePath, { force: true }).catch(() => {});
       if (restored === undefined) {
-        throw new Error(
-          'Pi session file changed during archiving; removal cancelled and original could not be restored',
+        throw new PreservedPiArchiveError(
+          `Pi session file changed during archiving; removal cancelled and original could not be restored (archive preserved as ${archiveName})`,
+          archiveMeta,
         );
       }
       throw new Error(
@@ -173,12 +193,7 @@ export async function archiveAndRemovePiFile(options: {
           : `Pi session file changed during archiving; removal cancelled (original preserved at ${restored})`,
       );
     }
-    return {
-      archiveName,
-      sha256: hash.digest('hex'),
-      originalBytes,
-      compressedBytes: tmpStat.size,
-    };
+    return archiveMeta;
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
@@ -190,6 +205,7 @@ export async function archiveAndRemovePiFile(options: {
 async function restoreFromHandle(
   handle: Awaited<ReturnType<typeof open>>,
   targetPath: string,
+  closeHandle: () => Promise<void>,
 ): Promise<string> {
   const dir = dirname(targetPath);
   const tmp = join(dir, `.loom-recover-${randomUUID()}.tmp`);
@@ -198,11 +214,17 @@ async function restoreFromHandle(
       handle.createReadStream({ autoClose: false, start: 0 }),
       createWriteStream(tmp, { flags: 'wx' }),
     );
+    // Close the unlinked handle before linking back to targetPath so Windows clears any
+    // delete-pending directory entry instead of failing with EACCES/EPERM.
+    await closeHandle();
     try {
       await link(tmp, targetPath);
       return targetPath;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EACCES' && code !== 'EPERM' && code !== 'EBUSY') {
+        throw error;
+      }
       const recovery = join(dir, `${basename(targetPath)}.recovered-${randomUUID()}`);
       await link(tmp, recovery);
       return recovery;
