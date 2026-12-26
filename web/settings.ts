@@ -577,7 +577,7 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
   if (agent.id === 'dsh' && agent.profiles && agent.profiles.length > 0) {
     const profilesWrap = node('div', undefined, 'agent-profiles');
     profilesWrap.append(
-      node('div', t('DSH 配置文件', 'DSH Profiles'), 'agent-profiles-title muted'),
+      node('div', t('DSH Profile（接入目标）', 'DSH Profiles'), 'agent-profiles-title muted'),
     );
     for (const profile of agent.profiles) {
       profilesWrap.append(renderDshProfileRow(agent, profile));
@@ -720,7 +720,11 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   head.append(back, titleWrap);
   container.append(head);
 
-  // Card 1: Appearance & Context Editing Preferences
+  // Card 1: Agent Integrations (auto-detected) — placed first for visibility
+  const agentsCard = renderAgentIntegrationsCard();
+  if (agentsCard) container.append(agentsCard);
+
+  // Card 2: Appearance & Context Editing Preferences
   const prefCard = node('section', undefined, 'settings-card');
   prefCard.append(
     node('h2', t('界面与编辑偏好', 'Appearance & Editing'), 'settings-card-title'),
@@ -912,10 +916,6 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
   tplRow.append(tplInfo, tplControls, tplPreview);
   prefCard.append(tplRow);
   container.append(prefCard);
-
-  // Card 2: Agent Integrations (auto-detected)
-  const agentsCard = renderAgentIntegrationsCard();
-  if (agentsCard) container.append(agentsCard);
 
   // Card 3: Service & Storage Overview
   if (info) {

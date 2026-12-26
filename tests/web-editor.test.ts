@@ -784,7 +784,10 @@ test('设置页自动检测 Agent 安装状态并支持一键接入/断开与重
   const page = elements.get('settings-page');
   assert.ok(page);
   assert.equal(agentGetCount, 1);
-  assert.ok(page.findById('settings-agent-integrations'));
+  const agentsCard = page.findById('settings-agent-integrations');
+  assert.ok(agentsCard);
+  const shell = page.children[0];
+  assert.equal(shell?.children[1], agentsCard, 'Agent 接入卡片应位于设置页最顶端');
   assert.match(page.text(), /已检测 2 个 · 已接入 0 个/);
   assert.match(page.text(), /\/usr\/local\/bin\/pi/);
   assert.match(page.text(), /\/usr\/local\/bin\/dsh/);

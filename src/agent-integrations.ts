@@ -74,6 +74,7 @@ export interface AgentDetectionOptions {
 
 const MANAGED_PI_MARKER = '// Managed by Context Loom';
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
+const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
 
 export function getDshHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.DSH_HOME?.trim();
@@ -281,7 +282,10 @@ export function detectDshIntegration(options: AgentDetectionOptions = {}): Agent
     try {
       for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        if (RESERVED_DSH_PROFILE_DIRS.has(entry.name)) continue;
         if (!VALID_PROFILE_NAME.test(entry.name)) continue;
+        // Real DSH profiles always contain a package.json; skip helper/hoisted folders.
+        if (!existsSync(join(profilesDir, entry.name, 'package.json'))) continue;
         discoveredNames.add(entry.name);
       }
     } catch {
@@ -448,7 +452,7 @@ export async function toggleAgentIntegration(
 
     if (request.agent === 'dsh') {
       const profile = (request.profile ?? 'web').trim();
-      if (!VALID_PROFILE_NAME.test(profile)) {
+      if (!VALID_PROFILE_NAME.test(profile) || RESERVED_DSH_PROFILE_DIRS.has(profile)) {
         throw new AgentToggleError(`Invalid DSH profile name: "${profile}"`, 400);
       }
       const current = detectDshIntegration(options);

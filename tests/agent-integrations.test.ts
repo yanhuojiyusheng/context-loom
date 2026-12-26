@@ -168,6 +168,9 @@ test('detectDshIntegration reports profiles, bundle connection state, and CLI av
     assert.deepEqual(absent.profiles, []);
 
     // 2. Data dir only (no dsh CLI on PATH)
+    // Also create hoisted node_modules and an empty helper folder under profiles/ to verify they are skipped.
+    mkdirSync(join(dshHome, 'profiles', 'node_modules', '.pnpm'), { recursive: true });
+    mkdirSync(join(dshHome, 'profiles', 'empty-temp'), { recursive: true });
     writeDshProfilePkg(dshHome, 'desktop', {
       dependencies: { 'context-loom': '^0.1.5' },
       dsh: { profile: { bundles: [] } },
@@ -314,9 +317,14 @@ test('toggleAgentIntegration runs dsh plugin add/remove and validates profiles &
       'context-loom',
     ]);
 
-    // Invalid profile name rejected before invoking CLI
+    // Invalid or reserved profile names rejected before invoking CLI
     await assert.rejects(
       () => toggleAgentIntegration({ agent: 'dsh', enabled: true, profile: '../evil' }, options),
+      (err: unknown) => err instanceof AgentToggleError && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () =>
+        toggleAgentIntegration({ agent: 'dsh', enabled: true, profile: 'node_modules' }, options),
       (err: unknown) => err instanceof AgentToggleError && err.statusCode === 400,
     );
 
