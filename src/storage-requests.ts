@@ -87,6 +87,24 @@ function hasTable(db: StorageRequestContext['db'], name: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
 }
 
+function hasColumn(db: StorageRequestContext['db'], table: string, column: string): boolean {
+  if (!hasTable(db, table)) return false;
+  return db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .some((row) => row.name === column);
+}
+
+function parseJsonStringArray(value: unknown): string[] {
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
+  } catch {
+    return [];
+  }
+}
+
 function classifyCleanedSessionWrite(
   ctx: StorageRequestContext,
   sessionId: string,
@@ -117,20 +135,51 @@ function classifyCleanedSessionWrite(
   return 'revive';
 }
 
+function archivedFileName(summaryRaw: unknown): string | undefined {
+  if (typeof summaryRaw !== 'string' || !summaryRaw) return undefined;
+  try {
+    const parsed = JSON.parse(summaryRaw) as { piFileArchived?: { archiveName?: unknown } };
+    const name = parsed.piFileArchived?.archiveName;
+    return typeof name === 'string' && name.length > 0 ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): void {
   const cleanedSources = ctx.db
     .prepare("SELECT id FROM pi_sources WHERE session_id = ? AND status = 'cleaned'")
     .all(sessionId)
     .map((row) => String(row.id));
+  const hasTrashTable = hasTable(ctx.db, 'session_trash');
+  const hasDeletedCostsTable = hasTable(ctx.db, 'deleted_session_costs');
+  const hasCoverageColumn =
+    hasDeletedCostsTable && hasColumn(ctx.db, 'deleted_session_costs', 'coverage');
+  const hasRecordIdsColumn = hasTrashTable && hasColumn(ctx.db, 'session_trash', 'record_ids');
+  const piTrashRows = hasTrashTable
+    ? (ctx.db
+        .prepare(
+          `SELECT key, source_id, summary${hasRecordIdsColumn ? ', record_ids' : ', NULL AS record_ids'}
+            FROM session_trash WHERE session_id = ? AND kind = 'pi'`,
+        )
+        .all(sessionId) as Array<{
+        key?: unknown;
+        source_id?: unknown;
+        summary?: unknown;
+        record_ids?: unknown;
+      }>)
+    : [];
+  const archivedSourceIds = new Set<string>();
+  for (const row of piTrashRows) {
+    if (archivedFileName(row.summary) && row.source_id != null) {
+      archivedSourceIds.add(String(row.source_id));
+    }
+  }
   const preservedSources = new Set<string>();
-  if (
-    cleanedSources.length > 0 &&
-    hasTable(ctx.db, 'deleted_session_costs') &&
-    hasTable(ctx.db, 'session_trash')
-  ) {
+  if (cleanedSources.length > 0 && hasDeletedCostsTable && hasTrashTable) {
     const archivedRows = ctx.db
       .prepare(
-        `SELECT source_id, coverage FROM deleted_session_costs
+        `SELECT source_id${hasCoverageColumn ? ', coverage' : ', NULL AS coverage'} FROM deleted_session_costs
           WHERE key IN (SELECT key FROM session_trash WHERE session_id = ? AND kind = 'loom')`,
       )
       .all(sessionId) as Array<{ source_id?: unknown; coverage?: unknown }>;
@@ -153,7 +202,12 @@ function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): 
           } catch {
             nested = undefined;
           }
-          if (Array.isArray(nested) && typeof nested[0] === 'string' && nested[0] === sourceId)
+          if (
+            Array.isArray(nested) &&
+            (nested.length === 1 || nested.length === 3) &&
+            typeof nested[0] === 'string' &&
+            nested[0] === sourceId
+          )
             return true;
         }
       } catch {
@@ -162,29 +216,56 @@ function reviveCleanedPiSession(ctx: StorageRequestContext, sessionId: string): 
       return false;
     };
     for (const sourceId of cleanedSources) {
-      if (archivedRows.some((row) => rowCovers(row, sourceId))) preservedSources.add(sourceId);
+      if (
+        !archivedSourceIds.has(sourceId) &&
+        archivedRows.some((row) => rowCovers(row, sourceId))
+      ) {
+        preservedSources.add(sourceId);
+      }
     }
   }
+  const piBodyIds: number[] = [];
   for (const sourceId of cleanedSources) {
     if (preservedSources.has(sourceId)) {
       ctx.db.prepare("UPDATE pi_sources SET status = 'available' WHERE id = ?").run(sourceId);
     } else {
+      for (const row of ctx.db
+        .prepare('SELECT body FROM pi_entry_bodies WHERE source_id = ?')
+        .all(sourceId)) {
+        if (row.body != null) piBodyIds.push(Number(row.body));
+      }
       ctx.db.prepare('DELETE FROM pi_sources WHERE id = ?').run(sourceId);
+      ctx.db
+        .prepare(
+          `DELETE FROM session_cost_totals WHERE scope IN (?, ?, ?, ?, ?) OR scope LIKE 'clone:source:%'`,
+        )
+        .run(
+          `source:${sourceId}`,
+          `row:source:${sourceId}`,
+          `session:${sessionId}`,
+          'clones:global',
+          'clones:group',
+        );
     }
   }
+  if (piBodyIds.length) ctx.content.release(piBodyIds);
   if (hasTable(ctx.db, 'pi_cleaned_sessions')) {
     ctx.db.prepare('DELETE FROM pi_cleaned_sessions WHERE session_id = ?').run(sessionId);
   }
-  if (hasTable(ctx.db, 'session_trash')) {
-    const piTrashRows = ctx.db
-      .prepare("SELECT key, source_id FROM session_trash WHERE session_id = ? AND kind = 'pi'")
-      .all(sessionId) as Array<{ key?: unknown; source_id?: unknown }>;
+  if (hasTrashTable) {
     const piTrashKeys = piTrashRows
-      .filter((row) => row.source_id == null || !preservedSources.has(String(row.source_id)))
+      .filter((row) => {
+        if (row.source_id != null && preservedSources.has(String(row.source_id))) return false;
+        // Preserve Pi trash entries that own an archived file or captured records so reviving
+        // the session neither orphans archives nor resurrects previously trashed records.
+        if (archivedFileName(row.summary)) return false;
+        if (parseJsonStringArray(row.record_ids).length > 0) return false;
+        return true;
+      })
       .map((row) => String(row.key));
     const removeTrash = ctx.db.prepare('DELETE FROM session_trash WHERE key = ?');
     for (const key of piTrashKeys) removeTrash.run(key);
-    if (hasTable(ctx.db, 'deleted_session_costs')) {
+    if (hasDeletedCostsTable) {
       const removeCost = ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key = ?');
       for (const key of piTrashKeys) removeCost.run(key);
     }

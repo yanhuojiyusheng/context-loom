@@ -543,3 +543,82 @@ test('deleting a Pi source does not fence records owned by another trash entry i
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('reviveCleanedPiSession works without deleted_session_costs.coverage and preserves archived/record-owning Pi trash', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-revive-legacy-'));
+  const dbPath = join(dir, 'loom.sqlite');
+  let storage = new Storage(dbPath);
+  try {
+    storage.putPiSource({
+      id: 's-arch',
+      sessionId: 'session',
+      path: '/s-arch.jsonl',
+      root: '/',
+      identity: 's-arch',
+      status: 'available',
+    });
+    const old = record();
+    storage.create(old);
+    storage.complete(old.id, completion);
+    storage.deleteHomeSessions(
+      [{ sessionId: 'session', sourceId: 's-arch', key: 'session:session' }],
+      {
+        archivedPiFiles: {
+          's-arch': {
+            archiveName: 'arch-1.jsonl.gz',
+            sha256: 'a'.repeat(64),
+            originalBytes: 128,
+            compressedBytes: 64,
+          },
+        },
+      },
+    );
+    storage.close();
+
+    // Simulate legacy deleted_session_costs without the coverage column before HomeIndex migrates it
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE deleted_session_costs_legacy (
+          key TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          source_id TEXT,
+          summary TEXT NOT NULL,
+          deleted_at TEXT NOT NULL
+        );
+        INSERT INTO deleted_session_costs_legacy (key, session_id, source_id, summary, deleted_at)
+          SELECT key, session_id, source_id, summary, deleted_at FROM deleted_session_costs;
+        DROP TABLE deleted_session_costs;
+        ALTER TABLE deleted_session_costs_legacy RENAME TO deleted_session_costs;
+      `);
+    } finally {
+      raw.close();
+    }
+
+    // Reopen without touching home() first and create a brand new request to trigger reviveCleanedPiSession
+    storage = new Storage(dbPath);
+    const fresh = {
+      ...record(),
+      createdAt: new Date(Date.now() + 5_000).toISOString(),
+    };
+    storage.create(fresh);
+    storage.complete(fresh.id, completion);
+
+    // Archived Pi source must NOT be flipped to available; its trash entry & archive must stay intact,
+    // and the previously trashed record `old` must remain hidden from active session records.
+    assert.deepEqual(
+      storage.listPiSources().filter((source) => source.id === 's-arch'),
+      [],
+    );
+    const trashed = storage.listTrashedSessions([{ sessionId: 'session', key: 'session:session' }]);
+    assert.equal(trashed.length, 1);
+    assert.equal(trashed[0]?.summary.piFileArchived?.archiveName, 'arch-1.jsonl.gz');
+    assert.deepEqual(
+      storage.sessionRecordPage('session').records.map((item) => item.id),
+      [fresh.id],
+    );
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
