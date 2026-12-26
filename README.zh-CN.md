@@ -1,18 +1,52 @@
-# Context Loom
+<div align="center">
 
-[![npm version](https://img.shields.io/npm/v/context-loom.svg)](https://www.npmjs.com/package/context-loom)
-[![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24-339933.svg)](https://nodejs.org/)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE)
+<img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/icon.svg" width="64" height="64" alt="Context Loom">
+
+# Context Loom
 
 [English](https://github.com/yanhuojiyusheng/context-loom/blob/main/README.md) | **简体中文**
 
-**面向 [Pi](https://pi.dev) 与 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的本地 HTTP 代理、实时上下文透视与代理侧上下文编辑工具。**
+**本地 HTTP 代理、实时上下文透视与代理侧上下文编辑器** — _看见并安全编辑发往模型的一切。_
 
-Status: **v0.1.5** — 本地回环代理（OpenAI Chat / Responses、Anthropic Messages、Google Interactions）、实时 Token 与缓存命中分析、Pi 历史只读同步，以及带缓存回本预览的代理侧上下文编辑。
+Status: **v0.1.5** · 纯本机 `127.0.0.1` 运行 · 实时 Token 与缓存命中追踪 · 代理侧上下文编辑 · 绝不改写本地会话
 
-Context Loom 通过本地回环 HTTP 代理透明转发模型请求：完整保留流式输出，将每次请求的**真实上下文、实际转发内容、原始响应、Token 分布、前缀缓存命中率与费用**持久化到本机 SQLite，并提供网页端**草稿编辑、缓存影响预览与代理侧生效**——绝不修改你的任何 Pi 本地会话文件。
+<p align="center">
+<a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>
+<a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >=24"></a>
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0"></a>
+<a href="https://github.com/yanhuojiyusheng/context-loom"><img src="https://img.shields.io/badge/GitHub-yanhuojiyusheng%2Fcontext--loom-181717?style=flat-square&logo=github" alt="GitHub"></a>
+</p>
+
+<p align="center">
+<code>pi install npm:context-loom</code> &nbsp;·&nbsp; <code>dsh plugin --profile web add context-loom</code>
+</p>
+
+<p align="center">
+<a href="https://pi.dev" title="Pi Coding Agent"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/pi/FFFFFF"><img src="https://cdn.simpleicons.org/pi/000000" height="28" alt="Pi"></picture></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/deepseek-ai/deepseek-harness" title="DeepSeek Harness (DSH)"><img src="https://cdn.simpleicons.org/deepseek/5786FE" height="28" alt="DeepSeek Harness (DSH)"></a>
+</p>
+
+<sub>支持的 Agent：<a href="#支持的-agent">Pi</a> · <a href="#支持的-agent">DeepSeek Harness（DSH）</a> &nbsp;|&nbsp; 协议支持：OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
+
+</div>
+
+---
+
+> **纯本机且默认零侵入：** 严格监听 `127.0.0.1`，落盘前自动剥离认证密钥，完整保留流式 SSE，所有上下文编辑仅作用于代理转发层——**绝不改写你的 Pi 或 DSH 本地会话文件**。
 
 ![Context Loom 首页总览与用量分布](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
+
+---
+
+## 支持的 Agent
+
+| Agent                                                                                                                                                                                                                     | 快速安装                                          | 接入方式与能力                                                                                                                                                                                            | 详细文档                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| <a href="https://pi.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/pi/FFFFFF"><img src="https://cdn.simpleicons.org/pi/000000" height="18" alt="Pi"></picture></a> **Pi** | `pi install npm:context-loom`                     | 原生扩展、`/loom` 斜杠命令、自动拉起与直连回退、离线补录、只读 JSONL 历史同步、7 天回收站、**设置页自动检测与一键开关**                                                                                   | [Pi 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)   |
+| <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://cdn.simpleicons.org/deepseek/5786FE" height="18" alt="DeepSeek Harness (DSH)"></a> **DeepSeek Harness（DSH）**                                | `dsh plugin --profile web add context-loom`       | 原生 Cordis 组合包（`dsh.bundle`）、`/loom` 命令、`llm/stream` 透明捕获（`deepseek-official` / `deepseek-account` / `dsh-llm-pi-ai`）、诊断响应头与 `dsh_session_log` 兼容、**设置页按 profile 一键开关** | [DSH 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md) |
+| **任意 HTTP 客户端** _（通用代理）_                                                                                                                                                                                       | `http://127.0.0.1:18900/proxy/<编码后的上游地址>` | 通过 **设置 → 本地代理地址生成器** 拼接 Base URL 直接转发（支持 OpenAI Chat / Responses、Anthropic Messages、Google Interactions）                                                                        | [代理与存储](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/proxy-and-storage.md) |
+
+> 打开网页面板 **设置 → Agent 接入**（`http://127.0.0.1:18900`），可自动检测本机已安装的 Agent 并一键接入或断开 Pi 与各 DSH profile。
 
 ---
 
@@ -43,20 +77,20 @@ Context Loom 在本机为 Pi 补齐三项核心能力：
 ## 工作原理
 
 ```text
-  Pi Agent (扩展自动接管，默认监听 127.0.0.1:18900)
+  Pi / DeepSeek Harness（原生扩展 / Cordis 组合包，默认监听 127.0.0.1:18900）
      │
      ├── 服务正常 ──► Context Loom 本地代理 ──► 上游模型 API（保持流式 SSE）
      │                    │    ▲
-     │                    │    └── 代理侧应用上下文编辑草稿（不改写 Pi 本地会话）
+     │                    │    └── 代理侧应用上下文编辑草稿（不改写本地会话文件）
      │                    ▼
      │              SQLite 本机库 (~/.context-loom/loom.sqlite)
      │                    ▲
-     │              只读同步 ~/.pi/agent/sessions/*.jsonl
+     │              只读同步 ~/.pi/agent/sessions/*.jsonl（Pi）
      │                    │
      │                    ▼
      │             浏览器面板 http://127.0.0.1:18900
      │
-     └── 服务不可用 ──► 自动回退直连原上游 + 离线暂存并在恢复后补录
+     └── 服务不可用 ──► 自动回退直连原上游（Pi 支持离线暂存并在恢复后补录）
 ```
 
 ---

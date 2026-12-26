@@ -1,18 +1,52 @@
-# Context Loom
+<div align="center">
 
-[![npm version](https://img.shields.io/npm/v/context-loom.svg)](https://www.npmjs.com/package/context-loom)
-[![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24-339933.svg)](https://nodejs.org/)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE)
+<img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/icon.svg" width="64" height="64" alt="Context Loom">
+
+# Context Loom
 
 **English** | [简体中文](https://github.com/yanhuojiyusheng/context-loom/blob/main/README.zh-CN.md)
 
-**Local HTTP proxy, real-time context inspector, and proxy-side context editor for [Pi](https://pi.dev) and [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).**
+**Local HTTP proxy, real-time context inspector & proxy-side context editor** — _see and edit everything sent to the model._
 
-Status: **v0.1.5** — local loopback proxy (OpenAI Chat / Responses, Anthropic Messages, Google Interactions), real-time token & prompt-cache analytics, read-only Pi history sync, and proxy-side context editing with cache break-even preview.
+Status: **v0.1.5** · 100% local on `127.0.0.1` · real-time token & prompt-cache analytics · proxy-side context editing · zero session rewrite
 
-Context Loom sits on `127.0.0.1` as a transparent local proxy for Pi's model traffic. It preserves streaming responses while persisting every request's exact context, forwarded payload, raw response, token distribution, prompt-cache hit rate, and estimated cost to a local SQLite database — and lets you inspect diffs or edit upcoming context in a browser **without ever modifying your Pi local session files**.
+<p align="center">
+<a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>
+<a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >=24"></a>
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0"></a>
+<a href="https://github.com/yanhuojiyusheng/context-loom"><img src="https://img.shields.io/badge/GitHub-yanhuojiyusheng%2Fcontext--loom-181717?style=flat-square&logo=github" alt="GitHub"></a>
+</p>
+
+<p align="center">
+<code>pi install npm:context-loom</code> &nbsp;·&nbsp; <code>dsh plugin --profile web add context-loom</code>
+</p>
+
+<p align="center">
+<a href="https://pi.dev" title="Pi Coding Agent"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/pi/FFFFFF"><img src="https://cdn.simpleicons.org/pi/000000" height="28" alt="Pi"></picture></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/deepseek-ai/deepseek-harness" title="DeepSeek Harness (DSH)"><img src="https://cdn.simpleicons.org/deepseek/5786FE" height="28" alt="DeepSeek Harness (DSH)"></a>
+</p>
+
+<sub>Supported Agents: <a href="#supported-agents">Pi</a> · <a href="#supported-agents">DeepSeek Harness (DSH)</a> &nbsp;|&nbsp; Protocols: OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
+
+</div>
+
+---
+
+> **Local & non-destructive by design:** binds strictly to `127.0.0.1`, strips auth secrets before persistence, preserves SSE streaming, and applies context edits strictly on the proxy layer — **never modifying your Pi or DSH local session files**.
 
 ![Context Loom Overview Dashboard](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
+
+---
+
+## Supported Agents
+
+| Agent                                                                                                                                                                                                                     | Install                                          | Integration & Capabilities                                                                                                                                                                                                            | Guide                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| <a href="https://pi.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/pi/FFFFFF"><img src="https://cdn.simpleicons.org/pi/000000" height="18" alt="Pi"></picture></a> **Pi** | `pi install npm:context-loom`                    | Native extension, `/loom` command, auto-start & direct failover, offline replay, read-only JSONL history sync, 7-day Trash, **Settings UI auto-detect & toggle**                                                                      | [Pi Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md)     |
+| <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://cdn.simpleicons.org/deepseek/5786FE" height="18" alt="DeepSeek Harness (DSH)"></a> **DeepSeek Harness (DSH)**                                 | `dsh plugin --profile web add context-loom`      | Native Cordis bundle (`dsh.bundle`), `/loom` command, transparent `llm/stream` capture (`deepseek-official`, `deepseek-account`, `dsh-llm-pi-ai`), diagnostic header & `dsh_session_log` handling, **Settings UI per-profile toggle** | [DSH Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md)   |
+| **Any HTTP Client** _(Generic Proxy)_                                                                                                                                                                                     | `http://127.0.0.1:18900/proxy/<encodedUpstream>` | Direct Base URL forwarding via **Settings → Local Proxy URL Builder** (OpenAI Chat Completions / Responses, Anthropic Messages, Google Interactions)                                                                                  | [Proxy & Storage](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/proxy-and-storage.md) |
+
+> Open **Settings → Agent Integrations** in the web UI (`http://127.0.0.1:18900`) to automatically detect installed agents on your machine and connect or disconnect Pi and DSH profiles in one click.
 
 ---
 
@@ -43,20 +77,20 @@ Context Loom solves three concrete problems locally:
 ## How It Works
 
 ```text
-  Pi Agent (auto-attached via extension, default 127.0.0.1:18900)
+  Pi / DeepSeek Harness (native extension / Cordis bundle, default 127.0.0.1:18900)
      │
      ├── Service healthy ──► Context Loom Local Proxy ──► Upstream Model API (SSE streaming preserved)
      │                           │    ▲
-     │                           │    └── Optional proxy-side context edit draft (never rewrites Pi files)
+     │                           │    └── Optional proxy-side context edit draft (never rewrites local sessions)
      │                           ▼
      │                     Local SQLite (~/.context-loom/loom.sqlite)
      │                           ▲
-     │                     Read-only sync of ~/.pi/agent/sessions/*.jsonl
+     │                     Read-only sync of ~/.pi/agent/sessions/*.jsonl (Pi)
      │                           │
      │                           ▼
      │                    Web UI at http://127.0.0.1:18900
      │
-     └── Service down ───► Direct upstream failover + offline archive & automatic replay
+     └── Service down ───► Direct upstream failover (+ offline archive & replay for Pi)
 ```
 
 ---
