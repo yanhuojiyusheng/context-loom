@@ -40,11 +40,11 @@ Status: **v0.1.5** · 纯本机 `127.0.0.1` 运行 · 实时 Token 与缓存命�
 
 ## 支持的 Agent
 
-| Agent                                                                                                                                                                                                                                                   | 快速安装                                          | 接入方式与能力                                                                                                                                                                                            | 详细文档                                                                                                |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| <a href="https://pi.dev"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="18" height="18" alt="Pi"></a> **Pi**                                                                            | `pi install npm:context-loom`                     | 原生扩展、`/loom` 斜杠命令、自动拉起与直连回退、离线补录、只读 JSONL 历史同步、7 天回收站、**设置页自动检测与一键开关**                                                                                   | [Pi 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)   |
-| <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="18" height="18" alt="DeepSeek Harness (DSH)"></a> **DeepSeek Harness（DSH）** | `dsh plugin --profile web add context-loom`       | 原生 Cordis 组合包（`dsh.bundle`）、`/loom` 命令、`llm/stream` 透明捕获（`deepseek-official` / `deepseek-account` / `dsh-llm-pi-ai`）、诊断响应头与 `dsh_session_log` 兼容、**设置页按 profile 一键开关** | [DSH 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md) |
-| **任意 HTTP 客户端** _（通用代理）_                                                                                                                                                                                                                     | `http://127.0.0.1:18900/proxy/<编码后的上游地址>` | 通过 **设置 → 本地代理地址生成器** 拼接 Base URL 直接转发（支持 OpenAI Chat / Responses、Anthropic Messages、Google Interactions）                                                                        | [代理与存储](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/proxy-and-storage.md) |
+| Agent                                                                                                                                                                                                                                                   | 快速安装                                          | 接入方式与能力                                                                                                                                                        | 详细文档                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| <a href="https://pi.dev"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="18" height="18" alt="Pi"></a> **Pi**                                                                            | `pi install npm:context-loom`                     | 原生扩展、`/loom` 斜杠命令、自动拉起与直连回退、离线补录、只读 JSONL 历史同步、7 天回收站、**设置页自动检测与一键开关**                                               | [Pi 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)   |
+| <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="18" height="18" alt="DeepSeek Harness (DSH)"></a> **DeepSeek Harness（DSH）** | `dsh plugin --profile web add context-loom`       | 原生 Cordis 组合包（`dsh.bundle`）、`/loom` 命令、`llm/stream` 透明捕获、只读 JSONL/Zstd 与 SQLite 历史同步、含运行锁保护的 7 天回收站、**设置页按 profile 一键开关** | [DSH 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md) |
+| **任意 HTTP 客户端** _（通用代理）_                                                                                                                                                                                                                     | `http://127.0.0.1:18900/proxy/<编码后的上游地址>` | 通过 **设置 → 本地代理地址生成器** 拼接 Base URL 直接转发（支持 OpenAI Chat / Responses、Anthropic Messages、Google Interactions）                                    | [代理与存储](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/proxy-and-storage.md) |
 
 > 打开网页面板 **设置 → Agent 接入**（`http://127.0.0.1:18900`），可自动检测本机已安装的 Agent 并一键接入或断开 Pi 与各 DSH profile。
 
@@ -85,7 +85,7 @@ Context Loom 在本机为 Pi 补齐三项核心能力：
      │                    ▼
      │              SQLite 本机库 (~/.context-loom/loom.sqlite)
      │                    ▲
-     │              只读同步 ~/.pi/agent/sessions/*.jsonl（Pi）
+     │              只读同步 ~/.pi/agent/sessions 与 ~/.dsh/sessions（Pi / DSH）
      │                    │
      │                    ▼
      │             浏览器面板 http://127.0.0.1:18900
@@ -198,7 +198,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 - **多视图切换**：同时提供**连续对话视图**、**逐次请求/响应视图**与**前后请求差异（Diff）高亮**，支持一键跳转新增/修改内容。
 - **Token 分布与缓存监控**：按系统指令、工具定义（支持按文件夹层级展开）、对话轮次与推理块统计 Token 占比；折线图追踪每次请求的上下文规模与 Prompt Cache 命中率掉点。
 - **费用统计**：内置主流模型计费表，支持按日/模型/供应商汇总与首页按成本排序，兼容 clone 分支去重计费。
-- **Pi 历史会话管理与安全回收站**：默认只读还原 Pi 本地 JSONL 会话与分支；支持在首页批量搜索、筛选并清理会话，删除时可选将 Pi 原始 `.jsonl` 压缩转存至 Context Loom 7 天回收站（自动拦截正在 Pi 进程中运行的会话），支持随时无损原位恢复。
+- **Pi / DSH 历史会话管理与安全回收站**：默认只读还原 Pi 本地 JSONL 与 DSH 本地 JSONL/Zstd 及 SQLite 会话；支持在首页按 Agent、目录与快捷条件筛选并批量清理会话，删除时可选将 Pi 原始 `.jsonl` 或 DSH 会话目录压缩转存至 Context Loom 7 天回收站（自动拦截正在 Pi / DSH 进程中运行的会话），支持随时无损原位恢复。
 
 ### 2. 代理侧上下文编辑模式
 
@@ -225,7 +225,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 - **纯本机运行**：代理服务严格限制仅监听 `127.0.0.1` 本地回环，无任何遥测、分析或第三方数据上传。
 - **绝不保存认证密钥**：转发时透传上游鉴权头，落盘与页面展示前自动剥离认证凭据，数据库中不保存任何 API Key。
 - **故障自动直连回退**：Loom 未就绪或发生故障时，扩展在 1.5 秒探测超时或连接拒绝后自动回退直连原上游，并将离线记录暂存至本地 `pi-pending/`，服务恢复后自动后台补录；记录写入失败时仍继续转发，绝不阻断 Agent 工作。
-- **默认零侵入本地会话**：Pi 历史同步默认只读，上下文编辑仅作用于代理转发层。仅当你在首页删除会话时显式勾选「同时移走 Pi 本地会话文件」，才会将对应 `.jsonl` 压缩归档到 Loom 的 7 天回收站（并自动拦截正在 Pi 进程中运行的会话），7 天内随时可无损原位恢复。
+- **默认零侵入本地会话**：Pi 与 DSH 历史同步默认只读，上下文编辑仅作用于代理转发层。仅当你在首页删除会话时显式勾选移走本地会话文件，才会将对应 Pi `.jsonl` 或 DSH 会话目录压缩归档到 Loom 的 7 天回收站（并自动拦截正在 Pi / DSH 进程中运行的会话），7 天内随时可无损原位恢复。
 
 ---
 
@@ -250,17 +250,19 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 ## 环境变量
 
-| 变量                     | 默认值                   | 说明                                                                 |
-| ------------------------ | ------------------------ | -------------------------------------------------------------------- |
-| `LOOM_PORT`              | `18900`                  | 本地回环监听端口（`loom serve` 支持 `0` 自动分配）                   |
-| `LOOM_URL`               | `http://127.0.0.1:18900` | 优先于 `LOOM_PORT`，仅允许无路径/凭据的 `http://127.0.0.1:<端口>`    |
-| `LOOM_DATA_DIR`          | `~/.context-loom`        | SQLite 数据库、诊断日志与离线临时存档目录                            |
-| `PI_CODING_AGENT_DIR`    | `~/.pi/agent`            | Pi 配置目录（决定扩展安装位置与默认历史同步目录）                    |
-| `LOOM_PI_SESSION_DIRS`   | —                        | 额外 Pi 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`） |
-| `LOOM_PI_MAX_FILE_BYTES` | `2147483648`（2 GiB）    | 单个 Pi JSONL 会话文件同步体积上限（字节）                           |
-| `LOOM_PI_TEMP_DIR`       | 系统临时目录             | 自定义临时工作目录前缀（用于识别临时目录来源）                       |
-| `LOOM_QUEUE_MAX_BYTES`   | `268435456`（256 MiB）   | 内存写入队列字节上限（非负整数，重启生效）                           |
-| `LOOM_QUEUE_MAX_ITEMS`   | `1024`                   | 内存写入队列条数上限（非负整数，重启生效）                           |
+| 变量                     | 默认值                   | 说明                                                                  |
+| ------------------------ | ------------------------ | --------------------------------------------------------------------- |
+| `LOOM_PORT`              | `18900`                  | 本地回环监听端口（`loom serve` 支持 `0` 自动分配）                    |
+| `LOOM_URL`               | `http://127.0.0.1:18900` | 优先于 `LOOM_PORT`，仅允许无路径/凭据的 `http://127.0.0.1:<端口>`     |
+| `LOOM_DATA_DIR`          | `~/.context-loom`        | SQLite 数据库、诊断日志与离线临时存档目录                             |
+| `PI_CODING_AGENT_DIR`    | `~/.pi/agent`            | Pi 配置目录（决定扩展安装位置与默认历史同步目录）                     |
+| `LOOM_PI_SESSION_DIRS`   | —                        | 额外 Pi 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）  |
+| `DSH_HOME`               | `~/.dsh`                 | DSH 主目录（决定 profile 检测与默认 DSH 历史同步目录）                |
+| `LOOM_DSH_SESSION_DIRS`  | —                        | 额外 DSH 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`） |
+| `LOOM_PI_MAX_FILE_BYTES` | `2147483648`（2 GiB）    | 单个 Pi JSONL 会话文件同步体积上限（字节）                            |
+| `LOOM_PI_TEMP_DIR`       | 系统临时目录             | 自定义临时工作目录前缀（用于识别临时目录来源）                        |
+| `LOOM_QUEUE_MAX_BYTES`   | `268435456`（256 MiB）   | 内存写入队列字节上限（非负整数，重启生效）                            |
+| `LOOM_QUEUE_MAX_ITEMS`   | `1024`                   | 内存写入队列条数上限（非负整数，重启生效）                            |
 
 ---
 

@@ -86,8 +86,21 @@ Context Loom 在同一个 npm 包内同时提供 Pi 扩展与 DSH 组合包（�
 | `baseUrl`          | `LOOM_URL` / `http://127.0.0.1:18900` | 本地回环地址，仅允许 `http://127.0.0.1:<端口>`                      |
 | `dataDir`          | `LOOM_DATA_DIR` / `~/.context-loom`   | 校验服务身份与存放记录的数据目录                                    |
 
+## 本地会话历史同步与 7 天回收站
+
+Context Loom 会在服务启动时、后台周期扫描时以及手动触发同步（`POST /api/dsh/sync` 或页面同步按钮 `POST /api/pi/sync`）时，自动同步 `$DSH_HOME/sessions/`（及 `LOOM_DSH_SESSION_DIRS` 指定的额外目录）中的 DSH 本地历史会话：
+
+- **默认只读，兼容 DSH 双存储后端**：
+  - **JSONL + Zstandard**（`session.v4.jsonl.zstd`、历史 `session.vN.jsonl[.zstd]` 与明文 `.jsonl`）：基于 Node 24 内置 `node:zlib`（零新增运行时依赖）按 RFC 8878 帧结构解析多帧 Zstandard 会话文件，每个会话目录自动选取最新规范代际，跳过 `~deleting-` 残留目录与符号链接，并对尾部未写完的半帧做安全截断恢复并显式告警。
+  - **SQLite**（`<root>/.segments/sessions.sqlite`）：严格以 `readOnly: true` 只读打开，读取 `session_summary` 与 `session_events`（同时支持 `codec = 0` JSON 与 `codec = 1` Zstandard 压缩行）。若同一会话在 SQLite 与旧 JSONL 副本中同时存在，自动以 SQLite 为准。
+- **规范轮次还原与实时捕获去重**：重放 DSH 追加式事件流（`request/header`、`request/context`、`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`、`session/title` 及 `surfaceOp` 压缩替换），将 DSH 互斥口径的 `TokenUsage`（`inputTokens` 仅含未命中缓存的输入）准确映射为 Context Loom 统一用量与费用快照避免重复计费，同时索引无回复的空 DSH 会话，并自动跳过已被实时代理捕获的轮次避免重复记录。
+- **7 天回收站归档与无损原位恢复**：
+  - 首页普通删除会将 DSH 会话移入 7 天回收站（不触碰磁盘原文件），在恢复或该会话在 DSH 中重新产生新写入前不会重复同步回活跃列表。
+  - 针对 JSONL 后端的 DSH 会话，删除时可选勾选 **「同时移走 DSH 本地会话目录」**：先做活跃进程保护（拦截在途代理请求及内核持有 `session.lock` 的运行中会话），将整个会话目录连同单文件与整包 SHA-256 校验摘要压缩归档至 `<dataDir>/dsh-trash/<uuid>.dsh-trash.json.gz`，再沿用 DSH 自身的 `~deleting-` 原子改名方式移除原目录。
+  - 在回收站双击或批量恢复时，会先校验全部 SHA-256 摘要并拒绝覆盖目标路径已有目录，再原子还原回原始路径并立即重扫同步。SQLite 后端的 DSH 会话始终保持只读，绝不改动 DSH 数据库文件。
+
 ## 当前边界
 
-- **实时请求前上下文预览**：DSH 当前使用已捕获请求作为对话、Diff 与上下文编辑基线；对标 Pi Current 的 DSH 请求前实时视图留待后续阶段实现。
+- **实时请求前上下文预览**：DSH 当前使用已捕获与同步还原的请求作为对话、Diff 与上下文编辑基线；对标 Pi Current 的 DSH 请求前实时视图留待后续阶段实现。
 - **协议覆盖**：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages（含 `deepseek-official` 与 `deepseek-account`）以及 Google Interactions；`google-generative-ai`（`:streamGenerateContent`）与带 URL query 参数的端点当前自动直连原上游。
-- **DSH 本地会话文件**：Context Loom 不会读取、同步或删除 `$DSH_HOME/sessions/` 下的文件；在 Loom 中删除 DSH 会话仅移除 Loom 自身记录的请求数据。
+- **DSH SQLite 冷归档**：若 DSH SQLite 会话的正文已被冷归档至 `sessions.sqlite.cold/`（`codec = 254`），Context Loom 会保留其元数据并显式提示部分历史未内联，而不会写回或修改 DSH 的 SQLite 数据库。

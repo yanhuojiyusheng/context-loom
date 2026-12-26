@@ -86,8 +86,21 @@ By default the plugin reads `LOOM_URL` / `LOOM_PORT` and `LOOM_DATA_DIR` (fallin
 | `baseUrl`          | `LOOM_URL` / `http://127.0.0.1:18900` | Loopback `http://127.0.0.1:<port>` address for the Loom server                         |
 | `dataDir`          | `LOOM_DATA_DIR` / `~/.context-loom`   | Data directory used to verify service identity and store records                       |
 
+## Local Session History Sync and 7-Day Trash
+
+Context Loom automatically syncs DSH local sessions under `$DSH_HOME/sessions/` (plus any extra roots in `LOOM_DSH_SESSION_DIRS`) on startup, periodically in the background, and when triggered manually via `POST /api/dsh/sync` or the Sync action (`POST /api/pi/sync`):
+
+- **Read-only by default across both DSH backends**:
+  - **JSONL + Zstandard** (`session.v4.jsonl.zstd`, historical `session.vN.jsonl[.zstd]`, or plaintext `.jsonl`): scans concatenated RFC 8878 Zstandard frames using Node 24's built-in `node:zlib` (zero extra runtime dependencies), selects the numerically highest canonical generation per session directory, skips `~deleting-` residue and symlinks, and recovers cleanly from an incomplete trailing frame while surfacing partial-history warnings.
+  - **SQLite** (`<root>/.segments/sessions.sqlite`): opened strictly read-only (`readOnly: true`), reading `session_summary` and `session_events` (both inline JSON `codec = 0` and Zstandard `codec = 1`). When a session exists in both SQLite and retained JSONL under the same root, SQLite takes precedence.
+- **Canonical turn reconstruction & deduplication**: replays DSH's append-only event stream (`request/header`, `request/context`, `system/message`, `developer/message`, `user/message`, `assistant/message`, `tool/result`, `session/title`, and `surfaceOp` compaction replacements), maps DSH's disjoint `TokenUsage` (`inputTokens` = uncached input only) to Context Loom's canonical usage and cost snapshots without double-counting, indexes 0-reply empty DSH sessions on the Home list, and skips turns already captured by live proxy requests.
+- **7-day Trash archiving & lossless in-place restore**:
+  - Plain deletion in the Home UI moves the DSH session into Context Loom's 7-day Trash without touching disk files and prevents re-import until restored or resumed with new DSH writes.
+  - Opting in to **"Also move local DSH session directories into Loom Trash"** (for JSONL-backed DSH sessions) verifies active-process safety (blocking sessions with in-flight proxy requests or a kernel-held `session.lock`), archives the entire session directory into `<dataDir>/dsh-trash/<uuid>.dsh-trash.json.gz` with per-file and bundle SHA-256 checksums, and atomically removes the original via DSH's `~deleting-` residue rename.
+  - Double-clicking or batch-restoring from Trash verifies all SHA-256 digests, refuses to overwrite any existing directory at the destination, extracts atomically back to the exact original path, and re-syncs the session immediately. SQLite-backed DSH sessions remain strictly read-only and are never mutated on disk.
+
 ## Current Boundaries
 
-- **Real-time pre-request context preview**: DSH currently uses captured requests for conversation, diff, and context-edit baselines; a live DSH pre-request view (equivalent to Pi Current) is planned separately.
+- **Real-time pre-request context preview**: DSH currently uses captured and synced requests for conversation, diff, and context-edit baselines; a live DSH pre-request view (equivalent to Pi Current) is planned separately.
 - **Protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (including `deepseek-official` and `deepseek-account`), and Google Interactions are captured. `google-generative-ai` (`:streamGenerateContent`) and query-parameterized endpoints currently pass directly to upstream.
-- **DSH local session files**: Context Loom does not read, sync, or delete files under `$DSH_HOME/sessions/`; deleting a DSH session in Loom only removes Loom's own captured records.
+- **DSH SQLite cold archives**: SQLite-backed sessions whose payloads were moved to `sessions.sqlite.cold/` (`codec = 254`) are surfaced with metadata and an explicit partial-history warning rather than mutating DSH's SQLite database.

@@ -5,10 +5,12 @@
 ### New Features
 
 - **DeepSeek Harness (DSH) bundle support**: the `context-loom` package now ships a zero-dependency Cordis bundle (`dsh.bundle` + `cordis.patch.yml`, `locale/{en,zh}.json`, `icon.svg`) alongside the Pi extension, installable via `dsh plugin --profile <name> add context-loom`.
+- **Full DSH session history sync & 7-day Trash**: Context Loom now performs read-only disk sync of DSH sessions under `$DSH_HOME/sessions/` (supporting both concatenated Zstandard JSONL generations and read-only SQLite `.segments/sessions.sqlite` stores via Node 24 built-in `node:zlib`), reconstructs conversation turns with disjoint token/cost accounting and compaction surface folds, deduplicates against live proxy captures, and supports opt-in 7-day Trash archiving and lossless in-place restore of DSH session directories with active `session.lock` protection.
 - **Settings Agent Integrations & auto-detection**: the Settings page now automatically detects locally installed supported agents (Pi and DeepSeek Harness), displays their CLI paths, config directories, and connection status, and provides one-click connect/disconnect controls (including per-profile toggles for DSH) with a live Re-detect action.
 
 ### Added
 
+- Added `GET /api/dsh/sync` and `POST /api/dsh/sync` endpoints, `LOOM_DSH_SESSION_DIRS` extra sync root configuration, `dshRoots` display in Settings, and `archiveDshFiles` opt-in local DSH directory archiving/in-place restore on Home Trash routes.
 - Added `GET /api/agents` and `POST /api/agents/toggle` endpoints for detecting installed Pi / DSH runtimes and managing local integrations safely without overwriting unmanaged extension files or running Pi packages.
 - Added a dedicated **Agent** column with an inline header dropdown filter (`Agent` / `Pi` / `DSH` / `Proxy`) to the Home sessions table (backed by `agent` query/batch-action filtering on `/api/home/sessions*`), and stamped `x-loom-client: pi` from the Pi extension.
 
