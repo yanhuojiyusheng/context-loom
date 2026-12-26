@@ -187,6 +187,7 @@ async function page(options: {
   };
   let timer: (() => void) | undefined;
   let resolveDelete: ((response: Response) => void) | undefined;
+  const deletePayloads: Array<Record<string, unknown>> = [];
   const records = options.records ?? [];
   const sources = options.sources ?? [];
   const preset = (id: string, tag: string, text = '') => {
@@ -226,7 +227,7 @@ async function page(options: {
       timer = callback;
     },
     clearTimeout: () => {},
-    fetch: async (path: string) => {
+    fetch: async (path: string, init?: { body?: string }) => {
       if (path === '/api/home/overview') return new Response(null, { status: 404 });
       if (path === '/api/cost-totals/snapshot') return Response.json(null);
       if (path === '/api/cost-totals') return Response.json([]);
@@ -285,6 +286,11 @@ async function page(options: {
         );
       }
       if (path === '/api/home/sessions/delete') {
+        if (typeof init?.body === 'string') {
+          try {
+            deletePayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+          } catch {}
+        }
         if (options.holdDelete)
           return new Promise<Response>((resolve) => {
             resolveDelete = resolve;
@@ -302,6 +308,7 @@ async function page(options: {
   return {
     el,
     doc,
+    deletePayloads,
     resolveDelete: (response = Response.json({ ok: true, deleted: [] })) =>
       resolveDelete?.(response),
     tick: () => timer?.(),
@@ -960,4 +967,128 @@ test('jumping from a chart history dot clears the previous proxy request dot hig
     false,
   );
   assert.notEqual(afterProxy.getAttribute('r'), '5');
+});
+
+test('optimistic delete uses rendered filter state when search changes while confirmation modal is open', async () => {
+  const allRows = Array.from({ length: 25 }, (_, i) =>
+    row(`s${i}`, `s${i}`, 1, `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00Z`),
+  );
+  const fooRows = [
+    row('foo-1', 'foo-1', 1, '2026-02-01T00:00:00Z'),
+    row('foo-2', 'foo-2', 1, '2026-02-02T00:00:00Z'),
+  ];
+  const view = await page({
+    holdDelete: true,
+    summary: (params) => {
+      const q = params.get('q') ?? '';
+      if (q === 'foo') {
+        return summaryPage(fooRows, {
+          total: 25,
+          activeTotal: 25,
+          selectableTotal: 25,
+          selectableLoomTotal: 25,
+          selectablePiTotal: 0,
+        });
+      }
+      return summaryPage(allRows.slice(0, 20), {
+        total: 120,
+        activeTotal: 120,
+        selectableTotal: 120,
+        selectableLoomTotal: 120,
+        selectablePiTotal: 0,
+      });
+    },
+  });
+  await settle();
+  const search = view.el('session-search');
+  search.value = 'foo';
+  search.fire('input');
+  view.tick();
+  await settle();
+
+  // Select all on page, then toggle again to select all matching for q=foo, and open confirm modal
+  const selectAll = view.el('select-all-sessions') as unknown as Element;
+  selectAll.checked = true;
+  selectAll.fire('change');
+  await settle();
+  selectAll.checked = true;
+  selectAll.fire('change');
+  await settle();
+  view.el('delete-sessions').click();
+  await settle();
+
+  // While confirm modal is open, search clears and the list refreshes to unfiltered 120 rows
+  search.value = '';
+  search.fire('input');
+  view.tick();
+  await settle();
+
+  // Confirm delete of q=foo (2-step modal for allMatching): optimistic update must NOT wipe out the rendered unfiltered 120 rows
+  view.el('confirm-modal-ok').click();
+  await settle();
+  view.el('confirm-modal-ok').click();
+  await settle();
+  assert.match(view.el('session-count').text(), /120/);
+  assert.equal(view.deletePayloads.length, 1);
+  assert.equal(view.deletePayloads[0]?.allMatching, true);
+  assert.equal(view.deletePayloads[0]?.query, 'foo');
+  view.resolveDelete();
+  await settle();
+});
+
+test('selecting more than 100 sessions on a single duplicate page chunks delete requests to <= 100 items', async () => {
+  const groups = Array.from({ length: 12 }, (_, g) => {
+    const groupRows = Array.from({ length: 10 }, (_, r) =>
+      row(`g${g}-r${r}`, `g${g}-r${r}`, 1, `2026-01-${String(r + 1).padStart(2, '0')}T00:00:00Z`),
+    );
+    return {
+      key: `dup-${g}`,
+      title: `Duplicate ${g}`,
+      count: groupRows.length,
+      totalRequests: groupRows.length,
+      totalTokens: 100,
+      totalCost: 0,
+      costCovered: 0,
+      latestUpdated: '2026-01-10T00:00:00Z',
+      rows: groupRows,
+    };
+  });
+  const view = await page({
+    summary: (params) => {
+      if (params.get('filter') === 'duplicates') {
+        return summaryPage(
+          groups.flatMap((g) => g.rows),
+          {
+            total: groups.length,
+            activeTotal: 120,
+            duplicateGroupTotal: groups.length,
+            duplicateSessionTotal: 120,
+            olderDuplicateTotal: 108,
+            olderDuplicatePiTotal: 0,
+            olderDuplicateLoomTotal: 108,
+            selectableTotal: 120,
+            selectablePiTotal: 0,
+            selectableLoomTotal: 120,
+            groups,
+          },
+        );
+      }
+      return summaryPage([row('s1', 's1', 1, '2026-01-01T00:00:00Z')]);
+    },
+  });
+  await settle();
+  view.el('quick-filter-duplicates').click();
+  await settle();
+  view.el('select-older-duplicates').click();
+  await settle();
+  view.el('delete-sessions').click();
+  await settle();
+  view.el('confirm-modal-ok').click();
+  await settle();
+  await settle();
+  assert.equal(view.deletePayloads.length, 2);
+  const firstBatch = view.deletePayloads[0]?.sessions as unknown[];
+  const secondBatch = view.deletePayloads[1]?.sessions as unknown[];
+  assert.equal(firstBatch.length, 100);
+  assert.equal(secondBatch.length, 8);
 });

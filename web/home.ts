@@ -672,37 +672,40 @@ function applyPendingDuplicateGroups(
   groups: HomeDuplicateGroup[];
   removed: { total: number; pi: number; loom: number };
   deletingAllOlder: boolean;
+  extraSingleDelta: {
+    groups: number;
+    sessions: number;
+    older: number;
+    olderPi: number;
+    olderLoom: number;
+    pi: number;
+    loom: number;
+    removed: number;
+  };
 } {
+  const emptyExtra = {
+    groups: 0,
+    sessions: 0,
+    older: 0,
+    olderPi: 0,
+    olderLoom: 0,
+    pi: 0,
+    loom: 0,
+    removed: 0,
+  };
   const filterKey = allFilterKey(query, workspace, model, provider, 'duplicates_older');
   const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
   const deletingOlder = deleting.loom || deleting.pi;
   const deletingAllOlder = deleting.loom && deleting.pi;
   if (!pendingHomeDeletes.size && !deletingOlder) {
-    return { groups, removed: { total: 0, pi: 0, loom: 0 }, deletingAllOlder: false };
+    return {
+      groups,
+      removed: { total: 0, pi: 0, loom: 0 },
+      deletingAllOlder: false,
+      extraSingleDelta: emptyExtra,
+    };
   }
-  let removedTotal = 0;
-  let removedPi = 0;
-  let removedLoom = 0;
-  const nextGroups: HomeDuplicateGroup[] = [];
-  for (const group of groups) {
-    const newest = [...group.rows].sort(
-      (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
-    )[0];
-    const rows: HomeSessionRow[] = [];
-    for (const row of group.rows) {
-      const isPi = row.source?.status === 'available';
-      const remove =
-        pendingHomeDeletes.has(row.key) ||
-        (deletingOlder && row.key !== newest?.key && (isPi ? deleting.pi : deleting.loom));
-      if (remove) {
-        removedTotal++;
-        if (isPi) removedPi++;
-        else removedLoom++;
-        continue;
-      }
-      rows.push(row);
-    }
-    if (rows.length < 2) continue;
+  const rebuildGroup = (group: HomeDuplicateGroup, rows: HomeSessionRow[]): HomeDuplicateGroup => {
     let totalRequests = 0;
     let totalTokens = 0;
     let totalCost = 0;
@@ -718,7 +721,7 @@ function applyPendingDuplicateGroups(
       if (row.updated && (!latestUpdated || row.updated > latestUpdated))
         latestUpdated = row.updated;
     }
-    nextGroups.push({
+    return {
       ...group,
       rows,
       count: rows.length,
@@ -727,13 +730,76 @@ function applyPendingDuplicateGroups(
       totalCost,
       costCovered,
       latestUpdated,
-    });
+    };
+  };
+  let removedTotal = 0;
+  let removedPi = 0;
+  let removedLoom = 0;
+  let extraSingleRemoved = 0;
+  const bulkOnlyGroups: HomeDuplicateGroup[] = [];
+  const nextGroups: HomeDuplicateGroup[] = [];
+  for (const group of groups) {
+    const newest = [...group.rows].sort(
+      (a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.key.localeCompare(b.key),
+    )[0];
+    const bulkRows: HomeSessionRow[] = [];
+    const rows: HomeSessionRow[] = [];
+    for (const row of group.rows) {
+      const isPi = row.source?.status === 'available';
+      const removedByBulk =
+        deletingOlder && row.key !== newest?.key && (isPi ? deleting.pi : deleting.loom);
+      const removedBySingle = pendingHomeDeletes.has(row.key);
+      if (!removedByBulk) bulkRows.push(row);
+      if (removedByBulk || removedBySingle) {
+        removedTotal++;
+        if (isPi) removedPi++;
+        else removedLoom++;
+        if (!removedByBulk && removedBySingle) extraSingleRemoved++;
+        continue;
+      }
+      rows.push(row);
+    }
+    if (bulkRows.length >= 2) bulkOnlyGroups.push(rebuildGroup(group, bulkRows));
+    if (rows.length >= 2) nextGroups.push(rebuildGroup(group, rows));
   }
+  const extraSingleDelta =
+    deletingOlder && !deletingAllOlder && extraSingleRemoved > 0
+      ? (() => {
+          const bulkStats = duplicateGroupStats(bulkOnlyGroups);
+          const finalStats = duplicateGroupStats(nextGroups);
+          return {
+            groups: Math.max(0, bulkStats.groups - finalStats.groups),
+            sessions: Math.max(0, bulkStats.sessions - finalStats.sessions),
+            older: Math.max(0, bulkStats.older - finalStats.older),
+            olderPi: Math.max(0, bulkStats.olderPi - finalStats.olderPi),
+            olderLoom: Math.max(0, bulkStats.olderLoom - finalStats.olderLoom),
+            pi: Math.max(0, bulkStats.pi - finalStats.pi),
+            loom: Math.max(0, bulkStats.loom - finalStats.loom),
+            removed: extraSingleRemoved,
+          };
+        })()
+      : emptyExtra;
   return {
     groups: nextGroups,
     removed: { total: removedTotal, pi: removedPi, loom: removedLoom },
     deletingAllOlder,
+    extraSingleDelta,
   };
+}
+
+function adjustedActiveTrashTotal(rawTrashTotal: number, filterKey: string): number {
+  const purgingTrash = pendingKindsFor(pendingPurgeAllOps, filterKey);
+  const purgedAllCount = pendingPurgeAllOps
+    .filter((op) => op.filterKey === filterKey)
+    .reduce((sum, op) => sum + (op.count ?? 0), 0);
+  return Math.max(
+    0,
+    rawTrashTotal -
+      (purgingTrash.loom && purgingTrash.pi && purgedAllCount === 0
+        ? rawTrashTotal
+        : purgedAllCount) -
+      pendingTrashPurges.size,
+  );
 }
 
 function duplicatePendingCounts(input: {
@@ -750,6 +816,7 @@ function duplicatePendingCounts(input: {
   selectablePiTotal: number | null;
   selectableLoomTotal: number | null;
   trashTotal: number;
+  trashFilterKey?: string;
   deleting: { loom: boolean; pi: boolean };
   deletingAllOlder: boolean;
   pageRemovedTotal: number;
@@ -761,6 +828,16 @@ function duplicatePendingCounts(input: {
     olderLoom: number;
     pi: number;
     loom: number;
+  };
+  extraSingleDelta?: {
+    groups: number;
+    sessions: number;
+    older: number;
+    olderPi: number;
+    olderLoom: number;
+    pi: number;
+    loom: number;
+    removed: number;
   };
 }): {
   groupTotal: number;
@@ -786,12 +863,18 @@ function duplicatePendingCounts(input: {
     selectableTotal,
     selectablePiTotal,
     selectableLoomTotal,
-    trashTotal,
+    trashTotal: rawTrashTotal,
+    trashFilterKey,
     deleting,
     deletingAllOlder,
     pageRemovedTotal,
     pageDelta,
+    extraSingleDelta,
   } = input;
+  const baseTrashTotal =
+    trashFilterKey !== undefined
+      ? adjustedActiveTrashTotal(rawTrashTotal, trashFilterKey)
+      : Math.max(0, rawTrashTotal - pendingTrashPurges.size);
   if (deletingAllOlder) {
     return {
       groupTotal: 0,
@@ -802,7 +885,7 @@ function duplicatePendingCounts(input: {
       selectableTotal: 0,
       selectablePiTotal: selectablePiTotal === null ? null : 0,
       selectableLoomTotal: selectableLoomTotal === null ? null : 0,
-      trashTotal: trashTotal + olderTotal,
+      trashTotal: baseTrashTotal + olderTotal,
     };
   }
   const deletingOneOlder = deleting.loom || deleting.pi;
@@ -819,9 +902,19 @@ function duplicatePendingCounts(input: {
         selectablePiTotal === null ? null : Math.max(0, selectablePiTotal - pageDelta.pi),
       selectableLoomTotal:
         selectableLoomTotal === null ? null : Math.max(0, selectableLoomTotal - pageDelta.loom),
-      trashTotal: trashTotal + pageRemovedTotal,
+      trashTotal: baseTrashTotal + pageRemovedTotal,
     };
   }
+  const extra = extraSingleDelta ?? {
+    groups: 0,
+    sessions: 0,
+    older: 0,
+    olderPi: 0,
+    olderLoom: 0,
+    pi: 0,
+    loom: 0,
+    removed: 0,
+  };
   const fallbackOlder = deleting.pi ? pageDelta.olderPi : pageDelta.olderLoom;
   const globalOlder = deleting.pi
     ? (olderPiTotal ?? fallbackOlder)
@@ -839,26 +932,38 @@ function duplicatePendingCounts(input: {
     ),
   );
   const collapseNewestLoom = Math.max(0, collapseGroups - collapseNewestPi);
-  const nextSession = Math.max(0, sessionTotal - removedOlder - collapseGroups);
+  const nextSession = Math.max(0, sessionTotal - removedOlder - collapseGroups - extra.sessions);
   return {
-    groupTotal: Math.max(0, groupTotal - collapseGroups),
+    groupTotal: Math.max(0, groupTotal - collapseGroups - extra.groups),
     sessionTotal: nextSession,
-    olderTotal: Math.max(0, olderTotal - removedOlder),
-    olderPiTotal: olderPiTotal === null ? null : deleting.pi ? 0 : olderPiTotal,
-    olderLoomTotal: olderLoomTotal === null ? null : deleting.loom ? 0 : olderLoomTotal,
+    olderTotal: Math.max(0, olderTotal - removedOlder - extra.older),
+    olderPiTotal:
+      olderPiTotal === null ? null : deleting.pi ? 0 : Math.max(0, olderPiTotal - extra.olderPi),
+    olderLoomTotal:
+      olderLoomTotal === null
+        ? null
+        : deleting.loom
+          ? 0
+          : Math.max(0, olderLoomTotal - extra.olderLoom),
     selectableTotal: nextSession,
     selectablePiTotal:
       selectablePiTotal === null
         ? null
-        : Math.max(0, selectablePiTotal - (deleting.pi ? removedOlder : 0) - collapseNewestPi),
+        : Math.max(
+            0,
+            selectablePiTotal - (deleting.pi ? removedOlder : 0) - collapseNewestPi - extra.pi,
+          ),
     selectableLoomTotal:
       selectableLoomTotal === null
         ? null
         : Math.max(
             0,
-            selectableLoomTotal - (deleting.loom ? removedOlder : 0) - collapseNewestLoom,
+            selectableLoomTotal -
+              (deleting.loom ? removedOlder : 0) -
+              collapseNewestLoom -
+              extra.loom,
           ),
-    trashTotal: trashTotal + removedOlder,
+    trashTotal: baseTrashTotal + removedOlder + extra.removed,
   };
 }
 
@@ -1409,7 +1514,6 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     activeProvider,
     activeDeleteFilter,
   );
-  const actionView = scope.view;
   selectAllMatching = false;
   selectOlderDuplicatesMatching = false;
   selectedHomeSessions.clear();
@@ -1438,26 +1542,35 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     }
   }
   if (homeState.rows !== undefined) {
-    if (actionView === 'active' && scope.quickFilter === 'duplicates') {
+    const renderedView = homeRenderedView;
+    const renderedQuickFilter = homeRenderedQuickFilter;
+    const renderedQuery = homeRenderedQuery;
+    const renderedWorkspace = homeRenderedWorkspace;
+    const renderedModel = homeRenderedModel;
+    const renderedProvider = homeRenderedProvider;
+    if (renderedView === 'active' && renderedQuickFilter === 'duplicates') {
       const before = homeDuplicateGroups;
       const filtered = applyPendingDuplicateGroups(
         before,
-        activeQuery,
-        activeWorkspace,
-        activeModel,
-        activeProvider,
+        renderedQuery,
+        renderedWorkspace,
+        renderedModel,
+        renderedProvider,
       );
       const beforeStats = duplicateGroupStats(before);
       const afterStats = duplicateGroupStats(filtered.groups);
+      const beforeCollapse = duplicateCollapseStats(before);
+      const afterCollapse = duplicateCollapseStats(filtered.groups);
       homeDuplicateGroups = filtered.groups;
       homeState.rows = filtered.groups.flatMap((group) => group.rows);
       const duplicateFilterKey = allFilterKey(
-        activeQuery,
-        activeWorkspace,
-        activeModel,
-        activeProvider,
+        renderedQuery,
+        renderedWorkspace,
+        renderedModel,
+        renderedProvider,
         'duplicates_older',
       );
+      const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
       const counts = duplicatePendingCounts({
         groupTotal: homeSessionTotal,
         sessionTotal: homeDuplicateSessionTotal,
@@ -1472,7 +1585,13 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         selectablePiTotal: homeSelectablePiTotal,
         selectableLoomTotal: homeSelectableLoomTotal,
         trashTotal: homeTrashTotal,
-        deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
+        trashFilterKey: allFilterKey(
+          renderedQuery,
+          renderedWorkspace,
+          renderedModel,
+          renderedProvider,
+        ),
+        deleting: pendingDeleting,
         deletingAllOlder: filtered.deletingAllOlder,
         pageDelta: {
           groups: Math.max(0, beforeStats.groups - afterStats.groups),
@@ -1484,12 +1603,41 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           loom: Math.max(0, beforeStats.loom - afterStats.loom),
         },
         pageRemovedTotal: filtered.removed.total,
+        extraSingleDelta: filtered.extraSingleDelta,
       });
       homeSessionTotal = counts.groupTotal;
       homeDuplicateSessionTotal = counts.sessionTotal;
       homeOlderDuplicateTotal = counts.olderTotal;
       homeOlderDuplicatePiTotal = counts.olderPiTotal;
       homeOlderDuplicateLoomTotal = counts.olderLoomTotal;
+      homeOlderDuplicatePiOnlyGroupTotal = pendingDeleting.pi
+        ? 0
+        : Math.max(
+            0,
+            homeOlderDuplicatePiOnlyGroupTotal -
+              (beforeCollapse.piOnlyGroups - afterCollapse.piOnlyGroups),
+          );
+      homeOlderDuplicatePiOnlyNewestPiTotal = pendingDeleting.pi
+        ? 0
+        : Math.max(
+            0,
+            homeOlderDuplicatePiOnlyNewestPiTotal -
+              (beforeCollapse.piOnlyNewestPi - afterCollapse.piOnlyNewestPi),
+          );
+      homeOlderDuplicateLoomOnlyGroupTotal = pendingDeleting.loom
+        ? 0
+        : Math.max(
+            0,
+            homeOlderDuplicateLoomOnlyGroupTotal -
+              (beforeCollapse.loomOnlyGroups - afterCollapse.loomOnlyGroups),
+          );
+      homeOlderDuplicateLoomOnlyNewestPiTotal = pendingDeleting.loom
+        ? 0
+        : Math.max(
+            0,
+            homeOlderDuplicateLoomOnlyNewestPiTotal -
+              (beforeCollapse.loomOnlyNewestPi - afterCollapse.loomOnlyNewestPi),
+          );
       homeSelectableTotal = counts.selectableTotal;
       homeSelectablePiTotal = counts.selectablePiTotal;
       homeSelectableLoomTotal = counts.selectableLoomTotal;
@@ -1503,12 +1651,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         homeSelectableTotal,
         homeSelectablePiTotal,
         homeSelectableLoomTotal,
-        activeQuery,
-        activeWorkspace,
-        actionView,
-        activeModel,
-        activeProvider,
-        actionView === 'active' ? scope.quickFilter : '',
+        renderedQuery,
+        renderedWorkspace,
+        renderedView,
+        renderedModel,
+        renderedProvider,
+        renderedView === 'active' ? renderedQuickFilter : '',
       );
       homeState.rows = effective.rows;
       homeSessionTotal = effective.total;
@@ -1523,43 +1671,78 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     syncHomeSelectionControls();
   }
   const shouldArchivePiFiles = !isTrashPurge && archivePiFiles && finalState.includePi;
-  const payload = isAllMatching
-    ? {
-        allMatching: true,
-        query: activeQuery,
-        ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
-        ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
-        ...(activeModel ? { model: activeModel } : {}),
-        ...(activeProvider ? { provider: activeProvider } : {}),
-        ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
-        ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-      }
-    : {
-        sessions: targetChosen.map((item) => ({
-          key: item.key,
-          sessionId: item.sessionId,
-          sourceId: item.sourceId,
-        })),
-        ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-      };
+  const maxBatchSize = isTrashPurge ? 200 : 100;
+  const payloads: Array<Record<string, unknown>> = isAllMatching
+    ? [
+        {
+          allMatching: true,
+          query: activeQuery,
+          ...(activeWorkspace ? { cwd: activeWorkspace } : {}),
+          ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
+          ...(activeModel ? { model: activeModel } : {}),
+          ...(activeProvider ? { provider: activeProvider } : {}),
+          ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
+          ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
+        },
+      ]
+    : (() => {
+        const chunks: Array<Record<string, unknown>> = [];
+        for (let offset = 0; offset < targetChosen.length; offset += maxBatchSize) {
+          chunks.push({
+            sessions: targetChosen.slice(offset, offset + maxBatchSize).map((item) => ({
+              key: item.key,
+              sessionId: item.sessionId,
+              sourceId: item.sourceId,
+            })),
+            ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
+          });
+        }
+        return chunks;
+      })();
   const batchKeys = isAllMatching ? [] : targetChosen.map((item) => item.key);
   const errorScope = isTrashPurge ? 'action:purge-sessions' : 'action:delete-sessions';
   const endpoint = isTrashPurge ? '/api/home/sessions/purge' : '/api/home/sessions/delete';
   homeDeleteQueue = homeDeleteQueue.then(async () => {
     try {
-      const result = await api<{
+      const result: {
         ok: boolean;
-        deleted?: string[];
-        purged?: Array<string | { sessionId: string; sourceId: string }>;
-        blocked?: string[];
-        activeBlocked?: string[];
-        archivedPiCount?: number;
-        piFileErrors?: Array<{ sessionId: string; error: string }>;
-      }>(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+        deleted: string[];
+        purged: Array<string | { sessionId: string; sourceId: string }>;
+        blocked: string[];
+        activeBlocked: string[];
+        archivedPiCount: number;
+        piFileErrors: Array<{ sessionId: string; error: string }>;
+      } = {
+        ok: true,
+        deleted: [],
+        purged: [],
+        blocked: [],
+        activeBlocked: [],
+        archivedPiCount: 0,
+        piFileErrors: [],
+      };
+      for (const chunkPayload of payloads) {
+        const part = await api<{
+          ok: boolean;
+          deleted?: string[];
+          purged?: Array<string | { sessionId: string; sourceId: string }>;
+          blocked?: string[];
+          activeBlocked?: string[];
+          archivedPiCount?: number;
+          piFileErrors?: Array<{ sessionId: string; error: string }>;
+        }>(endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(chunkPayload),
+        });
+        if (part.deleted) result.deleted.push(...part.deleted);
+        if (part.purged) result.purged.push(...part.purged);
+        if (part.blocked) result.blocked.push(...part.blocked);
+        if (part.activeBlocked) result.activeBlocked.push(...part.activeBlocked);
+        if (typeof part.archivedPiCount === 'number')
+          result.archivedPiCount += part.archivedPiCount;
+        if (part.piFileErrors) result.piFileErrors.push(...part.piFileErrors);
+      }
       if (result.piFileErrors?.length) {
         const firstReason = result.piFileErrors[0]?.error ?? '';
         homeEnv.onShowError(
@@ -3436,10 +3619,17 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
             selectablePiTotal: rawSelectablePi,
             selectableLoomTotal: rawSelectableLoom,
             trashTotal: rawTrashTotal,
+            trashFilterKey: allFilterKey(
+              requestQuery,
+              requestWorkspace,
+              requestModel,
+              requestProvider,
+            ),
             deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
             deletingAllOlder: duplicateDeletingAllOlder,
             pageRemovedTotal: duplicateFilter.removed.total,
             pageDelta: duplicateDelta,
+            extraSingleDelta: duplicateFilter.extraSingleDelta,
           })
         : null;
     const effective =
@@ -3551,13 +3741,10 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
       loomOnlyNewestPi: 0,
     };
     const collapsePageDelta = {
-      piOnlyGroups: Math.max(0, collapseBefore.piOnlyGroups - pageCollapseAfter.piOnlyGroups),
-      piOnlyNewestPi: Math.max(0, collapseBefore.piOnlyNewestPi - pageCollapseAfter.piOnlyNewestPi),
-      loomOnlyGroups: Math.max(0, collapseBefore.loomOnlyGroups - pageCollapseAfter.loomOnlyGroups),
-      loomOnlyNewestPi: Math.max(
-        0,
-        collapseBefore.loomOnlyNewestPi - pageCollapseAfter.loomOnlyNewestPi,
-      ),
+      piOnlyGroups: collapseBefore.piOnlyGroups - pageCollapseAfter.piOnlyGroups,
+      piOnlyNewestPi: collapseBefore.piOnlyNewestPi - pageCollapseAfter.piOnlyNewestPi,
+      loomOnlyGroups: collapseBefore.loomOnlyGroups - pageCollapseAfter.loomOnlyGroups,
+      loomOnlyNewestPi: collapseBefore.loomOnlyNewestPi - pageCollapseAfter.loomOnlyNewestPi,
     };
     const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
     const nextPiOnlyGroupTotal =
