@@ -529,12 +529,62 @@ test('Anthropic latest-request merged tool_result insert_after matches preview a
   assert.equal(rewritten.summary.matchedOps, 1);
   assert.equal(rewritten.summary.unmatchedOps, 0);
   assert.equal(rewritten.summary.insertedCount, 1);
-  assert.equal(preview.earliestChangedIndex, 5);
+  assert.equal(preview.earliestChangedIndex, 4);
   assert.ok(preview.totalEffectiveTokens > preview.totalOriginalTokens);
   const messages = rewritten.payload.messages as Array<Record<string, unknown>>;
   const merged = messages[2]?.content as Array<Record<string, unknown>>;
   assert.equal(merged.at(-1)?.type, 'text');
   assert.equal(merged.at(-1)?.text, 'note after merged result');
+});
+
+test('Anthropic latest-request merged tool_result insert_after before trailing assistant invalidates suffix cache', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'bash', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'read', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: 'out a' },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: 'out b' },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'trailing assistant reply '.repeat(40) }],
+      },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'insert-after-merged-tool-result-mid',
+        op: 'insert_after',
+        anchor: { kind: 'tool_result', callId: 'tu_a', baseline: 'latest-request' },
+        role: 'user',
+        text: 'mid-conversation inserted instruction',
+      },
+    ],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'latest-request',
+  });
+  assertPreviewMatchesRewrite(preview, rewritten);
+  assert.equal(preview.earliestChangedIndex, 4);
+  assert.ok(preview.earliestChangedIndex! < canonical.length);
+  assert.ok(preview.cacheImpact.invalidatedTokens > 0);
 });
 
 test('Responses latest-request per-item deletes match preview and rewrite for reasoning, text, call, and output', () => {

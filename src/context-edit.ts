@@ -1250,19 +1250,11 @@ export function previewContextEdit(
         target++;
       }
     }
-    const targetContent = (canonicalMessages[target] as Record<string, unknown> | undefined)
-      ?.content;
-    const mergedToolResultExtra = Array.isArray(targetContent)
-      ? Math.max(
-          0,
-          targetContent.filter((block) => object(block).type === 'tool_result').length - 1,
-        )
-      : 0;
     for (const ins of afterLists) {
       matchedOpIds.add(ins.id);
       const tok = approxTokens(ins.text);
       insertedTotalTokens += tok;
-      const breakIndex = target + 1 + mergedToolResultExtra;
+      const breakIndex = target + 1;
       if (breakIndex < anchors.length) {
         insertedInvalidatedTokens += tok;
       }
@@ -2434,7 +2426,7 @@ function rewriteAnthropic(
         matchedOpIds.add(ins.id);
         rawFinal.push({ role: ins.role === 'system' ? 'user' : ins.role, content: ins.text });
         insertedCount++;
-        markChange(piCurrent ? canonicalStartIndex(i) + extra + 1 : i + 1 + indexOffset + extra);
+        markChange(piCurrent ? canonicalStartIndex(i) + extra + 1 : i + 1 + indexOffset);
       }
     }
   }

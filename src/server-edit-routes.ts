@@ -376,11 +376,30 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         const settings = await storage.getLoomSettings();
         const autoApply = parsed.apply === true || settings.edit.defaultApplyMode === 'auto';
         if (planInput && typeof planInput === 'object' && !Array.isArray(planInput)) {
-          const baseline = await loadBaseline(sessionId, preferredSource, signal);
           const { baselineSource: _ignored, ...planFields } = planInput as Record<string, unknown>;
+          const opBaselines = new Set<'pi-current' | 'latest-request'>();
+          if (Array.isArray(planFields.ops)) {
+            for (const op of planFields.ops) {
+              if (!op || typeof op !== 'object') continue;
+              const anchor = (op as { anchor?: unknown }).anchor;
+              if (!anchor || typeof anchor !== 'object') continue;
+              const kind = (anchor as { kind?: unknown }).kind;
+              const anchorBaseline = (anchor as { baseline?: unknown }).baseline;
+              if (
+                kind !== 'tail' &&
+                (anchorBaseline === 'pi-current' || anchorBaseline === 'latest-request')
+              ) {
+                opBaselines.add(anchorBaseline);
+              }
+            }
+          }
+          const resolvedBaseline =
+            opBaselines.size === 1
+              ? [...opBaselines][0]
+              : (await loadBaseline(sessionId, preferredSource, signal)).baselineSource;
           planInput =
-            baseline.baselineSource === 'pi-current' || baseline.baselineSource === 'latest-request'
-              ? { ...planFields, baselineSource: baseline.baselineSource }
+            resolvedBaseline === 'pi-current' || resolvedBaseline === 'latest-request'
+              ? { ...planFields, baselineSource: resolvedBaseline }
               : planFields;
         }
         const state = await storage.saveSessionContextEditDraft(sessionId, planInput, {

@@ -163,10 +163,11 @@ async function mutateDraft(nextPlan: ContextEditPlan, toastText?: string): Promi
   }
   const sessionId = currentSessionId;
   if (!sessionId) return false;
+  const query = editorData?.preview?.baselineSource === 'latest-request' ? '?source=latest' : '';
   busy = true;
   try {
     const data = await api<SessionContextEditResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/context-edit`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/context-edit${query}`,
       {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },

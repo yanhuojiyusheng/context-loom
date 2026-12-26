@@ -930,6 +930,28 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
     assert.equal(latestView.state.draft.baselineSource, 'latest-request');
     assert.equal(latestView.state.active.baselineSource, undefined);
 
+    // Saving a plan whose op anchors explicitly declare latest-request must keep baselineSource
+    // aligned with those anchors even when pi-current is available and ?source=latest is omitted.
+    const latestBaselinePlan = {
+      presetIds: [],
+      ops: draftPlan.ops.map((op) => ({
+        ...op,
+        anchor: { ...op.anchor, baseline: 'latest-request' as const },
+      })),
+    };
+    const preserveBaselineRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: latestBaselinePlan }),
+    });
+    assert.equal(preserveBaselineRes.status, 200);
+    const preserveBaselineBody = (await preserveBaselineRes.json()) as {
+      state: { draft: { baselineSource?: string } };
+      preview: { baselineSource: string };
+    };
+    assert.equal(preserveBaselineBody.preview.baselineSource, 'pi-current');
+    assert.equal(preserveBaselineBody.state.draft.baselineSource, 'latest-request');
+
     // Turn 2 BEFORE apply: must still be sent unmodified!
     await sendTurn([...baseMessages, { role: 'user', content: 'Follow-up before apply' }]);
     const upstreamTurn2Msgs = receivedBodies[1]?.messages as Record<string, unknown>[];
