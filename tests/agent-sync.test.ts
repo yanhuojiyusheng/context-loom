@@ -440,3 +440,277 @@ test('AgentSyncManager reconciles unassigned tagged proxy captures with synced d
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('unified Home Agent filter, Settings agentRoots, and archiveLocalFiles Trash delete/restore/purge work for generic adapters', async () => {
+  const base = tempDir('loom-agent-home-trash-');
+  const dataDir = join(base, 'data');
+  const claudeRoot = join(base, 'claude-projects');
+  const projDir = join(claudeRoot, 'demo-project');
+  mkdirSync(projDir, { recursive: true });
+  const sessionId = 'claude-trash-sess-1';
+  const sessionFile = join(projDir, `${sessionId}.jsonl`);
+  const rawFileContent = '{"role":"user","content":"Archive me safely"}\n';
+  writeFileSync(sessionFile, rawFileContent, 'utf8');
+
+  const sourceId = 'claude_trash_source_1';
+  const mockClaudeAdapter: AgentHistoryAdapter = {
+    agent: 'claude-code',
+    sourceTag: 'claude-code-history',
+    roots: [claudeRoot],
+    async discover() {
+      if (!existsSync(sessionFile)) return { artifacts: [], missingRoots: [] };
+      const st = statSync(sessionFile);
+      return {
+        artifacts: [
+          {
+            agent: 'claude-code',
+            sourceId,
+            backend: 'jsonl',
+            artifactKind: 'file',
+            root: claudeRoot,
+            resolvedRoot: claudeRoot,
+            path: sessionFile,
+            dir: dirname(sessionFile),
+            sessionId,
+            identity: `${st.dev}:${st.ino}`,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+          },
+        ],
+        missingRoots: [],
+      };
+    },
+    async parse(artifact): Promise<CanonicalSession> {
+      const nowIso = new Date().toISOString();
+      const msgs = [{ role: 'user', content: 'Archive me safely' }];
+      return {
+        agent: 'claude-code',
+        sourceId: artifact.sourceId,
+        sessionId,
+        backend: 'jsonl',
+        artifactKind: 'file',
+        path: artifact.path,
+        dir: artifact.dir,
+        root: artifact.resolvedRoot,
+        identity: artifact.identity,
+        size: artifact.size,
+        mtimeMs: artifact.mtimeMs,
+        cwd: '/tmp/claude-demo',
+        sessionName: 'Claude Archive Demo',
+        firstUser: 'Archive me safely',
+        origin: null,
+        parentSession: null,
+        lastModel: 'claude-sonnet-4-5',
+        lastProvider: 'anthropic',
+        updatedAt: nowIso,
+        replies: 1,
+        inputTokens: 15,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 20,
+        truncated: false,
+        warnings: [],
+        turns: [
+          {
+            id: deterministicUuid('claude-trash-turn-1'),
+            agent: 'claude-code',
+            sourceId: artifact.sourceId,
+            sessionId,
+            seq: 1,
+            turn: 1,
+            step: 1,
+            createdAt: nowIso,
+            contentHash: 'hash-trash-1',
+            unitHashes: { messages: msgs.map((m) => jsonHash(JSON.stringify(m))), tools: [] },
+            request: { model: 'claude-sonnet-4-5', messages: msgs },
+            response: {
+              messages: [{ role: 'assistant', content: 'Archived reply' }],
+              model: 'claude-sonnet-4-5',
+              responseId: 'msg_trash_1',
+              usage: { input_tokens: 15, output_tokens: 5 },
+              complete: true,
+              parseError: false,
+              upstreamError: null,
+            },
+            status: 'complete',
+            summary: {
+              source: 'claude-code-history',
+              client: 'claude-code',
+              provider: 'anthropic',
+              responseId: 'msg_trash_1',
+              responseModel: 'claude-sonnet-4-5',
+              usage: { input_tokens: 15, output_tokens: 5 },
+              agentHistory: { contentHash: 'hash-trash-1' },
+            },
+          },
+        ],
+      };
+    },
+    async archiveLocal(opts) {
+      return archiveAndRemoveAgentFile({
+        agent: 'claude-code',
+        dataDir: opts.dataDir,
+        roots: [claudeRoot],
+        resolvedRoot: opts.resolvedRoot,
+        filePath: opts.targetPath,
+        expectedIdentity: opts.expectedIdentity ?? null,
+      });
+    },
+    async restoreLocal(opts) {
+      return restoreArchivedAgentFile({
+        agent: 'claude-code',
+        dataDir: opts.dataDir,
+        roots: [claudeRoot],
+        resolvedRoot: opts.resolvedRoot,
+        filePath: opts.targetPath,
+        archive: opts.archive,
+      });
+    },
+    async removeArchive(targetDataDir, archiveName) {
+      await removeArchivedAgentLocal(targetDataDir, 'claude-code', archiveName);
+    },
+  };
+
+  const loomServer = createLoomServer({
+    dataDir,
+    agentAdapters: [mockClaudeAdapter],
+  });
+  await loomServer.ready();
+  await new Promise<void>((resolve) => loomServer.listen(0, '127.0.0.1', resolve));
+  const loomUrl = `http://127.0.0.1:${(loomServer.address() as AddressInfo).port}`;
+
+  try {
+    // 1. Sync Claude session and verify Settings info.agentRoots.
+    const syncRes = await fetch(`${loomUrl}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'claude-code', force: true }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    const settingsRes = await fetch(`${loomUrl}/api/settings`);
+    assert.equal(settingsRes.status, 200);
+    const settingsBody = (await settingsRes.json()) as {
+      info?: { agentRoots?: Record<string, string[]> };
+    };
+    assert.deepEqual(settingsBody.info?.agentRoots?.['claude-code'], [claudeRoot]);
+
+    // 2. Verify Home Agent filter matches claude-code and excludes dsh.
+    const claudeRows = await waitFor(async () => {
+      const res = await fetch(`${loomUrl}/api/home/sessions?format=summary&agent=claude-code`);
+      const body = (await res.json()) as {
+        rows: Array<{
+          key: string;
+          sessionId: string;
+          client?: string;
+          agentSource?: { agent: string; artifactKind: string };
+        }>;
+      };
+      return body.rows.length === 1 ? body.rows : undefined;
+    });
+    assert.equal(claudeRows[0]?.sessionId, sessionId);
+    assert.equal(claudeRows[0]?.client, 'claude-code');
+    assert.equal(claudeRows[0]?.agentSource?.agent, 'claude-code');
+    assert.equal(claudeRows[0]?.agentSource?.artifactKind, 'file');
+
+    const dshOnly = (await (
+      await fetch(`${loomUrl}/api/home/sessions?format=summary&agent=dsh`)
+    ).json()) as { rows: unknown[] };
+    assert.equal(dshOnly.rows.length, 0);
+
+    // 3. Delete with unified archiveLocalFiles: true -> archives and removes local .jsonl file.
+    const delRes = await fetch(`${loomUrl}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: `session:${sessionId}`, sessionId, sourceId: null }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as { ok: boolean; archivedAgentCount: number };
+    assert.equal(delBody.ok, true);
+    assert.equal(delBody.archivedAgentCount, 1);
+    assert.equal(existsSync(sessionFile), false);
+
+    // Verify Trash row carries localFileArchived and trashKind='agent'.
+    const trashBody = (await (
+      await fetch(`${loomUrl}/api/home/sessions?format=summary&view=trash&agent=claude-code`)
+    ).json()) as {
+      rows: Array<{
+        key: string;
+        trashKind?: string;
+        localFileArchived?: { kind: string; archiveName: string };
+      }>;
+    };
+    assert.equal(trashBody.rows.length, 1);
+    assert.equal(trashBody.rows[0]?.trashKind, 'agent');
+    assert.equal(trashBody.rows[0]?.localFileArchived?.kind, 'file');
+
+    // 4. Restore from Trash -> restores .jsonl file byte-identically and re-syncs back to Active.
+    const restoreRes = await fetch(`${loomUrl}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: `session:${sessionId}` }),
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreBody = (await restoreRes.json()) as {
+      ok: boolean;
+      kind: string;
+      agent: string;
+      localFileRestored?: boolean;
+    };
+    assert.equal(restoreBody.ok, true);
+    assert.equal(restoreBody.kind, 'agent');
+    assert.equal(restoreBody.agent, 'claude-code');
+    assert.equal(restoreBody.localFileRestored, true);
+    assert.equal(existsSync(sessionFile), true);
+    assert.equal(readFileSync(sessionFile, 'utf8'), rawFileContent);
+
+    const activeAfterRestore = (await (
+      await fetch(`${loomUrl}/api/home/sessions?format=summary&agent=claude-code`)
+    ).json()) as { rows: Array<{ sessionId: string }> };
+    assert.equal(activeAfterRestore.rows.length, 1);
+    assert.equal(activeAfterRestore.rows[0]?.sessionId, sessionId);
+
+    // 5. Delete again and purge permanently -> archive removed cleanly.
+    const delRes2 = await fetch(`${loomUrl}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: `session:${sessionId}`, sessionId, sourceId: null }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(delRes2.status, 200);
+    assert.equal(existsSync(sessionFile), false);
+
+    const trashBeforePurge = (await (
+      await fetch(`${loomUrl}/api/home/sessions?format=summary&view=trash&agent=claude-code`)
+    ).json()) as {
+      rows: Array<{ localFileArchived?: { archiveName: string } }>;
+    };
+    const archiveName = trashBeforePurge.rows[0]?.localFileArchived?.archiveName;
+    assert.ok(archiveName);
+    const archiveDiskPath = join(dataDir, 'agent-trash', 'claude-code', archiveName);
+    assert.equal(existsSync(archiveDiskPath), true);
+
+    const purgeRes = await fetch(`${loomUrl}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: `session:${sessionId}`, sessionId, sourceId: null }],
+      }),
+    });
+    assert.equal(purgeRes.status, 200);
+    assert.equal(existsSync(archiveDiskPath), false);
+  } finally {
+    loomServer.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      loomServer.close((err) => (err ? reject(err) : resolve())),
+    );
+    await loomServer.shutdown();
+    rmSync(base, { recursive: true, force: true });
+  }
+});

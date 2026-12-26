@@ -1,3 +1,4 @@
+import { agentDisplayLabel, resolveSessionAgent } from './agent-icon.js';
 import { canonicalProviderName, t } from './i18n.js';
 import type {
   BackendProfile,
@@ -140,6 +141,7 @@ export function formatTrashBadge(data: HomeSessionRow): string {
     : trashRetentionDays;
   const expiryText =
     daysLeft > 0 ? t(`剩余 ${daysLeft} 天`, `${daysLeft}d left`) : t('即将清理', 'Expiring soon');
+  const agentName = agentDisplayLabel(resolveSessionAgent(data));
   const action =
     data.trashKind === 'pi'
       ? data.piFileArchived
@@ -152,7 +154,14 @@ export function formatTrashBadge(data: HomeSessionRow): string {
               'DSH session archived · double-click to restore in place',
             )
           : t('双击从 DSH 恢复', 'double-click to restore from DSH')
-        : t('双击恢复', 'double-click to restore');
+        : data.trashKind === 'agent'
+          ? data.localFileArchived
+            ? t(
+                `${agentName} 记录已托管，双击原位恢复`,
+                `${agentName} archive · double-click to restore in place`,
+              )
+            : t(`双击从 ${agentName} 恢复`, `double-click to restore from ${agentName}`)
+          : t('双击恢复', 'double-click to restore');
   return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }
 

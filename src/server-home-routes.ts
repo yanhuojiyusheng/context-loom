@@ -1,14 +1,10 @@
 import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { KnownAgentId } from './agent-registry.ts';
+import type { AgentSyncManager } from './agent-sync.ts';
+import { type ArchivedLocalMeta, removeArchivedAgentLocal } from './agent-trash.ts';
 import type { AsyncStorage } from './async-storage.ts';
-import type { DshSync } from './dsh-sync.ts';
-import {
-  type ArchivedDshDirMeta,
-  archiveAndRemoveDshSessionDir,
-  isDshSessionLocked,
-  removeArchivedDshSessionDir,
-  restoreArchivedDshSessionDir,
-} from './dsh-trash.ts';
+import { type ArchivedDshDirMeta, removeArchivedDshSessionDir } from './dsh-trash.ts';
 import {
   type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
@@ -36,7 +32,7 @@ import type { PreservedPiArchive } from './storage-home.ts';
 export type HomeRoutesDeps = {
   storage: AsyncStorage;
   sync: PiSync;
-  dshSync: DshSync;
+  agentSync: AgentSyncManager;
   dataDir: string;
   roots: readonly string[];
   dshRoots: readonly string[];
@@ -52,6 +48,7 @@ export type HomeRoutesDeps = {
   ) => { state: string; error: string | null };
   isPiSessionActive: (sessionId: string) => boolean;
   isDshSessionActive: (sessionId: string) => boolean;
+  isAgentSessionActive?: (sessionId: string) => boolean;
   isShuttingDown: () => boolean;
   isPiMutation: () => boolean;
   setPiMutation: (active: boolean) => void;
@@ -62,10 +59,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   const {
     storage,
     sync,
-    dshSync,
+    agentSync,
     dataDir,
     roots,
-    dshRoots,
     readTimeoutMs,
     overviewTimeoutMs,
     readRequestBody,
@@ -74,6 +70,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     displayState,
     isPiSessionActive,
     isDshSessionActive,
+    isAgentSessionActive = isDshSessionActive,
     isShuttingDown,
     isPiMutation,
     setPiMutation,
@@ -279,8 +276,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           for (const archiveName of result.archivedFiles) {
             await removeArchivedPiFile(dataDir, archiveName);
           }
-          for (const archiveName of result.dshArchivedFiles) {
-            await removeArchivedDshSessionDir(dataDir, archiveName);
+          for (const entry of result.agentArchivedFiles) {
+            const adapter = agentSync.adapter(entry.agent);
+            if (adapter?.removeArchive) {
+              await adapter.removeArchive(dataDir, entry.archiveName);
+            } else {
+              await removeArchivedAgentLocal(dataDir, entry.agent, entry.archiveName);
+            }
           }
           if (!result.purged || !result.remaining) break;
         }
@@ -311,8 +313,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       }
       const body = object(parsed);
       const allMatching = body.allMatching === true;
-      const archivePiFiles = body.archivePiFiles === true;
-      const archiveDshFiles = body.archiveDshFiles === true;
+      const archiveLocalFiles = body.archiveLocalFiles === true;
+      const archivePiFiles = body.archivePiFiles === true || archiveLocalFiles;
+      const archiveAgentFiles = body.archiveDshFiles === true || archiveLocalFiles;
       let deleteInput:
         | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
         | {
@@ -406,8 +409,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         const resolvedCandidates = await storage.resolveHomeDeletePiSources(deleteInput);
         if (resolvedCandidates.length > 0) touchesPi = true;
       }
-      const dshCandidates = await storage.resolveHomeDeleteDshSources(deleteInput);
-      const pauseDshSync = dshCandidates.length > 0 && archiveDshFiles;
+      const agentCandidates = await storage.resolveHomeDeleteAgentSources(deleteInput);
+      const pausedAgents = [
+        ...new Set(archiveAgentFiles ? agentCandidates.map((candidate) => candidate.agent) : []),
+      ];
       const requiresPiLock = touchesPi || archivePiFiles;
       if (requiresPiLock && isPiMutation()) {
         json(res, 409, { error: 'Session operation in progress' });
@@ -426,8 +431,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
         }
-        if (pauseDshSync) {
-          await dshSync.pause();
+        for (const agent of pausedAgents) {
+          await agentSync.pause(agent);
           if (isShuttingDown()) {
             json(res, 503, { error: 'Context Loom is stopping', retry: true });
             return true;
@@ -447,8 +452,16 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           path: string;
           error: string;
         }> = [];
+        const agentFileErrors: Array<{
+          agent: KnownAgentId;
+          sessionId: string;
+          sourceId: string;
+          path: string;
+          error: string;
+        }> = [];
         const archivedPiFiles: Record<string, ArchivedPiFileMeta> = {};
         const archivedDshFiles: Record<string, ArchivedDshDirMeta> = {};
+        const archivedAgentFiles: Record<string, ArchivedLocalMeta> = {};
         const archivedRollback: Array<{
           sessionId: string;
           sourceId: string;
@@ -457,41 +470,51 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           identity: string | null;
           meta: ArchivedPiFileMeta;
         }> = [];
-        const archivedDshRollback: Array<{
+        const archivedAgentRollback: Array<{
+          agent: KnownAgentId;
           sessionId: string;
           sourceId: string;
           root: string;
-          dir: string;
-          meta: ArchivedDshDirMeta;
+          targetPath: string;
+          meta: ArchivedLocalMeta;
         }> = [];
         const preservedPiArchives: PreservedPiArchive[] = [];
         const skipKeys: string[] = [];
         const candidates =
           touchesPi || archivePiFiles ? await storage.resolveHomeDeletePiSources(deleteInput) : [];
-        const rollbackArchivedDsh = async (sourceIds?: Set<string>) => {
-          for (let index = archivedDshRollback.length - 1; index >= 0; index -= 1) {
-            const entry = archivedDshRollback[index];
+        const rollbackArchivedAgent = async (sourceIds?: Set<string>) => {
+          for (let index = archivedAgentRollback.length - 1; index >= 0; index -= 1) {
+            const entry = archivedAgentRollback[index];
             if (!entry) continue;
             if (sourceIds && !sourceIds.has(entry.sourceId)) continue;
-            archivedDshRollback.splice(index, 1);
-            delete archivedDshFiles[entry.sourceId];
+            archivedAgentRollback.splice(index, 1);
+            delete archivedAgentFiles[entry.sourceId];
+            if (entry.agent === 'dsh') delete archivedDshFiles[entry.sourceId];
             try {
-              await restoreArchivedDshSessionDir({
-                dataDir,
-                roots: dshRoots,
-                resolvedRoot: entry.root,
-                sessionDir: entry.dir,
-                archive: entry.meta,
-              });
-              await removeArchivedDshSessionDir(dataDir, entry.meta.archiveName);
+              const adapter = agentSync.adapter(entry.agent);
+              if (adapter?.restoreLocal) {
+                await adapter.restoreLocal({
+                  dataDir,
+                  resolvedRoot: entry.root,
+                  targetPath: entry.targetPath,
+                  archive: entry.meta,
+                });
+              }
+              if (adapter?.removeArchive) {
+                await adapter.removeArchive(dataDir, entry.meta.archiveName);
+              } else {
+                await removeArchivedAgentLocal(dataDir, entry.agent, entry.meta.archiveName);
+              }
             } catch (rollbackError) {
-              warnError('Failed to roll back archived DSH session directory', rollbackError);
-              dshFileErrors.push({
+              warnError(`Failed to roll back archived ${entry.agent} session files`, rollbackError);
+              const errEntry = {
                 sessionId: entry.sessionId,
                 sourceId: entry.sourceId,
-                path: entry.dir,
+                path: entry.targetPath,
                 error: errorReason(rollbackError),
-              });
+              };
+              agentFileErrors.push({ agent: entry.agent, ...errEntry });
+              if (entry.agent === 'dsh') dshFileErrors.push(errEntry);
             }
           }
         };
@@ -606,11 +629,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           }
         }
 
-        if (dshCandidates.length > 0) {
-          for (const candidate of dshCandidates) {
-            const locked =
-              candidate.backend === 'jsonl' && (await isDshSessionLocked(candidate.dir));
-            if (isDshSessionActive(candidate.sessionId) || locked) {
+        if (agentCandidates.length > 0) {
+          for (const candidate of agentCandidates) {
+            const adapter = agentSync.adapter(candidate.agent);
+            const targetPath = candidate.artifactKind === 'dir' ? candidate.dir : candidate.path;
+            const locked = adapter?.isSessionLocked
+              ? await adapter.isSessionLocked(targetPath, candidate.artifactKind)
+              : false;
+            if (isAgentSessionActive(candidate.sessionId) || locked) {
               if (!activeBlocked.includes(candidate.sessionId)) {
                 activeBlocked.push(candidate.sessionId);
               }
@@ -624,31 +650,44 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               skipKeys.push(candidate.key);
               continue;
             }
-            if (!archiveDshFiles || candidate.backend !== 'jsonl') continue;
+            if (!archiveAgentFiles || !adapter?.archiveLocal) continue;
+            if (candidate.agent === 'dsh' && candidate.backend !== 'jsonl') continue;
             try {
-              const meta = await archiveAndRemoveDshSessionDir({
+              const meta = await adapter.archiveLocal({
                 dataDir,
-                roots: dshRoots,
                 resolvedRoot: candidate.root,
-                sessionDir: candidate.dir,
+                targetPath,
+                artifactKind: candidate.artifactKind,
                 expectedFilePath: candidate.path,
                 expectedIdentity: candidate.identity,
               });
-              archivedDshFiles[candidate.sourceId] = meta;
-              archivedDshRollback.push({
+              archivedAgentFiles[candidate.sourceId] = meta;
+              if (candidate.agent === 'dsh') {
+                archivedDshFiles[candidate.sourceId] = {
+                  archiveName: meta.archiveName,
+                  sha256: meta.sha256,
+                  fileCount: meta.fileCount,
+                  originalBytes: meta.originalBytes,
+                  compressedBytes: meta.compressedBytes,
+                };
+              }
+              archivedAgentRollback.push({
+                agent: candidate.agent,
                 sessionId: candidate.sessionId,
                 sourceId: candidate.sourceId,
                 root: candidate.root,
-                dir: candidate.dir,
+                targetPath,
                 meta,
               });
             } catch (error) {
-              dshFileErrors.push({
+              const errEntry = {
                 sessionId: candidate.sessionId,
                 sourceId: candidate.sourceId,
-                path: candidate.dir,
+                path: targetPath,
                 error: errorReason(error),
-              });
+              };
+              agentFileErrors.push({ agent: candidate.agent, ...errEntry });
+              if (candidate.agent === 'dsh') dshFileErrors.push(errEntry);
               skipKeys.push(candidate.key);
             }
           }
@@ -660,13 +699,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           result = await storage.deleteHomeSessions(
             deleteInput,
             archivePiFiles ||
-              archiveDshFiles ||
+              archiveAgentFiles ||
               skipKeys.length > 0 ||
               skipSessions.length > 0 ||
               preservedPiArchives.length > 0
               ? {
                   archivedPiFiles,
                   archivedDshFiles,
+                  archivedAgentFiles,
                   preservedPiArchives,
                   skipKeys,
                   skipSessions,
@@ -675,7 +715,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           );
         } catch (error) {
           if (archivedRollback.length) await rollbackArchived();
-          if (archivedDshRollback.length) await rollbackArchivedDsh();
+          if (archivedAgentRollback.length) await rollbackArchivedAgent();
           if (preservedPiArchives.length > 0) {
             await persistPreservedArchives([...preservedPiArchives]);
           }
@@ -694,14 +734,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             preservedPiArchives.length = 0;
           }
         }
-        if (archivedDshRollback.length) {
+        if (archivedAgentRollback.length) {
           const deletedSessionSet = new Set(result.deleted);
-          const unpurgedDshIds = new Set(
-            archivedDshRollback
+          const unpurgedAgentIds = new Set(
+            archivedAgentRollback
               .filter((item) => !deletedSessionSet.has(item.sessionId))
               .map((i) => i.sourceId),
           );
-          if (unpurgedDshIds.size > 0) await rollbackArchivedDsh(unpurgedDshIds);
+          if (unpurgedAgentIds.size > 0) await rollbackArchivedAgent(unpurgedAgentIds);
         }
 
         for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
@@ -712,24 +752,29 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           (item) => archivedPiFiles[item.sourceId] !== undefined,
         ).length;
         const deletedSessionSet = new Set(result.deleted);
-        const archivedDshCount = archivedDshRollback.filter((entry) =>
+        const archivedAgentCount = archivedAgentRollback.filter((entry) =>
           deletedSessionSet.has(entry.sessionId),
+        ).length;
+        const archivedDshCount = archivedAgentRollback.filter(
+          (entry) => entry.agent === 'dsh' && deletedSessionSet.has(entry.sessionId),
         ).length;
 
         if (!result.deleted.length && !result.purged.length) {
-          if (piFileErrors.length > 0 || dshFileErrors.length > 0) {
+          if (piFileErrors.length > 0 || agentFileErrors.length > 0) {
             json(res, 409, {
               error:
                 piFileErrors[0]?.error ??
-                dshFileErrors[0]?.error ??
+                agentFileErrors[0]?.error ??
                 'Failed to archive and remove the local session file.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
               archivedPiCount: 0,
               archivedDshCount: 0,
+              archivedAgentCount: 0,
               piFileErrors,
               dshFileErrors,
+              agentFileErrors,
             });
             return true;
           }
@@ -742,8 +787,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               activeBlocked,
               archivedPiCount: 0,
               archivedDshCount: 0,
+              archivedAgentCount: 0,
               piFileErrors,
               dshFileErrors,
+              agentFileErrors,
             });
             return true;
           }
@@ -755,8 +802,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               activeBlocked,
               archivedPiCount: 0,
               archivedDshCount: 0,
+              archivedAgentCount: 0,
               piFileErrors,
               dshFileErrors,
+              agentFileErrors,
             });
             return true;
           }
@@ -769,11 +818,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           activeBlocked,
           archivedPiCount,
           archivedDshCount,
+          archivedAgentCount,
           piFileErrors,
           dshFileErrors,
+          agentFileErrors,
         });
       } finally {
-        if (pauseDshSync) dshSync.resume();
+        for (const agent of pausedAgents) agentSync.resume(agent);
         if (requiresPiLock) {
           setPiMutation(false);
           if (isSyncStarted()) sync.start(false);
@@ -873,13 +924,30 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
-      const { archivedFiles, dshArchivedFiles, activeBlocked, ...publicResult } =
-        await storage.purgeTrashedSessions(purgeInput);
+      const {
+        archivedFiles,
+        dshArchivedFiles,
+        agentArchivedFiles,
+        activeBlocked,
+        ...publicResult
+      } = await storage.purgeTrashedSessions(purgeInput);
       for (const archiveName of archivedFiles) {
         await removeArchivedPiFile(dataDir, archiveName);
       }
+      const removedAgentArchives = new Set<string>();
+      for (const entry of agentArchivedFiles) {
+        removedAgentArchives.add(`${entry.agent}:${entry.archiveName}`);
+        const adapter = agentSync.adapter(entry.agent);
+        if (adapter?.removeArchive) {
+          await adapter.removeArchive(dataDir, entry.archiveName);
+        } else {
+          await removeArchivedAgentLocal(dataDir, entry.agent, entry.archiveName);
+        }
+      }
       for (const archiveName of dshArchivedFiles) {
-        await removeArchivedDshSessionDir(dataDir, archiveName);
+        if (!removedAgentArchives.has(`dsh:${archiveName}`)) {
+          await removeArchivedDshSessionDir(dataDir, archiveName);
+        }
       }
       const publicBody =
         activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
@@ -1006,9 +1074,16 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }
         const loomItems = items.filter((item) => item.kind === 'loom');
         const piItems = items.filter((item) => item.kind === 'pi');
-        const dshItems = items.filter((item) => item.kind === 'dsh');
+        const agentItems = items.filter((item) => item.kind === 'dsh' || item.kind === 'agent');
+        const restoreAgents = [
+          ...new Set(
+            agentItems.map(
+              (item): KnownAgentId =>
+                item.summary.agentSource?.agent ?? item.summary.client ?? 'dsh',
+            ),
+          ),
+        ];
         const needsPiLock = piItems.length > 0;
-        const pauseDshRestore = dshItems.length > 0;
         if (needsPiLock && isPiMutation()) {
           json(res, 409, { error: 'Session operation in progress' });
           return true;
@@ -1025,9 +1100,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           key: string;
           sessionId: string;
           sourceId: string | null;
-          kind: 'loom' | 'pi' | 'dsh';
+          kind: 'loom' | 'pi' | 'dsh' | 'agent';
+          agent?: KnownAgentId;
           piFileRestored?: boolean;
           dshFileRestored?: boolean;
+          localFileRestored?: boolean;
         }> = [];
         const failed: Array<{
           key: string;
@@ -1038,7 +1115,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         let restoredFromArchiveCount = 0;
 
         try {
-          if (pauseDshRestore) await dshSync.pause();
+          for (const agent of restoreAgents) await agentSync.pause(agent);
           if (piItems.length > 0) {
             await sync.stop();
             if (isShuttingDown()) {
@@ -1141,28 +1218,34 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               await storage.refreshHomeSessions(restoredPiSessionIds);
             }
           }
-          if (dshItems.length > 0) {
-            const restoredDshSessionIds: string[] = [];
-            for (const item of dshItems) {
-              const archivedDsh = item.summary.dshFileArchived;
+          if (agentItems.length > 0) {
+            const restoredAgentSessionIds: string[] = [];
+            for (const item of agentItems) {
+              const itemAgent: KnownAgentId =
+                item.summary.agentSource?.agent ?? item.summary.client ?? 'dsh';
+              const adapter = agentSync.adapter(itemAgent);
+              const archivedLocal: ArchivedLocalMeta | undefined =
+                item.summary.localFileArchived ??
+                (item.summary.dshFileArchived
+                  ? { kind: 'dir', ...item.summary.dshFileArchived }
+                  : undefined);
               let restoredFromArchive = false;
-              if (archivedDsh) {
-                if (!item.root || !item.path) {
+              if (archivedLocal) {
+                if (!item.root || !item.path || !adapter?.restoreLocal) {
                   failed.push({
                     key: item.key,
                     sessionId: item.sessionId,
                     sourceId: item.sourceId,
-                    error: 'DSH history source information is incomplete; cannot restore.',
+                    error: `${itemAgent} history source information is incomplete; cannot restore.`,
                   });
                   continue;
                 }
                 try {
-                  await restoreArchivedDshSessionDir({
+                  await adapter.restoreLocal({
                     dataDir,
-                    roots: dshRoots,
                     resolvedRoot: item.root,
-                    sessionDir: item.path,
-                    archive: archivedDsh,
+                    targetPath: item.path,
+                    archive: archivedLocal,
                   });
                   restoredFromArchive = true;
                 } catch (error) {
@@ -1180,7 +1263,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 ok = await storage.restoreTrashedSession(item.key);
               } catch (error) {
                 if (restoredFromArchive && item.path) {
-                  await rm(item.path, { recursive: true, force: true }).catch(() => {});
+                  await rm(item.path, {
+                    recursive: archivedLocal?.kind === 'dir',
+                    force: true,
+                  }).catch(() => {});
                 }
                 failed.push({
                   key: item.key,
@@ -1192,7 +1278,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               }
               if (!ok) {
                 if (restoredFromArchive && item.path) {
-                  await rm(item.path, { recursive: true, force: true }).catch(() => {});
+                  await rm(item.path, {
+                    recursive: archivedLocal?.kind === 'dir',
+                    force: true,
+                  }).catch(() => {});
                 }
                 failed.push({
                   key: item.key,
@@ -1202,23 +1291,33 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 });
                 continue;
               }
-              if (archivedDsh) {
-                await removeArchivedDshSessionDir(dataDir, archivedDsh.archiveName);
+              if (archivedLocal) {
+                if (adapter?.removeArchive) {
+                  await adapter.removeArchive(dataDir, archivedLocal.archiveName);
+                } else {
+                  await removeArchivedAgentLocal(dataDir, itemAgent, archivedLocal.archiveName);
+                }
                 restoredFromArchiveCount++;
               }
-              await storage.allowCleanedDshSession(item.sessionId);
-              await dshSync.scan({ sessionId: item.sessionId, force: true });
-              restoredDshSessionIds.push(item.sessionId);
+              await storage.allowCleanedAgentSession(itemAgent, item.sessionId);
+              await agentSync.scanAgent(itemAgent, { sessionId: item.sessionId, force: true });
+              restoredAgentSessionIds.push(item.sessionId);
               restored.push({
                 key: item.key,
                 sessionId: item.sessionId,
                 sourceId: item.sourceId,
-                kind: 'dsh',
-                ...(restoredFromArchive ? { dshFileRestored: true } : {}),
+                kind: item.kind === 'dsh' ? 'dsh' : 'agent',
+                agent: itemAgent,
+                ...(restoredFromArchive
+                  ? {
+                      localFileRestored: true,
+                      ...(itemAgent === 'dsh' ? { dshFileRestored: true } : {}),
+                    }
+                  : {}),
               });
             }
-            if (restoredDshSessionIds.length > 0) {
-              await storage.refreshHomeSessions(restoredDshSessionIds);
+            if (restoredAgentSessionIds.length > 0) {
+              await storage.refreshHomeSessions(restoredAgentSessionIds);
             }
           }
           for (const item of loomItems) {
@@ -1240,7 +1339,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             }
           }
         } finally {
-          if (pauseDshRestore) dshSync.resume();
+          for (const agent of restoreAgents) agentSync.resume(agent);
           releasePiLock();
         }
 
@@ -1299,29 +1398,35 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 200, { ok: true, kind: 'loom', sessionId: trashed.sessionId });
         return true;
       }
-      if (trashed.kind === 'dsh') {
-        const archivedDsh = trashed.summary.dshFileArchived;
-        await dshSync.pause();
+      if (trashed.kind === 'dsh' || trashed.kind === 'agent') {
+        const trashedAgent: KnownAgentId =
+          trashed.summary.agentSource?.agent ?? trashed.summary.client ?? 'dsh';
+        const adapter = agentSync.adapter(trashedAgent);
+        const archivedLocal: ArchivedLocalMeta | undefined =
+          trashed.summary.localFileArchived ??
+          (trashed.summary.dshFileArchived
+            ? { kind: 'dir', ...trashed.summary.dshFileArchived }
+            : undefined);
+        await agentSync.pause(trashedAgent);
         try {
           if (isShuttingDown()) {
             json(res, 503, { error: 'Context Loom is stopping', retry: true });
             return true;
           }
           let restoredFromArchive = false;
-          if (archivedDsh) {
-            if (!trashed.root || !trashed.path) {
+          if (archivedLocal) {
+            if (!trashed.root || !trashed.path || !adapter?.restoreLocal) {
               json(res, 409, {
-                error: 'DSH history source information is incomplete; cannot restore.',
+                error: `${trashedAgent} history source information is incomplete; cannot restore.`,
               });
               return true;
             }
             try {
-              await restoreArchivedDshSessionDir({
+              await adapter.restoreLocal({
                 dataDir,
-                roots: dshRoots,
                 resolvedRoot: trashed.root,
-                sessionDir: trashed.path,
-                archive: archivedDsh,
+                targetPath: trashed.path,
+                archive: archivedLocal,
               });
               restoredFromArchive = true;
             } catch (error) {
@@ -1334,33 +1439,49 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             restored = await storage.restoreTrashedSession(trashed.key);
           } catch (error) {
             if (restoredFromArchive && trashed.path) {
-              await rm(trashed.path, { recursive: true, force: true }).catch(() => {});
+              await rm(trashed.path, {
+                recursive: archivedLocal?.kind === 'dir',
+                force: true,
+              }).catch(() => {});
             }
             throw error;
           }
           if (!restored) {
             if (restoredFromArchive && trashed.path) {
-              await rm(trashed.path, { recursive: true, force: true }).catch(() => {});
+              await rm(trashed.path, {
+                recursive: archivedLocal?.kind === 'dir',
+                force: true,
+              }).catch(() => {});
             }
             json(res, 404, { error: 'Session record not found in trash.' });
             return true;
           }
-          if (archivedDsh) {
-            await removeArchivedDshSessionDir(dataDir, archivedDsh.archiveName);
+          if (archivedLocal) {
+            if (adapter?.removeArchive) {
+              await adapter.removeArchive(dataDir, archivedLocal.archiveName);
+            } else {
+              await removeArchivedAgentLocal(dataDir, trashedAgent, archivedLocal.archiveName);
+            }
           }
-          await storage.allowCleanedDshSession(trashed.sessionId);
-          await dshSync.scan({ sessionId: trashed.sessionId, force: true });
+          await storage.allowCleanedAgentSession(trashedAgent, trashed.sessionId);
+          await agentSync.scanAgent(trashedAgent, { sessionId: trashed.sessionId, force: true });
           await storage.refreshHomeSessions([trashed.sessionId]);
           invalidateHomeCosts();
           json(res, 200, {
             ok: true,
-            kind: 'dsh',
+            kind: trashed.kind,
+            agent: trashedAgent,
             sessionId: trashed.sessionId,
             sourceId: trashed.sourceId,
-            ...(restoredFromArchive ? { dshFileRestored: true } : {}),
+            ...(restoredFromArchive
+              ? {
+                  localFileRestored: true,
+                  ...(trashedAgent === 'dsh' ? { dshFileRestored: true } : {}),
+                }
+              : {}),
           });
         } finally {
-          dshSync.resume();
+          agentSync.resume(trashedAgent);
         }
         return true;
       }

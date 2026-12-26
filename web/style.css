@@ -1142,6 +1142,30 @@ header span {
   border-color: rgba(87, 134, 254, 0.35);
   color: #5786fe;
 }
+.session-agent-pill.is-claude-code {
+  padding-left: 8px;
+  background: rgba(217, 119, 87, 0.12);
+  border-color: rgba(217, 119, 87, 0.35);
+  color: #c96442;
+}
+.session-agent-pill.is-codex {
+  padding-left: 8px;
+  background: rgba(16, 163, 127, 0.12);
+  border-color: rgba(16, 163, 127, 0.35);
+  color: #10a37f;
+}
+.session-agent-pill.is-opencode {
+  padding-left: 8px;
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #7c3aed;
+}
+.session-agent-pill.is-gemini-cli {
+  padding-left: 8px;
+  background: rgba(26, 115, 232, 0.12);
+  border-color: rgba(26, 115, 232, 0.35);
+  color: #1a73e8;
+}
 .session-agent-pill.is-proxy {
   padding-left: 8px;
   color: var(--muted);

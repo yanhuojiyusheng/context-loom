@@ -1,3 +1,5 @@
+export type KnownAgentId = 'pi' | 'dsh' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli';
+
 export interface Summary {
   id: string;
   sessionId: string;
@@ -9,11 +11,11 @@ export interface Summary {
   model?: string;
   responseModel?: string | null;
   complete: boolean;
-  client?: 'pi' | 'dsh';
+  client?: KnownAgentId;
   purpose?: string;
   origin?: 'subagent' | 'side' | 'rewind';
   parentSession?: string | null;
-  source?: 'pi-history' | 'pi-offline' | 'dsh-history';
+  source?: 'pi-history' | 'pi-offline' | 'dsh-history' | `${KnownAgentId}-history`;
   piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
   usage?: unknown;
@@ -56,6 +58,7 @@ export interface LoomSettingsResponse {
     diagnosticLog?: string;
     piRoots: string[];
     dshRoots?: string[];
+    agentRoots?: Record<string, string[]>;
     proxyBase: string;
     storage?: LoomSettingsStorageInfo;
   };
@@ -353,6 +356,18 @@ export interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: PiSource;
+  agentSource?: {
+    agent: KnownAgentId;
+    id: string;
+    path: string;
+    dir: string;
+    root: string;
+    backend: string;
+    artifactKind: 'file' | 'dir';
+    status: string;
+    replies: number;
+    truncated?: boolean;
+  };
   dshSource?: {
     id: string;
     path: string;
@@ -364,7 +379,7 @@ export interface HomeSessionRow {
     truncated?: boolean;
   };
   loomDeleted?: boolean;
-  trashKind?: 'loom' | 'pi' | 'dsh';
+  trashKind?: 'loom' | 'pi' | 'dsh' | 'agent';
   deletedAt?: string;
   expiresAt?: string;
   piFileArchived?: {
@@ -374,6 +389,14 @@ export interface HomeSessionRow {
     compressedBytes: number;
   };
   dshFileArchived?: {
+    archiveName: string;
+    sha256: string;
+    fileCount: number;
+    originalBytes: number;
+    compressedBytes: number;
+  };
+  localFileArchived?: {
+    kind: 'file' | 'dir';
     archiveName: string;
     sha256: string;
     fileCount: number;
@@ -533,11 +556,12 @@ export interface PiSyncStatus {
     lastAttemptAt?: string;
   }[];
   dsh?: PiSyncStatus;
+  agents?: Record<string, PiSyncStatus>;
 }
 
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
 export type HomeView = 'active' | 'trash';
-export type HomeSessionAgentFilter = '' | 'pi' | 'dsh' | 'proxy';
+export type HomeSessionAgentFilter = '' | KnownAgentId | 'proxy';
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'

@@ -1,3 +1,4 @@
+import { agentDisplayLabel } from './agent-icon.js';
 import { chartEnv, initChartListeners, migrateLegacyUsage, renderChart } from './charts.js';
 import {
   appendState,
@@ -439,7 +440,17 @@ function render() {
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const reconstructed = detail.source === 'pi-history';
-  const dshReconstructed = detail.source === 'dsh-history';
+  const agentReconstructed =
+    typeof detail.source === 'string' &&
+    detail.source.endsWith('-history') &&
+    detail.source !== 'pi-history';
+  const reconstructedSourceAgent =
+    agentReconstructed && typeof detail.source === 'string'
+      ? detail.source.slice(0, -'-history'.length)
+      : '';
+  const reconstructedAgentLabel = agentReconstructed
+    ? agentDisplayLabel(detail.client ?? reconstructedSourceAgent)
+    : '';
   const offline = detail.source === 'pi-offline';
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
@@ -459,7 +470,7 @@ function render() {
   renderTabs();
   const httpStatus = detail.status;
   const statusTone: MetaTone =
-    reconstructed || dshReconstructed || offline
+    reconstructed || agentReconstructed || offline
       ? 'warn'
       : typeof httpStatus === 'number' && httpStatus >= 500
         ? 'danger'
@@ -478,14 +489,19 @@ function render() {
     {
       text: reconstructed
         ? t('Pi 记录还原', 'Reconstructed from Pi')
-        : dshReconstructed
-          ? t('DSH 记录还原', 'Reconstructed from DSH')
+        : agentReconstructed
+          ? t(
+              `${reconstructedAgentLabel} 记录还原`,
+              `Reconstructed from ${reconstructedAgentLabel}`,
+            )
           : offline
             ? t('Pi 临时存档补录', 'Recovered from Pi Cache')
             : `HTTP ${detail.status}`,
       tone: statusTone,
     },
-    ...(detail.client === 'dsh' ? [{ text: 'DSH', tone: 'accent' as const }] : []),
+    ...(detail.client && detail.client !== 'pi'
+      ? [{ text: agentDisplayLabel(detail.client), tone: 'accent' as const }]
+      : []),
     ...(detail.purpose ? [{ text: detail.purpose, tone: 'muted' as const }] : []),
     ...(captureText ? [{ text: captureText, tone: 'accent' as const }] : []),
     {

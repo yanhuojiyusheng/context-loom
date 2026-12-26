@@ -1,4 +1,4 @@
-import { createAgentIconBox } from './agent-icon.js';
+import { agentDisplayLabel, createAgentIconBox } from './agent-icon.js';
 import {
   api,
   copyTextToClipboard,
@@ -1011,6 +1011,30 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
       kvList.append(
         createKvRow(t('DSH 同步目录', 'DSH Sync Root'), t('未配置', 'Not configured'), false),
       );
+    }
+    if (info.agentRoots) {
+      for (const [agentKey, rootPaths] of Object.entries(info.agentRoots)) {
+        if (agentKey === 'dsh' || agentKey === 'pi' || !Array.isArray(rootPaths)) continue;
+        const agentName = agentDisplayLabel(agentKey);
+        if (rootPaths.length > 0) {
+          for (let i = 0; i < rootPaths.length; i++) {
+            const rootPath = rootPaths[i] ?? '';
+            const label =
+              rootPaths.length === 1
+                ? t(`${agentName} 同步目录`, `${agentName} Sync Root`)
+                : t(`${agentName} 同步目录 #${i + 1}`, `${agentName} Sync Root #${i + 1}`);
+            kvList.append(createKvRow(label, rootPath));
+          }
+        } else {
+          kvList.append(
+            createKvRow(
+              t(`${agentName} 同步目录`, `${agentName} Sync Root`),
+              t('未配置', 'Not configured'),
+              false,
+            ),
+          );
+        }
+      }
     }
     serviceCard.append(kvList);
 

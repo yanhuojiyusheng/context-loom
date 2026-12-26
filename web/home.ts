@@ -1,4 +1,9 @@
-import { createSessionAgentCell, resolveSessionAgent } from './agent-icon.js';
+import {
+  agentDisplayLabel,
+  createSessionAgentCell,
+  isSessionAgentFilter,
+  resolveSessionAgent,
+} from './agent-icon.js';
 import { activeChartModelFilter, clearChartModelFilter, renderOverview } from './charts.js';
 import {
   ApiResponseError,
@@ -320,10 +325,7 @@ export function syncHomeModelFilter(): void {
 }
 
 function agentFilterLabel(agent: HomeSessionAgentFilter): string {
-  if (agent === 'pi') return 'Pi';
-  if (agent === 'dsh') return 'DSH';
-  if (agent === 'proxy') return t('代理', 'Proxy');
-  return 'Agent';
+  return agentDisplayLabel(agent);
 }
 
 function renderAgentFilterControl(): void {
@@ -2432,8 +2434,7 @@ export function initHomeControls(): void {
 
   elements.sessionAgentSelect?.addEventListener('change', () => {
     const raw = elements.sessionAgentSelect?.value.trim() ?? '';
-    const next: HomeSessionAgentFilter =
-      raw === 'pi' || raw === 'dsh' || raw === 'proxy' ? raw : '';
+    const next: HomeSessionAgentFilter = isSessionAgentFilter(raw) ? raw : '';
     if (next === sessionAgentFilter) return;
     sessionAgentFilter = next;
     selectAllMatching = false;
@@ -2827,8 +2828,9 @@ function renderHomeSummary(): void {
       homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
     hasDshHistory:
       homeView === 'trash'
-        ? data.trashKind === 'dsh'
-        : data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl',
+        ? data.trashKind === 'dsh' || data.trashKind === 'agent'
+        : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
+          (data.agentSource?.status === 'available' && data.agentSource?.backend !== 'sqlite'),
   });
 
   const buildSummaryRow = (
@@ -2910,8 +2912,11 @@ function renderHomeSummary(): void {
     if (isDeleted) {
       const isPiTrash = data.trashKind === 'pi';
       const isDshTrash = data.trashKind === 'dsh';
+      const isAgentTrash = data.trashKind === 'agent';
+      const trashedAgentLabel = agentDisplayLabel(resolveSessionAgent(data));
       const hasArchivedPiFile = isPiTrash && Boolean(data.piFileArchived);
       const hasArchivedDshFile = isDshTrash && Boolean(data.dshFileArchived);
+      const hasArchivedAgentFile = isAgentTrash && Boolean(data.localFileArchived);
       row.title = hasArchivedPiFile
         ? t(
             '该会话的 Pi 原始文件已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
@@ -2922,20 +2927,30 @@ function renderHomeSummary(): void {
               '该会话的 DSH 目录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
               'DSH session directory is archived in Loom Trash (auto-purged after 7 days). Double-click to restore it back to its original path.',
             )
-          : isPiTrash
+          : hasArchivedAgentFile
             ? t(
-                '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
-                'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+                `该会话的 ${trashedAgentLabel} 本地记录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复`,
+                `${trashedAgentLabel} local session files are archived in Loom Trash (auto-purged after 7 days). Double-click to restore in place.`,
               )
-            : isDshTrash
+            : isPiTrash
               ? t(
-                  '该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 DSH 历史',
-                  'In Trash (auto-purged after 7 days). Double-click to restore and re-sync DSH history.',
+                  '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
+                  'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
                 )
-              : t(
-                  '该会话在回收站中（7 天后自动清理），双击可恢复',
-                  'In Trash (auto-purged after 7 days). Double-click to restore.',
-                );
+              : isDshTrash
+                ? t(
+                    '该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 DSH 历史',
+                    'In Trash (auto-purged after 7 days). Double-click to restore and re-sync DSH history.',
+                  )
+                : isAgentTrash
+                  ? t(
+                      `该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 ${trashedAgentLabel} 历史`,
+                      `In Trash (auto-purged after 7 days). Double-click to restore and re-sync ${trashedAgentLabel} history.`,
+                    )
+                  : t(
+                      '该会话在回收站中（7 天后自动清理），双击可恢复',
+                      'In Trash (auto-purged after 7 days). Double-click to restore.',
+                    );
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
@@ -2974,37 +2989,56 @@ function renderHomeSummary(): void {
                   confirmLabel: t('原位恢复', 'Restore in Place'),
                   tone: 'primary',
                 }
-              : isPiTrash
+              : hasArchivedAgentFile
                 ? {
-                    title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                    title: t(
+                      `原位恢复 ${trashedAgentLabel} 会话文件`,
+                      `Restore ${trashedAgentLabel} Session Files in Place`,
+                    ),
                     message: t(
-                      `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
-                      `Restore "${displayTitle}" from local Pi history?`,
+                      `确定将「${displayTitle}」的 ${trashedAgentLabel} 本地记录恢复到原路径？`,
+                      `Restore the local ${trashedAgentLabel} session files for "${displayTitle}" back to their original path?`,
                     ),
                     details: [
                       t(
-                        '恢复后将重新同步该会话的历史记录，并移出回收站。',
-                        'History for this session will be re-synced and moved out of Trash.',
+                        '将把归档的本地会话文件无损写回原路径（若原路径已存在文件则拒绝覆盖），并重新同步回首页列表。',
+                        'The archived local session files will be restored losslessly to their original path (never overwriting existing files) and re-synced to the session list.',
                       ),
                     ],
-                    confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                    confirmLabel: t('原位恢复', 'Restore in Place'),
                     tone: 'primary',
                   }
-                : {
-                    title: t('恢复会话', 'Restore Session'),
-                    message: t(
-                      `确定将「${displayTitle}」从回收站恢复？`,
-                      `Restore "${displayTitle}" from Trash?`,
-                    ),
-                    details: [
-                      t(
-                        '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
-                        'The session will return to the active list and will not be auto-purged after 7 days.',
+                : isPiTrash
+                  ? {
+                      title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                      message: t(
+                        `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
+                        `Restore "${displayTitle}" from local Pi history?`,
                       ),
-                    ],
-                    confirmLabel: t('立即恢复', 'Restore Now'),
-                    tone: 'primary',
-                  },
+                      details: [
+                        t(
+                          '恢复后将重新同步该会话的历史记录，并移出回收站。',
+                          'History for this session will be re-synced and moved out of Trash.',
+                        ),
+                      ],
+                      confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                      tone: 'primary',
+                    }
+                  : {
+                      title: t('恢复会话', 'Restore Session'),
+                      message: t(
+                        `确定将「${displayTitle}」从回收站恢复？`,
+                        `Restore "${displayTitle}" from Trash?`,
+                      ),
+                      details: [
+                        t(
+                          '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
+                          'The session will return to the active list and will not be auto-purged after 7 days.',
+                        ),
+                      ],
+                      confirmLabel: t('立即恢复', 'Restore Now'),
+                      tone: 'primary',
+                    },
         );
         if (!confirmed) return;
         void restoreTrashedSession({
@@ -3030,7 +3064,8 @@ function renderHomeSummary(): void {
     if (
       sessionQuickFilter === 'empty_failed' &&
       data.requests === 0 &&
-      Number(data.source?.replies ?? data.dshSource?.replies ?? 0) === 0
+      Number(data.source?.replies ?? data.agentSource?.replies ?? data.dshSource?.replies ?? 0) ===
+        0
     ) {
       title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
     }

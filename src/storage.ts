@@ -86,6 +86,7 @@ import {
   type DeleteHomeSessionsOptions,
   deleteHomeSessions as deleteHomeSessionsImpl,
   getTrashedSession as getTrashedSessionImpl,
+  type HomeDeleteAgentSourceCandidate,
   type HomeDeleteDshSourceCandidate,
   type HomeDeletePiSourceCandidate,
   type HomeSessionDeleteInput,
@@ -93,6 +94,7 @@ import {
   listTrashedSessions as listTrashedSessionsImpl,
   purgeExpiredTrash as purgeExpiredTrashImpl,
   purgeTrashedSessions as purgeTrashedSessionsImpl,
+  resolveHomeDeleteAgentSources as resolveHomeDeleteAgentSourcesImpl,
   resolveHomeDeleteDshSources as resolveHomeDeleteDshSourcesImpl,
   resolveHomeDeletePiSources as resolveHomeDeletePiSourcesImpl,
   restoreTrashedSession as restoreTrashedSessionImpl,
@@ -979,6 +981,10 @@ export class Storage {
     return resolveHomeDeletePiSourcesImpl(this.homeContext(), input);
   }
 
+  resolveHomeDeleteAgentSources(input: HomeSessionDeleteInput): HomeDeleteAgentSourceCandidate[] {
+    return resolveHomeDeleteAgentSourcesImpl(this.homeContext(), input);
+  }
+
   resolveHomeDeleteDshSources(input: HomeSessionDeleteInput): HomeDeleteDshSourceCandidate[] {
     return resolveHomeDeleteDshSourcesImpl(this.homeContext(), input);
   }
@@ -1016,6 +1022,7 @@ export class Storage {
     activeBlocked: string[];
     archivedFiles: string[];
     dshArchivedFiles: string[];
+    agentArchivedFiles: Array<{ agent: KnownAgentId; archiveName: string }>;
   } {
     return purgeTrashedSessionsImpl(this.homeContext(), input);
   }
@@ -1023,7 +1030,13 @@ export class Storage {
   purgeExpiredTrash(
     nowIso = new Date().toISOString(),
     limit = 50,
-  ): { purged: number; remaining: number; archivedFiles: string[]; dshArchivedFiles: string[] } {
+  ): {
+    purged: number;
+    remaining: number;
+    archivedFiles: string[];
+    dshArchivedFiles: string[];
+    agentArchivedFiles: Array<{ agent: KnownAgentId; archiveName: string }>;
+  } {
     return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit);
   }
 

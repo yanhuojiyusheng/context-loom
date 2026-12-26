@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isKnownAgentId, type KnownAgentId } from './agent-registry.ts';
+import type { ArchivedLocalMeta } from './agent-trash.ts';
 import { effectiveCostCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
 import type { ArchivedDshDirMeta } from './dsh-trash.ts';
@@ -19,7 +21,7 @@ import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
-export type HomeSessionAgentFilter = '' | 'pi' | 'dsh' | 'proxy';
+export type HomeSessionAgentFilter = '' | KnownAgentId | 'proxy';
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'
@@ -37,18 +39,26 @@ export type HomeSessionDeleteFilter =
   | 'stale_30d'
   | 'stale_90d';
 export function isHomeSessionAgentFilter(value: unknown): value is HomeSessionAgentFilter {
-  return value === '' || value === 'pi' || value === 'dsh' || value === 'proxy';
+  return value === '' || value === 'proxy' || isKnownAgentId(value);
 }
 export function homeRowAgent(
   row: Pick<
     HomeSessionRow,
-    'client' | 'source' | 'sourceId' | 'piCapture' | 'trashKind' | 'dshSource' | 'dshFileArchived'
+    | 'client'
+    | 'source'
+    | 'sourceId'
+    | 'piCapture'
+    | 'trashKind'
+    | 'dshSource'
+    | 'dshFileArchived'
+    | 'agentSource'
+    | 'localFileArchived'
   >,
-): 'pi' | 'dsh' | 'proxy' {
-  if (row.client === 'dsh' || row.dshSource || row.dshFileArchived || row.trashKind === 'dsh')
-    return 'dsh';
-  if (row.client === 'pi' || row.source || row.sourceId || row.piCapture || row.trashKind === 'pi')
-    return 'pi';
+): KnownAgentId | 'proxy' {
+  if (row.agentSource?.agent && isKnownAgentId(row.agentSource.agent)) return row.agentSource.agent;
+  if (row.client && isKnownAgentId(row.client)) return row.client;
+  if (row.dshSource || row.dshFileArchived || row.trashKind === 'dsh') return 'dsh';
+  if (row.source || row.sourceId || row.piCapture || row.trashKind === 'pi') return 'pi';
   return 'proxy';
 }
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
@@ -126,6 +136,18 @@ export interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
+  agentSource?: {
+    agent: KnownAgentId;
+    id: string;
+    path: string;
+    dir: string;
+    root: string;
+    backend: string;
+    artifactKind: 'file' | 'dir';
+    status: string;
+    replies: number;
+    truncated?: boolean;
+  };
   dshSource?: {
     id: string;
     path: string;
@@ -137,16 +159,17 @@ export interface HomeSessionRow {
     truncated?: boolean;
   };
   loomDeleted?: boolean;
-  trashKind?: 'loom' | 'pi' | 'dsh';
+  trashKind?: 'loom' | 'pi' | 'dsh' | 'agent';
   deletedAt?: string;
   expiresAt?: string;
   piFileArchived?: ArchivedPiFileMeta;
   dshFileArchived?: ArchivedDshDirMeta;
+  localFileArchived?: ArchivedLocalMeta;
   workspaceStatus?: 'missing' | 'temporary';
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
-  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2:client-v1:dsh-sync-v1`;
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2:client-v1:dsh-sync-v1:multi-agent-v1`;
 }
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;
@@ -196,7 +219,9 @@ function createRowQuickFilterMatcher(
       return { matched: false };
     }
     if (filter === 'empty_failed') {
-      const replies = Number(row.source?.replies ?? row.dshSource?.replies ?? 0);
+      const replies = Number(
+        row.source?.replies ?? row.agentSource?.replies ?? row.dshSource?.replies ?? 0,
+      );
       const isEmpty = row.requests === 0 && replies === 0;
       const hasInterrupted = row.interrupted > 0;
       return { matched: isEmpty || hasInterrupted };

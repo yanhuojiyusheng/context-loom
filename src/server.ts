@@ -10,7 +10,6 @@ import { AsyncStorage } from './async-storage.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
-import type { DshSync } from './dsh-sync.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { piContextRequest } from './pi-current-context.ts';
@@ -155,15 +154,6 @@ export function createLoomServer({
     onWarning: (message) => warn(message),
     onSynced: () => onAgentSynced?.(),
   });
-  const dshSyncCompat = {
-    status: () => agentSync.statusFor('dsh'),
-    start: () => agentSync.start(),
-    stop: () => agentSync.stop(),
-    pause: () => agentSync.pause('dsh'),
-    resume: () => agentSync.resume('dsh'),
-    scan: (options?: { sessionId?: string; force?: boolean }) =>
-      agentSync.scanAgent('dsh', options),
-  } as unknown as DshSync;
   let piMutation = false;
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
@@ -330,7 +320,7 @@ export function createLoomServer({
   const homeRoutes = createHomeRoutes({
     storage,
     sync,
-    dshSync: dshSyncCompat,
+    agentSync,
     dataDir,
     roots,
     dshRoots: resolvedDshRoots,
@@ -343,6 +333,7 @@ export function createLoomServer({
     isPiSessionActive: (sessionId) =>
       sessionRequests.has(sessionId) || piRoutes.hasLivePiClient(sessionId),
     isDshSessionActive: (sessionId) => sessionRequests.has(sessionId),
+    isAgentSessionActive: (sessionId) => sessionRequests.has(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {
@@ -358,6 +349,7 @@ export function createLoomServer({
     dataDir,
     roots,
     dshRoots: resolvedDshRoots,
+    agentRoots: agentSync.rootsByAgent(),
     readRequestBody,
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,

@@ -167,6 +167,11 @@ port.on(
             ...(args as Parameters<Storage['resolveHomeDeletePiSources']>),
           );
           break;
+        case 'resolveHomeDeleteAgentSources':
+          result = storage.resolveHomeDeleteAgentSources(
+            ...(args as Parameters<Storage['resolveHomeDeleteAgentSources']>),
+          );
+          break;
         case 'resolveHomeDeleteDshSources':
           result = storage.resolveHomeDeleteDshSources(
             ...(args as Parameters<Storage['resolveHomeDeleteDshSources']>),

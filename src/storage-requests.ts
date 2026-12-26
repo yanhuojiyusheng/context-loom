@@ -953,10 +953,10 @@ export function dshTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): stri
       ? db
           .prepare(
             `SELECT record_ids FROM session_trash
-              WHERE kind='dsh' AND session_id IN (SELECT value FROM json_each(?))`,
+              WHERE kind IN ('dsh', 'agent') AND session_id IN (SELECT value FROM json_each(?))`,
           )
           .all(JSON.stringify(sessionIds))
-      : db.prepare("SELECT record_ids FROM session_trash WHERE kind='dsh'").all()
+      : db.prepare("SELECT record_ids FROM session_trash WHERE kind IN ('dsh', 'agent')").all()
   ) as Array<{ record_ids?: unknown }>;
   const hidden: string[] = [];
   for (const row of rows) {
