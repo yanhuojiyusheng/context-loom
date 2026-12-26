@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <title>Pi</title>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="14" fill="#111827" stroke="#475569" stroke-width="2"/>
+  <g transform="translate(14 14) scale(1.5)">
+    <path fill="#F8FAFC" d="M0 0v24h6v-6h6v-6H6V6h6v6h6V0Zm18 12v12h6V12Z"/>
+  </g>
+</svg>

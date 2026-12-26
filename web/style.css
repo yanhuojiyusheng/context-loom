@@ -4471,6 +4471,26 @@ p.request-metadata {
   font-weight: 650;
   color: var(--ink);
 }
+.agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.agent-icon.is-pi {
+  background: #111827;
+  border-color: #475569;
+  color: #f8fafc;
+}
+.agent-icon svg {
+  display: block;
+}
 .agent-item-actions {
   display: flex;
   align-items: center;
