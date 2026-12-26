@@ -2746,3 +2746,85 @@ test('captured purge blocked by active Pi sources reports the active-session hin
     assert.match(body.error, /active in a running Pi process/);
   });
 });
+
+test('homeSessionPage works on read-only workers with uncached costs and pre-migration schemas', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-home-ro-page-'));
+  const dbPath = join(dir, 'loom.sqlite');
+  try {
+    // 1. Fresh DB before HomeIndex schema (no session_trash / deleted_session_costs)
+    const initial = new AsyncStorage(dbPath);
+    try {
+      await add(initial, 'fresh-session', 0);
+      const page = await initial.homeSessionPage(0, 20);
+      assert.equal(page.total, 1);
+      assert.equal(page.rows[0]?.sessionId, 'fresh-session');
+    } finally {
+      await initial.close();
+    }
+
+    // 2. Loom trash row whose session has an uncached request cost must not write on a read-only worker
+    const writable = new AsyncStorage(dbPath);
+    try {
+      const id = randomUUID();
+      await writable.create({
+        id,
+        sessionId: 'trashed-uncached',
+        createdAt: '2026-11-14T00:00:01Z',
+        request: { messages: [{ role: 'user', content: 'cost check' }] },
+        summary: { firstUser: 'Cost Check', model: 'gpt-4o' },
+      });
+      await writable.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: {
+          model: 'gpt-4o',
+          messages: [{ role: 'assistant', content: 'ok' }],
+          usage: { prompt_tokens: 100, completion_tokens: 50 },
+        },
+        summary: {
+          firstUser: 'Cost Check',
+          model: 'gpt-4o',
+          responseModel: 'gpt-4o',
+          usage: { prompt_tokens: 100, completion_tokens: 50 },
+        },
+      });
+      await writable.deleteHomeSessions([
+        { sessionId: 'trashed-uncached', key: 'session:trashed-uncached' },
+      ]);
+      // Drop cached cost and remove coverage column to simulate an unmigrated DB
+      const raw = new DatabaseSync(dbPath);
+      try {
+        raw.exec('DELETE FROM request_costs');
+        raw.exec('DELETE FROM request_cost_unavailable');
+        raw.exec(`
+          CREATE TABLE deleted_session_costs_legacy (
+            key TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            source_id TEXT,
+            summary TEXT NOT NULL,
+            deleted_at TEXT NOT NULL
+          );
+          INSERT INTO deleted_session_costs_legacy (key, session_id, source_id, summary, deleted_at)
+            SELECT key, session_id, source_id, summary, deleted_at FROM deleted_session_costs;
+          DROP TABLE deleted_session_costs;
+          ALTER TABLE deleted_session_costs_legacy RENAME TO deleted_session_costs;
+        `);
+      } finally {
+        raw.close();
+      }
+      const page = await writable.homeSessionPage(0, 20);
+      assert.equal(
+        page.rows.some((row) => row.sessionId === 'trashed-uncached'),
+        false,
+      );
+      assert.equal(
+        page.rows.some((row) => row.sessionId === 'fresh-session'),
+        true,
+      );
+    } finally {
+      await writable.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

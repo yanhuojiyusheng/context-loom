@@ -53,6 +53,47 @@ import {
   type SessionCostTotal,
 } from './storage-types.ts';
 
+function hasTable(db: DatabaseSync, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  if (!hasTable(db, table)) return false;
+  return db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .some((row) => row.name === column);
+}
+
+type PreloadedArchivedHomeState = {
+  hasDeletedSessionCosts: boolean;
+  hasCoverage: boolean;
+  archivedHistory: ArchivedHistoryCoverage;
+  archivedSourceIds: Set<string>;
+};
+
+function loadArchivedHomeState(db: DatabaseSync): PreloadedArchivedHomeState {
+  const hasDeletedSessionCosts = hasTable(db, 'deleted_session_costs');
+  const hasCoverage = hasDeletedSessionCosts && hasColumn(db, 'deleted_session_costs', 'coverage');
+  const archivedHistory: ArchivedHistoryCoverage = new Map();
+  const archivedSourceIds = new Set<string>();
+  if (!hasDeletedSessionCosts) {
+    return { hasDeletedSessionCosts, hasCoverage, archivedHistory, archivedSourceIds };
+  }
+  for (const row of db
+    .prepare(
+      `SELECT source_id${hasCoverage ? ', coverage' : ', NULL AS coverage'} FROM deleted_session_costs`,
+    )
+    .all() as Array<{ source_id?: unknown; coverage?: unknown }>) {
+    mergeArchivedHistoryCoverage(archivedHistory, coverageMapForRow(row));
+    if (row.source_id !== null && row.source_id !== undefined) {
+      archivedSourceIds.add(String(row.source_id));
+    }
+  }
+  for (const sourceId of archivedHistory.keys()) archivedSourceIds.add(sourceId);
+  return { hasDeletedSessionCosts, hasCoverage, archivedHistory, archivedSourceIds };
+}
+
 function otherArchivedCoverage(
   ctx: StorageHomeContext,
   excludeKey: string,
@@ -2454,77 +2495,73 @@ export function buildHomeRows(
   session: string,
   resolveTitle: boolean,
   includeTrashRecords = false,
+  preloadedArchived?: PreloadedArchivedHomeState,
 ): HomeSessionRow[] {
   const compute = (): HomeSessionRow[] => {
-    // On the auxiliary connection, read costs for the index and let the overview persist them.
-    const records = ctx.list([session], !ctx.homeWorker);
+    // On read-only or auxiliary connections, avoid persisting cost rows while building home rows.
+    const records = ctx.list([session], !ctx.deferCostWrites);
     const ids = ctx.db
       .prepare("SELECT id FROM pi_sources WHERE session_id=? AND status<>'cleaned'")
       .all(session)
       .map((row) => String(row.id));
     const sources = ids.length ? ctx.listPiSources(ids) : [];
-    const archivedHistory: ArchivedHistoryCoverage = new Map();
+    const archivedState = preloadedArchived ?? loadArchivedHomeState(ctx.db);
+    const { archivedHistory, archivedSourceIds } = archivedState;
     const archivedCosts = new Map<
       string,
       { summary: SessionCostTotal; sourceId: string | null; historyOnly: boolean }
     >();
-    for (const row of ctx.db
-      .prepare('SELECT source_id, coverage FROM deleted_session_costs')
-      .all() as Array<{ source_id?: unknown; coverage?: unknown }>) {
-      mergeArchivedHistoryCoverage(archivedHistory, coverageMapForRow(row));
-    }
-    for (const row of ctx.db
-      .prepare(
-        'SELECT key, source_id, coverage, summary FROM deleted_session_costs WHERE session_id=?',
-      )
-      .all(session) as Array<{
-      key?: unknown;
-      source_id?: unknown;
-      coverage?: unknown;
-      summary?: unknown;
-    }>) {
-      if (!row.summary) continue;
-      try {
-        const sourceId =
-          row.source_id === null || row.source_id === undefined ? null : String(row.source_id);
-        const summary = JSON.parse(String(row.summary)) as SessionCostTotal;
-        const sourceCoverage = sourceId ? coverageMapForRow(row).get(sourceId) : undefined;
-        const historyOnly =
-          sourceCoverage instanceof Set &&
-          sourceCoverage.size > 0 &&
-          Number(summary.count ?? 0) === sourceCoverage.size &&
-          Number(summary.covered ?? 0) <= sourceCoverage.size;
-        archivedCosts.set(String(row.key), { summary, sourceId, historyOnly });
-      } catch {
-        // Ignore malformed archived summaries; the overview query handles them separately.
+    if (archivedState.hasDeletedSessionCosts) {
+      for (const row of ctx.db
+        .prepare(
+          `SELECT key, source_id${archivedState.hasCoverage ? ', coverage' : ', NULL AS coverage'}, summary FROM deleted_session_costs WHERE session_id=?`,
+        )
+        .all(session) as Array<{
+        key?: unknown;
+        source_id?: unknown;
+        coverage?: unknown;
+        summary?: unknown;
+      }>) {
+        if (!row.summary) continue;
+        try {
+          const sourceId =
+            row.source_id === null || row.source_id === undefined ? null : String(row.source_id);
+          const summary = JSON.parse(String(row.summary)) as SessionCostTotal;
+          const sourceCoverage = sourceId ? coverageMapForRow(row).get(sourceId) : undefined;
+          const historyOnly =
+            sourceCoverage instanceof Set &&
+            sourceCoverage.size > 0 &&
+            Number(summary.count ?? 0) === sourceCoverage.size &&
+            Number(summary.covered ?? 0) <= sourceCoverage.size;
+          archivedCosts.set(String(row.key), { summary, sourceId, historyOnly });
+        } catch {
+          // Ignore malformed archived summaries; the overview query handles them separately.
+        }
       }
     }
-    const archivedSourceIds = new Set(archivedHistory.keys());
-    for (const row of ctx.db
-      .prepare('SELECT DISTINCT source_id FROM deleted_session_costs WHERE source_id IS NOT NULL')
-      .all())
-      archivedSourceIds.add(String(row.source_id));
-    const previousTitles = ctx.db
-      .prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?')
-      .all(session);
-    const deletedRows = ctx.db
-      .prepare(
-        'SELECT key,kind,source_id,summary,deleted_at,expires_at FROM session_trash WHERE session_id=?',
-      )
-      .all(session)
-      .map((row) => ({
-        key: String(row.key),
-        kind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
-        sourceId:
-          row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
-        row: {
-          ...(JSON.parse(String(row.summary)) as HomeSessionRow),
-          loomDeleted: true,
-          trashKind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
-          deletedAt: String(row.deleted_at),
-          expiresAt: String(row.expires_at),
-        },
-      }));
+    const previousTitles = hasTable(ctx.db, 'home_session_rows')
+      ? ctx.db.prepare('SELECT key,summary FROM home_session_rows WHERE session_id=?').all(session)
+      : [];
+    const deletedRows = hasTable(ctx.db, 'session_trash')
+      ? ctx.db
+          .prepare(
+            'SELECT key,kind,source_id,summary,deleted_at,expires_at FROM session_trash WHERE session_id=?',
+          )
+          .all(session)
+          .map((row) => ({
+            key: String(row.key),
+            kind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
+            sourceId:
+              row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
+            row: {
+              ...(JSON.parse(String(row.summary)) as HomeSessionRow),
+              loomDeleted: true,
+              trashKind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
+              deletedAt: String(row.deleted_at),
+              expiresAt: String(row.expires_at),
+            },
+          }))
+      : [];
     if (
       sources.length === 1 &&
       ctx.db.prepare('SELECT 1 FROM pi_hidden WHERE session_id=?').get(session)
@@ -2889,12 +2926,24 @@ export function homeSessionPage(
       : '';
   const hiddenTrashIds = JSON.stringify(trashOwnedRecordIds(ctx.db));
   const suppressedSessions: string[] = [];
-  for (const row of ctx.db
-    .prepare("SELECT DISTINCT session_id FROM session_trash WHERE kind='loom'")
-    .all() as Array<{ session_id?: unknown }>) {
-    const sessionId = String(row.session_id);
-    const rows = buildHomeRows(ctx, sessionId, false);
-    if (rows.length && rows.every((item) => item.loomDeleted)) suppressedSessions.push(sessionId);
+  if (hasTable(ctx.db, 'session_trash')) {
+    const loomTrashSessions = ctx.db
+      .prepare("SELECT DISTINCT session_id FROM session_trash WHERE kind='loom'")
+      .all() as Array<{ session_id?: unknown }>;
+    if (loomTrashSessions.length > 0) {
+      const preloadedArchived = loadArchivedHomeState(ctx.db);
+      const hasVisibleRecord = ctx.db.prepare(
+        `SELECT 1 FROM records WHERE session_id=? AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
+      );
+      for (const row of loomTrashSessions) {
+        const sessionId = String(row.session_id);
+        const hiddenForSession = JSON.stringify(loomTrashRecordIds(ctx.db, [sessionId]));
+        if (hasVisibleRecord.get(sessionId, hiddenForSession)) continue;
+        const rows = buildHomeRows(ctx, sessionId, false, false, preloadedArchived);
+        if (rows.length && rows.every((item) => item.loomDeleted))
+          suppressedSessions.push(sessionId);
+      }
+    }
   }
   const suppressedIds = JSON.stringify(suppressedSessions);
   const cte = `WITH hidden_records AS (
