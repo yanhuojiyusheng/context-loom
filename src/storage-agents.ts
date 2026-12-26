@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AgentArtifactKind, CanonicalTurn } from './agent-history.ts';
 import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
 import { snapshotCapturedReply } from './cost.ts';
-import { samePiRecordedReply } from './pi-reconstructed.ts';
+import type { CostRecord } from './cost-summary.ts';
+import { samePiRecordedReply, sameRecordedReplyMessages } from './pi-reconstructed.ts';
 import { projectRecordResponse } from './storage-codec.ts';
 import { releaseRecordBodies, type StorageRequestContext } from './storage-requests.ts';
 import { completePiReplySql, object, type RecordBodies } from './storage-types.ts';
@@ -399,6 +400,56 @@ function usageSignature(usageValue: unknown): string | null {
   return `${prompt}:${output}:${cached}`;
 }
 
+/**
+ * Build a session-level fallback `CostRecord` from an `agent_sources` row when a synced session
+ * has session-level token totals (e.g., Hermes `state.db`) but no per-turn usage on its records.
+ */
+export function agentSourceCostRecord(source: AgentSourceRow): CostRecord | null {
+  if (source.status === 'cleaned') return null;
+  const hasInput = source.inputTokens !== null;
+  const hasOutput = source.outputTokens !== null;
+  const hasCacheRead = source.cacheReadTokens !== null;
+  const hasCacheWrite = source.cacheWriteTokens !== null;
+  const input = source.inputTokens ?? 0;
+  const output = source.outputTokens ?? 0;
+  const cacheRead = source.cacheReadTokens ?? 0;
+  const cacheWrite = source.cacheWriteTokens ?? 0;
+  const promptTokens =
+    hasInput || hasCacheRead || hasCacheWrite ? input + cacheRead + cacheWrite : null;
+  if (promptTokens === null && !hasOutput) return null;
+  if ((promptTokens ?? 0) === 0 && output === 0 && (source.totalTokens ?? 0) === 0) return null;
+  const usage: Record<string, unknown> = {
+    ...(promptTokens !== null ? { prompt_tokens: promptTokens } : {}),
+    ...(hasOutput ? { completion_tokens: output } : {}),
+    ...(promptTokens !== null && hasOutput
+      ? { total_tokens: promptTokens + output }
+      : source.totalTokens !== null
+        ? { total_tokens: source.totalTokens }
+        : {}),
+    ...(hasCacheRead || hasCacheWrite
+      ? {
+          prompt_tokens_details: {
+            ...(hasCacheRead ? { cached_tokens: cacheRead } : {}),
+            ...(hasCacheWrite ? { cache_write_tokens: cacheWrite } : {}),
+          },
+        }
+      : {}),
+    ...(hasCacheRead ? { cached_tokens: cacheRead } : {}),
+    ...(hasCacheWrite ? { cache_write_tokens: cacheWrite } : {}),
+  };
+  const timestamp = source.updatedAt ?? new Date(0).toISOString();
+  const cost = snapshotCapturedReply(source.lastModel, usage, timestamp, source.lastProvider);
+  return {
+    model: source.lastModel,
+    responseModel: source.lastModel,
+    provider: source.lastProvider,
+    createdAt: timestamp,
+    complete: true,
+    usage,
+    cost,
+  };
+}
+
 function matchesCapturedAgentTurn(
   ctx: StorageRequestContext,
   row: Record<string, unknown>,
@@ -408,6 +459,17 @@ function matchesCapturedAgentTurn(
   try {
     const parsed = JSON.parse(ctx.content.read(Number(row.response)));
     if (samePiRecordedReply(parsed, turn.response)) return true;
+    // Local SQLite stores like Hermes `state.db` lack per-message `response_model` and
+    // `responseId`, so live captures often store a dated snapshot model while history falls back
+    // to `sessions.model`. Match normalized assistant messages (including canonicalized tool args)
+    // when neither responseId nor per-turn usage is available.
+    if (
+      turn.response.responseId === null &&
+      turn.summary.usage === null &&
+      sameRecordedReplyMessages(parsed, turn.response)
+    ) {
+      return true;
+    }
   } catch {
     // Fall through to usage signature comparison.
   }
@@ -468,6 +530,9 @@ function findMatchingUnassignedCapture(
 
   const createdMs = Date.parse(input.createdAt);
   if (Number.isFinite(createdMs)) {
+    const lookbackMs =
+      input.response.responseId === null && input.summary.usage === null ? 600_000 : 31_000;
+    const lookbackSec = lookbackMs === 600_000 ? 600.0 : 30.0;
     const candidates = ctx.db
       .prepare(
         `SELECT id, session_id, response, response_usage, summary FROM records
@@ -476,13 +541,14 @@ function findMatchingUnassignedCapture(
             AND json_extract(summary, '$.client') = ?
             AND ${completePiReplySql}
             AND created_at BETWEEN ? AND ?
-            AND abs(julianday(created_at) - julianday(?)) <= 30.0 / 86400`,
+            AND (julianday(?) - julianday(created_at)) BETWEEN -30.0 / 86400 AND ? / 86400`,
       )
       .all(
         input.agent,
-        new Date(createdMs - 31_000).toISOString(),
+        new Date(createdMs - lookbackMs).toISOString(),
         new Date(createdMs + 31_000).toISOString(),
         input.createdAt,
+        lookbackSec,
       ) as Array<Record<string, unknown>>;
     const matched = candidates.find((row) => matchesCapturedAgentTurn(ctx, row, input));
     if (matched?.id && matched.session_id) {
@@ -521,9 +587,15 @@ function importAgentRequestRow(
     return 'captured';
   }
 
-  // 2. Time-window + reply/usage match against complete real-time proxy captures of this session.
+  // 2. Time-window + reply/usage match against complete real-time proxy/SDK captures of this session.
+  // Live captures timestamp request start (`started_at`), whereas disk history (e.g. Hermes SQLite)
+  // writes assistant messages on completion — allow up to 10 minutes for slow reasoning/streaming
+  // turns before the history timestamp, and 30 seconds after for clock/rounding jitter.
   const createdMs = Date.parse(input.createdAt);
   if (Number.isFinite(createdMs)) {
+    const lookbackMs =
+      input.response.responseId === null && input.summary.usage === null ? 600_000 : 31_000;
+    const lookbackSec = lookbackMs === 600_000 ? 600.0 : 30.0;
     const candidates = ctx.db
       .prepare(
         `SELECT response, response_usage, summary FROM records
@@ -531,13 +603,14 @@ function importAgentRequestRow(
             AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
             AND ${completePiReplySql}
             AND created_at BETWEEN ? AND ?
-            AND abs(julianday(created_at) - julianday(?)) <= 30.0 / 86400`,
+            AND (julianday(?) - julianday(created_at)) BETWEEN -30.0 / 86400 AND ? / 86400`,
       )
       .all(
         input.sessionId,
-        new Date(createdMs - 31_000).toISOString(),
+        new Date(createdMs - lookbackMs).toISOString(),
         new Date(createdMs + 31_000).toISOString(),
         input.createdAt,
+        lookbackSec,
       ) as Array<Record<string, unknown>>;
     if (candidates.some((row) => matchesCapturedAgentTurn(ctx, row, input))) {
       return 'captured';

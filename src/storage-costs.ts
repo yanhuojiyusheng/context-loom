@@ -11,6 +11,7 @@ import {
 } from './cost-summary.ts';
 import type { HomeIndex } from './home-index.ts';
 import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
+import { agentSourceCostRecord, listAgentSources } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
 import { capturedTrashRecordIds } from './storage-requests.ts';
 import {
@@ -992,6 +993,19 @@ export function summarizeCostRecords(records: readonly CostRecord[]): SessionCos
   };
 }
 
+function agentFallbackCostTotal(
+  ctx: StorageCostContext,
+  sessionId: string,
+  base: SessionCostTotal,
+): SessionCostTotal {
+  if (base.totalCount > 0) return base;
+  const agentSources = listAgentSources(ctx.db, { sessionIds: [sessionId] });
+  const primary = agentSources.find((item) => item.status === 'available') ?? agentSources[0];
+  if (!primary) return base;
+  const fallback = agentSourceCostRecord(primary);
+  return fallback ? summarizeCostRecords([fallback]) : base;
+}
+
 export function snapshotSessionCostTotal(
   ctx: StorageCostContext,
   key: string,
@@ -1076,7 +1090,10 @@ export function snapshotSessionCostTotal(
       }
     }
   }
-  return summarizeCostRecords(reconcileSessionRecords(history, actual));
+  const baseTotal = summarizeCostRecords(reconcileSessionRecords(history, actual));
+  return !sourceId && !isConflictRow
+    ? agentFallbackCostTotal(ctx, sessionId, baseTotal)
+    : baseTotal;
 }
 
 export function mergeSessionCostTotals(
@@ -1465,7 +1482,11 @@ function* sessionCostTotalsSteps(
       source ? filterArchivedHistory(String(source.id), history) : history,
       actual,
     );
-    const total = summarizeCostRecords(matched);
+    const baseTotal = summarizeCostRecords(matched);
+    const total =
+      !source && item.session !== null
+        ? agentFallbackCostTotal(ctx, item.session, baseTotal)
+        : baseTotal;
     // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
     // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
     const requests = records.length;

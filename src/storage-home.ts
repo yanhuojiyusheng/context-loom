@@ -35,7 +35,7 @@ import {
   readSourceTitle,
   titlePreview,
 } from './session-title.ts';
-import { type AgentSourceRow, listAgentSources } from './storage-agents.ts';
+import { type AgentSourceRow, agentSourceCostRecord, listAgentSources } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
 import {
   type ArchivedHistoryCoverage,
@@ -3301,7 +3301,14 @@ export function buildHomeRows(
           .at(-1) ?? null;
       const key = conflict ? `source:${String(source?.id)}` : `session:${session}`;
       const liveCosts = (() => {
-        if (!source) return sumSessionCosts([], actual);
+        if (!source) {
+          const recordCosts = sumSessionCosts([], actual);
+          if (usage.totalCount === 0 && agentSource) {
+            const fallback = agentSourceCostRecord(agentSource);
+            if (fallback) return sumSessionCosts([], [fallback]);
+          }
+          return recordCosts;
+        }
         const sourceId = String(source.id);
         if (!archivedSourceIds.has(sourceId)) return object(source.sessionCosts);
         const coverage = archivedHistory.get(sourceId);
@@ -3687,10 +3694,14 @@ export function homeSessionPage(
       ORDER BY e.offset DESC LIMIT 1)`;
   const costRevisionExpr = `rows.generation || ':' || rows.offset || ':' || rows.requests || ':' ||
           CASE WHEN rows.conflict = 1 OR rows.requests = 0 THEN '' ELSE rows.updated END`;
+  const hasAgentSources = hasTable(ctx.db, 'agent_sources');
+  const agentTokensExpr = hasAgentSources
+    ? `(SELECT a.total_tokens FROM agent_sources a WHERE a.session_id = rows.sessionId AND a.status <> 'cleaned' AND a.total_tokens > 0 ORDER BY (a.status = 'available') DESC, COALESCE(a.updated_at, '') DESC LIMIT 1)`
+    : 'NULL';
   const sortKeys: Record<HomeSessionSort, string> = {
     updated: `NULLIF(MAX(COALESCE(c.updated, ''), COALESCE(${sourceUpdated}, '')), '')`,
     requests: `MAX(COALESCE(c.requests, 0), COALESCE(${sourceReplies}, 0))`,
-    tokens: `CASE WHEN COALESCE(c.tokenCount, 0) > 0 THEN c.tokens ELSE NULLIF(${sourceTokens}, 0) END`,
+    tokens: `CASE WHEN COALESCE(c.tokenCount, 0) > 0 THEN c.tokens ELSE COALESCE(NULLIF(${sourceTokens}, 0), ${agentTokensExpr}) END`,
     // 缓存总额只在算它的输入没变时可信：source 看 generation/offset，session 再看条数与最后时间。
     cost: `CASE WHEN t.revision = ${costRevisionExpr}
         AND COALESCE(json_extract(t.summary, '$.covered'), 0) > 0

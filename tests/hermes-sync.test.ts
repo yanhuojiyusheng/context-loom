@@ -680,3 +680,189 @@ test('Hermes sync, Trash restore, and deferred CLI purge enforce unified delete 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Hermes live SDK capture deduplicates against slow SQLite history turns and pure history populates selectable totals & overview', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-hermes-dedupe-'));
+  const hermesHome = join(dir, 'hermes-home');
+  await mkdir(hermesHome, { recursive: true });
+  const dbPath = join(hermesHome, HERMES_STATE_DB_FILENAME);
+
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const loom = createLoomServer({
+    storage,
+    dataDir: dir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [hermesHome],
+  });
+
+  try {
+    const loomBase = await listen(loom);
+
+    // 1. Live SDK capture arrives at t=1770010000 with dated responseModel + spaced JSON tool args.
+    const startedSec = 1770010000;
+    const finishedSec = startedSec + 95; // > 30s reasoning/streaming duration
+    const ingestRes = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'hermes-dedupe-1',
+        apiRequestId: 'live-req-1',
+        createdAt: new Date(startedSec * 1000).toISOString(),
+        provider: 'openai',
+        apiMode: 'chat_completions',
+        model: 'gpt-4o',
+        responseModel: 'gpt-4o-2024-08-06',
+        request: {
+          model: 'gpt-4o',
+          messages: [{ role: 'user', content: 'Check workspace status' }],
+        },
+        response: {
+          model: 'gpt-4o-2024-08-06',
+          messages: [
+            {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'call_status_1',
+                  type: 'function',
+                  function: {
+                    name: 'terminal',
+                    arguments: '{"cmd": "git status", "cwd": "/repo"}',
+                  },
+                },
+              ],
+            },
+          ],
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 150,
+            cache_read_tokens: 500,
+            cache_write_tokens: 0,
+          },
+          complete: true,
+        },
+      }),
+    });
+    assert.equal(ingestRes.status, 202);
+    const ingestBody = (await ingestRes.json()) as { id: string };
+    await waitFor(async () => {
+      const res = await fetch(`${loomBase}/api/requests/${ingestBody.id}`);
+      if (!res.ok) return undefined;
+      const body = (await res.json()) as { state?: string };
+      return body.state === 'complete' ? body : undefined;
+    }, 'live Hermes capture persisted');
+
+    // 2. Write matching turn into Hermes state.db with session-level model ('gpt-4o'),
+    //    completion timestamp (+95s), and compact JSON tool args, plus two pure-history sessions
+    //    sharing the same title to test selectableHermesTotal & olderDuplicateHermesTotal & overview.
+    const db = createHermesStateDb(dbPath);
+    try {
+      db.prepare(
+        `INSERT INTO sessions(
+          id, source, model, started_at, last_activity_at, message_count, api_call_count,
+          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cwd, billing_provider, title
+        ) VALUES (?, 'cli', 'gpt-4o', ?, ?, 2, 1, 1000, 150, 500, 0, '/repo', 'openai', 'Live Dedupe Session')`,
+      ).run('hermes-dedupe-1', startedSec, finishedSec);
+      db.prepare(
+        `INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+         VALUES ('hermes-dedupe-1', 'user', 'Check workspace status', ?, 1, 0)`,
+      ).run(startedSec);
+      db.prepare(
+        `INSERT INTO messages(session_id, role, content, tool_calls, timestamp, finish_reason, active, compacted)
+         VALUES ('hermes-dedupe-1', 'assistant', '', ?, ?, 'tool_calls', 1, 0)`,
+      ).run(
+        JSON.stringify([
+          {
+            id: 'call_status_1',
+            type: 'function',
+            function: { name: 'terminal', arguments: '{"cwd":"/repo","cmd":"git status"}' },
+          },
+        ]),
+        finishedSec,
+      );
+
+      for (const [id, ts] of [
+        ['hermes-hist-dup-old', 1770020000],
+        ['hermes-hist-dup-new', 1770021000],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO sessions(
+            id, source, model, started_at, last_activity_at, message_count, api_call_count,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cwd, billing_provider, title
+          ) VALUES (?, 'cli', 'gpt-4o', ?, ?, 2, 1, 2000, 400, 1000, 0, '/repo', 'openai', 'Duplicate Hermes Title')`,
+        ).run(id, ts, ts + 5);
+        db.prepare(
+          `INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES (?, 'user', 'Run check', ?, 1, 0)`,
+        ).run(id, ts + 1);
+        db.prepare(
+          `INSERT INTO messages(session_id, role, content, timestamp, finish_reason, active, compacted) VALUES (?, 'assistant', 'Done.', ?, 'stop', 1, 0)`,
+        ).run(id, ts + 5);
+      }
+    } finally {
+      db.close();
+    }
+
+    const syncRes = await fetch(`${loomBase}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes' }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    // 3. hermes-dedupe-1 must still have exactly 1 record (no duplicate hermes-history turn).
+    const dedupeReqsRes = await fetch(`${loomBase}/api/requests?session=hermes-dedupe-1`);
+    assert.equal(dedupeReqsRes.status, 200);
+    const dedupeReqs = (await dedupeReqsRes.json()) as Array<{ source?: string }>;
+    assert.equal(dedupeReqs.length, 1);
+    assert.equal(dedupeReqs[0]?.source, 'hermes-sdk');
+
+    // 4. Home summary reports selectableHermesTotal (unfiltered, filtered, and duplicate mode)
+    //    and non-zero estimated cost on pure-history Hermes rows.
+    const unfiltered = await waitFor(async () => {
+      const res = await fetch(`${loomBase}/api/home/sessions?format=summary`);
+      const body = (await res.json()) as {
+        selectableHermesTotal?: number;
+        selectableDshTotal?: number;
+        rows: Array<{
+          sessionId: string;
+          tokens?: number | null;
+          cost?: { amount: number; covered: number };
+        }>;
+      };
+      return body.rows.length === 3 ? body : undefined;
+    }, 'all three Hermes sessions in unfiltered Home summary');
+    assert.equal(unfiltered.selectableHermesTotal, 3);
+    assert.equal(unfiltered.selectableDshTotal, 0);
+    const pureHistRow = unfiltered.rows.find((r) => r.sessionId === 'hermes-hist-dup-new');
+    assert(pureHistRow);
+    assert.equal(pureHistRow.tokens, 3400);
+    assert.ok((pureHistRow.cost?.covered ?? 0) > 0);
+    assert.ok((pureHistRow.cost?.amount ?? 0) > 0);
+
+    const filteredRes = await fetch(`${loomBase}/api/home/sessions?format=summary&agent=hermes`);
+    const filtered = (await filteredRes.json()) as { selectableHermesTotal?: number };
+    assert.equal(filtered.selectableHermesTotal, 3);
+
+    const dupRes = await fetch(`${loomBase}/api/home/sessions?format=summary&filter=duplicates`);
+    const dup = (await dupRes.json()) as {
+      selectableHermesTotal?: number;
+      olderDuplicateHermesTotal?: number;
+    };
+    assert.equal(dup.selectableHermesTotal, 2);
+    assert.equal(dup.olderDuplicateHermesTotal, 1);
+
+    // 5. Home overview totals include both live Hermes session (1650 tokens) and the two
+    //    pure-history Hermes sessions (3400 * 2 = 6800 tokens) = 8450 total tokens without double counting.
+    const totals = await storage.listSessionCostTotals();
+    const totalTokens = totals.reduce((sum, item) => sum + item.totalTokens, 0);
+    const totalAmount = totals.reduce((sum, item) => sum + item.amount, 0);
+    assert.equal(totalTokens, 1650 + 3400 * 2);
+    assert.ok(totalAmount > 0);
+  } finally {
+    await close(loom);
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

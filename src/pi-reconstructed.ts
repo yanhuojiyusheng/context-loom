@@ -201,11 +201,27 @@ export function recordedUsage(value: unknown): Record<string, unknown> | null {
   };
 }
 
-function recordedReplySignature(value: unknown): string | undefined {
-  const response = object(value);
+function canonicalJsonString(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return raw;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(parsed, (_key, item: unknown) =>
+      item !== null && typeof item === 'object' && !Array.isArray(item)
+        ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+        : item,
+    );
+  } catch {
+    return raw;
+  }
+}
+
+function normalizeReplyMessagesForSignature(
+  response: Record<string, unknown>,
+  normalizeToolArgs = false,
+): PiRecord[] | undefined {
   if (!Array.isArray(response.messages) || !response.messages.length) return undefined;
-  const model = response.model ?? object(response.messages[0]).model;
-  if (typeof model !== 'string' || !model) return undefined;
   const messages: PiRecord[] = [];
   for (const value of response.messages) {
     const message = object(value);
@@ -234,9 +250,54 @@ function recordedReplySignature(value: unknown): string | undefined {
       })
     )
       payload.content = content.map((part) => String(object(part).text)).join('');
+    if (normalizeToolArgs && Array.isArray(payload.tool_calls)) {
+      payload.tool_calls = payload.tool_calls.map((call) => {
+        const entry = object(call);
+        const fn = object(entry.function);
+        if (typeof fn.arguments === 'string') {
+          return {
+            ...entry,
+            function: { ...fn, arguments: canonicalJsonString(fn.arguments) },
+          };
+        }
+        return entry;
+      });
+    }
     messages.push(dedupeReasoningAliases(payload));
   }
+  return messages;
+}
+
+function hasSubstantiveReplyMessage(messages: readonly PiRecord[]): boolean {
+  return messages.some((msg) => {
+    if (typeof msg.content === 'string' && msg.content.trim().length > 0) return true;
+    if (Array.isArray(msg.content) && msg.content.length > 0) return true;
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true;
+    return ['reasoning_content', 'reasoning', 'reasoning_text'].some(
+      (key) => typeof msg[key] === 'string' && msg[key].trim().length > 0,
+    );
+  });
+}
+
+function recordedReplySignature(value: unknown): string | undefined {
+  const response = object(value);
+  const messages = normalizeReplyMessagesForSignature(response, false);
+  if (!messages) return undefined;
+  const rawFirst = Array.isArray(response.messages) ? response.messages[0] : undefined;
+  const model = response.model ?? object(rawFirst).model;
+  if (typeof model !== 'string' || !model) return undefined;
   return JSON.stringify({ model, messages }, (_key, item: unknown) =>
+    item !== null && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+      : item,
+  );
+}
+
+function recordedReplyMessagesSignature(value: unknown): string | undefined {
+  const response = object(value);
+  const messages = normalizeReplyMessagesForSignature(response, true);
+  if (!messages || !hasSubstantiveReplyMessage(messages)) return undefined;
+  return JSON.stringify(messages, (_key, item: unknown) =>
     item !== null && typeof item === 'object' && !Array.isArray(item)
       ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
       : item,
@@ -247,6 +308,16 @@ function recordedReplySignature(value: unknown): string | undefined {
 export function samePiRecordedReply(left: unknown, right: unknown): boolean {
   const before = recordedReplySignature(left);
   return before !== undefined && before === recordedReplySignature(right);
+}
+
+/**
+ * Model-agnostic reply match for local history stores (such as Hermes `state.db`) that do not
+ * persist per-message `response_model` or `responseId`, comparing normalized assistant content,
+ * reasoning, and canonicalized `tool_calls`.
+ */
+export function sameRecordedReplyMessages(left: unknown, right: unknown): boolean {
+  const before = recordedReplyMessagesSignature(left);
+  return before !== undefined && before === recordedReplyMessagesSignature(right);
 }
 
 /** Reconstruct inputs at assistant-response boundaries; this is never a captured wire request. */
