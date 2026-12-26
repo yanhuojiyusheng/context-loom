@@ -91,7 +91,7 @@ test('findExecutableOnPath skips non-executable POSIX files and resolves Windows
       { PATH: `"${winDir}"`, PATHEXT: '.EXE;.CMD' },
       'win32',
     );
-    assert.equal(foundWin?.toLowerCase(), winCmd.toLowerCase());
+    assert.equal(foundWin, winCmd);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

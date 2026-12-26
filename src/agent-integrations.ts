@@ -124,14 +124,17 @@ export function findExecutableOnPath(
       : [''];
   for (const dir of dirs) {
     for (const ext of extensions) {
-      const candidate = join(dir, ext ? `${name}${ext}` : name);
-      if (isExecutableFile(candidate, platform)) return candidate;
       if (platform === 'win32' && ext) {
         const lowerCandidate = join(dir, `${name}${ext.toLowerCase()}`);
-        if (lowerCandidate !== candidate && isExecutableFile(lowerCandidate, platform)) {
-          return lowerCandidate;
+        if (isExecutableFile(lowerCandidate, platform)) return lowerCandidate;
+        const rawCandidate = join(dir, `${name}${ext}`);
+        if (rawCandidate !== lowerCandidate && isExecutableFile(rawCandidate, platform)) {
+          return rawCandidate;
         }
+        continue;
       }
+      const candidate = join(dir, ext ? `${name}${ext}` : name);
+      if (isExecutableFile(candidate, platform)) return candidate;
     }
   }
   return null;
