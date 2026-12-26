@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
+import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
 import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { parseAgentId } from './agent-registry.ts';
@@ -11,6 +12,7 @@ import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
+import { configuredHermesRoots } from './hermes-history.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { piContextRequest } from './pi-current-context.ts';
 import { configuredPiMaxFileBytes, piCurrentMaxBytes } from './pi-current-limits.ts';
@@ -76,6 +78,8 @@ export function createLoomServer({
   queueOptions,
   piRoots,
   dshRoots,
+  hermesRoots,
+  hermesCliRunner,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -92,7 +96,10 @@ export function createLoomServer({
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
   dshRoots?: string[];
-  /** Additional local history adapters registered alongside the built-in DSH adapter. */
+  hermesRoots?: string[];
+  /** Optional Hermes CLI runner override for deferred Trash purge (primarily for tests). */
+  hermesCliRunner?: HermesCliRunner;
+  /** Additional local history adapters registered alongside the built-in DSH/Hermes adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
@@ -119,6 +126,7 @@ export function createLoomServer({
       .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
   ];
   const resolvedDshRoots = dshRoots ?? configuredDshRoots();
+  const resolvedHermesRoots = hermesRoots ?? configuredHermesRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -148,6 +156,10 @@ export function createLoomServer({
   let onAgentSynced: (() => void) | undefined;
   const adapters: AgentHistoryAdapter[] = [
     createDshHistoryAdapter({ roots: resolvedDshRoots }),
+    createHermesHistoryAdapter({
+      roots: resolvedHermesRoots,
+      ...(hermesCliRunner ? { cliRunner: hermesCliRunner } : {}),
+    }),
     ...(agentAdapters ?? []),
   ];
   const agentSync = new AgentSyncManager(storage, {

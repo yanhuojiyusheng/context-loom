@@ -1258,7 +1258,8 @@ export function deleteHomeSessions(
             count: costSnapshot.count,
           };
         }
-        if (archivedLocalMeta) {
+        const removedLocalNow = Boolean(archivedLocalMeta && archivedLocalMeta.kind !== 'deferred');
+        if (removedLocalNow) {
           // Local session file/dir was archived and removed: delete records while keeping
           // reconstructed *-history IDs out of deleted_requests so restoring re-imports cleanly.
           const excluded = JSON.stringify([...otherOwned]);
@@ -1334,7 +1335,7 @@ export function deleteHomeSessions(
           JSON.stringify(homeSnapshot),
           deletedAt,
           expiresAt,
-          archivedLocalMeta ? null : JSON.stringify(ownedRecordIds),
+          removedLocalNow ? null : JSON.stringify(ownedRecordIds),
         );
         deleted.push(sessionId);
         touchedSessions.add(sessionId);
@@ -2927,10 +2928,31 @@ export function purgeTrashedSessions(
   return result;
 }
 
+export function listExpiredTrashedSessions(
+  ctx: StorageHomeContext,
+  nowIso = new Date().toISOString(),
+  limit = 50,
+): TrashedSessionRecord[] {
+  const table = ctx.db
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get();
+  if (!table) return [];
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+    throw new Error('Invalid trash list limit');
+  }
+  const rows = ctx.db
+    .prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
+    )
+    .all(nowIso, limit) as Array<Record<string, unknown>>;
+  return rows.map(parseTrashedRow);
+}
+
 export function purgeExpiredTrash(
   ctx: StorageHomeContext,
   nowIso = new Date().toISOString(),
   limit = 50,
+  skipKeys: readonly string[] = [],
 ): {
   purged: number;
   remaining: number;
@@ -2941,6 +2963,7 @@ export function purgeExpiredTrash(
   ctx.home();
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
     throw new Error('Invalid trash purge limit');
+  const skipped = new Set(skipKeys);
   let purgedCount = 0;
   const archivedFiles: string[] = [];
   const dshArchivedFiles: string[] = [];
@@ -2974,21 +2997,33 @@ export function purgeExpiredTrash(
       const last = rows[rows.length - 1] as { key: unknown; expires_at: unknown };
       cursorExpires = String(last.expires_at);
       cursorKey = String(last.key);
-      const expired = rows.map((row) => ({
-        key: String(row.key),
-        kind: String(row.kind),
-        sessionId: String(row.session_id),
-        sourceId:
-          row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
-        summary: row.summary === null ? null : String(row.summary),
-        recordIds: row.record_ids === null ? null : String(row.record_ids),
-        deletedAt: row.deleted_at === null ? null : String(row.deleted_at),
-      }));
+      const expired = rows
+        .filter((row) => !skipped.has(String(row.key)))
+        .map((row) => ({
+          key: String(row.key),
+          kind: String(row.kind),
+          sessionId: String(row.session_id),
+          sourceId:
+            row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
+          summary: row.summary === null ? null : String(row.summary),
+          recordIds: row.record_ids === null ? null : String(row.record_ids),
+          deletedAt: row.deleted_at === null ? null : String(row.deleted_at),
+        }));
+      if (expired.length === 0) continue;
       const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
       purgedCount += purgedResult.purged.length;
       archivedFiles.push(...purgedResult.archivedFiles);
       dshArchivedFiles.push(...purgedResult.dshArchivedFiles);
       agentArchivedFiles.push(...purgedResult.agentArchivedFiles);
+    }
+    if (skipped.size > 0) {
+      return Number(
+        ctx.db
+          .prepare(
+            'SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ? AND key NOT IN (SELECT value FROM json_each(?))',
+          )
+          .get(nowIso, JSON.stringify([...skipped]))?.n ?? 0,
+      );
     }
     return Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)

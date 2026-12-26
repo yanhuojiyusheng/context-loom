@@ -84,6 +84,7 @@ test('extensions/hermes loopback client enforces loopback-only URLs and talks to
   const loom = createLoomServer({ storage, dataDir: dir, piRoots: [], dshRoots: [] });
 
   try {
+    await storage.waitUntilReady();
     const loomBase = await listen(loom);
     const pluginDir = join(projectRoot, 'extensions', 'hermes');
     const script = `
@@ -125,7 +126,7 @@ try:
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "Hello from Python client test"}],
     }
-    rewrite = client.rewrite_request(loom_url, {"sessionId": "py-hermes-1", "apiRequestId": "py-req-1", "request": req_body})
+    rewrite = client.rewrite_request(loom_url, {"sessionId": "py-hermes-1", "apiRequestId": "py-req-1", "request": req_body}, timeout_ms=2000)
     assert rewrite == {"changed": False}, f"unexpected rewrite: {rewrite}"
 
     queued = client.enqueue_ingest(loom_url, {

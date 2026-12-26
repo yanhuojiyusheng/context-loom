@@ -272,7 +272,59 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     trashCleanupPending = (async () => {
       try {
         while (!isShuttingDown()) {
-          const result = await storage.purgeExpiredTrash(new Date().toISOString(), 50);
+          const nowIso = new Date().toISOString();
+          const expiredItems = await storage.listExpiredTrashedSessions(nowIso, 50);
+          if (expiredItems.length === 0) break;
+          const skipKeys: string[] = [];
+          const deferredItems = expiredItems.filter(
+            (item) => item.summary.localFileArchived?.kind === 'deferred',
+          );
+          if (deferredItems.length > 0) {
+            const deferredAgents = [
+              ...new Set(
+                deferredItems.map(
+                  (item): KnownAgentId =>
+                    item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes',
+                ),
+              ),
+            ];
+            for (const agent of deferredAgents) await agentSync.pause(agent);
+            try {
+              for (const item of deferredItems) {
+                if (isShuttingDown()) break;
+                const itemAgent: KnownAgentId =
+                  item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes';
+                const adapter = agentSync.adapter(itemAgent);
+                const archive = item.summary.localFileArchived;
+                if (archive?.kind !== 'deferred' || !adapter?.purgeLocal) continue;
+                if (isAgentSessionActive(item.sessionId)) {
+                  skipKeys.push(item.key);
+                  continue;
+                }
+                if (!item.root || !item.path) {
+                  skipKeys.push(item.key);
+                  continue;
+                }
+                try {
+                  await adapter.purgeLocal({
+                    sessionId: item.sessionId,
+                    resolvedRoot: item.root,
+                    targetPath: item.path,
+                    archive,
+                  });
+                } catch (error) {
+                  skipKeys.push(item.key);
+                  warnError(
+                    `Deferred ${itemAgent} session purge failed during trash expiry (${item.sessionId})`,
+                    error,
+                  );
+                }
+              }
+            } finally {
+              for (const agent of deferredAgents) agentSync.resume(agent);
+            }
+          }
+          const result = await storage.purgeExpiredTrash(nowIso, 50, skipKeys);
           for (const archiveName of result.archivedFiles) {
             await removeArchivedPiFile(dataDir, archiveName);
           }
@@ -490,6 +542,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             archivedAgentRollback.splice(index, 1);
             delete archivedAgentFiles[entry.sourceId];
             if (entry.agent === 'dsh') delete archivedDshFiles[entry.sourceId];
+            if (entry.meta.kind === 'deferred') continue;
             try {
               const adapter = agentSync.adapter(entry.agent);
               if (adapter?.restoreLocal) {
@@ -658,6 +711,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 resolvedRoot: candidate.root,
                 targetPath,
                 artifactKind: candidate.artifactKind,
+                sessionId: candidate.sessionId,
                 expectedFilePath: candidate.path,
                 expectedIdentity: candidate.identity,
               });
@@ -924,13 +978,126 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
+      const matchedTrash = await storage.listTrashedSessions(purgeInput);
+      const deferredItems = matchedTrash.filter(
+        (item) => item.summary.localFileArchived?.kind === 'deferred',
+      );
+      const deferredFailedKeys = new Set<string>();
+      const deferredBlockedSessions: string[] = [];
+      const agentPurgeErrors: Array<{
+        agent: KnownAgentId;
+        sessionId: string;
+        sourceId: string | null;
+        error: string;
+      }> = [];
+      if (deferredItems.length > 0) {
+        const deferredAgents = [
+          ...new Set(
+            deferredItems.map(
+              (item): KnownAgentId =>
+                item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes',
+            ),
+          ),
+        ];
+        for (const agent of deferredAgents) {
+          await agentSync.pause(agent);
+          if (isShuttingDown()) {
+            for (const resumed of deferredAgents) agentSync.resume(resumed);
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return true;
+          }
+        }
+        try {
+          for (const item of deferredItems) {
+            const itemAgent: KnownAgentId =
+              item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes';
+            const adapter = agentSync.adapter(itemAgent);
+            const archive = item.summary.localFileArchived;
+            if (archive?.kind !== 'deferred' || !adapter?.purgeLocal) continue;
+            if (isAgentSessionActive(item.sessionId)) {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: `Session '${item.sessionId}' is currently active in ${itemAgent} and cannot be deleted yet.`,
+              });
+              continue;
+            }
+            if (!item.root || !item.path) {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: `${itemAgent} history source metadata is incomplete; cannot delete local session.`,
+              });
+              continue;
+            }
+            try {
+              await adapter.purgeLocal({
+                sessionId: item.sessionId,
+                resolvedRoot: item.root,
+                targetPath: item.path,
+                archive,
+              });
+            } catch (error) {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: errorReason(error),
+              });
+            }
+          }
+        } finally {
+          for (const agent of deferredAgents) agentSync.resume(agent);
+        }
+      }
+      const effectivePurgeTargets =
+        deferredItems.length > 0
+          ? matchedTrash
+              .filter((item) => !deferredFailedKeys.has(item.key))
+              .map((item) => ({
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                key: item.key,
+              }))
+          : null;
+      const purgeOutcome =
+        effectivePurgeTargets !== null
+          ? effectivePurgeTargets.length > 0
+            ? await storage.purgeTrashedSessions(effectivePurgeTargets)
+            : {
+                purged: [] as string[],
+                blocked: [] as string[],
+                activeBlocked: [] as string[],
+                archivedFiles: [] as string[],
+                dshArchivedFiles: [] as string[],
+                agentArchivedFiles: [] as Array<{ agent: KnownAgentId; archiveName: string }>,
+              }
+          : await storage.purgeTrashedSessions(purgeInput);
       const {
         archivedFiles,
         dshArchivedFiles,
         agentArchivedFiles,
         activeBlocked,
-        ...publicResult
-      } = await storage.purgeTrashedSessions(purgeInput);
+        ...rawPublicResult
+      } = purgeOutcome;
+      const publicResult = {
+        ...rawPublicResult,
+        blocked: [...new Set([...rawPublicResult.blocked, ...deferredBlockedSessions])],
+      };
       for (const archiveName of archivedFiles) {
         await removeArchivedPiFile(dataDir, archiveName);
       }
@@ -949,8 +1116,20 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           await removeArchivedDshSessionDir(dataDir, archiveName);
         }
       }
-      const publicBody =
-        activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
+      const publicBody = {
+        ...publicResult,
+        ...(activeBlocked.length > 0 ? { activeBlocked } : {}),
+        ...(agentPurgeErrors.length > 0 ? { agentPurgeErrors } : {}),
+      };
+      if (publicResult.purged.length === 0 && agentPurgeErrors.length > 0) {
+        json(res, 409, {
+          error:
+            agentPurgeErrors[0]?.error ??
+            'Failed to delete the local agent session; kept in trash.',
+          ...publicBody,
+        });
+        return true;
+      }
       if (publicResult.blocked.length > 0 && publicResult.purged.length === 0) {
         json(res, 409, {
           error:
@@ -1229,8 +1408,11 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 (item.summary.dshFileArchived
                   ? { kind: 'dir', ...item.summary.dshFileArchived }
                   : undefined);
+              const hasPhysicalArchive = Boolean(
+                archivedLocal && archivedLocal.kind !== 'deferred',
+              );
               let restoredFromArchive = false;
-              if (archivedLocal) {
+              if (hasPhysicalArchive && archivedLocal) {
                 if (!item.root || !item.path || !adapter?.restoreLocal) {
                   failed.push({
                     key: item.key,
@@ -1291,7 +1473,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 });
                 continue;
               }
-              if (archivedLocal) {
+              if (hasPhysicalArchive && archivedLocal) {
                 if (adapter?.removeArchive) {
                   await adapter.removeArchive(dataDir, archivedLocal.archiveName);
                 } else {
@@ -1407,6 +1589,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           (trashed.summary.dshFileArchived
             ? { kind: 'dir', ...trashed.summary.dshFileArchived }
             : undefined);
+        const hasPhysicalArchive = Boolean(archivedLocal && archivedLocal.kind !== 'deferred');
         await agentSync.pause(trashedAgent);
         try {
           if (isShuttingDown()) {
@@ -1414,7 +1597,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
           let restoredFromArchive = false;
-          if (archivedLocal) {
+          if (hasPhysicalArchive && archivedLocal) {
             if (!trashed.root || !trashed.path || !adapter?.restoreLocal) {
               json(res, 409, {
                 error: `${trashedAgent} history source information is incomplete; cannot restore.`,
@@ -1456,7 +1639,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             json(res, 404, { error: 'Session record not found in trash.' });
             return true;
           }
-          if (archivedLocal) {
+          if (hasPhysicalArchive && archivedLocal) {
             if (adapter?.removeArchive) {
               await adapter.removeArchive(dataDir, archivedLocal.archiveName);
             } else {

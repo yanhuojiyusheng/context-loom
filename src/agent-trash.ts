@@ -22,7 +22,7 @@ const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
 
 export interface ArchivedLocalMeta {
-  kind: 'file' | 'dir';
+  kind: 'file' | 'dir' | 'deferred';
   archiveName: string;
   sha256: string;
   fileCount: number;

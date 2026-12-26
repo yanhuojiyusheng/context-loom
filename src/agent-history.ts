@@ -108,6 +108,7 @@ export interface AgentHistoryAdapter {
     resolvedRoot: string;
     targetPath: string;
     artifactKind: AgentArtifactKind;
+    sessionId?: string;
     expectedFilePath?: string | null;
     expectedIdentity?: string | null;
   }): Promise<ArchivedLocalMeta>;
@@ -118,6 +119,16 @@ export interface AgentHistoryAdapter {
     archive: ArchivedLocalMeta;
   }): Promise<{ configuredRoot: string; fileCount: number }>;
   removeArchive?(dataDir: string, archiveName: string): Promise<void>;
+  /**
+   * Perform deferred local deletion (e.g. via an agent's official CLI) when a trashed session
+   * marked with `localFileArchived.kind === 'deferred'` is permanently purged or expires.
+   */
+  purgeLocal?(options: {
+    sessionId: string;
+    resolvedRoot: string;
+    targetPath: string;
+    archive: ArchivedLocalMeta;
+  }): Promise<void>;
 }
 
 export function isReconstructedHistorySource(source: unknown): boolean {

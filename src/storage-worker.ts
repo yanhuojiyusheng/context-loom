@@ -190,6 +190,11 @@ port.on(
             ...(args as Parameters<Storage['listTrashedSessions']>),
           );
           break;
+        case 'listExpiredTrashedSessions':
+          result = storage.listExpiredTrashedSessions(
+            ...(args as Parameters<Storage['listExpiredTrashedSessions']>),
+          );
+          break;
         case 'restoreTrashedSession':
           result = storage.restoreTrashedSession(
             ...(args as Parameters<Storage['restoreTrashedSession']>),

@@ -91,6 +91,7 @@ import {
   type HomeDeletePiSourceCandidate,
   type HomeSessionDeleteInput,
   homeSessionPage as homeSessionPageImpl,
+  listExpiredTrashedSessions as listExpiredTrashedSessionsImpl,
   listTrashedSessions as listTrashedSessionsImpl,
   purgeExpiredTrash as purgeExpiredTrashImpl,
   purgeTrashedSessions as purgeTrashedSessionsImpl,
@@ -1027,9 +1028,17 @@ export class Storage {
     return purgeTrashedSessionsImpl(this.homeContext(), input);
   }
 
+  listExpiredTrashedSessions(
+    nowIso = new Date().toISOString(),
+    limit = 50,
+  ): TrashedSessionRecord[] {
+    return listExpiredTrashedSessionsImpl(this.homeContext(), nowIso, limit);
+  }
+
   purgeExpiredTrash(
     nowIso = new Date().toISOString(),
     limit = 50,
+    skipKeys: readonly string[] = [],
   ): {
     purged: number;
     remaining: number;
@@ -1037,7 +1046,7 @@ export class Storage {
     dshArchivedFiles: string[];
     agentArchivedFiles: Array<{ agent: KnownAgentId; archiveName: string }>;
   } {
-    return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit);
+    return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit, skipKeys);
   }
 
   homeSummaryPage(

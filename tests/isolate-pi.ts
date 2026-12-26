@@ -12,4 +12,6 @@ process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
 process.env.LOOM_CLAUDE_SESSION_DIRS = '';
 process.env.CODEX_HOME = join(root, 'codex');
 process.env.LOOM_CODEX_SESSION_DIRS = '';
+process.env.HERMES_HOME = join(root, 'hermes');
+process.env.LOOM_HERMES_SESSION_DIRS = '';
 process.once('exit', () => rmSync(root, { recursive: true, force: true }));
