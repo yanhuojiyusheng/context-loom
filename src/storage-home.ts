@@ -798,23 +798,26 @@ export function deleteHomeSessions(
             recordIds,
             providedHistory,
           );
-          if (archivedMeta && sourceId && recordIds.size > 0) {
+          if (archivedMeta && sourceId && (recordIds.size > 0 || providedHistory.length > 0)) {
             const historyIds = new Set<string>();
-            for (const row of ctx.db
-              .prepare(
-                `SELECT id FROM records WHERE session_id=?
-                  AND json_extract(summary,'$.source')='pi-history'`,
-              )
-              .all(sessionId) as Array<{ id?: unknown }>) {
-              const id = String(row.id);
-              if (recordIds.has(id)) historyIds.add(id);
+            if (recordIds.size > 0) {
+              for (const row of ctx.db
+                .prepare(
+                  `SELECT id FROM records WHERE session_id=?
+                    AND json_extract(summary,'$.source')='pi-history'
+                    AND json_extract(summary,'$.piHistory.sourceId')=?`,
+                )
+                .all(sessionId, sourceId) as Array<{ id?: unknown }>) {
+                const id = String(row.id);
+                if (recordIds.has(id)) historyIds.add(id);
+              }
             }
-            if (historyIds.size > 0) {
+            if (historyIds.size > 0 || providedHistory.length > 0) {
               rescanSnapshot = ctx.snapshotSessionRecordsCostTotal(
                 sessionId,
                 sourceId,
                 historyIds,
-                [],
+                providedHistory,
               );
             }
           }
@@ -1688,8 +1691,26 @@ export function restoreTrashedSession(
           OR scope LIKE 'clone:source:%'`,
       )
       .run(`session:${sessionId}`, sessionId, sessionId);
-    const transferredSources = new Set<string>();
+    const transferredKeysBySource = new Map<string, Set<string>>();
     if (trashed.kind !== 'pi' && archivedCost) {
+      const restoredSessionRecords = ctx.list([sessionId], false, undefined, false, true);
+      let loomOwnedIds: Set<string> | null = null;
+      if (trashed.record_ids != null) {
+        loomOwnedIds = new Set<string>();
+        try {
+          const parsed = JSON.parse(String(trashed.record_ids));
+          if (Array.isArray(parsed)) for (const id of parsed) loomOwnedIds.add(String(id));
+        } catch {
+          // Ignore malformed legacy record_ids.
+        }
+      }
+      const restoredOwnedRecords = restoredSessionRecords
+        .filter((record) => loomOwnedIds === null || loomOwnedIds.has(String(record.id)))
+        .map((record) => ({
+          ...record.summary,
+          branchId: record.branchId,
+          createdAt: record.createdAt,
+        }));
       const archivedCoverageMap = coverageMapForRow(archivedCost);
       for (const [sourceId, coverage] of archivedCoverageMap) {
         const target = (
@@ -1705,19 +1726,39 @@ export function restoreTrashedSession(
           }>
         ).find((row) => coverageMapForRow(row).has(sourceId));
         if (!target) continue;
+        const targetCoverage = coverageMapForRow(target);
+        const existingTargetCoverage = targetCoverage.get(sourceId);
+        // If the target row already covers the entire source, transferring again would double-count.
+        if (existingTargetCoverage === null) continue;
         let history: Array<Record<string, unknown>> = [];
         try {
           history = ctx.listPiCostRecords(sourceId);
         } catch {
           history = [];
         }
-        const covered =
+        const uncoveredByTarget = (
           coverage === null
             ? history
-            : history.filter((record) => coverage.has(piHistoryRecordKey(record)));
-        if (covered.length === 0) continue;
-        transferredSources.add(sourceId);
-        const extra = summarizeCostRecords(covered);
+            : history.filter((record) => coverage.has(piHistoryRecordKey(record)))
+        ).filter(
+          (record) =>
+            !(existingTargetCoverage instanceof Set) ||
+            !existingTargetCoverage.has(piHistoryRecordKey(record)),
+        );
+        if (uncoveredByTarget.length === 0) continue;
+        // Exclude history entries that reconcile against the active captured records being restored.
+        const candidateSet = new Set<unknown>(uncoveredByTarget);
+        const transferable = (
+          restoredOwnedRecords.length > 0
+            ? reconcileSessionRecords(uncoveredByTarget, restoredOwnedRecords).filter((record) =>
+                candidateSet.has(record),
+              )
+            : uncoveredByTarget
+        ) as Array<Record<string, unknown>>;
+        if (transferable.length === 0) continue;
+        const transferredKeys = new Set(transferable.map((record) => piHistoryRecordKey(record)));
+        transferredKeysBySource.set(sourceId, transferredKeys);
+        const extra = summarizeCostRecords(transferable);
         let previous: SessionCostTotal;
         try {
           previous = JSON.parse(String(target.summary)) as SessionCostTotal;
@@ -1725,11 +1766,7 @@ export function restoreTrashedSession(
           previous = summarizeCostRecords([]);
         }
         const merged = mergeSessionCostTotals(previous, extra);
-        const targetCoverage = coverageMapForRow(target);
-        mergeArchivedHistoryCoverage(
-          targetCoverage,
-          new Map([[sourceId, coverage === null ? null : new Set(coverage)]]),
-        );
+        mergeArchivedHistoryCoverage(targetCoverage, new Map([[sourceId, transferredKeys]]));
         const targetPrimary =
           target.source_id !== null && target.source_id !== undefined
             ? String(target.source_id)
@@ -1936,7 +1973,8 @@ export function restoreTrashedSession(
                 .prepare("SELECT 1 FROM pi_sources WHERE id=? AND status<>'cleaned'")
                 .get(sourceId),
             );
-            if (!liveSource && !transferredSources.has(sourceId)) continue;
+            const transferredKeys = transferredKeysBySource.get(sourceId);
+            if (!liveSource && !transferredKeys) continue;
             let history: Array<Record<string, unknown>> = [];
             try {
               history = ctx.listPiCostRecords(sourceId);
@@ -1945,13 +1983,26 @@ export function restoreTrashedSession(
             }
             for (const record of history) {
               const recordKey = piHistoryRecordKey(record);
+              if (!liveSource && transferredKeys && !transferredKeys.has(recordKey)) continue;
               if (coverage !== null && !coverage.has(recordKey)) continue;
               if (coverage !== null) consumeCoverageKey(sourceId, recordKey);
               if (seenHistory.has(recordKey)) continue;
               seenHistory.add(recordKey);
               covered.push(record);
             }
-            if (coverage === null && history.length > 0) remainingCoverage.delete(sourceId);
+            if (coverage === null && history.length > 0 && liveSource)
+              remainingCoverage.delete(sourceId);
+          }
+          // Plain (non-archive) Pi delete cleared pi_entries, so an identity-changing restore
+          // yields mismatchOldCovered=[] and will recreate the whole source on rescan.
+          if (
+            mismatchDeletedSource &&
+            !archiveRestore &&
+            mismatchOldCovered.length === 0 &&
+            ownedRecords.length === 0 &&
+            remainingCoverage.size === 0
+          ) {
+            allRebuildable = true;
           }
           if (!mismatchDeletedSource && trashed.kind === 'pi' && trashed.source_id !== null) {
             const restoredSourceId = String(trashed.source_id);

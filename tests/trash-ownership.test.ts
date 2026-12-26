@@ -1366,3 +1366,224 @@ test('restored conflict source keeps archived history attributed alongside new l
     storage.close();
   }
 });
+
+test('restoring a Loom trash row does not double-count history reconciled with its restored capture', () => {
+  const { storage, drain, putSource, overview, activeRows, trashRows, lineSum, near } = fixture();
+  try {
+    // Capture r1 and matching Pi history h1 (same responseId + usage) -> reconciled total = 1 * single
+    storage.create({
+      id: 'r1',
+      sessionId: 'a',
+      createdAt: baseTimestamp,
+      request: { messages: [{ role: 'user', content: 'r1' }] },
+      summary: { firstUser: 'r1', model },
+    });
+    storage.complete('r1', {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model, usage, messages: [{ role: 'assistant', content: 'reply' }] },
+      summary: { responseModel: model, responseId: 'resp-h1', usage, complete: true },
+    });
+    putSource('p1', 'available');
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'h1',
+          parentId: null,
+          type: 'message',
+          timestamp: '2026-11-01T00:00:01Z',
+          offset: 0,
+          raw: {
+            type: 'message',
+            message: {
+              ...raw.message,
+              responseId: 'resp-h1',
+            },
+          },
+        },
+      ],
+    });
+    putSource('p1', 'missing');
+    drain();
+    near(overview(), single, 'initial reconciled overview');
+
+    // Delete Loom row -> archived cost covers h1 and owns r1
+    storage.deleteHomeSessions([{ sessionId: 'a', key: 'session:a' }]);
+    drain();
+    near(overview(), single, 'overview after Loom delete');
+
+    // p1 comes back with a new reply h2, then p1 is deleted (retaining pi_entries)
+    putSource('p1', 'available');
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset: 1,
+      offset: 2,
+      entries: [
+        {
+          id: 'h2',
+          parentId: 'h1',
+          type: 'message',
+          timestamp: '2026-11-01T00:00:05Z',
+          offset: 1,
+          raw,
+        },
+      ],
+    });
+    drain();
+    near(overview(), 2 * single, 'overview after h2');
+
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }], {
+      archivedPiFiles: {
+        p1: {
+          archiveName: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d.jsonl.gz',
+          sha256: 'a'.repeat(64),
+          originalBytes: 128,
+          compressedBytes: 64,
+        },
+      },
+    });
+    drain();
+    near(overview(), 2 * single, 'overview after p1 delete');
+
+    // Restore Loom row -> r1 becomes active; h1 reconciled with r1 must NOT be transferred onto source:p1
+    assert.equal(storage.restoreTrashedSession('session:a'), true);
+    drain();
+    near(overview(), 2 * single, 'overview must stay 2 * single after Loom restore');
+    near(lineSum(), 2 * single, 'line sum must stay 2 * single after Loom restore');
+    assert.equal(activeRows().length, 1);
+    assert.equal(trashRows().length, 1);
+  } finally {
+    storage.close();
+  }
+});
+
+test('plain Pi delete restored after file identity change does not double-count on rescan', () => {
+  const { storage, drain, addHistoryEntry, putSource, overview, activeRows, lineSum, near } =
+    fixture();
+  try {
+    addHistoryEntry('p1', 'e1', baseTimestamp, 0, 1);
+    putSource('p1', 'available');
+    drain();
+    near(overview(), single, 'initial overview');
+
+    // Plain delete (no archivedPiFiles) clears pi_entries and records deleted_session_costs
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }]);
+    drain();
+    near(overview(), single, 'overview after plain Pi delete');
+
+    // Restore with a different file identity (simulating file rewrite / inode change)
+    assert.equal(storage.restoreTrashedSession('session:a', 'different-identity'), true);
+    // Rescan discovers the rewritten file under a new source id p2 with the same reply
+    addHistoryEntry('p2', 'e1', baseTimestamp, 0, 1);
+    putSource('p2', 'available');
+    drain();
+
+    near(overview(), single, 'overview must stay single-counted after identity-changing restore');
+    near(lineSum(), single, 'line sum must stay single-counted');
+    assert.equal(activeRows().length, 1);
+  } finally {
+    storage.close();
+  }
+});
+
+test('archive delete and restore with mixed pi_entries and pi-history records subtracts both on rescan', () => {
+  const { storage, drain, putSource, overview, lineSum, near } = fixture();
+  try {
+    // Source p1 has e1 in pi_entries AND e2 already imported as a pi-history record
+    putSource('p1', 'available');
+    storage.commitPiBatch({
+      sourceId: 'p1',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 1,
+      entries: [
+        {
+          id: 'e1',
+          parentId: null,
+          type: 'message',
+          timestamp: baseTimestamp,
+          offset: 0,
+          raw,
+        },
+      ],
+    });
+    storage.create({
+      id: 'hist-e2',
+      sessionId: 'a',
+      createdAt: '2026-11-01T00:00:02Z',
+      request: { messages: [{ role: 'user', content: 'e2' }] },
+      summary: {
+        firstUser: 'e2',
+        model,
+        source: 'pi-history',
+        piHistory: {
+          sourceId: 'p1',
+          entryId: 'e2',
+          contentHash: 'hash-e2',
+          entryHash: 'e2',
+          captureFallback: false,
+          reconstructed: true,
+        },
+      },
+    });
+    storage.complete('hist-e2', {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: { model, usage, messages: [{ role: 'assistant', content: 'reply2' }] },
+      summary: { responseModel: model, usage, complete: true },
+    });
+    drain();
+    near(overview(), 2 * single, 'initial mixed pi_entries + pi-history overview');
+
+    storage.deleteHomeSessions([{ sessionId: 'a', sourceId: 'p1', key: 'session:a' }], {
+      archivedPiFiles: {
+        p1: {
+          archiveName: '11111111-2222-4333-8444-555555555555.jsonl.gz',
+          sha256: 'b'.repeat(64),
+          originalBytes: 256,
+          compressedBytes: 128,
+        },
+      },
+    });
+    drain();
+    near(overview(), 2 * single, 'overview after archive delete');
+
+    assert.equal(storage.restoreTrashedSession('session:a', 'new-inode'), true);
+    // Rescan recreates both e1 and e2 under a new source id p2
+    putSource('p2', 'available');
+    storage.commitPiBatch({
+      sourceId: 'p2',
+      generation: 0,
+      expectedOffset: 0,
+      offset: 2,
+      entries: [
+        {
+          id: 'e1',
+          parentId: null,
+          type: 'message',
+          timestamp: baseTimestamp,
+          offset: 0,
+          raw,
+        },
+        {
+          id: 'e2',
+          parentId: 'e1',
+          type: 'message',
+          timestamp: '2026-11-01T00:00:02Z',
+          offset: 1,
+          raw,
+        },
+      ],
+    });
+    drain();
+    near(overview(), 2 * single, 'overview after rescan must not double-count pi_entries');
+    near(lineSum(), 2 * single, 'line sum after rescan must match overview');
+  } finally {
+    storage.close();
+  }
+});
