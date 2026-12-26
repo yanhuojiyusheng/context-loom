@@ -1019,13 +1019,14 @@ async function jumpToChartPoint(item: Summary) {
     piState.historyViewLeaf = item.id;
     piState.historyJumpLeaf = undefined;
     version = ++sequence;
+    const hadSelected = selected !== null;
     selected = null;
     cancelDetailRequest();
     detail = null;
     deleteButton.disabled = true;
     piState.detailKey = '';
     renderPiBar();
-    renderChart();
+    if (hadSelected) renderChart();
     await renderPiHistory();
     if (piState.historyViewLeaf !== item.id) return;
   } else {
