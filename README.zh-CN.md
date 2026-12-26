@@ -10,7 +10,7 @@
 
 用 Context Loom 查看 Pi、DeepSeek Harness（DSH）和 Hermes Agent 发给模型的请求，追踪 Token 消耗和缓存命中率，裁剪冗长的工具输出。
 
-Status: **v0.1.6**
+Status: **v0.1.7**
 
 <p align="center">
 <a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>

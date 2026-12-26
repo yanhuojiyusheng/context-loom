@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-27
+
 ### New Features
 
 - **Hermes Agent native plugin, SQLite history sync & unified Trash**: Context Loom now ships a zero-dependency `hermes_sdk` Python plugin under `extensions/hermes/` (passing `hermes plugins validate --require-sdk` with `security scan: safe`) that captures Hermes LLM turns, auxiliary calls, errors, and subagent lineage over loopback HTTP, applies non-destructive Context Loom edits via `middleware.llm_request` without touching `state.db`, syncs multi-profile Hermes SQLite history read-only into Home, and supports deferred native deletion via `hermes sessions delete <id> --yes` upon permanent Trash purge or 7-day expiry.
