@@ -9,10 +9,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const README_VERSION_FILES = ['README.md', 'README.zh-CN.md'] as const;
+export const HERMES_MANIFEST_FILE = 'extensions/hermes/plugin.yaml';
 export const CHANGELOG_FILE = 'CHANGELOG.md';
 export const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 export const README_STATUS_VERSION_RE =
   /(Status:\s*\*\*v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(\*\*)/;
+export const HERMES_MANIFEST_VERSION_RE =
+  /^(version:\s*")([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(")/m;
 const UNRELEASED_HEADING_RE = /^##\s+\[?Unreleased\]?\s*$/i;
 const SECTION_HEADING_RE = /^##\s+/;
 
@@ -139,6 +142,24 @@ export function syncVersion({
     const next = raw.replace(README_STATUS_VERSION_RE, `$1${version}$3`);
     writeFileSync(abs, next, 'utf8');
     updated.push(rel);
+  }
+  const hermesManifestAbs = join(root, HERMES_MANIFEST_FILE);
+  if (existsSync(hermesManifestAbs)) {
+    const raw = readFileSync(hermesManifestAbs, 'utf8');
+    const match = HERMES_MANIFEST_VERSION_RE.exec(raw);
+    if (!match) {
+      throw new Error(`${HERMES_MANIFEST_FILE} is missing a version: "<semver>" field`);
+    }
+    const current = match[2] ?? '';
+    if (current !== version) {
+      if (check) {
+        drifted.push({ file: HERMES_MANIFEST_FILE, actual: current, expected: version });
+      } else {
+        const next = raw.replace(HERMES_MANIFEST_VERSION_RE, `$1${version}$3`);
+        writeFileSync(hermesManifestAbs, next, 'utf8');
+        updated.push(HERMES_MANIFEST_FILE);
+      }
+    }
   }
   let changelogStatus: ChangelogPromoteStatus | undefined;
   if (!check && changelog) {

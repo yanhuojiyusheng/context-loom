@@ -155,12 +155,17 @@ export function formatTrashBadge(data: HomeSessionRow): string {
             )
           : t('双击从 DSH 恢复', 'double-click to restore from DSH')
         : data.trashKind === 'agent'
-          ? data.localFileArchived
+          ? data.localFileArchived?.kind === 'deferred'
             ? t(
-                `${agentName} 记录已托管，双击原位恢复`,
-                `${agentName} archive · double-click to restore in place`,
+                `彻底清空时同步删除 ${agentName}，双击恢复`,
+                `sync-deletes ${agentName} on purge · double-click to restore`,
               )
-            : t(`双击从 ${agentName} 恢复`, `double-click to restore from ${agentName}`)
+            : data.localFileArchived
+              ? t(
+                  `${agentName} 记录已托管，双击原位恢复`,
+                  `${agentName} archive · double-click to restore in place`,
+                )
+              : t(`双击从 ${agentName} 恢复`, `double-click to restore from ${agentName}`)
           : t('双击恢复', 'double-click to restore');
   return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }

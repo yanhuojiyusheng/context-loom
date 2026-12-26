@@ -1142,6 +1142,11 @@ header span {
   border-color: rgba(87, 134, 254, 0.35);
   color: #5786fe;
 }
+.session-agent-pill.is-hermes {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #d97706;
+}
 .session-agent-pill.is-claude-code {
   padding-left: 8px;
   background: rgba(217, 119, 87, 0.12);
@@ -1183,6 +1188,13 @@ header span {
   border-radius: 4px;
   background: #111827;
   color: #f8fafc;
+}
+.session-agent-icon.is-hermes {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #1e1b18;
+  color: #f59e0b;
 }
 .session-agent-icon svg {
   display: block;
@@ -4617,6 +4629,11 @@ p.request-metadata {
   background: #111827;
   border-color: #475569;
   color: #f8fafc;
+}
+.agent-icon.is-hermes {
+  background: #1e1b18;
+  border-color: #78350f;
+  color: #f59e0b;
 }
 .agent-icon svg {
   display: block;

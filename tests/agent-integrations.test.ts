@@ -19,8 +19,10 @@ import {
   AgentToggleError,
   detectAgentIntegrations,
   detectDshIntegration,
+  detectHermesIntegration,
   detectPiIntegration,
   findExecutableOnPath,
+  isHermesPluginEnabledInConfig,
   toggleAgentIntegration,
 } from '../src/agent-integrations.ts';
 import { createLoomServer } from '../src/server.ts';
@@ -369,13 +371,32 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
   const fakeExtension = join(root, 'pi-ext.js');
   writeFileSync(fakeExtension, 'export default function () {}\n');
 
+  const hermesHome = join(root, '.hermes');
+  createFakeExecutable(binDir, 'hermes');
+  const hermesSrcDir = join(root, 'extensions', 'hermes');
+  mkdirSync(hermesSrcDir, { recursive: true });
+  for (const name of ['plugin.yaml', '__init__.py', '_client.py', '_state.py', 'README.md']) {
+    writeFileSync(join(hermesSrcDir, name), `# ${name}\n`, 'utf8');
+  }
+
   const agentDetection: AgentDetectionOptions = {
     env: { PATH: binDir },
     piAgentDir: piDir,
     dshHomeDir: dshHome,
+    hermesHomeDir: hermesHome,
     extensionFile: fakeExtension,
     projectRootDir: root,
-    runCommand: async (_bin, args) => {
+    runCommand: async (bin, args) => {
+      if (bin.includes('hermes')) {
+        const enabling = args.includes('enable');
+        mkdirSync(hermesHome, { recursive: true });
+        writeFileSync(
+          join(hermesHome, 'config.yaml'),
+          enabling ? 'plugins:\n  enabled:\n    - context-loom\n' : 'plugins:\n  enabled: []\n',
+          'utf8',
+        );
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
       const profile = args[args.indexOf('--profile') + 1] ?? 'web';
       const adding = args.includes('add');
       writeDshProfilePkg(dshHome, profile, {
@@ -386,7 +407,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     },
   };
 
-  assert.equal(detectAgentIntegrations(agentDetection).length, 2);
+  assert.equal(detectAgentIntegrations(agentDetection).length, 3);
 
   const loom = createLoomServer({ dataDir, piRoots: [], agentDetection });
   try {
@@ -400,13 +421,16 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
       agents: AgentIntegrationStatus[];
       detectedAt: string;
     };
-    assert.equal(initial.agents.length, 2);
+    assert.equal(initial.agents.length, 3);
     assert.equal(initial.agents[0]?.id, 'pi');
     assert.equal(initial.agents[0]?.installed, true);
     assert.equal(initial.agents[0]?.connected, false);
     assert.equal(initial.agents[1]?.id, 'dsh');
     assert.equal(initial.agents[1]?.installed, true);
     assert.equal(initial.agents[1]?.connected, false);
+    assert.equal(initial.agents[2]?.id, 'hermes');
+    assert.equal(initial.agents[2]?.installed, true);
+    assert.equal(initial.agents[2]?.connected, false);
     assert.ok(initial.detectedAt);
 
     // 2. POST /api/agents/toggle for Pi connect & disconnect
@@ -445,6 +469,32 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     assert.equal(dshOn.agent.connected, true);
     assert.equal(dshOn.agent.profiles?.find((p) => p.name === 'web')?.connected, true);
 
+    // 3b. POST /api/agents/toggle for Hermes connect & disconnect
+    const hermesOnRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes', enabled: true }),
+    });
+    assert.equal(hermesOnRes.status, 200);
+    const hermesOn = (await hermesOnRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(hermesOn.agent.connected, true);
+    assert.equal(hermesOn.agent.connectionKind, 'hermes-plugin');
+    assert.equal(existsSync(join(hermesHome, 'plugins', 'context-loom', 'plugin.yaml')), true);
+    assert.equal(
+      existsSync(join(hermesHome, 'plugins', 'context-loom', '.context-loom-managed')),
+      true,
+    );
+
+    const hermesOffRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes', enabled: false }),
+    });
+    assert.equal(hermesOffRes.status, 200);
+    const hermesOff = (await hermesOffRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(hermesOff.agent.connected, false);
+    assert.equal(existsSync(join(hermesHome, 'plugins', 'context-loom')), false);
+
     // 4. Validation, method, and origin checks
     const badAgentRes = await fetch(`${base}/api/agents/toggle`, {
       method: 'POST',
@@ -469,6 +519,66 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     loom.closeAllConnections();
     await new Promise<void>((resolvePromise) => loom.close(() => resolvePromise()));
     await loom.shutdown(5000);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('detectHermesIntegration and toggleAgentIntegration protect unmanaged Marketplace installs', async () => {
+  assert.equal(isHermesPluginEnabledInConfig('plugins:\n  enabled:\n    - context-loom\n'), true);
+  assert.equal(isHermesPluginEnabledInConfig('plugins:\n  enabled: [foo, "context-loom"]\n'), true);
+  assert.equal(
+    isHermesPluginEnabledInConfig(
+      'plugins:\n  enabled:\n    - context-loom\n  disabled:\n    - context-loom\n',
+    ),
+    false,
+  );
+
+  const root = makeTempDir('loom-hermes-int-');
+  try {
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin, { recursive: true });
+    const hermesHome = join(root, '.hermes');
+
+    const absent = detectHermesIntegration({ env: { PATH: emptyBin }, hermesHomeDir: hermesHome });
+    assert.equal(absent.installed, false);
+    assert.equal(absent.canToggle, false);
+
+    // Simulate a Marketplace/manual plugin install (no .context-loom-managed marker).
+    const pluginDir = join(hermesHome, 'plugins', 'context-loom');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, 'plugin.yaml'), 'name: context-loom\nversion: "0.1.6"\n');
+    writeFileSync(join(hermesHome, 'config.yaml'), 'plugins:\n  enabled:\n    - context-loom\n');
+
+    const binDir = join(root, 'bin');
+    createFakeExecutable(binDir, 'hermes');
+    const detected = detectHermesIntegration({ env: { PATH: binDir }, hermesHomeDir: hermesHome });
+    assert.equal(detected.installed, true);
+    assert.equal(detected.connected, true);
+    assert.equal(detected.connectionKind, 'hermes-plugin');
+    assert.match(detected.note ?? '', /Marketplace/u);
+
+    // Disconnecting disables via CLI without deleting the unmanaged directory.
+    const calls: string[][] = [];
+    const disconnected = await toggleAgentIntegration(
+      { agent: 'hermes', enabled: false },
+      {
+        env: { PATH: binDir },
+        hermesHomeDir: hermesHome,
+        runCommand: async (_bin, args) => {
+          calls.push(args);
+          writeFileSync(join(hermesHome, 'config.yaml'), 'plugins:\n  enabled: []\n');
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    assert.deepEqual(calls, [['plugins', 'disable', 'context-loom']]);
+    assert.equal(disconnected.agent.connected, false);
+    assert.equal(
+      existsSync(join(pluginDir, 'plugin.yaml')),
+      true,
+      'Unmanaged Hermes plugin directory must not be deleted on disconnect',
+    );
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

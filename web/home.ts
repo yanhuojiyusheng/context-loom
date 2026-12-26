@@ -1491,14 +1491,14 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     if (hasArchivableDsh && archiveDshFiles) {
       details.push(
         t(
-          `${availableDshCount} 个 DSH 本地会话目录将压缩转存到 Loom 回收站并从 DSH 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
-          `Local DSH session directories for ${availableDshCount} ${availableDshCount === 1 ? 'session' : 'sessions'} will be archived into Loom Trash and removed from DSH's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
+          `${availableDshCount} 个本地 Agent 会话（DSH / Hermes）将联动清理：DSH 目录将压缩转存到回收站（7 天内可原位恢复）；Hermes 会话将在彻底清空回收站或 7 天到期时通过官方 hermes sessions delete 命令同步删除。`,
+          `${availableDshCount} local agent ${availableDshCount === 1 ? 'session' : 'sessions'} (DSH / Hermes) will also be cleaned: DSH directories are archived into Trash (restorable in place for 7 days); Hermes sessions are deleted via the official hermes sessions delete CLI when permanently purged or after 7 days.`,
         ),
       );
       details.push(
         t(
-          '正在 DSH 进程中运行的会话会被自动拦截并提示无法删除，请先关闭该会话。',
-          'Sessions currently active in a running DSH process are automatically blocked from deletion; close them in DSH first.',
+          '正在运行中的会话会被自动拦截并提示无法删除，请先关闭该会话。',
+          'Sessions currently active in a running agent process are automatically blocked from deletion; close them first.',
         ),
       );
     }
@@ -1507,12 +1507,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         ? {
             id: 'archive-pi-files',
             label: t(
-              '同时移走 Pi / DSH 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
-              'Also move local Pi / DSH session files into Loom Trash (restorable in place for 7 days)',
+              '同时清理 Pi / DSH / Hermes 本地会话（7 天内可在回收站恢复）',
+              'Also delete local Pi / DSH / Hermes sessions (restorable from Trash for 7 days)',
             ),
             hint: t(
-              '正在 Pi 或 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
-              'Sessions currently active in a running Pi or DSH process will be blocked automatically.',
+              '正在运行中的会话会被拦截；Hermes 会话在彻底清空回收站或到期时调用 hermes sessions delete 删除。',
+              'Active sessions are blocked; Hermes sessions are deleted via hermes sessions delete on permanent purge or expiry.',
             ),
             checked: archivePiFiles || archiveDshFiles,
             onToggle: (checked: boolean) => {
@@ -1540,12 +1540,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
             ? {
                 id: 'archive-dsh-files',
                 label: t(
-                  '同时移走 DSH 本地会话目录（转存至 Loom 回收站，7 天内可原位恢复）',
-                  'Also move local DSH session directories into Loom Trash (restorable in place for 7 days)',
+                  '同时清理 DSH / Hermes 本地会话（7 天内可在回收站恢复）',
+                  'Also delete local DSH / Hermes sessions (restorable from Trash for 7 days)',
                 ),
                 hint: t(
-                  '正在 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
-                  'Sessions currently active in a running DSH process will be blocked automatically.',
+                  'DSH 目录将托管至回收站；Hermes 会话在彻底清空回收站或 7 天到期时调用 hermes sessions delete 删除。',
+                  'DSH directories are archived in Trash; Hermes sessions are deleted via hermes sessions delete on permanent purge or 7-day expiry.',
                 ),
                 checked: archiveDshFiles,
                 onToggle: (checked: boolean) => {
@@ -1801,7 +1801,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
           ...(activeAgent ? { agent: activeAgent } : {}),
           ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-          ...(shouldArchiveDshFiles ? { archiveDshFiles: true } : {}),
+          ...(shouldArchiveDshFiles ? { archiveDshFiles: true, archiveLocalFiles: true } : {}),
         },
       ]
     : (() => {
@@ -1814,7 +1814,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
               sourceId: item.sourceId,
             })),
             ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
-            ...(shouldArchiveDshFiles ? { archiveDshFiles: true } : {}),
+            ...(shouldArchiveDshFiles ? { archiveDshFiles: true, archiveLocalFiles: true } : {}),
           });
         }
         return chunks;
@@ -1834,6 +1834,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         archivedDshCount: number;
         piFileErrors: Array<{ sessionId: string; error: string }>;
         dshFileErrors: Array<{ sessionId: string; error: string }>;
+        agentPurgeErrors: Array<{ agent: string; sessionId: string; error: string }>;
       } = {
         ok: true,
         deleted: [],
@@ -1844,6 +1845,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         archivedDshCount: 0,
         piFileErrors: [],
         dshFileErrors: [],
+        agentPurgeErrors: [],
       };
       for (const chunkPayload of payloads) {
         const part = await api<{
@@ -1856,6 +1858,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           archivedDshCount?: number;
           piFileErrors?: Array<{ sessionId: string; error: string }>;
           dshFileErrors?: Array<{ sessionId: string; error: string }>;
+          agentPurgeErrors?: Array<{ agent: string; sessionId: string; error: string }>;
         }>(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1871,8 +1874,20 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           result.archivedDshCount += part.archivedDshCount;
         if (part.piFileErrors) result.piFileErrors.push(...part.piFileErrors);
         if (part.dshFileErrors) result.dshFileErrors.push(...part.dshFileErrors);
+        if (part.agentPurgeErrors) result.agentPurgeErrors.push(...part.agentPurgeErrors);
       }
-      if (result.piFileErrors?.length) {
+      if (result.agentPurgeErrors?.length) {
+        const firstReason = result.agentPurgeErrors[0]?.error ?? '';
+        homeEnv.onShowError(
+          new Error(
+            t(
+              `${result.agentPurgeErrors.length} 个本地 Agent 会话未能彻底删除，已保留在回收站中${firstReason ? `：${firstReason}` : '。'}`,
+              `${result.agentPurgeErrors.length} local agent ${result.agentPurgeErrors.length === 1 ? 'session' : 'sessions'} could not be permanently deleted and remain in Trash${firstReason ? `: ${firstReason}` : '.'}`,
+            ),
+          ),
+          errorScope,
+        );
+      } else if (result.piFileErrors?.length) {
         const firstReason = result.piFileErrors[0]?.error ?? '';
         homeEnv.onShowError(
           new Error(
@@ -2830,7 +2845,8 @@ function renderHomeSummary(): void {
       homeView === 'trash'
         ? data.trashKind === 'dsh' || data.trashKind === 'agent'
         : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
-          (data.agentSource?.status === 'available' && data.agentSource?.backend !== 'sqlite'),
+          (data.agentSource?.status === 'available' &&
+            (data.agentSource?.backend !== 'sqlite' || data.agentSource?.agent === 'hermes')),
   });
 
   const buildSummaryRow = (
@@ -2916,7 +2932,9 @@ function renderHomeSummary(): void {
       const trashedAgentLabel = agentDisplayLabel(resolveSessionAgent(data));
       const hasArchivedPiFile = isPiTrash && Boolean(data.piFileArchived);
       const hasArchivedDshFile = isDshTrash && Boolean(data.dshFileArchived);
-      const hasArchivedAgentFile = isAgentTrash && Boolean(data.localFileArchived);
+      const hasDeferredAgentDelete = isAgentTrash && data.localFileArchived?.kind === 'deferred';
+      const hasArchivedAgentFile =
+        isAgentTrash && Boolean(data.localFileArchived) && !hasDeferredAgentDelete;
       row.title = hasArchivedPiFile
         ? t(
             '该会话的 Pi 原始文件已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
@@ -2927,30 +2945,35 @@ function renderHomeSummary(): void {
               '该会话的 DSH 目录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
               'DSH session directory is archived in Loom Trash (auto-purged after 7 days). Double-click to restore it back to its original path.',
             )
-          : hasArchivedAgentFile
+          : hasDeferredAgentDelete
             ? t(
-                `该会话的 ${trashedAgentLabel} 本地记录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复`,
-                `${trashedAgentLabel} local session files are archived in Loom Trash (auto-purged after 7 days). Double-click to restore in place.`,
+                `该 ${trashedAgentLabel} 会话已标记：彻底清空回收站或 7 天到期时将调用官方 CLI 同步删除，双击可立即取消删除并恢复`,
+                `Scheduled for native ${trashedAgentLabel} CLI deletion on permanent purge or 7-day expiry. Double-click to cancel and restore immediately.`,
               )
-            : isPiTrash
+            : hasArchivedAgentFile
               ? t(
-                  '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
-                  'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+                  `该会话的 ${trashedAgentLabel} 本地记录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复`,
+                  `${trashedAgentLabel} local session files are archived in Loom Trash (auto-purged after 7 days). Double-click to restore in place.`,
                 )
-              : isDshTrash
+              : isPiTrash
                 ? t(
-                    '该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 DSH 历史',
-                    'In Trash (auto-purged after 7 days). Double-click to restore and re-sync DSH history.',
+                    '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
+                    'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
                   )
-                : isAgentTrash
+                : isDshTrash
                   ? t(
-                      `该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 ${trashedAgentLabel} 历史`,
-                      `In Trash (auto-purged after 7 days). Double-click to restore and re-sync ${trashedAgentLabel} history.`,
+                      '该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 DSH 历史',
+                      'In Trash (auto-purged after 7 days). Double-click to restore and re-sync DSH history.',
                     )
-                  : t(
-                      '该会话在回收站中（7 天后自动清理），双击可恢复',
-                      'In Trash (auto-purged after 7 days). Double-click to restore.',
-                    );
+                  : isAgentTrash
+                    ? t(
+                        `该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 ${trashedAgentLabel} 历史`,
+                        `In Trash (auto-purged after 7 days). Double-click to restore and re-sync ${trashedAgentLabel} history.`,
+                      )
+                    : t(
+                        '该会话在回收站中（7 天后自动清理），双击可恢复',
+                        'In Trash (auto-purged after 7 days). Double-click to restore.',
+                      );
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);

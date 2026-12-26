@@ -354,6 +354,8 @@ function connectionKindLabel(kind: AgentConnectionKind): string {
       return t('Pi 包管理', 'Pi package');
     case 'dsh-bundle':
       return t('DSH 组合包', 'DSH bundle');
+    case 'hermes-plugin':
+      return t('Hermes 插件', 'Hermes plugin');
     case 'unmanaged-file':
       return t('未受管文件', 'Unmanaged file');
     default:
@@ -395,6 +397,33 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
       return t(
         '检测到 ~/.dsh 数据目录，但 PATH 中未找到 dsh 命令。请将 dsh 加入 PATH，或在 DSH 插件页面中安装 context-loom。',
         'Found ~/.dsh data directory, but the "dsh" CLI is not on PATH. Add dsh to PATH or install context-loom via the DSH Plugins page.',
+      );
+    }
+    return null;
+  }
+  if (agent.id === 'hermes') {
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.hermes 中检测到 Hermes Agent。安装后点击右上角「重新检测」。',
+        'Hermes Agent ("hermes") was not detected on PATH or under ~/.hermes. Click "Re-detect" after installing.',
+      );
+    }
+    if (!agent.binaryPath) {
+      return t(
+        '检测到 ~/.hermes 数据目录，但 PATH 中未找到 hermes 命令。请将 hermes 加入 PATH 以启用一键接入。',
+        'Found ~/.hermes data directory, but the "hermes" CLI is not on PATH. Add hermes to PATH to enable one-click setup.',
+      );
+    }
+    if (!agent.connected && agent.note?.includes('currently disabled')) {
+      return t(
+        '已检测到 ~/.hermes/plugins/context-loom 插件但尚未启用，点击右侧「一键接入」或运行 hermes plugins enable context-loom 启用。',
+        agent.note,
+      );
+    }
+    if (agent.connected && agent.note?.includes('Marketplace')) {
+      return t(
+        '当前通过 Hermes Marketplace / 手动方式安装；断开接入仅禁用插件，不会删除插件目录。',
+        agent.note,
       );
     }
     return null;
@@ -493,10 +522,10 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
 
   head.append(titleWrap);
 
-  // Single-action toggle button for agents without per-profile targets (Pi).
-  if (agent.id === 'pi') {
+  // Single-action toggle button for agents without per-profile targets (Pi, Hermes).
+  if (agent.id === 'pi' || agent.id === 'hermes') {
     const actions = node('div', undefined, 'agent-item-actions');
-    const isBusy = busyAgentKeys.has('pi');
+    const isBusy = busyAgentKeys.has(agent.id);
     if (agent.canToggle) {
       const btn = node(
         'button',
@@ -507,11 +536,11 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
             : t('一键接入', 'Connect'),
         agent.connected ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
       ) as HTMLButtonElement;
-      btn.id = 'agent-toggle-pi';
+      btn.id = `agent-toggle-${agent.id}`;
       btn.type = 'button';
       btn.disabled = isBusy;
       btn.addEventListener('click', () => {
-        void toggleAgentIntegrationAction('pi', !agent.connected);
+        void toggleAgentIntegrationAction(agent.id, !agent.connected);
       });
       actions.append(btn);
     } else if (agent.connectionKind === 'pi-package') {

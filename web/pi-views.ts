@@ -208,13 +208,23 @@ export function markPiCapture(element: HTMLElement, kind: Summary['piCapture']):
 }
 
 export function markClientBadge(element: HTMLElement, client: Summary['client']): void {
-  if (client !== 'dsh') return;
-  const badge = node('small', 'DSH', 'pi-no-history-badge client-dsh-badge');
-  badge.title = t(
-    'DeepSeek Harness（DSH）会话，由 Context Loom 代理捕获。',
-    'DeepSeek Harness (DSH) session captured by the Context Loom proxy.',
-  );
-  element.append(badge);
+  if (client === 'dsh') {
+    const badge = node('small', 'DSH', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'DeepSeek Harness（DSH）会话，由 Context Loom 代理捕获。',
+      'DeepSeek Harness (DSH) session captured by the Context Loom proxy.',
+    );
+    element.append(badge);
+    return;
+  }
+  if (client === 'hermes') {
+    const badge = node('small', 'Hermes', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'Hermes Agent 会话，由 Context Loom 插件捕获或从本地 state.db 同步。',
+      'Hermes Agent session captured by the Context Loom plugin or synced from local state.db.',
+    );
+    element.append(badge);
+  }
 }
 
 // 经过代理的请求都会入库，但会话文件可能不在 Pi 的会话目录里（例如插件自己的目录）。
@@ -230,7 +240,7 @@ export function markNoHistorySession(
   },
 ): void {
   if (
-    session.client === 'dsh' ||
+    (session.client && session.client !== 'pi') ||
     session.source ||
     session.piCapture ||
     session.conflict ||

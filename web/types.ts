@@ -1,4 +1,11 @@
-export type KnownAgentId = 'pi' | 'dsh' | 'claude-code' | 'codex' | 'opencode' | 'gemini-cli';
+export type KnownAgentId =
+  | 'pi'
+  | 'dsh'
+  | 'hermes'
+  | 'claude-code'
+  | 'codex'
+  | 'opencode'
+  | 'gemini-cli';
 
 export interface Summary {
   id: string;
@@ -15,7 +22,7 @@ export interface Summary {
   purpose?: string;
   origin?: 'subagent' | 'side' | 'rewind';
   parentSession?: string | null;
-  source?: 'pi-history' | 'pi-offline' | 'dsh-history' | `${KnownAgentId}-history`;
+  source?: 'pi-history' | 'pi-offline' | 'dsh-history' | 'hermes-sdk' | `${KnownAgentId}-history`;
   piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
   usage?: unknown;
@@ -64,12 +71,13 @@ export interface LoomSettingsResponse {
   };
 }
 
-export type AgentId = 'pi' | 'dsh';
+export type AgentId = 'pi' | 'dsh' | 'hermes';
 
 export type AgentConnectionKind =
   | 'managed-shim'
   | 'pi-package'
   | 'dsh-bundle'
+  | 'hermes-plugin'
   | 'unmanaged-file'
   | 'none';
 
@@ -396,7 +404,7 @@ export interface HomeSessionRow {
     compressedBytes: number;
   };
   localFileArchived?: {
-    kind: 'file' | 'dir';
+    kind: 'file' | 'dir' | 'deferred';
     archiveName: string;
     sha256: string;
     fileCount: number;

@@ -2,14 +2,19 @@ import { spawn } from 'node:child_process';
 import {
   accessSync,
   constants,
+  copyFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { getHermesHomeDir } from './hermes-history.ts';
 import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
 import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
 
@@ -23,12 +28,13 @@ export class AgentToggleError extends Error {
   }
 }
 
-export type AgentId = 'pi' | 'dsh';
+export type AgentId = 'pi' | 'dsh' | 'hermes';
 
 export type AgentConnectionKind =
   | 'managed-shim'
   | 'pi-package'
   | 'dsh-bundle'
+  | 'hermes-plugin'
   | 'unmanaged-file'
   | 'none';
 
@@ -63,6 +69,7 @@ export interface AgentDetectionOptions {
   platform?: NodeJS.Platform;
   piAgentDir?: string;
   dshHomeDir?: string;
+  hermesHomeDir?: string;
   projectRootDir?: string;
   extensionFile?: string;
   runCommand?: (
@@ -73,6 +80,15 @@ export interface AgentDetectionOptions {
 }
 
 const MANAGED_PI_MARKER = '// Managed by Context Loom';
+const MANAGED_HERMES_MARKER_FILE = '.context-loom-managed';
+const HERMES_PLUGIN_NAME = 'context-loom';
+const HERMES_PLUGIN_FILES = [
+  'plugin.yaml',
+  '__init__.py',
+  '_client.py',
+  '_state.py',
+  'README.md',
+] as const;
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
 
@@ -331,10 +347,152 @@ export function detectDshIntegration(options: AgentDetectionOptions = {}): Agent
   };
 }
 
+function parseYamlStringListSection(
+  rawYaml: string,
+  topKey: string,
+  subKey: string,
+): string[] | null {
+  const lines = rawYaml.split(/\r?\n/u);
+  let inTop = false;
+  let topIndent = 0;
+  let inSub = false;
+  let subIndent = 0;
+  let found = false;
+  const items: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (!inTop) {
+      if (indent === 0 && new RegExp(`^${topKey}\\s*:(?:\\s|$)`).test(trimmed)) {
+        inTop = true;
+        topIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= topIndent) {
+      break;
+    }
+
+    if (inSub) {
+      if (indent <= subIndent && !trimmed.startsWith('-')) {
+        inSub = false;
+      } else if (trimmed.startsWith('-')) {
+        const val = trimmed
+          .slice(1)
+          .replace(/\s+#.*$/u, '')
+          .trim()
+          .replace(/^['"]|['"]$/gu, '');
+        if (val) items.push(val);
+        continue;
+      } else {
+        continue;
+      }
+    }
+
+    const subMatch = new RegExp(`^${subKey}\\s*:(.*)$`).exec(trimmed);
+    if (subMatch) {
+      found = true;
+      const rest = (subMatch[1] ?? '').replace(/\s+#.*$/u, '').trim();
+      if (rest.startsWith('[') && rest.endsWith(']')) {
+        const inner = rest.slice(1, -1).trim();
+        if (inner) {
+          for (const part of inner.split(',')) {
+            const val = part.trim().replace(/^['"]|['"]$/gu, '');
+            if (val) items.push(val);
+          }
+        }
+        return items;
+      }
+      if (rest === '[]') return [];
+      inSub = true;
+      subIndent = indent;
+    }
+  }
+  return found ? items : null;
+}
+
+export function isHermesPluginEnabledInConfig(
+  configYaml: string,
+  pluginName = HERMES_PLUGIN_NAME,
+): boolean {
+  const disabled = parseYamlStringListSection(configYaml, 'plugins', 'disabled') ?? [];
+  if (disabled.includes(pluginName)) return false;
+  const enabled = parseYamlStringListSection(configYaml, 'plugins', 'enabled');
+  return Array.isArray(enabled) && enabled.includes(pluginName);
+}
+
+export function detectHermesIntegration(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const binaryPath = findExecutableOnPath('hermes', env, platform);
+  const configDir = options.hermesHomeDir
+    ? resolve(options.hermesHomeDir)
+    : getHermesHomeDir(env, platform);
+  const configDirExists = existsSync(configDir);
+  const installed = Boolean(binaryPath || configDirExists);
+
+  const pluginDir = join(configDir, 'plugins', HERMES_PLUGIN_NAME);
+  const manifestPath = join(pluginDir, 'plugin.yaml');
+  const pluginInstalled = existsSync(manifestPath);
+  const managedInstall = existsSync(join(pluginDir, MANAGED_HERMES_MARKER_FILE));
+
+  let enabledInConfig = false;
+  const configPath = join(configDir, 'config.yaml');
+  if (existsSync(configPath)) {
+    try {
+      enabledInConfig = isHermesPluginEnabledInConfig(readFileSync(configPath, 'utf8'));
+    } catch {
+      enabledInConfig = false;
+    }
+  }
+
+  const connected = pluginInstalled && enabledInConfig;
+  const canToggle = Boolean(binaryPath);
+
+  let note: string | undefined;
+  if (!installed) {
+    note = 'Hermes Agent ("hermes") was not detected on PATH or under ~/.hermes.';
+  } else if (!binaryPath) {
+    note =
+      'Found ~/.hermes data directory, but the "hermes" CLI is not on PATH. Add hermes to PATH to toggle the plugin automatically.';
+  } else if (pluginInstalled && !enabledInConfig) {
+    note =
+      'Context Loom plugin is installed under ~/.hermes/plugins/context-loom but currently disabled. Click Connect or run "hermes plugins enable context-loom".';
+  } else if (connected && !managedInstall) {
+    note =
+      'Installed via Hermes Marketplace / manual install. Disconnecting disables the plugin without deleting its directory.';
+  }
+
+  return {
+    id: 'hermes',
+    name: 'Hermes Agent',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind: connected ? 'hermes-plugin' : 'none',
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'hermes plugins install context-loom --enable',
+    uninstallCommand: 'hermes plugins remove context-loom',
+  };
+}
+
 export function detectAgentIntegrations(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus[] {
-  return [detectPiIntegration(options), detectDshIntegration(options)];
+  return [
+    detectPiIntegration(options),
+    detectDshIntegration(options),
+    detectHermesIntegration(options),
+  ];
 }
 
 function defaultRunCommand(
@@ -495,6 +653,87 @@ export async function toggleAgentIntegration(
         message: request.enabled
           ? `Connected DSH profile "${profile}". Restart DSH for the bundle to activate.`
           : `Disconnected DSH profile "${profile}". Restart DSH to unload the bundle.`,
+      };
+    }
+
+    if (request.agent === 'hermes') {
+      const current = detectHermesIntegration(options);
+      if (!current.binaryPath) {
+        throw new AgentToggleError('Hermes CLI ("hermes") was not found on PATH', 400);
+      }
+      const runCmd = options.runCommand ?? defaultRunCommand;
+      const rootDir = resolve(options.projectRootDir ?? projectRoot);
+      const pluginDir = join(current.configDir, 'plugins', HERMES_PLUGIN_NAME);
+      const markerPath = join(pluginDir, MANAGED_HERMES_MARKER_FILE);
+      const childEnv: NodeJS.ProcessEnv = {
+        ...env,
+        HERMES_HOME: current.configDir,
+      };
+
+      if (request.enabled) {
+        const pluginExists = existsSync(join(pluginDir, 'plugin.yaml'));
+        const isManaged = existsSync(markerPath);
+        if (!pluginExists || isManaged) {
+          const sourceDir = join(rootDir, 'extensions', 'hermes');
+          if (!existsSync(join(sourceDir, 'plugin.yaml'))) {
+            throw new AgentToggleError(
+              `Bundled Hermes plugin files were not found under ${sourceDir}`,
+              500,
+            );
+          }
+          mkdirSync(pluginDir, { recursive: true });
+          for (const filename of HERMES_PLUGIN_FILES) {
+            copyFileSync(join(sourceDir, filename), join(pluginDir, filename));
+          }
+          writeFileSync(markerPath, '# Managed by Context Loom\n', 'utf8');
+        }
+        const outcome = await runCmd(
+          current.binaryPath,
+          ['plugins', 'enable', HERMES_PLUGIN_NAME],
+          childEnv,
+        );
+        if (outcome.exitCode !== 0) {
+          const detail = (outcome.stderr || outcome.stdout)
+            .trim()
+            .split(/\r?\n/u)
+            .slice(-4)
+            .join(' ');
+          throw new AgentToggleError(
+            `hermes plugins enable failed (exit ${outcome.exitCode})${detail ? `: ${detail}` : ''}`,
+            500,
+          );
+        }
+        const updated = detectHermesIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected Hermes Agent plugin. Start a new Hermes session or restart Hermes for changes to take effect.',
+        };
+      }
+
+      const outcome = await runCmd(
+        current.binaryPath,
+        ['plugins', 'disable', HERMES_PLUGIN_NAME],
+        childEnv,
+      );
+      if (outcome.exitCode !== 0) {
+        const detail = (outcome.stderr || outcome.stdout)
+          .trim()
+          .split(/\r?\n/u)
+          .slice(-4)
+          .join(' ');
+        throw new AgentToggleError(
+          `hermes plugins disable failed (exit ${outcome.exitCode})${detail ? `: ${detail}` : ''}`,
+          500,
+        );
+      }
+      if (existsSync(markerPath)) {
+        rmSync(pluginDir, { recursive: true, force: true });
+      }
+      const updated = detectHermesIntegration(options);
+      return {
+        agent: updated,
+        message: 'Disconnected Hermes Agent plugin. Restart Hermes to unload it.',
       };
     }
 
