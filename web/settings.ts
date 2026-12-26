@@ -186,6 +186,18 @@ async function toggleAgentIntegrationAction(
               'Disconnected managed Pi extension. Restart Pi or run /reload.',
             ),
       );
+    } else if (agent === 'hermes') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 Hermes Agent 插件，新开或重启 Hermes 会话后生效',
+              'Connected Hermes Agent plugin. Start a new session or restart Hermes to apply.',
+            )
+          : t(
+              '已断开 Hermes Agent 插件，重启 Hermes 后生效',
+              'Disconnected Hermes Agent plugin. Restart Hermes to unload.',
+            ),
+      );
     } else {
       const profileName = profile ?? 'web';
       showToast(

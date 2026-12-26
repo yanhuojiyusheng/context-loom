@@ -532,6 +532,48 @@ test('detectHermesIntegration and toggleAgentIntegration protect unmanaged Marke
     ),
     false,
   );
+  // Nested keys named `enabled` under plugins.entries must not shadow or clear top-level plugins.enabled.
+  assert.equal(
+    isHermesPluginEnabledInConfig(
+      [
+        'plugins:',
+        '  enabled:',
+        '  - context-loom',
+        '  entries:',
+        '    other-plugin:',
+        '      enabled: []',
+        '',
+      ].join('\n'),
+    ),
+    true,
+  );
+  assert.equal(
+    isHermesPluginEnabledInConfig(
+      [
+        'plugins:',
+        '  entries:',
+        '    other-plugin:',
+        '      enabled: []',
+        '  enabled:',
+        '    - context-loom',
+        '',
+      ].join('\n'),
+    ),
+    true,
+  );
+  assert.equal(
+    isHermesPluginEnabledInConfig(
+      [
+        'plugins:',
+        '  entries:',
+        '    other-plugin:',
+        '      enabled:',
+        '        - context-loom',
+        '',
+      ].join('\n'),
+    ),
+    false,
+  );
 
   const root = makeTempDir('loom-hermes-int-');
   try {

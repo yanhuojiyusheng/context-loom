@@ -355,6 +355,7 @@ function parseYamlStringListSection(
   const lines = rawYaml.split(/\r?\n/u);
   let inTop = false;
   let topIndent = 0;
+  let childIndent: number | null = null;
   let inSub = false;
   let subIndent = 0;
   let found = false;
@@ -379,8 +380,9 @@ function parseYamlStringListSection(
 
     if (inSub) {
       if (indent <= subIndent && !trimmed.startsWith('-')) {
-        inSub = false;
-      } else if (trimmed.startsWith('-')) {
+        break;
+      }
+      if (trimmed.startsWith('-')) {
         const val = trimmed
           .slice(1)
           .replace(/\s+#.*$/u, '')
@@ -388,9 +390,17 @@ function parseYamlStringListSection(
           .replace(/^['"]|['"]$/gu, '');
         if (val) items.push(val);
         continue;
-      } else {
-        continue;
       }
+      continue;
+    }
+
+    if (childIndent === null) {
+      childIndent = indent;
+    } else if (indent < childIndent) {
+      childIndent = indent;
+    }
+    if (indent !== childIndent) {
+      continue;
     }
 
     const subMatch = new RegExp(`^${subKey}\\s*:(.*)$`).exec(trimmed);

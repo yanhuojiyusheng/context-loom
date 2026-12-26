@@ -6,7 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createLoomServer } from '../src/server.ts';
-import { buildWrapEnv, parseWrapArgs, resolveWrapDescriptor, runWrapCommand } from '../src/wrap.ts';
+import {
+  buildWrapEnv,
+  parseWrapArgs,
+  resolveWrapDescriptor,
+  runWrapCommand,
+  wrapUsage,
+} from '../src/wrap.ts';
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -104,6 +110,24 @@ test('resolveWrapDescriptor and buildWrapEnv preserve custom upstreams and preve
   assert.equal(
     builtOverride.env.OPENAI_BASE_URL,
     'http://127.0.0.1:18900/proxy/@codex/https%3A%2F%2Foverride.example.com%2Fv1',
+  );
+
+  // Hermes preset uses standard OpenAI/Anthropic defaults and appears in wrap usage help.
+  const hermes = resolveWrapDescriptor('hermes');
+  assert.equal(hermes.id, 'hermes');
+  assert.match(wrapUsage, /\bhermes\b/);
+  const builtHermes = buildWrapEnv({
+    loomBaseUrl: 'http://127.0.0.1:18900',
+    descriptor: hermes,
+    baseEnv: { PATH: '/usr/bin' },
+  });
+  assert.equal(
+    builtHermes.env.OPENAI_BASE_URL,
+    'http://127.0.0.1:18900/proxy/@hermes/https%3A%2F%2Fapi.openai.com%2Fv1',
+  );
+  assert.equal(
+    builtHermes.env.ANTHROPIC_BASE_URL,
+    'http://127.0.0.1:18900/proxy/@hermes/https%3A%2F%2Fapi.anthropic.com',
   );
 });
 

@@ -22,6 +22,7 @@ Supported presets (--agent or inferred from <command>):
   codex         (codex)       OPENAI_BASE_URL    -> https://api.openai.com/v1
   opencode      (opencode)    OPENAI_BASE_URL, ANTHROPIC_BASE_URL
   gemini-cli    (gemini)      GOOGLE_GEMINI_BASE_URL -> https://generativelanguage.googleapis.com
+  hermes        (hermes)      OPENAI_BASE_URL, ANTHROPIC_BASE_URL
 
 Options:
   --agent <id>       Override the detected agent preset

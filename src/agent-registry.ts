@@ -74,7 +74,7 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
     wrapEnv: [
       {
         envVar: 'OPENAI_BASE_URL',
-        defaultUpstream: 'https://openrouter.ai/api/v1',
+        defaultUpstream: 'https://api.openai.com/v1',
       },
       {
         envVar: 'ANTHROPIC_BASE_URL',
