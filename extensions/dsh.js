@@ -10,6 +10,5 @@ const plugin = await import(target.href);
 
 export const name = plugin.name;
 export const inject = plugin.inject;
-export const Config = plugin.Config;
 export const apply = plugin.apply;
 export default plugin.default;

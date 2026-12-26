@@ -20,10 +20,10 @@ import {
   matchProxyEndpoint,
 } from '../shared/proxy-transport.ts';
 import { createDshLoomCommand } from './command.ts';
-import { Config, type DshLoomConfig, validateDshLoomConfig } from './config.ts';
+import { type DshLoomConfig, validateDshLoomConfig } from './config.ts';
 import type { DshCordisContext, DshGenerateOptions } from './types.ts';
 
-export { Config, type DshLoomConfig } from './config.ts';
+export { type DshLoomConfig, validateDshLoomConfig } from './config.ts';
 export const name = 'context-loom';
 export const inject = ['llm'] as const;
 
@@ -370,4 +370,4 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
 }
 
 export const apply = createDshProxyPlugin();
-export default { name, inject, Config, apply };
+export default { name, inject, apply };

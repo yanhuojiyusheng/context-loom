@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context Loom",
+    "description": "Inspect model requests, prompt diffs, token breakdowns, and costs through a local HTTP proxy."
+  }
+}

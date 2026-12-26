@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context Loom",
+    "description": "通过本地 HTTP 代理实时查看模型请求、上下文 Diff、Token 构成与费用统计。"
+  }
+}

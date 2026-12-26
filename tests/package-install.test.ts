@@ -102,13 +102,15 @@ test('packed npm package runs from node_modules without TypeScript type strippin
   try {
     const source = join(workspace, 'source');
     mkdirSync(source);
-    for (const dir of ['bin', 'extensions', 'src', 'web']) {
+    for (const dir of ['bin', 'extensions', 'locale', 'src', 'web']) {
       cpSync(join(root, dir), join(source, dir), { recursive: true });
     }
     mkdirSync(join(source, 'scripts'));
     copyFileSync(join(root, 'scripts', 'build.ts'), join(source, 'scripts', 'build.ts'));
     for (const file of [
       'package.json',
+      'cordis.patch.yml',
+      'icon.svg',
       'tsconfig.json',
       'tsconfig.build.json',
       'tsconfig.web.json',
@@ -143,8 +145,15 @@ test('packed npm package runs from node_modules without TypeScript type strippin
     const files = packed.files.map((file) => file.path);
     for (const required of [
       'bin/loom.js',
+      'cordis.patch.yml',
+      'icon.svg',
+      'locale/en.json',
+      'locale/zh.json',
       'extensions/pi.js',
+      'extensions/dsh.js',
       'dist/extensions/pi.js',
+      'dist/extensions/dsh/plugin.js',
+      'dist/extensions/shared/proxy-transport.js',
       'dist/src/cli.js',
       'dist/src/storage-worker.js',
       'dist/src/pi-detail-worker.js',
@@ -192,6 +201,8 @@ test('packed npm package runs from node_modules without TypeScript type strippin
     assert.ok(existsSync(join(installed, 'extensions', 'pi.js')));
     const installedPackage = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8')) as {
       pi: { extensions: string[] };
+      dsh: { manifestVersion: number; bundle: { patch: string } };
+      icon: string;
     };
     const extensionEntry = installedPackage.pi.extensions[0];
     assert.ok(extensionEntry);
@@ -200,6 +211,24 @@ test('packed npm package runs from node_modules without TypeScript type strippin
     assert.ok(existsSync(extensionFile));
     const extension = (await import(pathToFileURL(extensionFile).href)) as { default?: unknown };
     assert.equal(typeof extension.default, 'function');
+
+    assert.equal(installedPackage.dsh.manifestVersion, 1);
+    assert.equal(installedPackage.dsh.bundle.patch, './cordis.patch.yml');
+    assert.equal(installedPackage.icon, './icon.svg');
+    assert.ok(existsSync(join(installed, 'cordis.patch.yml')));
+    assert.ok(existsSync(join(installed, 'icon.svg')));
+    assert.ok(existsSync(join(installed, 'locale', 'en.json')));
+    assert.ok(existsSync(join(installed, 'locale', 'zh.json')));
+    const dshPlugin = (await import(pathToFileURL(join(installed, 'extensions/dsh.js')).href)) as {
+      name?: unknown;
+      inject?: unknown;
+      apply?: unknown;
+      Config?: unknown;
+    };
+    assert.equal(dshPlugin.name, 'context-loom');
+    assert.deepEqual(dshPlugin.inject, ['llm']);
+    assert.equal(typeof dshPlugin.apply, 'function');
+    assert.equal(dshPlugin.Config, undefined);
     const cost = (await import(pathToFileURL(join(installed, 'dist/src/cost.js')).href)) as object;
     assert.ok(cost, 'prices.json must load from the installed package');
     for (const worker of ['storage-worker.js', 'pi-detail-worker.js']) {

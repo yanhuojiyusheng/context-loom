@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { Config } from '../extensions/dsh/config.ts';
+import { validateDshLoomConfig } from '../extensions/dsh/config.ts';
 import { createDshProxyPlugin, inject, name } from '../extensions/dsh/plugin.ts';
 import type {
   DshCommandDefinition,
@@ -124,33 +124,33 @@ function createMockCordis(options: {
   return { ctx, listeners, commands, runStream, dispose };
 }
 
-test('DSH plugin entry module exports Cordis metadata and Standard Schema Config', async () => {
+test('DSH plugin entry module exports Cordis metadata and validates config options', async () => {
   const entry = (await import(
     pathToFileURL(join(process.cwd(), 'extensions', 'dsh.js')).href
   )) as Record<string, unknown>;
   assert.equal(entry.name, name);
   assert.deepEqual(entry.inject, inject);
   assert.equal(typeof entry.apply, 'function');
-  assert.equal(entry.Config, Config);
+  assert.equal('Config' in entry, false);
   assert.ok(entry.default && typeof entry.default === 'object');
 
-  const defaults = Config['~standard'].validate(undefined);
-  assert.equal(defaults.issues, undefined);
-  assert.deepEqual(defaults.value, {
+  const defaults = validateDshLoomConfig(undefined);
+  assert.equal('issues' in defaults, false);
+  assert.deepEqual('value' in defaults ? defaults.value : undefined, {
     enabled: true,
     autoStart: true,
     includeAuxiliary: true,
   });
 
-  const validCustom = Config['~standard'].validate({
+  const validCustom = validateDshLoomConfig({
     enabled: false,
     autoStart: false,
     includeAuxiliary: false,
     baseUrl: 'http://127.0.0.1:19001/',
     dataDir: '/tmp/custom-loom',
   });
-  assert.equal(validCustom.issues, undefined);
-  assert.deepEqual(validCustom.value, {
+  assert.equal('issues' in validCustom, false);
+  assert.deepEqual('value' in validCustom ? validCustom.value : undefined, {
     enabled: false,
     autoStart: false,
     includeAuxiliary: false,
@@ -158,11 +158,11 @@ test('DSH plugin entry module exports Cordis metadata and Standard Schema Config
     dataDir: '/tmp/custom-loom',
   });
 
-  const invalidHost = Config['~standard'].validate({ baseUrl: 'https://example.com' });
-  assert.ok(invalidHost.issues && invalidHost.issues.length > 0);
+  const invalidHost = validateDshLoomConfig({ baseUrl: 'https://example.com' });
+  assert.ok('issues' in invalidHost && invalidHost.issues.length > 0);
 
-  const unknownKey = Config['~standard'].validate({ unknownOption: 123 });
-  assert.ok(unknownKey.issues && unknownKey.issues.length > 0);
+  const unknownKey = validateDshLoomConfig({ unknownOption: 123 });
+  assert.ok('issues' in unknownKey && unknownKey.issues.length > 0);
 });
 
 test('DSH plugin isolates concurrent llm/stream calls, bypasses non-inference endpoints, and cleans up on dispose', async () => {

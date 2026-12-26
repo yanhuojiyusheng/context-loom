@@ -1,7 +1,7 @@
 {
   "name": "context-loom",
   "version": "0.1.5",
-  "description": "Local HTTP proxy, real-time context inspector, and proxy-side context editor for Pi coding agent",
+  "description": "Local HTTP proxy, real-time context inspector, and proxy-side context editor for Pi and DeepSeek Harness (DSH)",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/yanhuojiyusheng/context-loom#readme",
@@ -16,10 +16,20 @@
     "pi-package",
     "pi-coding-agent",
     "pi-extensions",
+    "dsh-plugin",
+    "deepseek-harness",
     "llm-proxy",
     "context-editor"
   ],
   "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./extensions/dsh.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
   "packageManager": "pnpm@11.25.0",
   "engines": {
     "node": ">=24.0.0"
@@ -30,9 +40,19 @@
     ],
     "image": "https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png"
   },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
     "bin/loom.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
     "extensions/pi.js",
+    "extensions/dsh.js",
     "dist/extensions/**/*.js",
     "dist/src/*.js",
     "dist/src/prices.json",
