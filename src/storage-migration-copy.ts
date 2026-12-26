@@ -106,6 +106,9 @@ const additiveSchema12Tables = [
   'context_edits',
   'context_presets',
   'pi_cleaned_sessions',
+  'dsh_sources',
+  'dsh_cleaned_sessions',
+  'dsh_sync_state',
 ] as const;
 const additiveSchema12TableSet: ReadonlySet<string> = new Set(additiveSchema12Tables);
 
