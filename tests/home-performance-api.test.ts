@@ -2743,7 +2743,7 @@ test('captured purge blocked by active Pi sources reports the active-session hin
     assert.equal(purgeRes.status, 409);
     const body = (await purgeRes.json()) as { error: string; activeBlocked: string[] };
     assert.deepEqual(body.activeBlocked, ['s']);
-    assert.match(body.error, /active in a running Pi process/);
+    assert.match(body.error, /active Pi history sources/);
   });
 });
 

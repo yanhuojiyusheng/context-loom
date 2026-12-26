@@ -1759,8 +1759,8 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           new Error(
             isTrashPurge
               ? t(
-                  `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法永久清空，请先在 Pi 中关闭或切换会话。`,
-                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be purged. Close or switch away in Pi first.`,
+                  `${result.activeBlocked.length} 个会话仍关联活跃的 Pi 历史来源，暂未永久清空，请先清理对应的活跃 Pi 会话。`,
+                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session still has' : 'sessions still have'} active Pi history sources and could not be purged. Remove or clean the active Pi sources first.`,
                 )
               : t(
                   `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,

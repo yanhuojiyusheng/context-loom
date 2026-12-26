@@ -721,7 +721,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 409, {
           error:
             activeBlocked.length > 0
-              ? 'The selected session is active in a running Pi process and was not cleared.'
+              ? 'The selected session still has active Pi history sources and was not cleared. Remove or clean its active Pi sources first.'
               : 'The selected session has an in-progress request and was not cleared.',
           ...publicBody,
         });
