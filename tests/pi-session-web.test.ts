@@ -822,7 +822,7 @@ test('home overview updates preserve loaded session rows while the request list 
   pending.resolve(Response.json(overrides[homePath]));
   await tick();
   assert.match(app.el('sessions').text(), /Kept session/);
-  assert.equal(app.el('sessions').children[0]?.children[2]?.text(), '4');
+  assert.equal(app.el('sessions').children[0]?.children[3]?.text(), '4');
   overrides[homePath] = { ...summary, total: 0, rows: [] };
   await app.poll();
   assert.match(app.el('session-count').text(), /^0 个会话/);
@@ -2882,7 +2882,7 @@ test('home recent model uses the latest known response model when Pi bodies and 
     undefined,
     [],
   );
-  assert.equal(view.el('sessions').children[0]?.children[5]?.text(), 'codex/gpt-6.1-sol');
+  assert.equal(view.el('sessions').children[0]?.children[6]?.text(), 'codex/gpt-6.1-sol');
 });
 
 test('Pi 当前 is the rightmost tab and shows live context without loading a request snapshot', async () => {
@@ -3537,7 +3537,7 @@ test('token totals switch to M and B at three million with three decimals', asyn
   const tokens = new Map(
     view
       .el('sessions')
-      .children.map((row) => [row.children[1]?.children[0]?.title, row.children[3]?.text()]),
+      .children.map((row) => [row.children[1]?.children[0]?.title, row.children[4]?.text()]),
   );
   assert.equal(tokens.get('small'), '2,999,999');
   assert.equal(tokens.get('million'), '3.000M');
@@ -6254,7 +6254,7 @@ test('home list shows elapsed update times and refreshes them while polling', as
     })),
   );
   await view.poll();
-  const times = () => view.el('sessions').children.map((row) => row.children[6]?.text());
+  const times = () => view.el('sessions').children.map((row) => row.children[7]?.text());
   assert.deepEqual(times(), [
     '0s',
     '59s',
@@ -6297,10 +6297,10 @@ test('home list orders all session sources by their newest update', async () => 
     ['conflict', 'combined', 'history', 'proxy', 'old', 'unknown'],
   );
   assert.equal(
-    rows[1]?.children[6]?.title,
+    rows[1]?.children[7]?.title,
     new Date('2026-01-05T00:00:00Z').toLocaleString('zh-CN'),
   );
-  assert.equal(rows[5]?.children[6]?.text(), '—');
+  assert.equal(rows[5]?.children[7]?.text(), '—');
 });
 
 test('home list distinguishes interrupted records from usage coverage', async () => {
@@ -8073,17 +8073,21 @@ test('home table highlights selected rows, supports select-cell click, and sets 
   const firstRow = rows[0]!;
   const secondRow = rows[1]!;
 
-  // Cell classes, sublines, model tooltip, and Pi-only token tooltip.
-  assert.match(firstRow.children[2]?.className ?? '', /\bsession-num-col\b/);
-  assert.match(firstRow.children[2]?.children[0]?.className ?? '', /\bsession-subline\b/);
-  assert.equal(firstRow.children[2]?.children[0]?.textContent, '1 条残缺');
+  // Cell classes, agent column, sublines, model tooltip, and Pi-only token tooltip.
+  assert.match(firstRow.children[2]?.className ?? '', /\bsession-agent-col\b/);
+  assert.equal(firstRow.children[2]?.text(), '代理');
+  assert.match(secondRow.children[2]?.className ?? '', /\bsession-agent-col\b/);
+  assert.equal(secondRow.children[2]?.text(), 'Pi');
+  assert.match(firstRow.children[3]?.className ?? '', /\bsession-num-col\b/);
   assert.match(firstRow.children[3]?.children[0]?.className ?? '', /\bsession-subline\b/);
-  assert.equal(firstRow.children[3]?.children[0]?.textContent, '（3/4）');
+  assert.equal(firstRow.children[3]?.children[0]?.textContent, '1 条残缺');
   assert.match(firstRow.children[4]?.children[0]?.className ?? '', /\bsession-subline\b/);
-  assert.equal(firstRow.children[4]?.children[0]?.textContent, '（2/4）');
-  assert.match(firstRow.children[5]?.className ?? '', /\bsession-model-col\b/);
-  assert.equal(firstRow.children[5]?.title, 'opendesign/deepseek-v4.1-flash-eco');
-  assert.match(secondRow.children[3]?.title ?? '', /来自 Pi 历史记录/);
+  assert.equal(firstRow.children[4]?.children[0]?.textContent, '（3/4）');
+  assert.match(firstRow.children[5]?.children[0]?.className ?? '', /\bsession-subline\b/);
+  assert.equal(firstRow.children[5]?.children[0]?.textContent, '（2/4）');
+  assert.match(firstRow.children[6]?.className ?? '', /\bsession-model-col\b/);
+  assert.equal(firstRow.children[6]?.title, 'opendesign/deepseek-v4.1-flash-eco');
+  assert.match(secondRow.children[4]?.title ?? '', /来自 Pi 历史记录/);
 
   // Clicking the checkbox cell toggles selection and highlights the row.
   const firstSelectCell = firstRow.children[0]!;
@@ -8108,6 +8112,118 @@ test('home table highlights selected rows, supports select-cell click, and sets 
   selectAll.listeners.change?.();
   assert.doesNotMatch(firstRow.className, /\bis-selected\b/);
   assert.doesNotMatch(secondRow.className, /\bis-selected\b/);
+});
+
+test('home table Agent column renders Pi, DSH, and Proxy badges on regular and duplicate-group rows', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const dupPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=duplicates';
+  const dshRow = {
+    key: 'session:dsh-1',
+    sessionId: 'dsh-1',
+    sourceId: null,
+    conflict: false,
+    client: 'dsh' as const,
+    sessionName: 'Shared Title',
+    firstUser: 'Hello from DSH',
+    question: null,
+    requests: 2,
+    interrupted: 0,
+    tokens: 1200,
+    tokenCount: 2,
+    model: 'deepseek-chat',
+    updated: '2026-12-26T06:00:00Z',
+    cost: { amount: 0.01, covered: 2, count: 2 },
+  };
+  const piRow = {
+    key: 'session:pi-1',
+    sessionId: 'pi-1',
+    sourceId: null,
+    conflict: false,
+    client: 'pi' as const,
+    sessionName: 'Shared Title',
+    firstUser: 'Hello from Pi',
+    question: null,
+    requests: 3,
+    interrupted: 0,
+    tokens: 2400,
+    tokenCount: 3,
+    model: 'claude-sonnet-4-5',
+    updated: '2026-12-26T05:00:00Z',
+    cost: { amount: 0.02, covered: 3, count: 3 },
+  };
+  const proxyRow = {
+    key: 'session:proxy-1',
+    sessionId: 'proxy-1',
+    sourceId: null,
+    conflict: false,
+    sessionName: 'Raw Proxy Session',
+    firstUser: 'curl test',
+    question: null,
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    model: 'gpt-4o',
+    updated: '2026-12-26T04:00:00Z',
+    cost: { amount: 0.001, covered: 1, count: 1 },
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 3,
+      trashTotal: 0,
+      selectableTotal: 3,
+      rows: [dshRow, piRow, proxyRow],
+      workspaces: [],
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
+    [dupPath]: () => ({
+      format: 'summary',
+      total: 1,
+      duplicateGroupTotal: 1,
+      duplicateSessionTotal: 2,
+      olderDuplicateTotal: 1,
+      trashTotal: 0,
+      selectableTotal: 2,
+      groups: [
+        {
+          groupKey: 'title:shared title',
+          title: 'Shared Title',
+          count: 2,
+          totalRequests: 5,
+          totalTokens: 3600,
+          totalCost: 0.03,
+          costCovered: 5,
+          latestUpdated: '2026-12-26T06:00:00Z',
+          rows: [dshRow, piRow],
+        },
+      ],
+      rows: [],
+      workspaces: [],
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
+  });
+
+  const rows = app.el('sessions').children;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0]?.children[2]?.text(), 'DSH');
+  assert.doesNotMatch(rows[0]?.children[1]?.text() ?? '', /\bDSH\b/);
+  assert.equal(rows[1]?.children[2]?.text(), 'Pi');
+  assert.equal(rows[2]?.children[2]?.text(), '代理');
+
+  // Switch to Duplicate Titles filter: group row shows deduplicated DSH + Pi badges.
+  app.el('quick-filter-duplicates').listeners.click?.();
+  await tick();
+  const groupRows = app.el('sessions').children;
+  assert.equal(groupRows.length, 1);
+  assert.match(groupRows[0]?.children[2]?.className ?? '', /\bsession-agent-col\b/);
+  assert.match(groupRows[0]?.children[2]?.text() ?? '', /DSH/);
+  assert.match(groupRows[0]?.children[2]?.text() ?? '', /Pi/);
 });
 
 test('delete and purge modals support selecting Loom-only or Pi-history category', async () => {

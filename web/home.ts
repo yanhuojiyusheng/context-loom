@@ -1,3 +1,4 @@
+import { createSessionAgentCell, resolveSessionAgent } from './agent-icon.js';
 import { activeChartModelFilter, clearChartModelFilter, renderOverview } from './charts.js';
 import {
   ApiResponseError,
@@ -23,7 +24,6 @@ import {
 } from './format.js';
 import { displayModel, displayProvider, displaySessionTitle, locale, t } from './i18n.js';
 import {
-  markClientBadge,
   markNoHistorySession,
   markPiCapture,
   piState,
@@ -2807,7 +2807,6 @@ function renderHomeSummary(): void {
       title.append(badge);
     }
     if (isDeleted) title.append(node('small', formatTrashBadge(data), 'session-coverage'));
-    markClientBadge(title, data.client);
     markNoHistorySession(title, data);
     if (data.source && data.conflict)
       title.append(
@@ -2892,7 +2891,8 @@ function renderHomeSummary(): void {
       time.dataset.updatedAt = data.updated;
       time.title = new Date(data.updated).toLocaleString(locale());
     }
-    row.append(selectCell, title, count, tokens, cost, modelCell, time);
+    const agentCell = createSessionAgentCell([resolveSessionAgent(data)]);
+    row.append(selectCell, title, agentCell, count, tokens, cost, modelCell, time);
     return row;
   };
 
@@ -3042,7 +3042,18 @@ function renderHomeSummary(): void {
         timeCell.title = new Date(group.latestUpdated).toLocaleString(locale());
       }
 
-      groupRow.append(selectCell, titleCell, reqCell, tokCell, costCell, modelCell, timeCell);
+      const groupAgents = group.rows.map((item) => resolveSessionAgent(item));
+      const agentCell = createSessionAgentCell(groupAgents);
+      groupRow.append(
+        selectCell,
+        titleCell,
+        agentCell,
+        reqCell,
+        tokCell,
+        costCell,
+        modelCell,
+        timeCell,
+      );
       list.append(groupRow);
 
       if (isExpanded) {
@@ -3152,7 +3163,7 @@ function renderHomeSummary(): void {
         : activeEmptyText,
       'empty',
     );
-    cell.setAttribute('colspan', '7');
+    cell.setAttribute('colspan', '8');
     row.append(cell);
     list.append(row);
   }
@@ -3302,9 +3313,9 @@ export function renderHomeList(): void {
       badge.title = t(`工作目录：${fallbackCwd}`, `Workspace: ${fallbackCwd}`);
       title.append(badge);
     }
-    markClientBadge(title, items[0]?.client);
+    const rowClient = items.map((item) => item.client).find(Boolean);
     markNoHistorySession(title, {
-      client: items[0]?.client,
+      client: rowClient,
       source,
       piCapture: items[0]?.piCapture,
       requests: items.length,
@@ -3439,7 +3450,14 @@ export function renderHomeList(): void {
       const date = new Date(time.time);
       if (Number.isFinite(date.getTime())) timeCell.title = date.toLocaleString(locale());
     }
-    row.append(selectCell, title, requestCell, tokenCell, costCell, modelCell, timeCell);
+    const agentCell = createSessionAgentCell([
+      resolveSessionAgent({
+        client: rowClient,
+        source,
+        piCapture: items[0]?.piCapture,
+      }),
+    ]);
+    row.append(selectCell, title, agentCell, requestCell, tokenCell, costCell, modelCell, timeCell);
     list.append(row);
   }
   syncHomeSelectionControls();
@@ -3454,7 +3472,7 @@ export function renderHomeList(): void {
       ),
       'empty',
     );
-    cell.setAttribute('colspan', '7');
+    cell.setAttribute('colspan', '8');
     row.append(cell);
     list.append(row);
   }

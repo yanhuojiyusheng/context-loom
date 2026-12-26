@@ -544,6 +544,7 @@ export function createPiProxyExtension(
     if (direct && !stopped) reportBypass(request.id, 'service_not_ready');
     const headers = {
       ...options?.headers,
+      'x-loom-client': 'pi',
       'x-loom-session': sessionId,
       'x-loom-request-id': request.id,
       'x-loom-payload-id': request.id,

@@ -10,6 +10,7 @@
 ### Added
 
 - Added `GET /api/agents` and `POST /api/agents/toggle` endpoints for detecting installed Pi / DSH runtimes and managing local integrations safely without overwriting unmanaged extension files or running Pi packages.
+- Added a dedicated **Agent** column to the Home sessions table displaying Pi, DSH, and generic local proxy badges (including deduplicated badges on duplicate-title group rows), and stamped `x-loom-client: pi` from the Pi extension.
 
 - Added transparent `llm/stream` + `AsyncLocalStorage` proxy capture for DSH (`deepseek-official`, `deepseek-account`, and `dsh-llm-pi-ai` routes) with automatic direct-upstream failover on `ECONNREFUSED` or unavailable Loom service and clean HMR teardown.
 - Added the `/loom` slash command (`status`, `open`, `start`, `stop`, `restart`, `help`) inside DSH when the `commands` service is mounted, plus per-profile configuration options in `cordis.patch.yml` (`enabled`, `autoStart`, `includeAuxiliary`, `baseUrl`, `dataDir`).

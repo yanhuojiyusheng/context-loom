@@ -414,7 +414,7 @@ test('home paginates sessions and retains links', async () => {
   const items = Array.from({ length: 41 }, (_, index) => record(`r${index}`, `s${index}`));
   const { el } = await page('', items);
   assert.equal(el('sessions').children.length, 20);
-  assert.equal(el('sessions').children[0]?.children[2]?.textContent, '1');
+  assert.equal(el('sessions').children[0]?.children[3]?.textContent, '1');
   let controls = el('session-pagination').children;
   assert.equal(controls[0]?.disabled, true);
   assert.equal(controls[1]?.disabled, true);
@@ -562,14 +562,14 @@ test('home token totals count complete usage and identify missing data', async (
   ];
   const { el } = await page('', items);
   const rows = el('sessions').children;
-  const partial = rows[0]?.children[3];
+  const partial = rows[0]?.children[4];
   assert.equal(partial?.text(), '1,025（1/2）');
   assert.match(partial?.title ?? '', /1\/2 次请求有完整用量/);
-  assert.equal(rows[1]?.children[3]?.text(), '0');
-  assert.equal(rows[2]?.children[3]?.text(), '未知');
+  assert.equal(rows[1]?.children[4]?.text(), '0');
+  assert.equal(rows[2]?.children[4]?.text(), '未知');
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   assert.match(html, /Token 使用总数/);
-  assert.doesNotMatch(html, /<th scope="col">Agent<\/th>/);
+  assert.match(html, /<th scope="col" class="session-agent-col">Agent<\/th>/);
 });
 
 test('session titles use the pi name, then the first user message, then the id', async () => {
