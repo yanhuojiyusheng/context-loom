@@ -1208,6 +1208,16 @@ async function deleteSelectedHomeSessions(): Promise<void> {
       ? homeOlderDuplicateDshTotal
       : homeSelectableDshTotal
     : chosen.filter((item) => item.hasDshHistory === true).length;
+  const selectedHermesCount = isAllMatching
+    ? scope.agent === 'hermes'
+      ? (availableDshCount ?? 0)
+      : 0
+    : chosen.filter((item) => item.hasHermesHistory === true).length;
+  const selectedPureDshCount = isAllMatching
+    ? scope.agent === 'hermes'
+      ? 0
+      : (availableDshCount ?? 0)
+    : chosen.filter((item) => item.hasDshHistory === true && !item.hasHermesHistory).length;
   const availableLoomCount = isAllMatching
     ? (allBreakdown?.loomOnlyCount ?? null)
     : chosen.length - (availablePiCount ?? 0);
@@ -1488,32 +1498,72 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     const hasArchivableDsh =
       !isTrashPurge && state.includeLoom && availableDshCount !== null && availableDshCount > 0;
     const hasArchivablePi = !isTrashPurge && state.includePi;
+    const isHermesOnlyLocal = selectedHermesCount > 0 && selectedPureDshCount === 0;
+    const isDshOnlyLocal = selectedHermesCount === 0;
     if (hasArchivableDsh && archiveDshFiles) {
-      details.push(
-        t(
-          `${availableDshCount} 个本地 Agent 会话（DSH / Hermes）将联动清理：DSH 目录将压缩转存到回收站（7 天内可原位恢复）；Hermes 会话将在彻底清空回收站或 7 天到期时通过官方 hermes sessions delete 命令同步删除。`,
-          `${availableDshCount} local agent ${availableDshCount === 1 ? 'session' : 'sessions'} (DSH / Hermes) will also be cleaned: DSH directories are archived into Trash (restorable in place for 7 days); Hermes sessions are deleted via the official hermes sessions delete CLI when permanently purged or after 7 days.`,
-        ),
-      );
-      details.push(
-        t(
-          '正在运行中的会话会被自动拦截并提示无法删除，请先关闭该会话。',
-          'Sessions currently active in a running agent process are automatically blocked from deletion; close them first.',
-        ),
-      );
+      if (isDshOnlyLocal) {
+        details.push(
+          t(
+            `${availableDshCount} 个 DSH 本地会话目录将压缩转存到 Loom 回收站并从 DSH 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
+            `Local DSH session directories for ${availableDshCount} ${availableDshCount === 1 ? 'session' : 'sessions'} will be archived into Loom Trash and removed from DSH's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
+          ),
+        );
+        details.push(
+          t(
+            '正在 DSH 进程中运行的会话会被自动拦截并提示无法删除，请先关闭该会话。',
+            'Sessions currently active in a running DSH process are automatically blocked from deletion; close them in DSH first.',
+          ),
+        );
+      } else if (isHermesOnlyLocal) {
+        details.push(
+          t(
+            `${selectedHermesCount} 个 Hermes 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 hermes sessions delete 命令同步删除，期间可在回收站无损恢复。`,
+            `${selectedHermesCount} Hermes ${selectedHermesCount === 1 ? 'session' : 'sessions'} will be deleted via the official hermes sessions delete CLI when permanently purged or after ${trashRetentionDays} days; restore losslessly from Trash until then.`,
+          ),
+        );
+        details.push(
+          t(
+            '正在 Hermes 进程中运行的会话会被自动拦截并保留在回收站中，请先结束当前对话轮次。',
+            'Sessions with active turns in Hermes are automatically blocked and kept in Trash until the turn finishes.',
+          ),
+        );
+      } else {
+        details.push(
+          t(
+            `${availableDshCount} 个本地 Agent 会话（DSH / Hermes）将联动清理：DSH 目录将压缩转存到回收站（${trashRetentionDays} 天内可原位恢复）；Hermes 会话将在彻底清空回收站或 ${trashRetentionDays} 天到期时通过官方 hermes sessions delete 命令同步删除。`,
+            `${availableDshCount} local agent ${availableDshCount === 1 ? 'session' : 'sessions'} (DSH / Hermes) will also be cleaned: DSH directories are archived into Trash (restorable in place for ${trashRetentionDays} days); Hermes sessions are deleted via the official hermes sessions delete CLI when permanently purged or after ${trashRetentionDays} days.`,
+          ),
+        );
+        details.push(
+          t(
+            '正在运行中的会话会被自动拦截并提示无法删除，请先关闭该会话。',
+            'Sessions currently active in a running agent process are automatically blocked from deletion; close them first.',
+          ),
+        );
+      }
     }
     const extraOption =
       hasArchivablePi && hasArchivableDsh
         ? {
             id: 'archive-pi-files',
-            label: t(
-              '同时清理 Pi / DSH / Hermes 本地会话（7 天内可在回收站恢复）',
-              'Also delete local Pi / DSH / Hermes sessions (restorable from Trash for 7 days)',
-            ),
-            hint: t(
-              '正在运行中的会话会被拦截；Hermes 会话在彻底清空回收站或到期时调用 hermes sessions delete 删除。',
-              'Active sessions are blocked; Hermes sessions are deleted via hermes sessions delete on permanent purge or expiry.',
-            ),
+            label: isDshOnlyLocal
+              ? t(
+                  '同时移走 Pi / DSH 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
+                  'Also move local Pi / DSH session files into Loom Trash (restorable in place for 7 days)',
+                )
+              : t(
+                  '同时清理 Pi / DSH / Hermes 本地会话（7 天内可在回收站恢复）',
+                  'Also delete local Pi / DSH / Hermes sessions (restorable from Trash for 7 days)',
+                ),
+            hint: isDshOnlyLocal
+              ? t(
+                  '正在 Pi 或 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
+                  'Sessions currently active in a running Pi or DSH process will be blocked automatically.',
+                )
+              : t(
+                  '正在运行中的会话会被拦截；Hermes 会话在彻底清空回收站或到期时调用 hermes sessions delete 删除。',
+                  'Active sessions are blocked; Hermes sessions are deleted via hermes sessions delete on permanent purge or expiry.',
+                ),
             checked: archivePiFiles || archiveDshFiles,
             onToggle: (checked: boolean) => {
               archivePiFiles = checked;
@@ -1539,14 +1589,34 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           : hasArchivableDsh
             ? {
                 id: 'archive-dsh-files',
-                label: t(
-                  '同时清理 DSH / Hermes 本地会话（7 天内可在回收站恢复）',
-                  'Also delete local DSH / Hermes sessions (restorable from Trash for 7 days)',
-                ),
-                hint: t(
-                  'DSH 目录将托管至回收站；Hermes 会话在彻底清空回收站或 7 天到期时调用 hermes sessions delete 删除。',
-                  'DSH directories are archived in Trash; Hermes sessions are deleted via hermes sessions delete on permanent purge or 7-day expiry.',
-                ),
+                label: isDshOnlyLocal
+                  ? t(
+                      '同时移走 DSH 本地会话目录（转存至 Loom 回收站，7 天内可原位恢复）',
+                      'Also move local DSH session directories into Loom Trash (restorable in place for 7 days)',
+                    )
+                  : isHermesOnlyLocal
+                    ? t(
+                        '同时在彻底清空回收站时同步删除 Hermes 会话（7 天内可恢复）',
+                        'Also delete Hermes sessions via Hermes CLI on permanent Trash purge (restorable for 7 days)',
+                      )
+                    : t(
+                        '同时清理 DSH / Hermes 本地会话（7 天内可在回收站恢复）',
+                        'Also delete local DSH / Hermes sessions (restorable from Trash for 7 days)',
+                      ),
+                hint: isDshOnlyLocal
+                  ? t(
+                      '正在 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
+                      'Sessions currently active in a running DSH process will be blocked automatically.',
+                    )
+                  : isHermesOnlyLocal
+                    ? t(
+                        '移入回收站时不会修改 state.db；彻底清空回收站或 7 天到期时将调用 hermes sessions delete 删除。',
+                        'Hermes state.db stays untouched while in Trash; permanent purge or 7-day expiry runs hermes sessions delete.',
+                      )
+                    : t(
+                        'DSH 目录将托管至回收站；Hermes 会话在彻底清空回收站或 7 天到期时调用 hermes sessions delete 删除。',
+                        'DSH directories are archived in Trash; Hermes sessions are deleted via hermes sessions delete on permanent purge or 7-day expiry.',
+                      ),
                 checked: archiveDshFiles,
                 onToggle: (checked: boolean) => {
                   archiveDshFiles = checked;
@@ -2847,6 +2917,11 @@ function renderHomeSummary(): void {
         : (data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl') ||
           (data.agentSource?.status === 'available' &&
             (data.agentSource?.backend !== 'sqlite' || data.agentSource?.agent === 'hermes')),
+    hasHermesHistory:
+      homeView === 'trash'
+        ? data.trashKind === 'agent' &&
+          (data.agentSource?.agent === 'hermes' || data.client === 'hermes')
+        : data.agentSource?.status === 'available' && data.agentSource?.agent === 'hermes',
   });
 
   const buildSummaryRow = (

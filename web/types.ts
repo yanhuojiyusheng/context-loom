@@ -598,6 +598,7 @@ export interface HomeSelectionEntry {
   sourceId: string | null;
   hasPiHistory: boolean;
   hasDshHistory?: boolean;
+  hasHermesHistory?: boolean;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
