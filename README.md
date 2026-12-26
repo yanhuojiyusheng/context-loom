@@ -319,3 +319,5 @@ Detailed technical docs (English primary, with Simplified Chinese translations u
 ## License
 
 Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`LicenseRef-MITNC-1.0`, source-available: MIT-style permissive terms excluding Anthropic, PBC and its affiliates). See [LICENSE](https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE). Upstream pricing catalog data retains its original MIT license in [src/PI-PRICE-LICENSE.txt](https://github.com/yanhuojiyusheng/context-loom/blob/main/src/PI-PRICE-LICENSE.txt).
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.

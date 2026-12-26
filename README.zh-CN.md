@@ -319,3 +319,5 @@ pnpm test:pi       # 真实 Pi 端到端验收（需联网安装固定版本 Pi�
 ## 许可证
 
 本项目采用 **MIT + NO CLAUDE License (`MITNC-1.0`)**（`LicenseRef-MITNC-1.0`，source-available，基于 MIT 条款但排除 Anthropic, PBC 及其关联方），完整条款见 [LICENSE](https://github.com/yanhuojiyusheng/context-loom/blob/main/LICENSE)。价格表上游数据保留其原始 MIT 许可，见 [src/PI-PRICE-LICENSE.txt](https://github.com/yanhuojiyusheng/context-loom/blob/main/src/PI-PRICE-LICENSE.txt)。
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
