@@ -225,6 +225,91 @@ test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and
     // Session records endpoint does not ask PiSync to prioritize a DSH session.
     const sessionState = await storage.sessionRecordPage('dsh-sess-1');
     assert.equal(sessionState.prioritizeHistory, false);
+
+    // Send a Pi request and a generic proxy request to verify backend agent filtering & scoped delete.
+    const piRes = await fetch(`${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-session': 'pi-sess-1',
+        'x-loom-client': 'pi',
+      },
+      body: JSON.stringify({
+        model: 'deepseek-flash',
+        max_tokens: 16,
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello from Pi' }],
+      }),
+    });
+    assert.equal(piRes.status, 200);
+    await piRes.text();
+
+    const proxyRes = await fetch(
+      `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/v1/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-loom-session': 'proxy-sess-1',
+        },
+        body: JSON.stringify({
+          model: 'deepseek-flash',
+          max_tokens: 16,
+          stream: true,
+          messages: [{ role: 'user', content: 'Hello from curl' }],
+        }),
+      },
+    );
+    assert.equal(proxyRes.status, 200);
+    await proxyRes.text();
+
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const allRes = await fetch(`${loomBase}/api/home/sessions?format=summary`);
+      const all = (await allRes.json()) as { rows: HomeRow[] };
+      if (
+        all.rows.some((r) => r.sessionId === 'pi-sess-1') &&
+        all.rows.some((r) => r.sessionId === 'proxy-sess-1')
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const dshOnly = (await (
+      await fetch(`${loomBase}/api/home/sessions?format=summary&agent=dsh`)
+    ).json()) as { rows: HomeRow[]; total: number };
+    assert.deepEqual(
+      dshOnly.rows.map((r) => r.sessionId),
+      ['dsh-sess-1'],
+    );
+    const piOnly = (await (
+      await fetch(`${loomBase}/api/home/sessions?format=summary&agent=pi`)
+    ).json()) as { rows: HomeRow[]; total: number };
+    assert.deepEqual(
+      piOnly.rows.map((r) => r.sessionId),
+      ['pi-sess-1'],
+    );
+    const proxyOnly = (await (
+      await fetch(`${loomBase}/api/home/sessions?format=summary&agent=proxy`)
+    ).json()) as { rows: HomeRow[]; total: number };
+    assert.deepEqual(
+      proxyOnly.rows.map((r) => r.sessionId),
+      ['proxy-sess-1'],
+    );
+
+    const invalidAgentRes = await fetch(`${loomBase}/api/home/sessions?format=summary&agent=bogus`);
+    assert.equal(invalidAgentRes.status, 400);
+
+    // Scoped allMatching delete with agent=dsh removes only DSH sessions.
+    const deleteDshRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ allMatching: true, agent: 'dsh' }),
+    });
+    assert.equal(deleteDshRes.status, 200);
+    const remaining = (await (
+      await fetch(`${loomBase}/api/home/sessions?format=summary`)
+    ).json()) as { rows: HomeRow[] };
+    assert.deepEqual(remaining.rows.map((r) => r.sessionId).sort(), ['pi-sess-1', 'proxy-sess-1']);
   } finally {
     await close(loom);
     await close(upstream);

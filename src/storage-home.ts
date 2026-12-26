@@ -11,6 +11,7 @@ import {
 import { parseDshOrigin, parseLoomClient, parseLoomParentSession } from './dsh-wire.ts';
 import {
   type HomeIndex,
+  type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
   type HomeSessionDeleteKind,
   type HomeSessionRow,
@@ -227,6 +228,7 @@ export type HomeSessionDeleteInput =
       model?: string;
       provider?: string;
       filter?: HomeSessionDeleteFilter;
+      agent?: HomeSessionAgentFilter;
     };
 
 export interface HomeDeletePiSourceCandidate {
@@ -274,6 +276,7 @@ export function resolveHomeDeletePiSources(
             input.model ?? '',
             input.provider ?? '',
             input.filter ?? '',
+            input.agent ?? '',
           );
     const seen = new Set<string>();
     const results: HomeDeletePiSourceCandidate[] = [];
@@ -351,6 +354,7 @@ export function deleteHomeSessions(
           input.model ?? '',
           input.provider ?? '',
           input.filter ?? '',
+          input.agent ?? '',
         );
   const deleted: string[] = [];
   const purged: Array<{ sessionId: string; sourceId: string; path: string }> = [];
@@ -1578,6 +1582,8 @@ export function listTrashedSessions(
             input.kind ?? 'all',
             input.model ?? '',
             input.provider ?? '',
+            '',
+            input.agent ?? '',
           );
     const seen = new Set<string>();
     const results: TrashedSessionRecord[] = [];
@@ -2386,6 +2392,8 @@ export function purgeTrashedSessions(
             input.kind ?? 'all',
             input.model ?? '',
             input.provider ?? '',
+            '',
+            input.agent ?? '',
           );
     const seen = new Set<string>();
     const items: Array<{

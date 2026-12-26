@@ -518,6 +518,7 @@ export interface PiSyncStatus {
 
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
 export type HomeView = 'active' | 'trash';
+export type HomeSessionAgentFilter = '' | 'pi' | 'dsh' | 'proxy';
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'

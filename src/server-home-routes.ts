@@ -2,9 +2,11 @@ import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
 import {
+  type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
   type HomeSessionQuickFilter,
   type HomeSessionView,
+  isHomeSessionAgentFilter,
   isHomeSessionDeleteFilter,
   isHomeSessionQuickFilter,
 } from './home-index.ts';
@@ -302,6 +304,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             kind?: 'all' | 'loom' | 'pi';
             model?: string;
             provider?: string;
+            filter?: HomeSessionDeleteFilter;
+            agent?: HomeSessionAgentFilter;
           };
       let touchesPi = false;
       if (allMatching) {
@@ -337,6 +341,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           return true;
         }
         const deleteFilter: HomeSessionDeleteFilter = rawFilter;
+        const rawAgent = body.agent === undefined ? '' : body.agent;
+        if (!isHomeSessionAgentFilter(rawAgent)) {
+          json(res, 400, { error: 'Invalid agent' });
+          return true;
+        }
+        const agentFilter: HomeSessionAgentFilter = rawAgent;
         deleteInput = {
           allMatching: true,
           query,
@@ -345,6 +355,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           ...(model ? { model } : {}),
           ...(provider ? { provider } : {}),
           ...(deleteFilter ? { filter: deleteFilter } : {}),
+          ...(agentFilter ? { agent: agentFilter } : {}),
         };
         touchesPi = kind !== 'loom';
       } else {
@@ -647,6 +658,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             kind?: 'all' | 'loom' | 'pi';
             model?: string;
             provider?: string;
+            agent?: HomeSessionAgentFilter;
           };
       if (allMatching) {
         const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -675,6 +687,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           return true;
         }
         const kind = rawKind ?? 'all';
+        const rawAgent = body.agent === undefined ? '' : body.agent;
+        if (!isHomeSessionAgentFilter(rawAgent)) {
+          json(res, 400, { error: 'Invalid agent' });
+          return true;
+        }
+        const agentFilter: HomeSessionAgentFilter = rawAgent;
         purgeInput = {
           allMatching: true,
           query,
@@ -682,6 +700,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           ...(kind !== 'all' ? { kind } : {}),
           ...(model ? { model } : {}),
           ...(provider ? { provider } : {}),
+          ...(agentFilter ? { agent: agentFilter } : {}),
         };
       } else {
         const list = Array.isArray(body.sessions) ? body.sessions : null;
@@ -753,6 +772,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               kind?: 'all' | 'loom' | 'pi';
               model?: string;
               provider?: string;
+              agent?: HomeSessionAgentFilter;
             };
         if (body.allMatching === true) {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -786,6 +806,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
           const kind = rawKind ?? 'all';
+          const rawAgent = body.agent === undefined ? '' : body.agent;
+          if (!isHomeSessionAgentFilter(rawAgent)) {
+            json(res, 400, { error: 'Invalid agent' });
+            return true;
+          }
+          const agentFilter: HomeSessionAgentFilter = rawAgent;
           restoreInput = {
             allMatching: true,
             query,
@@ -793,6 +819,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             ...(kind !== 'all' ? { kind } : {}),
             ...(model ? { model } : {}),
             ...(provider ? { provider } : {}),
+            ...(agentFilter ? { agent: agentFilter } : {}),
           };
         } else {
           const list = Array.isArray(body.sessions) ? body.sessions : null;
@@ -1176,6 +1203,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         return true;
       }
       const filter: HomeSessionQuickFilter = rawFilter;
+      const rawAgent = (params.get('agent') ?? '').trim();
+      if (!isHomeSessionAgentFilter(rawAgent)) {
+        json(res, 400, { error: 'Invalid agent' });
+        return true;
+      }
+      const agent: HomeSessionAgentFilter = rawAgent;
       if (params.get('format') === 'summary') {
         const result = await storage.homeSummaryPage(
           page,
@@ -1188,6 +1221,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           model,
           provider,
           filter,
+          agent,
         );
         warmHomeCache();
         const hiddenRows = await storage.listHiddenPiSessions();

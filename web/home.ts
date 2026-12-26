@@ -37,6 +37,7 @@ import type {
   HomeCostTotal,
   HomeDuplicateGroup,
   HomeSelectionEntry,
+  HomeSessionAgentFilter,
   HomeSessionDeleteKind,
   HomeSessionQuickFilter,
   HomeSessionRow,
@@ -147,6 +148,8 @@ let sessionModelFilter = '';
 let sessionProviderFilter = '';
 let homeRenderedModel = '';
 let homeRenderedProvider = '';
+let sessionAgentFilter: HomeSessionAgentFilter = '';
+let homeRenderedAgent: HomeSessionAgentFilter = '';
 let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 let sessionSearchComposing = false;
 let homeSessionOrder: { sessionId: string; sourceId: string | null }[] = [];
@@ -244,6 +247,7 @@ interface HomeControlElements {
   homeViewActiveButton: HTMLButtonElement;
   homeViewTrashButton: HTMLButtonElement;
   sessionWorkspaceSelect: HTMLSelectElement;
+  sessionAgentSelect: HTMLSelectElement | null;
   sessionSearchInput: HTMLInputElement;
   sessionSearchClear: HTMLButtonElement;
   sessionQuickFiltersBar: HTMLElement | null;
@@ -311,6 +315,36 @@ export function syncHomeModelFilter(): void {
   renderSessionModelFilterChip();
   syncHomeSelectionControls();
   if (homeEnv.getSessionId() === null) void homeEnv.onRefresh();
+}
+
+function agentFilterLabel(agent: HomeSessionAgentFilter): string {
+  if (agent === 'pi') return 'Pi';
+  if (agent === 'dsh') return 'DSH';
+  if (agent === 'proxy') return t('代理', 'Proxy');
+  return 'Agent';
+}
+
+function renderAgentFilterControl(): void {
+  const { sessionAgentSelect } = controls();
+  if (!sessionAgentSelect) return;
+  sessionAgentSelect.value = sessionAgentFilter;
+  const label = agentFilterLabel(sessionAgentFilter);
+  sessionAgentSelect.setAttribute('aria-label', t('按 Agent 筛选', 'Filter by Agent'));
+  sessionAgentSelect.title = sessionAgentFilter
+    ? t(`当前仅显示来自「${label}」的会话`, `Showing sessions from ${label}`)
+    : t('按 Agent 筛选', 'Filter by Agent');
+  const proxyOption =
+    typeof sessionAgentSelect.querySelector === 'function'
+      ? (sessionAgentSelect.querySelector('option[value="proxy"]') as HTMLOptionElement | null)
+      : null;
+  if (proxyOption) proxyOption.textContent = t('代理', 'Proxy');
+  if (sessionAgentFilter) addClass(sessionAgentSelect, 'is-filtered');
+  else removeClass(sessionAgentSelect, 'is-filtered');
+  const headerCell = sessionAgentSelect.parentElement;
+  if (headerCell) {
+    if (sessionAgentFilter) addClass(headerCell, 'is-filtered');
+    else removeClass(headerCell, 'is-filtered');
+  }
 }
 
 function renderWorkspaceOptions(): void {
@@ -486,6 +520,7 @@ function applyPendingHomeDeletes(
   model = '',
   provider = '',
   quickFilter: HomeSessionQuickFilter = '',
+  agent: HomeSessionAgentFilter = '',
 ): {
   rows: HomeSessionRow[];
   total: number;
@@ -494,7 +529,7 @@ function applyPendingHomeDeletes(
   selectablePiTotal: number | null;
   selectableLoomTotal: number | null;
 } {
-  const filterKey = allFilterKey(query, workspace, model, provider, quickFilter);
+  const filterKey = allFilterKey(query, workspace, model, provider, quickFilter, agent);
   if (view === 'trash') {
     const purging = pendingKindsFor(pendingPurgeAllOps, filterKey);
     const purgingAll = purging.loom && purging.pi;
@@ -669,6 +704,7 @@ function applyPendingDuplicateGroups(
   workspace: string,
   model: string,
   provider: string,
+  agent: HomeSessionAgentFilter = '',
 ): {
   groups: HomeDuplicateGroup[];
   removed: { total: number; pi: number; loom: number };
@@ -694,7 +730,7 @@ function applyPendingDuplicateGroups(
     loom: 0,
     removed: 0,
   };
-  const filterKey = allFilterKey(query, workspace, model, provider, 'duplicates_older');
+  const filterKey = allFilterKey(query, workspace, model, provider, 'duplicates_older', agent);
   const deleting = pendingKindsFor(pendingDeleteAllOps, filterKey);
   const deletingOlder = deleting.loom || deleting.pi;
   const deletingAllOlder = deleting.loom && deleting.pi;
@@ -1025,6 +1061,7 @@ function syncHomeSelectionControls(): void {
       sessionWorkspace ||
       sessionModelFilter ||
       sessionProviderFilter ||
+      sessionAgentFilter ||
       (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const scopeLabel = hasScopeFilter ? t('全部匹配', 'all matching') : t('全部', 'all');
@@ -1136,6 +1173,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     model: sessionModelFilter,
     provider: sessionProviderFilter,
     quickFilter: sessionQuickFilter,
+    agent: sessionAgentFilter,
   };
   const isTrashPurge = scope.view === 'trash';
   const isOlderDuplicatesAll =
@@ -1175,8 +1213,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
     : '';
   const activeSpec = scope.view === 'active' ? quickFilterSpec(scope.quickFilter) : undefined;
+  const displayedAgentLabel = scope.agent ? agentFilterLabel(scope.agent) : '';
   const filterScopeText = [
     scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
+    displayedAgentLabel ? `来自「${displayedAgentLabel}」的` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
     scope.query ? `匹配「${scope.query}」的` : '',
     isOlderDuplicatesAll
@@ -1187,6 +1227,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   ].join('');
   const filterScopePartsEn = [
     scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
+    displayedAgentLabel ? `from ${displayedAgentLabel}` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
     scope.query ? `matching "${scope.query}"` : '',
     isOlderDuplicatesAll
@@ -1503,6 +1544,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const activeWorkspace = scope.workspace;
   const activeModel = scope.model;
   const activeProvider = scope.provider;
+  const activeAgent = scope.agent;
   const activeDeleteFilter = isOlderDuplicatesAll
     ? 'duplicates_older'
     : scope.view === 'active' && scope.quickFilter !== '' && scope.quickFilter !== 'duplicates'
@@ -1514,6 +1556,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     activeModel,
     activeProvider,
     activeDeleteFilter,
+    activeAgent,
   );
   selectAllMatching = false;
   selectOlderDuplicatesMatching = false;
@@ -1549,6 +1592,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     const renderedWorkspace = homeRenderedWorkspace;
     const renderedModel = homeRenderedModel;
     const renderedProvider = homeRenderedProvider;
+    const renderedAgent = homeRenderedAgent;
     if (renderedView === 'active' && renderedQuickFilter === 'duplicates') {
       const before = homeDuplicateGroups;
       const filtered = applyPendingDuplicateGroups(
@@ -1557,6 +1601,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         renderedWorkspace,
         renderedModel,
         renderedProvider,
+        renderedAgent,
       );
       const beforeStats = duplicateGroupStats(before);
       const afterStats = duplicateGroupStats(filtered.groups);
@@ -1570,6 +1615,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         renderedModel,
         renderedProvider,
         'duplicates_older',
+        renderedAgent,
       );
       const pendingDeleting = pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey);
       const counts = duplicatePendingCounts({
@@ -1591,6 +1637,8 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           renderedWorkspace,
           renderedModel,
           renderedProvider,
+          '',
+          renderedAgent,
         ),
         deleting: pendingDeleting,
         deletingAllOlder: filtered.deletingAllOlder,
@@ -1658,6 +1706,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         renderedModel,
         renderedProvider,
         renderedView === 'active' ? renderedQuickFilter : '',
+        renderedAgent,
       );
       homeState.rows = effective.rows;
       homeSessionTotal = effective.total;
@@ -1683,6 +1732,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           ...(activeModel ? { model: activeModel } : {}),
           ...(activeProvider ? { provider: activeProvider } : {}),
           ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
+          ...(activeAgent ? { agent: activeAgent } : {}),
           ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
         },
       ]
@@ -1831,6 +1881,7 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
     workspace: sessionWorkspace,
     model: sessionModelFilter,
     provider: sessionProviderFilter,
+    agent: sessionAgentFilter,
   };
   const allTotal = Math.max(homeSelectableTotal, homeSelectableEntries.length);
   const isAllMatching = selectAllMatching && allTotal > 0;
@@ -1857,13 +1908,16 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
   const displayedModelLabel = scope.model
     ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
     : '';
+  const displayedAgentLabel = scope.agent ? agentFilterLabel(scope.agent) : '';
   const filterScopeText = [
     scope.workspace ? `路径「${workspaceFilterLabel(scope.workspace)}」中` : '',
+    displayedAgentLabel ? `来自「${displayedAgentLabel}」的` : '',
     displayedModelLabel ? `使用过模型「${displayedModelLabel}」的` : '',
     scope.query ? `匹配「${scope.query}」的` : '',
   ].join('');
   const filterScopePartsEn = [
     scope.workspace ? `in workspace "${workspaceFilterLabel(scope.workspace)}"` : '',
+    displayedAgentLabel ? `from ${displayedAgentLabel}` : '',
     displayedModelLabel ? `using model "${displayedModelLabel}"` : '',
     scope.query ? `matching "${scope.query}"` : '',
   ].filter(Boolean);
@@ -2037,6 +2091,7 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
         ...(selectedKind !== 'all' ? { kind: selectedKind } : {}),
         ...(scope.model ? { model: scope.model } : {}),
         ...(scope.provider ? { provider: scope.provider } : {}),
+        ...(scope.agent ? { agent: scope.agent } : {}),
       }
     : {
         sessions: targetChosen.map((item) => ({
@@ -2201,6 +2256,7 @@ export function initHomeControls(): void {
     homeViewActiveButton: el('home-view-active') as HTMLButtonElement,
     homeViewTrashButton: el('home-view-trash') as HTMLButtonElement,
     sessionWorkspaceSelect: el('session-workspace') as HTMLSelectElement,
+    sessionAgentSelect: document.getElementById('session-agent-filter') as HTMLSelectElement | null,
     sessionSearchInput: el('session-search') as HTMLInputElement,
     sessionSearchClear: el('session-search-clear') as HTMLButtonElement,
     sessionQuickFiltersBar: document.getElementById('session-quick-filters'),
@@ -2236,6 +2292,21 @@ export function initHomeControls(): void {
     elements.sessionWorkspaceSelect.title = sessionWorkspace
       ? workspaceFilterLabel(sessionWorkspace)
       : t('全部路径', 'All Workspaces');
+    syncHomeSelectionControls();
+    void homeEnv.onRefresh();
+  });
+
+  elements.sessionAgentSelect?.addEventListener('change', () => {
+    const raw = elements.sessionAgentSelect?.value.trim() ?? '';
+    const next: HomeSessionAgentFilter =
+      raw === 'pi' || raw === 'dsh' || raw === 'proxy' ? raw : '';
+    if (next === sessionAgentFilter) return;
+    sessionAgentFilter = next;
+    selectAllMatching = false;
+    selectOlderDuplicatesMatching = false;
+    selectedHomeSessions.clear();
+    sessionPage = 0;
+    renderAgentFilterControl();
     syncHomeSelectionControls();
     void homeEnv.onRefresh();
   });
@@ -2570,6 +2641,7 @@ function renderHomeSummary(): void {
   renderOverview([], [], true, [], homePageCapturedCount());
   syncHomeViewControls();
   renderWorkspaceOptions();
+  renderAgentFilterControl();
   renderSessionModelFilterChip();
   const staleSuffix = homeState.rowsStale ? t('（更新中）', ' (updating)') : '';
   const hasActiveFilter = Boolean(
@@ -2577,6 +2649,7 @@ function renderHomeSummary(): void {
       sessionModelFilter ||
       sessionProviderFilter ||
       sessionWorkspace ||
+      sessionAgentFilter ||
       (homeView === 'active' && sessionQuickFilter !== ''),
   );
   const inDuplicateMode = homeView === 'active' && sessionQuickFilter === 'duplicates';
@@ -3087,6 +3160,7 @@ function renderHomeSummary(): void {
         )
       : '';
     const workspaceLabelText = sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
+    const agentLabelText = sessionAgentFilter ? agentFilterLabel(sessionAgentFilter) : '';
     const modelWorkspaceScopeZh =
       modelLabelText && workspaceLabelText
         ? `位于路径「${workspaceLabelText}」且使用过模型「${modelLabelText}」`
@@ -3129,19 +3203,29 @@ function renderHomeSummary(): void {
                   `未找到使用过模型「${modelLabelText}」的会话。`,
                   `No sessions found using model "${modelLabelText}".`,
                 )
-            : workspaceLabelText
+            : agentLabelText
               ? homeState.rowsPending
                 ? t(
-                    `该路径下暂无会话${pendingSuffixZh}。`,
-                    `No sessions in this workspace${pendingSuffixEn}.`,
+                    `未找到来自「${agentLabelText}」的会话${pendingSuffixZh}。`,
+                    `No ${agentLabelText} sessions found${pendingSuffixEn}.`,
                   )
-                : t('该路径下暂无会话。', 'No sessions in this workspace.')
-              : homeState.rowsPending
-                ? t(
-                    '正在准备会话列表，稍后会自动更新。',
-                    'Preparing session list; will update automatically.',
+                : t(
+                    `未找到来自「${agentLabelText}」的会话。`,
+                    `No ${agentLabelText} sessions found.`,
                   )
-                : t('暂无会话。', 'No sessions yet.');
+              : workspaceLabelText
+                ? homeState.rowsPending
+                  ? t(
+                      `该路径下暂无会话${pendingSuffixZh}。`,
+                      `No sessions in this workspace${pendingSuffixEn}.`,
+                    )
+                  : t('该路径下暂无会话。', 'No sessions in this workspace.')
+                : homeState.rowsPending
+                  ? t(
+                      '正在准备会话列表，稍后会自动更新。',
+                      'Preparing session list; will update automatically.',
+                    )
+                  : t('暂无会话。', 'No sessions yet.');
     const cell = node(
       'td',
       homeView === 'trash'
@@ -3157,9 +3241,14 @@ function renderHomeSummary(): void {
                   `回收站中未找到使用过模型「${modelLabelText}」的会话。`,
                   `No trashed sessions found using model "${modelLabelText}".`,
                 )
-              : workspaceLabelText
-                ? t('回收站该路径下暂无会话。', 'No trashed sessions in this workspace.')
-                : t('回收站为空。', 'Trash is empty.')
+              : agentLabelText
+                ? t(
+                    `回收站中未找到来自「${agentLabelText}」的会话。`,
+                    `No trashed ${agentLabelText} sessions found.`,
+                  )
+                : workspaceLabelText
+                  ? t('回收站该路径下暂无会话。', 'No trashed sessions in this workspace.')
+                  : t('回收站为空。', 'Trash is empty.')
         : activeEmptyText,
       'empty',
     );
@@ -3486,6 +3575,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const requestWorkspace = sessionWorkspace;
   const requestModel = sessionModelFilter;
   const requestProvider = sessionProviderFilter;
+  const requestAgent = sessionAgentFilter;
   const requestQuickFilter: HomeSessionQuickFilter =
     requestView === 'active' ? sessionQuickFilter : '';
   const queryParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : '';
@@ -3494,6 +3584,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
   const modelParam = requestModel ? `&model=${encodeURIComponent(requestModel)}` : '';
   const providerParam = requestProvider ? `&provider=${encodeURIComponent(requestProvider)}` : '';
   const filterParam = requestQuickFilter ? `&filter=${encodeURIComponent(requestQuickFilter)}` : '';
+  const agentParam = requestAgent ? `&agent=${encodeURIComponent(requestAgent)}` : '';
   const page = await api<{
     total: number;
     trashTotal?: number;
@@ -3522,7 +3613,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     stale?: boolean;
     pending?: number;
   }>(
-    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}`,
+    `/api/home/sessions?page=${sessionPage}&limit=${sessionsPerPage}&sort=${sessionSort}&dir=${sessionDir}&format=summary${queryParam}${viewParam}${cwdParam}${modelParam}${providerParam}${filterParam}${agentParam}`,
   );
   if (!isCurrentSeq()) return;
   if (page.format === 'summary' && Array.isArray(page.rows)) {
@@ -3562,6 +3653,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
             requestWorkspace,
             requestModel,
             requestProvider,
+            requestAgent,
           )
         : null;
     const nextGroups = duplicateFilter?.groups ?? [];
@@ -3587,6 +3679,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
       requestModel,
       requestProvider,
       'duplicates_older',
+      requestAgent,
     );
     const duplicateSpansMultiplePages =
       (typeof page.duplicateGroupTotal === 'number' ? page.duplicateGroupTotal : page.total) >
@@ -3646,6 +3739,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
               requestWorkspace,
               requestModel,
               requestProvider,
+              '',
+              requestAgent,
             ),
             deleting: pendingKindsFor(pendingDeleteAllOps, duplicateFilterKey),
             deletingAllOlder: duplicateDeletingAllOlder,
@@ -3714,6 +3809,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
             requestModel,
             requestProvider,
             requestQuickFilter,
+            requestAgent,
           );
     const nextDuplicateSessionTotal =
       requestQuickFilter === 'duplicates' ? effective.selectableTotal : 0;
@@ -3834,6 +3930,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeRenderedModel,
         homeRenderedProvider,
         homeRenderedQuickFilter,
+        homeRenderedAgent,
       ]) !==
       JSON.stringify([
         effective.rows,
@@ -3862,6 +3959,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         requestModel,
         requestProvider,
         requestQuickFilter,
+        requestAgent,
       ]);
     homeState.rows = effective.rows;
     homeDuplicateGroups = nextGroups;
@@ -3889,6 +3987,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeRenderedModel = requestModel;
     homeRenderedProvider = requestProvider;
     homeRenderedQuickFilter = requestQuickFilter;
+    homeRenderedAgent = requestAgent;
     piState.sources = effective.rows.flatMap((row) => (row.source ? [row.source] : []));
     piState.sourcesAvailable = true;
     if (sessionPage > Math.max(0, Math.ceil(effective.total / sessionsPerPage) - 1)) {

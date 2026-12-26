@@ -204,7 +204,8 @@ export function applyStaticI18n(): void {
     'Select all items on current page',
   );
   setSelectorText('#home thead th:nth-child(2)', '会话标题', 'Session');
-  setSelectorText('#home thead th.session-agent-col', 'Agent', 'Agent');
+  setAttr('session-agent-filter', 'aria-label', '按 Agent 筛选', 'Filter by Agent');
+  setSelectorText('#session-agent-filter option[value="proxy"]', '代理', 'Proxy');
   setSelectorText('#sort-requests button', '请求数', 'Requests');
   setSelectorText('#sort-tokens button', 'Token 使用总数', 'Total Tokens');
   setSelectorText('#sort-cost button', '估算花费（美元）', 'Est. Cost (USD)');

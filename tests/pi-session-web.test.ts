@@ -8116,6 +8116,10 @@ test('home table highlights selected rows, supports select-cell click, and sets 
 
 test('home table Agent column renders Pi, DSH, and Proxy badges on regular and duplicate-group rows', async () => {
   const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const dshOnlyPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&agent=dsh';
+  const proxyOnlyPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&agent=proxy';
   const dupPath =
     '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&filter=duplicates';
   const dshRow = {
@@ -8180,6 +8184,28 @@ test('home table Agent column renders Pi, DSH, and Proxy badges on regular and d
       pending: 0,
       stale: false,
     }),
+    [dshOnlyPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      rows: [dshRow],
+      workspaces: [],
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
+    [proxyOnlyPath]: () => ({
+      format: 'summary',
+      total: 0,
+      trashTotal: 0,
+      selectableTotal: 0,
+      rows: [],
+      workspaces: [],
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
     [dupPath]: () => ({
       format: 'summary',
       total: 1,
@@ -8224,6 +8250,30 @@ test('home table Agent column renders Pi, DSH, and Proxy badges on regular and d
   assert.match(groupRows[0]?.children[2]?.className ?? '', /\bsession-agent-col\b/);
   assert.match(groupRows[0]?.children[2]?.text() ?? '', /DSH/);
   assert.match(groupRows[0]?.children[2]?.text() ?? '', /Pi/);
+
+  // Turn off duplicate filter and filter via the Agent header dropdown.
+  app.el('quick-filter-duplicates').listeners.click?.();
+  await tick();
+  const agentSelect = app.el('session-agent-filter');
+  agentSelect.value = 'dsh';
+  agentSelect.listeners.change?.();
+  await tick();
+  assert.equal(app.el('sessions').children.length, 1);
+  assert.equal(app.el('sessions').children[0]?.children[2]?.text(), 'DSH');
+  assert.match(agentSelect.className, /\bis-filtered\b/);
+
+  // Empty state for an agent filter mentions that agent cleanly.
+  agentSelect.value = 'proxy';
+  agentSelect.listeners.change?.();
+  await tick();
+  assert.match(app.el('sessions').text(), /未找到来自「代理」的会话/);
+
+  // Resetting to all clears the active filter state.
+  agentSelect.value = '';
+  agentSelect.listeners.change?.();
+  await tick();
+  assert.equal(app.el('sessions').children.length, 3);
+  assert.doesNotMatch(agentSelect.className, /\bis-filtered\b/);
 });
 
 test('delete and purge modals support selecting Loom-only or Pi-history category', async () => {

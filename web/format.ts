@@ -155,8 +155,9 @@ export function allFilterKey(
   model = '',
   provider = '',
   quickFilter = '',
+  agent = '',
 ): string {
-  return JSON.stringify([query, workspace, model, provider, quickFilter]);
+  return JSON.stringify([query, workspace, model, provider, quickFilter, agent]);
 }
 
 export function textOf(value: unknown): string {

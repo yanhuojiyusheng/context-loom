@@ -8,6 +8,7 @@ import {
 } from './cost.ts';
 import {
   HomeIndex,
+  type HomeSessionAgentFilter,
   type HomeSessionQuickFilter,
   type HomeSessionRow,
   type HomeSessionView,
@@ -991,6 +992,7 @@ export class Storage {
     model = '',
     provider = '',
     quickFilter: HomeSessionQuickFilter = '',
+    agent: HomeSessionAgentFilter = '',
   ) {
     const result = this.home().page(
       page,
@@ -1003,6 +1005,7 @@ export class Storage {
       model,
       provider,
       quickFilter,
+      agent,
     );
     if (!this.readOnly) {
       const pendingTitles = [

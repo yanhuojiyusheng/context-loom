@@ -569,7 +569,7 @@ test('home token totals count complete usage and identify missing data', async (
   assert.equal(rows[2]?.children[4]?.text(), '未知');
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   assert.match(html, /Token 使用总数/);
-  assert.match(html, /<th scope="col" class="session-agent-col">Agent<\/th>/);
+  assert.match(html, /<th scope="col" class="session-agent-col"><select id="session-agent-filter"/);
 });
 
 test('session titles use the pi name, then the first user message, then the id', async () => {

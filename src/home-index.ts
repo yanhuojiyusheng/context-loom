@@ -18,6 +18,7 @@ import { isTemporaryWorkspace } from './temporary-workspace.ts';
 
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
+export type HomeSessionAgentFilter = '' | 'pi' | 'dsh' | 'proxy';
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'
@@ -34,6 +35,17 @@ export type HomeSessionDeleteFilter =
   | 'subagent'
   | 'stale_30d'
   | 'stale_90d';
+export function isHomeSessionAgentFilter(value: unknown): value is HomeSessionAgentFilter {
+  return value === '' || value === 'pi' || value === 'dsh' || value === 'proxy';
+}
+export function homeRowAgent(
+  row: Pick<HomeSessionRow, 'client' | 'source' | 'sourceId' | 'piCapture' | 'trashKind'>,
+): 'pi' | 'dsh' | 'proxy' {
+  if (row.client === 'dsh') return 'dsh';
+  if (row.client === 'pi' || row.source || row.sourceId || row.piCapture || row.trashKind === 'pi')
+    return 'pi';
+  return 'proxy';
+}
 export function isHomeSessionQuickFilter(value: unknown): value is HomeSessionQuickFilter {
   return (
     value === '' ||
@@ -636,11 +648,13 @@ export class HomeIndex {
     model = '',
     provider = '',
     deleteFilter: HomeSessionDeleteFilter = '',
+    agent: HomeSessionAgentFilter = '',
   ): Array<{ key: string; sessionId: string; sourceId: string | null }> {
     const needle = query.trim();
     const workspace = cwd.trim();
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
+    const agentFilter: HomeSessionAgentFilter = isHomeSessionAgentFilter(agent) ? agent : '';
     const filter =
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -668,6 +682,7 @@ export class HomeIndex {
       for (const row of statement.iterate(...cwdParams)) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
         if (
           (modelFilter || providerFilter) &&
           !matchesModelFilter(parsed, modelFilter, providerFilter)
@@ -718,9 +733,10 @@ export class HomeIndex {
       `SELECT key, session_id, source_id, cwd, summary FROM home_session_rows WHERE ${filter}${cwdClause}${kindClause}`,
     );
     for (const row of statement.iterate(...cwdParams)) {
-      if (needle || modelFilter || providerFilter || rowQuickMatcher) {
+      if (needle || modelFilter || providerFilter || rowQuickMatcher || agentFilter) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
         if (
           (modelFilter || providerFilter) &&
           !matchesModelFilter(parsed, modelFilter, providerFilter)
@@ -756,6 +772,7 @@ export class HomeIndex {
     model = '',
     provider = '',
     quickFilter: HomeSessionQuickFilter = '',
+    agent: HomeSessionAgentFilter = '',
   ) {
     if (
       !Number.isSafeInteger(page) ||
@@ -774,7 +791,8 @@ export class HomeIndex {
       model.trim().length > 200 ||
       typeof provider !== 'string' ||
       provider.trim().length > 200 ||
-      !isHomeSessionQuickFilter(quickFilter)
+      !isHomeSessionQuickFilter(quickFilter) ||
+      !isHomeSessionAgentFilter(agent)
     )
       throw new Error('Invalid home page');
     const column = fields[sort];
@@ -782,6 +800,7 @@ export class HomeIndex {
     const workspace = cwd.trim();
     const modelFilter = model.trim();
     const providerFilter = provider.trim();
+    const agentFilter: HomeSessionAgentFilter = agent;
     const duplicateMode = quickFilter === 'duplicates' && view === 'active';
     const rowQuickFilter =
       view === 'active' && quickFilter !== '' && quickFilter !== 'duplicates' ? quickFilter : '';
@@ -832,6 +851,7 @@ export class HomeIndex {
         for (const row of statement.iterate()) {
           const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
           if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+          if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
           if (
             (modelFilter || providerFilter) &&
             !matchesModelFilter(parsed, modelFilter, providerFilter)
@@ -997,7 +1017,7 @@ export class HomeIndex {
           pending,
         };
       }
-      if (!needle && !modelFilter && !providerFilter && !rowQuickMatcher) {
+      if (!needle && !modelFilter && !providerFilter && !rowQuickMatcher && !agentFilter) {
         const filter =
           view === 'trash'
             ? "json_extract(summary, '$.loomDeleted') = 1"
@@ -1090,6 +1110,7 @@ export class HomeIndex {
       for (const row of statement.iterate()) {
         const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
         if (needle && !matchesSessionTitle(homeRowTitle(parsed), needle)) continue;
+        if (agentFilter && homeRowAgent(parsed) !== agentFilter) continue;
         if (
           (modelFilter || providerFilter) &&
           !matchesModelFilter(parsed, modelFilter, providerFilter)
