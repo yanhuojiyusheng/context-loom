@@ -121,6 +121,7 @@ let homeDuplicateSessionTotal = 0;
 let homeOlderDuplicateTotal = 0;
 let homeOlderDuplicatePiTotal: number | null = null;
 let homeOlderDuplicateDshTotal: number | null = null;
+let homeOlderDuplicateHermesTotal: number | null = null;
 let homeOlderDuplicateLoomTotal: number | null = null;
 let homeOlderDuplicatePiOnlyGroupTotal = 0;
 let homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -137,6 +138,7 @@ let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
 let homeSelectablePiTotal: number | null = null;
 let homeSelectableDshTotal: number | null = null;
+let homeSelectableHermesTotal: number | null = null;
 let homeSelectableLoomTotal: number | null = null;
 let homePiHistoryTotal: number | null = null;
 
@@ -418,6 +420,7 @@ function setHomeView(next: HomeView): void {
     homeOlderDuplicateTotal = 0;
     homeOlderDuplicatePiTotal = null;
     homeOlderDuplicateDshTotal = null;
+    homeOlderDuplicateHermesTotal = null;
     homeOlderDuplicateLoomTotal = null;
     homeOlderDuplicatePiOnlyGroupTotal = 0;
     homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -1203,21 +1206,24 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const availablePiCount = isAllMatching
     ? (allBreakdown?.piCount ?? null)
     : chosen.filter((item) => item.hasPiHistory).length;
-  const availableDshCount = isAllMatching
-    ? isOlderDuplicatesAll
-      ? homeOlderDuplicateDshTotal
-      : homeSelectableDshTotal
-    : chosen.filter((item) => item.hasDshHistory === true).length;
-  const selectedHermesCount = isAllMatching
-    ? scope.agent === 'hermes'
-      ? (availableDshCount ?? 0)
-      : 0
-    : chosen.filter((item) => item.hasHermesHistory === true).length;
   const selectedPureDshCount = isAllMatching
-    ? scope.agent === 'hermes'
-      ? 0
-      : (availableDshCount ?? 0)
+    ? isOlderDuplicatesAll
+      ? (homeOlderDuplicateDshTotal ?? 0)
+      : (homeSelectableDshTotal ?? 0)
     : chosen.filter((item) => item.hasDshHistory === true && !item.hasHermesHistory).length;
+  const selectedHermesCount = isAllMatching
+    ? isOlderDuplicatesAll
+      ? (homeOlderDuplicateHermesTotal ?? 0)
+      : (homeSelectableHermesTotal ?? 0)
+    : chosen.filter((item) => item.hasHermesHistory === true).length;
+  const hasAllLocalCounts = isOlderDuplicatesAll
+    ? homeOlderDuplicateDshTotal !== null || homeOlderDuplicateHermesTotal !== null
+    : homeSelectableDshTotal !== null || homeSelectableHermesTotal !== null;
+  const availableDshCount = isAllMatching
+    ? hasAllLocalCounts
+      ? selectedPureDshCount + selectedHermesCount
+      : null
+    : chosen.filter((item) => item.hasDshHistory === true).length;
   const availableLoomCount = isAllMatching
     ? (allBreakdown?.loomOnlyCount ?? null)
     : chosen.length - (availablePiCount ?? 0);
@@ -3892,12 +3898,14 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     selectableTotal?: number;
     selectablePiTotal?: number;
     selectableDshTotal?: number;
+    selectableHermesTotal?: number;
     selectableLoomTotal?: number;
     duplicateGroupTotal?: number;
     duplicateSessionTotal?: number;
     olderDuplicateTotal?: number;
     olderDuplicatePiTotal?: number;
     olderDuplicateDshTotal?: number;
+    olderDuplicateHermesTotal?: number;
     olderDuplicateLoomTotal?: number;
     olderDuplicatePiOnlyGroupTotal?: number;
     olderDuplicatePiOnlyNewestPiTotal?: number;
@@ -3936,6 +3944,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
       typeof page.selectablePiTotal === 'number' ? page.selectablePiTotal : null;
     const rawSelectableDsh =
       typeof page.selectableDshTotal === 'number' ? page.selectableDshTotal : null;
+    const rawSelectableHermes =
+      typeof page.selectableHermesTotal === 'number' ? page.selectableHermesTotal : null;
     const rawPiHistoryTotal =
       typeof page.activePiTotal === 'number' || typeof page.trashPiTotal === 'number'
         ? (typeof page.activePiTotal === 'number' ? page.activePiTotal : 0) +
@@ -4271,6 +4281,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeOlderDuplicatePiTotal = nextOlderDuplicatePiTotal;
     homeOlderDuplicateDshTotal =
       typeof page.olderDuplicateDshTotal === 'number' ? page.olderDuplicateDshTotal : null;
+    homeOlderDuplicateHermesTotal =
+      typeof page.olderDuplicateHermesTotal === 'number' ? page.olderDuplicateHermesTotal : null;
     homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
     homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
     homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
@@ -4281,6 +4293,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeSelectableTotal = effective.selectableTotal;
     homeSelectablePiTotal = effective.selectablePiTotal;
     homeSelectableDshTotal = rawSelectableDsh;
+    homeSelectableHermesTotal = rawSelectableHermes;
     homeSelectableLoomTotal = effective.selectableLoomTotal;
     homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;

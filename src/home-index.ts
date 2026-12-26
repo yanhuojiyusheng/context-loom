@@ -1027,6 +1027,14 @@ export class HomeIndex {
             ).length,
           0,
         );
+        const selectableHermesTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows.filter(
+              (r) => r.agentSource?.agent === 'hermes' && r.agentSource?.status === 'available',
+            ).length,
+          0,
+        );
         const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
         const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
         const olderDuplicatePiTotal = allGroups.reduce(
@@ -1040,6 +1048,16 @@ export class HomeIndex {
               .slice(1)
               .filter(
                 (r) => r.dshSource?.status === 'available' && r.dshSource?.backend === 'jsonl',
+              ).length,
+          0,
+        );
+        const olderDuplicateHermesTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows
+              .slice(1)
+              .filter(
+                (r) => r.agentSource?.agent === 'hermes' && r.agentSource?.status === 'available',
               ).length,
           0,
         );
@@ -1084,12 +1102,14 @@ export class HomeIndex {
           selectableTotal: duplicateSessionTotal,
           selectablePiTotal,
           selectableDshTotal,
+          selectableHermesTotal,
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
           olderDuplicateTotal,
           olderDuplicatePiTotal,
           olderDuplicateDshTotal,
+          olderDuplicateHermesTotal,
           olderDuplicateLoomTotal,
           olderDuplicatePiOnlyGroupTotal,
           olderDuplicatePiOnlyNewestPiTotal,
@@ -1127,9 +1147,11 @@ export class HomeIndex {
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 THEN 1 ELSE 0 END), 0) AS active_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.dshSource.status') = 'available' AND json_extract(summary, '$.dshSource.backend') = 'jsonl' THEN 1 ELSE 0 END), 0) AS active_dsh_total,
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'hermes' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_hermes_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'hermes' OR json_extract(summary, '$.client') = 'hermes') THEN 1 ELSE 0 END), 0) AS trash_hermes_total
             FROM home_session_rows
             WHERE 1=1${cwdClause}`,
           )
@@ -1138,9 +1160,11 @@ export class HomeIndex {
               active_total?: number;
               active_pi_total?: number;
               active_dsh_total?: number;
+              active_hermes_total?: number;
               trash_total?: number;
               trash_pi_total?: number;
               trash_dsh_total?: number;
+              trash_hermes_total?: number;
             }
           | undefined;
         const workspaces = this.db
@@ -1162,12 +1186,15 @@ export class HomeIndex {
         const activeTotal = Number(counts?.active_total ?? 0);
         const activePiTotal = Number(counts?.active_pi_total ?? 0);
         const activeDshTotal = Number(counts?.active_dsh_total ?? 0);
+        const activeHermesTotal = Number(counts?.active_hermes_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
         const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
         const trashDshTotal = Number(counts?.trash_dsh_total ?? 0);
+        const trashHermesTotal = Number(counts?.trash_hermes_total ?? 0);
         const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
         const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
         const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
+        const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
         const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
@@ -1178,6 +1205,7 @@ export class HomeIndex {
           selectableTotal,
           selectablePiTotal,
           selectableDshTotal,
+          selectableHermesTotal,
           selectableLoomTotal,
           workspaces,
           rows: rows.map((row) => {
@@ -1196,9 +1224,11 @@ export class HomeIndex {
       let activeTotal = 0;
       let activePiTotal = 0;
       let activeDshTotal = 0;
+      let activeHermesTotal = 0;
       let trashTotal = 0;
       let trashPiTotal = 0;
       let trashDshTotal = 0;
+      let trashHermesTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
@@ -1243,11 +1273,18 @@ export class HomeIndex {
           trashTotal++;
           if (parsed.trashKind === 'pi') trashPiTotal++;
           if (parsed.trashKind === 'dsh') trashDshTotal++;
+          if (
+            parsed.trashKind === 'agent' &&
+            (parsed.agentSource?.agent === 'hermes' || parsed.client === 'hermes')
+          )
+            trashHermesTotal++;
         } else {
           activeTotal++;
           if (parsed.source?.status === 'available') activePiTotal++;
           if (parsed.dshSource?.status === 'available' && parsed.dshSource?.backend === 'jsonl')
             activeDshTotal++;
+          if (parsed.agentSource?.agent === 'hermes' && parsed.agentSource?.status === 'available')
+            activeHermesTotal++;
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
@@ -1277,6 +1314,7 @@ export class HomeIndex {
       const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
       const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
       const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
+      const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
       const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
@@ -1287,6 +1325,7 @@ export class HomeIndex {
         selectableTotal,
         selectablePiTotal,
         selectableDshTotal,
+        selectableHermesTotal,
         selectableLoomTotal,
         workspaces,
         rows: matched,
