@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { constants, zstdCompressSync } from 'node:zlib';
@@ -489,13 +489,17 @@ describe('dsh-history', () => {
   });
 
   it('resolves configuredDshRoots from DSH_HOME and LOOM_DSH_SESSION_DIRS', () => {
+    const customDsh = resolve('/tmp/custom-dsh');
+    const extraA = resolve('/tmp/extra-a');
+    const extraB = resolve('/tmp/extra-b');
+    const defaultSessions = join(customDsh, 'sessions');
     const roots = configuredDshRoots({
-      DSH_HOME: '/tmp/custom-dsh',
-      LOOM_DSH_SESSION_DIRS: '/tmp/extra-a:/tmp/extra-b:/tmp/custom-dsh/sessions',
+      DSH_HOME: customDsh,
+      LOOM_DSH_SESSION_DIRS: [extraA, extraB, defaultSessions].join(delimiter),
     });
-    assert.ok(roots.includes('/tmp/custom-dsh/sessions'));
-    assert.ok(roots.includes('/tmp/extra-a'));
-    assert.ok(roots.includes('/tmp/extra-b'));
+    assert.ok(roots.includes(defaultSessions));
+    assert.ok(roots.includes(extraA));
+    assert.ok(roots.includes(extraB));
     assert.equal(roots.length, 3);
   });
 

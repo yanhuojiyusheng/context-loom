@@ -12,7 +12,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip, gzip } from 'node:zlib';
 import { DSH_DELETION_RESIDUE_INFIX, DSH_LEASE_FILENAME } from './dsh-history.ts';
@@ -58,6 +58,27 @@ function isInsideRoot(root: string, candidate: string): boolean {
     !rel.startsWith(`..${sep}`) &&
     !rel.startsWith('../')
   );
+}
+
+function canonicalizeRestoreTarget(
+  matchedRoot: { configuredRoot: string; resolvedRoot: string },
+  targetPath: string,
+  outsideError: string,
+): { canonicalTarget: string; relFromRoot: string } {
+  const resolvedTarget = resolve(targetPath);
+  if (isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
+    const relFromRoot = relative(matchedRoot.resolvedRoot, resolvedTarget);
+    return { canonicalTarget: join(matchedRoot.resolvedRoot, relFromRoot), relFromRoot };
+  }
+  const configuredAbs = resolve(matchedRoot.configuredRoot);
+  if (isInsideRoot(configuredAbs, resolvedTarget)) {
+    const relFromRoot = relative(configuredAbs, resolvedTarget);
+    const canonicalTarget = join(matchedRoot.resolvedRoot, relFromRoot);
+    if (isInsideRoot(matchedRoot.resolvedRoot, canonicalTarget)) {
+      return { canonicalTarget, relFromRoot };
+    }
+  }
+  throw new Error(outsideError);
 }
 
 async function resolveConfiguredRoot(
@@ -426,11 +447,11 @@ export async function restoreArchivedDshSessionDir(options: {
     throw new Error('Original DSH sync root is not configured or inaccessible; cannot restore');
   }
 
-  const resolvedTarget = resolve(sessionDir);
-  if (!isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
-    throw new Error('Restore path is outside the original DSH sync root');
-  }
-  const relFromRoot = relative(matchedRoot.resolvedRoot, resolvedTarget);
+  const { canonicalTarget, relFromRoot } = canonicalizeRestoreTarget(
+    matchedRoot,
+    sessionDir,
+    'Restore path is outside the original DSH sync root',
+  );
   const relSegments = relFromRoot.split(sep).filter(Boolean);
   if (
     relSegments.length < 2 ||
@@ -451,7 +472,7 @@ export async function restoreArchivedDshSessionDir(options: {
     throw error;
   }
 
-  const parentDir = dirname(resolvedTarget);
+  const parentDir = dirname(canonicalTarget);
   await mkdir(parentDir, { recursive: true });
   const actualParent = await realpath(parentDir);
   if (
@@ -461,7 +482,8 @@ export async function restoreArchivedDshSessionDir(options: {
     throw new Error('Target parent directory escapes via symlink; refusing to restore');
   }
 
-  const exists = await lstat(resolvedTarget).then(
+  const finalTarget = join(actualParent, basename(canonicalTarget));
+  const exists = await lstat(finalTarget).then(
     () => true,
     (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
   );
@@ -517,7 +539,7 @@ export async function restoreArchivedDshSessionDir(options: {
     }
 
     // Re-check destination absence immediately before atomic directory rename.
-    const existsNow = await lstat(resolvedTarget).then(
+    const existsNow = await lstat(finalTarget).then(
       () => true,
       (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
     );
@@ -526,7 +548,7 @@ export async function restoreArchivedDshSessionDir(options: {
         'A DSH session directory already exists at the original path; refusing to overwrite',
       );
     }
-    await rename(stagingDir, resolvedTarget);
+    await rename(stagingDir, finalTarget);
     return {
       configuredRoot: matchedRoot.configuredRoot,
       fileCount: bundle.files.length,

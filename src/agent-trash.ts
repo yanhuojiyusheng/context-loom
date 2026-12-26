@@ -63,6 +63,27 @@ function isInsideRoot(root: string, candidate: string): boolean {
   );
 }
 
+function canonicalizeRestoreTarget(
+  matchedRoot: { configuredRoot: string; resolvedRoot: string },
+  targetPath: string,
+  outsideError: string,
+): { canonicalTarget: string; relFromRoot: string } {
+  const resolvedTarget = resolve(targetPath);
+  if (isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
+    const relFromRoot = relative(matchedRoot.resolvedRoot, resolvedTarget);
+    return { canonicalTarget: join(matchedRoot.resolvedRoot, relFromRoot), relFromRoot };
+  }
+  const configuredAbs = resolve(matchedRoot.configuredRoot);
+  if (isInsideRoot(configuredAbs, resolvedTarget)) {
+    const relFromRoot = relative(configuredAbs, resolvedTarget);
+    const canonicalTarget = join(matchedRoot.resolvedRoot, relFromRoot);
+    if (isInsideRoot(matchedRoot.resolvedRoot, canonicalTarget)) {
+      return { canonicalTarget, relFromRoot };
+    }
+  }
+  throw new Error(outsideError);
+}
+
 async function resolveConfiguredRoot(
   roots: readonly string[],
   expectedResolvedRoot: string,
@@ -319,10 +340,11 @@ export async function restoreArchivedAgentFile(options: {
       `Original ${agent} sync root is not configured or inaccessible; cannot restore`,
     );
   }
-  const resolvedTarget = resolve(filePath);
-  if (!isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
-    throw new Error(`Restore path is outside the original ${agent} sync root`);
-  }
+  const { canonicalTarget } = canonicalizeRestoreTarget(
+    matchedRoot,
+    filePath,
+    `Restore path is outside the original ${agent} sync root`,
+  );
 
   const archivePath = join(agentTrashDir(dataDir, agent), archive.archiveName);
   try {
@@ -335,7 +357,7 @@ export async function restoreArchivedAgentFile(options: {
     throw error;
   }
 
-  const parentDir = dirname(resolvedTarget);
+  const parentDir = dirname(canonicalTarget);
   await mkdir(parentDir, { recursive: true });
   const actualParent = await realpath(parentDir);
   if (
@@ -345,7 +367,8 @@ export async function restoreArchivedAgentFile(options: {
     throw new Error('Target parent directory escapes via symlink; refusing to restore');
   }
 
-  const exists = await lstat(resolvedTarget).then(
+  const finalTarget = join(actualParent, basename(canonicalTarget));
+  const exists = await lstat(finalTarget).then(
     () => true,
     (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
   );
@@ -379,7 +402,6 @@ export async function restoreArchivedAgentFile(options: {
     throw new Error(`Archived file verification failed for ${entry.relPath}`);
   }
 
-  const finalTarget = join(actualParent, basename(resolvedTarget));
   try {
     await writeFile(finalTarget, rawBytes, {
       flag: 'wx',
@@ -582,10 +604,11 @@ export async function restoreArchivedAgentDir(options: {
       `Original ${agent} sync root is not configured or inaccessible; cannot restore`,
     );
   }
-  const resolvedTarget = resolve(sessionDir);
-  if (!isInsideRoot(matchedRoot.resolvedRoot, resolvedTarget)) {
-    throw new Error(`Restore path is outside the original ${agent} sync root`);
-  }
+  const { canonicalTarget } = canonicalizeRestoreTarget(
+    matchedRoot,
+    sessionDir,
+    `Restore path is outside the original ${agent} sync root`,
+  );
 
   const archivePath = join(agentTrashDir(dataDir, agent), archive.archiveName);
   try {
@@ -598,7 +621,7 @@ export async function restoreArchivedAgentDir(options: {
     throw error;
   }
 
-  const parentDir = dirname(resolvedTarget);
+  const parentDir = dirname(canonicalTarget);
   await mkdir(parentDir, { recursive: true });
   const actualParent = await realpath(parentDir);
   if (
@@ -607,7 +630,8 @@ export async function restoreArchivedAgentDir(options: {
   ) {
     throw new Error('Target parent directory escapes via symlink; refusing to restore');
   }
-  const exists = await lstat(resolvedTarget).then(
+  const finalTarget = join(actualParent, basename(canonicalTarget));
+  const exists = await lstat(finalTarget).then(
     () => true,
     (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
   );
@@ -661,7 +685,7 @@ export async function restoreArchivedAgentDir(options: {
         mode: typeof entry.mode === 'number' && entry.mode > 0 ? entry.mode & 0o777 : 0o600,
       });
     }
-    const existsNow = await lstat(resolvedTarget).then(
+    const existsNow = await lstat(finalTarget).then(
       () => true,
       (error) => (error as NodeJS.ErrnoException).code !== 'ENOENT',
     );
@@ -670,7 +694,7 @@ export async function restoreArchivedAgentDir(options: {
         `A ${agent} session directory already exists at the original path; refusing to overwrite`,
       );
     }
-    await rename(stagingDir, resolvedTarget);
+    await rename(stagingDir, finalTarget);
     return { configuredRoot: matchedRoot.configuredRoot, fileCount: bundle.files.length };
   } catch (error) {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});

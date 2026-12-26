@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -58,7 +59,7 @@ test('agent-trash archives and restores single-file sessions safely with integri
   writeFileSync(filePath, originalContent, 'utf8');
   chmodSync(filePath, 0o640);
 
-  const resolvedRoot = statSync(root) ? root : root;
+  const resolvedRoot = realpathSync(root);
   const info = statSync(filePath);
 
   try {
@@ -76,20 +77,28 @@ test('agent-trash archives and restores single-file sessions safely with integri
     );
     assert.equal(existsSync(filePath), true);
 
-    // Reject symlinks.
+    // Reject symlinks (when platform allows creating file symlinks).
     const linkPath = join(projectDir, 'link.jsonl');
-    symlinkSync(filePath, linkPath);
-    await assert.rejects(
-      archiveAndRemoveAgentFile({
-        agent: 'claude-code',
-        dataDir,
-        roots: [root],
-        resolvedRoot,
-        filePath: linkPath,
-      }),
-      /not a regular claude-code session file/,
-    );
-    rmSync(linkPath);
+    let createdSymlink = false;
+    try {
+      symlinkSync(filePath, linkPath);
+      createdSymlink = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    }
+    if (createdSymlink) {
+      await assert.rejects(
+        archiveAndRemoveAgentFile({
+          agent: 'claude-code',
+          dataDir,
+          roots: [root],
+          resolvedRoot,
+          filePath: linkPath,
+        }),
+        /not a regular claude-code session file/,
+      );
+      rmSync(linkPath);
+    }
 
     // Archive and remove cleanly.
     const meta = await archiveAndRemoveAgentFile({
@@ -130,6 +139,38 @@ test('agent-trash archives and restores single-file sessions safely with integri
     );
 
     await removeArchivedAgentLocal(dataDir, 'claude-code', meta.archiveName);
+
+    // Restore also succeeds when roots/filePath use a symlinked alias (like macOS /var or Windows 8.3 paths).
+    const aliasRoot = join(base, 'claude-projects-alias');
+    let createdDirLink = false;
+    try {
+      symlinkSync(root, aliasRoot, 'dir');
+      createdDirLink = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    }
+    if (createdDirLink) {
+      const aliasFile = join(aliasRoot, 'my-repo', 'sess-1.jsonl');
+      const aliasMeta = await archiveAndRemoveAgentFile({
+        agent: 'claude-code',
+        dataDir,
+        roots: [aliasRoot],
+        resolvedRoot,
+        filePath: aliasFile,
+      });
+      assert.equal(existsSync(filePath), false);
+      const aliasRestored = await restoreArchivedAgentFile({
+        agent: 'claude-code',
+        dataDir,
+        roots: [aliasRoot],
+        resolvedRoot,
+        filePath: aliasFile,
+        archive: aliasMeta,
+      });
+      assert.equal(aliasRestored.fileCount, 1);
+      assert.equal(readFileSync(filePath, 'utf8'), originalContent);
+      await removeArchivedAgentLocal(dataDir, 'claude-code', aliasMeta.archiveName);
+    }
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -144,12 +185,13 @@ test('agent-trash archives and restores directory-based agent sessions cleanly',
   writeFileSync(join(sessionDir, 'events.jsonl'), '{"a":1}\n', 'utf8');
   writeFileSync(join(sessionDir, 'sub', 'meta.json'), '{"ok":true}\n', 'utf8');
 
+  const resolvedRoot = realpathSync(root);
   try {
     const meta = await archiveAndRemoveAgentDir({
       agent: 'opencode',
       dataDir,
       roots: [root],
-      resolvedRoot: root,
+      resolvedRoot,
       sessionDir,
     });
     assert.equal(meta.kind, 'dir');
@@ -160,7 +202,7 @@ test('agent-trash archives and restores directory-based agent sessions cleanly',
       agent: 'opencode',
       dataDir,
       roots: [root],
-      resolvedRoot: root,
+      resolvedRoot,
       sessionDir,
       archive: meta,
     });
@@ -208,6 +250,7 @@ test('AgentSyncManager reconciles unassigned tagged proxy captures with synced d
     sourceTag: 'claude-code-history',
     roots: [claudeRoot],
     async discover() {
+      const resolvedRoot = realpathSync(claudeRoot);
       const st = statSync(sessionFile);
       const artifact: AgentArtifact = {
         agent: 'claude-code',
@@ -215,9 +258,9 @@ test('AgentSyncManager reconciles unassigned tagged proxy captures with synced d
         backend: 'jsonl',
         artifactKind: 'file',
         root: claudeRoot,
-        resolvedRoot: claudeRoot,
-        path: sessionFile,
-        dir: dirname(sessionFile),
+        resolvedRoot,
+        path: realpathSync(sessionFile),
+        dir: dirname(realpathSync(sessionFile)),
         sessionId,
         identity: `${st.dev}:${st.ino}`,
         size: st.size,
@@ -459,7 +502,9 @@ test('unified Home Agent filter, Settings agentRoots, and archiveLocalFiles Tras
     roots: [claudeRoot],
     async discover() {
       if (!existsSync(sessionFile)) return { artifacts: [], missingRoots: [] };
-      const st = statSync(sessionFile);
+      const resolvedRoot = realpathSync(claudeRoot);
+      const resolvedFile = realpathSync(sessionFile);
+      const st = statSync(resolvedFile);
       return {
         artifacts: [
           {
@@ -468,9 +513,9 @@ test('unified Home Agent filter, Settings agentRoots, and archiveLocalFiles Tras
             backend: 'jsonl',
             artifactKind: 'file',
             root: claudeRoot,
-            resolvedRoot: claudeRoot,
-            path: sessionFile,
-            dir: dirname(sessionFile),
+            resolvedRoot,
+            path: resolvedFile,
+            dir: dirname(resolvedFile),
             sessionId,
             identity: `${st.dev}:${st.ino}`,
             size: st.size,

@@ -69,7 +69,8 @@ const upstream = createServer(async (req, res) => {
   }
   assert.equal(req.headers['x-loom-session'], undefined);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  if (req.url === '/anthropic-api/v1/messages') {
+  const reqPath = (req.url ?? '').split('?', 1)[0];
+  if (reqPath === '/anthropic-api/v1/messages') {
     anthropicResponseId = responseId;
     const events = [
       {
@@ -107,7 +108,7 @@ const upstream = createServer(async (req, res) => {
     res.end();
     return;
   }
-  if (req.url === '/responses-api/responses') {
+  if (reqPath === '/responses-api/responses') {
     res.end(
       `data: ${JSON.stringify({ type: 'response.completed', response: { id: responseId, status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } } })}\n\n`,
     );
@@ -421,13 +422,13 @@ try {
         [
           '/v1/chat/completions',
           '/responses-api/responses',
-          '/anthropic-api/v1/messages',
+          '/anthropic-api/v1/messages?beta=true',
           '/second-api/chat/completions',
           '/v1/chat/completions',
         ],
       );
       for (const { url, authorization, apiKey } of requests) {
-        if (url === '/anthropic-api/v1/messages') assert.equal(apiKey, fakeKey);
+        if (url.split('?', 1)[0] === '/anthropic-api/v1/messages') assert.equal(apiKey, fakeKey);
         else assert.equal(authorization, `Bearer ${fakeKey}`);
       }
       let allRows: RequestRow[] = [];
