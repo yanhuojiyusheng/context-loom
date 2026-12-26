@@ -386,14 +386,14 @@ export function deleteHomeSessions(
       .prepare(
         `INSERT OR IGNORE INTO deleted_requests(id) SELECT id FROM records WHERE session_id=? AND id NOT IN (SELECT value FROM json_each(?))${filter}`,
       )
-      .run(sessionId);
+      .run(sessionId, excluded);
     ctx.db
       .prepare(
         `INSERT OR IGNORE INTO deleted_requests(id)
-          SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=?${filter}
+          SELECT json_extract(summary,'$.piRequestId') FROM records WHERE session_id=? AND id NOT IN (SELECT value FROM json_each(?))${filter}
           AND json_type(summary,'$.piRequestId')='text'`,
       )
-      .run(sessionId);
+      .run(sessionId, excluded);
     if (!preservePiHistory) {
       ctx.db
         .prepare(

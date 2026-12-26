@@ -499,3 +499,47 @@ test('purging a Loom trash row preserves hidden state after a missing Pi source 
     storage.close();
   }
 });
+
+test('deleting a Pi source does not fence records owned by another trash entry in deleted_requests', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-record-deleted-exclude-'));
+  const dbPath = join(dir, 'loom.sqlite');
+  const storage = new Storage(dbPath);
+  try {
+    for (const id of ['s1', 's2']) {
+      storage.putPiSource({
+        id,
+        sessionId: 'session',
+        path: `/${id}.jsonl`,
+        root: '/',
+        identity: id,
+        status: 'available',
+      });
+    }
+    const owned = {
+      ...record(),
+      summary: { firstUser: 'hello', piRequestId: 'pi-req-owned-1' },
+    };
+    storage.create(owned);
+    storage.complete(owned.id, completion);
+    // Delete captured row first -> captured:session owns `owned.id`
+    storage.deleteHomeSessions([{ sessionId: 'session', key: 'session:session' }]);
+    // Now delete both Pi sources so the second hits the !isConflictRow !capturedTrashed path
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's1', key: 'source:s1' }]);
+    storage.deleteHomeSessions([{ sessionId: 'session', sourceId: 's2', key: 'session:session' }]);
+    storage.close();
+
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const fenced = raw
+        .prepare('SELECT id FROM deleted_requests')
+        .all()
+        .map((row) => String(row.id));
+      assert.equal(fenced.includes(owned.id), false);
+      assert.equal(fenced.includes('pi-req-owned-1'), false);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
