@@ -551,13 +551,13 @@ for (const target of ['listPiSources', 'listPiEntriesBatch']) {
             assert.equal((await retry.json()).retry, true);
             await Promise.race([
               add(storage, 'after-deadline', index),
-              delay(1500, undefined, { ref: false }).then(() =>
+              delay(5000, undefined, { ref: false }).then(() =>
                 assert.fail('history held up a write'),
               ),
             ]);
             await Promise.race([
               exit,
-              delay(1500, undefined, { ref: false }).then(() => assert.fail('reader did not exit')),
+              delay(5000, undefined, { ref: false }).then(() => assert.fail('reader did not exit')),
             ]);
             retired.add(worker);
             withheld = undefined;

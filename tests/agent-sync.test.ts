@@ -6,12 +6,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -59,7 +59,7 @@ test('agent-trash archives and restores single-file sessions safely with integri
   writeFileSync(filePath, originalContent, 'utf8');
   chmodSync(filePath, 0o640);
 
-  const resolvedRoot = realpathSync(root);
+  const resolvedRoot = await realpath(root);
   const info = statSync(filePath);
 
   try {
@@ -185,7 +185,7 @@ test('agent-trash archives and restores directory-based agent sessions cleanly',
   writeFileSync(join(sessionDir, 'events.jsonl'), '{"a":1}\n', 'utf8');
   writeFileSync(join(sessionDir, 'sub', 'meta.json'), '{"ok":true}\n', 'utf8');
 
-  const resolvedRoot = realpathSync(root);
+  const resolvedRoot = await realpath(root);
   try {
     const meta = await archiveAndRemoveAgentDir({
       agent: 'opencode',
@@ -250,8 +250,9 @@ test('AgentSyncManager reconciles unassigned tagged proxy captures with synced d
     sourceTag: 'claude-code-history',
     roots: [claudeRoot],
     async discover() {
-      const resolvedRoot = realpathSync(claudeRoot);
-      const st = statSync(sessionFile);
+      const resolvedRoot = await realpath(claudeRoot);
+      const resolvedFile = await realpath(sessionFile);
+      const st = statSync(resolvedFile);
       const artifact: AgentArtifact = {
         agent: 'claude-code',
         sourceId,
@@ -259,8 +260,8 @@ test('AgentSyncManager reconciles unassigned tagged proxy captures with synced d
         artifactKind: 'file',
         root: claudeRoot,
         resolvedRoot,
-        path: realpathSync(sessionFile),
-        dir: dirname(realpathSync(sessionFile)),
+        path: resolvedFile,
+        dir: dirname(resolvedFile),
         sessionId,
         identity: `${st.dev}:${st.ino}`,
         size: st.size,
@@ -502,8 +503,8 @@ test('unified Home Agent filter, Settings agentRoots, and archiveLocalFiles Tras
     roots: [claudeRoot],
     async discover() {
       if (!existsSync(sessionFile)) return { artifacts: [], missingRoots: [] };
-      const resolvedRoot = realpathSync(claudeRoot);
-      const resolvedFile = realpathSync(sessionFile);
+      const resolvedRoot = await realpath(claudeRoot);
+      const resolvedFile = await realpath(sessionFile);
       const st = statSync(resolvedFile);
       return {
         artifacts: [

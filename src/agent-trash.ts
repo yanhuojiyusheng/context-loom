@@ -88,9 +88,11 @@ async function resolveConfiguredRoot(
   roots: readonly string[],
   expectedResolvedRoot: string,
 ): Promise<{ configuredRoot: string; resolvedRoot: string } | undefined> {
+  const canonicalExpected =
+    (await realpath(expectedResolvedRoot).catch(() => undefined)) ?? expectedResolvedRoot;
   for (const candidate of roots) {
     const actual = await realpath(candidate).catch(() => undefined);
-    if (actual === expectedResolvedRoot) {
+    if (actual === canonicalExpected) {
       return { configuredRoot: candidate, resolvedRoot: actual };
     }
   }
