@@ -1321,11 +1321,21 @@ export class PiSync {
           status: 'pending' as const,
         })),
       );
+    // Retained diagnostics do not invalidate a new, complete discovery proof.
+    const failedThisScan = new Set<string>();
+    const retainedAbsent = new Set<string>();
+    const failureKey = (root: string, path?: string) => JSON.stringify([root, path]);
+    for (const item of failures) {
+      if (item.absent === true) retainedAbsent.add(failureKey(item.root, item.path));
+    }
+    const initialActiveFailures = failures.filter(
+      (item) => !retainedAbsent.has(failureKey(item.root, item.path)),
+    ).length;
     const state: PiSyncState = {
       phase: 'scanning',
       completed: 0,
-      failed: failures.length,
-      error: failures.length ? 'One or more sources could not be synced' : null,
+      failed: initialActiveFailures,
+      error: initialActiveFailures ? 'One or more sources could not be synced' : null,
       failures,
     };
     const canonical = this.options.storageFormat !== 'entries';
@@ -1353,10 +1363,6 @@ export class PiSync {
       lastPhase = state.phase;
       nextProgressAt = now + 1000;
     };
-    // Retained diagnostics do not invalidate a new, complete discovery proof.
-    const failedThisScan = new Set<string>();
-    const retainedAbsent = new Set<string>();
-    const failureKey = (root: string, path?: string) => JSON.stringify([root, path]);
     const refreshFailures = () => {
       const active = failures.filter(
         (item) => !retainedAbsent.has(failureKey(item.root, item.path)),
@@ -1387,6 +1393,7 @@ export class PiSync {
         failures.push(failure);
       }
       const now = new Date().toISOString();
+      delete failure.absent;
       failure.error = error instanceof Error ? error.message : String(error);
       failure.status = 'failed';
       failure.failedAt = now;
@@ -1568,6 +1575,7 @@ export class PiSync {
               if (failure.root !== configured || !failure.path) continue;
               if (paths.includes(failure.path)) {
                 retainedAbsent.delete(failureKey(failure.root, failure.path));
+                delete failure.absent;
                 continue;
               }
               if (retryWholeRoot) {
@@ -1575,6 +1583,7 @@ export class PiSync {
                 continue;
               }
               retainedAbsent.add(failureKey(failure.root, failure.path));
+              failure.absent = true;
             }
             if (mode === 'failed' && partial) {
               for (const target of retry ?? []) {

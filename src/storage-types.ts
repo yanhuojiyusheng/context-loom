@@ -171,6 +171,7 @@ export type PiSyncFailure = {
   path?: string;
   error?: string;
   status?: 'failed' | 'pending' | 'retrying';
+  absent?: boolean;
   failedAt?: string;
   lastAttemptAt?: string;
 };

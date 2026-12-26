@@ -604,3 +604,42 @@ test('removing a configured sync root drops its retained failure and keeps activ
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('targeted scan on another root keeps retained absent failures non-blocking', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-sync-absent-multi-root-')));
+  const rootA = join(dir, 'root-a');
+  const rootB = join(dir, 'root-b');
+  await mkdir(rootA);
+  await mkdir(rootB);
+  const badA = join(rootA, 'bad.jsonl');
+  const okB = join(rootB, 'ok.jsonl');
+  await writeFile(badA, '{not json}\n');
+  await writeFile(okB, session('ok-b'));
+  const storage = new AsyncStorage(join(dir, 'store.sqlite'));
+  const sync = new PiSync(storage, { roots: [rootA, rootB] });
+  try {
+    await sync.scan();
+    assert.equal((await storage.getPiSyncState())?.failed, 1);
+
+    // Delete the broken file in rootA and run a full scan -> retained diagnostic, failed=0, idle
+    await rm(badA);
+    await sync.scan();
+    const afterDelete = await storage.getPiSyncState();
+    assert.equal(afterDelete?.phase, 'idle');
+    assert.equal(afterDelete?.failed, 0);
+    assert.equal(afterDelete?.failures?.length, 1);
+    assert.equal(afterDelete?.failures?.[0]?.absent, true);
+
+    // Run a targeted scan touching only rootB -> rootA's absent failure must NOT resurrect as failed
+    await sync.scan('all', { root: rootB, path: okB, allowCleanedSession: true });
+    const afterPartial = await storage.getPiSyncState();
+    assert.equal(afterPartial?.phase, 'idle');
+    assert.equal(afterPartial?.failed, 0);
+    assert.equal(afterPartial?.error, null);
+    assert.equal(afterPartial?.failures?.[0]?.absent, true);
+  } finally {
+    await sync.stop();
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
