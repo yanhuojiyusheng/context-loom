@@ -29,7 +29,7 @@
 ## Git and Commit Rules
 
 - **Commit granularity**: one independently verifiable and revertible feature or fix per commit, with related implementation, tests, and docs committed together. Keep unrelated changes separate; split large features into working increments rather than mechanically by file or development round.
-- **When to commit**: commit after implementation is complete and relevant checks pass. By default, show a change summary first and commit after the user asks; if the user has explicitly authorized per-feature commits for this round, batch within that scope without re-confirming.
+- **When to commit**: commit directly after implementation is complete and relevant checks pass, batching cleanly per verifiable feature or fix.
 - **Commit scope**: check working-tree and staged diffs before committing, stage by explicit path, and include only changes for the current task; never include the user's existing modifications, secrets, local configuration, runtime logs, or datasets.
 - **Commit messages**: use `type(scope): concrete change`, with scope optional, e.g. `feat(proxy): persist model requests and responses`. Common types are feat, fix, refactor, test, docs, build, ci, chore; add rationale and verification results in the body only when necessary, and never add AI signatures.
 - **Remote push**: the user must first review the commits to push, change summary, and verification results. The user pushes by default; only push when the user explicitly approves and asks the agent to. Permission to commit does not imply permission to push, and review approval does not automatically authorize pushing on the user's behalf.
