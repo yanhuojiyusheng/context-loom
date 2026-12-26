@@ -13,7 +13,7 @@ export interface Summary {
   purpose?: string;
   origin?: 'subagent' | 'side' | 'rewind';
   parentSession?: string | null;
-  source?: 'pi-history' | 'pi-offline';
+  source?: 'pi-history' | 'pi-offline' | 'dsh-history';
   piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
   usage?: unknown;
@@ -55,6 +55,7 @@ export interface LoomSettingsResponse {
     dataDir: string;
     diagnosticLog?: string;
     piRoots: string[];
+    dshRoots?: string[];
     proxyBase: string;
     storage?: LoomSettingsStorageInfo;
   };
@@ -352,13 +353,30 @@ export interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: PiSource;
+  dshSource?: {
+    id: string;
+    path: string;
+    dir: string;
+    root: string;
+    backend: 'jsonl' | 'sqlite';
+    status: string;
+    replies: number;
+    truncated?: boolean;
+  };
   loomDeleted?: boolean;
-  trashKind?: 'loom' | 'pi';
+  trashKind?: 'loom' | 'pi' | 'dsh';
   deletedAt?: string;
   expiresAt?: string;
   piFileArchived?: {
     archiveName: string;
     sha256: string;
+    originalBytes: number;
+    compressedBytes: number;
+  };
+  dshFileArchived?: {
+    archiveName: string;
+    sha256: string;
+    fileCount: number;
     originalBytes: number;
     compressedBytes: number;
   };
@@ -514,6 +532,7 @@ export interface PiSyncStatus {
     failedAt?: string;
     lastAttemptAt?: string;
   }[];
+  dsh?: PiSyncStatus;
 }
 
 export type MetaTone = 'ok' | 'warn' | 'danger' | 'mono' | 'muted' | 'accent';
@@ -546,6 +565,7 @@ export interface HomeSelectionEntry {
   sessionId: string;
   sourceId: string | null;
   hasPiHistory: boolean;
+  hasDshHistory?: boolean;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';

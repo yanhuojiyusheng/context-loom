@@ -10016,6 +10016,139 @@ test('home delete modal offers archive-pi-files checkbox, reports active Pi bloc
   assert.match(app.el('sessions').text(), /Pi 文件已托管，双击原位恢复/);
 });
 
+test('home delete modal offers archive-dsh-files checkbox, reports active DSH blocks, and marks archived DSH Trash rows', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const trashPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&view=trash';
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 1,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableDshTotal: 1,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:dsh-live',
+          sessionId: 'dsh-live',
+          sourceId: null,
+          client: 'dsh',
+          dshSource: {
+            id: 'dsh_src_1',
+            path: '/tmp/.dsh/sessions/--proj--/dsh-live/session.v4.jsonl.zstd',
+            dir: '/tmp/.dsh/sessions/--proj--/dsh-live',
+            root: '/tmp/.dsh/sessions',
+            backend: 'jsonl',
+            status: 'available',
+            replies: 2,
+          },
+          conflict: false,
+          requests: 2,
+          interrupted: 0,
+          tokens: 400,
+          tokenCount: 2,
+          cost: { amount: 0.002, covered: 2, count: 2 },
+          model: 'deepseek-v4-pro',
+          updated: '2026-12-22T00:00:00.000Z',
+          sessionName: 'Live DSH Session',
+          firstUser: 'Live DSH Session',
+        },
+      ],
+    }),
+    [trashPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 1,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableDshTotal: 1,
+      selectableLoomTotal: 1,
+      workspaces: [],
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [
+        {
+          key: 'session:dsh-archived',
+          sessionId: 'dsh-archived',
+          sourceId: null,
+          client: 'dsh',
+          conflict: false,
+          requests: 0,
+          interrupted: 0,
+          tokens: 300,
+          tokenCount: 0,
+          cost: { amount: 0, covered: 0, count: 0 },
+          model: 'deepseek-v4-pro',
+          updated: '2026-12-22T00:00:00.000Z',
+          sessionName: 'Archived DSH Session',
+          firstUser: 'Archived DSH Session',
+          loomDeleted: true,
+          trashKind: 'dsh',
+          expiresAt: '2026-12-29T00:00:00.000Z',
+          dshFileArchived: {
+            archiveName: '11111111-2222-3333-4444-555555555555.dsh-trash.json.gz',
+            sha256: 'b'.repeat(64),
+            fileCount: 2,
+            originalBytes: 2400,
+            compressedBytes: 600,
+          },
+        },
+      ],
+    }),
+    '/api/home/sessions/delete': () => ({
+      ok: true,
+      deleted: [],
+      purged: [],
+      blocked: ['dsh-live'],
+      activeBlocked: ['dsh-live'],
+      archivedPiCount: 0,
+      archivedDshCount: 0,
+      piFileErrors: [],
+      dshFileErrors: [],
+    }),
+  });
+
+  const selectAll = app.el('select-all-sessions');
+  selectAll.checked = true;
+  selectAll.listeners.change?.();
+  app.el('delete-sessions').listeners.click?.();
+
+  assert.equal(app.el('confirm-modal').hidden, false);
+  assert.equal(app.el('confirm-modal-extra').hidden, false);
+  const archiveBox = descendants([app.el('confirm-modal-extra')]).find(
+    (item) => item.tagName === 'input' && item.dataset.optionId === 'archive-dsh-files',
+  );
+  assert.ok(archiveBox, 'archive-dsh-files checkbox should be present');
+  assert.equal(archiveBox.checked, false);
+
+  archiveBox.checked = true;
+  archiveBox.listeners.change?.();
+  assert.match(app.el('confirm-modal-details').text(), /正在 DSH 进程中运行的会话会被自动拦截/);
+
+  app.el('confirm-modal-ok').listeners.click?.();
+  await tick();
+  await tick();
+  await tick();
+  const deleteCall = app.calls.find((call) => call.path === '/api/home/sessions/delete');
+  assert.ok(deleteCall);
+  assert.equal(JSON.parse(deleteCall.body ?? '{}').archiveDshFiles, true);
+  assert.match(app.el('warning').text(), /正在 DSH 进程中运行，无法删除/);
+
+  // Switch to Trash view and verify archived DSH badge and DSH Agent pill
+  app.el('home-view-trash').listeners.click?.();
+  await tick();
+  await tick();
+  assert.match(app.el('sessions').text(), /DSH 会话已托管，双击原位恢复/);
+  assert.match(app.el('sessions').text(), /DSH/);
+});
+
 test('quick filter duplicates aggregates repeated titles, expands children, and supports keep-latest selection', async () => {
   const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
   const dupPath = `${activePath}&filter=duplicates`;

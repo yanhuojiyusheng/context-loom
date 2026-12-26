@@ -439,6 +439,7 @@ function render() {
   // 分块 token 由服务端估算并随响应下发；页面只负责按路径取值和换算。
   const estimate = detail.tokens;
   const reconstructed = detail.source === 'pi-history';
+  const dshReconstructed = detail.source === 'dsh-history';
   const offline = detail.source === 'pi-offline';
   const missingForwarded = detail.forwardedRequest == null;
   const request = object(missingForwarded ? detail.request : detail.forwardedRequest) ?? {};
@@ -458,7 +459,7 @@ function render() {
   renderTabs();
   const httpStatus = detail.status;
   const statusTone: MetaTone =
-    reconstructed || offline
+    reconstructed || dshReconstructed || offline
       ? 'warn'
       : typeof httpStatus === 'number' && httpStatus >= 500
         ? 'danger'
@@ -477,9 +478,11 @@ function render() {
     {
       text: reconstructed
         ? t('Pi 记录还原', 'Reconstructed from Pi')
-        : offline
-          ? t('Pi 临时存档补录', 'Recovered from Pi Cache')
-          : `HTTP ${detail.status}`,
+        : dshReconstructed
+          ? t('DSH 记录还原', 'Reconstructed from DSH')
+          : offline
+            ? t('Pi 临时存档补录', 'Recovered from Pi Cache')
+            : `HTTP ${detail.status}`,
       tone: statusTone,
     },
     ...(detail.client === 'dsh' ? [{ text: 'DSH', tone: 'accent' as const }] : []),

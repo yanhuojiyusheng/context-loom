@@ -1554,7 +1554,9 @@ export function renderChart(retry = true): void {
     const stats = summaryCacheStats(item);
     // Pi keeps its initial zero counters when a failed reply never reports usage.
     if (
-      (item.source === 'pi-offline' || item.source === 'pi-history') &&
+      (item.source === 'pi-offline' ||
+        item.source === 'pi-history' ||
+        item.source === 'dsh-history') &&
       !item.complete &&
       stats.input === 0 &&
       stats.output === 0 &&

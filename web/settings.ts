@@ -903,7 +903,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
       node('h2', t('服务与存储概览', 'Service & Storage'), 'settings-card-title'),
       node(
         'span',
-        t('仅本机回环 · Pi 只读同步', 'Loopback Only · Pi Read-Only'),
+        t('仅本机回环 · Pi / DSH 只读同步', 'Loopback Only · Pi / DSH Read-Only'),
         'settings-badge is-ok',
       ),
     );
@@ -924,8 +924,8 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
       node(
         'p',
         t(
-          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 历史同步默认只读、编辑仅在代理层生效（仅在首页删除会话时显式勾选才将 Pi 文件移入 7 天回收站）。',
-          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi history sync is read-only by default and context edits apply solely at the proxy layer (Pi files are only moved into 7-day Trash when explicitly opted in during session deletion).',
+          '代理仅监听 127.0.0.1，转发时剥离认证密钥、绝不写入磁盘；Pi 与 DSH 历史同步默认只读、编辑仅在代理层生效（仅在首页删除会话时显式勾选才将本地会话文件移入 7 天回收站）。',
+          'Proxy binds strictly to 127.0.0.1 and strips auth headers before persistence. Pi and DSH history sync is read-only by default and context edits apply solely at the proxy layer (local session files are only moved into 7-day Trash when explicitly opted in during session deletion).',
         ),
         'settings-card-desc muted',
       ),
@@ -996,6 +996,20 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     } else {
       kvList.append(
         createKvRow(t('Pi 同步目录', 'Pi Sync Root'), t('未配置', 'Not configured'), false),
+      );
+    }
+    if (Array.isArray(info.dshRoots) && info.dshRoots.length > 0) {
+      for (let i = 0; i < info.dshRoots.length; i++) {
+        const rootPath = info.dshRoots[i] ?? '';
+        const label =
+          info.dshRoots.length === 1
+            ? t('DSH 同步目录', 'DSH Sync Root')
+            : t(`DSH 同步目录 #${i + 1}`, `DSH Sync Root #${i + 1}`);
+        kvList.append(createKvRow(label, rootPath));
+      }
+    } else if (Array.isArray(info.dshRoots)) {
+      kvList.append(
+        createKvRow(t('DSH 同步目录', 'DSH Sync Root'), t('未配置', 'Not configured'), false),
       );
     }
     serviceCard.append(kvList);

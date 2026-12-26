@@ -115,6 +115,7 @@ let homeDuplicateGroups: HomeDuplicateGroup[] = [];
 let homeDuplicateSessionTotal = 0;
 let homeOlderDuplicateTotal = 0;
 let homeOlderDuplicatePiTotal: number | null = null;
+let homeOlderDuplicateDshTotal: number | null = null;
 let homeOlderDuplicateLoomTotal: number | null = null;
 let homeOlderDuplicatePiOnlyGroupTotal = 0;
 let homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -130,6 +131,7 @@ let homeSessionTotal = 0;
 let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
 let homeSelectablePiTotal: number | null = null;
+let homeSelectableDshTotal: number | null = null;
 let homeSelectableLoomTotal: number | null = null;
 let homePiHistoryTotal: number | null = null;
 
@@ -413,6 +415,7 @@ function setHomeView(next: HomeView): void {
     homeDuplicateSessionTotal = 0;
     homeOlderDuplicateTotal = 0;
     homeOlderDuplicatePiTotal = null;
+    homeOlderDuplicateDshTotal = null;
     homeOlderDuplicateLoomTotal = null;
     homeOlderDuplicatePiOnlyGroupTotal = 0;
     homeOlderDuplicatePiOnlyNewestPiTotal = 0;
@@ -1198,6 +1201,11 @@ async function deleteSelectedHomeSessions(): Promise<void> {
   const availablePiCount = isAllMatching
     ? (allBreakdown?.piCount ?? null)
     : chosen.filter((item) => item.hasPiHistory).length;
+  const availableDshCount = isAllMatching
+    ? isOlderDuplicatesAll
+      ? homeOlderDuplicateDshTotal
+      : homeSelectableDshTotal
+    : chosen.filter((item) => item.hasDshHistory === true).length;
   const availableLoomCount = isAllMatching
     ? (allBreakdown?.loomOnlyCount ?? null)
     : chosen.length - (availablePiCount ?? 0);
@@ -1209,6 +1217,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     (isAllMatching && allBreakdown === null);
   const categoryChoice = { loom: true, pi: true };
   let archivePiFiles = false;
+  let archiveDshFiles = false;
   const displayedModelLabel = scope.model
     ? formatSessionModelLabel(displayModel(scope.model), displayProvider(scope.provider))
     : '';
@@ -1474,24 +1483,74 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         );
       }
     }
+    const hasArchivableDsh =
+      !isTrashPurge && state.includeLoom && availableDshCount !== null && availableDshCount > 0;
+    const hasArchivablePi = !isTrashPurge && state.includePi;
+    if (hasArchivableDsh && archiveDshFiles) {
+      details.push(
+        t(
+          `${availableDshCount} 个 DSH 本地会话目录将压缩转存到 Loom 回收站并从 DSH 目录移走，${trashRetentionDays} 天内可在回收站双击原位恢复，到期自动彻底清理。`,
+          `Local DSH session directories for ${availableDshCount} ${availableDshCount === 1 ? 'session' : 'sessions'} will be archived into Loom Trash and removed from DSH's directory; double-click in Trash within ${trashRetentionDays} days to restore in place.`,
+        ),
+      );
+      details.push(
+        t(
+          '正在 DSH 进程中运行的会话会被自动拦截并提示无法删除，请先关闭该会话。',
+          'Sessions currently active in a running DSH process are automatically blocked from deletion; close them in DSH first.',
+        ),
+      );
+    }
     const extraOption =
-      !isTrashPurge && state.includePi
+      hasArchivablePi && hasArchivableDsh
         ? {
             id: 'archive-pi-files',
             label: t(
-              '同时移走 Pi 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
-              'Also move local Pi session files into Loom Trash (restorable in place for 7 days)',
+              '同时移走 Pi / DSH 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
+              'Also move local Pi / DSH session files into Loom Trash (restorable in place for 7 days)',
             ),
             hint: t(
-              '正在 Pi 进程中运行的会话会被直接拦截并提示无法删除。',
-              'Sessions currently active in a running Pi process will be blocked automatically.',
+              '正在 Pi 或 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
+              'Sessions currently active in a running Pi or DSH process will be blocked automatically.',
             ),
-            checked: archivePiFiles,
+            checked: archivePiFiles || archiveDshFiles,
             onToggle: (checked: boolean) => {
               archivePiFiles = checked;
+              archiveDshFiles = checked;
             },
           }
-        : undefined;
+        : hasArchivablePi
+          ? {
+              id: 'archive-pi-files',
+              label: t(
+                '同时移走 Pi 本地会话文件（转存至 Loom 回收站，7 天内可原位恢复）',
+                'Also move local Pi session files into Loom Trash (restorable in place for 7 days)',
+              ),
+              hint: t(
+                '正在 Pi 进程中运行的会话会被直接拦截并提示无法删除。',
+                'Sessions currently active in a running Pi process will be blocked automatically.',
+              ),
+              checked: archivePiFiles,
+              onToggle: (checked: boolean) => {
+                archivePiFiles = checked;
+              },
+            }
+          : hasArchivableDsh
+            ? {
+                id: 'archive-dsh-files',
+                label: t(
+                  '同时移走 DSH 本地会话目录（转存至 Loom 回收站，7 天内可原位恢复）',
+                  'Also move local DSH session directories into Loom Trash (restorable in place for 7 days)',
+                ),
+                hint: t(
+                  '正在 DSH 进程中运行的会话会被直接拦截并提示无法删除。',
+                  'Sessions currently active in a running DSH process will be blocked automatically.',
+                ),
+                checked: archiveDshFiles,
+                onToggle: (checked: boolean) => {
+                  archiveDshFiles = checked;
+                },
+              }
+            : undefined;
     return {
       title: t('移入回收站', 'Move to Trash'),
       message: t(
@@ -1721,6 +1780,12 @@ async function deleteSelectedHomeSessions(): Promise<void> {
     syncHomeSelectionControls();
   }
   const shouldArchivePiFiles = !isTrashPurge && archivePiFiles && finalState.includePi;
+  const shouldArchiveDshFiles =
+    !isTrashPurge &&
+    archiveDshFiles &&
+    finalState.includeLoom &&
+    availableDshCount !== null &&
+    availableDshCount > 0;
   const maxBatchSize = isTrashPurge ? 200 : 100;
   const payloads: Array<Record<string, unknown>> = isAllMatching
     ? [
@@ -1734,6 +1799,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           ...(activeDeleteFilter ? { filter: activeDeleteFilter } : {}),
           ...(activeAgent ? { agent: activeAgent } : {}),
           ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
+          ...(shouldArchiveDshFiles ? { archiveDshFiles: true } : {}),
         },
       ]
     : (() => {
@@ -1746,6 +1812,7 @@ async function deleteSelectedHomeSessions(): Promise<void> {
               sourceId: item.sourceId,
             })),
             ...(shouldArchivePiFiles ? { archivePiFiles: true } : {}),
+            ...(shouldArchiveDshFiles ? { archiveDshFiles: true } : {}),
           });
         }
         return chunks;
@@ -1762,7 +1829,9 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         blocked: string[];
         activeBlocked: string[];
         archivedPiCount: number;
+        archivedDshCount: number;
         piFileErrors: Array<{ sessionId: string; error: string }>;
+        dshFileErrors: Array<{ sessionId: string; error: string }>;
       } = {
         ok: true,
         deleted: [],
@@ -1770,7 +1839,9 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         blocked: [],
         activeBlocked: [],
         archivedPiCount: 0,
+        archivedDshCount: 0,
         piFileErrors: [],
+        dshFileErrors: [],
       };
       for (const chunkPayload of payloads) {
         const part = await api<{
@@ -1780,7 +1851,9 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           blocked?: string[];
           activeBlocked?: string[];
           archivedPiCount?: number;
+          archivedDshCount?: number;
           piFileErrors?: Array<{ sessionId: string; error: string }>;
+          dshFileErrors?: Array<{ sessionId: string; error: string }>;
         }>(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1792,7 +1865,10 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         if (part.activeBlocked) result.activeBlocked.push(...part.activeBlocked);
         if (typeof part.archivedPiCount === 'number')
           result.archivedPiCount += part.archivedPiCount;
+        if (typeof part.archivedDshCount === 'number')
+          result.archivedDshCount += part.archivedDshCount;
         if (part.piFileErrors) result.piFileErrors.push(...part.piFileErrors);
+        if (part.dshFileErrors) result.dshFileErrors.push(...part.dshFileErrors);
       }
       if (result.piFileErrors?.length) {
         const firstReason = result.piFileErrors[0]?.error ?? '';
@@ -1805,7 +1881,24 @@ async function deleteSelectedHomeSessions(): Promise<void> {
           ),
           errorScope,
         );
+      } else if (result.dshFileErrors?.length) {
+        const firstReason = result.dshFileErrors[0]?.error ?? '';
+        homeEnv.onShowError(
+          new Error(
+            t(
+              `${result.dshFileErrors.length} 个 DSH 会话目录未能移入回收站${firstReason ? `：${firstReason}` : '。'}`,
+              `${result.dshFileErrors.length} DSH session ${result.dshFileErrors.length === 1 ? 'directory' : 'directories'} could not be moved to Trash${firstReason ? `: ${firstReason}` : '.'}`,
+            ),
+          ),
+          errorScope,
+        );
       } else if (result.activeBlocked?.length) {
+        const hasPiTarget = isAllMatching
+          ? availablePiCount === null || availablePiCount > 0
+          : targetChosen.some((item) => item.hasPiHistory);
+        const hasDshTarget = isAllMatching
+          ? availableDshCount !== null && availableDshCount > 0
+          : targetChosen.some((item) => item.hasDshHistory);
         homeEnv.onShowError(
           new Error(
             isTrashPurge
@@ -1813,10 +1906,20 @@ async function deleteSelectedHomeSessions(): Promise<void> {
                   `${result.activeBlocked.length} 个会话仍关联活跃的 Pi 历史来源，暂未永久清空，请先清理对应的活跃 Pi 会话。`,
                   `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session still has' : 'sessions still have'} active Pi history sources and could not be purged. Remove or clean the active Pi sources first.`,
                 )
-              : t(
-                  `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
-                  `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
-                ),
+              : hasDshTarget && !hasPiTarget
+                ? t(
+                    `${result.activeBlocked.length} 个会话正在 DSH 进程中运行，无法删除，请先关闭该会话。`,
+                    `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running DSH process and cannot be deleted. Close the session in DSH first.`,
+                  )
+                : hasPiTarget && !hasDshTarget
+                  ? t(
+                      `${result.activeBlocked.length} 个会话正在 Pi 进程中运行，无法删除，请先在 Pi 中关闭或切换会话。`,
+                      `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi process and cannot be deleted. Close or switch away in Pi first.`,
+                    )
+                  : t(
+                      `${result.activeBlocked.length} 个会话正在 Pi / DSH 进程中运行，无法删除，请先关闭或切换会话。`,
+                      `${result.activeBlocked.length} ${result.activeBlocked.length === 1 ? 'session is' : 'sessions are'} currently active in a running Pi or DSH process and cannot be deleted. Close or switch away first.`,
+                    ),
           ),
           errorScope,
         );
@@ -1837,14 +1940,25 @@ async function deleteSelectedHomeSessions(): Promise<void> {
         );
       } else {
         homeEnv.onClearOperationError(errorScope);
+        const archivedTotal = result.archivedPiCount + result.archivedDshCount;
         showToast(
           isTrashPurge
             ? t('已永久清空所选会话', 'Selected sessions permanently purged')
-            : result.archivedPiCount
-              ? t(
-                  `已移入回收站（已托管 ${result.archivedPiCount} 个 Pi 会话文件，${trashRetentionDays} 天内可原位恢复）`,
-                  `Moved to Trash (${result.archivedPiCount} Pi session ${result.archivedPiCount === 1 ? 'file' : 'files'} archived; restorable for ${trashRetentionDays} days)`,
-                )
+            : archivedTotal > 0
+              ? result.archivedDshCount > 0 && result.archivedPiCount === 0
+                ? t(
+                    `已移入回收站（已托管 ${result.archivedDshCount} 个 DSH 会话目录，${trashRetentionDays} 天内可原位恢复）`,
+                    `Moved to Trash (${result.archivedDshCount} DSH session ${result.archivedDshCount === 1 ? 'directory' : 'directories'} archived; restorable for ${trashRetentionDays} days)`,
+                  )
+                : result.archivedPiCount > 0 && result.archivedDshCount === 0
+                  ? t(
+                      `已移入回收站（已托管 ${result.archivedPiCount} 个 Pi 会话文件，${trashRetentionDays} 天内可原位恢复）`,
+                      `Moved to Trash (${result.archivedPiCount} Pi session ${result.archivedPiCount === 1 ? 'file' : 'files'} archived; restorable for ${trashRetentionDays} days)`,
+                    )
+                  : t(
+                      `已移入回收站（已托管 ${archivedTotal} 个本地会话文件，${trashRetentionDays} 天内可原位恢复）`,
+                      `Moved to Trash (${archivedTotal} local session files archived; restorable for ${trashRetentionDays} days)`,
+                    )
               : t('已移入回收站', 'Moved to Trash'),
         );
       }
@@ -2108,7 +2222,12 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
   try {
     const result = await api<{
       ok: boolean;
-      restored?: Array<{ key: string; sessionId: string; piFileRestored?: boolean }>;
+      restored?: Array<{
+        key: string;
+        sessionId: string;
+        piFileRestored?: boolean;
+        dshFileRestored?: boolean;
+      }>;
       failed?: Array<{ key: string; sessionId: string; error: string }>;
       restoredFromArchiveCount?: number;
     }>('/api/home/sessions/restore', {
@@ -2119,6 +2238,8 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
     const restoredCount = result.restored?.length ?? 0;
     const failedCount = result.failed?.length ?? 0;
     const archivedCount = result.restoredFromArchiveCount ?? 0;
+    const dshArchivedRestored = result.restored?.filter((r) => r.dshFileRestored).length ?? 0;
+    const piArchivedRestored = result.restored?.filter((r) => r.piFileRestored).length ?? 0;
     if (failedCount > 0) {
       const firstReason = result.failed?.[0]?.error ?? '';
       homeEnv.onShowError(
@@ -2139,10 +2260,15 @@ async function restoreSelectedTrashedSessions(): Promise<void> {
       homeEnv.onClearOperationError(errorScope);
       showToast(
         archivedCount > 0
-          ? t(
-              `已恢复 ${restoredCount} 个会话（其中 ${archivedCount} 个 Pi 会话文件已原位恢复）`,
-              `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${archivedCount} Pi ${archivedCount === 1 ? 'file' : 'files'} restored in place)`,
-            )
+          ? dshArchivedRestored > 0 && piArchivedRestored === 0
+            ? t(
+                `已恢复 ${restoredCount} 个会话（其中 ${dshArchivedRestored} 个 DSH 会话目录已原位恢复）`,
+                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${dshArchivedRestored} DSH ${dshArchivedRestored === 1 ? 'directory' : 'directories'} restored in place)`,
+              )
+            : t(
+                `已恢复 ${restoredCount} 个会话（其中 ${archivedCount} 个本地会话文件已原位恢复）`,
+                `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'} (${archivedCount} local ${archivedCount === 1 ? 'file' : 'files'} restored in place)`,
+              )
           : t(
               `已恢复 ${restoredCount} 个会话`,
               `Restored ${restoredCount} ${restoredCount === 1 ? 'session' : 'sessions'}`,
@@ -2169,7 +2295,7 @@ async function restoreTrashedSession(target: {
   homeSessionActionPending = true;
   syncHomeSelectionControls();
   try {
-    const result = await api<{ ok: boolean; piFileRestored?: boolean }>(
+    const result = await api<{ ok: boolean; piFileRestored?: boolean; dshFileRestored?: boolean }>(
       '/api/home/sessions/restore',
       {
         method: 'POST',
@@ -2179,9 +2305,17 @@ async function restoreTrashedSession(target: {
     );
     homeEnv.onClearOperationError(errorScope);
     showToast(
-      result.piFileRestored
-        ? t('已将 Pi 会话文件原位恢复并重新同步', 'Pi session file restored in place and re-synced')
-        : t('会话已恢复', 'Session restored'),
+      result.dshFileRestored
+        ? t(
+            '已将 DSH 会话目录原位恢复并重新同步',
+            'DSH session directory restored in place and re-synced',
+          )
+        : result.piFileRestored
+          ? t(
+              '已将 Pi 会话文件原位恢复并重新同步',
+              'Pi session file restored in place and re-synced',
+            )
+          : t('会话已恢复', 'Session restored'),
     );
     await homeEnv.onRefresh();
     void refreshPi();
@@ -2691,6 +2825,10 @@ function renderHomeSummary(): void {
     sourceId: data.sourceId,
     hasPiHistory:
       homeView === 'trash' ? data.trashKind === 'pi' : data.source?.status === 'available',
+    hasDshHistory:
+      homeView === 'trash'
+        ? data.trashKind === 'dsh'
+        : data.dshSource?.status === 'available' && data.dshSource?.backend === 'jsonl',
   });
 
   const buildSummaryRow = (
@@ -2771,21 +2909,33 @@ function renderHomeSummary(): void {
     const title = node('td', undefined, 'session-title-col');
     if (isDeleted) {
       const isPiTrash = data.trashKind === 'pi';
+      const isDshTrash = data.trashKind === 'dsh';
       const hasArchivedPiFile = isPiTrash && Boolean(data.piFileArchived);
+      const hasArchivedDshFile = isDshTrash && Boolean(data.dshFileArchived);
       row.title = hasArchivedPiFile
         ? t(
             '该会话的 Pi 原始文件已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
             'Pi session file is archived in Loom Trash (auto-purged after 7 days). Double-click to restore it back to its original path.',
           )
-        : isPiTrash
+        : hasArchivedDshFile
           ? t(
-              '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
-              'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+              '该会话的 DSH 目录已转存至 Loom 回收站（7 天后自动彻底清理），双击可原位恢复到原目录',
+              'DSH session directory is archived in Loom Trash (auto-purged after 7 days). Double-click to restore it back to its original path.',
             )
-          : t(
-              '该会话在回收站中（7 天后自动清理），双击可恢复',
-              'In Trash (auto-purged after 7 days). Double-click to restore.',
-            );
+          : isPiTrash
+            ? t(
+                '该会话在回收站中（已清除 Loom 存储），双击可从 Pi 历史恢复',
+                'In Trash (Loom storage cleared). Double-click to restore from Pi history.',
+              )
+            : isDshTrash
+              ? t(
+                  '该会话在回收站中（7 天后自动清理），双击可恢复并重新同步 DSH 历史',
+                  'In Trash (auto-purged after 7 days). Double-click to restore and re-sync DSH history.',
+                )
+              : t(
+                  '该会话在回收站中（7 天后自动清理），双击可恢复',
+                  'In Trash (auto-purged after 7 days). Double-click to restore.',
+                );
       const deletedTitle = node('span', displayTitle, 'session-link is-deleted');
       deletedTitle.title = data.sessionId;
       title.append(deletedTitle);
@@ -2808,37 +2958,53 @@ function renderHomeSummary(): void {
                 confirmLabel: t('原位恢复', 'Restore in Place'),
                 tone: 'primary',
               }
-            : isPiTrash
+            : hasArchivedDshFile
               ? {
-                  title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                  title: t('原位恢复 DSH 会话目录', 'Restore DSH Session Directory in Place'),
                   message: t(
-                    `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
-                    `Restore "${displayTitle}" from local Pi history?`,
+                    `确定将「${displayTitle}」的 DSH 会话目录恢复到原路径？`,
+                    `Restore the DSH session directory for "${displayTitle}" back to its original path?`,
                   ),
                   details: [
                     t(
-                      '恢复后将重新同步该会话的历史记录，并移出回收站。',
-                      'History for this session will be re-synced and moved out of Trash.',
+                      '将把归档的 DSH 会话目录无损写回原路径（若原路径已存在目录则拒绝覆盖），并重新同步回首页列表。',
+                      'The archived DSH session directory will be restored losslessly to its original path (never overwriting an existing directory) and re-synced to the session list.',
                     ),
                   ],
-                  confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                  confirmLabel: t('原位恢复', 'Restore in Place'),
                   tone: 'primary',
                 }
-              : {
-                  title: t('恢复会话', 'Restore Session'),
-                  message: t(
-                    `确定将「${displayTitle}」从回收站恢复？`,
-                    `Restore "${displayTitle}" from Trash?`,
-                  ),
-                  details: [
-                    t(
-                      '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
-                      'The session will return to the active list and will not be auto-purged after 7 days.',
+              : isPiTrash
+                ? {
+                    title: t('从 Pi 历史恢复会话', 'Restore Session from Pi History'),
+                    message: t(
+                      `确定从本地 Pi 历史文件重新恢复「${displayTitle}」？`,
+                      `Restore "${displayTitle}" from local Pi history?`,
                     ),
-                  ],
-                  confirmLabel: t('立即恢复', 'Restore Now'),
-                  tone: 'primary',
-                },
+                    details: [
+                      t(
+                        '恢复后将重新同步该会话的历史记录，并移出回收站。',
+                        'History for this session will be re-synced and moved out of Trash.',
+                      ),
+                    ],
+                    confirmLabel: t('从 Pi 历史恢复', 'Restore from Pi History'),
+                    tone: 'primary',
+                  }
+                : {
+                    title: t('恢复会话', 'Restore Session'),
+                    message: t(
+                      `确定将「${displayTitle}」从回收站恢复？`,
+                      `Restore "${displayTitle}" from Trash?`,
+                    ),
+                    details: [
+                      t(
+                        '恢复后会话将回到正常列表，不会在 7 天到期时被清理。',
+                        'The session will return to the active list and will not be auto-purged after 7 days.',
+                      ),
+                    ],
+                    confirmLabel: t('立即恢复', 'Restore Now'),
+                    tone: 'primary',
+                  },
         );
         if (!confirmed) return;
         void restoreTrashedSession({
@@ -2864,7 +3030,7 @@ function renderHomeSummary(): void {
     if (
       sessionQuickFilter === 'empty_failed' &&
       data.requests === 0 &&
-      Number(data.source?.replies ?? 0) === 0
+      Number(data.source?.replies ?? data.dshSource?.replies ?? 0) === 0
     ) {
       title.append(node('small', t('无回复', 'No replies'), 'session-quick-badge'));
     }
@@ -3592,11 +3758,13 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     trashPiTotal?: number;
     selectableTotal?: number;
     selectablePiTotal?: number;
+    selectableDshTotal?: number;
     selectableLoomTotal?: number;
     duplicateGroupTotal?: number;
     duplicateSessionTotal?: number;
     olderDuplicateTotal?: number;
     olderDuplicatePiTotal?: number;
+    olderDuplicateDshTotal?: number;
     olderDuplicateLoomTotal?: number;
     olderDuplicatePiOnlyGroupTotal?: number;
     olderDuplicatePiOnlyNewestPiTotal?: number;
@@ -3633,6 +3801,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           : Math.max(0, page.total - page.rows.filter((row) => row.loomDeleted).length);
     const rawSelectablePi =
       typeof page.selectablePiTotal === 'number' ? page.selectablePiTotal : null;
+    const rawSelectableDsh =
+      typeof page.selectableDshTotal === 'number' ? page.selectableDshTotal : null;
     const rawPiHistoryTotal =
       typeof page.activePiTotal === 'number' || typeof page.trashPiTotal === 'number'
         ? (typeof page.activePiTotal === 'number' ? page.activePiTotal : 0) +
@@ -3966,6 +4136,8 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeDuplicateSessionTotal = nextDuplicateSessionTotal;
     homeOlderDuplicateTotal = nextOlderDuplicateTotal;
     homeOlderDuplicatePiTotal = nextOlderDuplicatePiTotal;
+    homeOlderDuplicateDshTotal =
+      typeof page.olderDuplicateDshTotal === 'number' ? page.olderDuplicateDshTotal : null;
     homeOlderDuplicateLoomTotal = nextOlderDuplicateLoomTotal;
     homeOlderDuplicatePiOnlyGroupTotal = nextPiOnlyGroupTotal;
     homeOlderDuplicatePiOnlyNewestPiTotal = nextPiOnlyNewestPiTotal;
@@ -3975,6 +4147,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeTrashTotal = effective.trashTotal;
     homeSelectableTotal = effective.selectableTotal;
     homeSelectablePiTotal = effective.selectablePiTotal;
+    homeSelectableDshTotal = rawSelectableDsh;
     homeSelectableLoomTotal = effective.selectableLoomTotal;
     homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;

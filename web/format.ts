@@ -145,7 +145,14 @@ export function formatTrashBadge(data: HomeSessionRow): string {
       ? data.piFileArchived
         ? t('Pi 文件已托管，双击原位恢复', 'Pi file archived · double-click to restore in place')
         : t('双击从 Pi 恢复', 'double-click to restore from Pi')
-      : t('双击恢复', 'double-click to restore');
+      : data.trashKind === 'dsh'
+        ? data.dshFileArchived
+          ? t(
+              'DSH 会话已托管，双击原位恢复',
+              'DSH session archived · double-click to restore in place',
+            )
+          : t('双击从 DSH 恢复', 'double-click to restore from DSH')
+        : t('双击恢复', 'double-click to restore');
   return t(` · ${expiryText}（${action}）`, ` · ${expiryText} (${action})`);
 }
 

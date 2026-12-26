@@ -660,6 +660,7 @@ test('设置页展示真实服务与存储信息、代理地址生成器且不�
           dataDir: '/tmp/loom-data',
           diagnosticLog: '/tmp/loom-data/recording.jsonl',
           piRoots: ['/tmp/.pi/agent/sessions'],
+          dshRoots: ['/tmp/.dsh/sessions'],
           proxyBase: 'http://127.0.0.1:18900/proxy/',
           storage: {
             databaseBytes: 2 * 1024 * 1024,
@@ -682,6 +683,8 @@ test('设置页展示真实服务与存储信息、代理地址生成器且不�
   assert.match(fullText, /PID 24680/);
   assert.match(fullText, /2\.00 MiB/);
   assert.match(fullText, /2 份备份/);
+  assert.match(fullText, /DSH 同步目录/);
+  assert.match(fullText, /\/tmp\/\.dsh\/sessions/);
   assert.doesNotMatch(fullText, /下一里程碑|Hermes/);
   assert.equal(page.findById('setting-pi-writeback-enabled'), undefined);
   assert.ok(page.findById('setting-language'));

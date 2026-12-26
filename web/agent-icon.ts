@@ -37,9 +37,13 @@ export function resolveSessionAgent(data: {
   source?: PiSource | undefined;
   sourceId?: string | null | undefined;
   piCapture?: Summary['piCapture'];
-  trashKind?: 'loom' | 'pi' | undefined;
+  dshSource?: unknown;
+  dshFileArchived?: unknown;
+  trashKind?: 'loom' | 'pi' | 'dsh' | undefined;
 }): SessionAgentKind {
-  if (data.client === 'dsh') return 'dsh';
+  if (data.client === 'dsh' || data.dshSource || data.dshFileArchived || data.trashKind === 'dsh') {
+    return 'dsh';
+  }
   if (
     data.client === 'pi' ||
     data.source ||
