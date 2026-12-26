@@ -287,6 +287,21 @@ export function createRecord(
       if (fence === 'revive') {
         reviveCleanedPiSession(ctx, input.sessionId);
       }
+      if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+        const cleanedDsh = ctx.db
+          .prepare('SELECT 1 FROM dsh_cleaned_sessions WHERE session_id = ?')
+          .get(input.sessionId);
+        if (cleanedDsh) {
+          ctx.db
+            .prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id = ?')
+            .run(input.sessionId);
+          if (hasTable(ctx.db, 'dsh_sources')) {
+            ctx.db
+              .prepare("DELETE FROM dsh_sources WHERE session_id = ? AND status = 'cleaned'")
+              .run(input.sessionId);
+          }
+        }
+      }
     }
     // A separate prefix prevents a session identifier from colliding with an anonymous request.
     const scope = input.sessionId == null ? `request:${input.id}` : `session:${input.sessionId}`;
@@ -750,6 +765,31 @@ export function completeRecord(
             "UPDATE records SET summary=json_set(summary,'$.piMergedHistoryIds',json(?)) WHERE id=?",
           )
           .run(JSON.stringify(redundant), id);
+      const replacedDsh = ctx.db
+        .prepare(`SELECT id,response,json_extract(summary,'$.responseId') AS reply_id
+          FROM records WHERE session_id=?
+          AND json_extract(summary,'$.source')='dsh-history' AND (
+            (? IS NOT NULL AND json_extract(summary,'$.responseId')=?) OR (
+              (json_extract(summary,'$.responseId') IS NULL OR ? IS NULL)
+              AND abs(julianday(created_at)-julianday(?)) <= 30.0/86400))`)
+        .all(
+          String(identity.session_id),
+          responseId,
+          responseId,
+          responseId,
+          String(identity.created_at),
+        );
+      const matchingDsh = replacedDsh
+        .filter((candidate) => matchesPiReply(ctx, candidate, responseId, completion.response))
+        .map((value) => String(value.id));
+      if (matchingDsh.length) {
+        ctx.db
+          .prepare(
+            "UPDATE records SET summary=json_set(summary,'$.dshMergedHistoryIds',json(?)) WHERE id=?",
+          )
+          .run(JSON.stringify(matchingDsh), id);
+        redundant.push(...matchingDsh);
+      }
       if (typeof summary.piRequestId === 'string') {
         const archived = ctx.db
           .prepare(`SELECT id,status,response,json_extract(summary,'$.responseId') AS reply_id

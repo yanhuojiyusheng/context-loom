@@ -980,6 +980,39 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['getPiSyncState']>> {
     return this.scopedRead('getPiSyncState', args, 'background');
   }
+  listDshSources(
+    ...args: Parameters<Storage['listDshSources']>
+  ): Promise<ReturnType<Storage['listDshSources']>> {
+    return this.scopedRead('listDshSources', args, 'background');
+  }
+  upsertDshSource(
+    ...args: Parameters<Storage['upsertDshSource']>
+  ): Promise<ReturnType<Storage['upsertDshSource']>> {
+    return this.call('upsertDshSource', args, 'background');
+  }
+  importDshRequests(
+    ...args: Parameters<Storage['importDshRequests']>
+  ): Promise<ReturnType<Storage['importDshRequests']>> {
+    return this.call('importDshRequests', args, 'background');
+  }
+  markDshSourcesMissing(
+    ...args: Parameters<Storage['markDshSourcesMissing']>
+  ): Promise<ReturnType<Storage['markDshSourcesMissing']>> {
+    return this.call('markDshSourcesMissing', args, 'background');
+  }
+  allowCleanedDshSession(
+    ...args: Parameters<Storage['allowCleanedDshSession']>
+  ): Promise<ReturnType<Storage['allowCleanedDshSession']>> {
+    return this.call('allowCleanedDshSession', args, 'interactive');
+  }
+  getDshSyncState(): Promise<ReturnType<Storage['getDshSyncState']>> {
+    return this.scopedRead('getDshSyncState', [], 'background');
+  }
+  setDshSyncState(
+    ...args: Parameters<Storage['setDshSyncState']>
+  ): Promise<ReturnType<Storage['setDshSyncState']>> {
+    return this.call('setDshSyncState', args, 'background');
+  }
   getPiModelPrices(): Promise<ReturnType<Storage['getPiModelPrices']>> {
     return this.scopedRead('getPiModelPrices', [], 'interactive');
   }

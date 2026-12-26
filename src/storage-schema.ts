@@ -138,6 +138,52 @@ export function createStorageSchema(db: DatabaseSync): void {
   CREATE TABLE IF NOT EXISTS pi_sync_state (id INTEGER PRIMARY KEY CHECK(id = 1), phase TEXT NOT NULL,
     completed INTEGER NOT NULL, failed INTEGER NOT NULL, error TEXT,
     failures TEXT NOT NULL DEFAULT '[]');
+  CREATE TABLE IF NOT EXISTS dsh_sources (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    root TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ms REAL NOT NULL,
+    status TEXT NOT NULL,
+    cwd TEXT,
+    session_name TEXT,
+    first_user TEXT,
+    origin TEXT,
+    parent_session TEXT,
+    last_model TEXT,
+    last_provider TEXT,
+    updated_at TEXT,
+    replies INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    total_tokens INTEGER,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    warnings TEXT NOT NULL DEFAULT '[]'
+  );
+  CREATE INDEX IF NOT EXISTS dsh_sources_session ON dsh_sources(session_id, id);
+  CREATE INDEX IF NOT EXISTS dsh_sources_path ON dsh_sources(path);
+  CREATE INDEX IF NOT EXISTS dsh_sources_root ON dsh_sources(root);
+  CREATE TABLE IF NOT EXISTS dsh_cleaned_sessions (
+    session_id TEXT PRIMARY KEY,
+    cleaned_at TEXT NOT NULL,
+    cleaned_identity TEXT,
+    cleaned_size INTEGER,
+    cleaned_mtime_ms REAL
+  );
+  CREATE TABLE IF NOT EXISTS dsh_sync_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    phase TEXT NOT NULL,
+    completed INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    error TEXT,
+    failures TEXT NOT NULL DEFAULT '[]'
+  );
   CREATE TABLE IF NOT EXISTS request_costs (
     record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     snapshot TEXT NOT NULL

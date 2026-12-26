@@ -360,6 +360,31 @@ port.on(
         case 'getPiSyncState':
           result = storage.getPiSyncState(...(args as Parameters<Storage['getPiSyncState']>));
           break;
+        case 'listDshSources':
+          result = storage.listDshSources(...(args as Parameters<Storage['listDshSources']>));
+          break;
+        case 'upsertDshSource':
+          result = storage.upsertDshSource(...(args as Parameters<Storage['upsertDshSource']>));
+          break;
+        case 'importDshRequests':
+          result = storage.importDshRequests(...(args as Parameters<Storage['importDshRequests']>));
+          break;
+        case 'markDshSourcesMissing':
+          result = storage.markDshSourcesMissing(
+            ...(args as Parameters<Storage['markDshSourcesMissing']>),
+          );
+          break;
+        case 'allowCleanedDshSession':
+          result = storage.allowCleanedDshSession(
+            ...(args as Parameters<Storage['allowCleanedDshSession']>),
+          );
+          break;
+        case 'getDshSyncState':
+          result = storage.getDshSyncState();
+          break;
+        case 'setDshSyncState':
+          result = storage.setDshSyncState(...(args as Parameters<Storage['setDshSyncState']>));
+          break;
         case 'getPiModelPrices':
           result = storage.getPiModelPrices();
           break;

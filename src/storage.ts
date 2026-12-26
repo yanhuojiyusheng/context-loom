@@ -6,6 +6,7 @@ import {
   getDynamicPriceCatalog,
   setDynamicPriceCatalog,
 } from './cost.ts';
+import type { DshRequestImport } from './dsh-history.ts';
 import {
   HomeIndex,
   type HomeSessionAgentFilter,
@@ -39,6 +40,19 @@ import {
   snapshotSessionRecordsCostTotal as snapshotSessionRecordsCostTotalImpl,
   sourceHistoryCoverage as sourceHistoryCoverageImpl,
 } from './storage-costs.ts';
+import {
+  allowCleanedDshSession as allowCleanedDshSessionImpl,
+  type DshSourceRow,
+  type DshSyncFailure,
+  type DshSyncState,
+  getDshSyncState as getDshSyncStateImpl,
+  importDshRequests as importDshRequestsImpl,
+  listDshSources as listDshSourcesImpl,
+  markDshSourcesMissing as markDshSourcesMissingImpl,
+  setDshSyncState as setDshSyncStateImpl,
+  type UpsertDshSourceInput,
+  upsertDshSource as upsertDshSourceImpl,
+} from './storage-dsh.ts';
 import {
   applySessionContextEdit as applySessionContextEditImpl,
   getActiveContextEditForProxy as getActiveContextEditForProxyImpl,
@@ -182,6 +196,9 @@ export type {
   Completion,
   CostSnapshot,
   CreateRecord,
+  DshSourceRow,
+  DshSyncFailure,
+  DshSyncState,
   HomeSessionSort,
   HomeSortDirection,
   PiBatch,
@@ -203,6 +220,7 @@ export type {
   QueuedRecordWrite,
   RequestBody,
   StorageMaintenance,
+  UpsertDshSourceInput,
   VerifiedPiRoot,
 };
 
@@ -1354,6 +1372,39 @@ export class Storage {
 
   getPiSyncState(): PiSyncState | undefined {
     return getPiSyncStateImpl(this.piContext());
+  }
+
+  listDshSources(options?: {
+    includeCleaned?: boolean;
+    sessionIds?: readonly string[];
+  }): DshSourceRow[] {
+    return listDshSourcesImpl(this.db, options);
+  }
+
+  upsertDshSource(input: UpsertDshSourceInput): 'ready' | 'skipped-cleaned' {
+    return upsertDshSourceImpl(this.requestContext(), input);
+  }
+
+  importDshRequests(
+    inputs: readonly DshRequestImport[],
+  ): Array<'imported' | 'unchanged' | 'captured'> {
+    return importDshRequestsImpl(this.requestContext(), inputs);
+  }
+
+  markDshSourcesMissing(seenSourceIds: readonly string[], scannedRoots: readonly string[]): number {
+    return markDshSourcesMissingImpl(this.requestContext(), seenSourceIds, scannedRoots);
+  }
+
+  allowCleanedDshSession(sessionId: string): void {
+    allowCleanedDshSessionImpl(this.requestContext(), sessionId);
+  }
+
+  getDshSyncState(): DshSyncState {
+    return getDshSyncStateImpl(this.db);
+  }
+
+  setDshSyncState(state: DshSyncState): void {
+    setDshSyncStateImpl(this.db, state, (fn) => this.transaction(fn));
   }
 
   /** Report the journaling state without touching the database. */
