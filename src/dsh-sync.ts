@@ -19,6 +19,7 @@ export interface DshSyncOptions {
   maxFileBytes?: number;
   intervalMs?: number;
   onWarning?: (message: string) => void;
+  onSynced?: () => void;
 }
 
 export interface DshSyncScanOptions {
@@ -41,12 +42,14 @@ export class DshSync {
   private readonly maxFileBytes: number;
   private readonly intervalMs: number;
   private readonly onWarning: ((message: string) => void) | undefined;
+  private readonly onSynced: (() => void) | undefined;
 
   private timer: ReturnType<typeof setInterval> | undefined;
   private running: Promise<DshSyncState> | undefined;
   private queued:
     | { options: DshSyncScanOptions; resolvers: Array<(s: DshSyncState) => void> }
     | undefined;
+  private paused = false;
   private stopped = false;
   private state: DshSyncState = {
     phase: 'idle',
@@ -62,6 +65,7 @@ export class DshSync {
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_DSH_MAX_FILE_BYTES;
     this.intervalMs = options.intervalMs ?? DEFAULT_DSH_SYNC_INTERVAL_MS;
     this.onWarning = options.onWarning;
+    this.onSynced = options.onSynced;
   }
 
   status(): DshSyncState {
@@ -94,9 +98,29 @@ export class DshSync {
     }
   }
 
+  /** Wait for any active scan to settle and hold new background scans until `resume()`. */
+  async pause(): Promise<void> {
+    this.paused = true;
+    if (this.running) {
+      await this.running.catch(() => {});
+    }
+  }
+
+  resume(): void {
+    this.paused = false;
+    if (this.stopped) return;
+    const next = this.queued;
+    this.queued = undefined;
+    if (next) {
+      void this.scan(next.options).then((result) => {
+        for (const resolve of next.resolvers) resolve(result);
+      });
+    }
+  }
+
   scan(options: DshSyncScanOptions = {}): Promise<DshSyncState> {
     if (this.stopped) return Promise.resolve(this.status());
-    if (this.running) {
+    if (this.running || (this.paused && !options.sessionId)) {
       return new Promise<DshSyncState>((resolve) => {
         if (!this.queued) {
           this.queued = { options: { ...options }, resolvers: [resolve] };
@@ -148,6 +172,7 @@ export class DshSync {
         existingSources.map((row) => [row.id, row]),
       );
 
+      let changed = false;
       const seenSourceIds: string[] = [];
       const seenResolvedRoots = new Set<string>();
 
@@ -235,6 +260,7 @@ export class DshSync {
             completed++;
             continue;
           }
+          changed = true;
 
           for (let i = 0; i < reconstructed.turns.length; i += DSH_IMPORT_BATCH_SIZE) {
             if (this.stopped) break;
@@ -265,8 +291,13 @@ export class DshSync {
       if (!options.sessionId && !this.stopped) {
         const rootsToCheck = [...new Set([...scannedRoots, ...seenResolvedRoots])];
         if (rootsToCheck.length > 0) {
-          await this.storage.markDshSourcesMissing(seenSourceIds, rootsToCheck);
+          const marked = await this.storage.markDshSourcesMissing(seenSourceIds, rootsToCheck);
+          if (marked > 0) changed = true;
         }
+      }
+
+      if (changed && !this.stopped) {
+        this.onSynced?.();
       }
 
       this.state = {

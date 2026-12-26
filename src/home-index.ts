@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { effectiveCostCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
+import type { ArchivedDshDirMeta } from './dsh-trash.ts';
 import type { DshSessionOrigin, LoomClient } from './dsh-wire.ts';
 import type { PiCapture } from './pi-request-journal.ts';
 import type { ArchivedPiFileMeta } from './pi-trash.ts';
@@ -39,9 +40,13 @@ export function isHomeSessionAgentFilter(value: unknown): value is HomeSessionAg
   return value === '' || value === 'pi' || value === 'dsh' || value === 'proxy';
 }
 export function homeRowAgent(
-  row: Pick<HomeSessionRow, 'client' | 'source' | 'sourceId' | 'piCapture' | 'trashKind'>,
+  row: Pick<
+    HomeSessionRow,
+    'client' | 'source' | 'sourceId' | 'piCapture' | 'trashKind' | 'dshSource' | 'dshFileArchived'
+  >,
 ): 'pi' | 'dsh' | 'proxy' {
-  if (row.client === 'dsh') return 'dsh';
+  if (row.client === 'dsh' || row.dshSource || row.dshFileArchived || row.trashKind === 'dsh')
+    return 'dsh';
   if (row.client === 'pi' || row.source || row.sourceId || row.piCapture || row.trashKind === 'pi')
     return 'pi';
   return 'proxy';
@@ -121,16 +126,27 @@ export interface HomeSessionRow {
   updated: string | null;
   cost: { amount: number; covered: number; count: number };
   source?: Record<string, unknown>;
+  dshSource?: {
+    id: string;
+    path: string;
+    dir: string;
+    root: string;
+    backend: 'jsonl' | 'sqlite';
+    status: string;
+    replies: number;
+    truncated?: boolean;
+  };
   loomDeleted?: boolean;
-  trashKind?: 'loom' | 'pi';
+  trashKind?: 'loom' | 'pi' | 'dsh';
   deletedAt?: string;
   expiresAt?: string;
   piFileArchived?: ArchivedPiFileMeta;
+  dshFileArchived?: ArchivedDshDirMeta;
   workspaceStatus?: 'missing' | 'temporary';
 }
 export const trashRetentionMs = 7 * 24 * 60 * 60 * 1000;
 function currentHomeIndexVersion(): string {
-  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2:client-v1`;
+  return `home-index-v2:${effectiveCostCacheVersion()}:session-title-v4:temporary-workspace-v1:used-models-v2:trash-row-keys-v1:archived-history-v2:client-v1:dsh-sync-v1`;
 }
 function matchesModelFilter(row: HomeSessionRow, model: string, provider: string): boolean {
   if (!model && !provider) return true;
@@ -180,7 +196,7 @@ function createRowQuickFilterMatcher(
       return { matched: false };
     }
     if (filter === 'empty_failed') {
-      const replies = Number(row.source?.replies ?? 0);
+      const replies = Number(row.source?.replies ?? row.dshSource?.replies ?? 0);
       const isEmpty = row.requests === 0 && replies === 0;
       const hasInterrupted = row.interrupted > 0;
       return { matched: isEmpty || hasInterrupted };
@@ -339,7 +355,7 @@ export function createHomeSchema(db: DatabaseSync): void {
     `SELECT session_id,1 FROM pi_sources WHERE id=${expression} AND session_id IS NOT NULL${guard ? ` AND ${guard}` : ''}`;
   const record = (expression: string, guard?: string) =>
     `SELECT session_id,1 FROM records WHERE id=${expression} AND session_id IS NOT NULL${guard ? ` AND ${guard}` : ''}`;
-  for (const table of [
+  const trackedTables = [
     'records',
     'pi_sources',
     'pi_hidden',
@@ -348,7 +364,11 @@ export function createHomeSchema(db: DatabaseSync): void {
     'pi_generations',
     'request_costs',
     'pi_costs',
-  ]) {
+    ...(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dsh_sources'").get()
+      ? ['dsh_sources']
+      : []),
+  ];
+  for (const table of trackedTables) {
     const keyColumn =
       table === 'pi_generations' || table === 'pi_costs'
         ? 'source_id'
@@ -404,9 +424,14 @@ export class HomeIndex {
           ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`).run(
           targetVersion,
         );
+        const dshUnion = db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dsh_sources'")
+          .get()
+          ? " UNION SELECT session_id,1 FROM dsh_sources WHERE status <> 'cleaned'"
+          : '';
         db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
           SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
-          UNION SELECT session_id,1 FROM pi_sources;
+          UNION SELECT session_id,1 FROM pi_sources${dshUnion};
           INSERT INTO home_cache_dirty(session_id,revision)
           SELECT v.session_id,1 FROM home_session_versions v
           LEFT JOIN (
@@ -442,9 +467,14 @@ export class HomeIndex {
         .prepare(`INSERT INTO home_cache_state(id,version,revision) VALUES(1,?,1)
           ON CONFLICT(id) DO UPDATE SET version=excluded.version,revision=revision+1`)
         .run(targetVersion);
+      const dshUnion = this.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dsh_sources'")
+        .get()
+        ? " UNION SELECT session_id,1 FROM dsh_sources WHERE status <> 'cleaned'"
+        : '';
       this.db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
         SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
-        UNION SELECT session_id,1 FROM pi_sources;
+        UNION SELECT session_id,1 FROM pi_sources${dshUnion};
         INSERT INTO home_cache_dirty(session_id,revision)
         SELECT v.session_id,1 FROM home_session_versions v
         LEFT JOIN (
@@ -951,10 +981,28 @@ export class HomeIndex {
           (sum, g) => sum + g.rows.filter((r) => r.source?.status === 'available').length,
           0,
         );
+        const selectableDshTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows.filter(
+              (r) => r.dshSource?.status === 'available' && r.dshSource?.backend === 'jsonl',
+            ).length,
+          0,
+        );
         const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
         const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
         const olderDuplicatePiTotal = allGroups.reduce(
           (sum, g) => sum + g.rows.slice(1).filter((r) => r.source?.status === 'available').length,
+          0,
+        );
+        const olderDuplicateDshTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows
+              .slice(1)
+              .filter(
+                (r) => r.dshSource?.status === 'available' && r.dshSource?.backend === 'jsonl',
+              ).length,
           0,
         );
         const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicatePiTotal);
@@ -997,11 +1045,13 @@ export class HomeIndex {
           trashPiTotal: globalTrashPiTotal,
           selectableTotal: duplicateSessionTotal,
           selectablePiTotal,
+          selectableDshTotal,
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
           olderDuplicateTotal,
           olderDuplicatePiTotal,
+          olderDuplicateDshTotal,
           olderDuplicateLoomTotal,
           olderDuplicatePiOnlyGroupTotal,
           olderDuplicatePiOnlyNewestPiTotal,
@@ -1038,8 +1088,10 @@ export class HomeIndex {
             `SELECT
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 THEN 1 ELSE 0 END), 0) AS active_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.dshSource.status') = 'available' AND json_extract(summary, '$.dshSource.backend') = 'jsonl' THEN 1 ELSE 0 END), 0) AS active_dsh_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total
             FROM home_session_rows
             WHERE 1=1${cwdClause}`,
           )
@@ -1047,8 +1099,10 @@ export class HomeIndex {
           | {
               active_total?: number;
               active_pi_total?: number;
+              active_dsh_total?: number;
               trash_total?: number;
               trash_pi_total?: number;
+              trash_dsh_total?: number;
             }
           | undefined;
         const workspaces = this.db
@@ -1069,10 +1123,13 @@ export class HomeIndex {
           );
         const activeTotal = Number(counts?.active_total ?? 0);
         const activePiTotal = Number(counts?.active_pi_total ?? 0);
+        const activeDshTotal = Number(counts?.active_dsh_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
         const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
+        const trashDshTotal = Number(counts?.trash_dsh_total ?? 0);
         const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
         const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
+        const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
         const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
@@ -1082,6 +1139,7 @@ export class HomeIndex {
           trashPiTotal: globalTrashPiTotal,
           selectableTotal,
           selectablePiTotal,
+          selectableDshTotal,
           selectableLoomTotal,
           workspaces,
           rows: rows.map((row) => {
@@ -1099,8 +1157,10 @@ export class HomeIndex {
       const offset = page * limit;
       let activeTotal = 0;
       let activePiTotal = 0;
+      let activeDshTotal = 0;
       let trashTotal = 0;
       let trashPiTotal = 0;
+      let trashDshTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
@@ -1144,9 +1204,12 @@ export class HomeIndex {
         if (isTrashed) {
           trashTotal++;
           if (parsed.trashKind === 'pi') trashPiTotal++;
+          if (parsed.trashKind === 'dsh') trashDshTotal++;
         } else {
           activeTotal++;
           if (parsed.source?.status === 'available') activePiTotal++;
+          if (parsed.dshSource?.status === 'available' && parsed.dshSource?.backend === 'jsonl')
+            activeDshTotal++;
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
@@ -1175,6 +1238,7 @@ export class HomeIndex {
         });
       const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
       const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
+      const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
       const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
@@ -1184,6 +1248,7 @@ export class HomeIndex {
         trashPiTotal: globalTrashPiTotal,
         selectableTotal,
         selectablePiTotal,
+        selectableDshTotal,
         selectableLoomTotal,
         workspaces,
         rows: matched,

@@ -926,8 +926,44 @@ export function piTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): strin
   return hidden;
 }
 
+export function dshTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
+  const schema = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get() as { sql?: unknown } | undefined;
+  if (!schema) return [];
+  const withRecordIds = String(schema.sql ?? '').includes('record_ids');
+  if (!withRecordIds) return [];
+  const rows = (
+    sessionIds
+      ? db
+          .prepare(
+            `SELECT record_ids FROM session_trash
+              WHERE kind='dsh' AND session_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(sessionIds))
+      : db.prepare("SELECT record_ids FROM session_trash WHERE kind='dsh'").all()
+  ) as Array<{ record_ids?: unknown }>;
+  const hidden: string[] = [];
+  for (const row of rows) {
+    if (row.record_ids == null) continue;
+    try {
+      const parsed = JSON.parse(String(row.record_ids));
+      if (Array.isArray(parsed)) for (const id of parsed) hidden.push(String(id));
+    } catch {
+      /* Ignore malformed values. */
+    }
+  }
+  return hidden;
+}
+
 export function trashOwnedRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {
-  return [...new Set([...loomTrashRecordIds(db, sessionIds), ...piTrashRecordIds(db, sessionIds)])];
+  return [
+    ...new Set([
+      ...loomTrashRecordIds(db, sessionIds),
+      ...piTrashRecordIds(db, sessionIds),
+      ...dshTrashRecordIds(db, sessionIds),
+    ]),
+  ];
 }
 
 export function capturedTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): string[] {

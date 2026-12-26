@@ -5,6 +5,8 @@ import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { AsyncStorage } from './async-storage.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
+import { configuredDshRoots } from './dsh-history.ts';
+import { DshSync } from './dsh-sync.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { piContextRequest } from './pi-current-context.ts';
@@ -69,6 +71,7 @@ export function createLoomServer({
   storage = new AsyncStorage(join(dataDir, 'loom.sqlite')),
   queueOptions,
   piRoots,
+  dshRoots,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
   readTimeoutMs = defaultReadTimeoutMs,
@@ -83,6 +86,7 @@ export function createLoomServer({
   storage?: AsyncStorage;
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
+  dshRoots?: string[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
@@ -107,6 +111,7 @@ export function createLoomServer({
       .filter(Boolean)
       .map((root) => resolve(root.replace(/^~(?=$|[\\/])/, homedir()))),
   ];
+  const resolvedDshRoots = dshRoots ?? configuredDshRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -132,6 +137,12 @@ export function createLoomServer({
     storageFormat: piStorageFormat,
     maxFileBytes: piMaxFileBytes,
     onWarning: (message) => warn(message),
+  });
+  let onDshSynced: (() => void) | undefined;
+  const dshSync = new DshSync(storage, {
+    roots: resolvedDshRoots,
+    onWarning: (message) => warn(message),
+    onSynced: () => onDshSynced?.(),
   });
   let piMutation = false;
   let syncStarted = false;
@@ -272,6 +283,7 @@ export function createLoomServer({
   const piRoutes = createPiRoutes({
     storage,
     sync,
+    dshSync,
     details,
     payloads,
     log,
@@ -298,8 +310,10 @@ export function createLoomServer({
   const homeRoutes = createHomeRoutes({
     storage,
     sync,
+    dshSync,
     dataDir,
     roots,
+    dshRoots: resolvedDshRoots,
     readTimeoutMs,
     overviewTimeoutMs,
     readRequestBody,
@@ -308,6 +322,7 @@ export function createLoomServer({
     displayState,
     isPiSessionActive: (sessionId) =>
       sessionRequests.has(sessionId) || piRoutes.hasLivePiClient(sessionId),
+    isDshSessionActive: (sessionId) => sessionRequests.has(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {
@@ -315,12 +330,14 @@ export function createLoomServer({
     },
     isSyncStarted: () => syncStarted,
   });
+  onDshSynced = () => homeRoutes.invalidateHomeCosts();
   const contextEditCache = new ContextEditRuntimeCache(storage);
   const handleEditRoutes = createEditRoutes({
     storage,
     cache: contextEditCache,
     dataDir,
     roots,
+    dshRoots: resolvedDshRoots,
     readRequestBody,
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,
@@ -552,7 +569,7 @@ export function createLoomServer({
         json(res, 200, {
           service: 'context-loom',
           protocolVersion: 1,
-          capabilities: ['pi-session-sync-v1', 'context-edit-v1'],
+          capabilities: ['pi-session-sync-v1', 'dsh-session-sync-v1', 'context-edit-v1'],
           pid: process.pid,
           dataDir: resolve(dataDir),
           warnings: [...warnings].map(
@@ -576,6 +593,23 @@ export function createLoomServer({
         warnings.clear();
         warningsOmitted = 0;
         json(res, 200, { cleared: true });
+        return;
+      }
+      if (path === '/api/dsh/sync') {
+        if (req.method === 'GET') {
+          json(res, 200, dshSync.status());
+          return;
+        }
+        if (req.method === 'POST') {
+          if (shuttingDown) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return;
+          }
+          const state = await dshSync.scan({ force: true });
+          json(res, 200, { ok: true, ...state });
+          return;
+        }
+        json(res, 405, { error: 'Method not allowed' });
         return;
       }
       if (await piRoutes.handle(req, res, path, signal)) return;
@@ -864,6 +898,7 @@ export function createLoomServer({
       ...homeStopped,
       auditBackfill,
       sync.stop(),
+      dshSync.stop(),
     ]);
     return backgroundStopped;
   };
@@ -872,6 +907,7 @@ export function createLoomServer({
     startSync: () => {
       syncStarted = true;
       sync.start();
+      dshSync.start();
     },
     startOfflineReplay: () => {
       void replayOffline();

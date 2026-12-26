@@ -8,6 +8,7 @@ import {
   sumSessionCosts,
   sumUsage,
 } from './cost-summary.ts';
+import type { ArchivedDshDirMeta } from './dsh-trash.ts';
 import { parseDshOrigin, parseLoomClient, parseLoomParentSession } from './dsh-wire.ts';
 import {
   type HomeIndex,
@@ -37,7 +38,9 @@ import {
   piHistoryRecordKey,
   summarizeCostRecords,
 } from './storage-costs.ts';
+import { type DshSourceRow, listDshSources } from './storage-dsh.ts';
 import {
+  dshTrashRecordIds,
   loomTrashOwnedRecordIds,
   loomTrashRecordIds,
   piTrashRecordIds,
@@ -251,11 +254,81 @@ export interface PreservedPiArchive {
   archive: ArchivedPiFileMeta;
 }
 
+export interface HomeDeleteDshSourceCandidate {
+  key: string;
+  sessionId: string;
+  sourceId: string;
+  path: string;
+  dir: string;
+  root: string;
+  backend: 'jsonl' | 'sqlite';
+  identity: string;
+  size: number;
+  mtimeMs: number;
+  inProgress: boolean;
+}
+
 export interface DeleteHomeSessionsOptions {
   archivedPiFiles?: Record<string, ArchivedPiFileMeta>;
+  archivedDshFiles?: Record<string, ArchivedDshDirMeta>;
   preservedPiArchives?: PreservedPiArchive[];
   skipKeys?: string[];
   skipSessions?: string[];
+}
+
+export function resolveHomeDeleteDshSources(
+  ctx: StorageHomeContext,
+  input: HomeSessionDeleteInput,
+): HomeDeleteDshSourceCandidate[] {
+  ctx.home();
+  if (!hasTable(ctx.db, 'dsh_sources')) return [];
+  return ctx.readTransaction(() => {
+    const targets = Array.isArray(input)
+      ? input
+      : ctx
+          .home()
+          .matchingSelectableTargets(
+            input.query ?? '',
+            'active',
+            input.cwd ?? '',
+            input.kind ?? 'all',
+            input.model ?? '',
+            input.provider ?? '',
+            input.filter ?? '',
+            input.agent ?? '',
+          );
+    const seen = new Set<string>();
+    const results: HomeDeleteDshSourceCandidate[] = [];
+    for (const target of targets) {
+      const sessionId = target.sessionId;
+      if (!sessionId) continue;
+      const dshRows = listDshSources(ctx.db, { sessionIds: [sessionId] }).filter(
+        (row) => row.status === 'available',
+      );
+      const matched = dshRows[0];
+      if (!matched || seen.has(matched.id)) continue;
+      seen.add(matched.id);
+      const inProgress = Boolean(
+        ctx.db
+          .prepare("SELECT 1 FROM records WHERE session_id=? AND status='in_progress'")
+          .get(sessionId),
+      );
+      results.push({
+        key: `session:${sessionId}`,
+        sessionId,
+        sourceId: matched.id,
+        path: matched.path,
+        dir: matched.dir,
+        root: matched.root,
+        backend: matched.backend,
+        identity: matched.identity,
+        size: matched.size,
+        mtimeMs: matched.mtimeMs,
+        inProgress,
+      });
+    }
+    return results;
+  });
 }
 
 export function resolveHomeDeletePiSources(
@@ -341,6 +414,7 @@ export function deleteHomeSessions(
   const skipKeySet = new Set(options.skipKeys ?? []);
   const skipSessionSet = new Set(options.skipSessions ?? []);
   const archivedPiFiles = options.archivedPiFiles ?? {};
+  const archivedDshFiles = options.archivedDshFiles ?? {};
   const preservedPiArchives = options.preservedPiArchives ?? [];
   const targets = Array.isArray(input)
     ? input
@@ -998,6 +1072,153 @@ export function deleteHomeSessions(
         mutated = true;
         continue;
       }
+      // DSH disk-backed session: move into the 7-day Trash, fence disk sync with
+      // dsh_cleaned_sessions, and either archive/remove the local DSH directory or keep it intact.
+      const matchedDsh = hasTable(ctx.db, 'dsh_sources')
+        ? listDshSources(ctx.db, { sessionIds: [sessionId] }).find(
+            (row) => row.status === 'available',
+          )
+        : undefined;
+      if (matchedDsh) {
+        const dshKey = `session:${sessionId}`;
+        if (skipKeySet.has(dshKey)) continue;
+        const archivedDshMeta = archivedDshFiles[matchedDsh.id];
+        const existingRow = ctx.db
+          .prepare('SELECT summary FROM home_session_rows WHERE key=?')
+          .get(dshKey);
+        const computedRows = existingRow ? undefined : buildHomeRows(ctx, sessionId, false);
+        const snapshot = existingRow
+          ? (JSON.parse(String(existingRow.summary)) as HomeSessionRow)
+          : computedRows?.find((row) => row.key === dshKey);
+        const dshSourceSummary = {
+          id: matchedDsh.id,
+          path: matchedDsh.path,
+          dir: matchedDsh.dir,
+          root: matchedDsh.root,
+          backend: matchedDsh.backend,
+          status: 'available',
+          replies: matchedDsh.replies,
+          ...(matchedDsh.truncated ? { truncated: true } : {}),
+        };
+        const dshOrigin = parseDshOrigin(matchedDsh.origin);
+        const dshParent = parseLoomParentSession(matchedDsh.parentSession);
+        const homeSnapshot: HomeSessionRow = snapshot
+          ? {
+              ...snapshot,
+              key: dshKey,
+              sessionId,
+              client: 'dsh',
+              dshSource: dshSourceSummary,
+              loomDeleted: true,
+              trashKind: 'dsh',
+              deletedAt,
+              expiresAt,
+              ...(archivedDshMeta ? { dshFileArchived: archivedDshMeta } : {}),
+            }
+          : {
+              key: dshKey,
+              sessionId,
+              sourceId: null,
+              conflict: false,
+              ...(matchedDsh.cwd ? { cwd: matchedDsh.cwd } : {}),
+              sessionName: matchedDsh.sessionName,
+              firstUser: matchedDsh.firstUser,
+              client: 'dsh',
+              ...(dshOrigin ? { origin: dshOrigin } : {}),
+              ...(dshParent ? { parentSession: dshParent } : {}),
+              question: null,
+              requests: 0,
+              interrupted: 0,
+              tokens: matchedDsh.totalTokens,
+              tokenCount: matchedDsh.totalTokens ? matchedDsh.replies : 0,
+              model: matchedDsh.lastModel,
+              updated: matchedDsh.updatedAt,
+              cost: { amount: 0, covered: 0, count: 0 },
+              dshSource: dshSourceSummary,
+              loomDeleted: true,
+              trashKind: 'dsh',
+              deletedAt,
+              expiresAt,
+              ...(archivedDshMeta ? { dshFileArchived: archivedDshMeta } : {}),
+            };
+        const otherOwned = new Set(trashOwnedRecordIdsExceptKey(ctx.db, [sessionId], dshKey));
+        const ownedRecordIds = (
+          ctx.db
+            .prepare('SELECT id FROM records WHERE session_id=? ORDER BY created_at DESC, id DESC')
+            .all(sessionId) as Array<{ id?: unknown }>
+        )
+          .map((row) => String(row.id))
+          .filter((id) => !otherOwned.has(id));
+        clearCostTotals(sessionId);
+        const costSnapshot = ctx.snapshotSessionRecordsCostTotal(
+          sessionId,
+          null,
+          new Set(ownedRecordIds),
+          [],
+        );
+        if (costSnapshot.count > 0 || costSnapshot.amount > 0) {
+          upsertDeletedCost.run(
+            dshKey,
+            sessionId,
+            null,
+            JSON.stringify(costSnapshot),
+            deletedAt,
+            null,
+          );
+          homeSnapshot.cost = {
+            amount: costSnapshot.amount,
+            covered: costSnapshot.covered,
+            count: costSnapshot.count,
+          };
+        }
+        if (archivedDshMeta) {
+          // Local DSH session dir was archived and removed: delete records while keeping
+          // dsh-history IDs out of deleted_requests so restoring the dir re-imports cleanly.
+          const excluded = JSON.stringify([...otherOwned]);
+          ctx.db
+            .prepare(
+              `INSERT OR IGNORE INTO deleted_requests(id)
+                SELECT id FROM records WHERE session_id=?
+                AND id NOT IN (SELECT value FROM json_each(?))
+                AND COALESCE(json_extract(summary,'$.source'),'')<>'dsh-history'`,
+            )
+            .run(sessionId, excluded);
+          for (const row of removeRecords.all(sessionId, excluded) as unknown as RecordBodies[]) {
+            deletedBodies.push(row);
+          }
+        }
+        ctx.db.prepare("UPDATE dsh_sources SET status='cleaned' WHERE id=?").run(matchedDsh.id);
+        if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+          ctx.db
+            .prepare(
+              `INSERT INTO dsh_cleaned_sessions(session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                  cleaned_at=excluded.cleaned_at,
+                  cleaned_identity=excluded.cleaned_identity,
+                  cleaned_size=excluded.cleaned_size,
+                  cleaned_mtime_ms=excluded.cleaned_mtime_ms`,
+            )
+            .run(sessionId, deletedAt, matchedDsh.identity, matchedDsh.size, matchedDsh.mtimeMs);
+        }
+        upsertTrash.run(
+          dshKey,
+          'dsh',
+          sessionId,
+          matchedDsh.id,
+          matchedDsh.dir,
+          matchedDsh.root,
+          matchedDsh.identity,
+          JSON.stringify(homeSnapshot),
+          deletedAt,
+          expiresAt,
+          archivedDshMeta ? null : JSON.stringify(ownedRecordIds),
+        );
+        deleted.push(sessionId);
+        touchedSessions.add(sessionId);
+        mutated = true;
+        continue;
+      }
       // Loom-only session: move into the 7-day recycle bin so it can be restored before expiry.
       const sessionKey = `session:${sessionId}`;
       const desiredKey = availableSources.length > 0 ? `captured:${sessionId}` : sessionKey;
@@ -1505,7 +1726,7 @@ export function deleteHomeSessions(
 
 export interface TrashedSessionRecord {
   key: string;
-  kind: 'loom' | 'pi';
+  kind: 'loom' | 'pi' | 'dsh';
   sessionId: string;
   sourceId: string | null;
   path: string | null;
@@ -1519,7 +1740,7 @@ export interface TrashedSessionRecord {
 function parseTrashedRow(row: Record<string, unknown>): TrashedSessionRecord {
   return {
     key: String(row.key),
-    kind: row.kind === 'pi' ? 'pi' : 'loom',
+    kind: row.kind === 'pi' ? 'pi' : row.kind === 'dsh' ? 'dsh' : 'loom',
     sessionId: String(row.session_id),
     sourceId: row.source_id === null ? null : String(row.source_id),
     path: row.path === null ? null : String(row.path),
@@ -1704,6 +1925,29 @@ export function restoreTrashedSession(
           OR scope LIKE 'clone:source:%'`,
       )
       .run(`session:${sessionId}`, sessionId, sessionId);
+    if (trashed.kind === 'dsh') {
+      const archivedDsh = extractArchivedDshFileName(
+        trashed.summary == null ? null : String(trashed.summary),
+      );
+      if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+        ctx.db.prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id=?').run(sessionId);
+      }
+      if (hasTable(ctx.db, 'dsh_sources') && trashed.source_id !== null) {
+        const sourceId = String(trashed.source_id);
+        if (archivedDsh) {
+          ctx.db.prepare('DELETE FROM dsh_sources WHERE id=?').run(sourceId);
+        } else {
+          ctx.db
+            .prepare("UPDATE dsh_sources SET status='available' WHERE id=? AND status='cleaned'")
+            .run(sourceId);
+        }
+      }
+      if (archivedCost) {
+        ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
+      }
+      ctx.home().refreshSessions([sessionId]);
+      return true;
+    }
     const transferredKeysBySource = new Map<string, Set<string>>();
     if (trashed.kind !== 'pi' && archivedCost) {
       const restoredSessionRecords = ctx.list([sessionId], false, undefined, false, true);
@@ -2117,6 +2361,17 @@ function extractArchivedFileName(summaryRaw: string | null | undefined): string 
   }
 }
 
+function extractArchivedDshFileName(summaryRaw: string | null | undefined): string | undefined {
+  if (!summaryRaw) return undefined;
+  try {
+    const parsed = JSON.parse(summaryRaw) as { dshFileArchived?: { archiveName?: unknown } };
+    const name = parsed.dshFileArchived?.archiveName;
+    return typeof name === 'string' && name ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function purgeTrashEntriesInTransaction(
   ctx: StorageHomeContext,
   items: Array<{
@@ -2129,7 +2384,13 @@ function purgeTrashEntriesInTransaction(
     deletedAt?: string | null;
   }>,
   nowIso: string,
-): { purged: string[]; blocked: string[]; activeBlocked: string[]; archivedFiles: string[] } {
+): {
+  purged: string[];
+  blocked: string[];
+  activeBlocked: string[];
+  archivedFiles: string[];
+  dshArchivedFiles: string[];
+} {
   const deletedBodies: RecordBodies[] = [];
   const piBodyIds: number[] = [];
   const touchedSessions = new Set<string>();
@@ -2137,6 +2398,7 @@ function purgeTrashEntriesInTransaction(
   const blocked: string[] = [];
   const activeBlocked: string[] = [];
   const archivedFiles: string[] = [];
+  const dshArchivedFiles: string[] = [];
   const deleteOwnedRecords = ctx.db.prepare(
     `DELETE FROM records WHERE session_id=? AND id IN (SELECT value FROM json_each(?))
       RETURNING request,forwarded_request,response,raw_response`,
@@ -2350,6 +2612,28 @@ function purgeTrashEntriesInTransaction(
         ctx.db.prepare('DELETE FROM pi_costs WHERE source_id=?').run(sourceId);
         ctx.db.prepare('DELETE FROM pi_generations WHERE source_id=?').run(sourceId);
       }
+    } else if (kind === 'dsh') {
+      const owned = new Set<string>();
+      if (item.recordIds) {
+        try {
+          const parsed = JSON.parse(item.recordIds);
+          if (Array.isArray(parsed)) for (const id of parsed) owned.add(String(id));
+        } catch {
+          /* Ignore malformed values. */
+        }
+      }
+      if (owned.size > 0) {
+        const ownedJson = JSON.stringify([...owned]);
+        ctx.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT id FROM records WHERE session_id=?
+              AND id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(sessionId, ownedJson);
+        for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
+          deletedBodies.push(row);
+      }
     }
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
     ctx.db
@@ -2362,6 +2646,8 @@ function purgeTrashEntriesInTransaction(
       .run(`session:${sessionId}`, sessionId, sessionId);
     const archivedName = extractArchivedFileName(item.summary);
     if (archivedName) archivedFiles.push(archivedName);
+    const dshArchivedName = extractArchivedDshFileName(item.summary);
+    if (dshArchivedName) dshArchivedFiles.push(dshArchivedName);
     touchedSessions.add(sessionId);
     purged.push(key);
   }
@@ -2371,13 +2657,19 @@ function purgeTrashEntriesInTransaction(
     if (piBodyIds.length) ctx.content.release(piBodyIds);
     ctx.home().refreshSessions([...touchedSessions]);
   }
-  return { purged, blocked, activeBlocked, archivedFiles };
+  return { purged, blocked, activeBlocked, archivedFiles, dshArchivedFiles };
 }
 
 export function purgeTrashedSessions(
   ctx: StorageHomeContext,
   input: HomeSessionDeleteInput,
-): { purged: string[]; blocked: string[]; activeBlocked: string[]; archivedFiles: string[] } {
+): {
+  purged: string[];
+  blocked: string[];
+  activeBlocked: string[];
+  archivedFiles: string[];
+  dshArchivedFiles: string[];
+} {
   ctx.home();
   const nowIso = new Date().toISOString();
   const result = ctx.transaction(() => {
@@ -2444,12 +2736,13 @@ export function purgeExpiredTrash(
   ctx: StorageHomeContext,
   nowIso = new Date().toISOString(),
   limit = 50,
-): { purged: number; remaining: number; archivedFiles: string[] } {
+): { purged: number; remaining: number; archivedFiles: string[]; dshArchivedFiles: string[] } {
   ctx.home();
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
     throw new Error('Invalid trash purge limit');
   let purgedCount = 0;
   const archivedFiles: string[] = [];
+  const dshArchivedFiles: string[] = [];
   const remaining = ctx.transaction(() => {
     const firstPage = ctx.db.prepare(
       'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
@@ -2492,6 +2785,7 @@ export function purgeExpiredTrash(
       const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
       purgedCount += purgedResult.purged.length;
       archivedFiles.push(...purgedResult.archivedFiles);
+      dshArchivedFiles.push(...purgedResult.dshArchivedFiles);
     }
     return Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE expires_at <= ?').get(nowIso)
@@ -2499,7 +2793,7 @@ export function purgeExpiredTrash(
     );
   });
   if (purgedCount > 0) ctx.bumpOverviewRevision();
-  return { purged: purgedCount, remaining, archivedFiles };
+  return { purged: purgedCount, remaining, archivedFiles, dshArchivedFiles };
 }
 
 export function sessionRecordPage(
@@ -2572,6 +2866,11 @@ export function buildHomeRows(
       .all(session)
       .map((row) => String(row.id));
     const sources = ids.length ? ctx.listPiSources(ids) : [];
+    const dshSources = hasTable(ctx.db, 'dsh_sources')
+      ? listDshSources(ctx.db, { sessionIds: [session] })
+      : [];
+    const primaryDshSource: DshSourceRow | undefined =
+      dshSources.find((item) => item.status === 'available') ?? dshSources[0];
     const archivedState = preloadedArchived ?? loadArchivedHomeState(ctx.db);
     const { archivedHistory, archivedSourceIds } = archivedState;
     const archivedCosts = new Map<
@@ -2615,19 +2914,25 @@ export function buildHomeRows(
             'SELECT key,kind,source_id,summary,deleted_at,expires_at FROM session_trash WHERE session_id=?',
           )
           .all(session)
-          .map((row) => ({
-            key: String(row.key),
-            kind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
-            sourceId:
-              row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
-            row: {
-              ...(JSON.parse(String(row.summary)) as HomeSessionRow),
-              loomDeleted: true,
-              trashKind: row.kind === 'pi' ? ('pi' as const) : ('loom' as const),
-              deletedAt: String(row.deleted_at),
-              expiresAt: String(row.expires_at),
-            },
-          }))
+          .map((row) => {
+            const kind: 'loom' | 'pi' | 'dsh' =
+              row.kind === 'pi' ? 'pi' : row.kind === 'dsh' ? 'dsh' : 'loom';
+            return {
+              key: String(row.key),
+              kind,
+              sourceId:
+                row.source_id === null || row.source_id === undefined
+                  ? null
+                  : String(row.source_id),
+              row: {
+                ...(JSON.parse(String(row.summary)) as HomeSessionRow),
+                loomDeleted: true,
+                trashKind: kind,
+                deletedAt: String(row.deleted_at),
+                expiresAt: String(row.expires_at),
+              },
+            };
+          })
       : [];
     if (
       sources.length === 1 &&
@@ -2650,6 +2955,7 @@ export function buildHomeRows(
       items: typeof records,
       source: (typeof sources)[number] | undefined,
       conflict: boolean,
+      dshSource?: DshSourceRow,
     ): HomeSessionRow => {
       const actual: Record<string, unknown>[] = items
         .map((item) => ({
@@ -2662,13 +2968,16 @@ export function buildHomeRows(
       const sourceTokens =
         typeof source?.totalTokens === 'number' && source.totalTokens > 0
           ? source.totalTokens
-          : null;
+          : typeof dshSource?.totalTokens === 'number' && dshSource.totalTokens > 0
+            ? dshSource.totalTokens
+            : null;
       const nonblank = (value: unknown): value is string =>
         typeof value === 'string' && value.trim().length > 0;
       const model =
         actual.map((item) => item.responseModel).find(nonblank) ??
         actual.map((item) => item.model).find(nonblank) ??
-        (nonblank(source?.lastModel) ? source.lastModel : null);
+        (nonblank(source?.lastModel) ? source.lastModel : null) ??
+        (nonblank(dshSource?.lastModel) ? dshSource.lastModel : null);
       const usedModelMap = new Map<string, { model: string; provider: string }>();
       const recordUsedModel = (entry: CostRecord) => {
         const entryModel = modelLabel(entry);
@@ -2749,7 +3058,10 @@ export function buildHomeRows(
         (a, b) => a.model.localeCompare(b.model) || a.provider.localeCompare(b.provider),
       );
       const updated =
-        [items[0]?.createdAt, source?.updatedAt].filter(nonblank).sort().at(-1) ?? null;
+        [items[0]?.createdAt, source?.updatedAt, dshSource?.updatedAt]
+          .filter(nonblank)
+          .sort()
+          .at(-1) ?? null;
       const key = conflict ? `source:${String(source?.id)}` : `session:${session}`;
       const liveCosts = (() => {
         if (!source) return sumSessionCosts([], actual);
@@ -2790,6 +3102,8 @@ export function buildHomeRows(
       const candidates = actual.map((item) => titlePreview(item.firstUser)).filter(nonblank);
       const sourceTitle = titlePreview(source?.firstUser);
       if (sourceTitle) candidates.push(sourceTitle);
+      const dshTitle = titlePreview(dshSource?.firstUser);
+      if (dshTitle) candidates.push(dshTitle);
       const previousTitle = titlePreview(previous.firstUser);
       let firstUser =
         candidates.find((text) => !isTitleContinuation(text)) ??
@@ -2815,6 +3129,7 @@ export function buildHomeRows(
       }
       const rowCwd =
         (nonblank(source?.cwd) ? source.cwd.trim() : null) ??
+        (nonblank(dshSource?.cwd) ? dshSource.cwd.trim() : null) ??
         actual
           .map((item) => item.cwd)
           .find(nonblank)
@@ -2824,16 +3139,19 @@ export function buildHomeRows(
         actual
           .map((item) => parseLoomClient(item.client))
           .find((value): value is 'pi' | 'dsh' => value !== undefined) ??
+        (dshSource ? 'dsh' : undefined) ??
         parseLoomClient(previous.client);
       const rowOrigin =
         actual
           .map((item) => parseDshOrigin(item.origin))
           .find((value): value is 'subagent' | 'side' | 'rewind' => value !== undefined) ??
+        parseDshOrigin(dshSource?.origin) ??
         parseDshOrigin(previous.origin);
       const rowParentSession =
         actual
           .map((item) => parseLoomParentSession(item.parentSession))
           .find((value): value is string => value !== undefined) ??
+        parseLoomParentSession(dshSource?.parentSession) ??
         parseLoomParentSession(previous.parentSession);
       return {
         key,
@@ -2843,7 +3161,8 @@ export function buildHomeRows(
         ...(rowCwd ? { cwd: rowCwd } : {}),
         sessionName:
           actual.map((item) => item.sessionName).find(nonblank) ??
-          (nonblank(source?.sessionName) ? source.sessionName : null),
+          (nonblank(source?.sessionName) ? source.sessionName : null) ??
+          (nonblank(dshSource?.sessionName) ? dshSource.sessionName : null),
         firstUser,
         ...(titleResolved ? { titleResolved: true } : {}),
         ...(!firstUser && !titleResolved && (items.length || source)
@@ -2869,22 +3188,39 @@ export function buildHomeRows(
           count: Number(costs.count ?? 0),
         },
         ...(source ? { source: { ...source, conflict, hidden: false } } : {}),
+        ...(dshSource
+          ? {
+              dshSource: {
+                id: dshSource.id,
+                path: dshSource.path,
+                dir: dshSource.dir,
+                root: dshSource.root,
+                backend: dshSource.backend,
+                status: dshSource.status,
+                replies: dshSource.replies,
+                ...(dshSource.truncated ? { truncated: true } : {}),
+              },
+            }
+          : {}),
       };
     };
     const hidden = includeTrashRecords
       ? new Set<string>()
-      : new Set(loomTrashRecordIds(ctx.db, [session]));
+      : new Set([
+          ...loomTrashRecordIds(ctx.db, [session]),
+          ...dshTrashRecordIds(ctx.db, [session]),
+        ]);
     const visibleRecords = records.filter((record) => !hidden.has(record.id));
     const activeRowKeys = new Set<string>();
     const activeRowSources = new Map<string, string | null>();
     if (sources.length <= 1) {
-      if (visibleRecords.length || sources.length) {
+      if (visibleRecords.length || sources.length || primaryDshSource) {
         const key = `session:${session}`;
         activeRowKeys.add(key);
         activeRowSources.set(key, sources[0] ? String(sources[0].id) : null);
       }
     } else {
-      if (visibleRecords.length) {
+      if (visibleRecords.length || primaryDshSource) {
         activeRowKeys.add(`session:${session}`);
         activeRowSources.set(`session:${session}`, null);
       }
@@ -2935,11 +3271,13 @@ export function buildHomeRows(
     }
     const activeRows =
       sources.length <= 1
-        ? visibleRecords.length || sources.length
-          ? [make(visibleRecords, sources[0], false)]
+        ? visibleRecords.length || sources.length || primaryDshSource
+          ? [make(visibleRecords, sources[0], false, primaryDshSource)]
           : []
         : [
-            ...(visibleRecords.length ? [make(visibleRecords, undefined, false)] : []),
+            ...(visibleRecords.length || primaryDshSource
+              ? [make(visibleRecords, undefined, false, primaryDshSource)]
+              : []),
             ...sources.map((source) => make([], source, true)),
           ];
     if (includeTrashRecords || !deletedRows.length) return activeRows;

@@ -681,6 +681,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['resolveHomeDeletePiSources']>> {
     return this.read('resolveHomeDeletePiSources', args);
   }
+  resolveHomeDeleteDshSources(
+    ...args: Parameters<Storage['resolveHomeDeleteDshSources']>
+  ): Promise<ReturnType<Storage['resolveHomeDeleteDshSources']>> {
+    return this.read('resolveHomeDeleteDshSources', args);
+  }
   deleteHomeSessions(
     ...args: Parameters<Storage['deleteHomeSessions']>
   ): Promise<ReturnType<Storage['deleteHomeSessions']>> {

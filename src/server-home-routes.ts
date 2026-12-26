@@ -1,6 +1,14 @@
 import { rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AsyncStorage } from './async-storage.ts';
+import type { DshSync } from './dsh-sync.ts';
+import {
+  type ArchivedDshDirMeta,
+  archiveAndRemoveDshSessionDir,
+  isDshSessionLocked,
+  removeArchivedDshSessionDir,
+  restoreArchivedDshSessionDir,
+} from './dsh-trash.ts';
 import {
   type HomeSessionAgentFilter,
   type HomeSessionDeleteFilter,
@@ -28,8 +36,10 @@ import type { PreservedPiArchive } from './storage-home.ts';
 export type HomeRoutesDeps = {
   storage: AsyncStorage;
   sync: PiSync;
+  dshSync: DshSync;
   dataDir: string;
   roots: readonly string[];
+  dshRoots: readonly string[];
   readTimeoutMs: number;
   overviewTimeoutMs: number;
   readRequestBody: RequestBodyReader;
@@ -41,6 +51,7 @@ export type HomeRoutesDeps = {
     error: string | null,
   ) => { state: string; error: string | null };
   isPiSessionActive: (sessionId: string) => boolean;
+  isDshSessionActive: (sessionId: string) => boolean;
   isShuttingDown: () => boolean;
   isPiMutation: () => boolean;
   setPiMutation: (active: boolean) => void;
@@ -51,8 +62,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   const {
     storage,
     sync,
+    dshSync,
     dataDir,
     roots,
+    dshRoots,
     readTimeoutMs,
     overviewTimeoutMs,
     readRequestBody,
@@ -60,6 +73,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     warnError,
     displayState,
     isPiSessionActive,
+    isDshSessionActive,
     isShuttingDown,
     isPiMutation,
     setPiMutation,
@@ -265,6 +279,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           for (const archiveName of result.archivedFiles) {
             await removeArchivedPiFile(dataDir, archiveName);
           }
+          for (const archiveName of result.dshArchivedFiles) {
+            await removeArchivedDshSessionDir(dataDir, archiveName);
+          }
           if (!result.purged || !result.remaining) break;
         }
       } catch {
@@ -295,6 +312,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       const body = object(parsed);
       const allMatching = body.allMatching === true;
       const archivePiFiles = body.archivePiFiles === true;
+      const archiveDshFiles = body.archiveDshFiles === true;
       let deleteInput:
         | Array<{ sessionId: string; sourceId?: string | null; key?: string }>
         | {
@@ -388,6 +406,8 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         const resolvedCandidates = await storage.resolveHomeDeletePiSources(deleteInput);
         if (resolvedCandidates.length > 0) touchesPi = true;
       }
+      const dshCandidates = await storage.resolveHomeDeleteDshSources(deleteInput);
+      const pauseDshSync = dshCandidates.length > 0 && archiveDshFiles;
       const requiresPiLock = touchesPi || archivePiFiles;
       if (requiresPiLock && isPiMutation()) {
         json(res, 409, { error: 'Session operation in progress' });
@@ -406,6 +426,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
         }
+        if (pauseDshSync) {
+          await dshSync.pause();
+          if (isShuttingDown()) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return true;
+          }
+        }
         const activeBlocked: string[] = [];
         const inProgressBlocked: string[] = [];
         const piFileErrors: Array<{
@@ -414,7 +441,14 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           path: string;
           error: string;
         }> = [];
+        const dshFileErrors: Array<{
+          sessionId: string;
+          sourceId: string;
+          path: string;
+          error: string;
+        }> = [];
         const archivedPiFiles: Record<string, ArchivedPiFileMeta> = {};
+        const archivedDshFiles: Record<string, ArchivedDshDirMeta> = {};
         const archivedRollback: Array<{
           sessionId: string;
           sourceId: string;
@@ -423,10 +457,44 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           identity: string | null;
           meta: ArchivedPiFileMeta;
         }> = [];
+        const archivedDshRollback: Array<{
+          sessionId: string;
+          sourceId: string;
+          root: string;
+          dir: string;
+          meta: ArchivedDshDirMeta;
+        }> = [];
         const preservedPiArchives: PreservedPiArchive[] = [];
         const skipKeys: string[] = [];
         const candidates =
           touchesPi || archivePiFiles ? await storage.resolveHomeDeletePiSources(deleteInput) : [];
+        const rollbackArchivedDsh = async (sourceIds?: Set<string>) => {
+          for (let index = archivedDshRollback.length - 1; index >= 0; index -= 1) {
+            const entry = archivedDshRollback[index];
+            if (!entry) continue;
+            if (sourceIds && !sourceIds.has(entry.sourceId)) continue;
+            archivedDshRollback.splice(index, 1);
+            delete archivedDshFiles[entry.sourceId];
+            try {
+              await restoreArchivedDshSessionDir({
+                dataDir,
+                roots: dshRoots,
+                resolvedRoot: entry.root,
+                sessionDir: entry.dir,
+                archive: entry.meta,
+              });
+              await removeArchivedDshSessionDir(dataDir, entry.meta.archiveName);
+            } catch (rollbackError) {
+              warnError('Failed to roll back archived DSH session directory', rollbackError);
+              dshFileErrors.push({
+                sessionId: entry.sessionId,
+                sourceId: entry.sourceId,
+                path: entry.dir,
+                error: errorReason(rollbackError),
+              });
+            }
+          }
+        };
         const rollbackArchived = async (sourceIds?: Set<string>) => {
           for (let index = archivedRollback.length - 1; index >= 0; index -= 1) {
             const entry = archivedRollback[index];
@@ -538,17 +606,67 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           }
         }
 
+        if (dshCandidates.length > 0) {
+          for (const candidate of dshCandidates) {
+            const locked =
+              candidate.backend === 'jsonl' && (await isDshSessionLocked(candidate.dir));
+            if (isDshSessionActive(candidate.sessionId) || locked) {
+              if (!activeBlocked.includes(candidate.sessionId)) {
+                activeBlocked.push(candidate.sessionId);
+              }
+              skipKeys.push(candidate.key);
+              continue;
+            }
+            if (candidate.inProgress) {
+              if (!inProgressBlocked.includes(candidate.sessionId)) {
+                inProgressBlocked.push(candidate.sessionId);
+              }
+              skipKeys.push(candidate.key);
+              continue;
+            }
+            if (!archiveDshFiles || candidate.backend !== 'jsonl') continue;
+            try {
+              const meta = await archiveAndRemoveDshSessionDir({
+                dataDir,
+                roots: dshRoots,
+                resolvedRoot: candidate.root,
+                sessionDir: candidate.dir,
+                expectedFilePath: candidate.path,
+                expectedIdentity: candidate.identity,
+              });
+              archivedDshFiles[candidate.sourceId] = meta;
+              archivedDshRollback.push({
+                sessionId: candidate.sessionId,
+                sourceId: candidate.sourceId,
+                root: candidate.root,
+                dir: candidate.dir,
+                meta,
+              });
+            } catch (error) {
+              dshFileErrors.push({
+                sessionId: candidate.sessionId,
+                sourceId: candidate.sourceId,
+                path: candidate.dir,
+                error: errorReason(error),
+              });
+              skipKeys.push(candidate.key);
+            }
+          }
+        }
+
         let result: Awaited<ReturnType<AsyncStorage['deleteHomeSessions']>>;
         const skipSessions = [...new Set([...activeBlocked, ...inProgressBlocked])];
         try {
           result = await storage.deleteHomeSessions(
             deleteInput,
             archivePiFiles ||
+              archiveDshFiles ||
               skipKeys.length > 0 ||
               skipSessions.length > 0 ||
               preservedPiArchives.length > 0
               ? {
                   archivedPiFiles,
+                  archivedDshFiles,
                   preservedPiArchives,
                   skipKeys,
                   skipSessions,
@@ -557,6 +675,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           );
         } catch (error) {
           if (archivedRollback.length) await rollbackArchived();
+          if (archivedDshRollback.length) await rollbackArchivedDsh();
           if (preservedPiArchives.length > 0) {
             await persistPreservedArchives([...preservedPiArchives]);
           }
@@ -575,6 +694,15 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             preservedPiArchives.length = 0;
           }
         }
+        if (archivedDshRollback.length) {
+          const deletedSessionSet = new Set(result.deleted);
+          const unpurgedDshIds = new Set(
+            archivedDshRollback
+              .filter((item) => !deletedSessionSet.has(item.sessionId))
+              .map((i) => i.sourceId),
+          );
+          if (unpurgedDshIds.size > 0) await rollbackArchivedDsh(unpurgedDshIds);
+        }
 
         for (const item of result.purged) sync.forgetSource(item.sourceId, item.path);
         const mergedBlocked = [
@@ -583,28 +711,39 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         const archivedPiCount = result.purged.filter(
           (item) => archivedPiFiles[item.sourceId] !== undefined,
         ).length;
+        const deletedSessionSet = new Set(result.deleted);
+        const archivedDshCount = archivedDshRollback.filter((entry) =>
+          deletedSessionSet.has(entry.sessionId),
+        ).length;
 
         if (!result.deleted.length && !result.purged.length) {
-          if (piFileErrors.length > 0) {
+          if (piFileErrors.length > 0 || dshFileErrors.length > 0) {
             json(res, 409, {
-              error: piFileErrors[0]?.error ?? 'Failed to archive and remove the Pi session file.',
+              error:
+                piFileErrors[0]?.error ??
+                dshFileErrors[0]?.error ??
+                'Failed to archive and remove the local session file.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
               archivedPiCount: 0,
+              archivedDshCount: 0,
               piFileErrors,
+              dshFileErrors,
             });
             return true;
           }
           if (activeBlocked.length > 0) {
             json(res, 409, {
               error:
-                'The selected session is running in a Pi process and cannot be deleted. Close or switch that session and try again.',
+                'The selected session is currently active in a running agent process and cannot be deleted. Close or switch that session and try again.',
               ...result,
               blocked: mergedBlocked,
               activeBlocked,
               archivedPiCount: 0,
+              archivedDshCount: 0,
               piFileErrors,
+              dshFileErrors,
             });
             return true;
           }
@@ -615,7 +754,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               blocked: mergedBlocked,
               activeBlocked,
               archivedPiCount: 0,
+              archivedDshCount: 0,
               piFileErrors,
+              dshFileErrors,
             });
             return true;
           }
@@ -627,9 +768,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           blocked: mergedBlocked,
           activeBlocked,
           archivedPiCount,
+          archivedDshCount,
           piFileErrors,
+          dshFileErrors,
         });
       } finally {
+        if (pauseDshSync) dshSync.resume();
         if (requiresPiLock) {
           setPiMutation(false);
           if (isSyncStarted()) sync.start(false);
@@ -729,10 +873,13 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
         return true;
       }
-      const { archivedFiles, activeBlocked, ...publicResult } =
+      const { archivedFiles, dshArchivedFiles, activeBlocked, ...publicResult } =
         await storage.purgeTrashedSessions(purgeInput);
       for (const archiveName of archivedFiles) {
         await removeArchivedPiFile(dataDir, archiveName);
+      }
+      for (const archiveName of dshArchivedFiles) {
+        await removeArchivedDshSessionDir(dataDir, archiveName);
       }
       const publicBody =
         activeBlocked.length > 0 ? { ...publicResult, activeBlocked } : publicResult;
@@ -859,7 +1006,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }
         const loomItems = items.filter((item) => item.kind === 'loom');
         const piItems = items.filter((item) => item.kind === 'pi');
+        const dshItems = items.filter((item) => item.kind === 'dsh');
         const needsPiLock = piItems.length > 0;
+        const pauseDshRestore = dshItems.length > 0;
         if (needsPiLock && isPiMutation()) {
           json(res, 409, { error: 'Session operation in progress' });
           return true;
@@ -876,8 +1025,9 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           key: string;
           sessionId: string;
           sourceId: string | null;
-          kind: 'loom' | 'pi';
+          kind: 'loom' | 'pi' | 'dsh';
           piFileRestored?: boolean;
+          dshFileRestored?: boolean;
         }> = [];
         const failed: Array<{
           key: string;
@@ -888,6 +1038,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         let restoredFromArchiveCount = 0;
 
         try {
+          if (pauseDshRestore) await dshSync.pause();
           if (piItems.length > 0) {
             await sync.stop();
             if (isShuttingDown()) {
@@ -990,6 +1141,86 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               await storage.refreshHomeSessions(restoredPiSessionIds);
             }
           }
+          if (dshItems.length > 0) {
+            const restoredDshSessionIds: string[] = [];
+            for (const item of dshItems) {
+              const archivedDsh = item.summary.dshFileArchived;
+              let restoredFromArchive = false;
+              if (archivedDsh) {
+                if (!item.root || !item.path) {
+                  failed.push({
+                    key: item.key,
+                    sessionId: item.sessionId,
+                    sourceId: item.sourceId,
+                    error: 'DSH history source information is incomplete; cannot restore.',
+                  });
+                  continue;
+                }
+                try {
+                  await restoreArchivedDshSessionDir({
+                    dataDir,
+                    roots: dshRoots,
+                    resolvedRoot: item.root,
+                    sessionDir: item.path,
+                    archive: archivedDsh,
+                  });
+                  restoredFromArchive = true;
+                } catch (error) {
+                  failed.push({
+                    key: item.key,
+                    sessionId: item.sessionId,
+                    sourceId: item.sourceId,
+                    error: errorReason(error),
+                  });
+                  continue;
+                }
+              }
+              let ok = false;
+              try {
+                ok = await storage.restoreTrashedSession(item.key);
+              } catch (error) {
+                if (restoredFromArchive && item.path) {
+                  await rm(item.path, { recursive: true, force: true }).catch(() => {});
+                }
+                failed.push({
+                  key: item.key,
+                  sessionId: item.sessionId,
+                  sourceId: item.sourceId,
+                  error: errorReason(error),
+                });
+                continue;
+              }
+              if (!ok) {
+                if (restoredFromArchive && item.path) {
+                  await rm(item.path, { recursive: true, force: true }).catch(() => {});
+                }
+                failed.push({
+                  key: item.key,
+                  sessionId: item.sessionId,
+                  sourceId: item.sourceId,
+                  error: 'Session record not found in trash.',
+                });
+                continue;
+              }
+              if (archivedDsh) {
+                await removeArchivedDshSessionDir(dataDir, archivedDsh.archiveName);
+                restoredFromArchiveCount++;
+              }
+              await storage.allowCleanedDshSession(item.sessionId);
+              await dshSync.scan({ sessionId: item.sessionId, force: true });
+              restoredDshSessionIds.push(item.sessionId);
+              restored.push({
+                key: item.key,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                kind: 'dsh',
+                ...(restoredFromArchive ? { dshFileRestored: true } : {}),
+              });
+            }
+            if (restoredDshSessionIds.length > 0) {
+              await storage.refreshHomeSessions(restoredDshSessionIds);
+            }
+          }
           for (const item of loomItems) {
             const ok = await storage.restoreTrashedSession(item.key);
             if (ok) {
@@ -1009,6 +1240,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             }
           }
         } finally {
+          if (pauseDshRestore) dshSync.resume();
           releasePiLock();
         }
 
@@ -1065,6 +1297,71 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         }
         invalidateHomeCosts();
         json(res, 200, { ok: true, kind: 'loom', sessionId: trashed.sessionId });
+        return true;
+      }
+      if (trashed.kind === 'dsh') {
+        const archivedDsh = trashed.summary.dshFileArchived;
+        await dshSync.pause();
+        try {
+          if (isShuttingDown()) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return true;
+          }
+          let restoredFromArchive = false;
+          if (archivedDsh) {
+            if (!trashed.root || !trashed.path) {
+              json(res, 409, {
+                error: 'DSH history source information is incomplete; cannot restore.',
+              });
+              return true;
+            }
+            try {
+              await restoreArchivedDshSessionDir({
+                dataDir,
+                roots: dshRoots,
+                resolvedRoot: trashed.root,
+                sessionDir: trashed.path,
+                archive: archivedDsh,
+              });
+              restoredFromArchive = true;
+            } catch (error) {
+              json(res, 409, { error: errorReason(error) });
+              return true;
+            }
+          }
+          let restored = false;
+          try {
+            restored = await storage.restoreTrashedSession(trashed.key);
+          } catch (error) {
+            if (restoredFromArchive && trashed.path) {
+              await rm(trashed.path, { recursive: true, force: true }).catch(() => {});
+            }
+            throw error;
+          }
+          if (!restored) {
+            if (restoredFromArchive && trashed.path) {
+              await rm(trashed.path, { recursive: true, force: true }).catch(() => {});
+            }
+            json(res, 404, { error: 'Session record not found in trash.' });
+            return true;
+          }
+          if (archivedDsh) {
+            await removeArchivedDshSessionDir(dataDir, archivedDsh.archiveName);
+          }
+          await storage.allowCleanedDshSession(trashed.sessionId);
+          await dshSync.scan({ sessionId: trashed.sessionId, force: true });
+          await storage.refreshHomeSessions([trashed.sessionId]);
+          invalidateHomeCosts();
+          json(res, 200, {
+            ok: true,
+            kind: 'dsh',
+            sessionId: trashed.sessionId,
+            sourceId: trashed.sourceId,
+            ...(restoredFromArchive ? { dshFileRestored: true } : {}),
+          });
+        } finally {
+          dshSync.resume();
+        }
         return true;
       }
       if (isPiMutation()) {

@@ -122,6 +122,7 @@ export type EditRoutesDeps = {
   cache: ContextEditRuntimeCache;
   dataDir: string;
   roots: string[];
+  dshRoots: string[];
   readRequestBody: RequestBodyReader;
   sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
   readCurrentRequest: (
@@ -150,6 +151,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     cache,
     dataDir,
     roots,
+    dshRoots,
     readRequestBody,
     sendJson,
     readCurrentRequest,
@@ -281,6 +283,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
             dataDir: resolvedDir,
             diagnosticLog: join(resolvedDir, 'recording.jsonl'),
             piRoots: roots,
+            dshRoots,
             proxyBase: `http://${host || '127.0.0.1:18900'}/proxy/`,
             ...(storageSummary ? { storage: storageSummary } : {}),
           },

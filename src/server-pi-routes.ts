@@ -8,6 +8,7 @@ import {
   type PiDetailResult,
 } from './detail-service.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
+import type { DshSync } from './dsh-sync.ts';
 import { PiCurrentBroker } from './pi-current.ts';
 import { compactPiCurrentRequest, piCurrentPathValue } from './pi-current-compact.ts';
 import { piCurrentMessageOrigins, piCurrentRequest } from './pi-current-context.ts';
@@ -46,6 +47,7 @@ export type CleanupActivity = {
 export type PiRoutesDeps = {
   storage: AsyncStorage;
   sync: PiSync;
+  dshSync?: DshSync;
   details: DetailService;
   payloads: PiPayloadStore;
   log: DiagnosticLog;
@@ -70,6 +72,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
   const {
     storage,
     sync,
+    dshSync,
     details,
     payloads,
     log,
@@ -463,16 +466,16 @@ export function createPiRoutes(deps: PiRoutesDeps) {
 
     if (path === '/api/pi/sync') {
       if (req.method === 'GET') {
-        json(
-          res,
-          200,
-          (await sync.status()) ?? {
-            phase: 'idle',
-            completed: 0,
-            failed: 0,
-            error: null,
-          },
-        );
+        const piState = (await sync.status()) ?? {
+          phase: 'idle',
+          completed: 0,
+          failed: 0,
+          error: null,
+        };
+        json(res, 200, {
+          ...piState,
+          ...(dshSync ? { dsh: dshSync.status() } : {}),
+        });
         return true;
       }
       if (req.method === 'POST') {
@@ -526,6 +529,11 @@ export function createPiRoutes(deps: PiRoutesDeps) {
           return true;
         }
         void sync.scan(mode, target).catch((error) => warnError('Pi sync failed', error));
+        if (dshSync && !target && (mode === 'all' || dshSync.status().failed > 0)) {
+          void dshSync
+            .scan({ force: mode === 'all' })
+            .catch((error) => warnError('DSH sync failed', error));
+        }
         json(res, 202, { accepted: true });
         return true;
       }

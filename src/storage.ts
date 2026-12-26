@@ -70,12 +70,14 @@ import {
   type DeleteHomeSessionsOptions,
   deleteHomeSessions as deleteHomeSessionsImpl,
   getTrashedSession as getTrashedSessionImpl,
+  type HomeDeleteDshSourceCandidate,
   type HomeDeletePiSourceCandidate,
   type HomeSessionDeleteInput,
   homeSessionPage as homeSessionPageImpl,
   listTrashedSessions as listTrashedSessionsImpl,
   purgeExpiredTrash as purgeExpiredTrashImpl,
   purgeTrashedSessions as purgeTrashedSessionsImpl,
+  resolveHomeDeleteDshSources as resolveHomeDeleteDshSourcesImpl,
   resolveHomeDeletePiSources as resolveHomeDeletePiSourcesImpl,
   restoreTrashedSession as restoreTrashedSessionImpl,
   type StorageHomeContext,
@@ -956,6 +958,10 @@ export class Storage {
     return resolveHomeDeletePiSourcesImpl(this.homeContext(), input);
   }
 
+  resolveHomeDeleteDshSources(input: HomeSessionDeleteInput): HomeDeleteDshSourceCandidate[] {
+    return resolveHomeDeleteDshSourcesImpl(this.homeContext(), input);
+  }
+
   deleteHomeSessions(
     input: HomeSessionDeleteInput,
     options?: DeleteHomeSessionsOptions,
@@ -988,6 +994,7 @@ export class Storage {
     blocked: string[];
     activeBlocked: string[];
     archivedFiles: string[];
+    dshArchivedFiles: string[];
   } {
     return purgeTrashedSessionsImpl(this.homeContext(), input);
   }
@@ -995,7 +1002,7 @@ export class Storage {
   purgeExpiredTrash(
     nowIso = new Date().toISOString(),
     limit = 50,
-  ): { purged: number; remaining: number; archivedFiles: string[] } {
+  ): { purged: number; remaining: number; archivedFiles: string[]; dshArchivedFiles: string[] } {
     return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit);
   }
 

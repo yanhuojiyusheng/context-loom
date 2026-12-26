@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import { constants, zstdCompressSync } from 'node:zlib';
 import { AsyncStorage } from '../src/async-storage.ts';
 import { DshSync } from '../src/dsh-sync.ts';
+import { dshTrashDir } from '../src/dsh-trash.ts';
+import { createLoomServer } from '../src/server.ts';
+
+const execFileAsync = promisify(execFile);
 
 function zstdFrame(text: string): Buffer {
   return zstdCompressSync(Buffer.from(text, 'utf8'), {
@@ -234,6 +242,339 @@ describe('DshSync and storage-dsh', () => {
     } finally {
       await sync.stop();
       await storage.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('integrates DSH sync with Home index, Agent filter, Settings, Trash archive/restore, purge, and active-lock guard', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'loom-dsh-e2e-'));
+    const dataDir = join(dir, 'data');
+    const piRoot = join(dir, 'pi-sessions');
+    const dshRoot = join(dir, 'dsh-sessions');
+    await mkdir(piRoot, { recursive: true });
+    await mkdir(dshRoot, { recursive: true });
+
+    const turnTime = Date.parse('2026-12-22T10:00:05.000Z');
+    const dshFile1 = await writeDshZstdSession(dshRoot, '--workspace-proj--', 'dsh-e2e-1', [
+      {
+        seq: 0,
+        type: 'request/header',
+        time: Date.parse('2026-12-22T10:00:01.000Z'),
+        data: {
+          reason: 'initial',
+          header: { config: { provider: 'deepseek', model: 'deepseek-v4-pro' } },
+        },
+      },
+      {
+        seq: 1,
+        type: 'user/message',
+        time: Date.parse('2026-12-22T10:00:02.000Z'),
+        surfaceOp: 'append',
+        data: {
+          id: 'u1',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Summarize DSH architecture' }],
+        },
+      },
+      {
+        seq: 2,
+        type: 'assistant/message',
+        time: turnTime,
+        surfaceOp: 'append',
+        data: {
+          turn: 0,
+          step: 0,
+          message: {
+            id: 'a1',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-pro' },
+            content: [{ type: 'text', text: 'DSH uses Cordis bundles and Zstd JSONL sessions.' }],
+          },
+          stream: [],
+          usage: { inputTokens: 500, cacheReadTokens: 1000, outputTokens: 200 },
+        },
+      },
+      {
+        seq: 3,
+        type: 'session/title',
+        time: Date.parse('2026-12-22T10:00:06.000Z'),
+        data: {
+          title: 'DSH Architecture Review',
+          messageSeqs: [1],
+          source: { kind: 'user' },
+        },
+      },
+    ]);
+    const originalBytes = await readFile(dshFile1);
+    await writeDshZstdSession(dshRoot, '--workspace-proj--', 'dsh-e2e-empty', [
+      {
+        seq: 0,
+        type: 'user/message',
+        time: Date.parse('2026-12-22T11:00:00.000Z'),
+        surfaceOp: 'append',
+        data: {
+          id: 'u-e',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Empty DSH draft' }],
+        },
+      },
+    ]);
+
+    const loom = createLoomServer({
+      dataDir,
+      piRoots: [piRoot],
+      dshRoots: [dshRoot],
+    });
+    await loom.ready();
+    await new Promise<void>((resolve) => loom.listen(0, '127.0.0.1', resolve));
+    const { port } = loom.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Settings exposes dshRoots.
+      const settingsRes = await fetch(`${base}/api/settings`);
+      assert.equal(settingsRes.status, 200);
+      const settingsBody = (await settingsRes.json()) as { info: { dshRoots: string[] } };
+      assert.deepEqual(settingsBody.info.dshRoots, [dshRoot]);
+
+      // Trigger DSH sync explicitly.
+      const syncRes = await fetch(`${base}/api/dsh/sync`, { method: 'POST' });
+      assert.equal(syncRes.status, 200);
+      const syncBody = (await syncRes.json()) as { ok: boolean; completed: number; failed: number };
+      assert.equal(syncBody.ok, true);
+      assert.equal(syncBody.completed, 2);
+      assert.equal(syncBody.failed, 0);
+
+      // /api/pi/sync also exposes dsh sync status.
+      const piSyncRes = await fetch(`${base}/api/pi/sync`);
+      assert.equal(piSyncRes.status, 200);
+      const piSyncBody = (await piSyncRes.json()) as { dsh?: { completed: number } };
+      assert.equal(piSyncBody.dsh?.completed, 2);
+
+      // Wait briefly for Home index background refresh to populate both DSH rows.
+      let dshRows: Array<Record<string, unknown>> = [];
+      let selectableDshTotal = 0;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const homeRes = await fetch(`${base}/api/home/sessions?format=summary&agent=dsh`);
+        const homeBody = (await homeRes.json()) as {
+          rows: Array<Record<string, unknown>>;
+          selectableDshTotal?: number;
+        };
+        dshRows = homeBody.rows;
+        selectableDshTotal = Number(homeBody.selectableDshTotal ?? 0);
+        if (dshRows.length === 2) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(dshRows.length, 2);
+      assert.equal(selectableDshTotal, 2);
+
+      // Pi and Proxy filters must NOT include DSH sessions.
+      const piHome = (await (
+        await fetch(`${base}/api/home/sessions?format=summary&agent=pi`)
+      ).json()) as { rows: unknown[] };
+      assert.equal(piHome.rows.length, 0);
+      const proxyHome = (await (
+        await fetch(`${base}/api/home/sessions?format=summary&agent=proxy`)
+      ).json()) as { rows: unknown[] };
+      assert.equal(proxyHome.rows.length, 0);
+
+      const mainRow = dshRows.find((r) => r.sessionId === 'dsh-e2e-1');
+      assert.ok(mainRow);
+      assert.equal(mainRow.sessionName, 'DSH Architecture Review');
+      assert.equal(mainRow.requests, 1);
+      assert.equal(mainRow.tokens, 1700);
+      assert.ok(Number((mainRow.cost as { amount: number }).amount) > 0);
+
+      // Detail endpoint loads the reconstructed DSH turn cleanly.
+      const reqList = (await (
+        await fetch(`${base}/api/requests?session=dsh-e2e-1`)
+      ).json()) as Array<{
+        id: string;
+        source: string;
+      }>;
+      assert.equal(reqList.length, 1);
+      assert.equal(reqList[0]?.source, 'dsh-history');
+      const detail = (await (await fetch(`${base}/api/requests/${reqList[0]!.id}`)).json()) as {
+        request: { messages: Array<{ role: string }> };
+        response: { messages: Array<{ role: string }> };
+      };
+      assert.equal(detail.request.messages.length, 1);
+      assert.equal(detail.response.messages[0]?.role, 'assistant');
+
+      // 1. Plain delete (keeps local DSH dir on disk) -> moves to Trash and stays suppressed across rescan.
+      const plainDelRes = await fetch(`${base}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: 'dsh-e2e-1', key: 'session:dsh-e2e-1' }],
+          archiveDshFiles: false,
+        }),
+      });
+      assert.equal(plainDelRes.status, 200);
+      assert.equal(existsSync(dshFile1), true);
+      await fetch(`${base}/api/dsh/sync`, { method: 'POST' });
+      const activeAfterPlainDel = (await (
+        await fetch(`${base}/api/home/sessions?format=summary&agent=dsh`)
+      ).json()) as { rows: Array<{ sessionId: string }> };
+      assert.deepEqual(
+        activeAfterPlainDel.rows.map((r) => r.sessionId),
+        ['dsh-e2e-empty'],
+      );
+
+      // Restore plain-deleted DSH session from Trash -> immediately returns to Active.
+      const restorePlainRes = await fetch(`${base}/api/home/sessions/restore`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: 'session:dsh-e2e-1', sessionId: 'dsh-e2e-1' }),
+      });
+      assert.equal(restorePlainRes.status, 200);
+      const activeAfterRestore = (await (
+        await fetch(`${base}/api/home/sessions?format=summary&agent=dsh`)
+      ).json()) as { rows: Array<{ sessionId: string }> };
+      assert.equal(activeAfterRestore.rows.length, 2);
+
+      // 2. Opt-in delete WITH local DSH dir archive -> removes dir from disk and archives in dsh-trash.
+      const archiveDelRes = await fetch(`${base}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: 'dsh-e2e-1', key: 'session:dsh-e2e-1' }],
+          archiveDshFiles: true,
+        }),
+      });
+      assert.equal(archiveDelRes.status, 200);
+      const archiveDelBody = (await archiveDelRes.json()) as { archivedDshCount: number };
+      assert.equal(archiveDelBody.archivedDshCount, 1);
+      assert.equal(existsSync(dshFile1), false);
+      const trashArchives = await readdir(dshTrashDir(dataDir));
+      assert.equal(trashArchives.length, 1);
+
+      const trashView = (await (
+        await fetch(`${base}/api/home/sessions?format=summary&view=trash&agent=dsh`)
+      ).json()) as {
+        rows: Array<{
+          sessionId: string;
+          trashKind?: string;
+          dshFileArchived?: { archiveName: string };
+        }>;
+      };
+      assert.equal(trashView.rows.length, 1);
+      assert.equal(trashView.rows[0]?.trashKind, 'dsh');
+      assert.ok(trashView.rows[0]?.dshFileArchived?.archiveName);
+
+      // Restore archived DSH session via batch restore -> extracts byte-for-byte in-place and removes archive!
+      const restoreArchivedRes = await fetch(`${base}/api/home/sessions/restore`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ key: 'session:dsh-e2e-1', sessionId: 'dsh-e2e-1' }],
+        }),
+      });
+      assert.equal(restoreArchivedRes.status, 200);
+      const restoreArchivedBody = (await restoreArchivedRes.json()) as {
+        restoredFromArchiveCount: number;
+      };
+      assert.equal(restoreArchivedBody.restoredFromArchiveCount, 1);
+      assert.equal(existsSync(dshFile1), true);
+      assert.deepEqual(await readFile(dshFile1), originalBytes);
+      assert.equal((await readdir(dshTrashDir(dataDir))).length, 0);
+
+      // 3. Reopening a plain-deleted DSH session (new event appended on disk) automatically revives it!
+      await fetch(`${base}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: 'dsh-e2e-1', key: 'session:dsh-e2e-1' }],
+          archiveDshFiles: false,
+        }),
+      });
+      const extraEvent = {
+        seq: 4,
+        type: 'assistant/message',
+        time: Date.parse('2026-12-22T12:00:00.000Z'),
+        surfaceOp: 'append',
+        data: {
+          turn: 1,
+          step: 0,
+          message: {
+            id: 'a2',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-pro' },
+            content: [{ type: 'text', text: 'Continued session after delete!' }],
+          },
+          stream: [],
+          usage: { inputTokens: 100, outputTokens: 20 },
+        },
+      };
+      await appendFile(dshFile1, zstdFrame(`${JSON.stringify(extraEvent)}\n`));
+      await fetch(`${base}/api/dsh/sync`, { method: 'POST' });
+      const revivedRequests = (await (
+        await fetch(`${base}/api/requests?session=dsh-e2e-1`)
+      ).json()) as Array<{ id: string }>;
+      assert.equal(revivedRequests.length, 2);
+
+      // 4. Archive & purge removes archive file from dsh-trash cleanly.
+      await fetch(`${base}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: 'dsh-e2e-empty', key: 'session:dsh-e2e-empty' }],
+          archiveDshFiles: true,
+        }),
+      });
+      assert.equal((await readdir(dshTrashDir(dataDir))).length, 1);
+      const purgeRes = await fetch(`${base}/api/home/sessions/purge`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ key: 'session:dsh-e2e-empty', sessionId: 'dsh-e2e-empty' }],
+        }),
+      });
+      assert.equal(purgeRes.status, 200);
+      assert.equal((await readdir(dshTrashDir(dataDir))).length, 0);
+
+      // 5. Active flock guard blocks deleting a running DSH session on Linux.
+      if (process.platform === 'linux') {
+        const hasFlock = await execFileAsync('which', ['flock'])
+          .then(() => true)
+          .catch(() => false);
+        if (hasFlock) {
+          const lockPath = join(dshRoot, '--workspace-proj--', 'dsh-e2e-1', 'session.lock');
+          await writeFile(lockPath, '');
+          const holder = spawn('flock', ['-x', lockPath, 'sh', '-c', 'echo LOCKED; sleep 5'], {
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          try {
+            await new Promise<void>((resolveReady, rejectReady) => {
+              holder.stdout.on('data', (chunk: Buffer) => {
+                if (chunk.toString('utf8').includes('LOCKED')) resolveReady();
+              });
+              holder.once('error', rejectReady);
+              holder.once('exit', () => rejectReady(new Error('flock exited early')));
+            });
+            const blockedRes = await fetch(`${base}/api/home/sessions/delete`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                sessions: [{ sessionId: 'dsh-e2e-1', key: 'session:dsh-e2e-1' }],
+                archiveDshFiles: true,
+              }),
+            });
+            assert.equal(blockedRes.status, 409);
+            const blockedBody = (await blockedRes.json()) as { activeBlocked: string[] };
+            assert.deepEqual(blockedBody.activeBlocked, ['dsh-e2e-1']);
+            assert.equal(existsSync(dshFile1), true);
+          } finally {
+            holder.kill('SIGTERM');
+          }
+        }
+      }
+    } finally {
+      loom.closeAllConnections();
+      await new Promise<void>((resolve) => loom.close(() => resolve()));
+      await loom.shutdown(5000);
       await rm(dir, { recursive: true, force: true });
     }
   });
