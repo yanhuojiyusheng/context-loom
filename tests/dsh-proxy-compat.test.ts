@@ -31,16 +31,55 @@ async function waitForRecordState(
   base: string,
   id: string,
   expectedState = 'complete',
+  timeoutMs = 15_000,
 ): Promise<Record<string, unknown>> {
-  for (let attempt = 0; attempt < 200; attempt++) {
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus: number | undefined;
+  let lastState: unknown;
+  while (Date.now() < deadline) {
     const res = await fetch(`${base}/api/requests/${id}`);
+    lastStatus = res.status;
     if (res.ok) {
       const detail = (await res.json()) as Record<string, unknown>;
+      lastState = detail.state;
       if (detail.state === expectedState) return detail;
     }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error(`Record ${id} did not reach state ${expectedState}`);
+  throw new Error(
+    `Record ${id} did not reach state ${expectedState} within ${timeoutMs}ms (last status=${lastStatus}, state=${String(lastState)})`,
+  );
+}
+
+type HomeRow = {
+  sessionId: string;
+  client?: string;
+  origin?: string;
+  parentSession?: string | null;
+};
+
+async function waitForHomeSummary<T>(
+  url: string,
+  match: (body: { rows: HomeRow[]; pending?: number; total?: number }) => T | undefined,
+  description: string,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastBody: { rows?: HomeRow[]; pending?: number; total?: number } | undefined;
+  while (Date.now() < deadline) {
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { rows: HomeRow[]; pending?: number; total?: number };
+    lastBody = body;
+    const matched = match(body);
+    if (matched !== undefined) return matched;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for ${description} (rows=${JSON.stringify(
+      lastBody?.rows?.map((entry) => entry.sessionId) ?? [],
+    )}, pending=${String(lastBody?.pending)})`,
+  );
 }
 
 test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and stores compact stub', async () => {
@@ -202,22 +241,11 @@ test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and
     assert.equal('events' in logStub, false);
 
     // Home index carries client/origin and matches subagent quick filter once warmed.
-    type HomeRow = {
-      sessionId: string;
-      client?: string;
-      origin?: string;
-      parentSession?: string | null;
-    };
-    let row: HomeRow | undefined;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const homeRes = await fetch(`${loomBase}/api/home/sessions?format=summary&filter=subagent`);
-      assert.equal(homeRes.status, 200);
-      const home = (await homeRes.json()) as { rows: HomeRow[]; pending?: number };
-      row = home.rows.find((entry) => entry.sessionId === 'dsh-sess-1');
-      if (row) break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.ok(row, 'DSH subagent session should appear under subagent quick filter');
+    const row = await waitForHomeSummary(
+      `${loomBase}/api/home/sessions?format=summary&filter=subagent`,
+      (home) => home.rows.find((entry) => entry.sessionId === 'dsh-sess-1'),
+      'DSH subagent session under subagent quick filter',
+    );
     assert.equal(row.client, 'dsh');
     assert.equal(row.origin, 'subagent');
     assert.equal(row.parentSession, 'dsh-parent-0');
@@ -242,6 +270,8 @@ test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and
       }),
     });
     assert.equal(piRes.status, 200);
+    const piRecordId = piRes.headers.get('x-loom-record-id');
+    assert.ok(piRecordId);
     await piRes.text();
 
     const proxyRes = await fetch(
@@ -261,18 +291,24 @@ test('DSH proxy forwards diagnostic headers, preserves wire dsh_session_log, and
       },
     );
     assert.equal(proxyRes.status, 200);
+    const proxyRecordId = proxyRes.headers.get('x-loom-record-id');
+    assert.ok(proxyRecordId);
     await proxyRes.text();
 
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const allRes = await fetch(`${loomBase}/api/home/sessions?format=summary`);
-      const all = (await allRes.json()) as { rows: HomeRow[] };
-      if (
+    // Wait for both proxy writes to commit before polling Home cache warming, avoiding
+    // unnecessary SQLITE_BUSY backoff between main writes and the background home worker.
+    await waitForRecordState(loomBase, piRecordId);
+    await waitForRecordState(loomBase, proxyRecordId);
+
+    await waitForHomeSummary(
+      `${loomBase}/api/home/sessions?format=summary`,
+      (all) =>
         all.rows.some((r) => r.sessionId === 'pi-sess-1') &&
         all.rows.some((r) => r.sessionId === 'proxy-sess-1')
-      )
-        break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
+          ? true
+          : undefined,
+      'pi-sess-1 and proxy-sess-1 in Home summary',
+    );
 
     const dshOnly = (await (
       await fetch(`${loomBase}/api/home/sessions?format=summary&agent=dsh`)

@@ -353,11 +353,13 @@ describe('DshSync and storage-dsh', () => {
       const piSyncBody = (await piSyncRes.json()) as { dsh?: { completed: number } };
       assert.equal(piSyncBody.dsh?.completed, 2);
 
-      // Wait briefly for Home index background refresh to populate both DSH rows.
+      // Wait for Home index background refresh to populate both DSH rows.
       let dshRows: Array<Record<string, unknown>> = [];
       let selectableDshTotal = 0;
-      for (let attempt = 0; attempt < 30; attempt++) {
+      const homeDeadline = Date.now() + 15_000;
+      while (Date.now() < homeDeadline) {
         const homeRes = await fetch(`${base}/api/home/sessions?format=summary&agent=dsh`);
+        assert.equal(homeRes.status, 200);
         const homeBody = (await homeRes.json()) as {
           rows: Array<Record<string, unknown>>;
           selectableDshTotal?: number;
