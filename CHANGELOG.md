@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **DeepSeek Harness (DSH) bundle support**: the `context-loom` package now ships a zero-dependency Cordis bundle (`dsh.bundle` + `cordis.patch.yml`, `locale/{en,zh}.json`, `icon.svg`) alongside the Pi extension, installable via `dsh plugin --profile <name> add context-loom`.
+
+### Added
+
+- Added transparent `llm/stream` + `AsyncLocalStorage` proxy capture for DSH (`deepseek-official`, `deepseek-account`, and `dsh-llm-pi-ai` routes) with automatic direct-upstream failover on `ECONNREFUSED` or unavailable Loom service and clean HMR teardown.
+- Added the `/loom` slash command (`status`, `open`, `start`, `stop`, `restart`, `help`) inside DSH when the `commands` service is mounted, plus per-profile configuration options in `cordis.patch.yml` (`enabled`, `autoStart`, `includeAuxiliary`, `baseUrl`, `dataDir`).
+- Added DSH wire compatibility in the proxy and Web UI: forwarding DeepSeek diagnostic response headers (`x-ds-trace-id`, `x-ds-request-id`, `x-deepseek-request-id`, `x-request-id`, `request-id`), preserving upstream `dsh_session_log` bytes while storing compact metadata stubs in SQLite, ignoring non-model wire extensions in request diffs, rendering `tool_addition`/`tool_removal` and Files API `file_id` image blocks, and displaying `DSH` session badges without triggering Pi disk-history scans.
+- Added bilingual DeepSeek Harness integration documentation (`docs/dsh-integration.md` and `docs/zh-CN/dsh-integration.md`).
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

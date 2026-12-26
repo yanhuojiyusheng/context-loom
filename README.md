@@ -6,7 +6,7 @@
 
 **English** | [简体中文](https://github.com/yanhuojiyusheng/context-loom/blob/main/README.zh-CN.md)
 
-**Local HTTP proxy, real-time context inspector, and proxy-side context editor for the [Pi](https://pi.dev) coding agent.**
+**Local HTTP proxy, real-time context inspector, and proxy-side context editor for [Pi](https://pi.dev) and [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).**
 
 Status: **v0.1.5** — local loopback proxy (OpenAI Chat / Responses, Anthropic Messages, Google Interactions), real-time token & prompt-cache analytics, read-only Pi history sync, and proxy-side context editing with cache break-even preview.
 
@@ -66,7 +66,7 @@ Context Loom solves three concrete problems locally:
 ### Prerequisites
 
 - **Node.js 24+** (check with `node -v`, must be `>= v24.0.0`)
-- [Pi](https://pi.dev) installed
+- [Pi](https://pi.dev) or [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) installed
 
 ### Option 1: Install as a Pi Package (Recommended)
 
@@ -91,7 +91,19 @@ pi -e npm:context-loom
 
 > **Uninstall**: Run `pi remove npm:context-loom` and restart Pi (or `/reload`). Your recorded history in `~/.context-loom/` is preserved.
 
-### Option 2: Use the `loom` Terminal CLI (Optional)
+### Option 2: Install as a DeepSeek Harness (DSH) Bundle
+
+Install the same `context-loom` package directly into any DSH profile (e.g. `web`):
+
+```sh
+dsh plugin --profile web add context-loom
+```
+
+Restart `dsh web` (or launch `dsh --profile web`). Context Loom transparently intercepts model calls across `deepseek-official`, `deepseek-account`, and `dsh-llm-pi-ai` without modifying your DSH `baseURL`, registers **`/loom`** in DSH, and fails over directly to upstream if Loom is stopped. See [DeepSeek Harness (DSH) Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md) for `cordis.patch.yml` options and details.
+
+> **Uninstall**: Run `dsh plugin --profile web remove context-loom`. Your recorded history in `~/.context-loom/` is preserved.
+
+### Option 3: Use the `loom` Terminal CLI (Optional)
 
 For routine use, `/loom` inside Pi covers status, opening the web UI, and restarting. If you also want terminal maintenance commands (`loom status`, `loom logs`, `loom backup`, `loom prune`, `loom storage ...`), choose one of the following:
 
@@ -128,7 +140,7 @@ For routine use, `/loom` inside Pi covers status, opening the web UI, and restar
   ```
 
   > Note: Installing globally alongside `pi install` keeps two separate copies on disk; update both (`pi update` and `npm install -g context-loom@latest`) to keep versions aligned.
-### Option 3: Install from Source (Development)
+### Option 4: Install from Source (Development)
 
 Requires **Node.js 24+** and **pnpm 11** (with pnpm's global bin directory in `PATH`):
 
@@ -254,6 +266,7 @@ Detailed technical docs (English primary, with Simplified Chinese translations u
 
 - **Integration & UI**
   - [Pi Integration, Offline Replay & History Sync](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md)
+  - [DeepSeek Harness (DSH) Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md)
   - [Pi Current & Historical Request Reconstruction](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-current.md)
   - [Web UI, Token Estimation & Cost Accounting](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/web-ui-and-metrics.md)
   - [Context Model & Cache Impact](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/context-model.md)

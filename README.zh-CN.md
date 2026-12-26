@@ -6,7 +6,7 @@
 
 [English](https://github.com/yanhuojiyusheng/context-loom/blob/main/README.md) | **简体中文**
 
-**面向 [Pi](https://pi.dev) Coding Agent 的本地 HTTP 代理、实时上下文透视与代理侧上下文编辑工具。**
+**面向 [Pi](https://pi.dev) 与 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的本地 HTTP 代理、实时上下文透视与代理侧上下文编辑工具。**
 
 Status: **v0.1.5** — 本地回环代理（OpenAI Chat / Responses、Anthropic Messages、Google Interactions）、实时 Token 与缓存命中分析、Pi 历史只读同步，以及带缓存回本预览的代理侧上下文编辑。
 
@@ -66,7 +66,7 @@ Context Loom 在本机为 Pi 补齐三项核心能力：
 ### 环境要求
 
 - **Node.js 24+**（运行 `node -v` 确认版本号 ≥ `v24.0.0`）
-- 已安装 [Pi](https://pi.dev)
+- 已安装 [Pi](https://pi.dev) 或 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 方式一：通过 Pi 包管理器一键安装（推荐）
 
@@ -91,7 +91,19 @@ pi -e npm:context-loom
 
 > **卸载**：执行 `pi remove npm:context-loom` 并重启 Pi（或 `/reload`）。卸载扩展**不会删除** `~/.context-loom/` 中的历史记录。
 
-### 方式二：在终端使用 `loom` 运维 CLI（可选）
+### 方式二：作为 DeepSeek Harness（DSH）组合包安装
+
+在任意 DSH profile（如 `web`）中直接安装同一个 `context-loom` 包：
+
+```sh
+dsh plugin --profile web add context-loom
+```
+
+重启 `dsh web`（或启动对应 profile）即可生效。插件无需改动 DSH 的 `baseURL`，自动透明接管 `deepseek-official`、`deepseek-account` 与 `dsh-llm-pi-ai` 的模型请求，在 DSH 中注册 **`/loom`** 命令，并在 Loom 停服时自动无感直连上游。配置项与细节见 [DeepSeek Harness（DSH）接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md)。
+
+> **卸载**：执行 `dsh plugin --profile web remove context-loom`。卸载组合包**不会删除** `~/.context-loom/` 中的历史记录。
+
+### 方式三：在终端使用 `loom` 运维 CLI（可选）
 
 日常看状态、打开面板和重启可以直接用 Pi 内的 `/loom`。如果还需要终端里的运维命令（`loom status`、`loom logs`、`loom backup`、`loom prune`、`loom storage ...`），可任选以下一种方式：
 
@@ -128,7 +140,7 @@ pi -e npm:context-loom
   ```
 
   > 提示：同时使用 `pi install` 与 `npm install -g` 会在本机保存两份副本，后续升级请两边同步更新（`pi update` 与 `npm install -g context-loom@latest`）。
-### 方式三：从源码安装（开发 / 贡献者）
+### 方式四：从源码安装（开发 / 贡献者）
 
 需要 **Node.js 24+** 与 **pnpm 11**（确保 pnpm 全局可执行目录在 `PATH` 中）：
 
@@ -254,6 +266,7 @@ pnpm test:pi       # 真实 Pi 端到端验收（需联网安装固定版本 Pi�
 
 - **接入与视图**
   - [Pi 接入、离线补录与历史同步](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)
+  - [DeepSeek Harness（DSH）接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md)
   - [Pi 当前与历史请求还原](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-current.md)
   - [网页视图、Token 估算与费用计算](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/web-ui-and-metrics.md)
   - [上下文模型与缓存影响](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/context-model.md)
