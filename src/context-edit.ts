@@ -1704,7 +1704,10 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
-          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+          if (
+            (msg.content == null || isEmptyMessageContent(msg.content)) &&
+            extractToolCallIds(msg).length === 0
+          ) {
             deletedIndices.add(i);
             if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
           }
@@ -1768,7 +1771,10 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
-          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+          if (
+            (msg.content == null || isEmptyMessageContent(msg.content)) &&
+            extractToolCallIds(msg).length === 0
+          ) {
             deletedIndices.add(i);
             if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
           }
@@ -2759,7 +2765,7 @@ function rewriteOpenAiResponsesGrouped(
         calls,
         messageIndexes,
         reasoningIndexes,
-        hasReasoning: reasoningText.length > 0,
+        hasReasoning: reasoningIndexes.length > 0,
         deleted: false,
         deletedItems: new Set<number>(),
         deletedCalls: new Set<string>(),

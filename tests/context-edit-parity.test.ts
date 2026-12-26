@@ -1162,3 +1162,123 @@ test('strip_reasoning followed by content-adding ops keeps reasoning-only assist
     }
   }
 });
+
+test('OpenAI Responses grouped rewrite strips encrypted-only reasoning items consistently with preview', () => {
+  const payload = {
+    model: 'o3',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'turn 1' }] },
+      {
+        type: 'reasoning',
+        id: 'rs_1',
+        summary: [],
+        encrypted_content: 'opaque-encrypted-blob',
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'answer 1' }],
+      },
+      { role: 'user', content: [{ type: 'input_text', text: 'turn 2' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'turn 3' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'turn 4' }] },
+    ],
+  };
+  const canonicalMessages: Record<string, unknown>[] = [
+    { role: 'user', content: 'turn 1' },
+    {
+      role: 'assistant',
+      content: 'answer 1',
+      reasoning_details: [{ type: 'reasoning.encrypted', data: 'opaque-encrypted-blob' }],
+    },
+    { role: 'user', content: 'turn 2' },
+    { role: 'user', content: 'turn 3' },
+    { role: 'user', content: 'turn 4' },
+  ];
+  const anchor = previewContextEdit(
+    canonicalMessages,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  ).items[1]?.anchor as ContextAnchor;
+
+  for (const plan of [
+    {
+      presetIds: [],
+      ops: [{ id: 'strip-enc', op: 'strip_reasoning' as const, anchor }],
+    },
+    {
+      presetIds: ['builtin-strip-old-reasoning'],
+      ops: [],
+    },
+  ]) {
+    const preview = previewContextEdit(canonicalMessages, plan, { baselineSource: 'pi-current' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'pi-current',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.strippedReasoningCount, 1);
+    assert.equal(preview.unmatchedOps, 0);
+    const outInput = (rewritten.payload as { input: Array<Record<string, unknown>> }).input;
+    assert.equal(
+      outInput.some((item) => item.type === 'reasoning'),
+      false,
+    );
+    assert.equal(JSON.stringify(rewritten.payload).includes('opaque-encrypted-blob'), false);
+  }
+});
+
+test('OpenAI Chat deletes reasoning-only assistant messages with null or omitted content', () => {
+  for (const contentVariant of [{ content: null }, {}]) {
+    const payload = {
+      model: 'deepseek-reasoner',
+      messages: [
+        { role: 'user', content: 'turn 1' },
+        { role: 'assistant', ...contentVariant, reasoning_content: 'secret thoughts' },
+        { role: 'user', content: 'turn 2' },
+        { role: 'user', content: 'turn 3' },
+        { role: 'user', content: 'turn 4' },
+      ],
+    };
+    const canonicalMessages: Record<string, unknown>[] = [
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: [], reasoning_content: 'secret thoughts' },
+      { role: 'user', content: 'turn 2' },
+      { role: 'user', content: 'turn 3' },
+      { role: 'user', content: 'turn 4' },
+    ];
+    const anchor = previewContextEdit(
+      canonicalMessages,
+      { presetIds: [], ops: [] },
+      { baselineSource: 'pi-current' },
+    ).items[1]?.anchor as ContextAnchor;
+
+    for (const plan of [
+      {
+        presetIds: [],
+        ops: [{ id: 'strip-null', op: 'strip_reasoning' as const, anchor }],
+      },
+      {
+        presetIds: ['builtin-strip-old-reasoning'],
+        ops: [],
+      },
+    ]) {
+      const preview = previewContextEdit(canonicalMessages, plan, {
+        baselineSource: 'pi-current',
+      });
+      const rewritten = rewriteRequestPayload(payload, plan, {
+        appliedRevision: 1,
+        baselineSource: 'pi-current',
+      });
+      assertParity(preview, rewritten);
+      assert.equal(preview.deletedCount, 1);
+      assert.equal(preview.strippedReasoningCount, 0);
+      const outMessages = (rewritten.payload as { messages: Array<Record<string, unknown>> })
+        .messages;
+      assert.equal(
+        outMessages.some((msg) => msg.role === 'assistant'),
+        false,
+      );
+    }
+  }
+});
