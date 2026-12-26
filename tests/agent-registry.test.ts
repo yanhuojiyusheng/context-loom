@@ -33,19 +33,24 @@ async function waitFor<T>(fn: () => Promise<T | undefined>, timeoutMs = 4000): P
 }
 
 test('agent-registry resolves canonical IDs, CLI aliases, and proxy URL helpers', () => {
-  assert.ok(AGENT_DESCRIPTORS.length >= 6);
+  assert.ok(AGENT_DESCRIPTORS.length >= 7);
+  assert.equal(isKnownAgentId('hermes'), true);
   assert.equal(isKnownAgentId('claude-code'), true);
   assert.equal(isKnownAgentId('codex'), true);
   assert.equal(isKnownAgentId('unknown-agent'), false);
 
+  assert.equal(parseAgentId('hermes'), 'hermes');
   assert.equal(parseAgentId('claude-code'), 'claude-code');
   assert.equal(parseAgentId('CLAUDE'), undefined);
   assert.equal(parseAgentId('CLAUDE', { allowAliases: true }), 'claude-code');
   assert.equal(parseAgentId('gemini', { allowAliases: true }), 'gemini-cli');
+  assert.equal(parseLoomClient('hermes'), 'hermes');
   assert.equal(parseLoomClient('claude-code'), 'claude-code');
   assert.equal(parseLoomClient('codex'), 'codex');
   assert.equal(parseLoomClient('claude'), undefined);
 
+  assert.equal(getAgentDescriptor('hermes').displayName, 'Hermes Agent');
+  assert.equal(resolveWrapAgentForCommand('hermes')?.id, 'hermes');
   assert.equal(getAgentDescriptor('claude-code').displayName, 'Claude Code');
   assert.equal(resolveWrapAgentForCommand('claude')?.id, 'claude-code');
   assert.equal(resolveWrapAgentForCommand('/usr/local/bin/claude')?.id, 'claude-code');

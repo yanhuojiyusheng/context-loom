@@ -3038,7 +3038,7 @@ export function sessionRecordPage(
           .prepare(`SELECT 1 FROM records WHERE session_id=?
             AND id NOT IN (SELECT value FROM json_each(?))
             AND COALESCE(json_extract(summary,'$.piCapture'), '') NOT IN ('memory', 'standalone')
-            AND COALESCE(json_extract(summary,'$.client'), '') <> 'dsh'
+            AND COALESCE(json_extract(summary,'$.client'), '') IN ('', 'pi')
             UNION ALL SELECT 1 FROM pi_sources WHERE session_id=? AND status<>'cleaned' LIMIT 1`)
           .get(session, JSON.stringify(hidden), session),
       );

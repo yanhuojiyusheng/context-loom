@@ -46,6 +46,7 @@ import {
 } from './read-deadline.ts';
 import { createStaticAssetHandler } from './server-assets.ts';
 import { ContextEditRuntimeCache, createEditRoutes } from './server-edit-routes.ts';
+import { createHermesRoutes } from './server-hermes-routes.ts';
 import { createHomeRoutes } from './server-home-routes.ts';
 import {
   createRequestBodyReader,
@@ -317,6 +318,15 @@ export function createLoomServer({
     },
     isSyncStarted: () => syncStarted,
   });
+  const contextEditCache = new ContextEditRuntimeCache(storage);
+  const hermesRoutes = createHermesRoutes({
+    queue,
+    contextEdits: contextEditCache,
+    log,
+    failed,
+    warnError,
+    isShuttingDown: () => shuttingDown,
+  });
   const homeRoutes = createHomeRoutes({
     storage,
     sync,
@@ -333,7 +343,8 @@ export function createLoomServer({
     isPiSessionActive: (sessionId) =>
       sessionRequests.has(sessionId) || piRoutes.hasLivePiClient(sessionId),
     isDshSessionActive: (sessionId) => sessionRequests.has(sessionId),
-    isAgentSessionActive: (sessionId) => sessionRequests.has(sessionId),
+    isAgentSessionActive: (sessionId) =>
+      sessionRequests.has(sessionId) || hermesRoutes.isHermesSessionActive(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {
@@ -342,7 +353,6 @@ export function createLoomServer({
     isSyncStarted: () => syncStarted,
   });
   onAgentSynced = () => homeRoutes.invalidateHomeCosts();
-  const contextEditCache = new ContextEditRuntimeCache(storage);
   const handleEditRoutes = createEditRoutes({
     storage,
     cache: contextEditCache,
@@ -585,6 +595,7 @@ export function createLoomServer({
             'pi-session-sync-v1',
             'dsh-session-sync-v1',
             'agent-session-sync-v1',
+            'hermes-ingest-v1',
             'context-edit-v1',
           ],
           pid: process.pid,
@@ -716,6 +727,7 @@ export function createLoomServer({
         json(res, 405, { error: 'Method not allowed' });
         return;
       }
+      if (await hermesRoutes.handle(req, res, path, readRequestBody)) return;
       if (await piRoutes.handle(req, res, path, signal)) return;
       if (await handleEditRoutes(req, res, path, host, signal)) return;
       if (await homeRoutes.handle(req, res, path)) return;

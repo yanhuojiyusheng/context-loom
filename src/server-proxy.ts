@@ -256,6 +256,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
     for (const key of Object.keys(headers)) {
       if (
         key.startsWith('x-loom-') ||
+        key.startsWith('x-context-loom-') ||
         key.startsWith('sec-fetch-') ||
         key === 'cookie' ||
         key === 'origin' ||
@@ -408,8 +409,15 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         await forwardPassthrough(req, res, upstream, upstreamRequestUrl, hopHeader);
         return;
       }
-      const sessionHeader = req.headers['x-loom-session'];
-      const client = parseLoomClient(req.headers['x-loom-client']) ?? routeClient;
+      const sessionHeader =
+        req.headers['x-loom-session'] ??
+        req.headers['x-loom-session-id'] ??
+        req.headers['x-context-loom-session'] ??
+        req.headers['x-context-loom-session-id'];
+      const client =
+        parseLoomClient(req.headers['x-loom-client']) ??
+        parseLoomClient(req.headers['x-context-loom-client']) ??
+        routeClient;
       const isPiClient = !client || client === 'pi';
       const purpose = parseLoomPurpose(req.headers['x-loom-purpose']);
       const origin = parseDshOrigin(req.headers['x-loom-origin']);
@@ -648,6 +656,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       for (const key of Object.keys(headers)) {
         if (
           key.startsWith('x-loom-') ||
+          key.startsWith('x-context-loom-') ||
           key.startsWith('sec-fetch-') ||
           key === 'cookie' ||
           key === 'origin' ||

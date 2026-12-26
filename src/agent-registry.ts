@@ -1,6 +1,7 @@
 export const KNOWN_AGENT_IDS = [
   'pi',
   'dsh',
+  'hermes',
   'claude-code',
   'codex',
   'opencode',
@@ -58,6 +59,28 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
     configToggleSupported: true,
     wrapSupported: false,
     syncRootsEnvVar: 'LOOM_DSH_SESSION_DIRS',
+  },
+  {
+    id: 'hermes',
+    displayName: 'Hermes Agent',
+    shortLabel: 'Hermes',
+    integrationMode: 'plugin',
+    cliNames: ['hermes'],
+    historySyncSupported: true,
+    trashArchiveSupported: true,
+    configToggleSupported: true,
+    wrapSupported: true,
+    syncRootsEnvVar: 'LOOM_HERMES_SESSION_DIRS',
+    wrapEnv: [
+      {
+        envVar: 'OPENAI_BASE_URL',
+        defaultUpstream: 'https://openrouter.ai/api/v1',
+      },
+      {
+        envVar: 'ANTHROPIC_BASE_URL',
+        defaultUpstream: 'https://api.anthropic.com',
+      },
+    ],
   },
   {
     id: 'claude-code',
