@@ -104,15 +104,18 @@ export async function loadSettingsPage(): Promise<void> {
   }
 }
 
-async function savePatch(patch: Partial<LoomSettings>, successMessage: string): Promise<boolean> {
+async function savePatch(
+  patch: Partial<LoomSettings>,
+  successMessage: string,
+  options: { clearsTemplateDraft?: boolean } = {},
+): Promise<boolean> {
   if (savingSettings) {
     showToast(t('正在保存上一项设置，请稍候', 'Saving previous setting, please wait'));
     if (settingsOpen) renderSettingsPage(true);
     return false;
   }
   savingSettings = true;
-  const submittedTemplateDraft =
-    patch.edit?.toolPlaceholderTemplate === undefined ? undefined : templateDraftValue;
+  const submittedTemplateDraft = options.clearsTemplateDraft ? templateDraftValue : undefined;
   try {
     const result = await api<{ settings: LoomSettings }>('/api/settings', {
       method: 'PUT',
@@ -120,10 +123,7 @@ async function savePatch(patch: Partial<LoomSettings>, successMessage: string): 
       body: JSON.stringify(patch),
     });
     currentData = { ...(currentData ?? { settings: result.settings }), settings: result.settings };
-    if (
-      patch.edit?.toolPlaceholderTemplate !== undefined &&
-      templateDraftValue === submittedTemplateDraft
-    )
+    if (options.clearsTemplateDraft && templateDraftValue === submittedTemplateDraft)
       templateDraftValue = null;
     settingsEnv.onSettingsChanged(result.settings);
     if (settingsOpen) renderSettingsPage(true);
@@ -413,6 +413,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     void savePatch(
       { edit: { ...settings.edit, toolPlaceholderTemplate: val } },
       t('占位模板已保存', 'Placeholder template saved'),
+      { clearsTemplateDraft: true },
     );
   });
   const resetTplBtn = node('button', t('恢复默认', 'Reset Default')) as HTMLButtonElement;
@@ -425,6 +426,7 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
     void savePatch(
       { edit: { ...settings.edit, toolPlaceholderTemplate: defaultTpl } },
       t('已恢复默认占位模板', 'Default placeholder template restored'),
+      { clearsTemplateDraft: true },
     );
   });
   tplBtns.append(saveTplBtn, resetTplBtn);

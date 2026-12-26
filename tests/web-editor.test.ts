@@ -623,6 +623,31 @@ test('模板保存返回前继续输入：保留后续输入且不覆盖草稿',
   assert.equal(page.findById('setting-placeholder-template')?.value, '模板 B {tokens}');
 });
 
+test('切换草稿生效方式不会清空未保存的占位模板草稿', async () => {
+  const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
+  setFetch((_input, init) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body)) as { edit: typeof settings.edit };
+      return Promise.resolve(ok({ settings: { edit: body.edit, pi: settings.pi } }));
+    }
+    return Promise.resolve(ok(settingsResponse()));
+  });
+  await settingsModule.openSettingsPage();
+  const page = elements.get('settings-page');
+  assert.ok(page);
+  const templateInput = page.findById('setting-placeholder-template');
+  const applySelect = page.findById('setting-default-apply-mode');
+  assert.ok(templateInput && applySelect);
+  templateInput.value = '未保存草稿 {name}';
+  templateInput.fire('input');
+  applySelect.value = 'auto';
+  applySelect.fire('change');
+  await settle();
+  await settle();
+  assert.equal(settingsModule.getCachedSettings()?.edit.defaultApplyMode, 'auto');
+  assert.equal(page.findById('setting-placeholder-template')?.value, '未保存草稿 {name}');
+});
+
 test('设置页展示真实服务与存储信息、代理地址生成器且不含开发占位文案', async () => {
   const { settingsModule, elements, setFetch } = await loadSettingsPageModule();
   setFetch(() =>

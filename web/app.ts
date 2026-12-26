@@ -1025,6 +1025,7 @@ async function jumpToChartPoint(item: Summary) {
     deleteButton.disabled = true;
     piState.detailKey = '';
     renderPiBar();
+    renderChart();
     await renderPiHistory();
     if (piState.historyViewLeaf !== item.id) return;
   } else {

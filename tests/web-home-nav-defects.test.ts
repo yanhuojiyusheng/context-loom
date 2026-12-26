@@ -172,6 +172,7 @@ async function page(options: {
   summary?: (params: URLSearchParams) => Record<string, unknown>;
   records?: Array<Record<string, unknown>>;
   sources?: Array<Record<string, unknown>>;
+  piSessionDetail?: Record<string, unknown>;
   holdDelete?: boolean;
 }) {
   const elements = new Map<string, Element>();
@@ -243,12 +244,14 @@ async function page(options: {
       if (path.startsWith('/api/pi/current?'))
         return Response.json({ state: 'offline', sessionId: 's1', instances: [] });
       if (path.startsWith('/api/pi/sessions/'))
-        return Response.json({
-          source: sources[0],
-          projection: { path: [], messages: [], projectedEntries: [] },
-          leaves: [],
-          selectedLeaf: '',
-        });
+        return Response.json(
+          options.piSessionDetail ?? {
+            source: sources[0],
+            projection: { path: [], messages: [], projectedEntries: [] },
+            leaves: [],
+            selectedLeaf: '',
+          },
+        );
       if (path.startsWith('/api/sessions/') && path.includes('/context-edit'))
         return new Response(null, { status: 404 });
       if (path.startsWith('/api/home/sessions?')) {
@@ -905,4 +908,56 @@ test('edit mode disables chart navigation controls and dots', async () => {
     assert.equal(dot.getAttribute('tabindex'), '-1');
     assert.equal(dot.listeners.click, undefined);
   }
+});
+
+test('jumping from a chart history dot clears the previous proxy request dot highlight', async () => {
+  const src = piSource('s1');
+  const view = await page({
+    search: '?session=s1',
+    records: [requestRecord('r1', 's1')],
+    sources: [src],
+    piSessionDetail: {
+      source: src,
+      projection: {
+        path: [
+          {
+            id: 'h1',
+            type: 'message',
+            parentId: null,
+            data: {
+              timestamp: '2026-12-20T00:00:00Z',
+              message: {
+                role: 'assistant',
+                model: 'claude-3-7-sonnet',
+                usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 },
+              },
+            },
+          },
+        ],
+        messages: [{ role: 'assistant', content: 'hist reply' }],
+        projectedEntries: [],
+      },
+      leaves: [{ id: 'h1', timestamp: '2026-12-20T00:00:00Z', label: 'h1' }],
+      selectedLeaf: 'h1',
+    },
+  });
+  await settle();
+  view.el('conversation').click();
+  await settle();
+  const dots = descendants(view.el('cache-chart')).filter((item) => item.dataset.id);
+  const proxyDot = dots.find((item) => item.dataset.id === 'r1');
+  const historyDot = dots.find((item) => item.dataset.id === 'h1');
+  assert(proxyDot && historyDot, 'both proxy and history dots exist on chart');
+  assert.equal(proxyDot.getAttribute('aria-pressed'), 'true');
+  assert.equal(proxyDot.getAttribute('r'), '5');
+  historyDot.fire('dblclick');
+  await settle();
+  const afterDots = descendants(view.el('cache-chart')).filter((item) => item.dataset.id);
+  const afterProxy = afterDots.find((item) => item.dataset.id === 'r1');
+  assert(afterProxy, 'proxy dot still exists');
+  assert.equal(
+    afterDots.some((item) => item.getAttribute('aria-pressed') === 'true'),
+    false,
+  );
+  assert.notEqual(afterProxy.getAttribute('r'), '5');
 });
