@@ -8,8 +8,9 @@ Related docs: [Incremental context storage (schema 12)](storage-incremental.md) 
 
 ## Proxy entry and protocol support
 
-- **Entry format**: `/proxy/<encodeURIComponent(upstream base URL)>`, appended with `/chat/completions`, `/responses`, `/messages`, or `/interactions` according to the protocol.
-  - The upstream base URL includes its original path prefix such as `/v1`, without the endpoint suffix; URLs with credentials, query parameters, or fragments are rejected.
+- **Entry format**: `/proxy/<encodeURIComponent(upstream base URL)>` or agent-tagged `/proxy/@<agentId>/<encodeURIComponent(upstream base URL)>`, appended with `/chat/completions`, `/responses`, `/messages`, or `/interactions` according to the protocol.
+  - The upstream base URL includes its original path prefix such as `/v1`, without the endpoint suffix; URLs with credentials, query parameters, or fragments inside the encoded base are rejected. Request-level query strings (such as `?beta=true`) are forwarded upstream without being persisted in SQLite.
+  - Tagged `/proxy/@<agentId>/...` routes attribute recorded inference requests to `<agentId>` when no `x-loom-client` header is sent (used by `loom wrap`), and transparently pass through non-inference endpoints (such as `GET /v1/models` or `POST /v1/messages/count_tokens`) without recording them in SQLite.
 - **Supported protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions, with JSON/SSE streaming and non-streaming responses; WebSocket and compressed response encodings are not supported.
   - The proxy tells upstream it does not accept compressed encodings; if upstream still returns compressed content, the bytes are forwarded as-is, but the local record is marked incomplete and notes the unsupported encoding.
   - Captured responses are decoded incrementally as UTF-8; SSE parsing supports CRLF, LF, a single CR, and mixed line endings, while forwarding and archiving preserve upstream raw bytes.
@@ -26,6 +27,7 @@ Related docs: [Incremental context storage (schema 12)](storage-incremental.md) 
 - `GET /api/requests` / `GET /api/requests/:id` / `DELETE /api/requests/:id`: list, view, and manually delete requests (deleting one request does not clear shared text reused by other request snapshots).
 - `GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded`: compares messages, tool references, and parameters between two requests in the same session without decompressing bodies.
 - `POST /api/pi/payload` / `GET /api/pi/payload/:key`: receives (limit 32 MiB) and reads Pi original request copies; `key` accepts only a 16-character hexadecimal content hash.
+- `GET /api/sync` / `POST /api/sync`: queries unified sync status across Pi and registered local history adapters (such as DSH) and triggers full or per-agent scans (`{"agent":"all"|"pi"|"dsh"|...}`).
 - `GET /api/pi/sync` / `POST /api/pi/sync`: queries sync status and triggers a full sync or retries by failure source.
 - `GET /api/context-presets`, `GET|PUT /api/sessions/:id/context-edit`, and `POST /api/sessions/:id/context-edit/apply`: lists built-in/custom presets and manages context edit plans. Built-in presets are currently API-only (no web UI toggles); `PUT` accepts `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}` (`apply` is optional; without it the plan stays a draft until the `/apply` call).
 

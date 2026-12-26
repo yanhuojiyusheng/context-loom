@@ -240,6 +240,7 @@ Available when `loom` is installed globally (offline database commands require `
 | `loom stop`                                             | Verify service identity and gracefully drain in-flight responses and writes before stopping                         |
 | `loom restart`                                          | Gracefully stop and restart the service                                                                             |
 | `loom serve`                                            | Run the service in the foreground (supports `LOOM_PORT=0`)                                                          |
+| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | Launch an agent (`claude`, `codex`, `opencode`, `gemini`) with proxy env vars injected without editing config files |
 | `loom logs`                                             | Stream startup, write, failover, and replay diagnostics (`--source`, `--since`, `--id`, `--dir`, `--json`, `--raw`) |
 | `loom backup <file>`                                    | Offline `VACUUM INTO` snapshot with integrity verification and atomic publish                                       |
 | `loom prune --before <date> \| --keep <n>`              | Offline preview or deletion (`--confirm`) of older finished records                                                 |

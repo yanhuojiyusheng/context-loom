@@ -54,7 +54,7 @@
     "extensions/pi.js",
     "extensions/dsh.js",
     "dist/extensions/**/*.js",
-    "dist/src/*.js",
+    "dist/src/**/*.js",
     "dist/src/prices.json",
     "dist/src/PI-PRICE-LICENSE.txt",
     "dist/web/*.js",

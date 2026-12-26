@@ -8,8 +8,9 @@
 
 ## 代理入口与协议支持
 
-- **入口格式**：`/proxy/<encodeURIComponent(上游 base URL)>`，按协议追加 `/chat/completions`、`/responses`、`/messages` 或 `/interactions`。
-  - 上游 base URL 包含原本的 `/v1` 等路径前缀，不含接口后缀；拒绝带凭据、查询参数或 fragment 的 URL。
+- **入口格式**：`/proxy/<encodeURIComponent(上游 base URL)>` 或带 Agent 标识的 `/proxy/@<agentId>/<encodeURIComponent(上游 base URL)>`，按协议追加 `/chat/completions`、`/responses`、`/messages` 或 `/interactions`。
+  - 上游 base URL 包含原本的 `/v1` 等路径前缀，不含接口后缀；编码后的 base URL 内拒绝带凭据、查询参数或 fragment。请求本身的查询参数（如 `?beta=true`）会透传到上游，但不会持久化到 SQLite。
+  - 带标识的 `/proxy/@<agentId>/...` 路由在未携带 `x-loom-client` 请求头时自动将推理请求归属到 `<agentId>`（供 `loom wrap` 使用），并对非推理接口（如 `GET /v1/models`、`POST /v1/messages/count_tokens`）做透明透传且不落盘记录。
 - **支持协议**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Google Interactions 的 JSON/SSE 流式与非流式响应；不支持 WebSocket 或压缩编码响应。
   - 代理请求上游时声明不接受压缩编码；若上游仍返回压缩内容，字节照常转发，但本地记录标为残缺并提示不支持的编码。
   - 截获响应按 UTF-8 增量解码；SSE 解析兼容 CRLF、LF、单 CR 及其混用，转发与存档保持上游原始字节。
@@ -26,6 +27,7 @@
 - `GET /api/requests` / `GET /api/requests/:id` / `DELETE /api/requests/:id`：列出、查看与手动删除请求（删除单条请求不清除其他请求快照中复用的共享文本）。
 - `GET /api/requests/diff?before=<UUID>&after=<UUID>&version=original|forwarded`：比较同会话两次请求的消息、工具引用和参数，不解压正文。
 - `POST /api/pi/payload` / `GET /api/pi/payload/:key`：接收（上限 32 MiB）并读取 Pi 原始请求副本；`key` 仅接受 16 位十六进制内容哈希。
+- `GET /api/sync` / `POST /api/sync`：查询 Pi 与所有已注册本地历史适配器（如 DSH）的统一同步状态，并触发全量或指定 Agent 扫描（`{"agent":"all"|"pi"|"dsh"|...}`）。
 - `GET /api/pi/sync` / `POST /api/pi/sync`：查询同步状态、触发全量同步或按失败来源重试。
 - `GET /api/context-presets`、`GET|PUT /api/sessions/:id/context-edit` 与 `POST /api/sessions/:id/context-edit/apply`：列出内置／自定义预设并管理上下文编辑方案。内置预设目前仅通过 API 切换（网页无切换入口）；`PUT` 接受 `{"ops":[],"presetIds":["builtin-slim-old-tools"],"apply":true}`（`apply` 可省略；省略时仅保存草稿，需再调用 `/apply` 应用）。
 

@@ -240,6 +240,7 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 | `loom stop`                                             | 核对身份后优雅停止服务（排空在途响应与写入队列）                                                         |
 | `loom restart`                                          | 优雅重启服务，打印原 PID 与新 PID                                                                        |
 | `loom serve`                                            | 前台运行服务，便于调试查看日志（支持 `LOOM_PORT=0`）                                                     |
+| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | 以环境变量注入方式启动代理包裹的 Agent（如 `claude`、`codex`、`opencode`、`gemini`），不改写本地配置文件 |
 | `loom logs`                                             | 实时追踪启动、保存、直连与补录诊断日志（支持 `--source`、`--since`、`--id`、`--dir`、`--json`、`--raw`） |
 | `loom backup <file>`                                    | 停服时执行 `VACUUM INTO` + 完整性校验并原子生成整库备份                                                  |
 | `loom prune --before <日期> \| --keep <n>`              | 停服时预览或清理（加 `--confirm`）旧已结束记录                                                           |

@@ -27,6 +27,7 @@ import {
 import { Storage, verifyBackup } from './storage.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
 import { deleteBackup, deleteMigrationArtifact, storageReport } from './storage-space.ts';
+import { runWrapCommand, wrapUsage } from './wrap.ts';
 
 const usage = `Context Loom ${projectRoot}
 Usage:
@@ -39,6 +40,8 @@ Usage:
   loom status          Show the running service identity (never starts it)
   loom logs [--source <s>] [--since <d>] [--id <id>] [--dir <path>] [--json|--raw]   Follow diagnostics
   loom serve           Run the service in the foreground
+  loom wrap [--agent <id>] [--upstream <url>] [--no-start] [--] <cmd> [args...]
+                       Launch an agent with proxy env vars injected (no config file edits)
   loom storage report                  Show database, logs, backups and migration artifacts (no database scan)
   loom storage backups                 List managed backup files
   loom storage delete-backup <name> [--confirm]   Preview or delete exactly one backup offline
@@ -287,6 +290,11 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
+  if (command === 'wrap' && (target === '--help' || target === '-h')) {
+    console.log(wrapUsage);
+    return;
+  }
+
   if (command === 'uninstall') {
     if (target !== 'pi' || args.length !== 2) throw new Error('Usage: loom uninstall pi');
     console.log((await uninstallPi()) ? 'pi extension removed.' : 'pi extension is not installed.');
@@ -345,6 +353,10 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === 'prune') {
     await pruneCommand(options, args.slice(1));
+    return;
+  }
+  if (command === 'wrap') {
+    process.exitCode = await runWrapCommand(args.slice(1), options);
     return;
   }
   if (command === 'install') {
