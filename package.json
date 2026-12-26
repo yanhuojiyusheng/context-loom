@@ -1,6 +1,6 @@
 {
   "name": "context-loom",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Local HTTP proxy, real-time context inspector, and proxy-side context editor for Pi and DeepSeek Harness (DSH)",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",

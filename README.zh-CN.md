@@ -8,7 +8,7 @@
 
 **本地 HTTP 代理、实时上下文透视与代理侧上下文编辑器** — _看见并安全编辑发往模型的一切。_
 
-Status: **v0.1.5** · 纯本机 `127.0.0.1` 运行 · 实时 Token 与缓存命中追踪 · 代理侧上下文编辑 · 绝不改写本地会话
+Status: **v0.1.6** · 纯本机 `127.0.0.1` 运行 · 实时 Token 与缓存命中追踪 · 代理侧上下文编辑 · 绝不改写本地会话
 
 <p align="center">
 <a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>

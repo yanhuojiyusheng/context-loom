@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-26
+
 ### New Features
 
 - **Multi-agent compatibility foundation & `loom wrap` CLI**: introduced a unified agent registry (`pi`, `dsh`, `claude-code`, `codex`, `opencode`, `gemini-cli`), agent-tagged proxy routes (`/proxy/@<agentId>/<encodedUpstream>` with query-string preservation and non-inference passthrough), a reusable `AgentHistoryAdapter` / `AgentSyncManager` / `AgentTrash` layer with unassigned proxy capture reconciliation, unified Home/Trash/Settings multi-agent support, and the `loom wrap [--agent <id>] [--upstream <url>] [--no-start] [--] <command> [args...]` launcher for non-plugin agents without modifying their config files.

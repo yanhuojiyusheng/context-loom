@@ -8,7 +8,7 @@
 
 **Local HTTP proxy, real-time context inspector & proxy-side context editor** — _see and edit everything sent to the model._
 
-Status: **v0.1.5** · 100% local on `127.0.0.1` · real-time token & prompt-cache analytics · proxy-side context editing · zero session rewrite
+Status: **v0.1.6** · 100% local on `127.0.0.1` · real-time token & prompt-cache analytics · proxy-side context editing · zero session rewrite
 
 <p align="center">
 <a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>
