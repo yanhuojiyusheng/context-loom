@@ -1,4 +1,6 @@
-export type LoomClient = 'pi' | 'dsh';
+import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
+
+export type LoomClient = KnownAgentId;
 export type DshSessionOrigin = 'subagent' | 'side' | 'rewind';
 
 /**
@@ -17,8 +19,7 @@ function firstHeaderString(value: unknown): string | undefined {
 }
 
 export function parseLoomClient(value: unknown): LoomClient | undefined {
-  const text = firstHeaderString(value)?.toLowerCase();
-  return text === 'pi' || text === 'dsh' ? text : undefined;
+  return parseAgentId(firstHeaderString(value));
 }
 
 export function parseDshOrigin(value: unknown): DshSessionOrigin | undefined {

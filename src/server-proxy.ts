@@ -13,6 +13,7 @@ import { type AppliedContextEditSummary, rewriteRequestPayload } from './context
 import type { DetailService } from './detail-service.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
 import {
+  type LoomClient,
   parseDshOrigin,
   parseLoomClient,
   parseLoomParentSession,
@@ -58,6 +59,158 @@ export type ProxyHandlerDeps = {
   isShuttingDown: () => boolean;
 };
 
+type InferenceEndpoint =
+  | '/chat/completions'
+  | '/responses'
+  | '/messages'
+  | '/interactions:createPerUserQuota'
+  | '/interactions';
+
+type ParsedProxyRoute =
+  | {
+      ok: true;
+      routeClient?: LoomClient;
+      endpoint: InferenceEndpoint | null;
+      passthrough: boolean;
+      /** Canonical upstream URL without query string (persisted in SQLite). */
+      upstream: URL;
+      /** Actual upstream URL sent over HTTP (includes req.url query string if present). */
+      upstreamRequestUrl: URL;
+    }
+  | {
+      ok: false;
+      status: 400 | 404;
+      error: string;
+    };
+
+function matchInferenceEndpoint(pathname: string): InferenceEndpoint | null {
+  if (pathname.endsWith('/chat/completions')) return '/chat/completions';
+  if (pathname.endsWith('/responses')) return '/responses';
+  if (pathname.endsWith('/messages')) return '/messages';
+  if (pathname.endsWith('/interactions:createPerUserQuota'))
+    return '/interactions:createPerUserQuota';
+  if (pathname.endsWith('/interactions')) return '/interactions';
+  return null;
+}
+
+function extractRequestQuery(rawUrl: string | undefined): string {
+  if (!rawUrl) return '';
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart < 0) return '';
+  const hashStart = rawUrl.indexOf('#', queryStart);
+  return hashStart >= 0 ? rawUrl.slice(queryStart, hashStart) : rawUrl.slice(queryStart);
+}
+
+function validateBaseUpstreamUrl(decodedBase: string): URL {
+  const parsed = new URL(decodedBase);
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error('Invalid URL');
+  }
+  return parsed;
+}
+
+function hasPathTraversal(subpath: string): boolean {
+  if (!subpath.startsWith('/')) return true;
+  for (const segment of subpath.split('/')) {
+    if (segment === '..' || segment === '.') return true;
+    try {
+      const decoded = decodeURIComponent(segment);
+      if (decoded === '..' || decoded === '.' || decoded.includes('/') || decoded.includes('\\')) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseProxyRoute(
+  method: string | undefined,
+  path: string,
+  rawUrl: string | undefined,
+): ParsedProxyRoute {
+  if (!path.startsWith('/proxy/')) return { ok: false, status: 404, error: 'Not found' };
+  const afterProxy = path.slice('/proxy/'.length);
+  const requestQuery = extractRequestQuery(rawUrl);
+
+  if (afterProxy.startsWith('@')) {
+    const slashAfterAgent = afterProxy.indexOf('/');
+    if (slashAfterAgent < 0) {
+      return { ok: false, status: 400, error: 'Invalid upstream base URL' };
+    }
+    const rawAgent = afterProxy.slice(1, slashAfterAgent);
+    const routeClient = parseLoomClient(rawAgent);
+    if (!routeClient) {
+      return { ok: false, status: 400, error: 'Unknown agent in proxy route' };
+    }
+    const remainder = afterProxy.slice(slashAfterAgent + 1);
+    if (!remainder) {
+      return { ok: false, status: 400, error: 'Invalid upstream base URL' };
+    }
+    const firstSlash = remainder.indexOf('/');
+    const encodedBase = firstSlash >= 0 ? remainder.slice(0, firstSlash) : remainder;
+    const subpath = firstSlash >= 0 ? remainder.slice(firstSlash) : '';
+    let upstream: URL;
+    try {
+      const decodedBase = decodeURIComponent(encodedBase);
+      const baseUrl = validateBaseUpstreamUrl(decodedBase);
+      if (subpath && hasPathTraversal(subpath)) throw new Error('Path traversal');
+      const fullPath = `${baseUrl.pathname.replace(/\/$/, '')}${subpath}` || '/';
+      upstream = new URL(fullPath, baseUrl.origin);
+      if (
+        upstream.origin !== baseUrl.origin ||
+        upstream.username ||
+        upstream.password ||
+        upstream.search ||
+        upstream.hash
+      ) {
+        throw new Error('Invalid URL');
+      }
+    } catch {
+      return { ok: false, status: 400, error: 'Invalid upstream base URL' };
+    }
+    const endpoint = method === 'POST' ? matchInferenceEndpoint(upstream.pathname) : null;
+    const upstreamRequestUrl = new URL(upstream.toString());
+    if (requestQuery) upstreamRequestUrl.search = requestQuery;
+    return {
+      ok: true,
+      routeClient,
+      endpoint,
+      passthrough: endpoint === null,
+      upstream,
+      upstreamRequestUrl,
+    };
+  }
+
+  const endpoint = matchInferenceEndpoint(path);
+  if (method !== 'POST' || !endpoint) {
+    return { ok: false, status: 404, error: 'Not found' };
+  }
+  let upstream: URL;
+  try {
+    const base = decodeURIComponent(path.slice('/proxy/'.length, -endpoint.length));
+    upstream = validateBaseUpstreamUrl(`${base.replace(/\/$/, '')}${endpoint}`);
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid upstream base URL' };
+  }
+  const upstreamRequestUrl = new URL(upstream.toString());
+  if (requestQuery) upstreamRequestUrl.search = requestQuery;
+  return {
+    ok: true,
+    endpoint,
+    passthrough: false,
+    upstream,
+    upstreamRequestUrl,
+  };
+}
+
 export function createProxyHandler(deps: ProxyHandlerDeps) {
   const {
     storage,
@@ -83,6 +236,132 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
   const pendingFinishes = new Set<Promise<void>>();
   const activeResponses = new Set<() => void>();
 
+  const forwardPassthrough = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    upstream: URL,
+    upstreamRequestUrl: URL,
+    hopHeader: string | string[] | undefined,
+  ): Promise<void> => {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const hasBody =
+      method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    let body: Buffer | undefined;
+    if (hasBody) {
+      const read = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB', true);
+      if (!read) return;
+      body = read;
+    }
+    const headers = headersWithoutHop(req.headers);
+    for (const key of Object.keys(headers)) {
+      if (
+        key.startsWith('x-loom-') ||
+        key.startsWith('sec-fetch-') ||
+        key === 'cookie' ||
+        key === 'origin' ||
+        key === 'referer'
+      )
+        delete headers[key];
+    }
+    if (isLoopbackHost(upstream.hostname)) {
+      headers['x-loom-hop'] =
+        typeof hopHeader === 'string' ? `${hopHeader},${proxyLoopId}` : proxyLoopId;
+    }
+    headers.host = upstream.host;
+    headers['accept-encoding'] = 'identity';
+    if (body !== undefined) headers['content-length'] = String(body.length);
+    else delete headers['content-length'];
+
+    await new Promise<void>((resolveDone) => {
+      let settled = false;
+      let incoming: IncomingMessage | undefined;
+      let interrupt: (() => void) | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (interrupt) activeResponses.delete(interrupt);
+        resolveDone();
+      };
+      let outgoing: ReturnType<typeof httpRequest>;
+      try {
+        outgoing = (upstreamRequestUrl.protocol === 'https:' ? httpsRequest : httpRequest)(
+          upstreamRequestUrl,
+          {
+            method,
+            headers,
+            lookup: safeUpstreamLookup,
+            agent:
+              upstreamRequestUrl.protocol === 'https:' ? upstreamHttpsAgent : upstreamHttpAgent,
+          },
+          (upstreamRes) => {
+            incoming = upstreamRes;
+            const status = upstreamRes.statusCode ?? 502;
+            if (status >= 300 && status < 400) {
+              upstreamRes.destroy();
+              if (!res.headersSent)
+                json(res, 502, { error: `Upstream redirected with HTTP ${status}` });
+              else res.destroy();
+              done();
+              return;
+            }
+            if (!upstreamRes.headers['content-type']?.trim())
+              upstreamRes.headers['content-type'] = 'application/octet-stream';
+            try {
+              res.writeHead(status, {
+                ...responseHeadersForProxy(upstreamRes.headers),
+                'content-type': inertMedia(
+                  String(upstreamRes.headers['content-type'] ?? 'application/octet-stream'),
+                ),
+              });
+            } catch {
+              upstreamRes.destroy();
+              if (!res.headersSent) json(res, 502, { error: 'Invalid upstream response headers' });
+              else res.destroy();
+              done();
+              return;
+            }
+            upstreamRes.on('end', done);
+            upstreamRes.on('close', () => {
+              if (!upstreamRes.complete && !res.writableEnded) res.destroy();
+              done();
+            });
+            upstreamRes.on('error', () => {
+              if (!res.writableEnded) res.destroy();
+              done();
+            });
+            upstreamRes.pipe(res);
+          },
+        );
+      } catch {
+        if (!res.headersSent) json(res, 502, { error: 'Upstream connection failed or timed out' });
+        else res.destroy();
+        done();
+        return;
+      }
+      outgoing.setTimeout(300_000, () => outgoing.destroy(new Error('Upstream idle timeout')));
+      outgoing.on('error', () => {
+        if (!res.headersSent) json(res, 502, { error: 'Upstream connection failed or timed out' });
+        else res.destroy();
+        done();
+      });
+      const disconnect = () => {
+        incoming?.destroy();
+        outgoing.destroy();
+        done();
+      };
+      interrupt = disconnect;
+      activeResponses.add(interrupt);
+      res.on('close', () => {
+        if (!res.writableFinished) disconnect();
+      });
+      res.on('error', () => {
+        if (!res.writableFinished) disconnect();
+      });
+      if (body !== undefined) outgoing.end(body);
+      else outgoing.end();
+    });
+  };
+
   const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -92,37 +371,12 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
     let releaseRequest = () => {};
     let responseOwnsRequest = false;
     try {
-      const endpoint = path.endsWith('/chat/completions')
-        ? '/chat/completions'
-        : path.endsWith('/responses')
-          ? '/responses'
-          : path.endsWith('/messages')
-            ? '/messages'
-            : path.endsWith('/interactions:createPerUserQuota')
-              ? '/interactions:createPerUserQuota'
-              : path.endsWith('/interactions')
-                ? '/interactions'
-                : null;
-      if (req.method !== 'POST' || !path.startsWith('/proxy/') || !endpoint) {
-        json(res, 404, { error: 'Not found' });
+      const route = parseProxyRoute(req.method, path, req.url);
+      if (!route.ok) {
+        json(res, route.status, { error: route.error });
         return;
       }
-      let upstream: URL;
-      try {
-        const base = decodeURIComponent(path.slice('/proxy/'.length, -endpoint.length));
-        upstream = new URL(`${base.replace(/\/$/, '')}${endpoint}`);
-        if (
-          !['http:', 'https:'].includes(upstream.protocol) ||
-          upstream.username ||
-          upstream.password ||
-          upstream.search ||
-          upstream.hash
-        )
-          throw new Error('Invalid URL');
-      } catch {
-        json(res, 400, { error: 'Invalid upstream base URL' });
-        return;
-      }
+      const { upstream, upstreamRequestUrl, endpoint, routeClient, passthrough } = route;
       if (isBlockedUpstreamHost(upstream.hostname)) {
         json(res, 403, { error: 'Blocked upstream host' });
         return;
@@ -150,15 +404,20 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         json(res, 508, { error: 'Proxy loop detected' });
         return;
       }
+      if (passthrough || !endpoint) {
+        await forwardPassthrough(req, res, upstream, upstreamRequestUrl, hopHeader);
+        return;
+      }
       const sessionHeader = req.headers['x-loom-session'];
-      const client = parseLoomClient(req.headers['x-loom-client']);
+      const client = parseLoomClient(req.headers['x-loom-client']) ?? routeClient;
+      const isPiClient = !client || client === 'pi';
       const purpose = parseLoomPurpose(req.headers['x-loom-purpose']);
       const origin = parseDshOrigin(req.headers['x-loom-origin']);
       const parentSession = parseLoomParentSession(req.headers['x-loom-parent-session']);
       const captureHeader = req.headers['x-loom-pi-capture'];
       const requestId = req.headers['x-loom-request-id'];
       const piRequestId =
-        client !== 'dsh' && typeof sessionHeader === 'string' && validPiRequestId(requestId)
+        isPiClient && typeof sessionHeader === 'string' && validPiRequestId(requestId)
           ? requestId
           : undefined;
       const piCapture = piRequestId && isPiCapture(captureHeader) ? captureHeader : undefined;
@@ -168,7 +427,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         const cleanupActivity = getCleanupActivity();
         if (cleanupActivity?.session === sessionHeader)
           Atomics.compareExchange(cleanupActivity.state, 0, 0, 1);
-        if (!piCapture && client !== 'dsh') sync.prioritizeSession(sessionHeader);
+        if (!piCapture && isPiClient) sync.prioritizeSession(sessionHeader);
         sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
         let released = false;
         releaseRequest = () => {
@@ -502,13 +761,14 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       };
       let outgoing: ReturnType<typeof httpRequest>;
       try {
-        outgoing = (upstream.protocol === 'https:' ? httpsRequest : httpRequest)(
-          upstream,
+        outgoing = (upstreamRequestUrl.protocol === 'https:' ? httpsRequest : httpRequest)(
+          upstreamRequestUrl,
           {
             method: 'POST',
             headers,
             lookup: safeUpstreamLookup,
-            agent: upstream.protocol === 'https:' ? upstreamHttpsAgent : upstreamHttpAgent,
+            agent:
+              upstreamRequestUrl.protocol === 'https:' ? upstreamHttpsAgent : upstreamHttpAgent,
           },
           (upstreamRes) => {
             incoming = upstreamRes;
