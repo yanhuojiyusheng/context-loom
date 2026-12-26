@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -66,6 +67,50 @@ function resetCorruptLock(lockPath: string): void {
   }
 }
 
+/** Serialize corrupt-lock recovery across concurrent startups so one cannot truncate another's live lock. */
+function withCorruptResetGuard<T>(dataDir: string, fn: () => T): T {
+  const guardPath = join(dataDir, '.loom-lock-reset.sqlite');
+  const openGuard = (): DatabaseSync => {
+    const guard = new DatabaseSync(guardPath);
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(guardPath, 0o600);
+      } catch {
+        /* best-effort permission tightening */
+      }
+    }
+    try {
+      guard.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
+      return guard;
+    } catch (error) {
+      guard.close();
+      throw error;
+    }
+  };
+  let guard: DatabaseSync;
+  try {
+    guard = openGuard();
+  } catch (error) {
+    if (!isCorruptDatabaseError(error)) throw error;
+    try {
+      unlinkSync(guardPath);
+    } catch {
+      /* best-effort reset of auxiliary guard file */
+    }
+    guard = openGuard();
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (guard.isTransaction) guard.exec('ROLLBACK');
+    } catch {
+      /* close releases the lock regardless */
+    }
+    guard.close();
+  }
+}
+
 /** Hold a process-scoped SQLite file lock until storage has shut down. */
 export function lockDataDirectory(dataDir: string): () => void {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -75,8 +120,16 @@ export function lockDataDirectory(dataDir: string): () => void {
     db = openLockDatabase(lockPath, dataDir);
   } catch (error) {
     if (!isCorruptDatabaseError(error)) throw error;
-    resetCorruptLock(lockPath);
-    db = openLockDatabase(lockPath, dataDir);
+    db = withCorruptResetGuard(dataDir, () => {
+      // Re-check under the reset guard: a sibling startup may have already recovered and locked it.
+      try {
+        return openLockDatabase(lockPath, dataDir);
+      } catch (retryError) {
+        if (!isCorruptDatabaseError(retryError)) throw retryError;
+        resetCorruptLock(lockPath);
+        return openLockDatabase(lockPath, dataDir);
+      }
+    });
   }
   let released = false;
   return () => {

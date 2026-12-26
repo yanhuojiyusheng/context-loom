@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { dataDirectoryLocked } from '../src/data-directory-lock.ts';
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -134,6 +135,67 @@ test('different ports cannot share a data directory and a crash releases its loc
   } finally {
     for (const child of [owner, contender, replacement]) {
       if (child && child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent startups racing on a corrupt lock file preserve one backup and do not truncate the live lock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-lock-corrupt-race-'));
+  const corrupt = Buffer.from('not a sqlite database');
+  const children: ChildProcess[] = [];
+  try {
+    await writeFile(join(dir, '.loom-lock.sqlite'), corrupt);
+    const [portA, portB] = [await freePort(), await freePort()];
+    const launch = (port: number) => {
+      const child = start(port, dir);
+      children.push(child);
+      let out = '';
+      let err = '';
+      child.stdout?.on('data', (chunk) => {
+        out += String(chunk);
+      });
+      child.stderr?.on('data', (chunk) => {
+        err += String(chunk);
+      });
+      return new Promise<{
+        kind: 'ready' | 'exit';
+        code: number | null;
+        out: string;
+        err: string;
+      }>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out: ${out}\n${err}`)), 20000);
+        child.stdout?.on('data', () => {
+          if (out.includes('Records:')) {
+            clearTimeout(timer);
+            resolve({ kind: 'ready', code: null, out, err });
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve({ kind: 'exit', code, out, err });
+        });
+      });
+    };
+    const outcomes = await Promise.all([launch(portA), launch(portB)]);
+    const ready = outcomes.filter((item) => item.kind === 'ready');
+    const exited = outcomes.filter((item) => item.kind === 'exit');
+    assert.equal(ready.length, 1, JSON.stringify(outcomes));
+    assert.equal(exited.length, 1, JSON.stringify(outcomes));
+    assert.match(exited[0]?.err ?? '', /Data directory is already in use/);
+    const backups = (await readdir(dir)).filter((name) =>
+      name.startsWith('.loom-lock.sqlite.corrupt-'),
+    );
+    assert.equal(backups.length, 1);
+    assert.deepEqual(await readFile(join(dir, backups[0] ?? '')), corrupt);
+    assert.equal(dataDirectoryLocked(dir), true, 'winner must still hold the directory lock');
+  } finally {
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) {
         const exited = once(child, 'exit');
         child.kill('SIGKILL');
         await exited;
