@@ -33,7 +33,7 @@
   "files": [
     "bin/loom.js",
     "extensions/pi.js",
-    "dist/extensions/*.js",
+    "dist/extensions/**/*.js",
     "dist/src/*.js",
     "dist/src/prices.json",
     "dist/src/PI-PRICE-LICENSE.txt",
