@@ -1,0 +1,705 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { AgentArtifactKind, CanonicalTurn } from './agent-history.ts';
+import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
+import { snapshotCapturedReply } from './cost.ts';
+import { samePiRecordedReply } from './pi-reconstructed.ts';
+import { projectRecordResponse } from './storage-codec.ts';
+import { releaseRecordBodies, type StorageRequestContext } from './storage-requests.ts';
+import { completePiReplySql, object, type RecordBodies } from './storage-types.ts';
+
+export interface AgentSourceRow {
+  id: string;
+  agent: KnownAgentId;
+  sessionId: string;
+  path: string;
+  dir: string;
+  root: string;
+  backend: string;
+  artifactKind: AgentArtifactKind;
+  identity: string;
+  size: number;
+  mtimeMs: number;
+  status: 'available' | 'missing' | 'cleaned';
+  cwd: string | null;
+  sessionName: string | null;
+  firstUser: string | null;
+  origin: string | null;
+  parentSession: string | null;
+  lastModel: string | null;
+  lastProvider: string | null;
+  updatedAt: string | null;
+  replies: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  truncated: boolean;
+  warnings: string[];
+}
+
+export interface AgentSyncFailure {
+  root: string;
+  path?: string;
+  error?: string;
+  status?: 'failed';
+  failedAt?: string;
+}
+
+export interface AgentSyncState {
+  phase: string;
+  completed: number;
+  failed: number;
+  error: string | null;
+  failures?: AgentSyncFailure[];
+}
+
+export interface UpsertAgentSourceInput {
+  id: string;
+  agent: KnownAgentId;
+  sessionId: string;
+  path: string;
+  dir: string;
+  root: string;
+  backend: string;
+  artifactKind: AgentArtifactKind;
+  identity: string;
+  size: number;
+  mtimeMs: number;
+  cwd: string | null;
+  sessionName: string | null;
+  firstUser: string | null;
+  origin: string | null;
+  parentSession: string | null;
+  lastModel: string | null;
+  lastProvider: string | null;
+  updatedAt: string | null;
+  replies: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  truncated: boolean;
+  warnings: string[];
+}
+
+export type AgentImportOutcome = 'imported' | 'unchanged' | 'captured' | 'reconciled';
+
+function hasTable(db: DatabaseSync, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+}
+
+function parseWarnings(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapAgentSourceRow(row: Record<string, unknown>): AgentSourceRow {
+  const rawStatus = String(row.status ?? 'available');
+  const status: AgentSourceRow['status'] =
+    rawStatus === 'missing' || rawStatus === 'cleaned' ? rawStatus : 'available';
+  const agent = parseAgentId(row.agent) ?? 'dsh';
+  const artifactKind: AgentArtifactKind = row.artifact_kind === 'dir' ? 'dir' : 'file';
+  return {
+    id: String(row.id),
+    agent,
+    sessionId: String(row.session_id),
+    path: String(row.path),
+    dir: String(row.dir),
+    root: String(row.root),
+    backend: String(row.backend ?? 'jsonl'),
+    artifactKind,
+    identity: String(row.identity),
+    size: Number(row.size ?? 0),
+    mtimeMs: Number(row.mtime_ms ?? 0),
+    status,
+    cwd: row.cwd == null ? null : String(row.cwd),
+    sessionName: row.session_name == null ? null : String(row.session_name),
+    firstUser: row.first_user == null ? null : String(row.first_user),
+    origin: row.origin == null ? null : String(row.origin),
+    parentSession: row.parent_session == null ? null : String(row.parent_session),
+    lastModel: row.last_model == null ? null : String(row.last_model),
+    lastProvider: row.last_provider == null ? null : String(row.last_provider),
+    updatedAt: row.updated_at == null ? null : String(row.updated_at),
+    replies: Number(row.replies ?? 0),
+    inputTokens: row.input_tokens == null ? null : Number(row.input_tokens),
+    outputTokens: row.output_tokens == null ? null : Number(row.output_tokens),
+    cacheReadTokens: row.cache_read_tokens == null ? null : Number(row.cache_read_tokens),
+    cacheWriteTokens: row.cache_write_tokens == null ? null : Number(row.cache_write_tokens),
+    totalTokens: row.total_tokens == null ? null : Number(row.total_tokens),
+    truncated: Number(row.truncated ?? 0) === 1,
+    warnings: parseWarnings(row.warnings),
+  };
+}
+
+export function listAgentSources(
+  db: DatabaseSync,
+  options: {
+    agent?: KnownAgentId;
+    includeCleaned?: boolean;
+    sessionIds?: readonly string[];
+  } = {},
+): AgentSourceRow[] {
+  if (!hasTable(db, 'agent_sources')) return [];
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (options.agent) {
+    clauses.push('agent = ?');
+    params.push(options.agent);
+  }
+  if (!options.includeCleaned) {
+    clauses.push("status <> 'cleaned'");
+  }
+  if (options.sessionIds && options.sessionIds.length > 0) {
+    clauses.push('session_id IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify([...options.sessionIds]));
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT * FROM agent_sources ${where} ORDER BY COALESCE(updated_at, '') DESC, id ASC`)
+    .all(...params) as Array<Record<string, unknown>>;
+  return rows.map(mapAgentSourceRow);
+}
+
+export function getAgentSyncState(db: DatabaseSync, agent: KnownAgentId): AgentSyncState {
+  if (!hasTable(db, 'agent_sync_state')) {
+    return { phase: 'idle', completed: 0, failed: 0, error: null, failures: [] };
+  }
+  const row = db
+    .prepare(
+      'SELECT phase, completed, failed, error, failures FROM agent_sync_state WHERE agent = ?',
+    )
+    .get(agent) as Record<string, unknown> | undefined;
+  if (!row) {
+    return { phase: 'idle', completed: 0, failed: 0, error: null, failures: [] };
+  }
+  let failures: AgentSyncFailure[] = [];
+  if (typeof row.failures === 'string' && row.failures) {
+    try {
+      const parsed = JSON.parse(row.failures);
+      if (Array.isArray(parsed)) failures = parsed as AgentSyncFailure[];
+    } catch {
+      failures = [];
+    }
+  }
+  return {
+    phase: String(row.phase ?? 'idle'),
+    completed: Number(row.completed ?? 0),
+    failed: Number(row.failed ?? 0),
+    error: row.error == null ? null : String(row.error),
+    failures,
+  };
+}
+
+export function setAgentSyncState(
+  db: DatabaseSync,
+  agent: KnownAgentId,
+  state: AgentSyncState,
+  transaction: <T>(fn: () => T) => T,
+): void {
+  if (!hasTable(db, 'agent_sync_state')) return;
+  transaction(() => {
+    db.prepare(
+      `INSERT INTO agent_sync_state(agent, phase, completed, failed, error, failures)
+        VALUES(?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent) DO UPDATE SET
+          phase=excluded.phase,
+          completed=excluded.completed,
+          failed=excluded.failed,
+          error=excluded.error,
+          failures=excluded.failures`,
+    ).run(
+      agent,
+      state.phase,
+      state.completed,
+      state.failed,
+      state.error,
+      JSON.stringify(state.failures ?? []),
+    );
+  });
+}
+
+export function allowCleanedAgentSession(
+  ctx: StorageRequestContext,
+  agent: KnownAgentId,
+  sessionId: string,
+): void {
+  ctx.transaction(() => {
+    if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+      ctx.db
+        .prepare('DELETE FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?')
+        .run(agent, sessionId);
+    }
+    if (hasTable(ctx.db, 'agent_sources')) {
+      ctx.db
+        .prepare(
+          "DELETE FROM agent_sources WHERE agent = ? AND session_id = ? AND status = 'cleaned'",
+        )
+        .run(agent, sessionId);
+    }
+    if (agent === 'dsh' && hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+      ctx.db.prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id = ?').run(sessionId);
+    }
+  });
+}
+
+/**
+ * Upsert one local agent disk source row.
+ * If the session was previously cleaned via Loom Trash and the underlying file has not changed
+ * since deletion, returns `'skipped-cleaned'` without resurrecting it.
+ * If the file grew or changed (e.g., reopened in the agent or restored from Trash), clears the
+ * cleaned marker and accepts the updated source.
+ */
+export function upsertAgentSource(
+  ctx: StorageRequestContext,
+  input: UpsertAgentSourceInput,
+): 'ready' | 'skipped-cleaned' {
+  let outcome: 'ready' | 'skipped-cleaned' = 'ready';
+  ctx.transaction(() => {
+    if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+      const cleaned = ctx.db
+        .prepare(
+          'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?',
+        )
+        .get(input.agent, input.sessionId) as
+        | {
+            cleaned_identity?: unknown;
+            cleaned_size?: unknown;
+            cleaned_mtime_ms?: unknown;
+          }
+        | undefined;
+      if (cleaned) {
+        const sameIdentity =
+          cleaned.cleaned_identity != null && String(cleaned.cleaned_identity) === input.identity;
+        const sameSize =
+          cleaned.cleaned_size != null && Number(cleaned.cleaned_size) === input.size;
+        const sameMtime =
+          cleaned.cleaned_mtime_ms != null &&
+          Math.abs(Number(cleaned.cleaned_mtime_ms) - input.mtimeMs) < 1;
+        if (sameIdentity && sameSize && sameMtime) {
+          outcome = 'skipped-cleaned';
+          return;
+        }
+        ctx.db
+          .prepare('DELETE FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?')
+          .run(input.agent, input.sessionId);
+        if (input.agent === 'dsh' && hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+          ctx.db
+            .prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id = ?')
+            .run(input.sessionId);
+        }
+        if (hasTable(ctx.db, 'session_trash')) {
+          const remainingTrash = ctx.db
+            .prepare(
+              "SELECT 1 FROM session_trash WHERE session_id = ? AND kind IN ('dsh', 'agent') LIMIT 1",
+            )
+            .get(input.sessionId);
+          if (!remainingTrash) {
+            ctx.db
+              .prepare(
+                "DELETE FROM agent_sources WHERE agent = ? AND session_id = ? AND status = 'cleaned'",
+              )
+              .run(input.agent, input.sessionId);
+          }
+        }
+      }
+    }
+
+    ctx.db
+      .prepare(
+        `INSERT INTO agent_sources (
+          id, agent, session_id, path, dir, root, backend, artifact_kind, identity, size, mtime_ms,
+          status, cwd, session_name, first_user, origin, parent_session, last_model, last_provider,
+          updated_at, replies, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+          total_tokens, truncated, warnings
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          agent=excluded.agent,
+          session_id=excluded.session_id,
+          path=excluded.path,
+          dir=excluded.dir,
+          root=excluded.root,
+          backend=excluded.backend,
+          artifact_kind=excluded.artifact_kind,
+          identity=excluded.identity,
+          size=excluded.size,
+          mtime_ms=excluded.mtime_ms,
+          status='available',
+          cwd=excluded.cwd,
+          session_name=excluded.session_name,
+          first_user=excluded.first_user,
+          origin=excluded.origin,
+          parent_session=excluded.parent_session,
+          last_model=excluded.last_model,
+          last_provider=excluded.last_provider,
+          updated_at=excluded.updated_at,
+          replies=excluded.replies,
+          input_tokens=excluded.input_tokens,
+          output_tokens=excluded.output_tokens,
+          cache_read_tokens=excluded.cache_read_tokens,
+          cache_write_tokens=excluded.cache_write_tokens,
+          total_tokens=excluded.total_tokens,
+          truncated=excluded.truncated,
+          warnings=excluded.warnings`,
+      )
+      .run(
+        input.id,
+        input.agent,
+        input.sessionId,
+        input.path,
+        input.dir,
+        input.root,
+        input.backend,
+        input.artifactKind,
+        input.identity,
+        input.size,
+        input.mtimeMs,
+        input.cwd,
+        input.sessionName,
+        input.firstUser,
+        input.origin,
+        input.parentSession,
+        input.lastModel,
+        input.lastProvider,
+        input.updatedAt,
+        input.replies,
+        input.inputTokens,
+        input.outputTokens,
+        input.cacheReadTokens,
+        input.cacheWriteTokens,
+        input.totalTokens,
+        input.truncated ? 1 : 0,
+        JSON.stringify(input.warnings),
+      );
+  });
+  return outcome;
+}
+
+function usageSignature(usageValue: unknown): string | null {
+  const usage = object(usageValue);
+  const details = object(usage.prompt_tokens_details);
+  const intVal = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
+  const prompt = intVal(usage.prompt_tokens) ?? intVal(usage.input_tokens);
+  const output = intVal(usage.completion_tokens) ?? intVal(usage.output_tokens);
+  if (prompt === null || output === null) return null;
+  const cached =
+    intVal(details.cached_tokens) ??
+    intVal(usage.prompt_cache_hit_tokens) ??
+    intVal(usage.cache_read_input_tokens) ??
+    intVal(usage.cached_read_tokens) ??
+    intVal(usage.cached_tokens) ??
+    0;
+  return `${prompt}:${output}:${cached}`;
+}
+
+function matchesCapturedAgentTurn(
+  ctx: StorageRequestContext,
+  row: Record<string, unknown>,
+  turn: CanonicalTurn,
+): boolean {
+  if (row.response == null) return false;
+  try {
+    const parsed = JSON.parse(ctx.content.read(Number(row.response)));
+    if (samePiRecordedReply(parsed, turn.response)) return true;
+  } catch {
+    // Fall through to usage signature comparison.
+  }
+  const turnSig = usageSignature(turn.summary.usage);
+  if (!turnSig) return false;
+  let capturedUsage: unknown = null;
+  if (typeof row.response_usage === 'string' && row.response_usage) {
+    try {
+      capturedUsage = JSON.parse(row.response_usage);
+    } catch {
+      capturedUsage = null;
+    }
+  }
+  if (!capturedUsage && typeof row.summary === 'string') {
+    try {
+      capturedUsage = object(JSON.parse(row.summary)).usage;
+    } catch {
+      capturedUsage = null;
+    }
+  }
+  return usageSignature(capturedUsage) === turnSig;
+}
+
+function existingContentHash(summary: Record<string, unknown>): string | null {
+  const direct = object(summary.agentHistory).contentHash;
+  if (typeof direct === 'string' && direct) return direct;
+  const dsh = object(summary.dshHistory).contentHash;
+  if (typeof dsh === 'string' && dsh) return dsh;
+  return null;
+}
+
+/**
+ * Find an unassigned live proxy capture (`session_id LIKE 'unassigned-%'`) tagged with the same
+ * agent that corresponds to this disk turn, so `loom wrap` / `BASE_URL` captures seamlessly
+ * merge into the synced session instead of leaving orphaned rows on the Home page.
+ */
+function findMatchingUnassignedCapture(
+  ctx: StorageRequestContext,
+  input: CanonicalTurn,
+): { id: string; sessionId: string } | undefined {
+  const responseId = input.response.responseId;
+  if (responseId !== null) {
+    const byId = ctx.db
+      .prepare(
+        `SELECT id, session_id FROM records
+          WHERE session_id GLOB 'unassigned-*'
+            AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+            AND json_extract(summary, '$.client') = ?
+            AND json_extract(summary, '$.responseId') = ?
+            AND ${completePiReplySql}
+          LIMIT 1`,
+      )
+      .get(input.agent, responseId) as { id?: unknown; session_id?: unknown } | undefined;
+    if (byId?.id && byId.session_id) {
+      return { id: String(byId.id), sessionId: String(byId.session_id) };
+    }
+  }
+
+  const createdMs = Date.parse(input.createdAt);
+  if (Number.isFinite(createdMs)) {
+    const candidates = ctx.db
+      .prepare(
+        `SELECT id, session_id, response, response_usage, summary FROM records
+          WHERE session_id GLOB 'unassigned-*'
+            AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+            AND json_extract(summary, '$.client') = ?
+            AND ${completePiReplySql}
+            AND created_at BETWEEN ? AND ?
+            AND abs(julianday(created_at) - julianday(?)) <= 30.0 / 86400`,
+      )
+      .all(
+        input.agent,
+        new Date(createdMs - 31_000).toISOString(),
+        new Date(createdMs + 31_000).toISOString(),
+        input.createdAt,
+      ) as Array<Record<string, unknown>>;
+    const matched = candidates.find((row) => matchesCapturedAgentTurn(ctx, row, input));
+    if (matched?.id && matched.session_id) {
+      return { id: String(matched.id), sessionId: String(matched.session_id) };
+    }
+  }
+  return undefined;
+}
+
+function importAgentRequestRow(
+  ctx: StorageRequestContext,
+  input: CanonicalTurn,
+  units: Map<string, number>,
+  replaced: RecordBodies[],
+): AgentImportOutcome {
+  const source = ctx.db
+    .prepare("SELECT agent, session_id FROM agent_sources WHERE id = ? AND status <> 'cleaned'")
+    .get(input.sourceId) as { agent?: unknown; session_id?: unknown } | undefined;
+  if (source?.session_id !== input.sessionId || source?.agent !== input.agent) {
+    throw new Error('Agent request source identity mismatch');
+  }
+
+  const responseId = input.response.responseId;
+  // 1. Exact responseId match against a complete real-time proxy capture already in this session.
+  if (
+    responseId !== null &&
+    ctx.db
+      .prepare(
+        `SELECT 1 FROM records WHERE session_id = ?
+          AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+          AND json_extract(summary, '$.responseId') = ?
+          AND ${completePiReplySql} LIMIT 1`,
+      )
+      .get(input.sessionId, responseId)
+  ) {
+    return 'captured';
+  }
+
+  // 2. Time-window + reply/usage match against complete real-time proxy captures of this session.
+  const createdMs = Date.parse(input.createdAt);
+  if (Number.isFinite(createdMs)) {
+    const candidates = ctx.db
+      .prepare(
+        `SELECT response, response_usage, summary FROM records
+          WHERE session_id = ?
+            AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+            AND ${completePiReplySql}
+            AND created_at BETWEEN ? AND ?
+            AND abs(julianday(created_at) - julianday(?)) <= 30.0 / 86400`,
+      )
+      .all(
+        input.sessionId,
+        new Date(createdMs - 31_000).toISOString(),
+        new Date(createdMs + 31_000).toISOString(),
+        input.createdAt,
+      ) as Array<Record<string, unknown>>;
+    if (candidates.some((row) => matchesCapturedAgentTurn(ctx, row, input))) {
+      return 'captured';
+    }
+  }
+
+  // 3. Reconcile matching unassigned live proxy capture (`loom wrap` / BASE_URL without session header).
+  const unassigned = findMatchingUnassignedCapture(ctx, input);
+  if (unassigned) {
+    ctx.db
+      .prepare('UPDATE records SET session_id = ? WHERE id = ?')
+      .run(input.sessionId, unassigned.id);
+    // Remove any previously reconstructed copy for this turn so we don't duplicate the reconciled live capture.
+    const staleReconstructed = ctx.db
+      .prepare(
+        'SELECT summary, request, forwarded_request, response, raw_response FROM records WHERE id = ?',
+      )
+      .get(input.id) as (RecordBodies & { summary: string }) | undefined;
+    if (staleReconstructed) {
+      const staleSummary = object(JSON.parse(String(staleReconstructed.summary)));
+      if (staleSummary.source === input.summary.source) {
+        ctx.db.prepare('DELETE FROM records WHERE id = ?').run(input.id);
+        replaced.push(staleReconstructed);
+      }
+    }
+    ctx.db
+      .prepare(
+        "DELETE FROM session_cost_totals WHERE scope IN (?, ?) OR scope <> 'overview:snapshot'",
+      )
+      .run(`session:${unassigned.sessionId}`, `session:${input.sessionId}`);
+    ctx.clearOverviewSnapshot();
+    return 'reconciled';
+  }
+
+  // Respect explicit request deletions.
+  if (ctx.db.prepare('SELECT 1 FROM deleted_requests WHERE id = ?').get(input.id)) {
+    return 'unchanged';
+  }
+
+  const existing = ctx.db
+    .prepare(
+      'SELECT summary, request, forwarded_request, response, raw_response FROM records WHERE id = ?',
+    )
+    .get(input.id) as (RecordBodies & { summary: string }) | undefined;
+  if (existing) {
+    const summary = JSON.parse(String(existing.summary)) as Record<string, unknown>;
+    if (summary.source !== input.summary.source) {
+      throw new Error('Agent reconstruction record identity collision');
+    }
+    if (existingContentHash(summary) === input.contentHash) {
+      return 'unchanged';
+    }
+  }
+
+  const requestSnapshot = ctx.snapshot(
+    input.request,
+    `session:${input.sessionId}`,
+    input.unitHashes,
+    units,
+  );
+  const projection = projectRecordResponse(input.response);
+  ctx.db
+    .prepare(
+      `INSERT INTO records (
+        id, session_id, branch_id, created_at, status, error, summary,
+        request, forwarded_request, response, raw_response, raw_shared,
+        response_model, response_usage
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        created_at=excluded.created_at,
+        status=excluded.status,
+        error=excluded.error,
+        summary=excluded.summary,
+        request=excluded.request,
+        forwarded_request=excluded.forwarded_request,
+        response=excluded.response,
+        raw_response=NULL,
+        raw_shared=0,
+        response_model=excluded.response_model,
+        response_usage=excluded.response_usage`,
+    )
+    .run(
+      input.id,
+      input.sessionId,
+      input.createdAt,
+      input.status,
+      input.response.upstreamError,
+      JSON.stringify(input.summary),
+      requestSnapshot,
+      requestSnapshot,
+      ctx.content.put(JSON.stringify(input.response)),
+      projection.model,
+      projection.usage,
+    );
+
+  if (existing) {
+    ctx.db.prepare('DELETE FROM request_costs WHERE record_id = ?').run(input.id);
+    replaced.push(existing);
+  }
+
+  const cost = snapshotCapturedReply(
+    input.summary.responseModel,
+    input.summary.usage,
+    input.createdAt,
+    typeof input.summary.provider === 'string' ? input.summary.provider : null,
+  );
+  if (cost) {
+    ctx.db
+      .prepare('INSERT OR IGNORE INTO request_costs(record_id, snapshot) VALUES (?, ?)')
+      .run(input.id, JSON.stringify(cost));
+  }
+  ctx.clearOverviewSnapshot();
+  return 'imported';
+}
+
+/**
+ * Import a bounded batch (max 16) of reconstructed canonical agent turns in a single transaction so
+ * live proxy writes are never starved by large historical sessions.
+ */
+export function importAgentRequests(
+  ctx: StorageRequestContext,
+  inputs: readonly CanonicalTurn[],
+): AgentImportOutcome[] {
+  if (inputs.length > 16) throw new Error('Agent request import batch exceeds 16 calls');
+  if (!inputs.length) return [];
+  const units = new Map<string, number>();
+  const results = ctx.transaction(() => {
+    const replaced: RecordBodies[] = [];
+    const outcomes = inputs.map((input) => importAgentRequestRow(ctx, input, units, replaced));
+    releaseRecordBodies(ctx, replaced);
+    return outcomes;
+  });
+  if (results.includes('imported') || results.includes('reconciled')) ctx.bumpOverviewRevision();
+  return results;
+}
+
+/**
+ * Mark previously available `agent_sources` for `agent` under scanned roots that were not observed
+ * in the latest full scan as `'missing'`, preserving already-imported history and cost records.
+ */
+export function markAgentSourcesMissing(
+  ctx: StorageRequestContext,
+  agent: KnownAgentId,
+  seenSourceIds: readonly string[],
+  scannedRoots: readonly string[],
+): number {
+  if (!hasTable(ctx.db, 'agent_sources') || !scannedRoots.length) return 0;
+  let changed = 0;
+  ctx.transaction(() => {
+    const seenJson = JSON.stringify([...seenSourceIds]);
+    const rootsJson = JSON.stringify([...scannedRoots]);
+    const result = ctx.db
+      .prepare(
+        `UPDATE agent_sources
+            SET status = 'missing'
+          WHERE agent = ?
+            AND status = 'available'
+            AND root IN (SELECT value FROM json_each(?))
+            AND id NOT IN (SELECT value FROM json_each(?))`,
+      )
+      .run(agent, rootsJson, seenJson);
+    changed = Number(result.changes ?? 0);
+  });
+  return changed;
+}

@@ -281,7 +281,7 @@ export function resolveHomeDeleteDshSources(
   input: HomeSessionDeleteInput,
 ): HomeDeleteDshSourceCandidate[] {
   ctx.home();
-  if (!hasTable(ctx.db, 'dsh_sources')) return [];
+  if (!hasTable(ctx.db, 'agent_sources') && !hasTable(ctx.db, 'dsh_sources')) return [];
   return ctx.readTransaction(() => {
     const targets = Array.isArray(input)
       ? input
@@ -1073,8 +1073,8 @@ export function deleteHomeSessions(
         continue;
       }
       // DSH disk-backed session: move into the 7-day Trash, fence disk sync with
-      // dsh_cleaned_sessions, and either archive/remove the local DSH directory or keep it intact.
-      const matchedDsh = hasTable(ctx.db, 'dsh_sources')
+      // agent_cleaned_sessions, and either archive/remove the local DSH directory or keep it intact.
+      const matchedDsh = hasTable(ctx.db, 'agent_sources')
         ? listDshSources(ctx.db, { sessionIds: [sessionId] }).find(
             (row) => row.status === 'available',
           )
@@ -1187,7 +1187,25 @@ export function deleteHomeSessions(
             deletedBodies.push(row);
           }
         }
-        ctx.db.prepare("UPDATE dsh_sources SET status='cleaned' WHERE id=?").run(matchedDsh.id);
+        if (hasTable(ctx.db, 'agent_sources')) {
+          ctx.db.prepare("UPDATE agent_sources SET status='cleaned' WHERE id=?").run(matchedDsh.id);
+        }
+        if (hasTable(ctx.db, 'dsh_sources')) {
+          ctx.db.prepare("UPDATE dsh_sources SET status='cleaned' WHERE id=?").run(matchedDsh.id);
+        }
+        if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+          ctx.db
+            .prepare(
+              `INSERT INTO agent_cleaned_sessions(agent, session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms)
+                VALUES('dsh', ?, ?, ?, ?, ?)
+                ON CONFLICT(agent, session_id) DO UPDATE SET
+                  cleaned_at=excluded.cleaned_at,
+                  cleaned_identity=excluded.cleaned_identity,
+                  cleaned_size=excluded.cleaned_size,
+                  cleaned_mtime_ms=excluded.cleaned_mtime_ms`,
+            )
+            .run(sessionId, deletedAt, matchedDsh.identity, matchedDsh.size, matchedDsh.mtimeMs);
+        }
         if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
           ctx.db
             .prepare(
@@ -1929,17 +1947,35 @@ export function restoreTrashedSession(
       const archivedDsh = extractArchivedDshFileName(
         trashed.summary == null ? null : String(trashed.summary),
       );
+      if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+        ctx.db
+          .prepare("DELETE FROM agent_cleaned_sessions WHERE agent='dsh' AND session_id=?")
+          .run(sessionId);
+      }
       if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
         ctx.db.prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id=?').run(sessionId);
       }
-      if (hasTable(ctx.db, 'dsh_sources') && trashed.source_id !== null) {
+      if (trashed.source_id !== null) {
         const sourceId = String(trashed.source_id);
-        if (archivedDsh) {
-          ctx.db.prepare('DELETE FROM dsh_sources WHERE id=?').run(sourceId);
-        } else {
-          ctx.db
-            .prepare("UPDATE dsh_sources SET status='available' WHERE id=? AND status='cleaned'")
-            .run(sourceId);
+        if (hasTable(ctx.db, 'agent_sources')) {
+          if (archivedDsh) {
+            ctx.db.prepare('DELETE FROM agent_sources WHERE id=?').run(sourceId);
+          } else {
+            ctx.db
+              .prepare(
+                "UPDATE agent_sources SET status='available' WHERE id=? AND status='cleaned'",
+              )
+              .run(sourceId);
+          }
+        }
+        if (hasTable(ctx.db, 'dsh_sources')) {
+          if (archivedDsh) {
+            ctx.db.prepare('DELETE FROM dsh_sources WHERE id=?').run(sourceId);
+          } else {
+            ctx.db
+              .prepare("UPDATE dsh_sources SET status='available' WHERE id=? AND status='cleaned'")
+              .run(sourceId);
+          }
         }
       }
       if (archivedCost) {
@@ -2866,7 +2902,7 @@ export function buildHomeRows(
       .all(session)
       .map((row) => String(row.id));
     const sources = ids.length ? ctx.listPiSources(ids) : [];
-    const dshSources = hasTable(ctx.db, 'dsh_sources')
+    const dshSources = hasTable(ctx.db, 'agent_sources')
       ? listDshSources(ctx.db, { sessionIds: [session] })
       : [];
     const primaryDshSource: DshSourceRow | undefined =

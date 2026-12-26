@@ -367,6 +367,9 @@ export function createHomeSchema(db: DatabaseSync): void {
     ...(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dsh_sources'").get()
       ? ['dsh_sources']
       : []),
+    ...(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_sources'").get()
+      ? ['agent_sources']
+      : []),
   ];
   for (const table of trackedTables) {
     const keyColumn =
@@ -429,9 +432,14 @@ export class HomeIndex {
           .get()
           ? " UNION SELECT session_id,1 FROM dsh_sources WHERE status <> 'cleaned'"
           : '';
+        const agentUnion = db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_sources'")
+          .get()
+          ? " UNION SELECT session_id,1 FROM agent_sources WHERE status <> 'cleaned'"
+          : '';
         db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
           SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
-          UNION SELECT session_id,1 FROM pi_sources${dshUnion};
+          UNION SELECT session_id,1 FROM pi_sources${dshUnion}${agentUnion};
           INSERT INTO home_cache_dirty(session_id,revision)
           SELECT v.session_id,1 FROM home_session_versions v
           LEFT JOIN (
@@ -472,9 +480,14 @@ export class HomeIndex {
         .get()
         ? " UNION SELECT session_id,1 FROM dsh_sources WHERE status <> 'cleaned'"
         : '';
+      const agentUnion = this.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_sources'")
+        .get()
+        ? " UNION SELECT session_id,1 FROM agent_sources WHERE status <> 'cleaned'"
+        : '';
       this.db.exec(`INSERT OR IGNORE INTO home_session_versions(session_id,revision)
         SELECT session_id,1 FROM records WHERE session_id IS NOT NULL GROUP BY session_id
-        UNION SELECT session_id,1 FROM pi_sources${dshUnion};
+        UNION SELECT session_id,1 FROM pi_sources${dshUnion}${agentUnion};
         INSERT INTO home_cache_dirty(session_id,revision)
         SELECT v.session_id,1 FROM home_session_versions v
         LEFT JOIN (

@@ -1,12 +1,16 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
+import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { AgentDetectionOptions } from './agent-integrations.ts';
+import { parseAgentId } from './agent-registry.ts';
+import { AgentSyncManager } from './agent-sync.ts';
 import { AsyncStorage } from './async-storage.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
-import { DshSync } from './dsh-sync.ts';
+import type { DshSync } from './dsh-sync.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { piContextRequest } from './pi-current-context.ts';
@@ -72,6 +76,7 @@ export function createLoomServer({
   queueOptions,
   piRoots,
   dshRoots,
+  agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
   readTimeoutMs = defaultReadTimeoutMs,
@@ -87,6 +92,8 @@ export function createLoomServer({
   queueOptions?: WriteQueueOptions;
   piRoots?: string[];
   dshRoots?: string[];
+  /** Additional local history adapters registered alongside the built-in DSH adapter. */
+  agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
   requestBodyTimeoutMs?: number;
@@ -138,12 +145,25 @@ export function createLoomServer({
     maxFileBytes: piMaxFileBytes,
     onWarning: (message) => warn(message),
   });
-  let onDshSynced: (() => void) | undefined;
-  const dshSync = new DshSync(storage, {
-    roots: resolvedDshRoots,
+  let onAgentSynced: (() => void) | undefined;
+  const adapters: AgentHistoryAdapter[] = [
+    createDshHistoryAdapter({ roots: resolvedDshRoots }),
+    ...(agentAdapters ?? []),
+  ];
+  const agentSync = new AgentSyncManager(storage, {
+    adapters,
     onWarning: (message) => warn(message),
-    onSynced: () => onDshSynced?.(),
+    onSynced: () => onAgentSynced?.(),
   });
+  const dshSyncCompat = {
+    status: () => agentSync.statusFor('dsh'),
+    start: () => agentSync.start(),
+    stop: () => agentSync.stop(),
+    pause: () => agentSync.pause('dsh'),
+    resume: () => agentSync.resume('dsh'),
+    scan: (options?: { sessionId?: string; force?: boolean }) =>
+      agentSync.scanAgent('dsh', options),
+  } as unknown as DshSync;
   let piMutation = false;
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
@@ -283,7 +303,7 @@ export function createLoomServer({
   const piRoutes = createPiRoutes({
     storage,
     sync,
-    dshSync,
+    agentSync,
     details,
     payloads,
     log,
@@ -310,7 +330,7 @@ export function createLoomServer({
   const homeRoutes = createHomeRoutes({
     storage,
     sync,
-    dshSync,
+    dshSync: dshSyncCompat,
     dataDir,
     roots,
     dshRoots: resolvedDshRoots,
@@ -330,7 +350,7 @@ export function createLoomServer({
     },
     isSyncStarted: () => syncStarted,
   });
-  onDshSynced = () => homeRoutes.invalidateHomeCosts();
+  onAgentSynced = () => homeRoutes.invalidateHomeCosts();
   const contextEditCache = new ContextEditRuntimeCache(storage);
   const handleEditRoutes = createEditRoutes({
     storage,
@@ -569,7 +589,12 @@ export function createLoomServer({
         json(res, 200, {
           service: 'context-loom',
           protocolVersion: 1,
-          capabilities: ['pi-session-sync-v1', 'dsh-session-sync-v1', 'context-edit-v1'],
+          capabilities: [
+            'pi-session-sync-v1',
+            'dsh-session-sync-v1',
+            'agent-session-sync-v1',
+            'context-edit-v1',
+          ],
           pid: process.pid,
           dataDir: resolve(dataDir),
           warnings: [...warnings].map(
@@ -595,9 +620,18 @@ export function createLoomServer({
         json(res, 200, { cleared: true });
         return;
       }
-      if (path === '/api/dsh/sync') {
+      if (path === '/api/sync') {
         if (req.method === 'GET') {
-          json(res, 200, dshSync.status());
+          const piState = (await wait(storage.getPiSyncState())) ?? {
+            phase: 'idle',
+            completed: 0,
+            failed: 0,
+            error: null,
+          };
+          json(res, 200, {
+            pi: piState,
+            agents: agentSync.status().agents,
+          });
           return;
         }
         if (req.method === 'POST') {
@@ -605,7 +639,85 @@ export function createLoomServer({
             json(res, 503, { error: 'Context Loom is stopping', retry: true });
             return;
           }
-          const state = await dshSync.scan({ force: true });
+          const rawBody = await readRequestBody(req, res, 4096, 'Request too large');
+          if (!rawBody) return;
+          const text = rawBody.toString('utf8').trim();
+          let requestedAgent: ReturnType<typeof parseAgentId> | 'all' = 'all';
+          let sessionId: string | undefined;
+          let force = true;
+          if (text) {
+            try {
+              const parsed = object(JSON.parse(text));
+              if (parsed.agent !== undefined) {
+                if (parsed.agent === 'all') {
+                  requestedAgent = 'all';
+                } else {
+                  const agent = parseAgentId(parsed.agent);
+                  if (!agent) throw new Error('Unknown agent');
+                  requestedAgent = agent;
+                }
+              }
+              if (parsed.sessionId !== undefined) {
+                if (typeof parsed.sessionId !== 'string' || !parsed.sessionId.trim()) {
+                  throw new Error('Invalid sessionId');
+                }
+                sessionId = parsed.sessionId.trim();
+              }
+              if (typeof parsed.force === 'boolean') force = parsed.force;
+            } catch {
+              json(res, 400, { error: 'Invalid sync request' });
+              return;
+            }
+          }
+          if (requestedAgent === 'pi') {
+            if (piMutation) {
+              json(res, 409, { error: 'Session operation in progress' });
+              return;
+            }
+            void sync.scan('all').catch((error) => warnError('Pi sync failed', error));
+            json(res, 200, {
+              ok: true,
+              pi: (await wait(storage.getPiSyncState())) ?? { phase: 'scanning' },
+            });
+            return;
+          }
+          if (requestedAgent === 'all') {
+            if (!piMutation) {
+              void sync.scan('all').catch((error) => warnError('Pi sync failed', error));
+            }
+            const agents = await agentSync.scan({
+              ...(sessionId !== undefined ? { sessionId } : {}),
+              force,
+            });
+            json(res, 200, { ok: true, agents });
+            return;
+          }
+          const state = await agentSync.scanAgent(requestedAgent, {
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            force,
+          });
+          json(res, 200, {
+            ok: true,
+            agent: requestedAgent,
+            state,
+            agents: agentSync.status().agents,
+          });
+          return;
+        }
+        json(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+      if (path === '/api/dsh/sync') {
+        if (req.method === 'GET') {
+          json(res, 200, agentSync.statusFor('dsh'));
+          return;
+        }
+        if (req.method === 'POST') {
+          if (shuttingDown) {
+            json(res, 503, { error: 'Context Loom is stopping', retry: true });
+            return;
+          }
+          const state = await agentSync.scanAgent('dsh', { force: true });
           json(res, 200, { ok: true, ...state });
           return;
         }
@@ -898,7 +1010,7 @@ export function createLoomServer({
       ...homeStopped,
       auditBackfill,
       sync.stop(),
-      dshSync.stop(),
+      agentSync.stop(),
     ]);
     return backgroundStopped;
   };
@@ -907,7 +1019,7 @@ export function createLoomServer({
     startSync: () => {
       syncStarted = true;
       sync.start();
-      dshSync.start();
+      agentSync.start();
     },
     startOfflineReplay: () => {
       void replayOffline();

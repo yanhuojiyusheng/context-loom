@@ -1,5 +1,7 @@
 import { chmodSync, closeSync, existsSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { CanonicalTurn } from './agent-history.ts';
+import type { KnownAgentId } from './agent-registry.ts';
 import type { AuditInfo } from './audit-turns.ts';
 import {
   type DynamicPriceCatalog,
@@ -16,6 +18,20 @@ import {
 } from './home-index.ts';
 import type { PiRequestImport } from './pi-reconstructed.ts';
 import type { PiReplayRecord } from './pi-request-journal.ts';
+import {
+  type AgentImportOutcome,
+  type AgentSourceRow,
+  type AgentSyncFailure,
+  type AgentSyncState,
+  allowCleanedAgentSession as allowCleanedAgentSessionImpl,
+  getAgentSyncState as getAgentSyncStateImpl,
+  importAgentRequests as importAgentRequestsImpl,
+  listAgentSources as listAgentSourcesImpl,
+  markAgentSourcesMissing as markAgentSourcesMissingImpl,
+  setAgentSyncState as setAgentSyncStateImpl,
+  type UpsertAgentSourceInput,
+  upsertAgentSource as upsertAgentSourceImpl,
+} from './storage-agents.ts';
 import { jsonHash } from './storage-codec.ts';
 import { ContentStore } from './storage-content.ts';
 import {
@@ -194,6 +210,10 @@ import {
 } from './storage-types.ts';
 
 export type {
+  AgentImportOutcome,
+  AgentSourceRow,
+  AgentSyncFailure,
+  AgentSyncState,
   CheckpointState,
   Completion,
   CostSnapshot,
@@ -222,6 +242,7 @@ export type {
   QueuedRecordWrite,
   RequestBody,
   StorageMaintenance,
+  UpsertAgentSourceInput,
   UpsertDshSourceInput,
   VerifiedPiRoot,
 };
@@ -1412,6 +1433,42 @@ export class Storage {
 
   setDshSyncState(state: DshSyncState): void {
     setDshSyncStateImpl(this.db, state, (fn) => this.transaction(fn));
+  }
+
+  listAgentSources(options?: {
+    agent?: KnownAgentId;
+    includeCleaned?: boolean;
+    sessionIds?: readonly string[];
+  }): AgentSourceRow[] {
+    return listAgentSourcesImpl(this.db, options);
+  }
+
+  upsertAgentSource(input: UpsertAgentSourceInput): 'ready' | 'skipped-cleaned' {
+    return upsertAgentSourceImpl(this.requestContext(), input);
+  }
+
+  importAgentRequests(inputs: readonly CanonicalTurn[]): AgentImportOutcome[] {
+    return importAgentRequestsImpl(this.requestContext(), inputs);
+  }
+
+  markAgentSourcesMissing(
+    agent: KnownAgentId,
+    seenSourceIds: readonly string[],
+    scannedRoots: readonly string[],
+  ): number {
+    return markAgentSourcesMissingImpl(this.requestContext(), agent, seenSourceIds, scannedRoots);
+  }
+
+  allowCleanedAgentSession(agent: KnownAgentId, sessionId: string): void {
+    allowCleanedAgentSessionImpl(this.requestContext(), agent, sessionId);
+  }
+
+  getAgentSyncState(agent: KnownAgentId): AgentSyncState {
+    return getAgentSyncStateImpl(this.db, agent);
+  }
+
+  setAgentSyncState(agent: KnownAgentId, state: AgentSyncState): void {
+    setAgentSyncStateImpl(this.db, agent, state, (fn) => this.transaction(fn));
   }
 
   /** Report the journaling state without touching the database. */

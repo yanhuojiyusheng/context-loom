@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AgentSyncManager } from './agent-sync.ts';
 import type { AsyncStorage } from './async-storage.ts';
 import { normalizePiModelPrices } from './cost.ts';
 import {
@@ -48,6 +49,7 @@ export type PiRoutesDeps = {
   storage: AsyncStorage;
   sync: PiSync;
   dshSync?: DshSync;
+  agentSync?: AgentSyncManager;
   details: DetailService;
   payloads: PiPayloadStore;
   log: DiagnosticLog;
@@ -73,6 +75,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     storage,
     sync,
     dshSync,
+    agentSync,
     details,
     payloads,
     log,
@@ -472,9 +475,11 @@ export function createPiRoutes(deps: PiRoutesDeps) {
           failed: 0,
           error: null,
         };
+        const dshState = agentSync ? agentSync.statusFor('dsh') : dshSync?.status();
         json(res, 200, {
           ...piState,
-          ...(dshSync ? { dsh: dshSync.status() } : {}),
+          ...(dshState ? { dsh: dshState } : {}),
+          ...(agentSync ? { agents: agentSync.status().agents } : {}),
         });
         return true;
       }
@@ -529,7 +534,15 @@ export function createPiRoutes(deps: PiRoutesDeps) {
           return true;
         }
         void sync.scan(mode, target).catch((error) => warnError('Pi sync failed', error));
-        if (dshSync && !target && (mode === 'all' || dshSync.status().failed > 0)) {
+        if (agentSync && !target) {
+          const agentStatus = agentSync.status().agents;
+          const anyFailed = Object.values(agentStatus).some((item) => item.failed > 0);
+          if (mode === 'all' || anyFailed) {
+            void agentSync
+              .scan({ force: mode === 'all' })
+              .catch((error) => warnError('Agent history sync failed', error));
+          }
+        } else if (dshSync && !target && (mode === 'all' || dshSync.status().failed > 0)) {
           void dshSync
             .scan({ force: mode === 'all' })
             .catch((error) => warnError('DSH sync failed', error));

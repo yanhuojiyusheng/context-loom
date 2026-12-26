@@ -287,6 +287,21 @@ export function createRecord(
       if (fence === 'revive') {
         reviveCleanedPiSession(ctx, input.sessionId);
       }
+      if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+        const cleanedAgent = ctx.db
+          .prepare('SELECT 1 FROM agent_cleaned_sessions WHERE session_id = ? LIMIT 1')
+          .get(input.sessionId);
+        if (cleanedAgent) {
+          ctx.db
+            .prepare('DELETE FROM agent_cleaned_sessions WHERE session_id = ?')
+            .run(input.sessionId);
+          if (hasTable(ctx.db, 'agent_sources')) {
+            ctx.db
+              .prepare("DELETE FROM agent_sources WHERE session_id = ? AND status = 'cleaned'")
+              .run(input.sessionId);
+          }
+        }
+      }
       if (hasTable(ctx.db, 'dsh_cleaned_sessions')) {
         const cleanedDsh = ctx.db
           .prepare('SELECT 1 FROM dsh_cleaned_sessions WHERE session_id = ?')

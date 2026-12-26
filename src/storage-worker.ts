@@ -390,6 +390,33 @@ port.on(
         case 'setDshSyncState':
           result = storage.setDshSyncState(...(args as Parameters<Storage['setDshSyncState']>));
           break;
+        case 'listAgentSources':
+          result = storage.listAgentSources(...(args as Parameters<Storage['listAgentSources']>));
+          break;
+        case 'upsertAgentSource':
+          result = storage.upsertAgentSource(...(args as Parameters<Storage['upsertAgentSource']>));
+          break;
+        case 'importAgentRequests':
+          result = storage.importAgentRequests(
+            ...(args as Parameters<Storage['importAgentRequests']>),
+          );
+          break;
+        case 'markAgentSourcesMissing':
+          result = storage.markAgentSourcesMissing(
+            ...(args as Parameters<Storage['markAgentSourcesMissing']>),
+          );
+          break;
+        case 'allowCleanedAgentSession':
+          result = storage.allowCleanedAgentSession(
+            ...(args as Parameters<Storage['allowCleanedAgentSession']>),
+          );
+          break;
+        case 'getAgentSyncState':
+          result = storage.getAgentSyncState(...(args as Parameters<Storage['getAgentSyncState']>));
+          break;
+        case 'setAgentSyncState':
+          result = storage.setAgentSyncState(...(args as Parameters<Storage['setAgentSyncState']>));
+          break;
         case 'getPiModelPrices':
           result = storage.getPiModelPrices();
           break;

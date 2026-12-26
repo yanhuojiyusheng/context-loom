@@ -1018,6 +1018,41 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['setDshSyncState']>> {
     return this.call('setDshSyncState', args, 'background');
   }
+  listAgentSources(
+    ...args: Parameters<Storage['listAgentSources']>
+  ): Promise<ReturnType<Storage['listAgentSources']>> {
+    return this.scopedRead('listAgentSources', args, 'background');
+  }
+  upsertAgentSource(
+    ...args: Parameters<Storage['upsertAgentSource']>
+  ): Promise<ReturnType<Storage['upsertAgentSource']>> {
+    return this.call('upsertAgentSource', args, 'background');
+  }
+  importAgentRequests(
+    ...args: Parameters<Storage['importAgentRequests']>
+  ): Promise<ReturnType<Storage['importAgentRequests']>> {
+    return this.call('importAgentRequests', args, 'background');
+  }
+  markAgentSourcesMissing(
+    ...args: Parameters<Storage['markAgentSourcesMissing']>
+  ): Promise<ReturnType<Storage['markAgentSourcesMissing']>> {
+    return this.call('markAgentSourcesMissing', args, 'background');
+  }
+  allowCleanedAgentSession(
+    ...args: Parameters<Storage['allowCleanedAgentSession']>
+  ): Promise<ReturnType<Storage['allowCleanedAgentSession']>> {
+    return this.call('allowCleanedAgentSession', args, 'interactive');
+  }
+  getAgentSyncState(
+    ...args: Parameters<Storage['getAgentSyncState']>
+  ): Promise<ReturnType<Storage['getAgentSyncState']>> {
+    return this.scopedRead('getAgentSyncState', args, 'background');
+  }
+  setAgentSyncState(
+    ...args: Parameters<Storage['setAgentSyncState']>
+  ): Promise<ReturnType<Storage['setAgentSyncState']>> {
+    return this.call('setAgentSyncState', args, 'background');
+  }
   getPiModelPrices(): Promise<ReturnType<Storage['getPiModelPrices']>> {
     return this.scopedRead('getPiModelPrices', [], 'interactive');
   }

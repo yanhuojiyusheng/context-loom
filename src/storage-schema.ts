@@ -184,6 +184,75 @@ export function createStorageSchema(db: DatabaseSync): void {
     error TEXT,
     failures TEXT NOT NULL DEFAULT '[]'
   );
+  CREATE TABLE IF NOT EXISTS agent_sources (
+    id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    root TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    artifact_kind TEXT NOT NULL DEFAULT 'file',
+    identity TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ms REAL NOT NULL,
+    status TEXT NOT NULL,
+    cwd TEXT,
+    session_name TEXT,
+    first_user TEXT,
+    origin TEXT,
+    parent_session TEXT,
+    last_model TEXT,
+    last_provider TEXT,
+    updated_at TEXT,
+    replies INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    total_tokens INTEGER,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    warnings TEXT NOT NULL DEFAULT '[]'
+  );
+  CREATE INDEX IF NOT EXISTS agent_sources_agent_session ON agent_sources(agent, session_id, id);
+  CREATE INDEX IF NOT EXISTS agent_sources_session ON agent_sources(session_id, id);
+  CREATE INDEX IF NOT EXISTS agent_sources_path ON agent_sources(path);
+  CREATE INDEX IF NOT EXISTS agent_sources_root ON agent_sources(agent, root);
+  CREATE TABLE IF NOT EXISTS agent_cleaned_sessions (
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cleaned_at TEXT NOT NULL,
+    cleaned_identity TEXT,
+    cleaned_size INTEGER,
+    cleaned_mtime_ms REAL,
+    PRIMARY KEY(agent, session_id)
+  );
+  CREATE TABLE IF NOT EXISTS agent_sync_state (
+    agent TEXT PRIMARY KEY,
+    phase TEXT NOT NULL,
+    completed INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    error TEXT,
+    failures TEXT NOT NULL DEFAULT '[]'
+  );
+  INSERT OR IGNORE INTO agent_sources (
+    id, agent, session_id, path, dir, root, backend, artifact_kind, identity, size, mtime_ms,
+    status, cwd, session_name, first_user, origin, parent_session, last_model, last_provider,
+    updated_at, replies, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+    total_tokens, truncated, warnings
+  )
+  SELECT
+    id, 'dsh', session_id, path, dir, root, backend,
+    CASE WHEN backend = 'jsonl' THEN 'dir' ELSE 'file' END,
+    identity, size, mtime_ms, status, cwd, session_name, first_user, origin, parent_session,
+    last_model, last_provider, updated_at, replies, input_tokens, output_tokens,
+    cache_read_tokens, cache_write_tokens, total_tokens, truncated, warnings
+  FROM dsh_sources;
+  INSERT OR IGNORE INTO agent_cleaned_sessions (
+    agent, session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms
+  )
+  SELECT 'dsh', session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms
+  FROM dsh_cleaned_sessions;
   CREATE TABLE IF NOT EXISTS request_costs (
     record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     snapshot TEXT NOT NULL

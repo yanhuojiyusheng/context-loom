@@ -14,6 +14,7 @@ const derivedRows = new Set([
   'session_cost_totals',
   'pi_sync_state',
   'dsh_sync_state',
+  'agent_sync_state',
 ]);
 
 function quoteIdentifier(value: unknown): string {
