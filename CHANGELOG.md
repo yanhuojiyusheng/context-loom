@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-26
+
 ### Added
 
 - Documented `loom logs --dir` for inspecting diagnostic logs from a custom data directory.
