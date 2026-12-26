@@ -257,6 +257,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       if (
         key.startsWith('x-loom-') ||
         key.startsWith('x-context-loom-') ||
+        key === 'x-hermes-request-id' ||
         key.startsWith('sec-fetch-') ||
         key === 'cookie' ||
         key === 'origin' ||
@@ -574,6 +575,9 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       if (res.destroyed) return;
       const providerHeader = headerText(req.headers['x-loom-provider']);
       const cwdHeader = headerText(req.headers['x-loom-cwd']);
+      const hermesRequestIdHeader =
+        headerText(req.headers['x-loom-hermes-request-id']) ??
+        headerText(req.headers['x-hermes-request-id']);
       const summary = {
         upstream: record.upstream,
         sessionName: record.sessionName,
@@ -583,6 +587,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         ...(parentSession ? { parentSession } : {}),
         ...(providerHeader ? { provider: providerHeader } : {}),
         ...(cwdHeader ? { cwd: cwdHeader } : {}),
+        ...(hermesRequestIdHeader ? { hermesRequestId: hermesRequestIdHeader } : {}),
         model: payload.model,
         firstUser: firstUserText(context.messages),
         status: 0,
@@ -657,6 +662,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         if (
           key.startsWith('x-loom-') ||
           key.startsWith('x-context-loom-') ||
+          key === 'x-hermes-request-id' ||
           key.startsWith('sec-fetch-') ||
           key === 'cookie' ||
           key === 'origin' ||

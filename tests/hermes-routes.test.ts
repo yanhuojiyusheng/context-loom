@@ -212,7 +212,7 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
     assert.equal(rewriteApplied.request?.messages[2]?.reasoning_content, undefined);
     assert.equal(rewriteApplied.request?.messages[4]?.reasoning_content, undefined);
 
-    // 5. Ingest edited turn preserving original vs forwarded diff, plus a subagent auxiliary turn.
+    // 5. Ingest edited turn preserving original vs forwarded diff, plus stripping sensitive transport keys.
     const ingest2Res = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -222,8 +222,15 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
         provider: 'openrouter',
         apiMode: 'chat_completions',
         model: 'deepseek/deepseek-chat',
-        request: initialRequest,
-        forwardedRequest: rewriteApplied.request,
+        request: {
+          ...initialRequest,
+          extra_headers: { authorization: 'Bearer sk-should-never-be-stored' },
+          api_key: 'sk-secret-key',
+        },
+        forwardedRequest: {
+          ...rewriteApplied.request,
+          headers: { 'x-api-key': 'sk-another-secret' },
+        },
         contextEdit: rewriteApplied.summary,
         response: {
           model: 'deepseek/deepseek-chat',
@@ -248,6 +255,10 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
         ?.strippedReasoningCount,
       2,
     );
+    const detail2Text = JSON.stringify(detail2);
+    assert.doesNotMatch(detail2Text, /sk-should-never-be-stored/);
+    assert.doesNotMatch(detail2Text, /sk-secret-key/);
+    assert.doesNotMatch(detail2Text, /sk-another-secret/);
 
     // Subagent record with origin/parentSession + auxiliary purpose.
     const subagentIngestRes = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
@@ -376,6 +387,8 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
           'content-type': 'application/json',
           'x-loom-client': 'hermes',
           'x-loom-session-id': 'hermes-proxied-sess',
+          'x-loom-hermes-request-id': 'hermes-req-42',
+          'x-hermes-request-id': 'legacy-hermes-req',
           'x-context-loom-turn': 'turn-1',
         },
         body: JSON.stringify({
@@ -391,6 +404,8 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
 
     assert.equal(seenHeaders?.['x-loom-client'], undefined);
     assert.equal(seenHeaders?.['x-loom-session-id'], undefined);
+    assert.equal(seenHeaders?.['x-loom-hermes-request-id'], undefined);
+    assert.equal(seenHeaders?.['x-hermes-request-id'], undefined);
     assert.equal(seenHeaders?.['x-context-loom-turn'], undefined);
 
     const detail = await waitFor(async () => {
@@ -401,6 +416,7 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
     }, 'proxied Hermes record');
     assert.equal(detail.client, 'hermes');
     assert.equal(detail.sessionId, 'hermes-proxied-sess');
+    assert.equal(detail.hermesRequestId, 'hermes-req-42');
   } finally {
     await close(loom);
     await close(upstream);

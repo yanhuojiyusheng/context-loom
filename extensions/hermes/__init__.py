@@ -44,7 +44,8 @@ from ._state import AttemptRecord, AuxAttemptRecord, CorrelationStore
 
 plugin = Plugin()
 
-# Exact set of visible model fields accepted by Hermes `middleware.ReplaceRequest`.
+# Exact set of visible model fields accepted by Hermes `middleware.ReplaceRequest` on direct/remote
+# routes. Loopback proxy routes additionally allow `extra_headers` for local attribution tags.
 _ALLOWED_MODEL_INPUT_KEYS = frozenset({
     "model",
     "messages",
@@ -118,21 +119,52 @@ def _setup(ctx: SetupContext) -> None:
     ctx.on_cleanup(_cleanup)
 
 
+# Top-level transport/credential keys that must never be forwarded to or persisted by Context Loom.
+_STRIPPED_REQUEST_KEYS = frozenset({
+    "extra_headers",
+    "headers",
+    "api_key",
+    "authorization",
+    "auth",
+})
+
+
+def _sanitize_request_for_loom(raw: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in raw.items()
+        if str(key).lower() not in _STRIPPED_REQUEST_KEYS
+    }
+
+
+def _safe_header_value(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = value.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        return None
+    return cleaned
+
+
 def _resolve_loom_url(services: Any) -> str:
-    configured: object = None
+    configured: str | None = None
     try:
-        configured = services.settings.get("loom_url", None)
+        raw_configured = services.settings.get("loom_url", None)
+        if isinstance(raw_configured, str) and raw_configured.strip():
+            configured = raw_configured.strip()
     except Exception:
         configured = None
-    if isinstance(configured, str) and configured.strip():
-        return configured.strip()
+    # Explicit non-default config.yaml setting takes highest precedence; otherwise honor LOOM_URL
+    # so the config_schema default does not shadow the optional_env override.
+    if configured and configured != DEFAULT_LOOM_URL:
+        return configured
     try:
         from_env = services.secrets.get("LOOM_URL")
     except Exception:
         from_env = None
     if isinstance(from_env, str) and from_env.strip():
         return from_env.strip()
-    return DEFAULT_LOOM_URL
+    return configured or DEFAULT_LOOM_URL
 
 
 def _setting_bool(services: Any, key: str, default: bool) -> bool:
@@ -236,24 +268,13 @@ def _on_llm_request(
 
         original_request_raw = to_plain_json(event.request)
         original_request = original_request_raw if isinstance(original_request_raw, dict) else {}
+        sanitized_request = _sanitize_request_for_loom(original_request)
+        cwd = _session_cwd(ctx)
 
         # When Hermes is already routed through Context Loom's local HTTP proxy
         # (for example via `loom wrap hermes` or a loopback `/proxy/@hermes/...` base URL),
         # attach official attribution headers and skip duplicate SDK ingest.
         if event.route_locality == "loopback" and is_loom_proxy_url(event.base_url, loom_url):
-            if session_id and api_request_id:
-                rt.store.put_attempt(
-                    AttemptRecord(
-                        session_id=session_id,
-                        api_request_id=api_request_id,
-                        original_request=original_request,
-                        proxied=True,
-                        api_mode=event.api_mode,
-                        provider=event.provider,
-                        model=event.model,
-                        cwd=_session_cwd(ctx),
-                    )
-                )
             existing_headers = original_request.get("extra_headers")
             tags: dict[str, str] = (
                 {
@@ -268,24 +289,47 @@ def _on_llm_request(
             if session_id:
                 tags["x-loom-session-id"] = session_id
             if api_request_id:
-                tags["x-hermes-request-id"] = api_request_id
+                tags["x-loom-hermes-request-id"] = api_request_id
+            if safe_provider := _safe_header_value(event.provider):
+                tags["x-loom-provider"] = safe_provider
+            if safe_cwd := _safe_header_value(cwd):
+                tags["x-loom-cwd"] = safe_cwd
+            sub_meta = rt.store.subagent_meta(session_id) if session_id else None
+            if sub_meta is not None:
+                tags["x-loom-origin"] = "subagent"
+                if safe_parent := _safe_header_value(sub_meta.parent_session_id):
+                    tags["x-loom-parent-session"] = safe_parent
             updated = dict(original_request)
             updated["extra_headers"] = tags
-            return ReplaceRequest(
+            replacement = ReplaceRequest(
                 updated,
                 source="context-loom",
                 reason="attach local Context Loom attribution headers",
             )
+            if session_id and api_request_id:
+                rt.store.put_attempt(
+                    AttemptRecord(
+                        session_id=session_id,
+                        api_request_id=api_request_id,
+                        original_request=sanitized_request,
+                        proxied=True,
+                        api_mode=event.api_mode,
+                        provider=event.provider,
+                        model=event.model,
+                        cwd=cwd,
+                    )
+                )
+            return replacement
 
         record = AttemptRecord(
             session_id=session_id,
             api_request_id=api_request_id,
-            original_request=original_request,
+            original_request=sanitized_request,
             proxied=False,
             api_mode=event.api_mode,
             provider=event.provider,
             model=event.model,
-            cwd=_session_cwd(ctx),
+            cwd=cwd,
         )
 
         if session_id and _setting_bool(ctx.services, "enable_context_edit", True):
@@ -299,30 +343,27 @@ def _on_llm_request(
                     **({"apiRequestId": api_request_id} if api_request_id else {}),
                     **({"apiMode": event.api_mode} if event.api_mode else {}),
                     **({"provider": event.provider} if event.provider else {}),
-                    "request": original_request,
+                    "request": sanitized_request,
                 },
                 timeout_ms=timeout_ms,
             )
-            if (
-                isinstance(rewritten, dict)
-                and rewritten.get("changed") is True
-                and isinstance(rewritten.get("request"), Mapping)
-            ):
-                safe_request = _filter_allowed_model_fields(rewritten["request"])
-                if safe_request and (
-                    isinstance(safe_request.get("messages"), list) or "input" in safe_request
-                ):
-                    record.forwarded_request = safe_request
-                    summary = rewritten.get("summary")
-                    if isinstance(summary, dict):
-                        record.context_edit = summary
-                    if session_id and api_request_id:
-                        rt.store.put_attempt(record)
-                    return ReplaceRequest(
-                        safe_request,
-                        source="context-loom",
-                        reason="apply Context Loom session context edit",
-                    )
+            if isinstance(rewritten, dict):
+                summary = rewritten.get("summary")
+                if isinstance(summary, dict):
+                    record.context_edit = summary
+                if rewritten.get("changed") is True and isinstance(rewritten.get("request"), Mapping):
+                    safe_request = _filter_allowed_model_fields(rewritten["request"])
+                    if safe_request and (
+                        isinstance(safe_request.get("messages"), list) or "input" in safe_request
+                    ):
+                        record.forwarded_request = safe_request
+                        if session_id and api_request_id:
+                            rt.store.put_attempt(record)
+                        return ReplaceRequest(
+                            safe_request,
+                            source="context-loom",
+                            reason="apply Context Loom session context edit",
+                        )
 
         if session_id and api_request_id:
             rt.store.put_attempt(record)
@@ -576,8 +617,13 @@ def _on_session_close(ctx: HookContext, event: SessionClosing) -> None:
         pass
 
 
-def _format_status_report(services: Any, session_id: str | None = None) -> tuple[bool, str]:
-    loom_url = _resolve_loom_url(services)
+def _format_status_report(
+    services: Any,
+    session_id: str | None = None,
+    *,
+    url_override: str | None = None,
+) -> tuple[bool, str]:
+    loom_url = url_override.strip() if isinstance(url_override, str) and url_override.strip() else _resolve_loom_url(services)
     target = parse_loopback_target(loom_url)
     if target is None:
         return (
@@ -632,16 +678,6 @@ def _cmd_loom(ctx: CommandContext, raw_args: str) -> str:
 )
 def _cli_loom(ctx: CliContext, args: Mapping[str, Any]) -> CliResult:
     override = args.get("url")
-    if isinstance(override, str) and override.strip():
-        target = parse_loopback_target(override.strip())
-        if target is None:
-            return CliResult(
-                f"Invalid loopback URL {override!r} (only http://127.0.0.1:<port> or http://localhost:<port> is allowed).",
-                status=1,
-            )
-        reachable, _, origin = _get_runtime().client.check_status(origin := target[2])
-        if reachable:
-            return CliResult(f"Context Loom: connected ({origin})", status=0)
-        return CliResult(f"Context Loom: not running at {origin}", status=1)
-    ok, text = _format_status_report(ctx.services)
+    url_override = override.strip() if isinstance(override, str) and override.strip() else None
+    ok, text = _format_status_report(ctx.services, url_override=url_override)
     return CliResult(text, status=0 if ok else 1)

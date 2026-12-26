@@ -178,6 +178,169 @@ print("PY_CLIENT_OK")
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.equal(found, true, 'Python client ingest should commit record to Context Loom');
+
+    // 4. Exercise extensions/hermes/__init__.py middleware/config/CLI logic with a stubbed hermes_sdk.
+    const pluginScript = `
+import importlib.util, sys, types
+from pathlib import Path
+from types import SimpleNamespace
+
+plugin_dir = Path(sys.argv[1])
+loom_url = sys.argv[2]
+
+# Build minimal hermes_sdk stubs so extensions/hermes/__init__.py can be imported cleanly.
+sdk = types.ModuleType("hermes_sdk")
+hooks_mod = types.ModuleType("hermes_sdk.hooks")
+mw_mod = types.ModuleType("hermes_sdk.middleware")
+
+class Plugin:
+    def setup(self, fn): return fn
+    def middleware(self, _target): return lambda fn: fn
+    def on(self, _target): return lambda fn: fn
+    def command(self, *_a, **_kw): return lambda fn: fn
+    def cli_command(self, *_a, **_kw): return lambda fn: fn
+
+class CliArgument:
+    def __init__(self, *a, **kw): pass
+
+class CliResult:
+    def __init__(self, text, status=0):
+        self.text = text
+        self.status = status
+
+class ReplaceRequest:
+    def __init__(self, request, *, source="", reason=""):
+        self.request = request
+        self.source = source
+        self.reason = reason
+
+for name in ("CliContext", "CommandContext", "HookContext", "SetupContext"):
+    setattr(sdk, name, object)
+sdk.Plugin = Plugin
+sdk.CliArgument = CliArgument
+sdk.CliResult = CliResult
+sdk.model = SimpleNamespace(
+    request=SimpleNamespace(finished="fin", failed="fail"),
+    auxiliary=SimpleNamespace(started="aux_s", finished="aux_f"),
+)
+sdk.session = SimpleNamespace(close="close")
+sdk.subagent = SimpleNamespace(started="sub_s")
+for name in ("ApiFailed", "ApiReceived", "AuxFinished", "AuxSending", "ChildRequested", "SessionClosing"):
+    setattr(hooks_mod, name, object)
+mw_mod.MiddlewareContext = object
+mw_mod.ModelRequest = object
+mw_mod.ReplaceRequest = ReplaceRequest
+mw_mod.llm_request = "llm_request"
+
+sys.modules["hermes_sdk"] = sdk
+sys.modules["hermes_sdk.hooks"] = hooks_mod
+sys.modules["hermes_sdk.middleware"] = mw_mod
+
+pkg_spec = importlib.util.spec_from_file_location(
+    "context_loom_hermes_pkg",
+    plugin_dir / "__init__.py",
+    submodule_search_locations=[str(plugin_dir)],
+)
+pkg = importlib.util.module_from_spec(pkg_spec)
+sys.modules["context_loom_hermes_pkg"] = pkg
+pkg_spec.loader.exec_module(pkg)
+
+try:
+    # A. _resolve_loom_url: schema default does not shadow LOOM_URL env var, while explicit custom setting wins.
+    svc_default = SimpleNamespace(
+        settings={"loom_url": "http://127.0.0.1:18900"},
+        secrets={"LOOM_URL": loom_url},
+    )
+    assert pkg._resolve_loom_url(svc_default) == loom_url
+
+    svc_explicit = SimpleNamespace(
+        settings={"loom_url": "http://127.0.0.1:19999"},
+        secrets={"LOOM_URL": loom_url},
+    )
+    assert pkg._resolve_loom_url(svc_explicit) == "http://127.0.0.1:19999"
+
+    # B. Proxy route tags x-loom-hermes-request-id + provider + cwd + subagent lineage (and never x-hermes-request-id).
+    rt = pkg._get_runtime()
+    rt.store.remember_subagent("child-sess", "parent-sess", child_role="auditor")
+    proxy_ctx = SimpleNamespace(
+        services=SimpleNamespace(settings={"loom_url": loom_url}, secrets={}),
+        session=SimpleNamespace(cwd="/workspace/hermes-proj"),
+    )
+    proxy_event = SimpleNamespace(
+        session_id="child-sess",
+        api_request_id="req-proxy-1",
+        route_locality="loopback",
+        base_url=f"{loom_url}/proxy/@hermes/https%3A%2F%2Fapi.openai.com%2Fv1",
+        api_mode="chat_completions",
+        provider="openai",
+        model="gpt-4o",
+        request={
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "extra_headers": {"x-custom": "1"},
+            "api_key": "sk-secret",
+        },
+    )
+    replaced = pkg._on_llm_request(proxy_ctx, proxy_event)
+    assert replaced is not None
+    hdrs = replaced.request["extra_headers"]
+    assert hdrs["x-loom-client"] == "hermes"
+    assert hdrs["x-loom-session-id"] == "child-sess"
+    assert hdrs["x-loom-hermes-request-id"] == "req-proxy-1"
+    assert "x-hermes-request-id" not in hdrs
+    assert hdrs["x-loom-provider"] == "openai"
+    assert hdrs["x-loom-cwd"] == "/workspace/hermes-proj"
+    assert hdrs["x-loom-origin"] == "subagent"
+    assert hdrs["x-loom-parent-session"] == "parent-sess"
+    stored_proxy = rt.store.pop_attempt("child-sess", "req-proxy-1")
+    assert stored_proxy is not None and stored_proxy.proxied is True
+    assert "extra_headers" not in stored_proxy.original_request
+    assert "api_key" not in stored_proxy.original_request
+
+    # C. Direct route preserves rewrite summary even when changed=False and strips secrets before storing.
+    orig_rewrite = rt.client.rewrite_request
+    rt.client.rewrite_request = lambda *_a, **_kw: {
+        "changed": False,
+        "summary": {"appliedRevision": 2, "changed": False, "unmatchedOps": 1},
+    }
+    try:
+        direct_event = SimpleNamespace(
+            session_id="direct-sess",
+            api_request_id="req-direct-1",
+            route_locality="remote",
+            base_url="https://api.openai.com/v1",
+            api_mode="chat_completions",
+            provider="openai",
+            model="gpt-4o",
+            request={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hello"}],
+                "extra_headers": {"authorization": "Bearer sk-live"},
+            },
+        )
+        res = pkg._on_llm_request(proxy_ctx, direct_event)
+        assert res is None
+        attempt = rt.store.pop_attempt("direct-sess", "req-direct-1")
+        assert attempt is not None
+        assert attempt.context_edit == {"appliedRevision": 2, "changed": False, "unmatchedOps": 1}
+        assert "extra_headers" not in attempt.original_request
+    finally:
+        rt.client.rewrite_request = orig_rewrite
+
+    # D. _cli_loom --url prints full report including Web UI URL.
+    cli_res = pkg._cli_loom(proxy_ctx, {"url": loom_url})
+    assert cli_res.status == 0
+    assert f"Web UI: {loom_url}" in cli_res.text
+finally:
+    pkg._get_runtime().close()
+print("PY_PLUGIN_OK")
+`;
+    const { stdout: pluginOut } = await execFileAsync(
+      python,
+      ['-B', '-c', pluginScript, pluginDir, loomBase],
+      { timeout: 15_000 },
+    );
+    assert.match(pluginOut, /PY_PLUGIN_OK/);
   } finally {
     await close(loom);
     await storage.close();

@@ -2,7 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
-import { parseDshOrigin, parseLoomParentSession, parseLoomPurpose } from './dsh-wire.ts';
+import {
+  parseDshOrigin,
+  parseLoomParentSession,
+  parseLoomPurpose,
+  sanitizeRequestForStorage,
+} from './dsh-wire.ts';
 import { normalizeResponseMessages, object, requestContext } from './protocol.ts';
 import type { ContextEditRuntimeCache } from './server-edit-routes.ts';
 import {
@@ -160,6 +165,33 @@ function normalizeHermesAssistantMessages(rawMessages: unknown): Record<string, 
         Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)),
       )
     : [];
+}
+
+const HERMES_STRIPPED_REQUEST_KEYS = new Set([
+  'extra_headers',
+  'headers',
+  'api_key',
+  'authorization',
+  'auth',
+]);
+
+function sanitizeHermesRequestForStorage(
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  const base = sanitizeRequestForStorage(payload);
+  let stripped = false;
+  for (const key of Object.keys(base)) {
+    if (HERMES_STRIPPED_REQUEST_KEYS.has(key.toLowerCase())) {
+      stripped = true;
+      break;
+    }
+  }
+  if (!stripped) return base;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (!HERMES_STRIPPED_REQUEST_KEYS.has(key.toLowerCase())) cleaned[key] = value;
+  }
+  return cleaned;
 }
 
 function isValidHermesRequestPayload(payload: Record<string, unknown>): boolean {
@@ -423,13 +455,19 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
         upstreamError,
       };
 
+      const storedRequest = sanitizeHermesRequestForStorage(request);
+      const storedForwardedRequest =
+        forwardedRequest === request
+          ? storedRequest
+          : sanitizeHermesRequestForStorage(forwardedRequest);
+
       const requestTicket = queue.create({
         id,
         sessionId,
         branchId: null,
         createdAt,
-        request,
-        forwardedRequest,
+        request: storedRequest,
+        forwardedRequest: storedForwardedRequest,
         summary,
         question: null,
       });
