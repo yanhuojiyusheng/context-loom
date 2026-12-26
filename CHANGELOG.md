@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **Hermes Agent native plugin, SQLite history sync & unified Trash**: Context Loom now ships a zero-dependency `hermes_sdk` Python plugin under `extensions/hermes/` (passing `hermes plugins validate --require-sdk` with `security scan: safe`) that captures Hermes LLM turns, auxiliary calls, errors, and subagent lineage over loopback HTTP, applies non-destructive Context Loom edits via `middleware.llm_request` without touching `state.db`, syncs multi-profile Hermes SQLite history read-only into Home, and supports deferred native deletion via `hermes sessions delete <id> --yes` upon permanent Trash purge or 7-day expiry.
+
+### Added
+
+- Added `POST /api/agents/hermes/rewrite` and `POST /api/agents/hermes/ingest` local endpoints (advertised as `hermes-ingest-v1` in `/api/status`) with Hermes `CanonicalUsage` normalization (`input_tokens + cache_read_tokens + cache_write_tokens`) and live-session activity tracking.
+- Added `extensions/hermes/` (`plugin.yaml`, `__init__.py`, `_client.py`, `_state.py`, `README.md`) providing `/loom` slash command, `hermes loom` CLI command, strict loopback-only HTTP with 5s offline backoff, and automatic `/proxy/@hermes/...` header tagging with duplicate-ingest suppression.
+- Added read-only multi-profile Hermes SQLite history sync (`$HERMES_HOME/state.db`, `$HERMES_HOME/profiles/*/state.db`, `LOOM_HERMES_SESSION_DIRS`) reconstructing system prompts, tool calls, reasoning blocks, compaction boundaries, and subagent lineage with per-session identity fingerprints.
+- Added **Hermes Agent** auto-detection and one-click connect/disconnect in **Settings → Agent Integrations** (protecting Marketplace/unmanaged installs), a **Hermes** badge and filter option in Home, and bilingual integration docs (`docs/hermes-integration.md` and `docs/zh-CN/hermes-integration.md`).
+
 ## [0.1.6] - 2026-12-26
 
 ### New Features

@@ -39,7 +39,6 @@ Use Node.js 24 or later. Pi and DSH users can run `/loom` inside a session. For 
   ```
 
   > Note: Installing globally alongside `pi install` keeps two separate copies on disk; update both (`pi update` and `npm install -g context-loom@latest`) to keep versions aligned.
-
 ## Install from source
 
 Requires **Node.js 24+** and **pnpm 11** (with pnpm's global bin directory in `PATH`):
@@ -59,32 +58,34 @@ Restart any running Pi session and open `http://127.0.0.1:18900`. To remove the 
 
 Run `loom stop` before offline database commands. See [operations and diagnostics](operations-and-diagnostics.md) for details.
 
-| Command                                                 | Description                                                                                                         |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `loom` / `loom start`                                   | Start the background service (or reuse an existing one) and print the panel URL                                     |
-| `loom status`                                           | Show running service status, data directory, and disk usage (never starts the service)                              |
-| `loom stop`                                             | Verify service identity and gracefully drain in-flight responses and writes before stopping                         |
-| `loom restart`                                          | Gracefully stop and restart the service                                                                             |
-| `loom serve`                                            | Run the service in the foreground (supports `LOOM_PORT=0`)                                                          |
-| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | Launch an agent (`claude`, `codex`, `opencode`, `gemini`) with proxy env vars injected without editing config files |
-| `loom logs`                                             | Stream startup, write, failover, and replay diagnostics (`--source`, `--since`, `--id`, `--dir`, `--json`, `--raw`) |
-| `loom backup <file>`                                    | Offline `VACUUM INTO` snapshot with integrity verification and atomic publish                                       |
-| `loom prune --before <date> \| --keep <n>`              | Offline preview or deletion (`--confirm`) of older finished records                                                 |
-| `loom storage report \| backups \| migrate \| rollback` | Inspect storage footprint, manage backups, and run offline schema migrations/rollbacks                              |
-| `loom install pi` / `loom uninstall pi`                 | Install or remove the managed Pi extension entry (source installs)                                                  |
+| Command                                                 | Description                                                                                                                   |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `loom` / `loom start`                                   | Start the background service (or reuse an existing one) and print the panel URL                                               |
+| `loom status`                                           | Show running service status, data directory, and disk usage (never starts the service)                                        |
+| `loom stop`                                             | Verify service identity and gracefully drain in-flight responses and writes before stopping                                   |
+| `loom restart`                                          | Gracefully stop and restart the service                                                                                       |
+| `loom serve`                                            | Run the service in the foreground (supports `LOOM_PORT=0`)                                                                    |
+| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | Launch an agent (`claude`, `codex`, `opencode`, `gemini`, `hermes`) with proxy env vars injected without editing config files |
+| `loom logs`                                             | Stream startup, write, failover, and replay diagnostics (`--source`, `--since`, `--id`, `--dir`, `--json`, `--raw`)           |
+| `loom backup <file>`                                    | Offline `VACUUM INTO` snapshot with integrity verification and atomic publish                                                 |
+| `loom prune --before <date> \| --keep <n>`              | Offline preview or deletion (`--confirm`) of older finished records                                                           |
+| `loom storage report \| backups \| migrate \| rollback` | Inspect storage footprint, manage backups, and run offline schema migrations/rollbacks                                        |
+| `loom install pi` / `loom uninstall pi`                 | Install or remove the managed Pi extension entry (source installs)                                                            |
 
 ## Environment Variables
 
-| Variable                 | Default                  | Description                                                                       |
-| ------------------------ | ------------------------ | --------------------------------------------------------------------------------- |
-| `LOOM_PORT`              | `18900`                  | Loopback listen port (`loom serve` also accepts `0`)                              |
-| `LOOM_URL`               | `http://127.0.0.1:18900` | Overrides `LOOM_PORT`; must be `http://127.0.0.1:<port>` with no path/credentials |
-| `LOOM_DATA_DIR`          | `~/.context-loom`        | Directory for SQLite database, diagnostic logs, and offline archives              |
-| `PI_CODING_AGENT_DIR`    | `~/.pi/agent`            | Pi config directory (controls extension install target and default session sync)  |
-| `LOOM_PI_SESSION_DIRS`   | —                        | Additional Pi session sync roots separated by platform delimiter (`:` or `;`)     |
-| `DSH_HOME`               | `~/.dsh`                 | DSH home directory (controls profile detection and default DSH session sync)      |
-| `LOOM_DSH_SESSION_DIRS`  | —                        | Additional DSH session sync roots separated by platform delimiter (`:` or `;`)    |
-| `LOOM_PI_MAX_FILE_BYTES` | `2147483648` (2 GiB)     | Maximum single Pi JSONL file size synced (bytes)                                  |
-| `LOOM_PI_TEMP_DIR`       | OS temp dir              | Custom temporary workspace path prefix                                            |
-| `LOOM_QUEUE_MAX_BYTES`   | `268435456` (256 MiB)    | In-memory write queue byte limit (non-negative integer, applies on restart)       |
-| `LOOM_QUEUE_MAX_ITEMS`   | `1024`                   | In-memory write queue item limit (non-negative integer, applies on restart)       |
+| Variable                   | Default                  | Description                                                                                    |
+| -------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------- |
+| `LOOM_PORT`                | `18900`                  | Loopback listen port (`loom serve` also accepts `0`)                                           |
+| `LOOM_URL`                 | `http://127.0.0.1:18900` | Overrides `LOOM_PORT`; must be `http://127.0.0.1:<port>` with no path/credentials              |
+| `LOOM_DATA_DIR`            | `~/.context-loom`        | Directory for SQLite database, diagnostic logs, and offline archives                           |
+| `PI_CODING_AGENT_DIR`      | `~/.pi/agent`            | Pi config directory (controls extension install target and default session sync)               |
+| `LOOM_PI_SESSION_DIRS`     | —                        | Additional Pi session sync roots separated by platform delimiter (`:` or `;`)                  |
+| `DSH_HOME`                 | `~/.dsh`                 | DSH home directory (controls profile detection and default DSH session sync)                   |
+| `LOOM_DSH_SESSION_DIRS`    | —                        | Additional DSH session sync roots separated by platform delimiter (`:` or `;`)                 |
+| `HERMES_HOME`              | `~/.hermes`              | Hermes home directory (Windows default `%LOCALAPPDATA%/hermes`; controls plugin & SQLite sync) |
+| `LOOM_HERMES_SESSION_DIRS` | —                        | Additional Hermes profile sync roots separated by platform delimiter (`:` or `;`)              |
+| `LOOM_PI_MAX_FILE_BYTES`   | `2147483648` (2 GiB)     | Maximum single Pi JSONL file size synced (bytes)                                               |
+| `LOOM_PI_TEMP_DIR`         | OS temp dir              | Custom temporary workspace path prefix                                                         |
+| `LOOM_QUEUE_MAX_BYTES`     | `268435456` (256 MiB)    | In-memory write queue byte limit (non-negative integer, applies on restart)                    |
+| `LOOM_QUEUE_MAX_ITEMS`     | `1024`                   | In-memory write queue item limit (non-negative integer, applies on restart)                    |

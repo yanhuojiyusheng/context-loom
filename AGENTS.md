@@ -4,8 +4,8 @@
 
 ## Project Direction
 
-- A context management tool for AI agents; currently supports Pi and DeepSeek Harness (DSH), with other agents left for later.
-- Model requests from Pi and DSH are forwarded through a local HTTP proxy and inspected in a web UI. Pi attaches via its extension and DSH attaches via its Cordis bundle; currently supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions.
+- A context management tool for AI agents; currently supports Pi, DeepSeek Harness (DSH), and Hermes Agent, with other agents left for later.
+- Model requests from Pi, DSH, and Hermes are captured through a local HTTP proxy or native agent SDK plugin and inspected in a web UI. Pi attaches via its extension, DSH attaches via its Cordis bundle, and Hermes attaches via its `hermes_sdk` Python plugin; currently supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Interactions.
 - TypeScript is the primary language: server, web interaction, extension, and tests are all written in TS; HTML/CSS handles structure and styling, and browser JavaScript is a compiled artifact.
 - The current goal is recording and inspection; context editing and compression strategies come later, without building a generic framework ahead of time.
 

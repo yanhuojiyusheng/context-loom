@@ -8,7 +8,7 @@
 
 **看清 AI Agent 的上下文，决定下一次请求保留什么。**
 
-用 Context Loom 查看 Pi 和 DeepSeek Harness（DSH）发给模型的请求，追踪 Token 消耗和缓存命中率，裁剪冗长的工具输出。
+用 Context Loom 查看 Pi、DeepSeek Harness（DSH）和 Hermes Agent 发给模型的请求，追踪 Token 消耗和缓存命中率，裁剪冗长的工具输出。
 
 Status: **v0.1.6**
 
@@ -41,20 +41,29 @@ dsh plugin --profile web add context-loom
 
 重启 `dsh web`。如果使用其他 profile，请把命令中的 `web` 换成对应名称，再启动该 profile。
 
+### <a href="https://hermesagent.com" title="Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a> Hermes Agent
+
+```sh
+loom                                       # 启动本地 Context Loom 服务（或使用 npx context-loom）
+hermes plugins install context-loom --enable
+```
+
+新开一个 Hermes 会话（或在 **设置 → Agent 接入** 中一键接入）。在 Hermes 会话内输入 `/loom` 或在终端运行 `hermes loom` 即可查看连接状态并打开面板。
+
 ### 查看第一条请求
 
-1. 在 Pi 或 DSH 会话里输入 **`/loom open`** 打开面板。默认地址为 [http://127.0.0.1:18900](http://127.0.0.1:18900)。
+1. 在 Pi 或 DSH 会话里输入 **`/loom open`**，或在 Hermes 里输入 **`/loom`** 打开面板。默认地址为 [http://127.0.0.1:18900](http://127.0.0.1:18900)。
 2. 让 Agent 读取一个文件，等它回复后在面板中打开当前会话。
 3. 选择工具返回结果后的那次模型请求，查看文件内容占用了多少 Token。
 
-在 **设置 → Agent 接入** 中可以管理 Pi 和各个 DSH profile。
+在 **设置 → Agent 接入** 中可以管理 Pi、各个 DSH profile 和 Hermes Agent。
 
 ![Context Loom 首页总览与用量分布](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
 
 <details>
 <summary>卸载与数据保留</summary>
 
-Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运行 `dsh plugin --profile web remove context-loom` 后重启对应 profile。两种方式都会保留 `~/.context-loom/` 下的记录。
+Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运行 `dsh plugin --profile web remove context-loom` 后重启对应 profile。Hermes 用户运行 `hermes plugins remove context-loom`。所有方式都会保留 `~/.context-loom/` 下的记录。
 
 </details>
 
@@ -84,9 +93,9 @@ Pi 用户运行 `pi remove npm:context-loom` 后执行 `/reload`。DSH 用户运
 
 ## 工作原理
 
-Pi 扩展和 DSH 插件通过本地 HTTP 代理转发模型请求，保留流式响应。面板从本机 SQLite 数据库读取记录，也能只读同步已有的 Pi 和 DSH 会话。
+Pi 扩展和 DSH 插件通过本地 HTTP 代理转发模型请求，保留流式响应；Hermes `hermes_sdk` 插件则通过本地回环 HTTP 捕获请求并借助 `middleware.llm_request` 执行非破坏性上下文编辑。面板从本机 SQLite 数据库读取记录，也能只读同步已有的 Pi、DSH 和 Hermes 会话。
 
-如果本地服务不可用，Pi 和 DSH 可以直连上游，此时代理编辑不会生效。Pi 还会在本地暂存离线记录，待服务恢复后补录。
+如果本地服务不可用，Pi、DSH 和 Hermes 都会继续直连上游，不中断对话（离线期间代理/中间件编辑不生效）。Pi 还会在本地暂存离线记录，待服务恢复后补录。
 
 ### 协议支持
 
@@ -103,7 +112,7 @@ Pi 扩展和 DSH 插件通过本地 HTTP 代理转发模型请求，保留流式
 
 - 代理**只监听本机地址** `127.0.0.1`。模型请求仍会发送给你配置的上游服务。
 - 认证请求头仅用于转发，不会落盘。**请求和响应正文会保存在本机**，其中可能包含代码、文件内容或粘贴的密钥。请保护好数据目录（默认 `~/.context-loom/`）及其备份。
-- 历史会话默认**只读同步**。删除会话时，只有显式选择移走源文件，Loom 才会将 Pi 会话文件或 DSH 会话目录移入回收站，7 天内可恢复。
+- 历史会话默认**只读同步**。删除会话时，只有显式勾选联动清理，Loom 才会将 Pi 会话文件或 DSH 会话目录归档进回收站（7 天内可恢复），或标记 Hermes 会话在彻底清空回收站时通过 `hermes sessions delete` 同步删除。
 
 ## 平台支持
 
@@ -119,6 +128,7 @@ Pi 扩展和 DSH 插件通过本地 HTTP 代理转发模型请求，保留流式
 - **接入与视图**
   - [Pi 接入、离线补录与历史同步](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md)
   - [DeepSeek Harness（DSH）接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md)
+  - [Hermes Agent 接入说明](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/hermes-integration.md)
   - [Pi 当前与历史请求还原](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-current.md)
   - [网页视图、Token 估算与费用计算](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/web-ui-and-metrics.md)
   - [上下文模型与缓存影响](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/context-model.md)

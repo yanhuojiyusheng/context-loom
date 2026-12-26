@@ -33,12 +33,12 @@ Verify the connection inside Hermes chat with `/loom` or from the terminal with 
 
 Configure under `plugins.entries.context-loom.settings` in `~/.hermes/config.yaml`:
 
-| Setting | Type | Default | Description |
-| --- | --- | --- | --- |
-| `loom_url` | `str` | `http://127.0.0.1:18900` | Local Context Loom loopback HTTP URL (only `127.0.0.1` and `localhost` are accepted). |
-| `enable_context_edit` | `bool` | `true` | Query Context Loom for active session context-edit rules before sending model requests. |
-| `capture_auxiliary` | `bool` | `true` | Report auxiliary model calls (titling, compression, vision, MoA) to Context Loom. |
-| `rewrite_timeout_ms` | `int` | `250` | Maximum milliseconds to wait for context-edit rewrites before failing open. |
+| Setting               | Type   | Default                  | Description                                                                             |
+| --------------------- | ------ | ------------------------ | --------------------------------------------------------------------------------------- |
+| `loom_url`            | `str`  | `http://127.0.0.1:18900` | Local Context Loom loopback HTTP URL (only `127.0.0.1` and `localhost` are accepted).   |
+| `enable_context_edit` | `bool` | `true`                   | Query Context Loom for active session context-edit rules before sending model requests. |
+| `capture_auxiliary`   | `bool` | `true`                   | Report auxiliary model calls (titling, compression, vision, MoA) to Context Loom.       |
+| `rewrite_timeout_ms`  | `int`  | `250`                    | Maximum milliseconds to wait for context-edit rewrites before failing open.             |
 
 You can also pass `LOOM_URL` (declared under `optional_env`) when Context Loom listens on a custom loopback port.
 

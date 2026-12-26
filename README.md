@@ -8,7 +8,7 @@
 
 **See what’s in your AI agent’s context and choose what to keep for the next request.**
 
-Inspect requests from Pi and DeepSeek Harness (DSH), track token usage and cache hits, and trim long tool outputs without restarting your session.
+Inspect requests from Pi, DeepSeek Harness (DSH), and Hermes Agent, track token usage and cache hits, and trim long tool outputs without restarting your session.
 
 Status: **v0.1.6**
 
@@ -41,20 +41,29 @@ dsh plugin --profile web add context-loom
 
 Restart `dsh web`. For another profile, replace `web` in the command with its name and restart that profile.
 
+### <a href="https://hermesagent.com" title="Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a> Hermes Agent
+
+```sh
+loom                                       # Start Context Loom locally (or: npx context-loom)
+hermes plugins install context-loom --enable
+```
+
+Start a new Hermes session (or connect in one click from **Settings → Agent Integrations**). Run `/loom` inside Hermes or `hermes loom` in a terminal to check status and open the dashboard.
+
 ### Inspect your first request
 
-1. Run **`/loom open`** in Pi or DSH. The dashboard defaults to [http://127.0.0.1:18900](http://127.0.0.1:18900).
+1. Run **`/loom open`** in Pi or DSH, or **`/loom`** in Hermes. The dashboard defaults to [http://127.0.0.1:18900](http://127.0.0.1:18900).
 2. Ask your agent to read a file. Once it replies, open the current session in the dashboard.
 3. Select the model request after the tool returned its result to see how many tokens the file took up.
 
-Use **Settings → Agent Integrations** to manage Pi and individual DSH profiles.
+Use **Settings → Agent Integrations** to manage Pi, DSH profiles, and Hermes Agent.
 
 ![Context Loom Overview Dashboard](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
 
 <details>
 <summary>Uninstall and data retention</summary>
 
-For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. Both leave your records in `~/.context-loom/`.
+For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. For Hermes, run `hermes plugins remove context-loom`. All leave your records in `~/.context-loom/`.
 
 </details>
 
@@ -84,9 +93,9 @@ You can also remove paired tool calls and results, strip earlier reasoning block
 
 ## How It Works
 
-The Pi extension and DSH plugin route model requests through a local HTTP proxy that preserves streaming responses. The dashboard reads records from a local SQLite database. Loom can also import Pi and DSH history in read-only mode.
+The Pi extension and DSH plugin route model requests through a local HTTP proxy that preserves streaming responses, while the Hermes `hermes_sdk` plugin captures turns and applies non-destructive context edits via `middleware.llm_request` over loopback HTTP. The dashboard reads records from a local SQLite database and can also import Pi, DSH, and Hermes history in read-only mode.
 
-If Loom is unavailable, Pi and DSH can connect directly to the provider. Proxy edits do not apply to those requests. Pi also queues offline records locally and imports them when Loom recovers.
+If Loom is unavailable, Pi, DSH, and Hermes keep talking directly to their configured providers without interruption. Proxy/middleware edits do not apply while Loom is offline. Pi also queues offline records locally and imports them when Loom recovers.
 
 ### Protocol support
 
@@ -95,7 +104,7 @@ If Loom is unavailable, Pi and DSH can connect directly to the provider. Proxy e
 | OpenAI Chat Completions | Supported                 | Supported                      | Supported                  |
 | OpenAI Responses        | Supported                 | Supported                      | Supported                  |
 | Anthropic Messages      | Supported                 | Supported                      | Supported                  |
-| Google Interactions     | Supported                 | Supported                      | Unsupported                          |
+| Google Interactions     | Supported                 | Supported                      | Unsupported                |
 
 For other HTTP clients, generate a proxy base URL under **Settings → Local Proxy URL Builder**.
 
@@ -103,7 +112,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
 
 - **Network.** The proxy listens only on `127.0.0.1`. Model requests still go to your configured provider.
 - **Local records.** Authentication headers are forwarded without being saved. Request and response bodies are stored locally and may include code, file contents, or pasted secrets. Protect your data directory (default `~/.context-loom/`) and backups.
-- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly move the Pi session file or DSH session directory to Trash and restore it within seven days.
+- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly archive a Pi session file or DSH session directory into Trash (restorable for seven days), or schedule a Hermes session for native deletion via `hermes sessions delete` when permanently purged from Trash.
 
 ## Platform Support
 
@@ -119,6 +128,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
 - **Integration & UI**
   - [Pi Integration, Offline Replay & History Sync](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md)
   - [DeepSeek Harness (DSH) Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md)
+  - [Hermes Agent Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md)
   - [Pi Current & Historical Request Reconstruction](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-current.md)
   - [Web UI, Token Estimation & Cost Accounting](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/web-ui-and-metrics.md)
   - [Context Model & Cache Impact](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/context-model.md)

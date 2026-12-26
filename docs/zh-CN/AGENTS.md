@@ -4,8 +4,8 @@
 
 ## 项目方向
 
-- 面向 AI agent 的上下文管理工具，当前支持 Pi 与 DeepSeek Harness（DSH），其他 agent 留待以后。
-- 通过本地 HTTP 代理转发 Pi 与 DSH 的模型请求，用网页查看上下文。Pi 通过扩展接入，DSH 通过 Cordis 组合包接入；当前支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Interactions。
+- 面向 AI agent 的上下文管理工具，当前支持 Pi、DeepSeek Harness（DSH）与 Hermes Agent，其他 agent 留待以后。
+- Pi、DSH 与 Hermes 的模型请求通过本地 HTTP 代理或原生 Agent SDK 插件捕获并在网页查看。Pi 通过扩展接入，DSH 通过 Cordis 组合包接入，Hermes 通过 `hermes_sdk` Python 插件接入；当前支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Interactions。
 - TypeScript 是主要语言：服务端、网页交互、扩展和测试均用 TS；HTML/CSS 负责结构与样式，浏览器 JavaScript 是编译产物。
 - 当前目标是记录与查看，后续再实现上下文编辑和压缩策略，不提前搭建通用框架。
 
