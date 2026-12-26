@@ -3060,3 +3060,107 @@ test('archiving a clone session excludes inherited history from overview and sna
     storage.close();
   }
 });
+
+test('snapshotSessionCostTotal hits session_cost_totals cache and sourceHistoryCoverage scopes by session_id', () => {
+  const storage = new Storage(':memory:');
+  try {
+    storage.create({
+      id: 'rec-cache-hit',
+      sessionId: 'cached-session',
+      createdAt: '2026-11-18T00:00:00Z',
+      request: { messages: [{ role: 'user', content: 'hi' }] },
+      summary: { firstUser: 'hi', model: 'gpt-4o' },
+    });
+    storage.complete('rec-cache-hit', {
+      status: 'complete',
+      rawResponse: 'raw',
+      response: {
+        model: 'gpt-4o',
+        usage: { prompt_tokens: 1000, completion_tokens: 500 },
+        messages: [{ role: 'assistant', content: 'ok' }],
+      },
+      summary: {
+        responseModel: 'gpt-4o',
+        usage: { prompt_tokens: 1000, completion_tokens: 500 },
+        complete: true,
+      },
+    });
+    // Populate session_cost_totals via overview calculation
+    const totals = storage.listSessionCostTotals();
+    assert.equal(totals.length, 1);
+
+    const internal = storage as unknown as {
+      db: DatabaseSync;
+      costContext(): Parameters<
+        typeof import('../src/storage-costs.ts').snapshotSessionCostTotal
+      >[0];
+      home(): unknown;
+    };
+    // Tamper the cached summary with a sentinel amount while keeping the real fingerprint:
+    // a cache hit in snapshotSessionCostTotal must return the sentinel rather than recomputing.
+    const cachedRow = internal.db
+      .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
+      .get('session:cached-session') as { fingerprint?: string; summary?: string } | undefined;
+    assert.ok(cachedRow?.fingerprint && cachedRow.summary);
+    const parsed = JSON.parse(cachedRow.summary) as { amount: number };
+    parsed.amount = 123.456;
+    internal.db
+      .prepare('UPDATE session_cost_totals SET summary = ? WHERE scope = ?')
+      .run(JSON.stringify(parsed), 'session:cached-session');
+
+    const snapshot = (
+      storage as unknown as {
+        homeContext(): {
+          snapshotSessionCostTotal(
+            key: string,
+            sessionId: string,
+            sourceId: string | null,
+            isConflictRow: boolean,
+          ): { amount: number };
+          sourceHistoryCoverage(sourceId: string): string[];
+        };
+      }
+    )
+      .homeContext()
+      .snapshotSessionCostTotal('session:cached-session', 'cached-session', null, false);
+    assert.equal(snapshot.amount, 123.456);
+
+    // Verify sourceHistoryCoverage still collects pi-history keys when scoped via pi_sources.session_id
+    storage.putPiSource({
+      id: 'src-indexed',
+      sessionId: 'cached-session',
+      path: '/src-indexed.jsonl',
+      root: '/',
+      identity: 'src-indexed',
+      status: 'available',
+    });
+    storage.create({
+      id: 'hist-indexed',
+      sessionId: 'cached-session',
+      createdAt: '2026-11-18T00:00:05Z',
+      request: { messages: [{ role: 'user', content: 'hist' }] },
+      summary: {
+        firstUser: 'hist',
+        model: 'gpt-4o',
+        source: 'pi-history',
+        piHistory: {
+          sourceId: 'src-indexed',
+          entryId: 'entry-1',
+          contentHash: 'hash-1',
+          captureFallback: false,
+        },
+      },
+    });
+    const keys = (
+      storage as unknown as {
+        homeContext(): { sourceHistoryCoverage(sourceId: string): string[] };
+      }
+    )
+      .homeContext()
+      .sourceHistoryCoverage('src-indexed');
+    assert.equal(keys.length, 1);
+    assert.match(keys[0] ?? '', /entry-1/);
+  } finally {
+    storage.close();
+  }
+});

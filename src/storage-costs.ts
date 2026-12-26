@@ -562,12 +562,28 @@ export function sourceHistoryCoverage(ctx: StorageCostContext, sourceId: string)
     // Requests storage keeps imported Pi history in records instead of pi_entries.
   }
   try {
-    const rows = ctx.db
-      .prepare(
-        `SELECT summary FROM records
-          WHERE json_extract(summary, '$.piHistory.sourceId') = ?`,
-      )
-      .all(sourceId) as Array<{ summary?: unknown }>;
+    const sourceRow = ctx.db
+      .prepare('SELECT session_id FROM pi_sources WHERE id = ?')
+      .get(sourceId) as { session_id?: unknown } | undefined;
+    const sessionId =
+      typeof sourceRow?.session_id === 'string' && sourceRow.session_id
+        ? sourceRow.session_id
+        : undefined;
+    const rows = (
+      sessionId
+        ? ctx.db
+            .prepare(
+              `SELECT summary FROM records
+                WHERE session_id = ? AND json_extract(summary, '$.piHistory.sourceId') = ?`,
+            )
+            .all(sessionId, sourceId)
+        : ctx.db
+            .prepare(
+              `SELECT summary FROM records
+                WHERE json_extract(summary, '$.piHistory.sourceId') = ?`,
+            )
+            .all(sourceId)
+    ) as Array<{ summary?: unknown }>;
     for (const row of rows) {
       try {
         const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
@@ -983,6 +999,7 @@ export function snapshotSessionCostTotal(
   sourceId: string | null,
   isConflictRow: boolean,
 ): SessionCostTotal {
+  const { coverage: archivedHistory } = loadArchivedHistory(ctx);
   if (!isConflictRow) {
     let revision: string | undefined;
     try {
@@ -1001,6 +1018,9 @@ export function snapshotSessionCostTotal(
             )
             .get(sourceId) as { id?: string; generation?: number; offset?: number } | undefined)
         : undefined;
+      const coverageFp = sourceInfo?.id
+        ? historyCoverageFingerprint(archivedHistory.get(String(sourceInfo.id)))
+        : '';
       const fingerprint = createHash('sha256')
         .update(
           JSON.stringify([
@@ -1008,6 +1028,7 @@ export function snapshotSessionCostTotal(
             sourceInfo?.id,
             sourceInfo?.generation,
             sourceInfo?.offset,
+            coverageFp,
             revision,
           ]),
         )
@@ -1016,23 +1037,43 @@ export function snapshotSessionCostTotal(
         .prepare('SELECT fingerprint, summary FROM session_cost_totals WHERE scope = ?')
         .get(key);
       if (cached?.fingerprint === fingerprint) {
-        return JSON.parse(String(cached.summary)) as SessionCostTotal;
+        const cachedTotal = JSON.parse(String(cached.summary)) as SessionCostTotal;
+        if (
+          !(
+            sourceInfo?.id &&
+            archivedHistory.has(String(sourceInfo.id)) &&
+            cachedTotal.count === 0 &&
+            cachedTotal.amount === 0
+          )
+        ) {
+          return cachedTotal;
+        }
       }
     }
   }
   const actual = isConflictRow
     ? []
-    : ctx.list([sessionId], !ctx.deferCostWrites).map((record) => ({
-        ...record.summary,
-        branchId: record.branchId,
-        createdAt: record.createdAt,
-      }));
+    : ctx
+        .list([sessionId], !ctx.deferCostWrites, undefined, true)
+        .map((record) => ({
+          ...record.summary,
+          branchId: record.branchId,
+          createdAt: record.createdAt,
+        }))
+        .filter((record) => !isArchivedPiHistoryRecord(record, archivedHistory));
   let history: Array<Record<string, unknown>> = [];
   if (sourceId) {
-    try {
-      history = listPiCostRecords(ctx, sourceId);
-    } catch {
-      history = [];
+    const coverage = archivedHistory.get(sourceId);
+    if (coverage !== null) {
+      try {
+        const rawHistory = listPiCostRecords(ctx, sourceId);
+        history =
+          coverage === undefined
+            ? rawHistory
+            : rawHistory.filter((record) => !coverage.has(piHistoryRecordKey(record)));
+      } catch {
+        history = [];
+      }
     }
   }
   return summarizeCostRecords(reconcileSessionRecords(history, actual));
