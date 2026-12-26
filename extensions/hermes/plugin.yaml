@@ -1,0 +1,44 @@
+name: context-loom
+version: "0.1.6"
+description: "Inspect every Hermes LLM request, cache hit, cost, diff, and apply non-destructive proxy-side context edits in Context Loom."
+author: yanhuojiyusheng
+license: MIT
+homepage: https://github.com/yanhuojiyusheng/context-loom
+manifest_version: 2
+requires_hermes: ">=1.1.0"
+tags:
+  - context
+  - inspector
+  - observability
+  - context-edit
+  - debugging
+requires_env: []
+optional_env:
+  - LOOM_URL
+provides_tools: []
+provides_hooks:
+  - api_request_error
+  - on_session_finalize
+  - post_api_request
+  - post_auxiliary_call
+  - pre_auxiliary_call
+  - subagent_start
+provides_middleware:
+  - llm_request
+config_schema:
+  loom_url:
+    type: str
+    default: "http://127.0.0.1:18900"
+    description: "Local Context Loom loopback URL (http://127.0.0.1:<port> or http://localhost:<port>)."
+  enable_context_edit:
+    type: bool
+    default: true
+    description: "Query Context Loom for active session context-edit rules before sending model requests."
+  capture_auxiliary:
+    type: bool
+    default: true
+    description: "Also report auxiliary model calls (titling, compression, vision, MoA) to Context Loom."
+  rewrite_timeout_ms:
+    type: int
+    default: 250
+    description: "Maximum time in milliseconds to wait for Context Loom context-edit rewrites before failing open."

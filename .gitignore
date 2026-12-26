@@ -9,6 +9,8 @@ coverage/
 .cache/
 .vite/
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
 
 # Logs and temporary files
 *.log
