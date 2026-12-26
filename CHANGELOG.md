@@ -13,6 +13,10 @@
 - Added DSH wire compatibility in the proxy and Web UI: forwarding DeepSeek diagnostic response headers (`x-ds-trace-id`, `x-ds-request-id`, `x-deepseek-request-id`, `x-request-id`, `request-id`), preserving upstream `dsh_session_log` bytes while storing compact metadata stubs in SQLite, ignoring non-model wire extensions in request diffs, rendering `tool_addition`/`tool_removal` and Files API `file_id` image blocks, and displaying `DSH` session badges without triggering Pi disk-history scans.
 - Added bilingual DeepSeek Harness integration documentation (`docs/dsh-integration.md` and `docs/zh-CN/dsh-integration.md`).
 
+### Fixed
+
+- Fixed targeted `PiSync` scans (`allowCleanedSession`, failed-file retries, and canonical request promotion) skipping matching files on Windows 8.3 short paths (`RUNNER~1` vs `runneradmin`), macOS `/var` aliases, and symlinked session roots by canonicalizing target paths with `realpath`.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

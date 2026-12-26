@@ -1669,6 +1669,56 @@ test('cleaned identity still fences its own session unless allowCleanedSession t
   }
 });
 
+test('targeted allowCleanedSession scan matches files when configured root resolves to a different realpath', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pi-sync-cleaned-alias-root-'));
+  const realRoot = join(dir, 'real-sessions');
+  const aliasRoot = join(dir, 'alias-sessions');
+  await mkdir(realRoot);
+  try {
+    await symlink(realRoot, aliasRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      await rm(dir, { recursive: true, force: true });
+      t.skip('symbolic links require privileges unavailable on this host');
+      return;
+    }
+    throw error;
+  }
+  const aliasFile = join(aliasRoot, 'late.jsonl');
+  await writeFile(aliasFile, header('old-session') + entry('late-entry'));
+  const fileStat = await stat(aliasFile);
+  const identity = `${fileStat.dev}:${fileStat.ino}`;
+  const id = createHash('sha256').update(identity).digest('hex');
+  const store = new AsyncStorage(join(dir, 'store.db'));
+  try {
+    await store.putPiSource({
+      id,
+      identity,
+      sessionId: 'old-session',
+      path: aliasFile,
+      root: aliasRoot,
+      status: 'cleaned',
+    });
+    const sync = new PiSync(store, { roots: [aliasRoot] });
+    await sync.scan();
+    assert.equal((await store.listPiSources()).find((item) => item.id === id)?.status, 'cleaned');
+
+    await sync.scan('all', { root: aliasRoot, path: aliasFile, allowCleanedSession: true });
+    const source = (await store.listPiSources()).find(
+      (item) => item.sessionId === 'old-session' && item.status === 'available',
+    );
+    assert.ok(source, 'targeted allowCleanedSession scan must match via canonical realpath');
+    assert.notEqual(source.id, id);
+    assert.deepEqual(
+      (await store.listPiEntries(String(source.id))).map((item) => item.id),
+      ['late-entry'],
+    );
+  } finally {
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('does not scan symlinked files or directories outside the configured root', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'pi-sync-'));
   const root = join(dir, 'sessions');

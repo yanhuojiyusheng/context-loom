@@ -736,6 +736,20 @@ export type PiSyncOptions = {
   onWarning?: (message: string) => void;
 };
 
+async function canonicalTargetPath(
+  targetPath: string,
+  configuredRoot?: string,
+  resolvedRoot?: string,
+): Promise<string> {
+  const resolved = await realpath(targetPath).catch(() => undefined);
+  if (resolved) return resolved;
+  if (configuredRoot && resolvedRoot) {
+    const rel = relative(resolve(configuredRoot), resolve(targetPath));
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return join(resolvedRoot, rel);
+  }
+  return resolve(targetPath);
+}
+
 /** Explicit roots only. Does not start until start() or scan() is called. */
 export class PiSync {
   private running: Promise<void> | undefined;
@@ -1170,11 +1184,17 @@ export class PiSync {
     const { importPiFileRequests } = await import('./pi-request-import.ts');
     const resolvedTargets = targets
       ? await Promise.all(
-          targets.map(async (target) => ({
-            root: await realpath(target.root).catch(() => target.root),
-            configuredRoot: target.root,
-            path: target.path,
-          })),
+          targets.map(async (target) => {
+            const root = await realpath(target.root).catch(() => target.root);
+            return {
+              root,
+              configuredRoot: target.root,
+              rawPath: target.path,
+              path: target.path
+                ? await canonicalTargetPath(target.path, target.root, root)
+                : undefined,
+            };
+          }),
         )
       : undefined;
     for (const source of await this.storage.listPiSourceRefs()) {
@@ -1184,7 +1204,7 @@ export class PiSync {
         !resolvedTargets.some(
           (target) =>
             (target.root === source.root || target.configuredRoot === source.root) &&
-            (!target.path || target.path === source.path),
+            (!target.path || target.path === source.path || target.rawPath === source.path),
         )
       )
         continue;
@@ -1540,6 +1560,14 @@ export class PiSync {
           const root = await realpath(configured);
           const partial =
             retry !== undefined && !retry.some((item) => item.root === configured && !item.path);
+          const retryPathsForRoot = new Set<string>();
+          if (retry) {
+            for (const item of retry) {
+              if (item.root !== configured || !item.path) continue;
+              retryPathsForRoot.add(item.path);
+              retryPathsForRoot.add(await canonicalTargetPath(item.path, configured, root));
+            }
+          }
           const rootIdentity = identity(await stat(root));
           const rootBinding = await this.storage.bindPiRoot(root, rootIdentity, false);
           if (!rootBinding || (verification && rootBinding !== true))
@@ -1593,7 +1621,8 @@ export class PiSync {
                   !relative(configured, target.path)
                     .split(/[\\/]/)
                     .includes('subagent-artifacts') &&
-                  !paths.includes(target.path)
+                  !paths.includes(target.path) &&
+                  !paths.includes(await canonicalTargetPath(target.path, configured, root))
                 )
                   succeed(configured, target.path);
               }
@@ -1621,8 +1650,7 @@ export class PiSync {
             if (this.stopped) break;
             await runPriority(paths);
             if (this.stopped) break;
-            if (partial && !retry?.some((item) => item.root === configured && item.path === path))
-              continue;
+            if (partial && !retryPathsForRoot.has(path)) continue;
             if (attempt(configured, path)) await update(true);
             try {
               const previous = previousByPath.get(JSON.stringify([root, path]));
@@ -1902,11 +1930,16 @@ export class PiSync {
         set.add(id);
         counts.set(session, set);
       }
-      const allowCleanedPaths = new Set(
-        (requestedTargets ?? [])
-          .filter((target) => target.allowCleanedSession && target.path)
-          .map((target) => resolve(String(target.path))),
-      );
+      const allowCleanedPaths = new Set<string>();
+      for (const target of requestedTargets ?? []) {
+        if (!target.allowCleanedSession || !target.path) continue;
+        const targetPath = String(target.path);
+        allowCleanedPaths.add(resolve(targetPath));
+        const resolvedRoot = await realpath(target.root).catch(() => undefined);
+        allowCleanedPaths.add(
+          resolve(await canonicalTargetPath(targetPath, target.root, resolvedRoot)),
+        );
+      }
       for (const candidate of candidates) {
         const { sessionId, identity: id } = candidate.snapshot;
         if (
