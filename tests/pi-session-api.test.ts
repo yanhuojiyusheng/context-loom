@@ -321,7 +321,7 @@ test('首页费用排序只信输入未变的缓存总额', async () => {
     };
     assert.equal((await json(base, '/api/cost-totals')).status, 200);
     assert.deepEqual(await order(), ['session-a', 'session-b']);
-    // 新请求进来后缓存总额的输入变了（条数与最后时间）：旧金额不能再当真，排到未知的最后。
+    // 新请求进来后缓存总额的输入变了（条数与最后时间）：旧金额不能再当真，排序回退按行重算。
     await storage.create({
       id: 'a2',
       sessionId: 'session-a',
@@ -329,8 +329,8 @@ test('首页费用排序只信输入未变的缓存总额', async () => {
       request,
       summary: priced(100),
     });
-    assert.deepEqual(await order(), ['session-b', 'session-a']);
-    // 重算后又可信。
+    assert.deepEqual(await order(), ['session-a', 'session-b']);
+    // 重算缓存后结果一致。
     assert.equal((await json(base, '/api/cost-totals')).status, 200);
     assert.deepEqual(await order(), ['session-a', 'session-b']);
   });

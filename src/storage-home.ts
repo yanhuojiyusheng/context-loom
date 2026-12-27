@@ -3807,8 +3807,7 @@ export function homeSessionPage(
         createdAt: record.createdAt,
       }));
     for (const row of rows) {
-      if (row.sortKey !== null || (row.costScope !== null && Number(row.cloneParticipant) !== 1))
-        continue;
+      if (row.sortKey !== null) continue;
       const sessionId = String(row.sessionId);
       const sourceId = typeof row.sourceId === 'string' ? row.sourceId : null;
       const conflict = Number(row.conflict) === 1;
