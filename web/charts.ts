@@ -1055,6 +1055,8 @@ export function renderOverview(
       visibleHistoryCount > 0,
       legacyErrorNote,
       homeCostTotals,
+      section.clientWidth,
+      typeof window !== 'undefined' && window.innerWidth > 900,
     ]);
     if (section.children.length > 0 && homeOverviewRenderedSignature === signature) return;
     captureModelChartScroll();
