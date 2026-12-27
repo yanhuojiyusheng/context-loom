@@ -275,9 +275,14 @@ export function buildTaggedProxyUrl(
   }
   const unwrapped = unwrapProxyUrl(upstreamBaseUrl)?.upstream ?? upstreamBaseUrl;
   const validatedUpstream = validateUpstreamBaseUrl(unwrapped);
-  const cleanUpstream = `${validatedUpstream.origin}${validatedUpstream.pathname}`.replace(
-    /\/$/,
-    '',
-  );
+  const cleanPath = validatedUpstream.pathname.replace(/\/$/, '');
+  // Preserve Codex's `/backend-api/codex` suffix as an unencoded trailing subpath so Codex's
+  // `supports_codex_backend_routes()` continues to recognize ChatGPT OAuth backend routing.
+  if (agentId === 'codex' && cleanPath.endsWith('/backend-api/codex')) {
+    const prefixPath = cleanPath.slice(0, -'/backend-api/codex'.length);
+    const encodedBase = encodeURIComponent(`${validatedUpstream.origin}${prefixPath}`);
+    return `${originUrl.origin}/proxy/@${agentId}/${encodedBase}/backend-api/codex`;
+  }
+  const cleanUpstream = `${validatedUpstream.origin}${cleanPath}`;
   return `${originUrl.origin}/proxy/@${agentId}/${encodeURIComponent(cleanUpstream)}`;
 }

@@ -9,17 +9,18 @@ import {
   resolveWrapAgentForCommand,
   unwrapProxyUrl,
 } from './agent-registry.ts';
+import { detectCodexDefaultUpstream, isCodexExecutable } from './codex-config.ts';
 import { ensureService, findService, type serviceOptions } from './service.ts';
 
 export const wrapUsage = `Usage:
   loom wrap [--agent <id>] [--upstream <url>] [--no-start] [--] <command> [args...]
 
-Launch an AI coding agent with Context Loom proxy environment variables injected for this
-process only, without modifying the agent's local configuration files.
+Launch an AI coding agent with Context Loom proxy routing injected for this process only,
+without modifying the agent's local configuration files.
 
 Supported presets (--agent or inferred from <command>):
   claude-code   (claude)      ANTHROPIC_BASE_URL -> https://api.anthropic.com
-  codex         (codex)       OPENAI_BASE_URL    -> https://api.openai.com/v1
+  codex         (codex)       -c openai_base_url=<proxy> + disable WS (+ OPENAI_BASE_URL)
   opencode      (opencode)    OPENAI_BASE_URL, ANTHROPIC_BASE_URL
   gemini-cli    (gemini)      GOOGLE_GEMINI_BASE_URL -> https://generativelanguage.googleapis.com
   hermes        (hermes)      OPENAI_BASE_URL, ANTHROPIC_BASE_URL
@@ -147,6 +148,7 @@ export interface InjectedWrapEnvEntry {
   envVar: string;
   upstream: string;
   proxyUrl: string;
+  codexModelProvider?: string;
 }
 
 export function buildWrapEnv(options: {
@@ -160,6 +162,8 @@ export function buildWrapEnv(options: {
   const nextEnv: NodeJS.ProcessEnv = { ...baseEnv };
   const injected: InjectedWrapEnvEntry[] = [];
   const origin = new URL(loomBaseUrl).origin;
+  const codexDetected =
+    descriptor.id === 'codex' ? detectCodexDefaultUpstream({ env: baseEnv }) : undefined;
 
   for (const spec of descriptor.wrapEnv ?? []) {
     let existingRaw = baseEnv[spec.envVar]?.trim() || undefined;
@@ -172,7 +176,11 @@ export function buildWrapEnv(options: {
         }
       }
     }
-    const chosenRaw = upstreamOverride?.trim() || existingRaw || spec.defaultUpstream;
+    const chosenRaw =
+      upstreamOverride?.trim() ||
+      (descriptor.id === 'codex' && codexDetected ? codexDetected.upstream : undefined) ||
+      existingRaw ||
+      spec.defaultUpstream;
     const unwrapped = unwrapProxyUrl(chosenRaw)?.upstream ?? chosenRaw;
     const proxyUrl = buildTaggedProxyUrl(origin, descriptor.id, unwrapped);
     nextEnv[spec.envVar] = proxyUrl;
@@ -180,12 +188,65 @@ export function buildWrapEnv(options: {
       envVar: spec.envVar,
       upstream: unwrapped,
       proxyUrl,
+      ...(codexDetected?.source === 'config-provider' && codexDetected.modelProvider
+        ? { codexModelProvider: codexDetected.modelProvider }
+        : {}),
     });
   }
 
   nextEnv.LOOM_WRAPPED_AGENT = descriptor.id;
   nextEnv.LOOM_URL = origin;
   return { env: nextEnv, injected };
+}
+
+const METADATA_ONLY_FLAGS = new Set(['-h', '--help', '-V', '--version']);
+const BARE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/u;
+
+function formatTomlPathSegment(key: string): string {
+  return BARE_TOML_KEY_RE.test(key) ? key : JSON.stringify(key);
+}
+
+export function buildWrapCommandArgs(options: {
+  descriptor: AgentDescriptor;
+  command: string;
+  commandArgs: readonly string[];
+  injected: readonly InjectedWrapEnvEntry[];
+}): string[] {
+  const { descriptor, command, commandArgs, injected } = options;
+  if (descriptor.id !== 'codex' || !isCodexExecutable(command)) {
+    return [...commandArgs];
+  }
+  const firstArg = commandArgs[0];
+  if (firstArg && METADATA_ONLY_FLAGS.has(firstArg)) {
+    return [...commandArgs];
+  }
+  const openaiEntry = injected.find((entry) => entry.envVar === 'OPENAI_BASE_URL');
+  if (!openaiEntry) {
+    return [...commandArgs];
+  }
+  if (openaiEntry.codexModelProvider && openaiEntry.codexModelProvider !== 'openai') {
+    const providerKey = formatTomlPathSegment(openaiEntry.codexModelProvider);
+    return [
+      '-c',
+      `model_providers.${providerKey}.base_url=${JSON.stringify(openaiEntry.proxyUrl)}`,
+      '-c',
+      `model_providers.${providerKey}.supports_websockets=false`,
+      '-c',
+      'features.responses_websockets=false',
+      '-c',
+      'features.responses_websockets_v2=false',
+      ...commandArgs,
+    ];
+  }
+  return [
+    '-c',
+    `openai_base_url=${JSON.stringify(openaiEntry.proxyUrl)}`,
+    '-c',
+    'features.responses_websockets=false',
+    '-c',
+    'features.responses_websockets_v2=false',
+    ...commandArgs,
+  ];
 }
 
 function exitCodeForSignal(signal: NodeJS.Signals): number {
@@ -275,14 +336,23 @@ export async function runWrapCommand(
     serviceReady = true;
   }
 
-  const childEnv = serviceReady
+  const builtWrap = serviceReady
     ? buildWrapEnv({
         loomBaseUrl: serviceOpts.baseUrl,
         descriptor,
         baseEnv,
         ...(parsed.upstream !== undefined ? { upstreamOverride: parsed.upstream } : {}),
-      }).env
-    : baseEnv;
+      })
+    : undefined;
+  const childEnv = builtWrap ? builtWrap.env : baseEnv;
+  const childArgs = builtWrap
+    ? buildWrapCommandArgs({
+        descriptor,
+        command: parsed.command,
+        commandArgs: parsed.commandArgs,
+        injected: builtWrap.injected,
+      })
+    : parsed.commandArgs;
 
-  return spawnProcess(parsed.command, parsed.commandArgs, childEnv);
+  return spawnProcess(parsed.command, childArgs, childEnv);
 }

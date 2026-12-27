@@ -7,6 +7,7 @@ import {
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
+import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import type { AsyncStorage } from './async-storage.ts';
 import { auditFingerprint, auditInfo, auditSessionId } from './audit-turns.ts';
 import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
@@ -211,6 +212,117 @@ export function parseProxyRoute(
   };
 }
 
+type DecompressResult =
+  | { ok: true; buffer: Buffer; compressed: boolean }
+  | { ok: false; status: 400 | 413 | 415; error: string };
+
+const MAX_CODEX_TURN_METADATA_BYTES = 16 * 1024;
+const CODEX_SESSION_ID_RE = /^[^\s\r\n]{1,128}$/u;
+
+export function decompressRequestBody(
+  body: Buffer,
+  contentEncodingHeader: string | string[] | undefined,
+  maxBytes: number,
+): DecompressResult {
+  const rawHeader = Array.isArray(contentEncodingHeader)
+    ? contentEncodingHeader.join(',')
+    : (contentEncodingHeader ?? '');
+  const encodings = rawHeader
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== 'identity');
+  if (encodings.length === 0) {
+    return { ok: true, buffer: body, compressed: false };
+  }
+  if (encodings.length > 4) {
+    return { ok: false, status: 415, error: 'Too many Content-Encoding layers' };
+  }
+  let current = body;
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const enc = encodings[i];
+    try {
+      if (enc === 'zstd') {
+        current = zstdDecompressSync(current, { maxOutputLength: maxBytes });
+      } else if (enc === 'gzip' || enc === 'x-gzip') {
+        current = gunzipSync(current, { maxOutputLength: maxBytes });
+      } else if (enc === 'deflate') {
+        current = inflateSync(current, { maxOutputLength: maxBytes });
+      } else if (enc === 'br') {
+        current = brotliDecompressSync(current, { maxOutputLength: maxBytes });
+      } else {
+        return { ok: false, status: 415, error: `Unsupported Content-Encoding: ${enc}` };
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ERR_BUFFER_TOO_LARGE') {
+        return { ok: false, status: 413, error: 'Decompressed request exceeds 32 MiB' };
+      }
+      return { ok: false, status: 400, error: `Invalid ${enc}-compressed request body` };
+    }
+    if (current.length > maxBytes) {
+      return { ok: false, status: 413, error: 'Decompressed request exceeds 32 MiB' };
+    }
+  }
+  return { ok: true, buffer: current, compressed: true };
+}
+
+function validCodexSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return CODEX_SESSION_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function parseCodexTurnMetadata(
+  header: string | string[] | undefined,
+): Record<string, unknown> | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CODEX_TURN_METADATA_BYTES) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractCodexHeaderAttribution(headers: IncomingMessage['headers']): {
+  sessionId?: string;
+  parentSession?: string;
+  origin?: 'subagent';
+  purpose?: string;
+} {
+  const turnMeta = parseCodexTurnMetadata(headers['x-codex-turn-metadata']);
+  const sessionId =
+    validCodexSessionId(headerText(headers.session_id)) ??
+    validCodexSessionId(turnMeta?.thread_id) ??
+    validCodexSessionId(turnMeta?.session_id);
+  const parentSession =
+    parseLoomParentSession(headers['x-codex-parent-thread-id']) ??
+    parseLoomParentSession(turnMeta?.parent_thread_id);
+  const subagentHeader = headerText(headers['x-openai-subagent']);
+  const subagentKind =
+    typeof turnMeta?.subagent_kind === 'string' ? turnMeta.subagent_kind.trim() : undefined;
+  const hasCompaction =
+    turnMeta?.compaction !== undefined &&
+    turnMeta.compaction !== null &&
+    turnMeta.compaction !== false;
+  const purpose =
+    (hasCompaction ? 'compaction' : undefined) ??
+    parseLoomPurpose(subagentHeader) ??
+    parseLoomPurpose(subagentKind);
+  const origin = subagentHeader || subagentKind || parentSession ? 'subagent' : undefined;
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(parentSession ? { parentSession } : {}),
+    ...(origin ? { origin } : {}),
+    ...(purpose ? { purpose } : {}),
+  };
+}
+
 export function createProxyHandler(deps: ProxyHandlerDeps) {
   const {
     storage,
@@ -410,19 +522,24 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
         await forwardPassthrough(req, res, upstream, upstreamRequestUrl, hopHeader);
         return;
       }
-      const sessionHeader =
-        req.headers['x-loom-session'] ??
-        req.headers['x-loom-session-id'] ??
-        req.headers['x-context-loom-session'] ??
-        req.headers['x-context-loom-session-id'];
       const client =
         parseLoomClient(req.headers['x-loom-client']) ??
         parseLoomClient(req.headers['x-context-loom-client']) ??
         routeClient;
+      const codexHeaderAttr =
+        client === 'codex' ? extractCodexHeaderAttribution(req.headers) : undefined;
+      let sessionHeader =
+        req.headers['x-loom-session'] ??
+        req.headers['x-loom-session-id'] ??
+        req.headers['x-context-loom-session'] ??
+        req.headers['x-context-loom-session-id'] ??
+        codexHeaderAttr?.sessionId;
       const isPiClient = !client || client === 'pi';
-      const purpose = parseLoomPurpose(req.headers['x-loom-purpose']);
-      const origin = parseDshOrigin(req.headers['x-loom-origin']);
-      const parentSession = parseLoomParentSession(req.headers['x-loom-parent-session']);
+      const purpose = parseLoomPurpose(req.headers['x-loom-purpose']) ?? codexHeaderAttr?.purpose;
+      const origin = parseDshOrigin(req.headers['x-loom-origin']) ?? codexHeaderAttr?.origin;
+      const parentSession =
+        parseLoomParentSession(req.headers['x-loom-parent-session']) ??
+        codexHeaderAttr?.parentSession;
       const captureHeader = req.headers['x-loom-pi-capture'];
       const requestId = req.headers['x-loom-request-id'];
       const piRequestId =
@@ -430,22 +547,25 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
           ? requestId
           : undefined;
       const piCapture = piRequestId && isPiCapture(captureHeader) ? captureHeader : undefined;
-      if (typeof sessionHeader === 'string') {
+      const trackSessionActivity = (sid: string) => {
         // A cleanup that is already running must give way to this request; the cleanup re-checks
         // activity before it removes anything and retains the data if the session is busy.
         const cleanupActivity = getCleanupActivity();
-        if (cleanupActivity?.session === sessionHeader)
+        if (cleanupActivity?.session === sid)
           Atomics.compareExchange(cleanupActivity.state, 0, 0, 1);
-        if (!piCapture && isPiClient) sync.prioritizeSession(sessionHeader);
-        sessionRequests.set(sessionHeader, (sessionRequests.get(sessionHeader) ?? 0) + 1);
+        if (!piCapture && isPiClient) sync.prioritizeSession(sid);
+        sessionRequests.set(sid, (sessionRequests.get(sid) ?? 0) + 1);
         let released = false;
         releaseRequest = () => {
           if (released) return;
           released = true;
-          const count = (sessionRequests.get(sessionHeader) ?? 1) - 1;
-          if (count === 0) sessionRequests.delete(sessionHeader);
-          else sessionRequests.set(sessionHeader, count);
+          const count = (sessionRequests.get(sid) ?? 1) - 1;
+          if (count === 0) sessionRequests.delete(sid);
+          else sessionRequests.set(sid, count);
         };
+      };
+      if (typeof sessionHeader === 'string') {
+        trackSessionActivity(sessionHeader);
       }
       let body: Buffer | null | undefined = await readRequestBody(
         req,
@@ -456,9 +576,14 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       );
       if (!body) return;
       const requestBytes = body.length;
+      const decompressed = decompressRequestBody(body, req.headers['content-encoding'], LIMIT);
+      if (!decompressed.ok) {
+        json(res, decompressed.status, { error: decompressed.error });
+        return;
+      }
       let payload: Record<string, unknown> | undefined;
       try {
-        payload = object(JSON.parse(body.toString('utf8')));
+        payload = object(JSON.parse(decompressed.buffer.toString('utf8')));
         if (
           !Array.isArray(payload.messages) &&
           !(
@@ -475,6 +600,13 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
             'Expected a Chat Completions/Anthropic messages, Responses, or Google Interactions input JSON request',
         });
         return;
+      }
+      if (typeof sessionHeader !== 'string' && client === 'codex') {
+        const promptCacheKey = validCodexSessionId(payload.prompt_cache_key);
+        if (promptCacheKey) {
+          sessionHeader = promptCacheKey;
+          trackSessionActivity(promptCacheKey);
+        }
       }
       const requestStream = payload.stream === true;
       // Provider retries share a Pi ID; every HTTP arrival is a separate upstream attempt.
@@ -530,6 +662,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       let forwardedPayload: Record<string, unknown> | undefined = payload;
       let forwardedBody: Buffer | undefined = body;
       let forwardedBytes = requestBytes;
+      let forwardedBodyRewritten = false;
       let appliedContextEdit: AppliedContextEditSummary | undefined;
       if (contextEdits && !sessionId.startsWith('unassigned-')) {
         const cached = await contextEdits.getForProxy(sessionId);
@@ -548,6 +681,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
               forwardedPayload = rewritten.payload;
               forwardedBody = Buffer.from(JSON.stringify(rewritten.payload), 'utf8');
               forwardedBytes = forwardedBody.length;
+              forwardedBodyRewritten = true;
             }
           } catch (error) {
             warnError(
@@ -676,6 +810,9 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
           typeof hopHeader === 'string' ? `${hopHeader},${proxyLoopId}` : proxyLoopId;
       }
       headers.host = upstream.host;
+      if (forwardedBodyRewritten) {
+        delete headers['content-encoding'];
+      }
       headers['content-length'] = String(forwardedBytes);
       headers['accept-encoding'] = 'identity';
       // Warm the dedicated decode worker while upstream runs so the first response (or a tight
