@@ -1078,3 +1078,76 @@ test('the last good overview remains available after writes, deletes, and restar
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('homeSummaryPage availableAgents lists only agent categories present in the database per view', () => {
+  fixture((store) => {
+    drain(store);
+    assert.deepEqual(store.homeSummaryPage(0, 20).availableAgents, []);
+
+    const finish = (id: string, model: string) =>
+      store.complete(id, {
+        status: 'complete',
+        rawResponse: 'raw',
+        response: { model, messages: [{ role: 'assistant', content: 'ok' }] },
+        summary: { responseModel: model, complete: true },
+      });
+    store.create({
+      id: 'dsh-1',
+      sessionId: 'sess-dsh',
+      createdAt: '2026-12-27T01:00:00Z',
+      request: { messages: [{ role: 'user', content: 'Shared Title' }] },
+      summary: { client: 'dsh', firstUser: 'Shared Title', model: 'deepseek-chat' },
+    });
+    finish('dsh-1', 'deepseek-chat');
+    store.putPiSource({
+      id: 'pi-src-1',
+      sessionId: 'sess-pi',
+      path: '/pi/sess-pi.jsonl',
+      root: '/pi',
+      identity: 'pi-id-1',
+      status: 'available',
+    });
+    store.create({
+      id: 'pi-1',
+      sessionId: 'sess-pi',
+      createdAt: '2026-12-27T01:30:00Z',
+      request: { messages: [{ role: 'user', content: 'Shared Title' }] },
+      summary: { firstUser: 'Shared Title', model: 'claude-sonnet-4-6' },
+    });
+    finish('pi-1', 'claude-sonnet-4-6');
+    store.create({
+      id: 'codex-1',
+      sessionId: 'sess-codex',
+      createdAt: '2026-12-27T02:00:00Z',
+      request: { messages: [{ role: 'user', content: 'Codex Task' }] },
+      summary: { client: 'codex', firstUser: 'Codex Task', model: 'gpt-5.3-codex' },
+    });
+    finish('codex-1', 'gpt-5.3-codex');
+    drain(store);
+
+    // Fast path, agent-filtered path, and duplicate-group path all report the view's present agents.
+    assert.deepEqual(store.homeSummaryPage(0, 20).availableAgents, ['pi', 'dsh', 'codex']);
+    assert.deepEqual(
+      store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'active', '', '', '', '', 'dsh')
+        .availableAgents,
+      ['pi', 'dsh', 'codex'],
+    );
+    assert.deepEqual(
+      store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'active', '', '', '', 'duplicates')
+        .availableAgents,
+      ['pi', 'dsh', 'codex'],
+    );
+    assert.deepEqual(
+      store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').availableAgents,
+      [],
+    );
+
+    // Moving the Codex session to Trash updates both active and trash agent lists.
+    store.deleteHomeSessions([{ sessionId: 'sess-codex', key: 'session:sess-codex' }]);
+    drain(store);
+    assert.deepEqual(store.homeSummaryPage(0, 20).availableAgents, ['pi', 'dsh']);
+    assert.deepEqual(store.homeSummaryPage(0, 20, 'updated', 'desc', '', 'trash').availableAgents, [
+      'codex',
+    ]);
+  });
+});

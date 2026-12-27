@@ -11,7 +11,7 @@
 - Hardened agent and Pi history sync (`agent-sync` / `pi-sync`) by queueing concurrent scans instead of merging them, releasing queued scan counts on rejection, rolling back source identity so interrupted turn imports are retried, and preventing reconciled or deleted DSH/agent captures from resurrecting or leaking out of Trash.
 - Fixed Home session cost sorting for legacy cached rows, prevented stale explicit trash keys from matching unrelated rows of the same session, and fixed foreign-listener handling in `loom wrap --no-start` and offline CLI commands.
 - Fixed diagnostic log tailing to retain drained cursors across transient open errors and advance byte offsets after discarding cross-chunk oversized lines.
-- Fixed Web UI home overview redraws on container resize and Settings close, and assigned zero-width boundary content edits to a single section.
+- Fixed Web UI home overview redraws on container resize and Settings close, assigned zero-width boundary content edits to a single section, and populated the Home table's Agent filter dropdown dynamically with only the agent categories present in the database.
 
 ## [0.1.8] - 2026-12-27
 

@@ -22,6 +22,20 @@ import { isTemporaryWorkspace } from './temporary-workspace.ts';
 export type HomeSessionView = 'active' | 'trash';
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
 export type HomeSessionAgentFilter = '' | KnownAgentId | 'proxy';
+export type HomeSessionAgentKind = Exclude<HomeSessionAgentFilter, ''>;
+const HOME_AGENT_ORDER: readonly HomeSessionAgentKind[] = [
+  'pi',
+  'dsh',
+  'hermes',
+  'claude-code',
+  'codex',
+  'opencode',
+  'gemini-cli',
+  'proxy',
+];
+const HOME_AGENT_ORDER_INDEX = new Map<HomeSessionAgentKind, number>(
+  HOME_AGENT_ORDER.map((agent, index) => [agent, index]),
+);
 export type HomeSessionQuickFilter =
   | ''
   | 'duplicates'
@@ -829,6 +843,48 @@ export class HomeIndex {
     return targets;
   }
 
+  private availableAgentsForView(view: HomeSessionView): HomeSessionAgentKind[] {
+    const filter =
+      view === 'trash'
+        ? "json_extract(summary, '$.loomDeleted') = 1"
+        : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT
+          CASE
+            WHEN json_extract(summary, '$.agentSource.agent') IN ('pi','dsh','hermes','claude-code','codex','opencode','gemini-cli')
+              THEN json_extract(summary, '$.agentSource.agent')
+            WHEN json_extract(summary, '$.client') IN ('pi','dsh','hermes','claude-code','codex','opencode','gemini-cli')
+              THEN json_extract(summary, '$.client')
+            WHEN json_extract(summary, '$.dshSource') IS NOT NULL
+              OR (json_extract(summary, '$.dshFileArchived') IS NOT NULL AND json_extract(summary, '$.dshFileArchived') <> 0)
+              OR json_extract(summary, '$.trashKind') = 'dsh'
+              THEN 'dsh'
+            WHEN json_extract(summary, '$.source') IS NOT NULL
+              OR (json_extract(summary, '$.sourceId') IS NOT NULL AND json_extract(summary, '$.sourceId') <> '')
+              OR (json_extract(summary, '$.piCapture') IS NOT NULL AND json_extract(summary, '$.piCapture') <> 0)
+              OR json_extract(summary, '$.trashKind') = 'pi'
+              THEN 'pi'
+            ELSE 'proxy'
+          END AS agent
+        FROM home_session_rows
+        WHERE ${filter}`,
+      )
+      .all() as Array<{ agent?: unknown }>;
+    const found: HomeSessionAgentKind[] = [];
+    for (const row of rows) {
+      if (isHomeSessionAgentFilter(row.agent) && row.agent !== '') {
+        found.push(row.agent);
+      }
+    }
+    found.sort(
+      (a, b) =>
+        (HOME_AGENT_ORDER_INDEX.get(a) ?? Number.MAX_SAFE_INTEGER) -
+        (HOME_AGENT_ORDER_INDEX.get(b) ?? Number.MAX_SAFE_INTEGER),
+    );
+    return found;
+  }
+
   page(
     page: number,
     limit: number,
@@ -892,6 +948,7 @@ export class HomeIndex {
         .get() as { active_pi_total?: number; trash_pi_total?: number } | undefined;
       const globalActivePiTotal = Number(globalPiCounts?.active_pi_total ?? 0);
       const globalTrashPiTotal = Number(globalPiCounts?.trash_pi_total ?? 0);
+      const availableAgents = this.availableAgentsForView(view);
       if (duplicateMode) {
         let activeTotal = 0;
         let trashTotal = 0;
@@ -1158,6 +1215,7 @@ export class HomeIndex {
           unresolvedTitleSessions,
           groups: pagedGroups,
           workspaces,
+          availableAgents,
           rows: pagedGroups.flatMap((group) => group.rows),
           generatedAt,
           revision: this.revision(),
@@ -1264,6 +1322,7 @@ export class HomeIndex {
           selectableCodexTotal,
           selectableLoomTotal,
           workspaces,
+          availableAgents,
           rows: rows.map((row) => {
             const parsed = JSON.parse(String(row.summary)) as HomeSessionRow;
             return parsed.cwd === undefined && row.cwd !== null
@@ -1409,6 +1468,7 @@ export class HomeIndex {
         selectableCodexTotal,
         selectableLoomTotal,
         workspaces,
+        availableAgents,
         rows: matched,
         generatedAt,
         revision: this.revision(),

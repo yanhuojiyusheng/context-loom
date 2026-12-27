@@ -3,6 +3,7 @@ import {
   createSessionAgentCell,
   isSessionAgentFilter,
   resolveSessionAgent,
+  type SessionAgentKind,
 } from './agent-icon.js';
 import { activeChartModelFilter, clearChartModelFilter, renderOverview } from './charts.js';
 import {
@@ -135,6 +136,7 @@ let selectOlderDuplicatesMatching = false;
 let sessionWorkspace = '';
 let homeRenderedWorkspace = '';
 let homeWorkspaces: HomeWorkspaceSummary[] = [];
+let homeAvailableAgents: SessionAgentKind[] = [];
 let homeSessionTotal = 0;
 let homeTrashTotal = 0;
 let homeSelectableTotal = 0;
@@ -330,6 +332,55 @@ export function syncHomeModelFilter(): void {
   if (homeEnv.getSessionId() === null) void homeEnv.onRefresh();
 }
 
+const homeAgentOrder: readonly SessionAgentKind[] = [
+  'pi',
+  'dsh',
+  'hermes',
+  'claude-code',
+  'codex',
+  'opencode',
+  'gemini-cli',
+  'proxy',
+];
+const homeAgentOrderIndex = new Map<SessionAgentKind, number>(
+  homeAgentOrder.map((agent, index) => [agent, index]),
+);
+
+function normalizeAvailableAgents(values: Iterable<unknown>): SessionAgentKind[] {
+  const unique = new Set<SessionAgentKind>();
+  for (const value of values) {
+    if (typeof value === 'string' && isSessionAgentFilter(value) && value !== '') {
+      unique.add(value);
+    }
+  }
+  return [...unique].sort(
+    (a, b) =>
+      (homeAgentOrderIndex.get(a) ?? Number.MAX_SAFE_INTEGER) -
+      (homeAgentOrderIndex.get(b) ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
+function agentFilterOptionLabel(agent: SessionAgentKind): string {
+  switch (agent) {
+    case 'pi':
+      return 'Pi';
+    case 'dsh':
+      return 'DSH';
+    case 'hermes':
+      return 'Hermes';
+    case 'claude-code':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex';
+    case 'opencode':
+      return 'OpenCode';
+    case 'gemini-cli':
+      return 'Gemini CLI';
+    case 'proxy':
+      return t('代理', 'Proxy');
+  }
+}
+
 function agentFilterLabel(agent: HomeSessionAgentFilter): string {
   return agentDisplayLabel(agent);
 }
@@ -337,17 +388,29 @@ function agentFilterLabel(agent: HomeSessionAgentFilter): string {
 function renderAgentFilterControl(): void {
   const { sessionAgentSelect } = controls();
   if (!sessionAgentSelect) return;
+  const options: HTMLOptionElement[] = [];
+  const allOption = node('option', 'Agent');
+  allOption.value = '';
+  options.push(allOption);
+  let selectedFound = sessionAgentFilter === '';
+  for (const agent of homeAvailableAgents) {
+    if (agent === sessionAgentFilter) selectedFound = true;
+    const option = node('option', agentFilterOptionLabel(agent));
+    option.value = agent;
+    options.push(option);
+  }
+  if (!selectedFound && sessionAgentFilter) {
+    const fallback = node('option', agentFilterOptionLabel(sessionAgentFilter));
+    fallback.value = sessionAgentFilter;
+    options.push(fallback);
+  }
+  sessionAgentSelect.replaceChildren(...options);
   sessionAgentSelect.value = sessionAgentFilter;
   const label = agentFilterLabel(sessionAgentFilter);
   sessionAgentSelect.setAttribute('aria-label', t('按 Agent 筛选', 'Filter by Agent'));
   sessionAgentSelect.title = sessionAgentFilter
     ? t(`当前仅显示来自「${label}」的会话`, `Showing sessions from ${label}`)
     : t('按 Agent 筛选', 'Filter by Agent');
-  const proxyOption =
-    typeof sessionAgentSelect.querySelector === 'function'
-      ? (sessionAgentSelect.querySelector('option[value="proxy"]') as HTMLOptionElement | null)
-      : null;
-  if (proxyOption) proxyOption.textContent = t('代理', 'Proxy');
   if (sessionAgentFilter) addClass(sessionAgentSelect, 'is-filtered');
   else removeClass(sessionAgentSelect, 'is-filtered');
   const headerCell = sessionAgentSelect.parentElement;
@@ -4017,6 +4080,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     olderDuplicateLoomOnlyNewestPiTotal?: number;
     groups?: HomeDuplicateGroup[];
     workspaces?: HomeWorkspaceSummary[];
+    availableAgents?: SessionAgentKind[];
     sources: PiSource[];
     records: Summary[];
     hidden: PiSource[];
@@ -4066,6 +4130,13 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
           ? Math.max(0, rawSelectable - rawSelectablePi)
           : null;
     const nextWorkspaces = Array.isArray(page.workspaces) ? page.workspaces : [];
+    const fallbackAgentRows =
+      Array.isArray(page.groups) && page.groups.length > 0
+        ? page.groups.flatMap((group) => group.rows)
+        : page.rows;
+    const nextAvailableAgents = Array.isArray(page.availableAgents)
+      ? normalizeAvailableAgents(page.availableAgents)
+      : normalizeAvailableAgents(fallbackAgentRows.map((row) => resolveSessionAgent(row)));
     const duplicateFilter =
       requestQuickFilter === 'duplicates' && Array.isArray(page.groups)
         ? applyPendingDuplicateGroups(
@@ -4342,6 +4413,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         homeSelectableLoomTotal,
         homePiHistoryTotal,
         homeWorkspaces,
+        homeAvailableAgents,
         homeState.rowsStale,
         homeState.rowsPending,
         homeState.hiddenSources,
@@ -4371,6 +4443,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
         effective.selectableLoomTotal,
         rawPiHistoryTotal,
         nextWorkspaces,
+        nextAvailableAgents,
         page.stale,
         page.pending,
         page.hidden ?? [],
@@ -4413,6 +4486,7 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     homeSelectableLoomTotal = effective.selectableLoomTotal;
     homePiHistoryTotal = rawPiHistoryTotal;
     homeWorkspaces = nextWorkspaces;
+    homeAvailableAgents = nextAvailableAgents;
     homeState.rowsStale = page.stale ?? false;
     homeState.rowsPending = page.pending ?? 0;
     homeState.hiddenSources = page.hidden ?? [];
@@ -4466,12 +4540,27 @@ export async function refreshHomeSessions(isCurrentSeq: () => boolean): Promise<
     void homeEnv.onRefresh();
     return;
   }
+  const legacyAgents = normalizeAvailableAgents([
+    ...page.records.map((item) =>
+      resolveSessionAgent({
+        client: item.client,
+        piCapture: item.piCapture,
+        sourceId: item.source === 'pi-history' || item.source === 'pi-offline' ? 'pi' : null,
+      }),
+    ),
+    ...page.sources.map((source) => resolveSessionAgent({ source })),
+  ]);
   const contentChanged =
     totalChanged ||
-    JSON.stringify([piState.sources, homeEnv.getRecords(), homeState.hiddenSources]) !==
-      JSON.stringify([page.sources, page.records, page.hidden ?? []]);
+    JSON.stringify([
+      piState.sources,
+      homeEnv.getRecords(),
+      homeState.hiddenSources,
+      homeAvailableAgents,
+    ]) !== JSON.stringify([page.sources, page.records, page.hidden ?? [], legacyAgents]);
   const orderChanged = JSON.stringify(homeSessionOrder) !== JSON.stringify(nextOrder);
   homeSessionOrder = nextOrder;
+  homeAvailableAgents = legacyAgents;
   piState.sources = page.sources;
   homeState.hiddenSources = page.hidden ?? [];
   if (contentChanged) renderPiSync(piState.latestSyncStatus);

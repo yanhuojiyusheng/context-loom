@@ -8276,6 +8276,89 @@ test('home table Agent column renders Pi, DSH, and Proxy badges on regular and d
   assert.doesNotMatch(agentSelect.className, /\bis-filtered\b/);
 });
 
+test('home agent dropdown renders only agent categories present in the database', async () => {
+  const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const dshOnlyPath =
+    '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary&agent=dsh';
+  let availableAgents: string[] = ['pi', 'dsh'];
+  const piRow = {
+    key: 'session:pi-only',
+    sessionId: 'pi-only',
+    sourceId: 'src-pi',
+    source: { id: 'src-pi', sessionId: 'pi-only', name: 'Pi Session', status: 'available' },
+    conflict: false,
+    sessionName: 'Pi Session',
+    firstUser: 'Pi Session',
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    model: 'claude-sonnet-4-6',
+    updated: '2026-12-27T05:00:00Z',
+    cost: { amount: 0.01, covered: 1, count: 1 },
+  };
+  const dshRow = {
+    key: 'session:dsh-only',
+    sessionId: 'dsh-only',
+    sourceId: null,
+    conflict: false,
+    client: 'dsh',
+    sessionName: 'DSH Session',
+    firstUser: 'DSH Session',
+    requests: 1,
+    interrupted: 0,
+    tokens: 100,
+    tokenCount: 1,
+    model: 'deepseek-chat',
+    updated: '2026-12-27T06:00:00Z',
+    cost: { amount: 0.01, covered: 1, count: 1 },
+  };
+  const app = await page('', [], undefined, [], {
+    [activePath]: () => ({
+      format: 'summary',
+      total: availableAgents.includes('dsh') ? 2 : 1,
+      trashTotal: 0,
+      selectableTotal: availableAgents.includes('dsh') ? 2 : 1,
+      rows: availableAgents.includes('dsh') ? [dshRow, piRow] : [piRow],
+      workspaces: [],
+      availableAgents,
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
+    [dshOnlyPath]: () => ({
+      format: 'summary',
+      total: availableAgents.includes('dsh') ? 1 : 0,
+      trashTotal: 0,
+      selectableTotal: availableAgents.includes('dsh') ? 1 : 0,
+      rows: availableAgents.includes('dsh') ? [dshRow] : [],
+      workspaces: [],
+      availableAgents,
+      hidden: [],
+      pending: 0,
+      stale: false,
+    }),
+  });
+
+  const agentSelect = app.el('session-agent-filter');
+  const optionValues = () => agentSelect.children.map((opt) => opt.value);
+  assert.deepEqual(optionValues(), ['', 'pi', 'dsh']);
+
+  // Selecting an agent that later disappears from the DB keeps a fallback option until cleared.
+  availableAgents = ['pi'];
+  agentSelect.value = 'dsh';
+  agentSelect.listeners.change?.();
+  await tick();
+  assert.deepEqual(optionValues(), ['', 'pi', 'dsh']);
+  assert.equal(agentSelect.value, 'dsh');
+
+  // Clearing back to All removes the absent agent from the dropdown.
+  agentSelect.value = '';
+  agentSelect.listeners.change?.();
+  await tick();
+  assert.deepEqual(optionValues(), ['', 'pi']);
+});
+
 test('delete and purge modals support selecting Loom-only or Pi-history category', async () => {
   const activePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
   const trashPath =
