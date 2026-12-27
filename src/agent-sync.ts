@@ -249,15 +249,22 @@ class SingleAgentSyncRunner {
           } finally {
             if (!importComplete) {
               // Turns are not all imported (stopped or threw): roll identity/size/mtime back to the
-              // previous source (or a non-matching sentinel) so the next scan cannot skip it.
-              await this.storage
-                .upsertAgentSource({
-                  ...sourceInput,
-                  identity: existing?.identity ?? '',
-                  size: existing?.size ?? 0,
-                  mtimeMs: existing?.mtimeMs ?? 0,
-                })
-                .catch(() => {});
+              // previous available source when that still forces a retry; otherwise use a
+              // non-matching sentinel so the next scan cannot skip the incomplete import.
+              const restoreIdentity = existing?.identity ?? '';
+              const restoreSize = existing?.size ?? 0;
+              const restoreMtimeMs = existing?.mtimeMs ?? 0;
+              const restoreMatchesArtifact =
+                restoreIdentity === artifact.identity &&
+                restoreSize === artifact.size &&
+                Math.abs(restoreMtimeMs - artifact.mtimeMs) < 1;
+              const canRestore = existing?.status === 'available' && !restoreMatchesArtifact;
+              await this.storage.upsertAgentSource({
+                ...sourceInput,
+                identity: canRestore ? restoreIdentity : '',
+                size: canRestore ? restoreSize : 0,
+                mtimeMs: canRestore ? restoreMtimeMs : 0,
+              });
             }
           }
           if (!importComplete) break;
