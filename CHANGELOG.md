@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Exempted `/proxy/` passthrough requests from the local HTTP read deadline so slow upstream streaming responses are not cut off prematurely.
+- Improved context-edit lookup reliability on both HTTP proxy and Hermes middleware routes by routing lookups through the read pool, recording skipped/invalidated lookup summaries, and raising Hermes's default `rewrite_timeout_ms` to `1000 ms`.
+- Fixed Codex CLI managed `config.toml` updates to treat `[[array-of-tables]]` headers as table boundaries, roll back `config.toml` and state files if `hooks.json` installation fails, and warn instead of claiming restoration when managed state is missing or unreadable on disconnect.
+- Fixed DSH proxy liveness probing to re-probe Context Loom with a short TTL when `autoStart` is disabled, and fixed Hermes `/loom` session links to emit URL-encoded `?session=` query parameters.
+- Hardened agent and Pi history sync (`agent-sync` / `pi-sync`) by queueing concurrent scans instead of merging them, releasing queued scan counts on rejection, rolling back source identity so interrupted turn imports are retried, and preventing reconciled or deleted DSH/agent captures from resurrecting or leaking out of Trash.
+- Fixed Home session cost sorting for legacy cached rows, prevented stale explicit trash keys from matching unrelated rows of the same session, and fixed foreign-listener handling in `loom wrap --no-start` and offline CLI commands.
+- Fixed diagnostic log tailing to retain drained cursors across transient open errors and advance byte offsets after discarding cross-chunk oversized lines.
+- Fixed Web UI home overview redraws on container resize and Settings close, and assigned zero-width boundary content edits to a single section.
+
 ## [0.1.8] - 2026-12-27
 
 ### New Features

@@ -394,7 +394,7 @@ export function matchingPathChanges(
     for (const change of parentChanges) {
       if (!change.range) continue;
       const { start, end } = change.range;
-      // 非零宽差异只投影到有非空交集的 section；零宽差异落在边界时只归左侧 section。
+      // Non-empty ranges project only onto intersecting sections; zero-width boundary edits belong only to the left section.
       const matches =
         start === end
           ? (start === 0 && sectionRange.start === 0) ||
