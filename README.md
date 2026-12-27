@@ -19,6 +19,16 @@ Status: **v0.1.7**
 <a href="https://github.com/yanhuojiyusheng/context-loom"><img src="https://img.shields.io/badge/GitHub-yanhuojiyusheng%2Fcontext--loom-181717?style=flat-square&logo=github" alt="GitHub"></a>
 </p>
 
+<p align="center">
+<a href="https://pi.dev" title="Pi Coding Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/deepseek-ai/deepseek-harness" title="DeepSeek Harness (DSH)"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="28" height="28" alt="DeepSeek Harness (DSH)"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://hermesagent.com" title="Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://opencode.ai" title="OpenCode"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/openai/codex" title="Codex CLI"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a>
+</p>
+
+<sub>Supported Agents: <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-integration.md">Pi</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md">DeepSeek Harness (DSH)</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md">Hermes Agent</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md">OpenCode</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md">Codex CLI</a> &nbsp;|&nbsp; Protocols: OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
+
 </div>
 
 ## Quick start
