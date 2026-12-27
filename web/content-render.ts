@@ -394,8 +394,13 @@ export function matchingPathChanges(
     for (const change of parentChanges) {
       if (!change.range) continue;
       const { start, end } = change.range;
-      if (end < sectionRange.start || start > sectionRange.end) continue;
-      if (start === end && (start < sectionRange.start || start > sectionRange.end)) continue;
+      // 非零宽差异只投影到有非空交集的 section；零宽差异落在边界时只归左侧 section。
+      const matches =
+        start === end
+          ? (start === 0 && sectionRange.start === 0) ||
+            (start > sectionRange.start && start <= sectionRange.end)
+          : end > sectionRange.start && start < sectionRange.end;
+      if (!matches) continue;
       claimed?.add(change);
       const localStart = Math.max(0, start - sectionRange.start);
       const localEnd = Math.min(sectionRange.end - sectionRange.start, end - sectionRange.start);
