@@ -3,6 +3,10 @@ import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
 import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
+import {
+  createOpenCodeHistoryAdapter,
+  type OpenCodeCliRunner,
+} from './adapters/opencode-adapter.ts';
 import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { parseAgentId } from './agent-registry.ts';
@@ -14,6 +18,7 @@ import { configuredDshRoots } from './dsh-history.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import { configuredHermesRoots } from './hermes-history.ts';
 import type { EncodeOptions } from './json-encode.ts';
+import { configuredOpenCodeRoots } from './opencode-history.ts';
 import { piContextRequest } from './pi-current-context.ts';
 import { configuredPiMaxFileBytes, piCurrentMaxBytes } from './pi-current-limits.ts';
 import type { PiRecord } from './pi-history.ts';
@@ -80,6 +85,8 @@ export function createLoomServer({
   dshRoots,
   hermesRoots,
   hermesCliRunner,
+  opencodeRoots,
+  opencodeCliRunner,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -99,7 +106,10 @@ export function createLoomServer({
   hermesRoots?: string[];
   /** Optional Hermes CLI runner override for deferred Trash purge (primarily for tests). */
   hermesCliRunner?: HermesCliRunner;
-  /** Additional local history adapters registered alongside the built-in DSH/Hermes adapters. */
+  opencodeRoots?: string[];
+  /** Optional OpenCode CLI runner override for deferred Trash purge (primarily for tests). */
+  opencodeCliRunner?: OpenCodeCliRunner;
+  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
@@ -127,6 +137,7 @@ export function createLoomServer({
   ];
   const resolvedDshRoots = dshRoots ?? configuredDshRoots();
   const resolvedHermesRoots = hermesRoots ?? configuredHermesRoots();
+  const resolvedOpenCodeRoots = opencodeRoots ?? configuredOpenCodeRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -159,6 +170,10 @@ export function createLoomServer({
     createHermesHistoryAdapter({
       roots: resolvedHermesRoots,
       ...(hermesCliRunner ? { cliRunner: hermesCliRunner } : {}),
+    }),
+    createOpenCodeHistoryAdapter({
+      roots: resolvedOpenCodeRoots,
+      ...(opencodeCliRunner ? { cliRunner: opencodeCliRunner } : {}),
     }),
     ...(agentAdapters ?? []),
   ];
