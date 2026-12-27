@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { isKnownAgentId, type KnownAgentId } from './agent-registry.ts';
+import { isKnownAgentId, KNOWN_AGENT_IDS, type KnownAgentId } from './agent-registry.ts';
 import type { ArchivedLocalMeta } from './agent-trash.ts';
 import { effectiveCostCacheVersion } from './cost.ts';
 import { modelLabel, providerLabel } from './cost-summary.ts';
@@ -849,13 +849,14 @@ export class HomeIndex {
       view === 'trash'
         ? "json_extract(summary, '$.loomDeleted') = 1"
         : "COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1";
+    const knownAgentSqlList = KNOWN_AGENT_IDS.map((id) => `'${id}'`).join(',');
     const rows = this.db
       .prepare(
         `SELECT DISTINCT
           CASE
-            WHEN json_extract(summary, '$.agentSource.agent') IN ('pi','dsh','hermes','claude-code','codex','opencode','gemini-cli')
+            WHEN json_extract(summary, '$.agentSource.agent') IN (${knownAgentSqlList})
               THEN json_extract(summary, '$.agentSource.agent')
-            WHEN json_extract(summary, '$.client') IN ('pi','dsh','hermes','claude-code','codex','opencode','gemini-cli')
+            WHEN json_extract(summary, '$.client') IN (${knownAgentSqlList})
               THEN json_extract(summary, '$.client')
             WHEN json_extract(summary, '$.dshSource') IS NOT NULL
               OR (json_extract(summary, '$.dshFileArchived') IS NOT NULL AND json_extract(summary, '$.dshFileArchived') <> 0)

@@ -5,6 +5,10 @@ import { type CodexCliRunner, createCodexHistoryAdapter } from './adapters/codex
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
 import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
 import {
+  createOpenClawHistoryAdapter,
+  type OpenClawCliRunner,
+} from './adapters/openclaw-adapter.ts';
+import {
   createOpenCodeHistoryAdapter,
   type OpenCodeCliRunner,
 } from './adapters/opencode-adapter.ts';
@@ -20,6 +24,7 @@ import { configuredDshRoots } from './dsh-history.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import { configuredHermesRoots } from './hermes-history.ts';
 import type { EncodeOptions } from './json-encode.ts';
+import { configuredOpenClawRoots } from './openclaw-history.ts';
 import { configuredOpenCodeRoots } from './opencode-history.ts';
 import { piContextRequest } from './pi-current-context.ts';
 import { configuredPiMaxFileBytes, piCurrentMaxBytes } from './pi-current-limits.ts';
@@ -93,6 +98,8 @@ export function createLoomServer({
   opencodeCliRunner,
   codexRoots,
   codexCliRunner,
+  openclawRoots,
+  openclawCliRunner,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -118,7 +125,10 @@ export function createLoomServer({
   codexRoots?: string[];
   /** Optional Codex CLI runner override for deferred Trash purge (primarily for tests). */
   codexCliRunner?: CodexCliRunner;
-  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex adapters. */
+  openclawRoots?: string[];
+  /** Optional OpenClaw CLI runner override for deferred Trash purge (primarily for tests). */
+  openclawCliRunner?: OpenClawCliRunner;
+  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex/OpenClaw adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
@@ -148,6 +158,7 @@ export function createLoomServer({
   const resolvedHermesRoots = hermesRoots ?? configuredHermesRoots();
   const resolvedOpenCodeRoots = opencodeRoots ?? configuredOpenCodeRoots();
   const resolvedCodexRoots = codexRoots ?? configuredCodexRoots();
+  const resolvedOpenClawRoots = openclawRoots ?? configuredOpenClawRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -188,6 +199,10 @@ export function createLoomServer({
     createCodexHistoryAdapter({
       roots: resolvedCodexRoots,
       ...(codexCliRunner ? { cliRunner: codexCliRunner } : {}),
+    }),
+    createOpenClawHistoryAdapter({
+      roots: resolvedOpenClawRoots,
+      ...(openclawCliRunner ? { cliRunner: openclawCliRunner } : {}),
     }),
     ...(agentAdapters ?? []),
   ];
