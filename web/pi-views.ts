@@ -224,6 +224,15 @@ export function markClientBadge(element: HTMLElement, client: Summary['client'])
       'Hermes Agent session captured by the Context Loom plugin or synced from local state.db.',
     );
     element.append(badge);
+    return;
+  }
+  if (client === 'opencode') {
+    const badge = node('small', 'OpenCode', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'OpenCode 会话，由 Context Loom 插件捕获或从本地 opencode.db 同步。',
+      'OpenCode session captured by the Context Loom plugin or synced from local opencode.db.',
+    );
+    element.append(badge);
   }
 }
 

@@ -1035,6 +1035,14 @@ export class HomeIndex {
             ).length,
           0,
         );
+        const selectableOpenCodeTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows.filter(
+              (r) => r.agentSource?.agent === 'opencode' && r.agentSource?.status === 'available',
+            ).length,
+          0,
+        );
         const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
         const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
         const olderDuplicatePiTotal = allGroups.reduce(
@@ -1058,6 +1066,16 @@ export class HomeIndex {
               .slice(1)
               .filter(
                 (r) => r.agentSource?.agent === 'hermes' && r.agentSource?.status === 'available',
+              ).length,
+          0,
+        );
+        const olderDuplicateOpenCodeTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows
+              .slice(1)
+              .filter(
+                (r) => r.agentSource?.agent === 'opencode' && r.agentSource?.status === 'available',
               ).length,
           0,
         );
@@ -1103,6 +1121,7 @@ export class HomeIndex {
           selectablePiTotal,
           selectableDshTotal,
           selectableHermesTotal,
+          selectableOpenCodeTotal,
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
@@ -1110,6 +1129,7 @@ export class HomeIndex {
           olderDuplicatePiTotal,
           olderDuplicateDshTotal,
           olderDuplicateHermesTotal,
+          olderDuplicateOpenCodeTotal,
           olderDuplicateLoomTotal,
           olderDuplicatePiOnlyGroupTotal,
           olderDuplicatePiOnlyNewestPiTotal,
@@ -1148,10 +1168,12 @@ export class HomeIndex {
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.source.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_pi_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.dshSource.status') = 'available' AND json_extract(summary, '$.dshSource.backend') = 'jsonl' THEN 1 ELSE 0 END), 0) AS active_dsh_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'hermes' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_hermes_total,
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'opencode' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_opencode_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'hermes' OR json_extract(summary, '$.client') = 'hermes') THEN 1 ELSE 0 END), 0) AS trash_hermes_total
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'hermes' OR json_extract(summary, '$.client') = 'hermes') THEN 1 ELSE 0 END), 0) AS trash_hermes_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'opencode' OR json_extract(summary, '$.client') = 'opencode') THEN 1 ELSE 0 END), 0) AS trash_opencode_total
             FROM home_session_rows
             WHERE 1=1${cwdClause}`,
           )
@@ -1161,10 +1183,12 @@ export class HomeIndex {
               active_pi_total?: number;
               active_dsh_total?: number;
               active_hermes_total?: number;
+              active_opencode_total?: number;
               trash_total?: number;
               trash_pi_total?: number;
               trash_dsh_total?: number;
               trash_hermes_total?: number;
+              trash_opencode_total?: number;
             }
           | undefined;
         const workspaces = this.db
@@ -1187,14 +1211,17 @@ export class HomeIndex {
         const activePiTotal = Number(counts?.active_pi_total ?? 0);
         const activeDshTotal = Number(counts?.active_dsh_total ?? 0);
         const activeHermesTotal = Number(counts?.active_hermes_total ?? 0);
+        const activeOpenCodeTotal = Number(counts?.active_opencode_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
         const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
         const trashDshTotal = Number(counts?.trash_dsh_total ?? 0);
         const trashHermesTotal = Number(counts?.trash_hermes_total ?? 0);
+        const trashOpenCodeTotal = Number(counts?.trash_opencode_total ?? 0);
         const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
         const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
         const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
         const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
+        const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
         const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
@@ -1206,6 +1233,7 @@ export class HomeIndex {
           selectablePiTotal,
           selectableDshTotal,
           selectableHermesTotal,
+          selectableOpenCodeTotal,
           selectableLoomTotal,
           workspaces,
           rows: rows.map((row) => {
@@ -1225,10 +1253,12 @@ export class HomeIndex {
       let activePiTotal = 0;
       let activeDshTotal = 0;
       let activeHermesTotal = 0;
+      let activeOpenCodeTotal = 0;
       let trashTotal = 0;
       let trashPiTotal = 0;
       let trashDshTotal = 0;
       let trashHermesTotal = 0;
+      let trashOpenCodeTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
@@ -1278,6 +1308,11 @@ export class HomeIndex {
             (parsed.agentSource?.agent === 'hermes' || parsed.client === 'hermes')
           )
             trashHermesTotal++;
+          if (
+            parsed.trashKind === 'agent' &&
+            (parsed.agentSource?.agent === 'opencode' || parsed.client === 'opencode')
+          )
+            trashOpenCodeTotal++;
         } else {
           activeTotal++;
           if (parsed.source?.status === 'available') activePiTotal++;
@@ -1285,6 +1320,11 @@ export class HomeIndex {
             activeDshTotal++;
           if (parsed.agentSource?.agent === 'hermes' && parsed.agentSource?.status === 'available')
             activeHermesTotal++;
+          if (
+            parsed.agentSource?.agent === 'opencode' &&
+            parsed.agentSource?.status === 'available'
+          )
+            activeOpenCodeTotal++;
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
@@ -1315,6 +1355,7 @@ export class HomeIndex {
       const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
       const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
       const selectableHermesTotal = view === 'trash' ? trashHermesTotal : activeHermesTotal;
+      const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
       const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
@@ -1326,6 +1367,7 @@ export class HomeIndex {
         selectablePiTotal,
         selectableDshTotal,
         selectableHermesTotal,
+        selectableOpenCodeTotal,
         selectableLoomTotal,
         workspaces,
         rows: matched,

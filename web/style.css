@@ -1160,7 +1160,6 @@ header span {
   color: #10a37f;
 }
 .session-agent-pill.is-opencode {
-  padding-left: 8px;
   background: rgba(124, 58, 237, 0.12);
   border-color: rgba(124, 58, 237, 0.35);
   color: #7c3aed;
@@ -1195,6 +1194,13 @@ header span {
   border-radius: 4px;
   background: #1e1b18;
   color: #f59e0b;
+}
+.session-agent-icon.is-opencode {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #18122b;
+  color: #ede9fe;
 }
 .session-agent-icon svg {
   display: block;
@@ -4634,6 +4640,11 @@ p.request-metadata {
   background: #1e1b18;
   border-color: #78350f;
   color: #f59e0b;
+}
+.agent-icon.is-opencode {
+  background: #18122b;
+  border-color: #6d28d9;
+  color: #ede9fe;
 }
 .agent-icon svg {
   display: block;

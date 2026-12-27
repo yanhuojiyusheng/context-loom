@@ -20,6 +20,7 @@ import {
   detectAgentIntegrations,
   detectDshIntegration,
   detectHermesIntegration,
+  detectOpenCodeIntegration,
   detectPiIntegration,
   findExecutableOnPath,
   isHermesPluginEnabledInConfig,
@@ -378,13 +379,21 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
   for (const name of ['plugin.yaml', '__init__.py', '_client.py', '_state.py', 'README.md']) {
     writeFileSync(join(hermesSrcDir, name), `# ${name}\n`, 'utf8');
   }
+  const opencodeConfig = join(root, 'opencode-config');
+  const opencodeData = join(root, 'opencode-data');
+  createFakeExecutable(binDir, 'opencode');
+  const opencodeExtFile = join(root, 'extensions', 'opencode.js');
+  writeFileSync(opencodeExtFile, 'export default { id: "context-loom", setup() {} };\n', 'utf8');
 
   const agentDetection: AgentDetectionOptions = {
     env: { PATH: binDir },
     piAgentDir: piDir,
     dshHomeDir: dshHome,
     hermesHomeDir: hermesHome,
+    opencodeConfigDir: opencodeConfig,
+    opencodeDataDir: opencodeData,
     extensionFile: fakeExtension,
+    opencodeExtensionFile: opencodeExtFile,
     projectRootDir: root,
     runCommand: async (bin, args) => {
       if (bin.includes('hermes')) {
@@ -407,7 +416,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     },
   };
 
-  assert.equal(detectAgentIntegrations(agentDetection).length, 3);
+  assert.equal(detectAgentIntegrations(agentDetection).length, 4);
 
   const loom = createLoomServer({ dataDir, piRoots: [], agentDetection });
   try {
@@ -421,7 +430,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
       agents: AgentIntegrationStatus[];
       detectedAt: string;
     };
-    assert.equal(initial.agents.length, 3);
+    assert.equal(initial.agents.length, 4);
     assert.equal(initial.agents[0]?.id, 'pi');
     assert.equal(initial.agents[0]?.installed, true);
     assert.equal(initial.agents[0]?.connected, false);
@@ -431,6 +440,9 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     assert.equal(initial.agents[2]?.id, 'hermes');
     assert.equal(initial.agents[2]?.installed, true);
     assert.equal(initial.agents[2]?.connected, false);
+    assert.equal(initial.agents[3]?.id, 'opencode');
+    assert.equal(initial.agents[3]?.installed, true);
+    assert.equal(initial.agents[3]?.connected, false);
     assert.ok(initial.detectedAt);
 
     // 2. POST /api/agents/toggle for Pi connect & disconnect
@@ -494,6 +506,28 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     const hermesOff = (await hermesOffRes.json()) as { agent: AgentIntegrationStatus };
     assert.equal(hermesOff.agent.connected, false);
     assert.equal(existsSync(join(hermesHome, 'plugins', 'context-loom')), false);
+
+    // 3c. POST /api/agents/toggle for OpenCode managed shim connect & disconnect
+    const ocOnRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'opencode', enabled: true }),
+    });
+    assert.equal(ocOnRes.status, 200);
+    const ocOn = (await ocOnRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(ocOn.agent.connected, true);
+    assert.equal(ocOn.agent.connectionKind, 'managed-shim');
+    assert.equal(existsSync(join(opencodeConfig, 'plugins', 'context-loom.js')), true);
+
+    const ocOffRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'opencode', enabled: false }),
+    });
+    assert.equal(ocOffRes.status, 200);
+    const ocOff = (await ocOffRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(ocOff.agent.connected, false);
+    assert.equal(existsSync(join(opencodeConfig, 'plugins', 'context-loom.js')), false);
 
     // 4. Validation, method, and origin checks
     const badAgentRes = await fetch(`${base}/api/agents/toggle`, {
@@ -620,6 +654,78 @@ test('detectHermesIntegration and toggleAgentIntegration protect unmanaged Marke
       true,
       'Unmanaged Hermes plugin directory must not be deleted on disconnect',
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('detectOpenCodeIntegration and toggleAgentIntegration protect opencode.jsonc and unmanaged files', async () => {
+  const root = makeTempDir('loom-opencode-int-');
+  try {
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin, { recursive: true });
+    const configDir = join(root, 'config');
+    const dataDir = join(root, 'data');
+
+    const absent = detectOpenCodeIntegration({
+      env: { PATH: emptyBin },
+      opencodeConfigDir: configDir,
+      opencodeDataDir: dataDir,
+    });
+    assert.equal(absent.installed, false);
+    assert.equal(absent.canToggle, false);
+
+    // Detect opencode.jsonc plugin entry (with comments and trailing comma) and refuse clobbering it.
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, 'opencode.jsonc'),
+      `{\n  // User-configured plugin\n  "plugins": ["context-loom@0.1.7",],\n}\n`,
+      'utf8',
+    );
+    const configured = detectOpenCodeIntegration({
+      env: { PATH: emptyBin },
+      opencodeConfigDir: configDir,
+      opencodeDataDir: dataDir,
+    });
+    assert.equal(configured.installed, true);
+    assert.equal(configured.connected, true);
+    assert.equal(configured.connectionKind, 'opencode-plugin');
+    assert.equal(configured.canToggle, false);
+
+    await assert.rejects(
+      () =>
+        toggleAgentIntegration(
+          { agent: 'opencode', enabled: false },
+          { env: { PATH: emptyBin }, opencodeConfigDir: configDir, opencodeDataDir: dataDir },
+        ),
+      (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
+    );
+
+    // Disabled entry (`-context-loom`) should not count as connected.
+    writeFileSync(
+      join(configDir, 'opencode.jsonc'),
+      `{ "plugins": ["context-loom", "-context-loom"] }\n`,
+      'utf8',
+    );
+    const disabled = detectOpenCodeIntegration({
+      env: { PATH: emptyBin },
+      opencodeConfigDir: configDir,
+      opencodeDataDir: dataDir,
+    });
+    assert.equal(disabled.connected, false);
+    assert.equal(disabled.canToggle, true);
+
+    // Unmanaged plugins/context-loom.js must never be overwritten or deleted.
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(join(configDir, 'plugins', 'context-loom.js'), '// custom user code\n', 'utf8');
+    const unmanaged = detectOpenCodeIntegration({
+      env: { PATH: emptyBin },
+      opencodeConfigDir: configDir,
+      opencodeDataDir: dataDir,
+    });
+    assert.equal(unmanaged.connected, true);
+    assert.equal(unmanaged.connectionKind, 'unmanaged-file');
+    assert.equal(unmanaged.canToggle, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

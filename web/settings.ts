@@ -198,6 +198,18 @@ async function toggleAgentIntegrationAction(
               'Disconnected Hermes Agent plugin. Restart Hermes to unload.',
             ),
       );
+    } else if (agent === 'opencode') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 OpenCode 插件，OpenCode 会自动热重载（如未生效请重启 OpenCode）',
+              'Connected OpenCode plugin. OpenCode reloads plugins automatically (or restart OpenCode).',
+            )
+          : t(
+              '已断开 OpenCode 受管插件，重启 OpenCode 后完全卸载',
+              'Disconnected managed OpenCode plugin. Restart OpenCode if needed.',
+            ),
+      );
     } else {
       const profileName = profile ?? 'web';
       showToast(
@@ -368,6 +380,8 @@ function connectionKindLabel(kind: AgentConnectionKind): string {
       return t('DSH 组合包', 'DSH bundle');
     case 'hermes-plugin':
       return t('Hermes 插件', 'Hermes plugin');
+    case 'opencode-plugin':
+      return t('OpenCode 配置', 'OpenCode config');
     case 'unmanaged-file':
       return t('未受管文件', 'Unmanaged file');
     default:
@@ -436,6 +450,28 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
       return t(
         '当前通过 Hermes Marketplace / 手动方式安装；断开接入仅禁用插件，不会删除插件目录。',
         agent.note,
+      );
+    }
+    return null;
+  }
+  if (agent.id === 'opencode') {
+    if (agent.connectionKind === 'unmanaged-file') {
+      return t(
+        `检测到未受 Context Loom 管理的插件文件（${agent.configDir}/plugins/context-loom.js），为避免覆盖自定义插件，请手动编辑或删除。`,
+        agent.note ??
+          'Found an unmanaged OpenCode plugin file; edit or remove it manually to avoid overwriting custom code.',
+      );
+    }
+    if (agent.connectionKind === 'opencode-plugin') {
+      return t(
+        '当前已在 opencode.json(c) 中配置接入；如需卸载请在终端运行下方命令。',
+        'Managed by OpenCode configuration. Run the command below to uninstall safely.',
+      );
+    }
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.config/opencode 中检测到 OpenCode。安装后点击右上角「重新检测」。',
+        'OpenCode was not detected on PATH or under ~/.config/opencode. Click "Re-detect" after installing.',
       );
     }
     return null;
@@ -534,8 +570,8 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
 
   head.append(titleWrap);
 
-  // Single-action toggle button for agents without per-profile targets (Pi, Hermes).
-  if (agent.id === 'pi' || agent.id === 'hermes') {
+  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode).
+  if (agent.id === 'pi' || agent.id === 'hermes' || agent.id === 'opencode') {
     const actions = node('div', undefined, 'agent-item-actions');
     const isBusy = busyAgentKeys.has(agent.id);
     if (agent.canToggle) {
@@ -557,6 +593,10 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
       actions.append(btn);
     } else if (agent.connectionKind === 'pi-package') {
       actions.append(node('span', t('由 Pi 包管理', 'Managed by Pi'), 'settings-badge is-muted'));
+    } else if (agent.connectionKind === 'opencode-plugin') {
+      actions.append(
+        node('span', t('由 OpenCode 配置管理', 'Managed by OpenCode'), 'settings-badge is-muted'),
+      );
     }
     if (actions.children.length > 0) head.append(actions);
   }

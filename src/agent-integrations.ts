@@ -1,21 +1,29 @@
 import { spawn } from 'node:child_process';
 import {
   accessSync,
+  type BigIntStats,
+  closeSync,
   constants,
   copyFileSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { getHermesHomeDir } from './hermes-history.ts';
 import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
+import { getOpenCodeConfigDir, getOpenCodeDataDir } from './opencode-history.ts';
 import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
 
 export class AgentToggleError extends Error {
@@ -28,13 +36,14 @@ export class AgentToggleError extends Error {
   }
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode';
 
 export type AgentConnectionKind =
   | 'managed-shim'
   | 'pi-package'
   | 'dsh-bundle'
   | 'hermes-plugin'
+  | 'opencode-plugin'
   | 'unmanaged-file'
   | 'none';
 
@@ -70,8 +79,11 @@ export interface AgentDetectionOptions {
   piAgentDir?: string;
   dshHomeDir?: string;
   hermesHomeDir?: string;
+  opencodeConfigDir?: string;
+  opencodeDataDir?: string;
   projectRootDir?: string;
   extensionFile?: string;
+  opencodeExtensionFile?: string;
   runCommand?: (
     binaryPath: string,
     args: string[],
@@ -80,6 +92,8 @@ export interface AgentDetectionOptions {
 }
 
 const MANAGED_PI_MARKER = '// Managed by Context Loom';
+const MANAGED_OPENCODE_MARKER = '// Managed by Context Loom';
+const SAFE_OPEN_FLAGS = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const MANAGED_HERMES_MARKER_FILE = '.context-loom-managed';
 const HERMES_PLUGIN_NAME = 'context-loom';
 const HERMES_PLUGIN_FILES = [
@@ -495,6 +509,277 @@ export function detectHermesIntegration(
   };
 }
 
+function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.replace(/,\s*([}\]])/gu, '$1');
+}
+
+function readJsoncObject(filePath: string): Record<string, unknown> | null {
+  try {
+    const text = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(text)) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesOpenCodeLoomSpec(spec: string): boolean {
+  const trimmed = spec.trim();
+  if (!trimmed) return false;
+  return (
+    /^context-loom(?:@|$)/iu.test(trimmed) || /(?:^|[\\/])context-loom(?:[\\/]?$)/iu.test(trimmed)
+  );
+}
+
+function hasOpenCodePluginConfigured(configDir: string): boolean {
+  let enabled = false;
+  for (const filename of ['opencode.json', 'opencode.jsonc']) {
+    const filepath = join(configDir, filename);
+    if (!existsSync(filepath)) continue;
+    const obj = readJsoncObject(filepath);
+    if (!obj) continue;
+    const lists = [obj.plugin, obj.plugins];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (typeof entry === 'string') {
+          const trimmed = entry.trim();
+          if (trimmed === '-context-loom' || trimmed === '-*') {
+            enabled = false;
+          } else if (!trimmed.startsWith('-') && matchesOpenCodeLoomSpec(trimmed)) {
+            enabled = true;
+          }
+        } else if (Array.isArray(entry) && typeof entry[0] === 'string') {
+          if (matchesOpenCodeLoomSpec(entry[0])) enabled = true;
+        } else if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry as { package?: unknown }).package === 'string'
+        ) {
+          if (matchesOpenCodeLoomSpec((entry as { package: string }).package)) enabled = true;
+        }
+      }
+    }
+  }
+  return enabled;
+}
+
+function sameBigIntFile(before: BigIntStats, after: BigIntStats | undefined): boolean {
+  return (
+    after?.isFile() === true &&
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.size === after.size &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
+
+function installManagedOpenCodeShim(extensionFile: string, configDir: string): string {
+  const extensionPath = resolve(extensionFile);
+  if (!existsSync(extensionPath) || !statSync(extensionPath).isFile()) {
+    throw new Error(`OpenCode plugin file not found: ${extensionPath}`);
+  }
+  const target = join(resolve(configDir), 'plugins', 'context-loom.js');
+  const content = `${MANAGED_OPENCODE_MARKER}\nexport { default } from ${JSON.stringify(pathToFileURL(extensionPath).href)};\n`;
+  mkdirSync(dirname(target), { recursive: true });
+  try {
+    writeFileSync(target, content, { flag: 'wx' });
+    return target;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+
+  const refuse = () => new Error(`Refusing to overwrite unmanaged or replaced file: ${target}`);
+  const original = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  if (!original?.isFile()) throw refuse();
+  const reader = openSync(target, constants.O_RDONLY | SAFE_OPEN_FLAGS);
+  try {
+    if (!sameBigIntFile(original, fstatSync(reader, { bigint: true }))) throw refuse();
+    const existing = readFileSync(reader, 'utf8');
+    const firstLine = existing.split(/\r?\n/u, 1)[0] ?? '';
+    if (
+      firstLine !== MANAGED_OPENCODE_MARKER ||
+      !sameBigIntFile(original, lstatSync(target, { bigint: true, throwIfNoEntry: false }))
+    ) {
+      throw refuse();
+    }
+    if (existing === content) return target;
+    const writer = openSync(target, constants.O_WRONLY | SAFE_OPEN_FLAGS);
+    try {
+      if (
+        !sameBigIntFile(original, fstatSync(writer, { bigint: true })) ||
+        !sameBigIntFile(original, lstatSync(target, { bigint: true, throwIfNoEntry: false }))
+      ) {
+        throw refuse();
+      }
+      writeFileSync(writer, content);
+      ftruncateSync(writer, Buffer.byteLength(content));
+    } finally {
+      closeSync(writer);
+    }
+    return target;
+  } finally {
+    closeSync(reader);
+  }
+}
+
+function uninstallManagedOpenCodeShim(configDir: string): boolean {
+  const target = join(resolve(configDir), 'plugins', 'context-loom.js');
+  const original = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  if (!original) return false;
+  const refuse = () => new Error(`Refusing to remove unmanaged file: ${target}`);
+  if (!original.isFile()) throw refuse();
+  let reader: number;
+  try {
+    reader = openSync(target, constants.O_RDONLY | SAFE_OPEN_FLAGS);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    if (!sameBigIntFile(original, fstatSync(reader, { bigint: true }))) throw refuse();
+    const firstLine = readFileSync(reader, 'utf8').split(/\r?\n/u, 1)[0] ?? '';
+    if (
+      firstLine !== MANAGED_OPENCODE_MARKER ||
+      !sameBigIntFile(original, lstatSync(target, { bigint: true, throwIfNoEntry: false }))
+    ) {
+      throw refuse();
+    }
+    unlinkSync(target);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  } finally {
+    closeSync(reader);
+  }
+}
+
+export function detectOpenCodeIntegration(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const binaryPath = findExecutableOnPath('opencode', env, platform);
+  const configDir = options.opencodeConfigDir
+    ? resolve(options.opencodeConfigDir)
+    : getOpenCodeConfigDir(env);
+  const dataDir = options.opencodeDataDir
+    ? resolve(options.opencodeDataDir)
+    : getOpenCodeDataDir(env);
+  const configDirExists = existsSync(configDir);
+  const installed = Boolean(binaryPath || configDirExists || existsSync(dataDir));
+
+  const managedShimPath = join(configDir, 'plugins', 'context-loom.js');
+  const unmanagedCandidates = [
+    join(configDir, 'plugins', 'context-loom.ts'),
+    join(configDir, 'plugin', 'context-loom.js'),
+    join(configDir, 'plugin', 'context-loom.ts'),
+  ];
+  const shimStat = lstatSync(managedShimPath, { throwIfNoEntry: false });
+  let connectionKind: AgentConnectionKind = 'none';
+  let connected = false;
+  let canToggle = true;
+  let note: string | undefined;
+
+  if (shimStat) {
+    let firstLine = '';
+    if (shimStat.isFile()) {
+      try {
+        firstLine = readFileSync(managedShimPath, 'utf8').split(/\r?\n/u, 1)[0] ?? '';
+      } catch {
+        // Unreadable shim is treated as unmanaged so Loom never clobbers it.
+      }
+    }
+    if (shimStat.isFile() && firstLine === MANAGED_OPENCODE_MARKER) {
+      connectionKind = 'managed-shim';
+      connected = true;
+      canToggle = true;
+    } else {
+      connectionKind = 'unmanaged-file';
+      connected = true;
+      canToggle = false;
+      note = `Found an unmanaged OpenCode plugin entry at ${managedShimPath}; edit or remove it manually.`;
+    }
+  } else {
+    const unmanagedOther = unmanagedCandidates.find((candidate) =>
+      Boolean(lstatSync(candidate, { throwIfNoEntry: false })),
+    );
+    if (unmanagedOther) {
+      connectionKind = 'unmanaged-file';
+      connected = true;
+      canToggle = false;
+      note = `Found an unmanaged OpenCode plugin entry at ${unmanagedOther}; edit or remove it manually.`;
+    } else if (hasOpenCodePluginConfigured(configDir)) {
+      connectionKind = 'opencode-plugin';
+      connected = true;
+      canToggle = false;
+      note =
+        'Managed by OpenCode configuration. Run "opencode plugin remove context-loom" to uninstall.';
+    } else if (!installed) {
+      canToggle = false;
+      note = 'OpenCode was not detected on PATH or under ~/.config/opencode.';
+    }
+  }
+
+  return {
+    id: 'opencode',
+    name: 'OpenCode',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind,
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'opencode plugin add context-loom',
+    uninstallCommand: 'opencode plugin remove context-loom',
+  };
+}
+
 export function detectAgentIntegrations(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus[] {
@@ -502,6 +787,7 @@ export function detectAgentIntegrations(
     detectPiIntegration(options),
     detectDshIntegration(options),
     detectHermesIntegration(options),
+    detectOpenCodeIntegration(options),
   ];
 }
 
@@ -744,6 +1030,55 @@ export async function toggleAgentIntegration(
       return {
         agent: updated,
         message: 'Disconnected Hermes Agent plugin. Restart Hermes to unload it.',
+      };
+    }
+
+    if (request.agent === 'opencode') {
+      const current = detectOpenCodeIntegration(options);
+      if (request.enabled) {
+        if (!current.installed) {
+          throw new AgentToggleError('OpenCode was not detected on this machine', 400);
+        }
+        if (current.connectionKind === 'opencode-plugin') {
+          return {
+            agent: current,
+            message: 'OpenCode is already connected via opencode.json(c).',
+          };
+        }
+        if (current.connectionKind === 'unmanaged-file') {
+          throw new AgentToggleError(
+            current.note ?? 'Refusing to overwrite unmanaged OpenCode plugin file',
+            409,
+          );
+        }
+        const rootDir = resolve(options.projectRootDir ?? projectRoot);
+        const opencodeEntry =
+          options.opencodeExtensionFile ?? join(rootDir, 'extensions', 'opencode.js');
+        installManagedOpenCodeShim(opencodeEntry, current.configDir);
+        const updated = detectOpenCodeIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected OpenCode via managed plugin shim. OpenCode reloads ~/.config/opencode/plugins automatically (or restart OpenCode).',
+        };
+      }
+      if (current.connectionKind === 'opencode-plugin') {
+        throw new AgentToggleError(
+          'OpenCode is connected via opencode.json(c); run "opencode plugin remove context-loom" to uninstall it.',
+          409,
+        );
+      }
+      if (current.connectionKind === 'unmanaged-file') {
+        throw new AgentToggleError(
+          current.note ?? 'Refusing to remove unmanaged OpenCode plugin file',
+          409,
+        );
+      }
+      uninstallManagedOpenCodeShim(current.configDir);
+      const updated = detectOpenCodeIntegration(options);
+      return {
+        agent: updated,
+        message: 'Disconnected managed OpenCode plugin shim. Restart OpenCode if needed.',
       };
     }
 

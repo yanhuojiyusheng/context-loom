@@ -74,11 +74,26 @@ export function agentShortLabel(agent: SessionAgentKind): string {
   }
 }
 
+const OPENCODE_INNER_PATH = 'M180 240H60V120H180V240Z';
+const OPENCODE_OUTER_PATH = 'M180 60H60V240H180V60ZM240 300H0V0H240V300Z';
+
 export function createAgentSvg(agentId: AgentId, size = 18): SVGSVGElement {
   const icon = svg('svg');
-  icon.setAttribute('viewBox', '0 0 24 24');
   icon.setAttribute('width', String(size));
   icon.setAttribute('height', String(size));
+  if (agentId === 'opencode') {
+    icon.setAttribute('viewBox', '0 0 240 300');
+    const inner = svg('path');
+    inner.setAttribute('fill', 'currentColor');
+    inner.setAttribute('fill-opacity', '0.35');
+    inner.setAttribute('d', OPENCODE_INNER_PATH);
+    const outer = svg('path');
+    outer.setAttribute('fill', 'currentColor');
+    outer.setAttribute('d', OPENCODE_OUTER_PATH);
+    icon.append(inner, outer);
+    return icon;
+  }
+  icon.setAttribute('viewBox', '0 0 24 24');
   const path = svg('path');
   if (agentId === 'pi') {
     path.setAttribute('fill', 'currentColor');
@@ -151,6 +166,14 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('hermes', 12));
     pill.append(iconWrap, node('span', 'Hermes'));
     pill.title = t('来自 Hermes Agent 的会话', 'Session from Hermes Agent');
+    return pill;
+  }
+  if (kind === 'opencode') {
+    const iconWrap = node('span', undefined, 'session-agent-icon is-opencode');
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.append(createAgentSvg('opencode', 11));
+    pill.append(iconWrap, node('span', 'OpenCode'));
+    pill.title = t('来自 OpenCode 的会话', 'Session from OpenCode');
     return pill;
   }
   if (kind === 'proxy') {

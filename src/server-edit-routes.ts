@@ -359,8 +359,13 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         return true;
       }
       const raw = parsed as Record<string, unknown>;
-      if (raw.agent !== 'pi' && raw.agent !== 'dsh' && raw.agent !== 'hermes') {
-        json(res, 400, { error: 'Field "agent" must be "pi", "dsh", or "hermes"' });
+      if (
+        raw.agent !== 'pi' &&
+        raw.agent !== 'dsh' &&
+        raw.agent !== 'hermes' &&
+        raw.agent !== 'opencode'
+      ) {
+        json(res, 400, { error: 'Field "agent" must be "pi", "dsh", "hermes", or "opencode"' });
         return true;
       }
       if (typeof raw.enabled !== 'boolean') {
