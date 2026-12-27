@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **OpenClaw native plugin, JSONL/SQLite history sync & unified Trash**: Context Loom now ships a zero-dependency native OpenClaw ESM plugin (`openclaw.plugin.json` + `dist/extensions/openclaw/plugin.js`, installable via `openclaw plugins install npm:context-loom --force --accept-capabilities`, ClawHub, or one-click **Settings → Agent Integrations**). It captures exact embedded provider payloads and applies non-destructive context edits via `before_model_request` (with immutable field guards and strict fail-open), falls back to observation-only capture via `llm_input`/`llm_output`/`model_call_ended`, syncs both per-agent SQLite (`openclaw-agent.sqlite`) and JSONL transcripts read-only into Home (skipping incognito sessions), and supports deferred native deletion via `openclaw sessions delete` upon permanent Trash purge or 7-day expiry.
+
+### Added
+
+- Added `extensions/openclaw/*`, `extensions/openclaw.js`, `openclaw.plugin.json`, and `package.json` `openclaw` metadata (kept in version sync by `scripts/sync-version.ts`), registering `before_model_request`, `llm_input`, `llm_output`, `model_call_started`, `model_call_ended`, `subagent_spawned`/`subagent_ended`, `gateway_stop`, and the native `/loom` slash command.
+- Added `/api/agents/openclaw/rewrite` and `/api/agents/openclaw/ingest` loopback routes (`src/server-openclaw-routes.ts`) normalizing OpenClaw camelCase token usage, AgentMessage content blocks, and enforcing OpenClaw's immutable payload-field contract.
+- Added read-only OpenClaw history sync (`src/openclaw-history.ts`, `src/adapters/openclaw-adapter.ts`, supporting `$OPENCLAW_STATE_DIR` and `LOOM_OPENCLAW_SESSION_DIRS`), **OpenClaw** Settings detection/toggle (`~/.openclaw/openclaw.json`), official OpenClaw vector icon (`docs/assets/agent-openclaw.svg`), Web UI badges/filters/delete copy, and bilingual integration docs (`docs/openclaw-integration.md` and `docs/zh-CN/openclaw-integration.md`).
+
 ## [0.1.9] - 2026-12-27
 
 ### Fixed
