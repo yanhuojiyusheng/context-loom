@@ -997,10 +997,11 @@ export class PiSync {
         return this.pendingFailedScan;
       }
       this.queuedScans++;
-      return this.running.then(() => {
-        this.queuedScans = Math.max(0, this.queuedScans - 1);
-        return this.stopped ? undefined : this.scan(mode, target, verification);
-      });
+      return this.running
+        .finally(() => {
+          this.queuedScans = Math.max(0, this.queuedScans - 1);
+        })
+        .then(() => (this.stopped ? undefined : this.scan(mode, target, verification)));
     }
     this.stopped = false;
     this.controller = new AbortController();
