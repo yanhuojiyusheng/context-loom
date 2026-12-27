@@ -1887,6 +1887,30 @@ function parseTrashedRow(row: Record<string, unknown>): TrashedSessionRecord {
   };
 }
 
+type TrashTargetLookup = { key?: string; sessionId?: string; sourceId?: string | null };
+type TrashLookupStatements = {
+  byKey: { get(key: string): unknown };
+  bySource: { all(sourceId: string): unknown[] };
+  bySession: { all(sessionId: string): unknown[] };
+};
+
+function lookupTrashRow(
+  target: TrashTargetLookup,
+  statements: TrashLookupStatements,
+): Record<string, unknown> | undefined {
+  const key = typeof target.key === 'string' ? target.key.trim() : '';
+  if (key) return statements.byKey.get(key) as Record<string, unknown> | undefined;
+  const sourceId = typeof target.sourceId === 'string' ? target.sourceId.trim() : '';
+  if (sourceId) {
+    const rows = statements.bySource.all(sourceId);
+    return rows.length === 1 ? (rows[0] as Record<string, unknown>) : undefined;
+  }
+  const sessionId = typeof target.sessionId === 'string' ? target.sessionId.trim() : '';
+  if (!sessionId) return undefined;
+  const rows = statements.bySession.all(sessionId);
+  return rows.length === 1 ? (rows[0] as Record<string, unknown>) : undefined;
+}
+
 export function getTrashedSession(
   ctx: StorageHomeContext,
   lookup: { key?: string; sessionId?: string; sourceId?: string | null },
@@ -1895,26 +1919,18 @@ export function getTrashedSession(
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
     .get();
   if (!table) return undefined;
-  const row = lookup.key
-    ? ctx.db
-        .prepare(
-          'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE key=?',
-        )
-        .get(lookup.key)
-    : lookup.sourceId
-      ? ctx.db
-          .prepare(
-            'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=?',
-          )
-          .get(lookup.sourceId)
-      : lookup.sessionId
-        ? ctx.db
-            .prepare(
-              'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id=? LIMIT 1',
-            )
-            .get(lookup.sessionId)
-        : undefined;
-  return row ? parseTrashedRow(row as Record<string, unknown>) : undefined;
+  const row = lookupTrashRow(lookup, {
+    byKey: ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE key=?',
+    ),
+    bySource: ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=? LIMIT 2',
+    ),
+    bySession: ctx.db.prepare(
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id = ? LIMIT 2',
+    ),
+  });
+  return row ? parseTrashedRow(row) : undefined;
 }
 
 export function listTrashedSessions(
@@ -1947,21 +1963,18 @@ export function listTrashedSessions(
       'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE key=?',
     );
     const bySource = ctx.db.prepare(
-      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=?',
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE source_id=? LIMIT 2',
     );
     const bySession = ctx.db.prepare(
-      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id=? LIMIT 1',
+      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE session_id = ? LIMIT 2',
     );
     for (const target of targets) {
-      const row =
-        (target.key ? byKey.get(target.key) : undefined) ??
-        (target.sourceId ? bySource.get(target.sourceId) : undefined) ??
-        (target.sessionId ? bySession.get(target.sessionId) : undefined);
+      const row = lookupTrashRow(target, { byKey, bySource, bySession });
       if (!row) continue;
       const key = String(row.key);
       if (seen.has(key)) continue;
       seen.add(key);
-      results.push(parseTrashedRow(row as Record<string, unknown>));
+      results.push(parseTrashedRow(row));
     }
     return results;
   });
@@ -2936,16 +2949,13 @@ export function purgeTrashedSessions(
       'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at FROM session_trash WHERE key=?',
     );
     const bySource = ctx.db.prepare(
-      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at FROM session_trash WHERE source_id=?',
+      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at FROM session_trash WHERE source_id=? LIMIT 2',
     );
     const bySession = ctx.db.prepare(
-      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at FROM session_trash WHERE session_id=? LIMIT 1',
+      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at FROM session_trash WHERE session_id = ? LIMIT 2',
     );
     for (const target of targets) {
-      const row =
-        (target.key ? byKey.get(target.key) : undefined) ??
-        (target.sourceId ? bySource.get(target.sourceId) : undefined) ??
-        (target.sessionId ? bySession.get(target.sessionId) : undefined);
+      const row = lookupTrashRow(target, { byKey, bySource, bySession });
       if (!row) continue;
       const key = String(row.key);
       if (seen.has(key)) continue;
