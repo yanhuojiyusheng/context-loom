@@ -41,6 +41,11 @@ interface DshCallContext {
 
 type ResolvedDshServiceConfig = ServiceOptions & { cliPath: string };
 
+const LIVENESS_TTL_MS = 2_000;
+const REQUEST_PROBE_TIMEOUT_MS = 150;
+const INITIAL_PROBE_TIMEOUT_MS = 1_500;
+const INITIAL_PROBE_WAIT_MS = 200;
+
 export interface DshProxyPluginDeps {
   ensure?: (options: ResolvedDshServiceConfig) => Promise<unknown>;
   find?: (baseUrl: string, timeoutMs?: number) => Promise<ServiceInfo | null>;
@@ -175,6 +180,7 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
     const proxyPrefix = `${serviceConfig.baseUrl}/proxy/`;
 
     let ready = false;
+    let lastReadyCheckAt = 0;
     let stopped = false;
     let recovering = false;
     let retryAt = 0;
@@ -194,6 +200,12 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
       );
     };
 
+    const setReady = (next: boolean): void => {
+      if (stopped) return;
+      ready = next;
+      lastReadyCheckAt = next ? performance.now() : 0;
+    };
+
     const recoverService = (): void => {
       if (stopped || !pluginConfig.enabled || !pluginConfig.autoStart) return;
       if (recovering || performance.now() < retryAt) return;
@@ -201,7 +213,7 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
       void Promise.resolve()
         .then(() => ensureFn(serviceConfig))
         .then(() => {
-          if (!stopped) ready = true;
+          setReady(true);
         })
         .catch(() => {
           retryAt = performance.now() + 5_000;
@@ -211,25 +223,47 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
         });
     };
 
+    const verifyLiveness = async (timeoutMs: number): Promise<boolean> => {
+      if (stopped || !pluginConfig.enabled) return false;
+      try {
+        const info = await findFn(serviceConfig.baseUrl, timeoutMs);
+        if (stopped) return false;
+        if (info && resolve(info.dataDir) === resolve(serviceConfig.dataDir)) {
+          setReady(true);
+          return true;
+        }
+        setReady(false);
+        if (!info && pluginConfig.autoStart) recoverService();
+        return false;
+      } catch {
+        setReady(false);
+        if (!stopped && pluginConfig.autoStart) recoverService();
+        return false;
+      }
+    };
+
     const probeService = (): void => {
       if (stopped || !pluginConfig.enabled) return;
-      const task = findFn(serviceConfig.baseUrl, 1_500)
-        .then((info) => {
-          if (stopped) return;
-          if (info && resolve(info.dataDir) === resolve(serviceConfig.dataDir)) {
-            ready = true;
-            return;
-          }
-          ready = false;
-          if (!info && pluginConfig.autoStart) recoverService();
-        })
-        .catch(() => {
-          if (!stopped && pluginConfig.autoStart) recoverService();
-        })
+      const task = verifyLiveness(INITIAL_PROBE_TIMEOUT_MS)
+        .then(() => undefined)
         .finally(() => {
           if (initialProbe === task) initialProbe = undefined;
         });
       initialProbe = task;
+    };
+
+    const ensureLiveForRequest = async (): Promise<boolean> => {
+      if (stopped || !pluginConfig.enabled) return false;
+      // Wait briefly for the fast loopback startup probe so an already-running Loom captures
+      // the very first request in short-lived profiles such as `dsh --profile headless`.
+      if (!ready && initialProbe) {
+        await Promise.race([
+          initialProbe,
+          new Promise<void>((resolveWait) => setTimeout(resolveWait, INITIAL_PROBE_WAIT_MS)),
+        ]);
+      }
+      if (ready && performance.now() - lastReadyCheckAt < LIVENESS_TTL_MS) return true;
+      return verifyLiveness(REQUEST_PROBE_TIMEOUT_MS);
     };
 
     // Keep fetch interception and lifecycle teardown inside one effect so disposal unwinds in order.
@@ -273,15 +307,8 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
           const proxiedUrl = `${serviceConfig.baseUrl}/proxy/${encodeURIComponent(upstreamBase)}${endpoint}`;
 
           return (async () => {
-            // Wait briefly for the fast loopback startup probe so an already-running Loom captures
-            // the very first request in short-lived profiles such as `dsh --profile headless`.
-            if (!ready && initialProbe) {
-              await Promise.race([
-                initialProbe,
-                new Promise<void>((resolveWait) => setTimeout(resolveWait, 200)),
-              ]);
-            }
-            if (!ready || stopped) {
+            const live = await ensureLiveForRequest();
+            if (!live || stopped) {
               reportBypass(requestId, 'service_not_ready');
               recoverService();
               return await passthrough(input, init);
@@ -357,7 +384,7 @@ export function createDshProxyPlugin(deps: DshProxyPluginDeps = {}) {
           enabled: pluginConfig.enabled,
           isReady: () => ready,
           setReady: (value) => {
-            if (!stopped) ready = value;
+            setReady(value);
           },
           find: () => findFn(serviceConfig.baseUrl, 1_500),
           ensure: () => ensureFn(serviceConfig),
