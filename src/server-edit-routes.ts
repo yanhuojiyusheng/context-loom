@@ -102,8 +102,9 @@ export class ContextEditRuntimeCache {
       }
       // Any invalidation of this session (or all sessions) while the storage read was in
       // flight makes its result stale; unrelated session invalidations must not drop it.
-      if (epoch !== this.epoch) return { kind: 'ok' };
-      if (sessionEpoch !== (this.sessionEpochs.get(sessionId) ?? 0)) return { kind: 'ok' };
+      if (epoch !== this.epoch || sessionEpoch !== (this.sessionEpochs.get(sessionId) ?? 0)) {
+        return { kind: 'skipped', skippedReason: 'context edit changed during lookup' };
+      }
       if (!value) return { kind: 'ok' };
       this.sessions.delete(sessionId);
       this.sessions.set(sessionId, value);
