@@ -1159,9 +1159,9 @@ header span {
   color: #4f46e5;
 }
 .session-agent-pill.is-opencode {
-  background: rgba(124, 58, 237, 0.12);
-  border-color: rgba(124, 58, 237, 0.35);
-  color: #7c3aed;
+  background: rgba(19, 16, 16, 0.08);
+  border-color: rgba(90, 88, 88, 0.35);
+  color: var(--ink);
 }
 .session-agent-pill.is-gemini-cli {
   padding-left: 8px;
@@ -1199,8 +1199,8 @@ header span {
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  background: #18122b;
-  color: #ede9fe;
+  background: #131010;
+  color: #ffffff;
 }
 .session-agent-icon.is-codex {
   width: 16px;
@@ -4650,9 +4650,9 @@ p.request-metadata {
   color: #111827;
 }
 .agent-icon.is-opencode {
-  background: #18122b;
-  border-color: #6d28d9;
-  color: #ede9fe;
+  background: #131010;
+  border-color: #3f3c3c;
+  color: #ffffff;
 }
 .agent-icon.is-codex {
   background: #ffffff;
