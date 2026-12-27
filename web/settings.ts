@@ -210,6 +210,18 @@ async function toggleAgentIntegrationAction(
               'Disconnected managed OpenCode plugin. Restart OpenCode if needed.',
             ),
       );
+    } else if (agent === 'codex') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 Codex CLI（已写入 config.toml 与 SessionStart 自动拉起钩子），新开 Codex 会话后生效',
+              'Connected Codex CLI (updated config.toml and SessionStart auto-start hook). Start a new Codex session to apply.',
+            )
+          : t(
+              '已断开 Codex CLI 并无痕还原 config.toml 与 hooks.json',
+              'Disconnected Codex CLI and restored previous config.toml and hooks.json.',
+            ),
+      );
     } else {
       const profileName = profile ?? 'web';
       showToast(
@@ -382,6 +394,8 @@ function connectionKindLabel(kind: AgentConnectionKind): string {
       return t('Hermes 插件', 'Hermes plugin');
     case 'opencode-plugin':
       return t('OpenCode 配置', 'OpenCode config');
+    case 'codex-config':
+      return t('Codex 手动配置', 'Manual Codex config');
     case 'unmanaged-file':
       return t('未受管文件', 'Unmanaged file');
     default:
@@ -472,6 +486,34 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
       return t(
         '未在 PATH 或 ~/.config/opencode 中检测到 OpenCode。安装后点击右上角「重新检测」。',
         'OpenCode was not detected on PATH or under ~/.config/opencode. Click "Re-detect" after installing.',
+      );
+    }
+    return null;
+  }
+  if (agent.id === 'codex') {
+    if (agent.connectionKind === 'codex-config') {
+      return t(
+        `检测到 ${agent.configDir}/config.toml 已手动指向 Context Loom；为避免覆盖自定义配置，请手动编辑。`,
+        agent.note ??
+          'Codex config.toml manually points to Context Loom; edit it manually to disconnect.',
+      );
+    }
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.codex 中检测到 Codex CLI。安装后点击右上角「重新检测」。',
+        'Codex CLI was not detected on PATH or under ~/.codex. Click "Re-detect" after installing.',
+      );
+    }
+    if (agent.note?.includes('ChatGPT login')) {
+      return t(
+        '检测到 ChatGPT 账号登录；一键接入将路由至 /proxy/@codex/.../backend-api/codex 并安装 SessionStart 自动拉起钩子。',
+        agent.note,
+      );
+    }
+    if (agent.note?.includes('custom provider')) {
+      return t(
+        '检测到自定义 model_provider；一键接入将改写该 provider 的 base_url 并在断开时无痕还原。',
+        agent.note,
       );
     }
     return null;
@@ -570,8 +612,13 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
 
   head.append(titleWrap);
 
-  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode).
-  if (agent.id === 'pi' || agent.id === 'hermes' || agent.id === 'opencode') {
+  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode, Codex).
+  if (
+    agent.id === 'pi' ||
+    agent.id === 'hermes' ||
+    agent.id === 'opencode' ||
+    agent.id === 'codex'
+  ) {
     const actions = node('div', undefined, 'agent-item-actions');
     const isBusy = busyAgentKeys.has(agent.id);
     if (agent.canToggle) {
@@ -596,6 +643,10 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
     } else if (agent.connectionKind === 'opencode-plugin') {
       actions.append(
         node('span', t('由 OpenCode 配置管理', 'Managed by OpenCode'), 'settings-badge is-muted'),
+      );
+    } else if (agent.connectionKind === 'codex-config') {
+      actions.append(
+        node('span', t('由 Codex 配置管理', 'Managed by Codex'), 'settings-badge is-muted'),
       );
     }
     if (actions.children.length > 0) head.append(actions);

@@ -18,6 +18,7 @@ import {
   type AgentIntegrationStatus,
   AgentToggleError,
   detectAgentIntegrations,
+  detectCodexIntegration,
   detectDshIntegration,
   detectHermesIntegration,
   detectOpenCodeIntegration,
@@ -26,6 +27,11 @@ import {
   isHermesPluginEnabledInConfig,
   toggleAgentIntegration,
 } from '../src/agent-integrations.ts';
+import {
+  CODEX_HOOK_STATUS_MESSAGE,
+  hasManagedCodexSessionStartHook,
+  parseCodexConfigRouting,
+} from '../src/codex-config.ts';
 import { createLoomServer } from '../src/server.ts';
 
 function makeTempDir(prefix = 'loom-agents-'): string {
@@ -384,6 +390,8 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
   createFakeExecutable(binDir, 'opencode');
   const opencodeExtFile = join(root, 'extensions', 'opencode.js');
   writeFileSync(opencodeExtFile, 'export default { id: "context-loom", setup() {} };\n', 'utf8');
+  const codexHome = join(root, '.codex');
+  createFakeExecutable(binDir, 'codex');
 
   const agentDetection: AgentDetectionOptions = {
     env: { PATH: binDir },
@@ -392,6 +400,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     hermesHomeDir: hermesHome,
     opencodeConfigDir: opencodeConfig,
     opencodeDataDir: opencodeData,
+    codexHomeDir: codexHome,
     extensionFile: fakeExtension,
     opencodeExtensionFile: opencodeExtFile,
     projectRootDir: root,
@@ -416,7 +425,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     },
   };
 
-  assert.equal(detectAgentIntegrations(agentDetection).length, 4);
+  assert.equal(detectAgentIntegrations(agentDetection).length, 5);
 
   const loom = createLoomServer({ dataDir, piRoots: [], agentDetection });
   try {
@@ -430,7 +439,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
       agents: AgentIntegrationStatus[];
       detectedAt: string;
     };
-    assert.equal(initial.agents.length, 4);
+    assert.equal(initial.agents.length, 5);
     assert.equal(initial.agents[0]?.id, 'pi');
     assert.equal(initial.agents[0]?.installed, true);
     assert.equal(initial.agents[0]?.connected, false);
@@ -443,6 +452,9 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     assert.equal(initial.agents[3]?.id, 'opencode');
     assert.equal(initial.agents[3]?.installed, true);
     assert.equal(initial.agents[3]?.connected, false);
+    assert.equal(initial.agents[4]?.id, 'codex');
+    assert.equal(initial.agents[4]?.installed, true);
+    assert.equal(initial.agents[4]?.connected, false);
     assert.ok(initial.detectedAt);
 
     // 2. POST /api/agents/toggle for Pi connect & disconnect
@@ -528,6 +540,28 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     const ocOff = (await ocOffRes.json()) as { agent: AgentIntegrationStatus };
     assert.equal(ocOff.agent.connected, false);
     assert.equal(existsSync(join(opencodeConfig, 'plugins', 'context-loom.js')), false);
+
+    // 3d. POST /api/agents/toggle for Codex config.toml + hooks.json connect & disconnect
+    const codexOnRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'codex', enabled: true }),
+    });
+    assert.equal(codexOnRes.status, 200);
+    const codexOn = (await codexOnRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(codexOn.agent.connected, true);
+    assert.equal(codexOn.agent.connectionKind, 'managed-shim');
+    assert.equal(hasManagedCodexSessionStartHook(codexHome), true);
+
+    const codexOffRes = await fetch(`${base}/api/agents/toggle`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'codex', enabled: false }),
+    });
+    assert.equal(codexOffRes.status, 200);
+    const codexOff = (await codexOffRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(codexOff.agent.connected, false);
+    assert.equal(hasManagedCodexSessionStartHook(codexHome), false);
 
     // 4. Validation, method, and origin checks
     const badAgentRes = await fetch(`${base}/api/agents/toggle`, {
@@ -726,6 +760,190 @@ test('detectOpenCodeIntegration and toggleAgentIntegration protect opencode.json
     assert.equal(unmanaged.connected, true);
     assert.equal(unmanaged.connectionKind, 'unmanaged-file');
     assert.equal(unmanaged.canToggle, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('detectCodexIntegration and toggleAgentIntegration preserve ChatGPT backend, custom providers, user hooks, and manual config', async () => {
+  const root = makeTempDir('loom-codex-int-');
+  try {
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin, { recursive: true });
+    const codexHome = join(root, '.codex');
+
+    const absent = detectCodexIntegration({
+      env: { PATH: emptyBin },
+      codexHomeDir: codexHome,
+    });
+    assert.equal(absent.installed, false);
+    assert.equal(absent.canToggle, false);
+
+    // 1. ChatGPT OAuth install with existing user hooks in hooks.json
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      join(codexHome, 'auth.json'),
+      JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'never-read' } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(codexHome, 'config.toml'),
+      'model = "gpt-5.3-codex"\napproval_policy = "on-request"\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(codexHome, 'hooks.json'),
+      JSON.stringify(
+        {
+          description: 'User hooks',
+          hooks: {
+            SessionStart: [{ hooks: [{ type: 'command', command: 'echo user-start' }] }],
+            PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo guard' }] }],
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const detected = detectCodexIntegration({
+      env: { PATH: emptyBin },
+      codexHomeDir: codexHome,
+    });
+    assert.equal(detected.installed, true);
+    assert.equal(detected.connected, false);
+    assert.equal(detected.canToggle, true);
+    assert.match(detected.note ?? '', /ChatGPT login/u);
+
+    const connected = await toggleAgentIntegration(
+      { agent: 'codex', enabled: true },
+      {
+        env: { PATH: emptyBin },
+        codexHomeDir: codexHome,
+        loomBaseUrl: 'http://127.0.0.1:18900',
+        projectRootDir: root,
+      },
+    );
+    assert.equal(connected.agent.connected, true);
+    assert.equal(connected.agent.connectionKind, 'managed-shim');
+
+    const updatedToml = readFileSync(join(codexHome, 'config.toml'), 'utf8');
+    const routing = parseCodexConfigRouting(updatedToml);
+    assert.equal(
+      routing.openaiBaseUrl,
+      'http://127.0.0.1:18900/proxy/@codex/https%3A%2F%2Fchatgpt.com/backend-api/codex',
+    );
+    assert.equal(routing.features.responsesWebsockets, false);
+    assert.equal(routing.features.responsesWebsocketsV2, false);
+
+    // Verify hooks.json adheres strictly to Codex HooksFile schema (only description + hooks)
+    // and preserves existing user hooks.
+    const hooksDoc = JSON.parse(readFileSync(join(codexHome, 'hooks.json'), 'utf8')) as {
+      description?: string;
+      hooks: {
+        SessionStart: Array<{
+          hooks: Array<{ type: string; command: string; statusMessage?: string }>;
+        }>;
+        PreToolUse: unknown[];
+      };
+    };
+    assert.deepEqual(Object.keys(hooksDoc).sort(), ['description', 'hooks']);
+    assert.equal(hooksDoc.description, 'User hooks');
+    assert.equal(hooksDoc.hooks.PreToolUse.length, 1);
+    assert.equal(hooksDoc.hooks.SessionStart.length, 2);
+    assert.equal(
+      hooksDoc.hooks.SessionStart[1]?.hooks[0]?.statusMessage,
+      CODEX_HOOK_STATUS_MESSAGE,
+    );
+
+    // Disconnect restores config.toml and hooks.json cleanly without removing user hooks.
+    const disconnected = await toggleAgentIntegration(
+      { agent: 'codex', enabled: false },
+      { env: { PATH: emptyBin }, codexHomeDir: codexHome },
+    );
+    assert.equal(disconnected.agent.connected, false);
+    const restoredToml = readFileSync(join(codexHome, 'config.toml'), 'utf8');
+    const restoredRouting = parseCodexConfigRouting(restoredToml);
+    assert.equal(restoredRouting.openaiBaseUrl, undefined);
+    assert.equal(restoredRouting.features.responsesWebsockets, undefined);
+    assert.equal(restoredToml.includes('model = "gpt-5.3-codex"'), true);
+
+    const restoredHooks = JSON.parse(readFileSync(join(codexHome, 'hooks.json'), 'utf8')) as {
+      hooks: { SessionStart: unknown[]; PreToolUse: unknown[] };
+    };
+    assert.equal(restoredHooks.hooks.SessionStart.length, 1);
+    assert.equal(restoredHooks.hooks.PreToolUse.length, 1);
+
+    // 2. Custom model_provider connect & lossless restore
+    const customHome = join(root, '.codex-custom');
+    mkdirSync(customHome, { recursive: true });
+    writeFileSync(
+      join(customHome, 'config.toml'),
+      [
+        'model_provider = "corp"',
+        '',
+        '[model_providers.corp]',
+        'name = "Corp Gateway"',
+        'base_url = "https://gw.corp.example/v1"',
+        'supports_websockets = true',
+      ].join('\n'),
+      'utf8',
+    );
+    await toggleAgentIntegration(
+      { agent: 'codex', enabled: true },
+      {
+        env: { PATH: emptyBin },
+        codexHomeDir: customHome,
+        loomBaseUrl: 'http://127.0.0.1:18900',
+        projectRootDir: root,
+      },
+    );
+    const customConnected = parseCodexConfigRouting(
+      readFileSync(join(customHome, 'config.toml'), 'utf8'),
+    );
+    assert.equal(
+      customConnected.providerBaseUrls.corp,
+      'http://127.0.0.1:18900/proxy/@codex/https%3A%2F%2Fgw.corp.example%2Fv1',
+    );
+    assert.equal(existsSync(join(customHome, 'hooks.json')), true);
+
+    await toggleAgentIntegration(
+      { agent: 'codex', enabled: false },
+      { env: { PATH: emptyBin }, codexHomeDir: customHome },
+    );
+    const customRestored = readFileSync(join(customHome, 'config.toml'), 'utf8');
+    assert.equal(
+      parseCodexConfigRouting(customRestored).providerBaseUrls.corp,
+      'https://gw.corp.example/v1',
+    );
+    assert.match(customRestored, /supports_websockets = true/u);
+    assert.equal(existsSync(join(customHome, 'hooks.json')), false);
+
+    // 3. Manual config.toml pointing to Loom is detected as codex-config and protected from clobbering.
+    const manualHome = join(root, '.codex-manual');
+    mkdirSync(manualHome, { recursive: true });
+    writeFileSync(
+      join(manualHome, 'config.toml'),
+      'openai_base_url = "http://127.0.0.1:18900/proxy/@codex/https%3A%2F%2Fapi.openai.com%2Fv1"\n',
+      'utf8',
+    );
+    const manualDetected = detectCodexIntegration({
+      env: { PATH: emptyBin },
+      codexHomeDir: manualHome,
+    });
+    assert.equal(manualDetected.connected, true);
+    assert.equal(manualDetected.connectionKind, 'codex-config');
+    assert.equal(manualDetected.canToggle, false);
+
+    await assert.rejects(
+      () =>
+        toggleAgentIntegration(
+          { agent: 'codex', enabled: false },
+          { env: { PATH: emptyBin }, codexHomeDir: manualHome },
+        ),
+      (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -108,7 +108,7 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
     cliNames: ['codex'],
     historySyncSupported: true,
     trashArchiveSupported: true,
-    configToggleSupported: false,
+    configToggleSupported: true,
     wrapSupported: true,
     syncRootsEnvVar: 'LOOM_CODEX_SESSION_DIRS',
     wrapEnv: [

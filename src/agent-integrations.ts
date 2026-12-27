@@ -21,6 +21,16 @@ import {
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { unwrapProxyUrl } from './agent-registry.ts';
+import {
+  detectCodexDefaultUpstream,
+  getCodexConfigPath,
+  getCodexHomeDir,
+  installManagedCodexIntegration,
+  parseCodexConfigRouting,
+  readManagedCodexState,
+  uninstallManagedCodexIntegration,
+} from './codex-config.ts';
 import { getHermesHomeDir } from './hermes-history.ts';
 import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
 import { getOpenCodeConfigDir, getOpenCodeDataDir } from './opencode-history.ts';
@@ -36,7 +46,7 @@ export class AgentToggleError extends Error {
   }
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -44,6 +54,7 @@ export type AgentConnectionKind =
   | 'dsh-bundle'
   | 'hermes-plugin'
   | 'opencode-plugin'
+  | 'codex-config'
   | 'unmanaged-file'
   | 'none';
 
@@ -81,6 +92,8 @@ export interface AgentDetectionOptions {
   hermesHomeDir?: string;
   opencodeConfigDir?: string;
   opencodeDataDir?: string;
+  codexHomeDir?: string;
+  loomBaseUrl?: string;
   projectRootDir?: string;
   extensionFile?: string;
   opencodeExtensionFile?: string;
@@ -780,6 +793,76 @@ export function detectOpenCodeIntegration(
   };
 }
 
+export function detectCodexIntegration(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const configDir = options.codexHomeDir ? resolve(options.codexHomeDir) : getCodexHomeDir(env);
+  const configDirExists = existsSync(configDir);
+  const binaryPath = findExecutableOnPath('codex', env, platform);
+  const installed = Boolean(binaryPath) || configDirExists;
+
+  const configPath = getCodexConfigPath(configDir);
+  let parsedConfig: ReturnType<typeof parseCodexConfigRouting> | undefined;
+  if (existsSync(configPath)) {
+    try {
+      parsedConfig = parseCodexConfigRouting(readFileSync(configPath, 'utf8'));
+    } catch {
+      // Ignore unreadable config.toml.
+    }
+  }
+  const managedState = readManagedCodexState(configDir);
+  const activeUrl =
+    parsedConfig?.modelProvider && parsedConfig.modelProvider !== 'openai'
+      ? parsedConfig.providerBaseUrls[parsedConfig.modelProvider]
+      : parsedConfig?.openaiBaseUrl;
+  const unwrappedActive = activeUrl ? unwrapProxyUrl(activeUrl) : null;
+  const pointsToLoom = unwrappedActive !== null;
+
+  let connectionKind: AgentConnectionKind = 'none';
+  let connected = false;
+  let canToggle = installed;
+  let note: string | undefined;
+
+  if (managedState && pointsToLoom) {
+    connectionKind = 'managed-shim';
+    connected = true;
+    canToggle = true;
+  } else if (pointsToLoom) {
+    connectionKind = 'codex-config';
+    connected = true;
+    canToggle = false;
+    note = `Codex config.toml manually points to Context Loom (${configPath}); edit it manually to disconnect.`;
+  } else if (!installed) {
+    canToggle = false;
+    note = 'Codex CLI was not detected on PATH or under ~/.codex.';
+  } else {
+    const detected = detectCodexDefaultUpstream({ codexHome: configDir, env });
+    if (detected.source === 'auth-chatgpt') {
+      note =
+        'Detected ChatGPT login; connecting routes through /proxy/@codex/.../backend-api/codex and installs a SessionStart auto-start hook.';
+    } else if (detected.source === 'config-provider' && detected.modelProvider) {
+      note = `Detected custom provider "${detected.modelProvider}" (${detected.upstream}); connecting wraps its base_url and restores it on disconnect.`;
+    }
+  }
+
+  return {
+    id: 'codex',
+    name: 'Codex CLI',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind,
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'loom wrap codex',
+    uninstallCommand: 'loom wrap codex',
+  };
+}
+
 export function detectAgentIntegrations(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus[] {
@@ -788,6 +871,7 @@ export function detectAgentIntegrations(
     detectDshIntegration(options),
     detectHermesIntegration(options),
     detectOpenCodeIntegration(options),
+    detectCodexIntegration(options),
   ];
 }
 
@@ -1079,6 +1163,57 @@ export async function toggleAgentIntegration(
       return {
         agent: updated,
         message: 'Disconnected managed OpenCode plugin shim. Restart OpenCode if needed.',
+      };
+    }
+
+    if (request.agent === 'codex') {
+      const current = detectCodexIntegration(options);
+      if (request.enabled) {
+        if (!current.installed) {
+          throw new AgentToggleError('Codex CLI was not detected on this machine', 400);
+        }
+        if (current.connectionKind === 'codex-config') {
+          return {
+            agent: current,
+            message: 'Codex CLI is already connected via manual config.toml settings.',
+          };
+        }
+        const rootDir = resolve(options.projectRootDir ?? projectRoot);
+        const port = env.LOOM_PORT?.trim() || '18900';
+        const loomBaseUrl =
+          options.loomBaseUrl?.trim() || env.LOOM_URL?.trim() || `http://127.0.0.1:${port}`;
+        try {
+          installManagedCodexIntegration({
+            codexHome: current.configDir,
+            loomBaseUrl,
+            projectRootDir: rootDir,
+            env,
+          });
+        } catch (error) {
+          throw new AgentToggleError(
+            error instanceof Error ? error.message : 'Failed to update Codex configuration',
+            409,
+          );
+        }
+        const updated = detectCodexIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected Codex CLI via config.toml and SessionStart auto-start hook. Start a new Codex session for changes to take effect.',
+        };
+      }
+      if (current.connectionKind === 'codex-config') {
+        throw new AgentToggleError(
+          'Codex CLI is manually configured in config.toml; edit ~/.codex/config.toml directly to disconnect.',
+          409,
+        );
+      }
+      uninstallManagedCodexIntegration(current.configDir);
+      const updated = detectCodexIntegration(options);
+      return {
+        agent: updated,
+        message:
+          'Disconnected Codex CLI and restored previous config.toml and hooks.json settings.',
       };
     }
 

@@ -1,10 +1,14 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { unwrapProxyUrl } from './agent-registry.ts';
+import { join, resolve } from 'node:path';
+import { buildTaggedProxyUrl, unwrapProxyUrl } from './agent-registry.ts';
+import { resolveNodeExecutable } from './service.ts';
 
 export const CODEX_API_DEFAULT_UPSTREAM = 'https://api.openai.com/v1';
 export const CODEX_CHATGPT_DEFAULT_UPSTREAM = 'https://chatgpt.com/backend-api/codex';
+export const CODEX_MANAGED_STATE_FILENAME = '.context-loom-codex.json';
+export const CODEX_MANAGED_COMMENT = '# Managed by Context Loom';
+export const CODEX_HOOK_STATUS_MESSAGE = 'Context Loom: ensuring local proxy';
 
 export type CodexAuthMode = 'chatgpt' | 'api' | 'unknown';
 
@@ -322,4 +326,518 @@ export function detectCodexDefaultUpstream(options?: {
     authMode,
     ...(modelProvider ? { modelProvider } : {}),
   };
+}
+
+export interface CodexManagedState {
+  version: 1;
+  mode: 'openai-base-url' | 'model-provider';
+  providerId?: string;
+  proxyUrl: string;
+  upstream: string;
+  previousBaseUrl: string | null;
+  previousResponsesWebsockets: boolean | null;
+  previousResponsesWebsocketsV2: boolean | null;
+  previousProviderSupportsWebsockets: boolean | null;
+}
+
+export function getCodexManagedStatePath(codexHome: string): string {
+  return join(codexHome, CODEX_MANAGED_STATE_FILENAME);
+}
+
+export function readManagedCodexState(codexHome: string): CodexManagedState | null {
+  const path = getCodexManagedStatePath(codexHome);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<CodexManagedState>;
+    if (
+      parsed.version !== 1 ||
+      (parsed.mode !== 'openai-base-url' && parsed.mode !== 'model-provider') ||
+      typeof parsed.proxyUrl !== 'string' ||
+      typeof parsed.upstream !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      mode: parsed.mode,
+      ...(typeof parsed.providerId === 'string' ? { providerId: parsed.providerId } : {}),
+      proxyUrl: parsed.proxyUrl,
+      upstream: parsed.upstream,
+      previousBaseUrl: typeof parsed.previousBaseUrl === 'string' ? parsed.previousBaseUrl : null,
+      previousResponsesWebsockets:
+        typeof parsed.previousResponsesWebsockets === 'boolean'
+          ? parsed.previousResponsesWebsockets
+          : null,
+      previousResponsesWebsocketsV2:
+        typeof parsed.previousResponsesWebsocketsV2 === 'boolean'
+          ? parsed.previousResponsesWebsocketsV2
+          : null,
+      previousProviderSupportsWebsockets:
+        typeof parsed.previousProviderSupportsWebsockets === 'boolean'
+          ? parsed.previousProviderSupportsWebsockets
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findTableRange(
+  lines: readonly string[],
+  targetTable: readonly string[],
+): { headerIndex: number; endIndex: number } | null {
+  let headerIndex = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = stripTomlComment(lines[i] ?? '').trim();
+    const header = parseTableHeader(stripped);
+    if (!header) continue;
+    if (headerIndex >= 0) {
+      return { headerIndex, endIndex: i };
+    }
+    if (
+      header.length === targetTable.length &&
+      header.every((seg, idx) => seg === targetTable[idx])
+    ) {
+      headerIndex = i;
+    }
+  }
+  if (headerIndex >= 0) {
+    return { headerIndex, endIndex: lines.length };
+  }
+  return null;
+}
+
+function findTopLevelEnd(lines: readonly string[]): number {
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = stripTomlComment(lines[i] ?? '').trim();
+    if (parseTableHeader(stripped)) return i;
+  }
+  return lines.length;
+}
+
+function extractKeyNameFromLine(rawLine: string): string | undefined {
+  const line = stripTomlComment(rawLine).trim();
+  if (!line || parseTableHeader(line)) return undefined;
+  const eq = line.indexOf('=');
+  if (eq <= 0) return undefined;
+  return line
+    .slice(0, eq)
+    .trim()
+    .replace(/^["']|["']$/gu, '');
+}
+
+function formatTableHeaderPath(segments: readonly string[]): string {
+  const bare = /^[A-Za-z0-9_-]+$/u;
+  return segments.map((seg) => (bare.test(seg) ? seg : JSON.stringify(seg))).join('.');
+}
+
+function upsertTomlKey(
+  lines: string[],
+  table: readonly string[] | null,
+  key: string,
+  formattedValue: string,
+  managedComment = true,
+): string[] {
+  const out = [...lines];
+  const rendered = managedComment
+    ? `${key} = ${formattedValue} ${CODEX_MANAGED_COMMENT}`
+    : `${key} = ${formattedValue}`;
+
+  if (!table || table.length === 0) {
+    const end = findTopLevelEnd(out);
+    for (let i = 0; i < end; i++) {
+      if (extractKeyNameFromLine(out[i] ?? '') === key) {
+        out[i] = rendered;
+        return out;
+      }
+    }
+    let insertAt = end;
+    while (insertAt > 0 && !(out[insertAt - 1] ?? '').trim()) insertAt--;
+    out.splice(insertAt, 0, rendered);
+    return out;
+  }
+
+  const range = findTableRange(out, table);
+  if (range) {
+    for (let i = range.headerIndex + 1; i < range.endIndex; i++) {
+      if (extractKeyNameFromLine(out[i] ?? '') === key) {
+        out[i] = rendered;
+        return out;
+      }
+    }
+    let insertAt = range.endIndex;
+    while (insertAt > range.headerIndex + 1 && !(out[insertAt - 1] ?? '').trim()) insertAt--;
+    out.splice(insertAt, 0, rendered);
+    return out;
+  }
+
+  if (out.length > 0 && (out[out.length - 1] ?? '').trim().length > 0) {
+    out.push('');
+  }
+  out.push(`[${formatTableHeaderPath(table)}]`, rendered);
+  return out;
+}
+
+function removeTomlKey(
+  lines: string[],
+  table: readonly string[] | null,
+  key: string,
+  pruneEmptyTable = false,
+): string[] {
+  const out = [...lines];
+  if (!table || table.length === 0) {
+    const end = findTopLevelEnd(out);
+    for (let i = end - 1; i >= 0; i--) {
+      if (extractKeyNameFromLine(out[i] ?? '') === key) {
+        out.splice(i, 1);
+      }
+    }
+    return out;
+  }
+
+  const range = findTableRange(out, table);
+  if (!range) return out;
+  for (let i = range.endIndex - 1; i > range.headerIndex; i--) {
+    if (extractKeyNameFromLine(out[i] ?? '') === key) {
+      out.splice(i, 1);
+    }
+  }
+  if (pruneEmptyTable) {
+    const updated = findTableRange(out, table);
+    if (updated) {
+      const hasBody = out
+        .slice(updated.headerIndex + 1, updated.endIndex)
+        .some((line) => stripTomlComment(line).trim().length > 0);
+      if (!hasBody) {
+        let start = updated.headerIndex;
+        while (start > 0 && !(out[start - 1] ?? '').trim()) start--;
+        out.splice(start, updated.endIndex - start);
+      }
+    }
+  }
+  return out;
+}
+
+function parseProviderSupportsWebsockets(content: string, providerId: string): boolean | null {
+  const lines = content.split(/\r?\n/u);
+  const range = findTableRange(lines, ['model_providers', providerId]);
+  if (!range) return null;
+  for (let i = range.headerIndex + 1; i < range.endIndex; i++) {
+    const line = stripTomlComment(lines[i] ?? '').trim();
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line
+      .slice(0, eq)
+      .trim()
+      .replace(/^["']|["']$/gu, '');
+    if (key === 'supports_websockets') {
+      const parsed = parseTomlBoolValue(line.slice(eq + 1));
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  return null;
+}
+
+function quotePosixArg(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+function quoteWinArg(value: string): string {
+  return `"${value.replace(/"/gu, '""')}"`;
+}
+
+function buildManagedHookCommands(projectRootDir: string): {
+  command: string;
+  commandWindows: string;
+} {
+  const nodeBin = resolveNodeExecutable();
+  const loomCli = resolve(projectRootDir, 'bin', 'loom.js');
+  return {
+    command: `${quotePosixArg(nodeBin)} ${quotePosixArg(loomCli)} start >/dev/null 2>&1 || true`,
+    commandWindows: `${quoteWinArg(nodeBin)} ${quoteWinArg(loomCli)} start >nul 2>&1 || exit /b 0`,
+  };
+}
+
+interface CodexHooksFileShape {
+  description?: string;
+  hooks?: Record<string, unknown>;
+}
+
+function isManagedSessionStartHandler(handler: unknown): boolean {
+  if (!handler || typeof handler !== 'object' || Array.isArray(handler)) return false;
+  const rec = handler as Record<string, unknown>;
+  return rec.statusMessage === CODEX_HOOK_STATUS_MESSAGE;
+}
+
+export function hasManagedCodexSessionStartHook(codexHome: string): boolean {
+  const hooksPath = getCodexHooksPath(codexHome);
+  if (!existsSync(hooksPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(hooksPath, 'utf8')) as CodexHooksFileShape;
+    const groups = parsed.hooks?.SessionStart;
+    if (!Array.isArray(groups)) return false;
+    return groups.some((group) => {
+      if (!group || typeof group !== 'object' || Array.isArray(group)) return false;
+      const handlers = (group as { hooks?: unknown }).hooks;
+      return Array.isArray(handlers) && handlers.some(isManagedSessionStartHandler);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function filterOutManagedSessionStart(groups: unknown): unknown[] {
+  if (!Array.isArray(groups)) return [];
+  const kept: unknown[] = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      kept.push(group);
+      continue;
+    }
+    const rec = group as Record<string, unknown>;
+    if (!Array.isArray(rec.hooks)) {
+      kept.push(group);
+      continue;
+    }
+    const remainingHandlers = rec.hooks.filter((h) => !isManagedSessionStartHandler(h));
+    if (remainingHandlers.length > 0) {
+      kept.push({ ...rec, hooks: remainingHandlers });
+    }
+  }
+  return kept;
+}
+
+export function installManagedCodexSessionStartHook(
+  codexHome: string,
+  projectRootDir: string,
+): void {
+  const hooksPath = getCodexHooksPath(codexHome);
+  let doc: CodexHooksFileShape = {};
+  if (existsSync(hooksPath)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(hooksPath, 'utf8'));
+    } catch {
+      throw new Error(
+        `Existing ${hooksPath} is not valid JSON; fix it before connecting Codex automatically.`,
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Existing ${hooksPath} must be a JSON object.`);
+    }
+    doc = { ...(parsed as CodexHooksFileShape) };
+  }
+
+  const hooksObj: Record<string, unknown> =
+    doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks) ? { ...doc.hooks } : {};
+  const existingSessionStart = filterOutManagedSessionStart(hooksObj.SessionStart);
+  const { command, commandWindows } = buildManagedHookCommands(projectRootDir);
+  existingSessionStart.push({
+    hooks: [
+      {
+        type: 'command',
+        command,
+        commandWindows,
+        timeout: 8,
+        statusMessage: CODEX_HOOK_STATUS_MESSAGE,
+      },
+    ],
+  });
+  hooksObj.SessionStart = existingSessionStart;
+
+  const nextDoc: CodexHooksFileShape = {
+    ...(typeof doc.description === 'string' ? { description: doc.description } : {}),
+    hooks: hooksObj,
+  };
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`, 'utf8');
+}
+
+export function removeManagedCodexSessionStartHook(codexHome: string): void {
+  const hooksPath = getCodexHooksPath(codexHome);
+  if (!existsSync(hooksPath)) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(hooksPath, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const doc = parsed as CodexHooksFileShape;
+  if (!doc.hooks || typeof doc.hooks !== 'object' || Array.isArray(doc.hooks)) return;
+
+  const hooksObj: Record<string, unknown> = { ...doc.hooks };
+  const remaining = filterOutManagedSessionStart(hooksObj.SessionStart);
+  if (remaining.length > 0) {
+    hooksObj.SessionStart = remaining;
+  } else {
+    delete hooksObj.SessionStart;
+  }
+
+  if (Object.keys(hooksObj).length === 0 && doc.description === undefined) {
+    unlinkSync(hooksPath);
+    return;
+  }
+  const nextDoc: CodexHooksFileShape = {
+    ...(typeof doc.description === 'string' ? { description: doc.description } : {}),
+    hooks: hooksObj,
+  };
+  writeFileSync(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`, 'utf8');
+}
+
+export function installManagedCodexIntegration(options: {
+  codexHome: string;
+  loomBaseUrl: string;
+  projectRootDir: string;
+  env?: NodeJS.ProcessEnv;
+}): CodexManagedState {
+  const { codexHome, loomBaseUrl, projectRootDir } = options;
+  const env = options.env ?? process.env;
+  mkdirSync(codexHome, { recursive: true });
+
+  const configPath = getCodexConfigPath(codexHome);
+  const existingContent = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
+  const parsed = parseCodexConfigRouting(existingContent);
+  const priorManaged = readManagedCodexState(codexHome);
+  const detected = detectCodexDefaultUpstream({ codexHome, env });
+
+  const useCustomProvider =
+    Boolean(parsed.modelProvider) &&
+    parsed.modelProvider !== 'openai' &&
+    Boolean(parsed.providerBaseUrls[parsed.modelProvider ?? '']);
+  const providerId = useCustomProvider ? parsed.modelProvider : undefined;
+  const upstream = priorManaged?.upstream ?? detected.upstream;
+  const proxyUrl = buildTaggedProxyUrl(loomBaseUrl, 'codex', upstream);
+
+  const state: CodexManagedState = priorManaged
+    ? {
+        ...priorManaged,
+        mode: useCustomProvider ? 'model-provider' : 'openai-base-url',
+        ...(providerId ? { providerId } : {}),
+        proxyUrl,
+        upstream,
+      }
+    : {
+        version: 1,
+        mode: useCustomProvider ? 'model-provider' : 'openai-base-url',
+        ...(providerId ? { providerId } : {}),
+        proxyUrl,
+        upstream,
+        previousBaseUrl: useCustomProvider
+          ? (parsed.providerBaseUrls[providerId ?? ''] ?? null)
+          : (parsed.openaiBaseUrl ?? null),
+        previousResponsesWebsockets: parsed.features.responsesWebsockets ?? null,
+        previousResponsesWebsocketsV2: parsed.features.responsesWebsocketsV2 ?? null,
+        previousProviderSupportsWebsockets: providerId
+          ? parseProviderSupportsWebsockets(existingContent, providerId)
+          : null,
+      };
+
+  let lines = existingContent ? existingContent.replace(/\r?\n$/u, '').split(/\r?\n/u) : [];
+  if (state.mode === 'model-provider' && state.providerId) {
+    lines = upsertTomlKey(
+      lines,
+      ['model_providers', state.providerId],
+      'base_url',
+      JSON.stringify(proxyUrl),
+    );
+    lines = upsertTomlKey(
+      lines,
+      ['model_providers', state.providerId],
+      'supports_websockets',
+      'false',
+    );
+  } else {
+    lines = upsertTomlKey(lines, null, 'openai_base_url', JSON.stringify(proxyUrl));
+  }
+  lines = upsertTomlKey(lines, ['features'], 'responses_websockets', 'false');
+  lines = upsertTomlKey(lines, ['features'], 'responses_websockets_v2', 'false');
+
+  const nextToml = `${lines.join('\n').replace(/\n+$/u, '')}\n`;
+  writeFileSync(configPath, nextToml, 'utf8');
+  writeFileSync(getCodexManagedStatePath(codexHome), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  installManagedCodexSessionStartHook(codexHome, projectRootDir);
+  return state;
+}
+
+export function uninstallManagedCodexIntegration(codexHome: string): void {
+  const statePath = getCodexManagedStatePath(codexHome);
+  const state = readManagedCodexState(codexHome);
+  const configPath = getCodexConfigPath(codexHome);
+
+  if (state && existsSync(configPath)) {
+    const existingContent = readFileSync(configPath, 'utf8');
+    let lines = existingContent.replace(/\r?\n$/u, '').split(/\r?\n/u);
+    if (state.mode === 'model-provider' && state.providerId) {
+      if (state.previousBaseUrl !== null) {
+        lines = upsertTomlKey(
+          lines,
+          ['model_providers', state.providerId],
+          'base_url',
+          JSON.stringify(state.previousBaseUrl),
+          false,
+        );
+      } else {
+        lines = removeTomlKey(lines, ['model_providers', state.providerId], 'base_url', false);
+      }
+      if (state.previousProviderSupportsWebsockets !== null) {
+        lines = upsertTomlKey(
+          lines,
+          ['model_providers', state.providerId],
+          'supports_websockets',
+          String(state.previousProviderSupportsWebsockets),
+          false,
+        );
+      } else {
+        lines = removeTomlKey(
+          lines,
+          ['model_providers', state.providerId],
+          'supports_websockets',
+          false,
+        );
+      }
+    } else if (state.previousBaseUrl !== null) {
+      lines = upsertTomlKey(
+        lines,
+        null,
+        'openai_base_url',
+        JSON.stringify(state.previousBaseUrl),
+        false,
+      );
+    } else {
+      lines = removeTomlKey(lines, null, 'openai_base_url');
+    }
+
+    if (state.previousResponsesWebsockets !== null) {
+      lines = upsertTomlKey(
+        lines,
+        ['features'],
+        'responses_websockets',
+        String(state.previousResponsesWebsockets),
+        false,
+      );
+    } else {
+      lines = removeTomlKey(lines, ['features'], 'responses_websockets', true);
+    }
+
+    if (state.previousResponsesWebsocketsV2 !== null) {
+      lines = upsertTomlKey(
+        lines,
+        ['features'],
+        'responses_websockets_v2',
+        String(state.previousResponsesWebsocketsV2),
+        false,
+      );
+    } else {
+      lines = removeTomlKey(lines, ['features'], 'responses_websockets_v2', true);
+    }
+
+    const trimmed = lines.join('\n').trim();
+    writeFileSync(configPath, trimmed ? `${trimmed}\n` : '', 'utf8');
+  }
+
+  if (existsSync(statePath)) {
+    unlinkSync(statePath);
+  }
+  removeManagedCodexSessionStartHook(codexHome);
 }

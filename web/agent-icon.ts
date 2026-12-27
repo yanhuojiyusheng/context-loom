@@ -76,6 +76,8 @@ export function agentShortLabel(agent: SessionAgentKind): string {
 
 const OPENCODE_INNER_PATH = 'M180 240H60V120H180V240Z';
 const OPENCODE_OUTER_PATH = 'M180 60H60V240H180V60ZM240 300H0V0H240V300Z';
+const CODEX_ICON_PATH =
+  'M5 3h14a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Zm0 2a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H5Zm2.2 3.3a1 1 0 0 1 1.4-.1l3.6 3a1 1 0 0 1 0 1.6l-3.6 3a1 1 0 1 1-1.2-1.6L10 12 7.4 9.8a1 1 0 0 1-.2-1.5ZM13 14h4a1 1 0 1 1 0 2h-4a1 1 0 1 1 0-2Z';
 
 export function createAgentSvg(agentId: AgentId, size = 18): SVGSVGElement {
   const icon = svg('svg');
@@ -101,6 +103,9 @@ export function createAgentSvg(agentId: AgentId, size = 18): SVGSVGElement {
   } else if (agentId === 'hermes') {
     path.setAttribute('fill', 'currentColor');
     path.setAttribute('d', HERMES_ICON_PATH);
+  } else if (agentId === 'codex') {
+    path.setAttribute('fill', 'currentColor');
+    path.setAttribute('d', CODEX_ICON_PATH);
   } else {
     path.setAttribute('fill', '#5786FE');
     path.setAttribute('d', DSH_ICON_PATH);
@@ -174,6 +179,14 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('opencode', 11));
     pill.append(iconWrap, node('span', 'OpenCode'));
     pill.title = t('来自 OpenCode 的会话', 'Session from OpenCode');
+    return pill;
+  }
+  if (kind === 'codex') {
+    const iconWrap = node('span', undefined, 'session-agent-icon is-codex');
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.append(createAgentSvg('codex', 12));
+    pill.append(iconWrap, node('span', 'Codex'));
+    pill.title = t('来自 Codex CLI 的会话', 'Session from Codex CLI');
     return pill;
   }
   if (kind === 'proxy') {

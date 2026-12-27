@@ -1202,6 +1202,13 @@ header span {
   background: #18122b;
   color: #ede9fe;
 }
+.session-agent-icon.is-codex {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #0d1f1a;
+  color: #34d399;
+}
 .session-agent-icon svg {
   display: block;
 }
@@ -4645,6 +4652,11 @@ p.request-metadata {
   background: #18122b;
   border-color: #6d28d9;
   color: #ede9fe;
+}
+.agent-icon.is-codex {
+  background: #0d1f1a;
+  border-color: #10a37f;
+  color: #34d399;
 }
 .agent-icon svg {
   display: block;

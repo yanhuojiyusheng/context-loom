@@ -233,6 +233,15 @@ export function markClientBadge(element: HTMLElement, client: Summary['client'])
       'OpenCode session captured by the Context Loom plugin or synced from local opencode.db.',
     );
     element.append(badge);
+    return;
+  }
+  if (client === 'codex') {
+    const badge = node('small', 'Codex', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'Codex CLI 会话，由本地代理捕获或从 ~/.codex 历史同步。',
+      'Codex CLI session captured via the local proxy or synced from ~/.codex history.',
+    );
+    element.append(badge);
   }
 }
 

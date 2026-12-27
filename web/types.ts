@@ -71,7 +71,7 @@ export interface LoomSettingsResponse {
   };
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -79,6 +79,7 @@ export type AgentConnectionKind =
   | 'dsh-bundle'
   | 'hermes-plugin'
   | 'opencode-plugin'
+  | 'codex-config'
   | 'unmanaged-file'
   | 'none';
 
@@ -601,6 +602,7 @@ export interface HomeSelectionEntry {
   hasDshHistory?: boolean;
   hasHermesHistory?: boolean;
   hasOpenCodeHistory?: boolean;
+  hasCodexHistory?: boolean;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';
