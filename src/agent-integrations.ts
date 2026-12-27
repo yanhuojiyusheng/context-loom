@@ -1208,12 +1208,15 @@ export async function toggleAgentIntegration(
           409,
         );
       }
-      uninstallManagedCodexIntegration(current.configDir);
+      const outcome = uninstallManagedCodexIntegration(current.configDir);
       const updated = detectCodexIntegration(options);
       return {
         agent: updated,
-        message:
-          'Disconnected Codex CLI and restored previous config.toml and hooks.json settings.',
+        message: outcome.warning
+          ? `Disconnected Codex CLI and removed the SessionStart hook, but ${outcome.warning}`
+          : outcome.restoredConfig
+            ? 'Disconnected Codex CLI and restored previous config.toml and hooks.json settings.'
+            : 'Disconnected Codex CLI and removed the SessionStart hook.',
       };
     }
 

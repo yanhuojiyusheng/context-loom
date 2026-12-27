@@ -810,12 +810,23 @@ export function installManagedCodexIntegration(options: {
   return state;
 }
 
-export function uninstallManagedCodexIntegration(codexHome: string): void {
+export interface UninstallManagedCodexIntegrationResult {
+  restoredConfig: boolean;
+  warning?: string;
+}
+
+export function uninstallManagedCodexIntegration(
+  codexHome: string,
+): UninstallManagedCodexIntegrationResult {
   const statePath = getCodexManagedStatePath(codexHome);
   const state = readManagedCodexState(codexHome);
+  const stateFileExists = existsSync(statePath);
   const configPath = getCodexConfigPath(codexHome);
+  let restoredConfig = false;
+  let warning: string | undefined;
 
   if (state && existsSync(configPath)) {
+    restoredConfig = true;
     const existingContent = readFileSync(configPath, 'utf8');
     let lines = existingContent.replace(/\r?\n$/u, '').split(/\r?\n/u);
     if (state.mode === 'model-provider' && state.providerId) {
@@ -884,10 +895,20 @@ export function uninstallManagedCodexIntegration(codexHome: string): void {
 
     const trimmed = lines.join('\n').trim();
     writeFileSync(configPath, trimmed ? `${trimmed}\n` : '', 'utf8');
+  } else if (state) {
+    warning = `codex config.toml was not found at ${configPath}; skipped restoring previous config.`;
+  } else if (stateFileExists) {
+    warning = `managed state file ${statePath} is unreadable; skipped restoring previous config.toml. Review ${configPath} manually.`;
+  } else if (existsSync(configPath)) {
+    warning = `managed state file ${statePath} was missing; skipped restoring previous config.toml. Review ${configPath} manually.`;
   }
 
   if (existsSync(statePath)) {
     unlinkSync(statePath);
   }
   removeManagedCodexSessionStartHook(codexHome);
+  return {
+    restoredConfig,
+    ...(warning ? { warning } : {}),
+  };
 }
