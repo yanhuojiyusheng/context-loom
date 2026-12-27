@@ -375,9 +375,11 @@ function consume(
     if (cursor.discarding) {
       const skip = data.indexOf(10);
       if (skip < 0) return;
+      absolute += skip + 1;
       data = data.subarray(skip + 1);
       cursor.discarding = false;
       cursor.partial = Buffer.alloc(0);
+      cursor.partialStart = absolute;
       continue;
     }
     const index = data.indexOf(10);
