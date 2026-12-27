@@ -37,12 +37,10 @@ class SingleAgentSyncRunner {
 
   private timer: ReturnType<typeof setInterval> | undefined;
   private running: Promise<AgentSyncState> | undefined;
-  private queued:
-    | {
-        options: Omit<AgentSyncScanOptions, 'agent'>;
-        resolvers: Array<(s: AgentSyncState) => void>;
-      }
-    | undefined;
+  private queued: Array<{
+    options: Omit<AgentSyncScanOptions, 'agent'>;
+    resolvers: Array<(s: AgentSyncState) => void>;
+  }> = [];
   private paused = false;
   private stopped = false;
   private state: AgentSyncState = emptySyncState();
@@ -87,7 +85,7 @@ class SingleAgentSyncRunner {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    this.queued = undefined;
+    this.resolveQueued(this.status());
     if (this.running) {
       await this.running.catch(() => {});
     }
@@ -103,12 +101,30 @@ class SingleAgentSyncRunner {
   resume(): void {
     this.paused = false;
     if (this.stopped) return;
-    const next = this.queued;
-    this.queued = undefined;
-    if (next) {
+    this.drainQueue();
+  }
+
+  private resolveQueued(snapshot: AgentSyncState): void {
+    const pending = this.queued;
+    this.queued = [];
+    for (const entry of pending) {
+      for (const resolve of entry.resolvers) resolve(snapshot);
+    }
+  }
+
+  private drainQueue(): void {
+    if (this.stopped || this.running) return;
+    while (this.queued.length > 0) {
+      const next = this.queued.shift();
+      if (!next) return;
+      if (this.paused && !next.options.sessionId) {
+        this.queued.unshift(next);
+        return;
+      }
       void this.scan(next.options).then((result) => {
         for (const resolve of next.resolvers) resolve(result);
       });
+      return;
     }
   }
 
@@ -116,13 +132,7 @@ class SingleAgentSyncRunner {
     if (this.stopped) return Promise.resolve(this.status());
     if (this.running || (this.paused && !options.sessionId)) {
       return new Promise<AgentSyncState>((resolve) => {
-        if (!this.queued) {
-          this.queued = { options: { ...options }, resolvers: [resolve] };
-        } else {
-          if (!options.sessionId) delete this.queued.options.sessionId;
-          if (options.force) this.queued.options.force = true;
-          this.queued.resolvers.push(resolve);
-        }
+        this.queued.push({ options: { ...options }, resolvers: [resolve] });
       });
     }
     const task = this.runScan(options);
@@ -130,21 +140,10 @@ class SingleAgentSyncRunner {
     void task.finally(() => {
       if (this.running === task) this.running = undefined;
       if (this.stopped) {
-        const pending = this.queued;
-        this.queued = undefined;
-        if (pending) {
-          const snapshot = this.status();
-          for (const resolve of pending.resolvers) resolve(snapshot);
-        }
+        this.resolveQueued(this.status());
         return;
       }
-      const next = this.queued;
-      this.queued = undefined;
-      if (next) {
-        void this.scan(next.options).then((result) => {
-          for (const resolve of next.resolvers) resolve(result);
-        });
-      }
+      this.drainQueue();
     });
     return task;
   }
