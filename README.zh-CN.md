@@ -20,14 +20,14 @@ Status: **v0.1.7**
 </p>
 
 <p align="center">
-<a href="https://pi.dev" title="Pi Coding Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-<a href="https://github.com/deepseek-ai/deepseek-harness" title="DeepSeek Harness (DSH)"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="28" height="28" alt="DeepSeek Harness (DSH)"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-<a href="https://hermesagent.com" title="Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-<a href="https://opencode.ai" title="OpenCode"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-<a href="https://github.com/openai/codex" title="Codex CLI"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a>
+<a href="https://pi.dev/packages/context-loom" title="Pi 插件市场中的 Context Loom"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md" title="Context Loom — DeepSeek Harness（DSH）接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="28" height="28" alt="DeepSeek Harness (DSH)"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/hermes-integration.md" title="Context Loom — Hermes Agent 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/opencode-integration.md" title="Context Loom — OpenCode 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/codex-integration.md" title="Context Loom — Codex CLI 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a>
 </p>
 
-<sub>支持的 Agent：<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/pi-integration.md">Pi</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md">DeepSeek Harness（DSH）</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/hermes-integration.md">Hermes Agent</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/opencode-integration.md">OpenCode</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/codex-integration.md">Codex CLI</a> &nbsp;|&nbsp; 协议支持：OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
+<sub>支持的 Agent：<a href="https://pi.dev/packages/context-loom">Pi</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md">DeepSeek Harness（DSH）</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/hermes-integration.md">Hermes Agent</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/opencode-integration.md">OpenCode</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/codex-integration.md">Codex CLI</a> &nbsp;|&nbsp; 协议支持：OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
 
 </div>
 
@@ -35,7 +35,7 @@ Status: **v0.1.7**
 
 需要 **Node.js 24+**。根据你使用的 Agent 选择一种安装方式。
 
-### <a href="https://pi.dev" title="Pi Coding Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a> Pi
+### <a href="https://pi.dev/packages/context-loom" title="Pi 插件市场中的 Context Loom"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-pi.svg" width="28" height="28" alt="Pi"></a> Pi
 
 ```sh
 pi install npm:context-loom
@@ -43,7 +43,7 @@ pi install npm:context-loom
 
 新开一个 Pi 会话，或在当前会话中输入 `/reload`。只想试用一次？跳过安装，运行 `pi -e npm:context-loom`。
 
-### <a href="https://github.com/deepseek-ai/deepseek-harness" title="DeepSeek Harness (DSH)"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="28" height="28" alt="DeepSeek Harness (DSH)"></a> DeepSeek Harness（DSH）
+### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/dsh-integration.md" title="Context Loom — DeepSeek Harness（DSH）接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-dsh.svg" width="28" height="28" alt="DeepSeek Harness (DSH)"></a> DeepSeek Harness（DSH）
 
 ```sh
 dsh plugin --profile web add context-loom
@@ -51,7 +51,7 @@ dsh plugin --profile web add context-loom
 
 重启 `dsh web`。如果使用其他 profile，请把命令中的 `web` 换成对应名称，再启动该 profile。
 
-### <a href="https://hermesagent.com" title="Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a> Hermes Agent
+### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/hermes-integration.md" title="Context Loom — Hermes Agent 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a> Hermes Agent
 
 ```sh
 loom                                       # 启动本地 Context Loom 服务（或使用 npx context-loom）
@@ -60,7 +60,7 @@ hermes plugins install context-loom --enable
 
 新开一个 Hermes 会话（或在 **设置 → Agent 接入** 中一键接入）。在 Hermes 会话内输入 `/loom` 或在终端运行 `hermes loom` 即可查看连接状态并打开面板。
 
-### <a href="https://opencode.ai" title="OpenCode"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a> OpenCode
+### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/opencode-integration.md" title="Context Loom — OpenCode 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a> OpenCode
 
 ```sh
 opencode plugin add context-loom
@@ -68,7 +68,7 @@ opencode plugin add context-loom
 
 也可以在 **设置 → Agent 接入** 中一键接入（在 `~/.config/opencode/plugins/context-loom.js` 写入受管入口，不改动 `opencode.jsonc`）。在 OpenCode 中运行 `/loom open` 即可打开面板。
 
-### <a href="https://github.com/openai/codex" title="Codex CLI"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a> Codex CLI
+### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/codex-integration.md" title="Context Loom — Codex CLI 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a> Codex CLI
 
 ```sh
 loom wrap codex
