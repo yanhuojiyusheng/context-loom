@@ -399,11 +399,11 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-loom-client': 'hermes',
-          'x-loom-session-id': 'hermes-proxied-sess',
-          'x-loom-hermes-request-id': 'hermes-req-42',
-          'x-hermes-request-id': 'legacy-hermes-req',
-          'x-context-loom-turn': 'turn-1',
+          'x-context-loom-client': 'hermes',
+          'x-context-loom-session-id': 'hermes-proxied-sess',
+          'x-context-loom-turn-id': 'turn-1',
+          'x-context-loom-request-id': 'hermes-req-42',
+          'x-hermes-request-id': 'hermes-req-42',
         },
         body: JSON.stringify({
           model: 'gpt-4o',
@@ -416,11 +416,11 @@ test('proxy accepts Hermes SDK local routing headers (x-loom-session-id / x-cont
     assert.ok(recordId);
     await res.text();
 
-    assert.equal(seenHeaders?.['x-loom-client'], undefined);
-    assert.equal(seenHeaders?.['x-loom-session-id'], undefined);
-    assert.equal(seenHeaders?.['x-loom-hermes-request-id'], undefined);
+    assert.equal(seenHeaders?.['x-context-loom-client'], undefined);
+    assert.equal(seenHeaders?.['x-context-loom-session-id'], undefined);
+    assert.equal(seenHeaders?.['x-context-loom-turn-id'], undefined);
+    assert.equal(seenHeaders?.['x-context-loom-request-id'], undefined);
     assert.equal(seenHeaders?.['x-hermes-request-id'], undefined);
-    assert.equal(seenHeaders?.['x-context-loom-turn'], undefined);
 
     const detail = await waitFor(async () => {
       const detailRes = await fetch(`${loomBase}/api/requests/${recordId}`);

@@ -7,7 +7,7 @@ Inspect every Hermes Agent LLM request, prompt cache hit/miss, token breakdown, 
 - **Zero-config capture across all Hermes providers**: Works with OpenRouter, Anthropic, OpenAI, DeepSeek, Codex OAuth, Nous Portal, Bedrock, Ollama, and custom providers via the official `hermes_sdk` hooks and middleware.
 - **Non-destructive context editing**: Draft and apply context edits (delete/edit turns, replace oversized tool outputs with placeholders, strip old reasoning blocks, presets) in Context Loom's Web UI; applied on outgoing model requests through `middleware.llm_request` while leaving Hermes's local session database untouched.
 - **Auxiliary & subagent visibility**: Captures auxiliary model calls (`title_generation`, `compression`, `vision`, etc.) and links delegated subagent sessions to their parent session.
-- **Loopback proxy interoperability**: When Hermes is launched via `loom wrap hermes` or routed through Context Loom's `/proxy/@hermes/...` endpoint, attaches official attribution headers and skips duplicate SDK ingestion.
+- **Loopback proxy interoperability**: When Hermes is launched via `loom wrap hermes` or routed through Context Loom's `/proxy/@hermes/...` endpoint, attaches Hermes-allowlisted local attribution headers (`x-context-loom-client`, `x-context-loom-session-id`, `x-context-loom-turn-id`, `x-context-loom-request-id`, `x-hermes-request-id`) and skips duplicate SDK ingestion.
 - **Fail-open by design**: If Context Loom is not running locally, the plugin backs off and never blocks or fails Hermes turns.
 
 ## Installation

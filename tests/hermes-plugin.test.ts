@@ -57,6 +57,7 @@ test('extensions/hermes manifest and package layout meet Hermes Plugin Catalog r
     version: string;
   };
   assert.match(manifest, /^name:\s*context-loom$/m);
+  assert.match(manifest, /^license:\s*MITNC-1\.0$/m);
   assert.match(manifest, new RegExp(`^version:\\s*"${pkg.version.replaceAll('.', '\\.')}"$`, 'm'));
   assert.match(manifest, /^requires_hermes:\s*">=1\.1\.0"$/m);
   assert.match(manifest, /^provides_middleware:\s*\n\s*-\s*llm_request$/m);
@@ -259,7 +260,9 @@ try:
     )
     assert pkg._resolve_loom_url(svc_explicit) == "http://127.0.0.1:19999"
 
-    # B. Proxy route tags x-loom-hermes-request-id + provider + cwd + subagent lineage (and never x-hermes-request-id).
+    # B. Proxy route tags ONLY Hermes-allowlisted local routing headers and model fields,
+    #    and passes Hermes's strict _replace_input / _routing_headers acceptance rules.
+    import re
     rt = pkg._get_runtime()
     rt.store.remember_subagent("child-sess", "parent-sess", child_role="auditor")
     proxy_ctx = SimpleNamespace(
@@ -268,6 +271,7 @@ try:
     )
     proxy_event = SimpleNamespace(
         session_id="child-sess",
+        turn_id="turn-9",
         api_request_id="req-proxy-1",
         route_locality="loopback",
         base_url=f"{loom_url}/proxy/@hermes/https%3A%2F%2Fapi.openai.com%2Fv1",
@@ -283,15 +287,72 @@ try:
     )
     replaced = pkg._on_llm_request(proxy_ctx, proxy_event)
     assert replaced is not None
+    assert "api_key" not in replaced.request
     hdrs = replaced.request["extra_headers"]
-    assert hdrs["x-loom-client"] == "hermes"
-    assert hdrs["x-loom-session-id"] == "child-sess"
-    assert hdrs["x-loom-hermes-request-id"] == "req-proxy-1"
-    assert "x-hermes-request-id" not in hdrs
-    assert hdrs["x-loom-provider"] == "openai"
-    assert hdrs["x-loom-cwd"] == "/workspace/hermes-proj"
-    assert hdrs["x-loom-origin"] == "subagent"
-    assert hdrs["x-loom-parent-session"] == "parent-sess"
+    assert hdrs == {
+        "x-context-loom-client": "hermes",
+        "x-context-loom-session-id": "child-sess",
+        "x-context-loom-turn-id": "turn-9",
+        "x-context-loom-request-id": "req-proxy-1",
+        "x-hermes-request-id": "req-proxy-1",
+    }
+
+    # Mirror Hermes hermes_cli/middleware.py _routing_headers + _replace_input acceptance check.
+    def hermes_accept_replace_input(current, replacement, route, namespace="context-loom"):
+        edits = dict(replacement)
+        private = {k: v for k, v in current.items() if k not in pkg._ALLOWED_MODEL_INPUT_KEYS}
+        if route is not None and "extra_headers" in edits:
+            additions = edits.pop("extra_headers")
+            assert route.base_url and isinstance(additions, dict)
+            existing = dict(private.get("extra_headers") or {})
+            merged = dict(existing)
+            reserved = {name.lower() for name in existing}
+            owned = {
+                f"x-{namespace}-{key}": value
+                for key, value in (
+                    ("client", "hermes"),
+                    ("session", route.session_id),
+                    ("session-id", route.session_id),
+                    ("turn", route.turn_id),
+                    ("turn-id", route.turn_id),
+                    ("request-id", route.api_request_id),
+                )
+            }
+            for name, value in additions.items():
+                assert isinstance(name, str) and isinstance(value, str) and value.isascii() and value.isprintable()
+                lower = name.lower()
+                if lower in owned:
+                    assert value and owned[lower] == value, f"mismatch for {name}"
+                    merged = {k: v for k, v in merged.items() if k.lower() != lower}
+                    merged[name] = value
+                    continue
+                if name == "x-initiator":
+                    valid = value in ("user", "agent")
+                elif name == "x-hermes-request-id":
+                    valid = value == route.api_request_id
+                elif re.fullmatch(r"x-[a-z0-9-]+-client", name):
+                    valid = value == "hermes"
+                elif re.fullmatch(r"x-[a-z0-9-]+-session-id", name):
+                    valid = value == route.session_id
+                else:
+                    valid = False
+                assert valid, f"Unsupported local routing tag: {name}"
+                if name not in reserved:
+                    merged[name] = value
+            private["extra_headers"] = merged
+        disallowed = edits.keys() - pkg._ALLOWED_MODEL_INPUT_KEYS
+        assert not disallowed, f"Unsupported model request field: {disallowed}"
+        return private | edits
+
+    accepted = hermes_accept_replace_input(proxy_event.request, replaced.request, proxy_event)
+    assert accepted["extra_headers"]["x-custom"] == "1"
+    assert accepted["extra_headers"]["x-context-loom-client"] == "hermes"
+    assert accepted["extra_headers"]["x-context-loom-session-id"] == "child-sess"
+    assert accepted["extra_headers"]["x-context-loom-turn-id"] == "turn-9"
+    assert accepted["extra_headers"]["x-context-loom-request-id"] == "req-proxy-1"
+    assert accepted["extra_headers"]["x-hermes-request-id"] == "req-proxy-1"
+    assert accepted["api_key"] == "sk-secret"
+
     stored_proxy = rt.store.pop_attempt("child-sess", "req-proxy-1")
     assert stored_proxy is not None and stored_proxy.proxied is True
     assert "extra_headers" not in stored_proxy.original_request

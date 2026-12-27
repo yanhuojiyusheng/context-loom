@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hermes loopback-proxy routing headers & manifest license**: restricted the `extensions/hermes` loopback-proxy `ReplaceRequest` to Hermes-allowlisted model fields and owned local routing tags (`x-context-loom-client`, `x-context-loom-session-id`, `x-context-loom-turn-id`, `x-context-loom-request-id`, and `x-hermes-request-id`) so Hermes `_routing_headers` accepts the attribution headers without falling back to an unmodified request; added `x-context-loom-request-id` extraction in the Context Loom proxy and aligned `extensions/hermes/plugin.yaml` `license` to `MITNC-1.0`.
+
 ## [0.1.7] - 2026-12-27
 
 ### New Features

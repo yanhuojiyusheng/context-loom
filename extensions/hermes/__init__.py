@@ -137,13 +137,8 @@ def _sanitize_request_for_loom(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _safe_header_value(value: str | None) -> str | None:
-    if not value:
-        return None
-    cleaned = value.strip()
-    if not cleaned or "\r" in cleaned or "\n" in cleaned:
-        return None
-    return cleaned
+def _is_valid_routing_tag(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value.isascii() and value.isprintable()
 
 
 def _resolve_loom_url(services: Any) -> str:
@@ -273,33 +268,20 @@ def _on_llm_request(
 
         # When Hermes is already routed through Context Loom's local HTTP proxy
         # (for example via `loom wrap hermes` or a loopback `/proxy/@hermes/...` base URL),
-        # attach official attribution headers and skip duplicate SDK ingest.
+        # attach only Hermes-allowlisted owned local routing tags and skip duplicate SDK ingest.
         if event.route_locality == "loopback" and is_loom_proxy_url(event.base_url, loom_url):
-            existing_headers = original_request.get("extra_headers")
-            tags: dict[str, str] = (
-                {
-                    str(k): str(v)
-                    for k, v in existing_headers.items()
-                    if isinstance(k, str) and isinstance(v, str)
-                }
-                if isinstance(existing_headers, Mapping)
-                else {}
-            )
-            tags["x-loom-client"] = "hermes"
-            if session_id:
-                tags["x-loom-session-id"] = session_id
-            if api_request_id:
-                tags["x-loom-hermes-request-id"] = api_request_id
-            if safe_provider := _safe_header_value(event.provider):
-                tags["x-loom-provider"] = safe_provider
-            if safe_cwd := _safe_header_value(cwd):
-                tags["x-loom-cwd"] = safe_cwd
-            sub_meta = rt.store.subagent_meta(session_id) if session_id else None
-            if sub_meta is not None:
-                tags["x-loom-origin"] = "subagent"
-                if safe_parent := _safe_header_value(sub_meta.parent_session_id):
-                    tags["x-loom-parent-session"] = safe_parent
-            updated = dict(original_request)
+            tags: dict[str, str] = {"x-context-loom-client": "hermes"}
+            raw_session_id = getattr(event, "session_id", None)
+            if _is_valid_routing_tag(raw_session_id):
+                tags["x-context-loom-session-id"] = raw_session_id
+            raw_turn_id = getattr(event, "turn_id", None)
+            if _is_valid_routing_tag(raw_turn_id):
+                tags["x-context-loom-turn-id"] = raw_turn_id
+            raw_request_id = getattr(event, "api_request_id", None)
+            if _is_valid_routing_tag(raw_request_id):
+                tags["x-context-loom-request-id"] = raw_request_id
+                tags["x-hermes-request-id"] = raw_request_id
+            updated = _filter_allowed_model_fields(original_request)
             updated["extra_headers"] = tags
             replacement = ReplaceRequest(
                 updated,

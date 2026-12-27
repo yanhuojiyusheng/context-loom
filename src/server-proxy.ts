@@ -577,6 +577,7 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       const cwdHeader = headerText(req.headers['x-loom-cwd']);
       const hermesRequestIdHeader =
         headerText(req.headers['x-loom-hermes-request-id']) ??
+        headerText(req.headers['x-context-loom-request-id']) ??
         headerText(req.headers['x-hermes-request-id']);
       const summary = {
         upstream: record.upstream,
