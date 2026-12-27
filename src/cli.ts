@@ -12,7 +12,7 @@ import { runtimeModulePath } from './runtime-paths.ts';
 import {
   configuredDataDir,
   ensureService,
-  findService,
+  findServiceForOffline,
   findServiceReportingFailure,
   probeServiceReportingFailure,
   projectRoot,
@@ -111,7 +111,7 @@ async function withOfflineDatabase<T>(
   options: ServiceOptions,
   run: (path: string) => T,
 ): Promise<T> {
-  const running = await findService(options.baseUrl);
+  const running = await findServiceForOffline(options.baseUrl);
   if (running) throw new Error(`Service is running (pid ${running.pid}); run "loom stop" first.`);
   const database = join(options.dataDir, 'loom.sqlite');
   if (!existsSync(database)) throw new Error(`No record database at ${database}`);
@@ -218,7 +218,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     values.length === 1 &&
     values[0]
   ) {
-    const running = await findService(options.baseUrl);
+    const running = await findServiceForOffline(options.baseUrl);
     if (running) throw new Error('Service is running; run "loom stop" first.');
     const remove = action === 'delete-backup' ? deleteBackup : deleteMigrationArtifact;
     console.log(JSON.stringify(remove(options.dataDir, values[0], confirm), null, 2));
@@ -236,7 +236,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
       console.log(JSON.stringify(storageReport(options.dataDir), null, 2));
       return;
     }
-    const running = await findService(options.baseUrl);
+    const running = await findServiceForOffline(options.baseUrl);
     if (running) throw new Error('Service is running; run "loom stop" first.');
     const progress = (phase: string) => console.error(`storage: ${phase}`);
     if (action === 'migrate')

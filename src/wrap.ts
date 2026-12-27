@@ -324,7 +324,13 @@ export async function runWrapCommand(
 
   let serviceReady = false;
   if (parsed.noStart) {
-    const running = await findRunning(serviceOpts.baseUrl);
+    let running: Awaited<ReturnType<typeof findRunning>> = null;
+    try {
+      running = await findRunning(serviceOpts.baseUrl);
+    } catch (error) {
+      // A foreign HTTP listener on the configured port means Loom is not running: run directly.
+      if ((error as { code?: unknown } | null)?.code !== 'LOOM_PORT_OCCUPIED') throw error;
+    }
     serviceReady = Boolean(running);
     if (!serviceReady) {
       console.error(

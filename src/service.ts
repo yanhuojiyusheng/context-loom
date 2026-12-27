@@ -208,6 +208,22 @@ function probeOptions(baseUrl: string) {
 export async function findService(baseUrl: string, timeout?: number): Promise<ServiceInfo | null> {
   return probe(probeOptions(baseUrl), timeout);
 }
+/**
+ * Offline commands only need to know whether Loom is running. A foreign HTTP listener on the
+ * configured port is not Loom, so treat LOOM_PORT_OCCUPIED as not running; the data directory
+ * lock still prevents concurrent database access.
+ */
+export async function findServiceForOffline(
+  baseUrl: string,
+  timeout?: number,
+): Promise<ServiceInfo | null> {
+  try {
+    return await findService(baseUrl, timeout);
+  } catch (error) {
+    if (errorCode(error) === 'LOOM_PORT_OCCUPIED') return null;
+    throw error;
+  }
+}
 type ListenProbe = 'connected' | 'refused' | 'timeout' | 'error';
 
 async function probeListener(address: URL): Promise<ListenProbe> {
