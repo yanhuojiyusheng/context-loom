@@ -110,18 +110,14 @@ function parseTomlBoolValue(raw: string): boolean | undefined {
   return undefined;
 }
 
-function parseTableHeader(line: string): string[] | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('[') || !trimmed.endsWith(']') || trimmed.startsWith('[[')) {
-    return undefined;
-  }
-  const inner = trimmed.slice(1, -1).trim();
-  if (!inner) return undefined;
+function parseTableSegments(inner: string): string[] | undefined {
+  const trimmedInner = inner.trim();
+  if (!trimmedInner) return undefined;
   const segments: string[] = [];
   let current = '';
   let inQuote: '"' | "'" | null = null;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
+  for (let i = 0; i < trimmedInner.length; i++) {
+    const ch = trimmedInner[i];
     if (inQuote) {
       if (ch === inQuote) {
         inQuote = null;
@@ -149,6 +145,26 @@ function parseTableHeader(line: string): string[] | undefined {
   return segments;
 }
 
+function parseTableHeader(line: string): string[] | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']') || trimmed.startsWith('[[')) {
+    return undefined;
+  }
+  return parseTableSegments(trimmed.slice(1, -1));
+}
+
+function isArrayTableHeader(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[[') || !trimmed.endsWith(']]') || trimmed.length < 5) {
+    return false;
+  }
+  return parseTableSegments(trimmed.slice(2, -2)) !== undefined;
+}
+
+function isTomlTableBoundary(line: string): boolean {
+  return parseTableHeader(line) !== undefined || isArrayTableHeader(line);
+}
+
 /**
  * Lightweight, dependency-free TOML reader for Codex routing keys in `config.toml`.
  * Ignores secrets/credentials and only inspects non-secret routing & feature fields.
@@ -159,15 +175,23 @@ export function parseCodexConfigRouting(content: string): ParsedCodexConfigRouti
     features: {},
   };
   let section: string[] = [];
+  let inArrayTable = false;
 
   for (const rawLine of content.split(/\r?\n/u)) {
     const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
+    if (isArrayTableHeader(line)) {
+      section = [];
+      inArrayTable = true;
+      continue;
+    }
     const header = parseTableHeader(line);
     if (header) {
       section = header;
+      inArrayTable = false;
       continue;
     }
+    if (inArrayTable) continue;
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
     const key = line
@@ -389,6 +413,12 @@ function findTableRange(
   let headerIndex = -1;
   for (let i = 0; i < lines.length; i++) {
     const stripped = stripTomlComment(lines[i] ?? '').trim();
+    if (isArrayTableHeader(stripped)) {
+      if (headerIndex >= 0) {
+        return { headerIndex, endIndex: i };
+      }
+      continue;
+    }
     const header = parseTableHeader(stripped);
     if (!header) continue;
     if (headerIndex >= 0) {
@@ -410,14 +440,14 @@ function findTableRange(
 function findTopLevelEnd(lines: readonly string[]): number {
   for (let i = 0; i < lines.length; i++) {
     const stripped = stripTomlComment(lines[i] ?? '').trim();
-    if (parseTableHeader(stripped)) return i;
+    if (isTomlTableBoundary(stripped)) return i;
   }
   return lines.length;
 }
 
 function extractKeyNameFromLine(rawLine: string): string | undefined {
   const line = stripTomlComment(rawLine).trim();
-  if (!line || parseTableHeader(line)) return undefined;
+  if (!line || isTomlTableBoundary(line)) return undefined;
   const eq = line.indexOf('=');
   if (eq <= 0) return undefined;
   return line
