@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { type CodexCliRunner, createCodexHistoryAdapter } from './adapters/codex-adapter.ts';
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
 import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
 import {
@@ -12,6 +13,7 @@ import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { parseAgentId } from './agent-registry.ts';
 import { AgentSyncManager } from './agent-sync.ts';
 import { AsyncStorage } from './async-storage.ts';
+import { configuredCodexRoots } from './codex-history.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
@@ -87,6 +89,8 @@ export function createLoomServer({
   hermesCliRunner,
   opencodeRoots,
   opencodeCliRunner,
+  codexRoots,
+  codexCliRunner,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -109,7 +113,10 @@ export function createLoomServer({
   opencodeRoots?: string[];
   /** Optional OpenCode CLI runner override for deferred Trash purge (primarily for tests). */
   opencodeCliRunner?: OpenCodeCliRunner;
-  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode adapters. */
+  codexRoots?: string[];
+  /** Optional Codex CLI runner override for deferred Trash purge (primarily for tests). */
+  codexCliRunner?: CodexCliRunner;
+  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
@@ -138,6 +145,7 @@ export function createLoomServer({
   const resolvedDshRoots = dshRoots ?? configuredDshRoots();
   const resolvedHermesRoots = hermesRoots ?? configuredHermesRoots();
   const resolvedOpenCodeRoots = opencodeRoots ?? configuredOpenCodeRoots();
+  const resolvedCodexRoots = codexRoots ?? configuredCodexRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -174,6 +182,10 @@ export function createLoomServer({
     createOpenCodeHistoryAdapter({
       roots: resolvedOpenCodeRoots,
       ...(opencodeCliRunner ? { cliRunner: opencodeCliRunner } : {}),
+    }),
+    createCodexHistoryAdapter({
+      roots: resolvedCodexRoots,
+      ...(codexCliRunner ? { cliRunner: codexCliRunner } : {}),
     }),
     ...(agentAdapters ?? []),
   ];
