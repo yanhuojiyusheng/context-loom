@@ -35,7 +35,7 @@ Context Loom 在仓库 `extensions/hermes/` 中提供零第三方依赖的 `herm
 ## 实时捕获与非破坏性上下文编辑
 
 - **SDK 中间件 + 生命周期钩子**：插件注册 `middleware.llm_request` 与 6 个观察钩子（`post_api_request`、`api_request_error`、`pre_auxiliary_call`、`post_auxiliary_call`、`subagent_start`、`on_session_finalize`）。由于在 Hermes SDK 层捕获，天然兼容所有模型提供商（包括 OAuth、自定义网关和 Bedrock），无需修改上游凭证或 Base URL。
-- **非破坏性上下文编辑**：每次直连模型请求发出前，`middleware.llm_request` 会以短超时（默认 `250 ms`）调用 `POST http://127.0.0.1:<port>/api/agents/hermes/rewrite`。当当前会话应用了 Context Loom 编辑规则时，插件返回仅包含 Hermes 允许字段的 `ReplaceRequest`，不改动 `state.db`；原始请求与实际转发版本会同时落库以便对比。
+- **非破坏性上下文编辑**：每次直连模型请求发出前，`middleware.llm_request` 会以短超时（默认 `1000 ms`）调用 `POST http://127.0.0.1:<port>/api/agents/hermes/rewrite`。当当前会话应用了 Context Loom 编辑规则时，插件返回仅包含 Hermes 允许字段的 `ReplaceRequest`，不改动 `state.db`；原始请求与实际转发版本会同时落库以便对比。
 - **严格 fail-open 与仅限回环通信**：Python 客户端仅使用标准库 `http.client`，严格限定 `http://127.0.0.1:<port>` 与 `http://localhost:<port>` 并拒绝一切远程地址。Context Loom 离线或超时时触发 5 秒熔断退避，不阻塞 Hermes 正常对话。
 - **代理去重**：如果同时使用 `loom wrap hermes` 或将模型端点指向 `/proxy/@hermes/<encodedUpstream>`，`middleware.llm_request` 会识别回环 `/proxy/` 路由，附加 Hermes 路由白名单允许的插件归属头（`x-context-loom-client`、`x-context-loom-session-id`、`x-context-loom-turn-id`、`x-context-loom-request-id` 与 `x-hermes-request-id`），并跳过重复的 SDK 上报。
 - **Token 口径对齐**：Hermes 上报的 `input_tokens` 仅包含未命中缓存的输入 Token，与 `cache_read_tokens`、`cache_write_tokens` 分列。Context Loom 会统一换算为 OpenAI 兼容总输入 `prompt_tokens = input_tokens + cache_read_tokens + cache_write_tokens`，保证缓存命中率与费用统计准确。
@@ -52,7 +52,7 @@ Context Loom 在仓库 `extensions/hermes/` 中提供零第三方依赖的 `herm
 | `loom_url`            | `http://127.0.0.1:18900` | 本地 Context Loom 的回环 HTTP 地址（也支持 `LOOM_URL` 环境变量）        |
 | `enable_context_edit` | `true`                   | 是否在 `middleware.llm_request` 中应用 Context Loom 会话上下文编辑      |
 | `capture_auxiliary`   | `true`                   | 是否捕获辅助模型调用（如 `context_compression`、`title_generation` 等） |
-| `rewrite_timeout_ms`  | `250`                    | 同步改写超时（毫秒，`50`–`2000`，超时自动跳过不影响模型请求）           |
+| `rewrite_timeout_ms`  | `1000`                   | 同步改写超时（毫秒，`50`–`2000`，超时自动跳过不影响模型请求）           |
 
 ## 只读历史同步与统一回收站
 

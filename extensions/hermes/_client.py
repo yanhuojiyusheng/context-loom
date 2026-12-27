@@ -170,7 +170,7 @@ class LoomLoopbackClient:
         loom_url: str | None,
         payload: dict[str, Any],
         *,
-        timeout_ms: int = 250,
+        timeout_ms: int = 1000,
     ) -> dict[str, Any] | None:
         """Synchronously ask Context Loom to apply active context-edit rules. Never raises."""
         try:

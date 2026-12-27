@@ -40,5 +40,5 @@ config_schema:
     description: "Also report auxiliary model calls (titling, compression, vision, MoA) to Context Loom."
   rewrite_timeout_ms:
     type: int
-    default: 250
+    default: 1000
     description: "Maximum time in milliseconds to wait for Context Loom context-edit rewrites before failing open."

@@ -317,7 +317,7 @@ def _on_llm_request(
 
         if session_id and _setting_bool(ctx.services, "enable_context_edit", True):
             timeout_ms = _setting_int(
-                ctx.services, "rewrite_timeout_ms", 250, low=50, high=2000
+                ctx.services, "rewrite_timeout_ms", 1000, low=50, high=2000
             )
             rewritten = rt.client.rewrite_request(
                 loom_url,

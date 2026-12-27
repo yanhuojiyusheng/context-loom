@@ -294,7 +294,28 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
         json(res, 200, { changed: false });
         return true;
       }
-      const cached = await contextEdits.getForProxy(sessionId);
+      const lookup = await contextEdits.lookupForProxy(sessionId);
+      if (lookup.kind === 'skipped') {
+        const summary: AppliedContextEditSummary = {
+          appliedRevision: 0,
+          protocol: 'unsupported',
+          changed: false,
+          matchedOps: 0,
+          unmatchedOps: 0,
+          deletedCount: 0,
+          modifiedCount: 0,
+          placeholderCount: 0,
+          strippedReasoningCount: 0,
+          insertedCount: 0,
+          earliestChangedIndex: null,
+          presetIds: [],
+          ...(lookup.skippedReason ? { skippedReason: lookup.skippedReason } : {}),
+          ...(lookup.error ? { error: lookup.error } : {}),
+        };
+        json(res, 200, { changed: false, summary });
+        return true;
+      }
+      const cached = lookup.cached;
       if (
         !cached?.state.enabled ||
         (cached.state.active.ops.length === 0 && cached.state.active.presetIds.length === 0)
