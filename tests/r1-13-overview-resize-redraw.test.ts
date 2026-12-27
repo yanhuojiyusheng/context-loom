@@ -1,9 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { loadWebAppSource } from './load-web-app.ts';
 
@@ -78,87 +74,72 @@ type HomeCostState = {
 };
 
 test('home overview redraws its model chart when the container width changes', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'loom-r1-13-'));
-  try {
-    const chartsPath = fileURLToPath(new URL('../web/charts.ts', import.meta.url));
-    const importPath = relative(dirname(join(dir, 'harness.ts')), chartsPath)
-      .split(sep)
-      .join('/');
-    const harnessPath = join(dir, 'harness.ts');
-    await writeFile(
-      harnessPath,
-      `import { chartEnv, renderOverview } from '${importPath}';\nglobalThis.__r1_13 = { chartEnv, renderOverview };\n`,
-    );
-    const source = await loadWebAppSource(harnessPath);
+  const source = `${await loadWebAppSource(new URL('../web/charts.ts', import.meta.url))}\nglobalThis.__r1_13 = { chartEnv, renderOverview };\n`;
 
-    const section = new Element();
-    section.id = 'home-overview';
-    section.clientWidth = 800;
-    const sandbox: Record<string, unknown> = {
-      document: {
-        getElementById: (id: string) => (id === 'home-overview' ? section : new Element()),
-        createElement: (tag = 'div') => Object.assign(new Element(), { tagName: tag }),
-        createElementNS: (_ns: string, tag: string) =>
-          Object.assign(new Element(), { tagName: tag }),
-        addEventListener: () => {},
-        removeEventListener: () => {},
+  const section = new Element();
+  section.id = 'home-overview';
+  section.clientWidth = 800;
+  const sandbox: Record<string, unknown> = {
+    document: {
+      getElementById: (id: string) => (id === 'home-overview' ? section : new Element()),
+      createElement: (tag = 'div') => Object.assign(new Element(), { tagName: tag }),
+      createElementNS: (_ns: string, tag: string) => Object.assign(new Element(), { tagName: tag }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    window: {
+      innerWidth: 1200,
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+  };
+  runInNewContext(source, sandbox);
+  const { chartEnv, renderOverview } = sandbox.__r1_13 as {
+    chartEnv: { getHomeCostState: () => HomeCostState };
+    renderOverview: (
+      items: unknown[],
+      stats: unknown[],
+      home?: boolean,
+      costItems?: unknown[],
+      capturedCount?: number,
+    ) => void;
+  };
+  const today = new Date().toISOString().slice(0, 10);
+  chartEnv.getHomeCostState = () => ({
+    totals: [
+      {
+        amount: 1,
+        covered: 1,
+        count: 1,
+        modelUsage: [
+          {
+            day: today,
+            provider: 'openai',
+            model: 'gpt-test',
+            tokens: 100,
+            tokenCount: 1,
+            amount: 1,
+            costCount: 1,
+            count: 1,
+          },
+        ],
       },
-      window: {
-        innerWidth: 1200,
-        innerHeight: 800,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      },
-    };
-    runInNewContext(source, sandbox);
-    const { chartEnv, renderOverview } = sandbox.__r1_13 as {
-      chartEnv: { getHomeCostState: () => HomeCostState };
-      renderOverview: (
-        items: unknown[],
-        stats: unknown[],
-        home?: boolean,
-        costItems?: unknown[],
-        capturedCount?: number,
-      ) => void;
-    };
-    const today = new Date().toISOString().slice(0, 10);
-    chartEnv.getHomeCostState = () => ({
-      totals: [
-        {
-          amount: 1,
-          covered: 1,
-          count: 1,
-          modelUsage: [
-            {
-              day: today,
-              provider: 'openai',
-              model: 'gpt-test',
-              tokens: 100,
-              tokenCount: 1,
-              amount: 1,
-              costCount: 1,
-              count: 1,
-            },
-          ],
-        },
-      ],
-      error: false,
-      stale: false,
-      generatedAt: null,
-      visibleHistoryCount: 0,
-    });
+    ],
+    error: false,
+    stale: false,
+    generatedAt: null,
+    visibleHistoryCount: 0,
+  });
 
-    renderOverview([], [], true, [], 0);
-    const firstChart = descendants(section).find((item) => item.tagName === 'svg');
-    assert(firstChart);
-    assert.equal(firstChart.attributes.viewBox, '0 0 600 240');
+  renderOverview([], [], true, [], 0);
+  const firstChart = descendants(section).find((item) => item.tagName === 'svg');
+  assert(firstChart);
+  assert.equal(firstChart.attributes.viewBox, '0 0 600 240');
 
-    section.clientWidth = 1400;
-    renderOverview([], [], true, [], 0);
-    const secondChart = descendants(section).find((item) => item.tagName === 'svg');
-    assert(secondChart);
-    assert.equal(secondChart.attributes.viewBox, '0 0 1036 240');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  section.clientWidth = 1400;
+  renderOverview([], [], true, [], 0);
+  const secondChart = descendants(section).find((item) => item.tagName === 'svg');
+  assert(secondChart);
+  assert.equal(secondChart.attributes.viewBox, '0 0 1036 240');
 });
