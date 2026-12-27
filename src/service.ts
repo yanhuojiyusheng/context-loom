@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { access, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { dataDirectoryLocked } from './data-directory-lock.ts';
 import { DiagnosticLog, directoryKey as diagnosticDirectoryKey } from './diagnostic-log.ts';
 import { localFetch } from './local-fetch.ts';
@@ -18,6 +19,58 @@ import {
 import { defaultWriteQueueLimits } from './write-queue.ts';
 
 export { projectRoot };
+
+function isExecutableBinary(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    if (platform === 'win32') return true;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the Node.js executable for spawning the background Loom server.
+ * When running inside Node.js, reuse `process.execPath`; when running inside a Bun runtime or
+ * compiled Bun binary (such as OpenCode), resolve `node` on PATH so Loom still launches under Node.
+ */
+export function resolveNodeExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  versions: Record<string, string | undefined> = process.versions,
+  execPath: string = process.execPath,
+): string {
+  if (!versions.bun) return execPath;
+  const rawPath = env.PATH ?? env.Path ?? '';
+  const pathSep = platform === 'win32' ? ';' : delimiter;
+  const dirs = rawPath
+    .split(pathSep)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/u, '$1'))
+    .filter(Boolean);
+  const extensions =
+    platform === 'win32'
+      ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+          .split(';')
+          .map((ext) => ext.trim())
+          .filter(Boolean)
+      : [''];
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      if (platform === 'win32' && ext) {
+        const lower = join(dir, `node${ext.toLowerCase()}`);
+        if (isExecutableBinary(lower, platform)) return lower;
+        const raw = join(dir, `node${ext}`);
+        if (raw !== lower && isExecutableBinary(raw, platform)) return raw;
+        continue;
+      }
+      const candidate = join(dir, ext ? `node${ext}` : 'node');
+      if (isExecutableBinary(candidate, platform)) return candidate;
+    }
+  }
+  return 'node';
+}
 
 function localAddress(value: string): URL {
   const url = new URL(value);
@@ -517,7 +570,7 @@ async function ensureServiceReady(
             const { dev, ino, size: logStart } = await log.stat();
             launchOutput = { dev, ino };
             trace.stage = 'spawn';
-            const child = spawn(process.execPath, [options.cliPath, 'serve'], {
+            const child = spawn(resolveNodeExecutable(), [options.cliPath, 'serve'], {
               detached: true,
               windowsHide: true,
               // The extra IPC fd lets the child report one fixed bind/lock failure; stdout and

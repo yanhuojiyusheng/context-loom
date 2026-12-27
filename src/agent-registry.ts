@@ -122,12 +122,13 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
     id: 'opencode',
     displayName: 'OpenCode',
     shortLabel: 'OpenCode',
-    integrationMode: 'wrap-only',
+    integrationMode: 'plugin',
     cliNames: ['opencode'],
-    historySyncSupported: false,
-    trashArchiveSupported: false,
-    configToggleSupported: false,
+    historySyncSupported: true,
+    trashArchiveSupported: true,
+    configToggleSupported: true,
     wrapSupported: true,
+    syncRootsEnvVar: 'LOOM_OPENCODE_SESSION_DIRS',
     wrapEnv: [
       {
         envVar: 'OPENAI_BASE_URL',

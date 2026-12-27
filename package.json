@@ -1,7 +1,7 @@
 {
   "name": "context-loom",
   "version": "0.1.7",
-  "description": "Local HTTP proxy, real-time context inspector, and non-destructive context editor for Pi, DeepSeek Harness (DSH), and Hermes Agent",
+  "description": "Local HTTP proxy, real-time context inspector, and non-destructive context editor for Pi, DeepSeek Harness (DSH), Hermes Agent, and OpenCode",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/yanhuojiyusheng/context-loom#readme",
@@ -19,6 +19,8 @@
     "dsh-plugin",
     "deepseek-harness",
     "hermes-agent",
+    "opencode",
+    "opencode-plugin",
     "llm-proxy",
     "context-editor"
   ],
@@ -26,6 +28,7 @@
   "icon": "./icon.svg",
   "exports": {
     ".": "./extensions/dsh.js",
+    "./server": "./extensions/opencode.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
@@ -54,6 +57,7 @@
     "locale/*.json",
     "extensions/pi.js",
     "extensions/dsh.js",
+    "extensions/opencode.js",
     "extensions/hermes/plugin.yaml",
     "extensions/hermes/*.py",
     "extensions/hermes/README.md",
