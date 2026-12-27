@@ -623,6 +623,9 @@ function importAgentRequestRow(
     ctx.db
       .prepare('UPDATE records SET session_id = ? WHERE id = ?')
       .run(input.sessionId, unassigned.id);
+    // The live capture now represents this turn: fence the deterministic reconstructed ID so
+    // deleting the reconciled capture cannot let a later rescan resurrect it as history.
+    ctx.db.prepare('INSERT OR IGNORE INTO deleted_requests(id) VALUES (?)').run(input.id);
     // Remove any previously reconstructed copy for this turn so we don't duplicate the reconciled live capture.
     const staleReconstructed = ctx.db
       .prepare(
