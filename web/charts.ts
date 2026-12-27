@@ -1039,6 +1039,7 @@ export function renderOverview(
   const section = el(home ? 'home-overview' : 'session-overview');
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   if (home) {
+    if (section.clientWidth <= 0) return;
     const {
       totals: homeCostTotals,
       error: homeCostError,

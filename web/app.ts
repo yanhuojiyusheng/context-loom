@@ -1500,6 +1500,8 @@ el('pi-current').addEventListener('click', () => {
 settingsEnv.onClose = () => {
   el('home').hidden = sessionId !== null;
   el('session-page').hidden = sessionId === null;
+  if (sessionId === null) renderHomeOverview();
+  else renderChart();
 };
 settingsEnv.onSettingsChanged = () => {
   if (sessionId && mode === 'pi-current') {
