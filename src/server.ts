@@ -52,6 +52,7 @@ import {
   readScope,
   runRead,
   waitForRead,
+  withoutReadDeadline,
 } from './read-deadline.ts';
 import { createStaticAssetHandler } from './server-assets.ts';
 import { ContextEditRuntimeCache, createEditRoutes } from './server-edit-routes.ts';
@@ -1012,8 +1013,9 @@ export function createLoomServer({
     }
   };
   const server = createServer(async (req, res) => {
-    if (req.method !== 'GET') {
-      await handle(req, res);
+    const pathname = (req.url ?? '/').split('?')[0] ?? '/';
+    if (req.method !== 'GET' || pathname.startsWith('/proxy/')) {
+      await withoutReadDeadline(() => handle(req, res));
       return;
     }
     const controller = new AbortController();
