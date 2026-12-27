@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-27
+
 ### Fixed
 
 - Exempted `/proxy/` passthrough requests from the local HTTP read deadline so slow upstream streaming responses are not cut off prematurely.

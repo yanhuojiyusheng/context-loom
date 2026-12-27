@@ -10,7 +10,7 @@
 
 Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, and Codex CLI, track token usage and cache hits, and trim long tool outputs without restarting your session.
 
-Status: **v0.1.8**
+Status: **v0.1.9**
 
 <p align="center">
 <a href="https://www.npmjs.com/package/context-loom"><img src="https://img.shields.io/npm/v/context-loom.svg?style=flat-square" alt="npm version"></a>
