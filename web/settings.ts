@@ -222,6 +222,18 @@ async function toggleAgentIntegrationAction(
               'Disconnected Codex CLI and restored previous config.toml and hooks.json.',
             ),
       );
+    } else if (agent === 'openclaw') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 OpenClaw（已写入 ~/.openclaw/openclaw.json 并开启 allowConversationAccess 与 allowModelRequest），重载或重启 OpenClaw Gateway 后生效',
+              'Connected OpenClaw (updated ~/.openclaw/openclaw.json with allowConversationAccess and allowModelRequest). Reload or restart OpenClaw Gateway to activate.',
+            )
+          : t(
+              '已断开 OpenClaw 受管插件，重载或重启 OpenClaw Gateway 后生效',
+              'Disconnected managed OpenClaw plugin. Reload or restart OpenClaw Gateway to unload.',
+            ),
+      );
     } else {
       const profileName = profile ?? 'web';
       showToast(
@@ -394,6 +406,8 @@ function connectionKindLabel(kind: AgentConnectionKind): string {
       return t('Hermes 插件', 'Hermes plugin');
     case 'opencode-plugin':
       return t('OpenCode 配置', 'OpenCode config');
+    case 'openclaw-plugin':
+      return t('OpenClaw 插件', 'OpenClaw plugin');
     case 'codex-config':
       return t('Codex 手动配置', 'Manual Codex config');
     case 'unmanaged-file':
@@ -518,6 +532,30 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
     }
     return null;
   }
+  if (agent.id === 'openclaw') {
+    if (agent.connectionKind === 'openclaw-plugin') {
+      return t(
+        '当前通过 OpenClaw 插件管理安装接入；如需卸载请在终端运行下方命令。',
+        'Managed by OpenClaw plugin installation. Run the command below to uninstall safely.',
+      );
+    }
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.openclaw 中检测到 OpenClaw。安装后点击右上角「重新检测」。',
+        'OpenClaw was not detected on PATH or under ~/.openclaw. Click "Re-detect" after installing.',
+      );
+    }
+    if (agent.connected) {
+      return t(
+        '已通过 ~/.openclaw/openclaw.json 接入并开启 allowConversationAccess 与 allowModelRequest，支持实时捕获与代理侧上下文编辑。',
+        'Connected via ~/.openclaw/openclaw.json with allowConversationAccess and allowModelRequest enabled for live capture and proxy-side context editing.',
+      );
+    }
+    return t(
+      '一键接入将更新 ~/.openclaw/openclaw.json（写入 plugins.load.paths 与 plugins.entries.context-loom，并开启 allowConversationAccess 与 allowModelRequest）。',
+      'Connecting updates ~/.openclaw/openclaw.json (plugins.load.paths + plugins.entries.context-loom with allowConversationAccess and allowModelRequest enabled).',
+    );
+  }
   return agent.note ?? null;
 }
 
@@ -612,12 +650,13 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
 
   head.append(titleWrap);
 
-  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode, Codex).
+  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode, Codex, OpenClaw).
   if (
     agent.id === 'pi' ||
     agent.id === 'hermes' ||
     agent.id === 'opencode' ||
-    agent.id === 'codex'
+    agent.id === 'codex' ||
+    agent.id === 'openclaw'
   ) {
     const actions = node('div', undefined, 'agent-item-actions');
     const isBusy = busyAgentKeys.has(agent.id);
@@ -643,6 +682,10 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
     } else if (agent.connectionKind === 'opencode-plugin') {
       actions.append(
         node('span', t('由 OpenCode 配置管理', 'Managed by OpenCode'), 'settings-badge is-muted'),
+      );
+    } else if (agent.connectionKind === 'openclaw-plugin') {
+      actions.append(
+        node('span', t('由 OpenClaw 插件管理', 'Managed by OpenClaw'), 'settings-badge is-muted'),
       );
     } else if (agent.connectionKind === 'codex-config') {
       actions.append(

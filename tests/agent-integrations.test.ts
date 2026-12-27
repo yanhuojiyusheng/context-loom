@@ -21,6 +21,7 @@ import {
   detectCodexIntegration,
   detectDshIntegration,
   detectHermesIntegration,
+  detectOpenClawIntegration,
   detectOpenCodeIntegration,
   detectPiIntegration,
   findExecutableOnPath,
@@ -401,6 +402,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     opencodeConfigDir: opencodeConfig,
     opencodeDataDir: opencodeData,
     codexHomeDir: codexHome,
+    openclawStateDir: join(root, '.openclaw'),
     extensionFile: fakeExtension,
     opencodeExtensionFile: opencodeExtFile,
     projectRootDir: root,
@@ -425,7 +427,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     },
   };
 
-  assert.equal(detectAgentIntegrations(agentDetection).length, 5);
+  assert.equal(detectAgentIntegrations(agentDetection).length, 6);
 
   const loom = createLoomServer({ dataDir, piRoots: [], agentDetection });
   try {
@@ -439,7 +441,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
       agents: AgentIntegrationStatus[];
       detectedAt: string;
     };
-    assert.equal(initial.agents.length, 5);
+    assert.equal(initial.agents.length, 6);
     assert.equal(initial.agents[0]?.id, 'pi');
     assert.equal(initial.agents[0]?.installed, true);
     assert.equal(initial.agents[0]?.connected, false);
@@ -944,6 +946,144 @@ test('detectCodexIntegration and toggleAgentIntegration preserve ChatGPT backend
         ),
       (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('OpenClaw integration detects state dir, connects/disconnects openclaw.json cleanly, and protects manual installs', async () => {
+  const root = makeTempDir('loom-openclaw-toggle-');
+  try {
+    const emptyBin = join(root, 'empty-bin');
+    const openclawBin = join(root, 'openclaw-bin');
+    mkdirSync(emptyBin, { recursive: true });
+    createFakeExecutable(openclawBin, 'openclaw');
+
+    // 1. Not installed when neither binary nor ~/.openclaw exists
+    const missingState = join(root, '.openclaw-missing');
+    const missing = detectOpenClawIntegration({
+      env: { PATH: emptyBin },
+      openclawStateDir: missingState,
+    });
+    assert.equal(missing.installed, false);
+    assert.equal(missing.connected, false);
+    assert.equal(missing.canToggle, false);
+
+    // 2. Installed with existing openclaw.json -> connect adds load path + entry with hooks enabled
+    const stateDir = join(root, '.openclaw');
+    mkdirSync(stateDir, { recursive: true });
+    const configPath = join(stateDir, 'openclaw.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          gateway: { port: 18789 },
+          plugins: {
+            entries: {
+              'other-plugin': { enabled: true },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const pluginDir = join(root, 'loom-pkg');
+    mkdirSync(pluginDir, { recursive: true });
+    const opts: AgentDetectionOptions = {
+      env: { PATH: openclawBin },
+      openclawStateDir: stateDir,
+      openclawPluginDir: pluginDir,
+      loomBaseUrl: 'http://127.0.0.1:18900',
+    };
+
+    const before = detectOpenClawIntegration(opts);
+    assert.equal(before.installed, true);
+    assert.equal(before.connected, false);
+    assert.equal(before.canToggle, true);
+
+    const connected = await toggleAgentIntegration({ agent: 'openclaw', enabled: true }, opts);
+    assert.equal(connected.agent.connected, true);
+    assert.equal(connected.agent.connectionKind, 'managed-shim');
+    assert.equal(connected.agent.canToggle, true);
+
+    const afterConnect = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      gateway?: { port?: number };
+      plugins?: {
+        load?: { paths?: string[] };
+        entries?: Record<
+          string,
+          {
+            enabled?: boolean;
+            hooks?: { allowConversationAccess?: boolean; allowModelRequest?: boolean };
+            config?: { baseUrl?: string; autoStart?: boolean };
+          }
+        >;
+      };
+    };
+    assert.equal(afterConnect.gateway?.port, 18789);
+    assert.equal(afterConnect.plugins?.entries?.['other-plugin']?.enabled, true);
+    assert.ok(afterConnect.plugins?.load?.paths?.includes(resolve(pluginDir)));
+    assert.equal(afterConnect.plugins?.entries?.['context-loom']?.enabled, true);
+    assert.equal(
+      afterConnect.plugins?.entries?.['context-loom']?.hooks?.allowConversationAccess,
+      true,
+    );
+    assert.equal(afterConnect.plugins?.entries?.['context-loom']?.hooks?.allowModelRequest, true);
+    assert.equal(
+      afterConnect.plugins?.entries?.['context-loom']?.config?.baseUrl,
+      'http://127.0.0.1:18900',
+    );
+
+    // 3. Disconnect removes managed path and entry while preserving unrelated settings
+    const disconnected = await toggleAgentIntegration({ agent: 'openclaw', enabled: false }, opts);
+    assert.equal(disconnected.agent.connected, false);
+    assert.equal(disconnected.agent.connectionKind, 'none');
+
+    const afterDisconnect = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      gateway?: { port?: number };
+      plugins?: { load?: { paths?: string[] }; entries?: Record<string, unknown> };
+    };
+    assert.equal(afterDisconnect.gateway?.port, 18789);
+    assert.equal(afterDisconnect.plugins?.load, undefined);
+    assert.equal(afterDisconnect.plugins?.entries?.['context-loom'], undefined);
+    assert.ok(afterDisconnect.plugins?.entries?.['other-plugin']);
+
+    // 4. Manual ClawHub/npm install without managed marker is protected from clobbering
+    const manualDir = join(root, '.openclaw-manual');
+    mkdirSync(manualDir, { recursive: true });
+    writeFileSync(
+      join(manualDir, 'openclaw.json'),
+      JSON.stringify({
+        plugins: {
+          installs: { 'context-loom': { source: 'clawhub' } },
+          entries: { 'context-loom': { enabled: true } },
+        },
+      }),
+      'utf8',
+    );
+    const manualDetected = detectOpenClawIntegration({
+      env: { PATH: emptyBin },
+      openclawStateDir: manualDir,
+    });
+    assert.equal(manualDetected.connected, true);
+    assert.equal(manualDetected.connectionKind, 'openclaw-plugin');
+    assert.equal(manualDetected.canToggle, false);
+
+    await assert.rejects(
+      () =>
+        toggleAgentIntegration(
+          { agent: 'openclaw', enabled: false },
+          { env: { PATH: emptyBin }, openclawStateDir: manualDir },
+        ),
+      (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
+    );
+
+    // 5. detectAgentIntegrations includes openclaw in its roster
+    const all = detectAgentIntegrations(opts);
+    assert.ok(all.some((a) => a.id === 'openclaw'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

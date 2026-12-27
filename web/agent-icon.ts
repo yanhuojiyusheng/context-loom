@@ -25,6 +25,7 @@ const KNOWN_AGENT_SET = new Set<string>([
   'claude-code',
   'codex',
   'opencode',
+  'openclaw',
   'gemini-cli',
 ]);
 
@@ -54,6 +55,8 @@ export function agentDisplayLabel(
       return 'Codex';
     case 'opencode':
       return 'OpenCode';
+    case 'openclaw':
+      return 'OpenClaw';
     case 'gemini-cli':
       return 'Gemini CLI';
     case 'proxy':
@@ -77,6 +80,8 @@ export function agentShortLabel(agent: SessionAgentKind): string {
       return 'Codex';
     case 'opencode':
       return 'OpenCode';
+    case 'openclaw':
+      return 'OpenClaw';
     case 'gemini-cli':
       return 'Gemini';
     case 'proxy':
@@ -88,6 +93,66 @@ const OPENCODE_INNER_PATH = 'M320 224V352H192V224H320Z';
 const OPENCODE_OUTER_PATH = 'M384 416H128V96H384V416ZM320 160H192V352H320V160Z';
 const CODEX_ICON_PATH =
   'M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z';
+let openClawGradSeq = 0;
+
+function appendOpenClawIcon(icon: SVGSVGElement): void {
+  const uid = ++openClawGradSeq;
+  const defs = svg('defs');
+  const gradients: ReadonlyArray<{ id: string; x1: string; y1: string; x2: string; y2: string }> = [
+    { id: `oc-g0-${uid}`, x1: '-.659', y1: '.458', x2: '27.023', y2: '22.855' },
+    { id: `oc-g1-${uid}`, x1: '0', y1: '9.672', x2: '4.311', y2: '14.949' },
+    { id: `oc-g2-${uid}`, x1: '19.385', y1: '9.953', x2: '24.399', y2: '14.462' },
+  ];
+  for (const g of gradients) {
+    const grad = svg('linearGradient');
+    grad.setAttribute('gradientUnits', 'userSpaceOnUse');
+    grad.setAttribute('id', g.id);
+    grad.setAttribute('x1', g.x1);
+    grad.setAttribute('y1', g.y1);
+    grad.setAttribute('x2', g.x2);
+    grad.setAttribute('y2', g.y2);
+    const s1 = svg('stop');
+    s1.setAttribute('stop-color', '#FF4D4D');
+    const s2 = svg('stop');
+    s2.setAttribute('offset', '1');
+    s2.setAttribute('stop-color', '#991B1B');
+    grad.append(s1, s2);
+    defs.append(grad);
+  }
+  const paths: ReadonlyArray<{ d: string; fill: string }> = [
+    {
+      d: 'M12 2.568c-6.33 0-9.495 5.275-9.495 9.495 0 4.22 3.165 8.44 6.33 9.494v2.11h2.11v-2.11s1.055.422 2.11 0v2.11h2.11v-2.11c3.165-1.055 6.33-5.274 6.33-9.494S18.33 2.568 12 2.568z',
+      fill: `url(#oc-g0-${uid})`,
+    },
+    {
+      d: 'M3.56 9.953C.396 8.898-.66 11.008.396 13.118c1.055 2.11 3.164 1.055 4.22-1.055.632-1.477 0-2.11-1.056-2.11z',
+      fill: `url(#oc-g1-${uid})`,
+    },
+    {
+      d: 'M20.44 9.953c3.164-1.055 4.22 1.055 3.164 3.165-1.055 2.11-3.164 1.055-4.22-1.055-.632-1.477 0-2.11 1.056-2.11z',
+      fill: `url(#oc-g2-${uid})`,
+    },
+    {
+      d: 'M5.507 1.875c.476-.285 1.036-.233 1.615.037.577.27 1.223.774 1.937 1.488a.316.316 0 01-.447.447c-.693-.693-1.279-1.138-1.757-1.361-.475-.222-.795-.205-1.022-.069a.317.317 0 01-.326-.542zM16.877 1.913c.58-.27 1.14-.323 1.616-.038a.317.317 0 01-.326.542c-.227-.136-.547-.153-1.022.069-.478.223-1.064.668-1.756 1.361a.316.316 0 11-.448-.447c.714-.714 1.36-1.218 1.936-1.487z',
+      fill: '#FF4D4D',
+    },
+    {
+      d: 'M8.835 9.109a1.266 1.266 0 100-2.532 1.266 1.266 0 000 2.532zM15.165 9.109a1.266 1.266 0 100-2.532 1.266 1.266 0 000 2.532z',
+      fill: '#050810',
+    },
+    {
+      d: 'M9.046 8.16a.527.527 0 100-1.056.527.527 0 000 1.055zM15.376 8.16a.527.527 0 100-1.055.527.527 0 000 1.054z',
+      fill: '#00E5CC',
+    },
+  ];
+  icon.append(defs);
+  for (const p of paths) {
+    const el = svg('path');
+    el.setAttribute('fill', p.fill);
+    el.setAttribute('d', p.d);
+    icon.append(el);
+  }
+}
 
 export function createAgentSvg(agentId: AgentId, size = 18): SVGSVGElement {
   const icon = svg('svg');
@@ -107,6 +172,10 @@ export function createAgentSvg(agentId: AgentId, size = 18): SVGSVGElement {
     return icon;
   }
   icon.setAttribute('viewBox', '0 0 24 24');
+  if (agentId === 'openclaw') {
+    appendOpenClawIcon(icon);
+    return icon;
+  }
   if (agentId === 'hermes') {
     for (const part of HERMES_ICON_PATHS) {
       const path = svg('path');
@@ -210,6 +279,14 @@ export function createSessionAgentBadge(kind: SessionAgentKind): HTMLElement {
     iconWrap.append(createAgentSvg('codex', 13));
     pill.append(iconWrap, node('span', 'Codex'));
     pill.title = t('来自 Codex CLI 的会话', 'Session from Codex CLI');
+    return pill;
+  }
+  if (kind === 'openclaw') {
+    const iconWrap = node('span', undefined, 'session-agent-icon is-openclaw');
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.append(createAgentSvg('openclaw', 13));
+    pill.append(iconWrap, node('span', 'OpenClaw'));
+    pill.title = t('来自 OpenClaw 的会话', 'Session from OpenClaw');
     return pill;
   }
   if (kind === 'proxy') {

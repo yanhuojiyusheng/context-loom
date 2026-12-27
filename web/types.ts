@@ -5,6 +5,7 @@ export type KnownAgentId =
   | 'claude-code'
   | 'codex'
   | 'opencode'
+  | 'openclaw'
   | 'gemini-cli';
 
 export interface Summary {
@@ -22,7 +23,13 @@ export interface Summary {
   purpose?: string;
   origin?: 'subagent' | 'side' | 'rewind';
   parentSession?: string | null;
-  source?: 'pi-history' | 'pi-offline' | 'dsh-history' | 'hermes-sdk' | `${KnownAgentId}-history`;
+  source?:
+    | 'pi-history'
+    | 'pi-offline'
+    | 'dsh-history'
+    | 'hermes-sdk'
+    | 'openclaw-plugin'
+    | `${KnownAgentId}-history`;
   piCapture?: 'memory' | 'standalone';
   state?: 'in_progress' | 'complete' | 'interrupted' | 'error';
   usage?: unknown;
@@ -71,7 +78,7 @@ export interface LoomSettingsResponse {
   };
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -79,6 +86,7 @@ export type AgentConnectionKind =
   | 'dsh-bundle'
   | 'hermes-plugin'
   | 'opencode-plugin'
+  | 'openclaw-plugin'
   | 'codex-config'
   | 'unmanaged-file'
   | 'none';
@@ -603,6 +611,7 @@ export interface HomeSelectionEntry {
   hasHermesHistory?: boolean;
   hasOpenCodeHistory?: boolean;
   hasCodexHistory?: boolean;
+  hasOpenClawHistory?: boolean;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';

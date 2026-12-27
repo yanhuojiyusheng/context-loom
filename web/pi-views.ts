@@ -242,6 +242,15 @@ export function markClientBadge(element: HTMLElement, client: Summary['client'])
       'Codex CLI session captured via the local proxy or synced from ~/.codex history.',
     );
     element.append(badge);
+    return;
+  }
+  if (client === 'openclaw') {
+    const badge = node('small', 'OpenClaw', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'OpenClaw 会话，由 Context Loom 原生插件捕获或从 ~/.openclaw 历史同步。',
+      'OpenClaw session captured by the Context Loom native plugin or synced from ~/.openclaw history.',
+    );
+    element.append(badge);
   }
 }
 

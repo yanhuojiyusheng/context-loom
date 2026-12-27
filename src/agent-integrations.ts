@@ -33,6 +33,7 @@ import {
 } from './codex-config.ts';
 import { getHermesHomeDir } from './hermes-history.ts';
 import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
+import { getOpenClawStateDir } from './openclaw-history.ts';
 import { getOpenCodeConfigDir, getOpenCodeDataDir } from './opencode-history.ts';
 import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
 
@@ -46,7 +47,7 @@ export class AgentToggleError extends Error {
   }
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -54,6 +55,7 @@ export type AgentConnectionKind =
   | 'dsh-bundle'
   | 'hermes-plugin'
   | 'opencode-plugin'
+  | 'openclaw-plugin'
   | 'codex-config'
   | 'unmanaged-file'
   | 'none';
@@ -93,6 +95,8 @@ export interface AgentDetectionOptions {
   opencodeConfigDir?: string;
   opencodeDataDir?: string;
   codexHomeDir?: string;
+  openclawStateDir?: string;
+  openclawPluginDir?: string;
   loomBaseUrl?: string;
   projectRootDir?: string;
   extensionFile?: string;
@@ -108,6 +112,8 @@ const MANAGED_PI_MARKER = '// Managed by Context Loom';
 const MANAGED_OPENCODE_MARKER = '// Managed by Context Loom';
 const SAFE_OPEN_FLAGS = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const MANAGED_HERMES_MARKER_FILE = '.context-loom-managed';
+const MANAGED_OPENCLAW_STATE_FILE = '.context-loom-managed.json';
+const OPENCLAW_PLUGIN_ID = 'context-loom';
 const HERMES_PLUGIN_NAME = 'context-loom';
 const HERMES_PLUGIN_FILES = [
   'plugin.yaml',
@@ -863,6 +869,250 @@ export function detectCodexIntegration(
   };
 }
 
+interface ManagedOpenClawState {
+  managedPath: string;
+  hadEntryBefore: boolean;
+  addedLoadPath: boolean;
+  updatedAt: string;
+}
+
+function getOpenClawConfigPath(stateDir: string): string {
+  return join(resolve(stateDir), 'openclaw.json');
+}
+
+function getManagedOpenClawStatePath(stateDir: string): string {
+  return join(resolve(stateDir), MANAGED_OPENCLAW_STATE_FILE);
+}
+
+function readManagedOpenClawState(stateDir: string): ManagedOpenClawState | null {
+  const path = getManagedOpenClawStatePath(stateDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<ManagedOpenClawState>;
+    if (typeof parsed.managedPath !== 'string' || !parsed.managedPath.trim()) return null;
+    return {
+      managedPath: parsed.managedPath,
+      hadEntryBefore: parsed.hadEntryBefore === true,
+      addedLoadPath: parsed.addedLoadPath === true,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function hasOpenClawLoomPluginConfigured(config: Record<string, unknown>): {
+  hasEntry: boolean;
+  enabled: boolean;
+  hasInstallRecord: boolean;
+} {
+  const plugins = asRecord(config.plugins);
+  const entries = asRecord(plugins?.entries);
+  const entry = asRecord(entries?.[OPENCLAW_PLUGIN_ID]);
+  const installs = asRecord(plugins?.installs);
+  const hasInstallRecord = Boolean(installs && Object.hasOwn(installs, OPENCLAW_PLUGIN_ID));
+  const hasEntry = entry !== undefined;
+  const enabled = hasEntry ? entry.enabled !== false : hasInstallRecord;
+  return { hasEntry, enabled, hasInstallRecord };
+}
+
+function installManagedOpenClawIntegration(opts: {
+  stateDir: string;
+  pluginDir: string;
+  loomBaseUrl: string;
+}): void {
+  const configPath = getOpenClawConfigPath(opts.stateDir);
+  mkdirSync(resolve(opts.stateDir), { recursive: true });
+
+  let rootObj: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, 'utf8').trim();
+    if (raw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error(
+          `Refusing to rewrite ${configPath} because it uses comments or JSON5 syntax. Add "${resolve(opts.pluginDir)}" to plugins.load.paths and enable plugins.entries["context-loom"] manually.`,
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Invalid OpenClaw config object in ${configPath}`);
+      }
+      rootObj = parsed as Record<string, unknown>;
+    }
+  }
+
+  const plugins = { ...(asRecord(rootObj.plugins) ?? {}) };
+  const load = { ...(asRecord(plugins.load) ?? {}) };
+  const existingPaths = Array.isArray(load.paths)
+    ? load.paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : [];
+  const managedPath = resolve(opts.pluginDir);
+  const alreadyHasPath = existingPaths.some((p) => resolve(p) === managedPath);
+  const nextPaths = alreadyHasPath ? existingPaths : [...existingPaths, managedPath];
+
+  const entries = { ...(asRecord(plugins.entries) ?? {}) };
+  const prevEntry = asRecord(entries[OPENCLAW_PLUGIN_ID]);
+  const prevHooks = asRecord(prevEntry?.hooks) ?? {};
+  const prevConfig = asRecord(prevEntry?.config) ?? {};
+
+  entries[OPENCLAW_PLUGIN_ID] = {
+    ...(prevEntry ?? {}),
+    enabled: true,
+    hooks: {
+      ...prevHooks,
+      allowConversationAccess: true,
+      allowModelRequest: true,
+    },
+    config: {
+      ...prevConfig,
+      enabled: true,
+      baseUrl: opts.loomBaseUrl,
+      autoStart: true,
+    },
+  };
+
+  load.paths = nextPaths;
+  plugins.load = load;
+  plugins.entries = entries;
+  rootObj.plugins = plugins;
+
+  writeFileSync(configPath, `${JSON.stringify(rootObj, null, 2)}\n`, 'utf8');
+  const existingState = readManagedOpenClawState(opts.stateDir);
+  const state: ManagedOpenClawState = {
+    managedPath,
+    hadEntryBefore: existingState ? existingState.hadEntryBefore : prevEntry !== undefined,
+    addedLoadPath: existingState ? existingState.addedLoadPath : !alreadyHasPath,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileSync(
+    getManagedOpenClawStatePath(opts.stateDir),
+    `${JSON.stringify(state, null, 2)}\n`,
+    'utf8',
+  );
+}
+
+function uninstallManagedOpenClawIntegration(stateDir: string): void {
+  const managedState = readManagedOpenClawState(stateDir);
+  const configPath = getOpenClawConfigPath(stateDir);
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, 'utf8').trim();
+    if (raw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error(
+          `Refusing to rewrite ${configPath} because it uses comments or JSON5 syntax; remove context-loom manually.`,
+        );
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rootObj = parsed as Record<string, unknown>;
+        const plugins = asRecord(rootObj.plugins);
+        if (plugins) {
+          const load = asRecord(plugins.load);
+          if (load && Array.isArray(load.paths) && managedState?.managedPath) {
+            const target = resolve(managedState.managedPath);
+            const filtered = load.paths.filter(
+              (p) => typeof p !== 'string' || resolve(p) !== target,
+            );
+            if (filtered.length > 0) {
+              load.paths = filtered;
+            } else {
+              delete load.paths;
+            }
+            if (Object.keys(load).length === 0) delete plugins.load;
+          }
+          const entries = asRecord(plugins.entries);
+          if (entries && Object.hasOwn(entries, OPENCLAW_PLUGIN_ID)) {
+            if (managedState?.hadEntryBefore) {
+              const prev = asRecord(entries[OPENCLAW_PLUGIN_ID]) ?? {};
+              entries[OPENCLAW_PLUGIN_ID] = { ...prev, enabled: false };
+            } else {
+              delete entries[OPENCLAW_PLUGIN_ID];
+            }
+            if (Object.keys(entries).length === 0) delete plugins.entries;
+          }
+          if (Object.keys(plugins).length === 0) delete rootObj.plugins;
+        }
+        writeFileSync(configPath, `${JSON.stringify(rootObj, null, 2)}\n`, 'utf8');
+      }
+    }
+  }
+  const statePath = getManagedOpenClawStatePath(stateDir);
+  if (existsSync(statePath)) unlinkSync(statePath);
+}
+
+export function detectOpenClawIntegration(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const configDir = options.openclawStateDir
+    ? resolve(options.openclawStateDir)
+    : getOpenClawStateDir(env);
+  const configDirExists = existsSync(configDir);
+  const binaryPath = findExecutableOnPath('openclaw', env, platform);
+  const installed = Boolean(binaryPath) || configDirExists;
+
+  const configPath = getOpenClawConfigPath(configDir);
+  const parsedConfig = existsSync(configPath) ? readJsoncObject(configPath) : null;
+  const managedState = readManagedOpenClawState(configDir);
+  const detected = parsedConfig
+    ? hasOpenClawLoomPluginConfigured(parsedConfig)
+    : { hasEntry: false, enabled: false, hasInstallRecord: false };
+
+  let connectionKind: AgentConnectionKind = 'none';
+  let connected = false;
+  let canToggle = installed;
+  let note: string | undefined;
+
+  if (managedState && detected.enabled) {
+    connectionKind = 'managed-shim';
+    connected = true;
+    canToggle = true;
+    note =
+      'Connected via ~/.openclaw/openclaw.json with allowConversationAccess and allowModelRequest enabled for live capture and proxy-side context editing.';
+  } else if (detected.enabled) {
+    connectionKind = 'openclaw-plugin';
+    connected = true;
+    canToggle = false;
+    note =
+      'Context Loom is installed via OpenClaw plugin management; run "openclaw plugins uninstall context-loom" to remove it.';
+  } else if (!installed) {
+    canToggle = false;
+    note = 'OpenClaw ("openclaw") was not detected on PATH or under ~/.openclaw.';
+  } else if (detected.hasEntry && !detected.enabled) {
+    note =
+      'Context Loom plugin entry exists in ~/.openclaw/openclaw.json but is disabled. Click Connect to enable it.';
+  } else {
+    note =
+      'Connecting updates ~/.openclaw/openclaw.json (plugins.load.paths + plugins.entries.context-loom) with allowConversationAccess and allowModelRequest enabled.';
+  }
+
+  return {
+    id: 'openclaw',
+    name: 'OpenClaw',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind,
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand: 'openclaw plugins install npm:context-loom --force --accept-capabilities',
+    uninstallCommand: 'openclaw plugins uninstall context-loom',
+  };
+}
+
 export function detectAgentIntegrations(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus[] {
@@ -872,6 +1122,7 @@ export function detectAgentIntegrations(
     detectHermesIntegration(options),
     detectOpenCodeIntegration(options),
     detectCodexIntegration(options),
+    detectOpenClawIntegration(options),
   ];
 }
 
@@ -1217,6 +1468,63 @@ export async function toggleAgentIntegration(
           : outcome.restoredConfig
             ? 'Disconnected Codex CLI and restored previous config.toml and hooks.json settings.'
             : 'Disconnected Codex CLI and removed the SessionStart hook.',
+      };
+    }
+
+    if (request.agent === 'openclaw') {
+      const current = detectOpenClawIntegration(options);
+      if (request.enabled) {
+        if (!current.installed) {
+          throw new AgentToggleError('OpenClaw was not detected on this machine', 400);
+        }
+        if (current.connectionKind === 'openclaw-plugin') {
+          return {
+            agent: current,
+            message: 'OpenClaw is already connected via OpenClaw plugin management.',
+          };
+        }
+        const rootDir = resolve(options.openclawPluginDir ?? options.projectRootDir ?? projectRoot);
+        const port = env.LOOM_PORT?.trim() || '18900';
+        const loomBaseUrl =
+          options.loomBaseUrl?.trim() || env.LOOM_URL?.trim() || `http://127.0.0.1:${port}`;
+        try {
+          installManagedOpenClawIntegration({
+            stateDir: current.configDir,
+            pluginDir: rootDir,
+            loomBaseUrl,
+          });
+        } catch (error) {
+          throw new AgentToggleError(
+            error instanceof Error ? error.message : 'Failed to update OpenClaw configuration',
+            409,
+          );
+        }
+        const updated = detectOpenClawIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected OpenClaw via openclaw.json (enabled allowConversationAccess and allowModelRequest). Reload or restart OpenClaw Gateway to activate.',
+        };
+      }
+      if (current.connectionKind === 'openclaw-plugin') {
+        throw new AgentToggleError(
+          'OpenClaw is connected via OpenClaw plugin management; run "openclaw plugins uninstall context-loom" to remove it.',
+          409,
+        );
+      }
+      try {
+        uninstallManagedOpenClawIntegration(current.configDir);
+      } catch (error) {
+        throw new AgentToggleError(
+          error instanceof Error ? error.message : 'Failed to update OpenClaw configuration',
+          409,
+        );
+      }
+      const updated = detectOpenClawIntegration(options);
+      return {
+        agent: updated,
+        message:
+          'Disconnected managed OpenClaw plugin from openclaw.json. Reload or restart OpenClaw Gateway to unload.',
       };
     }
 

@@ -388,10 +388,11 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         raw.agent !== 'dsh' &&
         raw.agent !== 'hermes' &&
         raw.agent !== 'opencode' &&
-        raw.agent !== 'codex'
+        raw.agent !== 'codex' &&
+        raw.agent !== 'openclaw'
       ) {
         json(res, 400, {
-          error: 'Field "agent" must be "pi", "dsh", "hermes", "opencode", or "codex"',
+          error: 'Field "agent" must be "pi", "dsh", "hermes", "opencode", "codex", or "openclaw"',
         });
         return true;
       }
