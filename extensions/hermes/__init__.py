@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from hermes_sdk import (
     CliArgument,
@@ -619,7 +620,7 @@ def _format_status_report(
     if reachable:
         caps = status_data.get("capabilities", []) if isinstance(status_data, dict) else []
         ingest_ready = isinstance(caps, list) and "hermes-ingest-v1" in caps
-        ui_url = f"{origin}/#session={session_id}" if session_id else origin
+        ui_url = f"{origin}/?session={quote(str(session_id), safe='')}" if session_id else origin
         lines = [
             f"Context Loom: connected ({origin})",
             f"Web UI: {ui_url}",
