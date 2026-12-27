@@ -4,7 +4,7 @@
 
 ## Run `loom` in a terminal
 
-Use Node.js 24 or later. Pi and DSH users can run `/loom` inside a session. For backups, cleanup, or logs in a terminal, choose one of the following options.
+Use Node.js 24 or later. Pi, DSH, and OpenCode users can run `/loom` inside a session. For backups, cleanup, or logs in a terminal, choose one of the following options.
 
 - **Reuse the copy already installed by `pi install` (Recommended — no duplicate install, stays in sync with `pi update`)**:
   `pi install npm:context-loom` already places the `loom` binary under `~/.pi/agent/npm/node_modules/.bin` (or `$PI_CODING_AGENT_DIR/npm/node_modules/.bin`). Add it to your `PATH` (or symlink just `loom`):
@@ -74,18 +74,21 @@ Run `loom stop` before offline database commands. See [operations and diagnostic
 
 ## Environment Variables
 
-| Variable                   | Default                  | Description                                                                                    |
-| -------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------- |
-| `LOOM_PORT`                | `18900`                  | Loopback listen port (`loom serve` also accepts `0`)                                           |
-| `LOOM_URL`                 | `http://127.0.0.1:18900` | Overrides `LOOM_PORT`; must be `http://127.0.0.1:<port>` with no path/credentials              |
-| `LOOM_DATA_DIR`            | `~/.context-loom`        | Directory for SQLite database, diagnostic logs, and offline archives                           |
-| `PI_CODING_AGENT_DIR`      | `~/.pi/agent`            | Pi config directory (controls extension install target and default session sync)               |
-| `LOOM_PI_SESSION_DIRS`     | —                        | Additional Pi session sync roots separated by platform delimiter (`:` or `;`)                  |
-| `DSH_HOME`                 | `~/.dsh`                 | DSH home directory (controls profile detection and default DSH session sync)                   |
-| `LOOM_DSH_SESSION_DIRS`    | —                        | Additional DSH session sync roots separated by platform delimiter (`:` or `;`)                 |
-| `HERMES_HOME`              | `~/.hermes`              | Hermes home directory (Windows default `%LOCALAPPDATA%/hermes`; controls plugin & SQLite sync) |
-| `LOOM_HERMES_SESSION_DIRS` | —                        | Additional Hermes profile sync roots separated by platform delimiter (`:` or `;`)              |
-| `LOOM_PI_MAX_FILE_BYTES`   | `2147483648` (2 GiB)     | Maximum single Pi JSONL file size synced (bytes)                                               |
-| `LOOM_PI_TEMP_DIR`         | OS temp dir              | Custom temporary workspace path prefix                                                         |
-| `LOOM_QUEUE_MAX_BYTES`     | `268435456` (256 MiB)    | In-memory write queue byte limit (non-negative integer, applies on restart)                    |
-| `LOOM_QUEUE_MAX_ITEMS`     | `1024`                   | In-memory write queue item limit (non-negative integer, applies on restart)                    |
+| Variable                     | Default                  | Description                                                                                    |
+| ---------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------- |
+| `LOOM_PORT`                  | `18900`                  | Loopback listen port (`loom serve` also accepts `0`)                                           |
+| `LOOM_URL`                   | `http://127.0.0.1:18900` | Overrides `LOOM_PORT`; must be `http://127.0.0.1:<port>` with no path/credentials              |
+| `LOOM_DATA_DIR`              | `~/.context-loom`        | Directory for SQLite database, diagnostic logs, and offline archives                           |
+| `PI_CODING_AGENT_DIR`        | `~/.pi/agent`            | Pi config directory (controls extension install target and default session sync)               |
+| `LOOM_PI_SESSION_DIRS`       | —                        | Additional Pi session sync roots separated by platform delimiter (`:` or `;`)                  |
+| `DSH_HOME`                   | `~/.dsh`                 | DSH home directory (controls profile detection and default DSH session sync)                   |
+| `LOOM_DSH_SESSION_DIRS`      | —                        | Additional DSH session sync roots separated by platform delimiter (`:` or `;`)                 |
+| `HERMES_HOME`                | `~/.hermes`              | Hermes home directory (Windows default `%LOCALAPPDATA%/hermes`; controls plugin & SQLite sync) |
+| `LOOM_HERMES_SESSION_DIRS`   | —                        | Additional Hermes profile sync roots separated by platform delimiter (`:` or `;`)              |
+| `OPENCODE_CONFIG_DIR`        | `~/.config/opencode`     | OpenCode config directory (overrides `$XDG_CONFIG_HOME/opencode`; controls plugin detection)   |
+| `OPENCODE_DB`                | `opencode.db`            | OpenCode SQLite database filename or path under `$XDG_DATA_HOME/opencode`                      |
+| `LOOM_OPENCODE_SESSION_DIRS` | —                        | Additional OpenCode data sync roots separated by platform delimiter (`:` or `;`)               |
+| `LOOM_PI_MAX_FILE_BYTES`     | `2147483648` (2 GiB)     | Maximum single Pi JSONL file size synced (bytes)                                               |
+| `LOOM_PI_TEMP_DIR`           | OS temp dir              | Custom temporary workspace path prefix                                                         |
+| `LOOM_QUEUE_MAX_BYTES`       | `268435456` (256 MiB)    | In-memory write queue byte limit (non-negative integer, applies on restart)                    |
+| `LOOM_QUEUE_MAX_ITEMS`       | `1024`                   | In-memory write queue item limit (non-negative integer, applies on restart)                    |

@@ -4,7 +4,7 @@
 
 ## 在终端使用 `loom`
 
-需要 Node.js 24+。Pi 和 DSH 用户可以直接在会话内使用 `/loom`。如需在终端备份、清理数据或查看日志，可任选以下方式。
+需要 Node.js 24+。Pi、DSH 和 OpenCode 用户可以直接在会话内使用 `/loom`。如需在终端备份、清理数据或查看日志，可任选以下方式。
 
 - **直接复用 `pi install` 已装好的 `loom`（推荐：不重复安装，跟随 `pi update` 自动同步版本）**：
   `pi install npm:context-loom` 已经把 `loom` 可执行文件生成在 `~/.pi/agent/npm/node_modules/.bin`（若自定义了 `PI_CODING_AGENT_DIR` 则在该目录下）。将其加入 `PATH`（或单独建一条软链）即可在终端直接使用：
@@ -74,18 +74,21 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 ## 环境变量
 
-| 变量                       | 默认值                   | 说明                                                                                  |
-| -------------------------- | ------------------------ | ------------------------------------------------------------------------------------- |
-| `LOOM_PORT`                | `18900`                  | 本地回环监听端口（`loom serve` 支持 `0` 自动分配）                                    |
-| `LOOM_URL`                 | `http://127.0.0.1:18900` | 优先于 `LOOM_PORT`，仅允许无路径/凭据的 `http://127.0.0.1:<端口>`                     |
-| `LOOM_DATA_DIR`            | `~/.context-loom`        | SQLite 数据库、诊断日志与离线临时存档目录                                             |
-| `PI_CODING_AGENT_DIR`      | `~/.pi/agent`            | Pi 配置目录（决定扩展安装位置与默认历史同步目录）                                     |
-| `LOOM_PI_SESSION_DIRS`     | —                        | 额外 Pi 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）                  |
-| `DSH_HOME`                 | `~/.dsh`                 | DSH 主目录（决定 profile 检测与默认 DSH 历史同步目录）                                |
-| `LOOM_DSH_SESSION_DIRS`    | —                        | 额外 DSH 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）                 |
-| `HERMES_HOME`              | `~/.hermes`              | Hermes 主目录（Windows 默认 `%LOCALAPPDATA%/hermes`；决定插件检测与默认 SQLite 同步） |
-| `LOOM_HERMES_SESSION_DIRS` | —                        | 额外 Hermes Profile 同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）          |
-| `LOOM_PI_MAX_FILE_BYTES`   | `2147483648`（2 GiB）    | 单个 Pi JSONL 会话文件同步体积上限（字节）                                            |
-| `LOOM_PI_TEMP_DIR`         | 系统临时目录             | 自定义临时工作目录前缀（用于识别临时目录来源）                                        |
-| `LOOM_QUEUE_MAX_BYTES`     | `268435456`（256 MiB）   | 内存写入队列字节上限（非负整数，重启生效）                                            |
-| `LOOM_QUEUE_MAX_ITEMS`     | `1024`                   | 内存写入队列条数上限（非负整数，重启生效）                                            |
+| 变量                         | 默认值                   | 说明                                                                                  |
+| ---------------------------- | ------------------------ | ------------------------------------------------------------------------------------- |
+| `LOOM_PORT`                  | `18900`                  | 本地回环监听端口（`loom serve` 支持 `0` 自动分配）                                    |
+| `LOOM_URL`                   | `http://127.0.0.1:18900` | 优先于 `LOOM_PORT`，仅允许无路径/凭据的 `http://127.0.0.1:<端口>`                     |
+| `LOOM_DATA_DIR`              | `~/.context-loom`        | SQLite 数据库、诊断日志与离线临时存档目录                                             |
+| `PI_CODING_AGENT_DIR`        | `~/.pi/agent`            | Pi 配置目录（决定扩展安装位置与默认历史同步目录）                                     |
+| `LOOM_PI_SESSION_DIRS`       | —                        | 额外 Pi 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）                  |
+| `DSH_HOME`                   | `~/.dsh`                 | DSH 主目录（决定 profile 检测与默认 DSH 历史同步目录）                                |
+| `LOOM_DSH_SESSION_DIRS`      | —                        | 额外 DSH 会话同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）                 |
+| `HERMES_HOME`                | `~/.hermes`              | Hermes 主目录（Windows 默认 `%LOCALAPPDATA%/hermes`；决定插件检测与默认 SQLite 同步） |
+| `LOOM_HERMES_SESSION_DIRS`   | —                        | 额外 Hermes Profile 同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）          |
+| `OPENCODE_CONFIG_DIR`        | `~/.config/opencode`     | OpenCode 配置目录（优先于 `$XDG_CONFIG_HOME/opencode`；决定插件检测位置）             |
+| `OPENCODE_DB`                | `opencode.db`            | `$XDG_DATA_HOME/opencode` 下的 OpenCode SQLite 数据库文件名或路径                     |
+| `LOOM_OPENCODE_SESSION_DIRS` | —                        | 额外 OpenCode 数据同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）            |
+| `LOOM_PI_MAX_FILE_BYTES`     | `2147483648`（2 GiB）    | 单个 Pi JSONL 会话文件同步体积上限（字节）                                            |
+| `LOOM_PI_TEMP_DIR`           | 系统临时目录             | 自定义临时工作目录前缀（用于识别临时目录来源）                                        |
+| `LOOM_QUEUE_MAX_BYTES`       | `268435456`（256 MiB）   | 内存写入队列字节上限（非负整数，重启生效）                                            |
+| `LOOM_QUEUE_MAX_ITEMS`       | `1024`                   | 内存写入队列条数上限（非负整数，重启生效）                                            |

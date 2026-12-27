@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **OpenCode V2 native server plugin, SQLite history sync & unified Trash**: Context Loom now ships a zero-dependency OpenCode V2 server plugin (`extensions/opencode/`, exported at `context-loom/server`) installable via `opencode plugin add context-loom` or one-click connect in Settings. It routes OpenCode `model.request` calls through Context Loom's local HTTP proxy for streaming capture and non-destructive context editing with strict fail-open, syncs both V2 (`session_v2`) and legacy V1 (`session`) OpenCode SQLite history read-only into Home, and supports deferred native deletion via `opencode session delete <id> --standalone` upon permanent Trash purge or 7-day expiry.
+
+### Added
+
+- Added `context-loom/server` (`extensions/opencode.js` + `extensions/opencode/*`) registering `ctx.session.hook("model.request")` and `/loom [status|open|start|stop|restart|help]`, plus Bun-safe `node` discovery in `src/service.ts` so OpenCode's Bun runtime can auto-start the local Context Loom service.
+- Added read-only OpenCode SQLite history sync (`$XDG_DATA_HOME/opencode/opencode.db`, channel databases `opencode-*.db`, `OPENCODE_DB`, and `LOOM_OPENCODE_SESSION_DIRS`) reconstructing V2 and V1 turns, split `session_part` reasoning/tool calls, compaction boundaries, subagent lineage, and token usage with per-session identity fingerprints.
+- Added **OpenCode** auto-detection and one-click managed shim connect/disconnect (`~/.config/opencode/plugins/context-loom.js`) in **Settings → Agent Integrations** (protecting `opencode.json(c)` entries and unmanaged files), an OpenCode geometric icon in Settings and Home badges, and bilingual integration docs (`docs/opencode-integration.md` and `docs/zh-CN/opencode-integration.md`).
+
 ### Fixed
 
 - **Hermes loopback-proxy routing headers & manifest license**: restricted the `extensions/hermes` loopback-proxy `ReplaceRequest` to Hermes-allowlisted model fields and owned local routing tags (`x-context-loom-client`, `x-context-loom-session-id`, `x-context-loom-turn-id`, `x-context-loom-request-id`, and `x-hermes-request-id`) so Hermes `_routing_headers` accepts the attribution headers without falling back to an unmodified request; added `x-context-loom-request-id` extraction in the Context Loom proxy and aligned `extensions/hermes/plugin.yaml` `license` to `MITNC-1.0`.
