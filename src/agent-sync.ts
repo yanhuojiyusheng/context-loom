@@ -1,7 +1,12 @@
 import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { KnownAgentId } from './agent-registry.ts';
 import type { AsyncStorage } from './async-storage.ts';
-import type { AgentSourceRow, AgentSyncFailure, AgentSyncState } from './storage-agents.ts';
+import type {
+  AgentSourceRow,
+  AgentSyncFailure,
+  AgentSyncState,
+  UpsertAgentSourceInput,
+} from './storage-agents.ts';
 
 const DEFAULT_AGENT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const AGENT_IMPORT_BATCH_SIZE = 16;
@@ -197,7 +202,7 @@ class SingleAgentSyncRunner {
           if (!session) continue;
           if (options.sessionId && session.sessionId !== options.sessionId) continue;
 
-          const sourceStatus = await this.storage.upsertAgentSource({
+          const sourceInput: UpsertAgentSourceInput = {
             id: session.sourceId,
             agent,
             sessionId: session.sessionId,
@@ -225,7 +230,8 @@ class SingleAgentSyncRunner {
             totalTokens: session.totalTokens,
             truncated: session.truncated,
             warnings: session.warnings,
-          });
+          };
+          const sourceStatus = await this.storage.upsertAgentSource(sourceInput);
 
           if (sourceStatus === 'skipped-cleaned') {
             completed++;
@@ -233,11 +239,29 @@ class SingleAgentSyncRunner {
           }
 
           changed = true;
-          for (let i = 0; i < session.turns.length; i += AGENT_IMPORT_BATCH_SIZE) {
-            if (this.stopped) break;
-            const batch = session.turns.slice(i, i + AGENT_IMPORT_BATCH_SIZE);
-            await this.storage.importAgentRequests(batch);
+          let importComplete = false;
+          try {
+            for (let i = 0; i < session.turns.length; i += AGENT_IMPORT_BATCH_SIZE) {
+              if (this.stopped) break;
+              const batch = session.turns.slice(i, i + AGENT_IMPORT_BATCH_SIZE);
+              await this.storage.importAgentRequests(batch);
+            }
+            importComplete = !this.stopped;
+          } finally {
+            if (!importComplete) {
+              // Turns are not all imported (stopped or threw): roll identity/size/mtime back to the
+              // previous source (or a non-matching sentinel) so the next scan cannot skip it.
+              await this.storage
+                .upsertAgentSource({
+                  ...sourceInput,
+                  identity: existing?.identity ?? '',
+                  size: existing?.size ?? 0,
+                  mtimeMs: existing?.mtimeMs ?? 0,
+                })
+                .catch(() => {});
+            }
           }
+          if (!importComplete) break;
 
           completed++;
           this.state = {
