@@ -1130,7 +1130,7 @@ export class AsyncStorage {
   getActiveContextEditForProxy(
     sessionId: string,
   ): Promise<ReturnType<Storage['getActiveContextEditForProxy']>> {
-    return this.call('getActiveContextEditForProxy', [sessionId], 'live');
+    return this.scopedRead('getActiveContextEditForProxy', [sessionId], 'interactive');
   }
   close(): Promise<void> {
     clearInterval(this.maintenanceTimer);

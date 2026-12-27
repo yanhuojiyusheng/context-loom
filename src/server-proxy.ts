@@ -665,7 +665,26 @@ export function createProxyHandler(deps: ProxyHandlerDeps) {
       let forwardedBodyRewritten = false;
       let appliedContextEdit: AppliedContextEditSummary | undefined;
       if (contextEdits && !sessionId.startsWith('unassigned-')) {
-        const cached = await contextEdits.getForProxy(sessionId);
+        const lookup = await contextEdits.lookupForProxy(sessionId);
+        if (lookup.kind === 'skipped') {
+          appliedContextEdit = {
+            appliedRevision: 0,
+            protocol: 'unsupported',
+            changed: false,
+            matchedOps: 0,
+            unmatchedOps: 0,
+            deletedCount: 0,
+            modifiedCount: 0,
+            placeholderCount: 0,
+            strippedReasoningCount: 0,
+            insertedCount: 0,
+            earliestChangedIndex: null,
+            presetIds: [],
+            ...(lookup.skippedReason ? { skippedReason: lookup.skippedReason } : {}),
+            ...(lookup.error ? { error: lookup.error } : {}),
+          };
+        }
+        const cached = lookup.kind === 'ok' ? lookup.cached : undefined;
         if (
           cached?.state.enabled &&
           (cached.state.active.ops.length > 0 || cached.state.active.presetIds.length > 0)

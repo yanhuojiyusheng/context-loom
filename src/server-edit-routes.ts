@@ -59,6 +59,12 @@ export type CachedProxyEdit = {
   presets: ContextPreset[];
 };
 
+export type ProxyEditLookup =
+  | { kind: 'ok'; cached?: CachedProxyEdit }
+  | { kind: 'skipped'; skippedReason?: string; error?: string };
+
+const lookupTimeout = Symbol('lookupTimeout');
+
 /**
  * Lightweight in-memory cache of active context-edit state on the proxy hot path.
  * Bounded to 256 sessions and invalidated synchronously on any edit/settings mutation.
@@ -74,24 +80,31 @@ export class ContextEditRuntimeCache {
     this.storage = storage;
   }
 
-  async getForProxy(sessionId: string): Promise<CachedProxyEdit | undefined> {
+  async lookupForProxy(sessionId: string): Promise<ProxyEditLookup> {
     const cached = this.sessions.get(sessionId);
-    if (cached) return cached;
+    if (cached) return { kind: 'ok', cached };
     const epoch = this.epoch;
     const sessionEpoch = this.sessionEpochs.get(sessionId) ?? 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const value = await Promise.race([
         this.storage.getActiveContextEditForProxy(sessionId),
-        new Promise<undefined>((resolveTimeout) => {
-          const timer = setTimeout(() => resolveTimeout(undefined), 500);
+        new Promise<typeof lookupTimeout>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(lookupTimeout), 500);
           timer.unref();
         }),
       ]);
+      if (value === lookupTimeout) {
+        return {
+          kind: 'skipped',
+          skippedReason: 'Context edit lookup timed out after 500ms',
+        };
+      }
       // Any invalidation of this session (or all sessions) while the storage read was in
       // flight makes its result stale; unrelated session invalidations must not drop it.
-      if (epoch !== this.epoch) return undefined;
-      if (sessionEpoch !== (this.sessionEpochs.get(sessionId) ?? 0)) return undefined;
-      if (!value) return undefined;
+      if (epoch !== this.epoch) return { kind: 'ok' };
+      if (sessionEpoch !== (this.sessionEpochs.get(sessionId) ?? 0)) return { kind: 'ok' };
+      if (!value) return { kind: 'ok' };
       this.sessions.delete(sessionId);
       this.sessions.set(sessionId, value);
       while (this.sessions.size > this.maxEntries) {
@@ -99,10 +112,20 @@ export class ContextEditRuntimeCache {
         if (oldest === undefined) break;
         this.sessions.delete(oldest);
       }
-      return value;
-    } catch {
-      return undefined;
+      return { kind: 'ok', cached: value };
+    } catch (error) {
+      return {
+        kind: 'skipped',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  async getForProxy(sessionId: string): Promise<CachedProxyEdit | undefined> {
+    const result = await this.lookupForProxy(sessionId);
+    return result.kind === 'ok' ? result.cached : undefined;
   }
 
   invalidateSession(sessionId: string): void {
