@@ -1413,6 +1413,9 @@ export function deleteRecordIds(
   const markHistory = ctx.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
       SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
       WHERE records.id=? AND merged.type='text'`);
+  const markDshHistory = ctx.db.prepare(`INSERT OR IGNORE INTO deleted_requests(id)
+      SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+      WHERE records.id=? AND merged.type='text'`);
   const remove = ctx.db.prepare(
     'DELETE FROM records WHERE id=? RETURNING request,forwarded_request,response,raw_response',
   );
@@ -1422,6 +1425,7 @@ export function deleteRecordIds(
       mark.run(id);
       markPi.run(id);
       markHistory.run(id);
+      markDshHistory.run(id);
     }
     const row = remove.get(id) as RecordBodies | undefined;
     if (row) deleted.push(row);

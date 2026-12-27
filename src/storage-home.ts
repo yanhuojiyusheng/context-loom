@@ -531,6 +531,13 @@ export function deleteHomeSessions(
         )
         .run(sessionId, excluded);
     }
+    ctx.db
+      .prepare(
+        `INSERT OR IGNORE INTO deleted_requests(id)
+          SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+          WHERE records.session_id=? AND records.id NOT IN (SELECT value FROM json_each(?)) AND merged.type='text'`,
+      )
+      .run(sessionId, excluded);
   };
   const clearCostTotals = (sessionId: string, sourceId?: string) => {
     const sourceIds = ctx.db
@@ -2711,6 +2718,14 @@ function purgeTrashEntriesInTransaction(
               AND merged.type='text'`,
           )
           .run(sessionId, ownedJson);
+        ctx.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+              AND merged.type='text'`,
+          )
+          .run(sessionId, ownedJson);
         for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
           deletedBodies.push(row);
       }
@@ -2785,6 +2800,14 @@ function purgeTrashEntriesInTransaction(
               AND merged.type='text'`,
           )
           .run(sessionId, ownedJson);
+        ctx.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+              AND merged.type='text'`,
+          )
+          .run(sessionId, ownedJson);
         for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
           deletedBodies.push(row);
       }
@@ -2821,6 +2844,22 @@ function purgeTrashEntriesInTransaction(
             `INSERT OR IGNORE INTO deleted_requests(id)
               SELECT id FROM records WHERE session_id=?
               AND id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(sessionId, ownedJson);
+        ctx.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT merged.value FROM records, json_each(records.summary,'$.piMergedHistoryIds') merged
+              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+              AND merged.type='text'`,
+          )
+          .run(sessionId, ownedJson);
+        ctx.db
+          .prepare(
+            `INSERT OR IGNORE INTO deleted_requests(id)
+              SELECT merged.value FROM records, json_each(records.summary,'$.dshMergedHistoryIds') merged
+              WHERE records.session_id=? AND records.id IN (SELECT value FROM json_each(?))
+              AND merged.type='text'`,
           )
           .run(sessionId, ownedJson);
         for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
