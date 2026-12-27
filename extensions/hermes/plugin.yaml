@@ -1,5 +1,5 @@
 name: context-loom
-version: "0.1.7"
+version: "0.1.8"
 description: "Inspect every Hermes LLM request, cache hit, cost, diff, and apply non-destructive proxy-side context edits in Context Loom."
 author: yanhuojiyusheng
 license: MITNC-1.0

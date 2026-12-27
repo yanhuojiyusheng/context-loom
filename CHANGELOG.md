@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-27
+
 ### New Features
 
 - **Codex CLI integration, compressed `/responses` proxy support, local history sync & unified Trash**: Context Loom now supports OpenAI Codex CLI (`openai/codex`) with automatic ChatGPT OAuth (`/backend-api/codex`), OpenAI API key, and custom `model_provider` routing via one-click **Settings → Agent Integrations** (managed `~/.codex/config.toml` + fail-open `SessionStart` auto-start hook in `~/.codex/hooks.json` with lossless rollback) or zero-config `loom wrap codex`. The proxy now decompresses incoming `zstd`/`gzip`/`deflate`/`br` request bodies and correlates Codex's native session/subagent headers, while read-only sync imports rollout JSONL, `state_5.sqlite`, and `thread_history_1.sqlite` history with deferred native deletion via `codex delete --force <id>` upon permanent Trash purge or 7-day expiry.
