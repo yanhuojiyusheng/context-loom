@@ -72,6 +72,7 @@ import {
   serializeDetailFrame,
   writeDetailFrame,
 } from './server-http.ts';
+import { createOpenClawRoutes } from './server-openclaw-routes.ts';
 import { type CleanupActivity, createPiRoutes } from './server-pi-routes.ts';
 import { createProxyHandler } from './server-proxy.ts';
 import { projectRoot } from './service.ts';
@@ -367,6 +368,14 @@ export function createLoomServer({
     warnError,
     isShuttingDown: () => shuttingDown,
   });
+  const openclawRoutes = createOpenClawRoutes({
+    queue,
+    contextEdits: contextEditCache,
+    log,
+    failed,
+    warnError,
+    isShuttingDown: () => shuttingDown,
+  });
   const homeRoutes = createHomeRoutes({
     storage,
     sync,
@@ -384,7 +393,9 @@ export function createLoomServer({
       sessionRequests.has(sessionId) || piRoutes.hasLivePiClient(sessionId),
     isDshSessionActive: (sessionId) => sessionRequests.has(sessionId),
     isAgentSessionActive: (sessionId) =>
-      sessionRequests.has(sessionId) || hermesRoutes.isHermesSessionActive(sessionId),
+      sessionRequests.has(sessionId) ||
+      hermesRoutes.isHermesSessionActive(sessionId) ||
+      openclawRoutes.isOpenClawSessionActive(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {
@@ -768,6 +779,7 @@ export function createLoomServer({
         return;
       }
       if (await hermesRoutes.handle(req, res, path, readRequestBody)) return;
+      if (await openclawRoutes.handle(req, res, path, readRequestBody)) return;
       if (await piRoutes.handle(req, res, path, signal)) return;
       if (await handleEditRoutes(req, res, path, host, signal)) return;
       if (await homeRoutes.handle(req, res, path)) return;

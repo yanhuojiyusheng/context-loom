@@ -1,7 +1,7 @@
 {
   "name": "context-loom",
   "version": "0.1.9",
-  "description": "Local HTTP proxy, real-time context inspector, and non-destructive context editor for Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, and Codex CLI",
+  "description": "Local HTTP proxy, real-time context inspector, and non-destructive context editor for Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, Codex CLI, and OpenClaw",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/yanhuojiyusheng/context-loom#readme",
@@ -21,6 +21,8 @@
     "hermes-agent",
     "opencode",
     "opencode-plugin",
+    "openclaw",
+    "openclaw-plugin",
     "codex",
     "codex-cli",
     "llm-proxy",
@@ -31,6 +33,7 @@
   "exports": {
     ".": "./extensions/dsh.js",
     "./server": "./extensions/opencode.js",
+    "./openclaw": "./extensions/openclaw.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
@@ -52,14 +55,21 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "openclaw": {
+    "extensions": [
+      "./dist/extensions/openclaw/plugin.js"
+    ]
+  },
   "files": [
     "bin/loom.js",
     "cordis.patch.yml",
+    "openclaw.plugin.json",
     "icon.svg",
     "locale/*.json",
     "extensions/pi.js",
     "extensions/dsh.js",
     "extensions/opencode.js",
+    "extensions/openclaw.js",
     "extensions/hermes/plugin.yaml",
     "extensions/hermes/*.py",
     "extensions/hermes/README.md",
@@ -89,7 +99,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "biome check --error-on-warnings .",
     "fix": "biome check --write .",
-    "version": "node scripts/sync-version.ts --changelog && git add README.md README.zh-CN.md extensions/hermes/plugin.yaml CHANGELOG.md",
+    "version": "node scripts/sync-version.ts --changelog && git add README.md README.zh-CN.md extensions/hermes/plugin.yaml openclaw.plugin.json CHANGELOG.md",
     "version:show": "node scripts/sync-version.ts --show",
     "version:sync": "node scripts/sync-version.ts",
     "version:check": "node scripts/sync-version.ts --check"

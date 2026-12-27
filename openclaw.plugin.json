@@ -1,0 +1,74 @@
+{
+  "id": "context-loom",
+  "name": "Context Loom",
+  "description": "Local context inspector and non-destructive context editor for OpenClaw — captures model requests and responses to localhost Context Loom without modifying transcripts.",
+  "version": "0.1.9",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "conversationAccess": ["read"]
+  },
+  "uiHints": {
+    "enabled": {
+      "label": "Enable Context Loom",
+      "help": "Capture model requests and apply non-destructive proxy-side context edits."
+    },
+    "baseUrl": {
+      "label": "Loom Server URL",
+      "placeholder": "http://127.0.0.1:4321",
+      "help": "Localhost HTTP endpoint of Context Loom (loopback only)."
+    },
+    "dataDir": {
+      "label": "Data Directory",
+      "placeholder": "~/.context-loom",
+      "help": "Directory for Context Loom SQLite storage and startup diagnostics."
+    },
+    "autoStart": {
+      "label": "Auto-start Loom Server",
+      "help": "Automatically start the local Context Loom server when OpenClaw loads the plugin."
+    },
+    "rewriteTimeoutMs": {
+      "label": "Rewrite Timeout (ms)",
+      "placeholder": "1000",
+      "help": "Fail-open timeout when fetching proxy-side context edits in before_model_request."
+    },
+    "ingestTimeoutMs": {
+      "label": "Ingest Timeout (ms)",
+      "placeholder": "2000",
+      "help": "Background HTTP timeout when sending captured turns to Context Loom."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": true
+      },
+      "baseUrl": {
+        "type": "string"
+      },
+      "dataDir": {
+        "type": "string"
+      },
+      "autoStart": {
+        "type": "boolean",
+        "default": true
+      },
+      "rewriteTimeoutMs": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 5000,
+        "default": 1000
+      },
+      "ingestTimeoutMs": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 10000,
+        "default": 2000
+      }
+    }
+  }
+}

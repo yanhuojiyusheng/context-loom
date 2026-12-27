@@ -30,6 +30,7 @@ const HOME_AGENT_ORDER: readonly HomeSessionAgentKind[] = [
   'claude-code',
   'codex',
   'opencode',
+  'openclaw',
   'gemini-cli',
   'proxy',
 ];

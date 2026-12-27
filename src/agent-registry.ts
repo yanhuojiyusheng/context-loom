@@ -5,6 +5,7 @@ export const KNOWN_AGENT_IDS = [
   'claude-code',
   'codex',
   'opencode',
+  'openclaw',
   'gemini-cli',
 ] as const;
 
@@ -139,6 +140,18 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
         defaultUpstream: 'https://api.anthropic.com',
       },
     ],
+  },
+  {
+    id: 'openclaw',
+    displayName: 'OpenClaw',
+    shortLabel: 'OpenClaw',
+    integrationMode: 'plugin',
+    cliNames: ['openclaw'],
+    historySyncSupported: true,
+    trashArchiveSupported: true,
+    configToggleSupported: true,
+    wrapSupported: false,
+    syncRootsEnvVar: 'LOOM_OPENCLAW_SESSION_DIRS',
   },
   {
     id: 'gemini-cli',
