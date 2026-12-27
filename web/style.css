@@ -1154,10 +1154,9 @@ header span {
   color: #c96442;
 }
 .session-agent-pill.is-codex {
-  padding-left: 8px;
-  background: rgba(16, 163, 127, 0.12);
-  border-color: rgba(16, 163, 127, 0.35);
-  color: #10a37f;
+  background: rgba(91, 107, 255, 0.12);
+  border-color: rgba(91, 107, 255, 0.35);
+  color: #4f46e5;
 }
 .session-agent-pill.is-opencode {
   background: rgba(124, 58, 237, 0.12);
@@ -1192,8 +1191,9 @@ header span {
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  background: #1e1b18;
-  color: #f59e0b;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #111827;
 }
 .session-agent-icon.is-opencode {
   width: 16px;
@@ -1206,8 +1206,9 @@ header span {
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  background: #0d1f1a;
-  color: #34d399;
+  background: #ffffff;
+  border: 1px solid #c7d2fe;
+  color: #5b6bff;
 }
 .session-agent-icon svg {
   display: block;
@@ -4644,9 +4645,9 @@ p.request-metadata {
   color: #f8fafc;
 }
 .agent-icon.is-hermes {
-  background: #1e1b18;
-  border-color: #78350f;
-  color: #f59e0b;
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #111827;
 }
 .agent-icon.is-opencode {
   background: #18122b;
@@ -4654,9 +4655,9 @@ p.request-metadata {
   color: #ede9fe;
 }
 .agent-icon.is-codex {
-  background: #0d1f1a;
-  border-color: #10a37f;
-  color: #34d399;
+  background: #ffffff;
+  border-color: #c7d2fe;
+  color: #5b6bff;
 }
 .agent-icon svg {
   display: block;
