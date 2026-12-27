@@ -498,13 +498,17 @@ async function advance(stream: Stream, initial: boolean): Promise<DiagnosticEven
       consume(cursor, buffer.subarray(0, bytesRead), absolute, stream.order, events, reported);
     }
   }
-  for (const [identity, cursor] of stream.cursors) {
-    // A handle no path points at can never receive more bytes, so reclaim it once drained;
-    // a still-named file must keep its cursor or its whole content would be re-read next poll.
-    if (alive.has(identity)) continue;
-    if (cursor.offset < (await cursor.handle.stat()).size) continue;
-    await cursor.handle.close();
-    stream.cursors.delete(identity);
+  // A retryable open error hides a named file's identity for this round. Reclaiming its drained
+  // cursor then would make the next successful poll restart at offset 0 and replay all history.
+  if (!error) {
+    for (const [identity, cursor] of stream.cursors) {
+      // A handle no path points at can never receive more bytes, so reclaim it once drained;
+      // a still-named file must keep its cursor or its whole content would be re-read next poll.
+      if (alive.has(identity)) continue;
+      if (cursor.offset < (await cursor.handle.stat()).size) continue;
+      await cursor.handle.close();
+      stream.cursors.delete(identity);
+    }
   }
   return events;
 }
