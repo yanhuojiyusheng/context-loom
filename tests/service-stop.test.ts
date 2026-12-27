@@ -454,7 +454,14 @@ async function freePort(): Promise<number> {
 async function waitForFile(path: string): Promise<string> {
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
-    if (existsSync(path)) return readFile(path, 'utf8');
+    if (existsSync(path)) {
+      try {
+        const content = await readFile(path, 'utf8');
+        if (content.trim().length > 0) return content;
+      } catch {
+        // Retry if the file is transiently unavailable during atomic rename.
+      }
+    }
     await delay(20);
   }
   throw new Error(`timed out waiting for ${path}`);
@@ -492,12 +499,14 @@ test('CLI stop and restart can stop a managed service during startup', async () 
     await writeFile(gate, '1');
     await writeFile(
       preload,
-      `import { existsSync, writeFileSync } from 'node:fs';
+      `import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
 const original = AsyncStorage.prototype.waitUntilReady;
 AsyncStorage.prototype.waitUntilReady = async function (...args) {
   if (existsSync(${JSON.stringify(gate)})) {
-    writeFileSync(${JSON.stringify(entered)}, String(process.pid));
+    const tmp = ${JSON.stringify(`${entered}.tmp`)};
+    writeFileSync(tmp, String(process.pid));
+    renameSync(tmp, ${JSON.stringify(entered)});
     while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return original.apply(this, args);
@@ -568,12 +577,14 @@ test('CLI stop can stop a foreground serve during startup', async () => {
   await writeFile(gate, '1');
   await writeFile(
     preload,
-    `import { existsSync, writeFileSync } from 'node:fs';
+    `import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
 const original = AsyncStorage.prototype.waitUntilReady;
 AsyncStorage.prototype.waitUntilReady = async function (...args) {
   if (existsSync(${JSON.stringify(gate)})) {
-    writeFileSync(${JSON.stringify(entered)}, String(process.pid));
+    const tmp = ${JSON.stringify(`${entered}.tmp`)};
+    writeFileSync(tmp, String(process.pid));
+    renameSync(tmp, ${JSON.stringify(entered)});
     while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return original.apply(this, args);

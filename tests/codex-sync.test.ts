@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { CodexCliResult } from '../src/adapters/codex-adapter.ts';
@@ -155,11 +155,13 @@ function createThreadHistoryDb(
 }
 
 test('configuredCodexRoots includes CODEX_HOME and LOOM_CODEX_SESSION_DIRS without duplicates', () => {
+  const codexHome = resolve(tmpdir(), 'codex-home');
+  const codexExtra = resolve(tmpdir(), 'codex-extra');
   const roots = configuredCodexRoots({
-    CODEX_HOME: '/tmp/codex-home',
-    LOOM_CODEX_SESSION_DIRS: '/tmp/codex-extra:/tmp/codex-home',
+    CODEX_HOME: codexHome,
+    LOOM_CODEX_SESSION_DIRS: `${codexExtra}${delimiter}${codexHome}`,
   });
-  assert.deepEqual(roots, ['/tmp/codex-home', '/tmp/codex-extra']);
+  assert.deepEqual(roots, [codexHome, codexExtra]);
 });
 
 test('discoverCodexSessionArtifacts parses rollout JSONL, enriches state_5.sqlite metadata, and deduplicates thread_history_1.sqlite', async () => {
