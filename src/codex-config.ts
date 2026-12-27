@@ -715,6 +715,14 @@ export function removeManagedCodexSessionStartHook(codexHome: string): void {
   writeFileSync(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`, 'utf8');
 }
 
+function restoreCodexFile(path: string, previousContent: string | null): void {
+  if (previousContent === null) {
+    if (existsSync(path)) unlinkSync(path);
+    return;
+  }
+  writeFileSync(path, previousContent, 'utf8');
+}
+
 export function installManagedCodexIntegration(options: {
   codexHome: string;
   loomBaseUrl: string;
@@ -784,9 +792,21 @@ export function installManagedCodexIntegration(options: {
   lines = upsertTomlKey(lines, ['features'], 'responses_websockets_v2', 'false');
 
   const nextToml = `${lines.join('\n').replace(/\n+$/u, '')}\n`;
-  writeFileSync(configPath, nextToml, 'utf8');
-  writeFileSync(getCodexManagedStatePath(codexHome), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-  installManagedCodexSessionStartHook(codexHome, projectRootDir);
+  const statePath = getCodexManagedStatePath(codexHome);
+  const hooksPath = getCodexHooksPath(codexHome);
+  const previousConfig = existsSync(configPath) ? readFileSync(configPath, 'utf8') : null;
+  const previousState = existsSync(statePath) ? readFileSync(statePath, 'utf8') : null;
+  const previousHooks = existsSync(hooksPath) ? readFileSync(hooksPath, 'utf8') : null;
+  try {
+    writeFileSync(configPath, nextToml, 'utf8');
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    installManagedCodexSessionStartHook(codexHome, projectRootDir);
+  } catch (error) {
+    restoreCodexFile(configPath, previousConfig);
+    restoreCodexFile(statePath, previousState);
+    restoreCodexFile(hooksPath, previousHooks);
+    throw error;
+  }
   return state;
 }
 
