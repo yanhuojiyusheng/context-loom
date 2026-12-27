@@ -58,19 +58,19 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 
 执行离线数据库命令前，请先运行 `loom stop`。详见[运维与诊断](operations-and-diagnostics.md)。
 
-| 命令                                                    | 说明                                                                                                               |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `loom` / `loom start`                                   | 启动后台服务（已在运行时复用并打印面板地址与 PID）                                                                 |
-| `loom status`                                           | 查看运行状态、数据目录与磁盘占用（不会启动服务）                                                                   |
-| `loom stop`                                             | 核对身份后优雅停止服务（排空在途响应与写入队列）                                                                   |
-| `loom restart`                                          | 优雅重启服务，打印原 PID 与新 PID                                                                                  |
-| `loom serve`                                            | 前台运行服务，便于调试查看日志（支持 `LOOM_PORT=0`）                                                               |
-| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | 以环境变量注入方式启动代理包裹的 Agent（如 `claude`、`codex`、`opencode`、`gemini`、`hermes`），不改写本地配置文件 |
-| `loom logs`                                             | 实时追踪启动、保存、直连与补录诊断日志（支持 `--source`、`--since`、`--id`、`--dir`、`--json`、`--raw`）           |
-| `loom backup <file>`                                    | 停服时执行 `VACUUM INTO` + 完整性校验并原子生成整库备份                                                            |
-| `loom prune --before <日期> \| --keep <n>`              | 停服时预览或清理（加 `--confirm`）旧已结束记录                                                                     |
-| `loom storage report \| backups \| migrate \| rollback` | 查看存储占用、备份管理及旧 schema 离线迁移/回退                                                                    |
-| `loom install pi` / `loom uninstall pi`                 | 安装或卸载受管 Pi 扩展入口（源码安装方式使用）                                                                     |
+| 命令                                                    | 说明                                                                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `loom` / `loom start`                                   | 启动后台服务（已在运行时复用并打印面板地址与 PID）                                                                                                     |
+| `loom status`                                           | 查看运行状态、数据目录与磁盘占用（不会启动服务）                                                                                                       |
+| `loom stop`                                             | 核对身份后优雅停止服务（排空在途响应与写入队列）                                                                                                       |
+| `loom restart`                                          | 优雅重启服务，打印原 PID 与新 PID                                                                                                                      |
+| `loom serve`                                            | 前台运行服务，便于调试查看日志（支持 `LOOM_PORT=0`）                                                                                                   |
+| `loom wrap [--agent <id>] [--upstream <url>] <cmd>`     | 以环境变量或临时参数注入方式启动代理包裹的 Agent（如 `claude`、`codex`、`opencode`、`gemini`、`hermes`；Codex 自动注入 `-c` 参数），不改写本地配置文件 |
+| `loom logs`                                             | 实时追踪启动、保存、直连与补录诊断日志（支持 `--source`、`--since`、`--id`、`--dir`、`--json`、`--raw`）                                               |
+| `loom backup <file>`                                    | 停服时执行 `VACUUM INTO` + 完整性校验并原子生成整库备份                                                                                                |
+| `loom prune --before <日期> \| --keep <n>`              | 停服时预览或清理（加 `--confirm`）旧已结束记录                                                                                                         |
+| `loom storage report \| backups \| migrate \| rollback` | 查看存储占用、备份管理及旧 schema 离线迁移/回退                                                                                                        |
+| `loom install pi` / `loom uninstall pi`                 | 安装或卸载受管 Pi 扩展入口（源码安装方式使用）                                                                                                         |
 
 ## 环境变量
 
@@ -88,6 +88,8 @@ loom install pi       # 写入受管 Pi 扩展入口、启动服务并调度历�
 | `OPENCODE_CONFIG_DIR`        | `~/.config/opencode`     | OpenCode 配置目录（优先于 `$XDG_CONFIG_HOME/opencode`；决定插件检测位置）             |
 | `OPENCODE_DB`                | `opencode.db`            | `$XDG_DATA_HOME/opencode` 下的 OpenCode SQLite 数据库文件名或路径                     |
 | `LOOM_OPENCODE_SESSION_DIRS` | —                        | 额外 OpenCode 数据同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）            |
+| `CODEX_HOME`                 | `~/.codex`               | Codex CLI 主目录（决定配置/钩子检测与默认 rollout/SQLite 历史同步目录）               |
+| `LOOM_CODEX_SESSION_DIRS`    | —                        | 额外 Codex CLI 同步根目录，按平台分隔符分隔（Linux/macOS `:`，Win `;`）               |
 | `LOOM_PI_MAX_FILE_BYTES`     | `2147483648`（2 GiB）    | 单个 Pi JSONL 会话文件同步体积上限（字节）                                            |
 | `LOOM_PI_TEMP_DIR`           | 系统临时目录             | 自定义临时工作目录前缀（用于识别临时目录来源）                                        |
 | `LOOM_QUEUE_MAX_BYTES`       | `268435456`（256 MiB）   | 内存写入队列字节上限（非负整数，重启生效）                                            |

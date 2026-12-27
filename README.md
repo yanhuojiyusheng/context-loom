@@ -8,7 +8,7 @@
 
 **See what’s in your AI agent’s context and choose what to keep for the next request.**
 
-Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, and OpenCode, track token usage and cache hits, and trim long tool outputs without restarting your session.
+Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, and Codex CLI, track token usage and cache hits, and trim long tool outputs without restarting your session.
 
 Status: **v0.1.7**
 
@@ -58,20 +58,28 @@ opencode plugin add context-loom
 
 Or connect in one click from **Settings → Agent Integrations** (writes a managed shim under `~/.config/opencode/plugins/context-loom.js` without editing `opencode.jsonc`). Run `/loom open` inside OpenCode to open the dashboard.
 
+### <a href="https://github.com/openai/codex" title="Codex CLI"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a> Codex CLI
+
+```sh
+loom wrap codex
+```
+
+Or connect permanently in one click from **Settings → Agent Integrations** (updates `~/.codex/config.toml` with lossless backup/restore and installs a fail-open `SessionStart` auto-start hook in `~/.codex/hooks.json`, supporting ChatGPT OAuth, OpenAI API keys, and custom `model_provider` setups).
+
 ### Inspect your first request
 
-1. Run **`/loom open`** in Pi, DSH, or OpenCode, or **`/loom`** in Hermes. The dashboard defaults to [http://127.0.0.1:18900](http://127.0.0.1:18900).
+1. Run **`/loom open`** in Pi, DSH, or OpenCode, **`/loom`** in Hermes, or open [http://127.0.0.1:18900](http://127.0.0.1:18900) directly for Codex CLI.
 2. Ask your agent to read a file. Once it replies, open the current session in the dashboard.
 3. Select the model request after the tool returned its result to see how many tokens the file took up.
 
-Use **Settings → Agent Integrations** to manage Pi, DSH profiles, Hermes Agent, and OpenCode.
+Use **Settings → Agent Integrations** to manage Pi, DSH profiles, Hermes Agent, OpenCode, and Codex CLI.
 
 ![Context Loom Overview Dashboard](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
 
 <details>
 <summary>Uninstall and data retention</summary>
 
-For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. For Hermes, run `hermes plugins remove context-loom`. For OpenCode, run `opencode plugin remove context-loom`. All leave your records in `~/.context-loom/`.
+For Pi, run `pi remove npm:context-loom` and then `/reload`. For DSH, run `dsh plugin --profile web remove context-loom` and restart the profile. For Hermes, run `hermes plugins remove context-loom`. For OpenCode, run `opencode plugin remove context-loom`. For Codex CLI, click **Disconnect** in **Settings → Agent Integrations** (restores `~/.codex/config.toml` and `~/.codex/hooks.json`). All leave your records in `~/.context-loom/`.
 
 </details>
 
@@ -101,9 +109,9 @@ You can also remove paired tool calls and results, strip earlier reasoning block
 
 ## How It Works
 
-The Pi extension, DSH plugin, and OpenCode V2 plugin route model requests through a local HTTP proxy that preserves streaming responses, while the Hermes `hermes_sdk` plugin captures turns and applies non-destructive context edits via `middleware.llm_request` over loopback HTTP. The dashboard reads records from a local SQLite database and can also import Pi, DSH, Hermes, and OpenCode history in read-only mode.
+The Pi extension, DSH plugin, OpenCode V2 plugin, and Codex CLI routing (`config.toml` or `loom wrap codex`) send model requests through a local HTTP proxy that preserves streaming responses (including `zstd`/`gzip` request bodies), while the Hermes `hermes_sdk` plugin captures turns and applies non-destructive context edits via `middleware.llm_request` over loopback HTTP. The dashboard reads records from a local SQLite database and can also import Pi, DSH, Hermes, OpenCode, and Codex history in read-only mode.
 
-If Loom is unavailable, Pi, DSH, Hermes, and OpenCode keep talking directly to their configured providers without interruption. Proxy/middleware edits do not apply while Loom is offline. Pi also queues offline records locally and imports them when Loom recovers.
+If Loom is unavailable, Pi, DSH, Hermes, and OpenCode keep talking directly to their configured providers without interruption, while Codex CLI auto-starts Loom via its managed `SessionStart` hook (or runs directly with `loom wrap --no-start codex`). Proxy/middleware edits do not apply while Loom is offline. Pi also queues offline records locally and imports them when Loom recovers.
 
 ### Protocol support
 
@@ -120,7 +128,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
 
 - **Network.** The proxy listens only on `127.0.0.1`. Model requests still go to your configured provider.
 - **Local records.** Authentication headers are forwarded without being saved. Request and response bodies are stored locally and may include code, file contents, or pasted secrets. Protect your data directory (default `~/.context-loom/`) and backups.
-- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly archive a Pi session file or DSH session directory into Trash (restorable for seven days), or schedule a Hermes or OpenCode session for native deletion via `hermes sessions delete` / `opencode session delete` when permanently purged from Trash.
+- **Deletion and recovery.** History sync is read-only by default. When deleting a session, you can explicitly archive a Pi session file or DSH session directory into Trash (restorable for seven days), or schedule a Hermes, OpenCode, or Codex session for native deletion via `hermes sessions delete` / `opencode session delete` / `codex delete --force` when permanently purged from Trash.
 
 ## Platform Support
 
@@ -138,6 +146,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
   - [DeepSeek Harness (DSH) Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md)
   - [Hermes Agent Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md)
   - [OpenCode Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md)
+  - [Codex CLI Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md)
   - [Pi Current & Historical Request Reconstruction](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-current.md)
   - [Web UI, Token Estimation & Cost Accounting](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/web-ui-and-metrics.md)
   - [Context Model & Cache Impact](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/context-model.md)
