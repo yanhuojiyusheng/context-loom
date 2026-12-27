@@ -948,15 +948,29 @@ export function dshTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): stri
   if (!schema) return [];
   const withRecordIds = String(schema.sql ?? '').includes('record_ids');
   if (!withRecordIds) return [];
+  // A DSH/agent trash snapshot can outlive the cleanup fence when a reopened session grows on
+  // disk: sync marks its source available again, so its records are active and no longer owned
+  // by the stale trash row.
+  const activeSourceFilter = hasTable(db, 'agent_sources')
+    ? ` AND NOT (source_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM agent_sources AS active_source
+           WHERE active_source.id = session_trash.source_id
+             AND active_source.session_id = session_trash.session_id
+             AND active_source.status = 'available'))`
+    : '';
   const rows = (
     sessionIds
       ? db
           .prepare(
             `SELECT record_ids FROM session_trash
-              WHERE kind IN ('dsh', 'agent') AND session_id IN (SELECT value FROM json_each(?))`,
+              WHERE kind IN ('dsh', 'agent') AND session_id IN (SELECT value FROM json_each(?))${activeSourceFilter}`,
           )
           .all(JSON.stringify(sessionIds))
-      : db.prepare("SELECT record_ids FROM session_trash WHERE kind IN ('dsh', 'agent')").all()
+      : db
+          .prepare(
+            `SELECT record_ids FROM session_trash WHERE kind IN ('dsh', 'agent')${activeSourceFilter}`,
+          )
+          .all()
   ) as Array<{ record_ids?: unknown }>;
   const hidden: string[] = [];
   for (const row of rows) {
@@ -1033,6 +1047,7 @@ export function listRecords(
     : [
         ...new Set([
           ...piTrashRecordIds(ctx.db, sessionIds),
+          ...dshTrashRecordIds(ctx.db, sessionIds),
           ...(excludeCapturedTrash ? loomTrashRecordIds(ctx.db, sessionIds) : []),
         ]),
       ];
