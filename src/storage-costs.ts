@@ -829,6 +829,31 @@ export function filterOverviewTotalsByCwd(
   return totals.filter((item) => normalizeOptionalCwd(item.cwd) === workspace);
 }
 
+function staleAgentArchivedCostSessions(ctx: StorageCostContext): Set<string> {
+  if (!hasStorageTable(ctx.db, 'agent_sources') || !hasStorageTable(ctx.db, 'session_trash')) {
+    return new Set();
+  }
+  const schema = ctx.db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
+    .get() as { sql?: unknown } | undefined;
+  if (!schema || !String(schema.sql ?? '').includes('record_ids')) return new Set();
+  const rows = ctx.db
+    .prepare(
+      `SELECT DISTINCT s.session_id
+         FROM agent_sources s
+         JOIN session_trash t ON t.session_id = s.session_id
+        WHERE s.status <> 'cleaned'
+          AND t.kind IN ('agent', 'dsh')
+          AND t.record_ids IS NOT NULL`,
+    )
+    .all() as Array<{ session_id?: unknown }>;
+  return new Set(
+    rows
+      .map((row) => (row.session_id != null ? String(row.session_id) : ''))
+      .filter((sessionId) => sessionId.length > 0),
+  );
+}
+
 function loadArchivedHistory(
   ctx: StorageCostContext,
   cwds?: ScopeCwdMap,
@@ -848,6 +873,7 @@ function loadArchivedHistory(
     .prepare('PRAGMA table_info(deleted_session_costs)')
     .all()
     .some((column) => column.name === 'coverage');
+  const staleAgentSessions = staleAgentArchivedCostSessions(ctx);
   for (const row of ctx.db
     .prepare(
       `SELECT key, session_id, source_id, summary${hasCoverage ? ', coverage' : ', NULL AS coverage'}
@@ -859,6 +885,7 @@ function loadArchivedHistory(
     const key = row.key !== null && row.key !== undefined ? String(row.key) : null;
     const sessionId =
       row.session_id !== null && row.session_id !== undefined ? String(row.session_id) : null;
+    if (sessionId && staleAgentSessions.has(sessionId)) continue;
     mergeArchivedHistoryCoverage(coverage, decodeArchivedHistoryCoverage(row.coverage, primary));
     try {
       const summary = JSON.parse(String(row.summary)) as SessionCostTotal & {
@@ -1234,9 +1261,11 @@ function homeWorkspaceOverview(
       source_id?: unknown;
       summary?: unknown;
     }>;
+    const staleAgentSessions = staleAgentArchivedCostSessions(ctx);
     for (const row of deletedRows) {
       const key = row.key != null ? String(row.key) : '';
       const sessionId = row.session_id != null ? String(row.session_id) : '';
+      if (sessionId && staleAgentSessions.has(sessionId)) continue;
       const sourceId = row.source_id != null ? String(row.source_id) : '';
       try {
         const summary = JSON.parse(String(row.summary)) as SessionCostTotal & {

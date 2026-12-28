@@ -40,7 +40,7 @@ function seedCopy(
   base: string,
   sessionId: string,
   label: string,
-  options: { identity?: string; updatedAt?: string } = {},
+  options: { identity?: string; updatedAt?: string; cwd?: string } = {},
 ) {
   const root = join(base, `root-${label}`);
   mkdirSync(root, { recursive: true });
@@ -57,7 +57,7 @@ function seedCopy(
     identity: options.identity ?? `identity-${label}`,
     size: 100,
     mtimeMs: 1,
-    cwd: root,
+    cwd: options.cwd ?? root,
     sessionName: `Session ${sessionId}`,
     firstUser: 'hello',
     origin: null,
@@ -218,6 +218,16 @@ function cleanedFence(store: Storage, agent: string, sessionId: string) {
     .get(agent, sessionId) as
     | { cleaned_identity?: unknown; cleaned_size?: unknown; cleaned_mtime_ms?: unknown }
     | undefined;
+}
+
+function recordExists(store: Storage, id: string) {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  return Boolean(db.prepare('SELECT 1 FROM records WHERE id=?').get(id));
+}
+
+function deletedRequestExists(store: Storage, id: string) {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  return Boolean(db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
 }
 
 test('two identical copies delete once, restore both, purge cleanly, and keep other sessions', () => {
@@ -513,10 +523,7 @@ test('changed duplicate rescan during Trash survives purge and remains syncable'
     writeFileSync(copyB.file, changedContent, 'utf8');
     assert.equal(store.upsertAgentSource(changedB), 'ready');
     drain(store);
-    assert.equal(
-      pageRows(store, 'active').some((row) => row.key === key),
-      false,
-    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
     assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
     assert.deepEqual(
       sessionSources(store, sessionId, true).map((row) => row.status),
@@ -525,20 +532,27 @@ test('changed duplicate rescan during Trash survives purge and remains syncable'
 
     assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
     assert.deepEqual(pageRows(store, 'trash'), []);
-    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 0);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
     assert.deepEqual(
       sessionSources(store, sessionId, true).map((row) => row.status),
       ['cleaned', 'available'],
     );
 
-    // Old A stays fenced, while the changed B can be resynced and imported.
+    // Old A stays fenced, while the changed B can be resynced and imported without losing history.
     assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
     assert.equal(store.upsertAgentSource(changedB), 'ready');
-    assert.deepEqual(importTurn(store, changedB.id, sessionId, 'changed-imported-record'), [
-      'imported',
-    ]);
+    assert.deepEqual(
+      importTurn(
+        store,
+        changedB.id,
+        sessionId,
+        'changed-imported-record',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
     drain(store);
-    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 3);
     assert.equal(existsSync(copyA.file), true);
     assert.equal(readFileSync(copyB.file, 'utf8'), changedContent);
   });
@@ -631,10 +645,7 @@ test('changed duplicate during Trash leaves unchanged copy fenced without a fenc
       sessionSources(store, sessionId, true).map((row) => row.status),
       ['cleaned', 'available'],
     );
-    assert.equal(
-      pageRows(store, 'active').some((row) => row.key === key),
-      false,
-    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
 
     // A remains fenced by its cleaned row even though the fence row was cleared by changed B.
     assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
@@ -644,10 +655,7 @@ test('changed duplicate during Trash leaves unchanged copy fenced without a fenc
       sessionSources(store, sessionId, true).map((row) => row.status),
       ['cleaned', 'available'],
     );
-    assert.equal(
-      pageRows(store, 'active').some((row) => row.key === key),
-      false,
-    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
     assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
   });
 });
@@ -686,16 +694,13 @@ test('purge with remaining records rebuilds fence and keeps changed duplicate up
     drain(store);
 
     assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
-    assert.equal(store.list([sessionId]).length, 1);
-    const fence = cleanedFence(store, 'codex', sessionId);
-    assert.equal(fence?.cleaned_identity, copyA.input.identity);
-    assert.equal(Number(fence?.cleaned_size), copyA.input.size);
-    assert.equal(Number(fence?.cleaned_mtime_ms), copyA.input.mtimeMs);
+    assert.equal(store.list([sessionId]).length, 2);
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
     assert.deepEqual(
       sessionSources(store, sessionId, true).map((row) => row.status),
       ['cleaned', 'available'],
     );
-    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
 
     // Changed B keeps syncing; unchanged A stays fenced.
     const updatedB = { ...changedB, size: 141, mtimeMs: 6 };
@@ -706,7 +711,7 @@ test('purge with remaining records rebuilds fence and keeps changed duplicate up
       sessionSources(store, sessionId, true).map((row) => row.status),
       ['cleaned', 'available'],
     );
-    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
 
     // Deleting the changed copy and purging leaves the unchanged copy fenced, without a ghost row.
     assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
@@ -895,5 +900,608 @@ test('restoring an archived duplicate reactivates the kept copy and accepts resc
       pageRows(store, 'active').some((row) => row.key === key),
       true,
     );
+  });
+});
+
+test('purge keeps a temporarily missing active copy recoverable and syncable', () => {
+  fixture((store, base) => {
+    const sessionId = ['missing', 'active', 'single'].join('-');
+    const key = `session:${sessionId}`;
+    const copy = seedCopy(store, base, sessionId, 'single-active', {
+      identity: 'single-active-original',
+    });
+    addRecord(store, 'single-owned-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const revived = { ...copy.input, identity: 'single-active-revived', size: 140, mtimeMs: 5 };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        copy.input.id,
+        sessionId,
+        'single-active-imported',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    assert.equal(store.markAgentSourcesMissing('codex', [], [copy.root]), 1);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['missing'],
+    );
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['missing'],
+    );
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
+    assert.equal(recordExists(store, 'single-owned-old'), true);
+    assert.equal(recordExists(store, 'single-active-imported'), true);
+    assert.equal(deletedRequestExists(store, 'single-owned-old'), false);
+    assert.equal(deletedRequestExists(store, 'single-active-imported'), false);
+
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId).map((row) => row.status),
+      ['available'],
+    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+
+    const grown = { ...revived, size: 141, mtimeMs: 6 };
+    assert.equal(store.upsertAgentSource(grown), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        copy.input.id,
+        sessionId,
+        'single-active-later',
+        '2026-12-21T02:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 3);
+  });
+});
+
+test('dual-copy purge keeps revived missing active copy while old copy stays fenced', () => {
+  fixture((store, base) => {
+    const sessionId = ['missing', 'active', 'dual'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'dual-missing-a', {
+      identity: 'dual-missing-a-original',
+    });
+    const copyB = seedCopy(store, base, sessionId, 'dual-missing-b', {
+      identity: 'dual-missing-b-original',
+    });
+    addRecord(store, 'dual-owned-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'agent');
+    const oldCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const activeCopy = oldCopy === copyA ? copyB : copyA;
+    assert.equal(trashed?.sourceId, oldCopy.input.id);
+
+    const revived = {
+      ...activeCopy.input,
+      identity: `${activeCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        activeCopy.input.id,
+        sessionId,
+        'dual-active-imported',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    assert.equal(store.markAgentSourcesMissing('codex', [], [activeCopy.root]), 1);
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    const statuses = Object.fromEntries(
+      sessionSources(store, sessionId, true).map((row) => [row.id, row.status]),
+    );
+    assert.equal(statuses[activeCopy.input.id], 'missing');
+    assert.equal(statuses[oldCopy.input.id], 'cleaned');
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
+    assert.equal(recordExists(store, 'dual-owned-old'), true);
+    assert.equal(recordExists(store, 'dual-active-imported'), true);
+    assert.equal(deletedRequestExists(store, 'dual-owned-old'), false);
+    assert.equal(deletedRequestExists(store, 'dual-active-imported'), false);
+
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    assert.equal(store.upsertAgentSource(oldCopy.input), 'skipped-cleaned');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+
+    const grown = { ...revived, size: 141, mtimeMs: 6 };
+    assert.equal(store.upsertAgentSource(grown), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        activeCopy.input.id,
+        sessionId,
+        'dual-active-later',
+        '2026-12-21T02:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 3);
+  });
+});
+
+test('expired purge skips records for a revived available source without blocking imports', () => {
+  fixture((store, base) => {
+    const sessionId = ['revived', 'available', 'expired'].join('-');
+    const key = `session:${sessionId}`;
+    const copy = seedCopy(store, base, sessionId, 'revived-available', {
+      identity: 'revived-available-original',
+    });
+    assert.deepEqual(importTurn(store, copy.input.id, sessionId, 'revived-owned-turn'), [
+      'imported',
+    ]);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const revived = { ...copy.input, identity: 'revived-available-changed', size: 140, mtimeMs: 5 };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    const future = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString();
+    assert.equal(store.purgeExpiredTrash(future).purged, 1);
+    assert.equal(store.getTrashedSession({ key }), undefined);
+    assert.equal(recordExists(store, 'revived-owned-turn'), true);
+    assert.equal(deletedRequestExists(store, 'revived-owned-turn'), false);
+    assert.deepEqual(
+      sessionSources(store, sessionId).map((row) => row.status),
+      ['available'],
+    );
+
+    assert.deepEqual(
+      importTurn(
+        store,
+        copy.input.id,
+        sessionId,
+        'revived-after-purge',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+    assert.equal(deletedRequestExists(store, 'revived-after-purge'), false);
+  });
+});
+
+test('expired purge still deletes records and fences an unrevived old copy', () => {
+  fixture((store, base) => {
+    const sessionId = ['unrevived', 'old', 'expired'].join('-');
+    const key = `session:${sessionId}`;
+    const copy = seedCopy(store, base, sessionId, 'unrevived-old', {
+      identity: 'unrevived-old-identity',
+    });
+    addRecord(store, 'unrevived-old-record', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const future = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString();
+    assert.equal(store.purgeExpiredTrash(future).purged, 1);
+    assert.equal(recordExists(store, 'unrevived-old-record'), false);
+    assert.equal(deletedRequestExists(store, 'unrevived-old-record'), true);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned'],
+    );
+    const fence = cleanedFence(store, 'codex', sessionId);
+    assert.equal(fence?.cleaned_identity, copy.input.identity);
+    assert.equal(Number(fence?.cleaned_size), copy.input.size);
+    assert.equal(Number(fence?.cleaned_mtime_ms), copy.input.mtimeMs);
+    assert.equal(store.upsertAgentSource(copy.input), 'skipped-cleaned');
+    drain(store);
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+  });
+});
+
+test('dual-copy purge keeps records when a non-trash-source copy is revived', () => {
+  fixture((store, base) => {
+    const sessionId = ['other', 'revived', 'manual'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'other-manual-a', {
+      identity: 'other-manual-a-original',
+    });
+    const copyB = seedCopy(store, base, sessionId, 'other-manual-b', {
+      identity: 'other-manual-b-original',
+    });
+    addRecord(store, 'other-manual-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'agent');
+    const trashedCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const revivedCopy = trashedCopy === copyA ? copyB : copyA;
+    assert.equal(trashed?.sourceId, trashedCopy.input.id);
+    drain(store);
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+    assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
+
+    const revived = {
+      ...revivedCopy.input,
+      identity: `${revivedCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(store.list([sessionId]).length, 1);
+    assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
+    assert.deepEqual(
+      importTurn(
+        store,
+        revivedCopy.input.id,
+        sessionId,
+        'other-manual-imported',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    assert.equal(store.markAgentSourcesMissing('codex', [], [revivedCopy.root]), 1);
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+    assert.equal(store.list([sessionId]).length, 2);
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    const statuses = Object.fromEntries(
+      sessionSources(store, sessionId, true).map((row) => [row.id, row.status]),
+    );
+    assert.equal(statuses[revivedCopy.input.id], 'missing');
+    assert.equal(statuses[trashedCopy.input.id], 'cleaned');
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
+    assert.equal(recordExists(store, 'other-manual-old'), true);
+    assert.equal(recordExists(store, 'other-manual-imported'), true);
+    assert.equal(deletedRequestExists(store, 'other-manual-old'), false);
+    assert.equal(deletedRequestExists(store, 'other-manual-imported'), false);
+
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    assert.equal(store.upsertAgentSource(trashedCopy.input), 'skipped-cleaned');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+
+    const grown = { ...revived, size: 141, mtimeMs: 6 };
+    assert.equal(store.upsertAgentSource(grown), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        revivedCopy.input.id,
+        sessionId,
+        'other-manual-later',
+        '2026-12-21T02:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 3);
+  });
+});
+
+test('expired purge keeps records when a non-trash-source copy is revived available', () => {
+  fixture((store, base) => {
+    const sessionId = ['other', 'revived', 'expired'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'other-expired-a', {
+      identity: 'other-expired-a-original',
+    });
+    const copyB = seedCopy(store, base, sessionId, 'other-expired-b', {
+      identity: 'other-expired-b-original',
+    });
+    addRecord(store, 'other-expired-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'agent');
+    const trashedCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const revivedCopy = trashedCopy === copyA ? copyB : copyA;
+    const revived = {
+      ...revivedCopy.input,
+      identity: `${revivedCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(store.list([sessionId]).length, 1);
+    assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
+
+    const future = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString();
+    assert.equal(store.purgeExpiredTrash(future).purged, 1);
+    assert.equal(store.getTrashedSession({ key }), undefined);
+    assert.equal(recordExists(store, 'other-expired-old'), true);
+    assert.equal(deletedRequestExists(store, 'other-expired-old'), false);
+    const statuses = Object.fromEntries(
+      sessionSources(store, sessionId, true).map((row) => [row.id, row.status]),
+    );
+    assert.equal(statuses[revivedCopy.input.id], 'available');
+    assert.equal(statuses[trashedCopy.input.id], 'cleaned');
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
+
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        revivedCopy.input.id,
+        sessionId,
+        'other-expired-imported',
+        '2026-12-21T01:00:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 2);
+    assert.equal(deletedRequestExists(store, 'other-expired-imported'), false);
+  });
+});
+
+test('dsh dual-copy manual purge keeps records after non-trash-source copy is revived missing', () => {
+  fixture((store, base) => {
+    const sessionId = ['dsh', 'revived', 'missing'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedDshCopy(store, base, sessionId, 'dsh-revive-missing-a', {
+      identity: 'dsh-revive-missing-a-original',
+    });
+    const copyB = seedDshCopy(store, base, sessionId, 'dsh-revive-missing-b', {
+      identity: 'dsh-revive-missing-b-original',
+    });
+    addRecord(store, 'dsh-revive-missing-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'dsh');
+    const trashedCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const revivedCopy = trashedCopy === copyA ? copyB : copyA;
+    const revived = {
+      ...revivedCopy.input,
+      identity: `${revivedCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertDshSource(revived), 'ready');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(store.list([sessionId]).length, 1);
+    assert.equal(store.markAgentSourcesMissing('dsh', [], [revivedCopy.root]), 1);
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(store.list([sessionId]).length, 1);
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    const statuses = Object.fromEntries(
+      sessionSources(store, sessionId, true).map((row) => [row.id, row.status]),
+    );
+    assert.equal(statuses[revivedCopy.input.id], 'missing');
+    assert.equal(statuses[trashedCopy.input.id], 'cleaned');
+    assert.equal(recordExists(store, 'dsh-revive-missing-old'), true);
+    assert.equal(deletedRequestExists(store, 'dsh-revive-missing-old'), false);
+    assert.equal(cleanedFence(store, 'dsh', sessionId), undefined);
+    assert.equal(store.upsertDshSource(revived), 'ready');
+    assert.equal(store.upsertDshSource(trashedCopy.input), 'skipped-cleaned');
+  });
+});
+
+test('dsh dual-copy expired purge keeps records after non-trash-source copy is revived available', () => {
+  fixture((store, base) => {
+    const sessionId = ['dsh', 'revived', 'expired'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedDshCopy(store, base, sessionId, 'dsh-revive-expired-a', {
+      identity: 'dsh-revive-expired-a-original',
+    });
+    const copyB = seedDshCopy(store, base, sessionId, 'dsh-revive-expired-b', {
+      identity: 'dsh-revive-expired-b-original',
+    });
+    addRecord(store, 'dsh-revive-expired-old', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'dsh');
+    const trashedCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const revivedCopy = trashedCopy === copyA ? copyB : copyA;
+    const revived = {
+      ...revivedCopy.input,
+      identity: `${revivedCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertDshSource(revived), 'ready');
+    drain(store);
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+    assert.equal(store.list([sessionId]).length, 1);
+    assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
+
+    const future = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString();
+    assert.equal(store.purgeExpiredTrash(future).purged, 1);
+    const statuses = Object.fromEntries(
+      sessionSources(store, sessionId, true).map((row) => [row.id, row.status]),
+    );
+    assert.equal(statuses[revivedCopy.input.id], 'available');
+    assert.equal(statuses[trashedCopy.input.id], 'cleaned');
+    assert.equal(recordExists(store, 'dsh-revive-expired-old'), true);
+    assert.equal(deletedRequestExists(store, 'dsh-revive-expired-old'), false);
+    assert.equal(cleanedFence(store, 'dsh', sessionId), undefined);
+  });
+});
+
+test('revived dual-copy agent session cost is not double counted with archived trash snapshot', () => {
+  fixture((store, base) => {
+    const sessionId = ['cost', 'revived', 'dual'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'cost-revive-a', {
+      identity: 'cost-revive-a-original',
+      cwd: base,
+    });
+    const copyB = seedCopy(store, base, sessionId, 'cost-revive-b', {
+      identity: 'cost-revive-b-original',
+      cwd: base,
+    });
+    addRecord(store, 'cost-revive-old', sessionId);
+    drain(store);
+
+    const singleSessionCost = (label: string) => {
+      const totals = store.listSessionCostTotals();
+      assert.equal(totals.length, 1, `${label} session totals: ${JSON.stringify(totals)}`);
+      const total = totals[0];
+      assert.equal(total?.count, 1, `${label} cost count: ${JSON.stringify(total)}`);
+      assert.equal(total?.covered, 1, `${label} cost covered: ${JSON.stringify(total)}`);
+      assert.ok((total?.amount ?? 0) > 0, `${label} cost amount: ${JSON.stringify(total)}`);
+      return total?.amount ?? 0;
+    };
+    const assertOverviewCost = (expectedAmount: number, label: string) => {
+      const totals = store.homeOverviewSnapshot(base).totals ?? [];
+      assert.equal(totals.length, 1, `${label} overview: ${JSON.stringify(totals)}`);
+      assert.equal(totals[0]?.count, 1, `${label} overview count: ${JSON.stringify(totals[0])}`);
+      assert.ok(
+        Math.abs((totals[0]?.amount ?? 0) - expectedAmount) < 1e-9,
+        `${label} overview amount: ${JSON.stringify(totals[0])}`,
+      );
+    };
+
+    const expectedAmount = singleSessionCost('initial');
+    assertOverviewCost(expectedAmount, 'initial');
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    drain(store);
+    const trashedOverview = store.homeOverviewSnapshot(base).totals ?? [];
+    assert.equal(trashedOverview.length, 1, `trashed overview: ${JSON.stringify(trashedOverview)}`);
+    assert.equal(
+      trashedOverview[0]?.count,
+      1,
+      `trashed overview count: ${JSON.stringify(trashedOverview[0])}`,
+    );
+    assert.equal(singleSessionCost('trashed'), Number(trashedOverview[0]?.amount ?? 0));
+
+    const trashed = store.getTrashedSession({ key });
+    assert.equal(trashed?.kind, 'agent');
+    const trashedCopy = trashed?.sourceId === copyA.input.id ? copyA : copyB;
+    const revivedCopy = trashedCopy === copyA ? copyB : copyA;
+    const revived = {
+      ...revivedCopy.input,
+      identity: `${revivedCopy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(revived), 'ready');
+    drain(store);
+    assertOverviewCost(expectedAmount, 'revived available');
+    assert.equal(singleSessionCost('revived available'), expectedAmount);
+
+    assert.equal(store.markAgentSourcesMissing('codex', [], [revivedCopy.root]), 1);
+    drain(store);
+    assertOverviewCost(expectedAmount, 'revived missing');
+    assert.equal(singleSessionCost('revived missing'), expectedAmount);
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.equal(recordExists(store, 'cost-revive-old'), true);
+    assertOverviewCost(expectedAmount, 'after purge');
+    assert.equal(singleSessionCost('after purge'), expectedAmount);
+  });
+});
+
+test('archived dual-copy agent cost remains visible after kept copy reopens', () => {
+  fixture((store, base) => {
+    const sessionId = ['cost', 'archived', 'revived'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'cost-arch-a', {
+      identity: 'cost-arch-a-original',
+      cwd: base,
+    });
+    const copyB = seedCopy(store, base, sessionId, 'cost-arch-b', {
+      identity: 'cost-arch-b-original',
+      cwd: base,
+    });
+    addRecord(store, 'cost-arch-old', sessionId);
+    drain(store);
+    const initial = store.listSessionCostTotals();
+    assert.equal(initial.length, 1, `initial totals: ${JSON.stringify(initial)}`);
+    assert.ok((initial[0]?.amount ?? 0) > 0);
+
+    const candidates = store.resolveHomeDeleteAgentSources([{ sessionId, key }]);
+    assert.equal(candidates.length, 1);
+    const candidate = candidates[0]!;
+    const selected = candidate.path === copyA.file ? copyA : copyB;
+    const kept = selected === copyA ? copyB : copyA;
+    const archiveName = '00000000-0000-4000-8000-000000000002.jsonl-trash.json.gz';
+    const archivePath = join(base, archiveName);
+    renameSync(selected.file, archivePath);
+    const deleted = store.deleteHomeSessions([{ sessionId, key }], {
+      archivedAgentFiles: {
+        [candidate.sourceId]: {
+          kind: 'file',
+          archiveName,
+          sha256: 'test-sha256',
+          fileCount: 1,
+          originalBytes: Buffer.byteLength(selected.content),
+          compressedBytes: 10,
+        },
+      },
+    });
+    assert.deepEqual(deleted.deleted, [sessionId]);
+    assert.equal(recordExists(store, 'cost-arch-old'), false);
+    drain(store);
+    const archivedTotals = store.listSessionCostTotals();
+    assert.equal(archivedTotals.length, 1, `archived totals: ${JSON.stringify(archivedTotals)}`);
+    const expectedAmount = archivedTotals[0]?.amount ?? 0;
+    assert.ok(expectedAmount > 0);
+
+    const assertArchivedCost = (label: string) => {
+      const listTotals = store.listSessionCostTotals();
+      assert.equal(listTotals.length, 1, `${label} totals: ${JSON.stringify(listTotals)}`);
+      assert.equal(listTotals[0]?.count, 1, `${label} count: ${JSON.stringify(listTotals[0])}`);
+      assert.ok(
+        Math.abs((listTotals[0]?.amount ?? 0) - expectedAmount) < 1e-9,
+        `${label} amount: ${JSON.stringify(listTotals[0])}`,
+      );
+      const overview = store.homeOverviewSnapshot(base).totals ?? [];
+      assert.equal(overview.length, 1, `${label} overview: ${JSON.stringify(overview)}`);
+      assert.equal(
+        overview[0]?.count,
+        1,
+        `${label} overview count: ${JSON.stringify(overview[0])}`,
+      );
+      assert.ok(
+        Math.abs((overview[0]?.amount ?? 0) - expectedAmount) < 1e-9,
+        `${label} overview amount: ${JSON.stringify(overview[0])}`,
+      );
+    };
+    assertArchivedCost('archived trashed');
+
+    const reopened = {
+      ...kept.input,
+      identity: `${kept.input.identity}-reopened`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(reopened), 'ready');
+    drain(store);
+    assertArchivedCost('archived reopened');
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assertArchivedCost('archived reopened after purge');
   });
 });

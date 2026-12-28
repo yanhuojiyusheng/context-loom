@@ -1,12 +1,14 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { realpath } from 'node:fs/promises';
@@ -848,6 +850,237 @@ test('DSH generation switch survives archive delete, restore, and a second delet
     loom.closeAllConnections();
     await new Promise<void>((resolve) => loom.close(() => resolve()));
     await loom.shutdown(5000);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function appendDshTurn(
+  filePath: string,
+  seq: number,
+  userText: string,
+  assistantText: string,
+): void {
+  const baseTime = Date.parse('2026-12-28T00:01:00.000Z');
+  const turn = Math.floor(seq / 2);
+  const user = {
+    seq,
+    type: 'user/message',
+    time: baseTime + seq * 1000,
+    surfaceOp: 'append',
+    data: {
+      id: `u${seq}`,
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: userText }],
+    },
+  };
+  const assistant = {
+    seq: seq + 1,
+    type: 'assistant/message',
+    time: baseTime + (seq + 1) * 1000,
+    surfaceOp: 'append',
+    data: {
+      turn,
+      step: 0,
+      message: {
+        id: `a${seq + 1}`,
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-pro' },
+        content: [{ type: 'text', text: assistantText }],
+      },
+      stream: [],
+      usage: { inputTokens: 10, outputTokens: 5 },
+    },
+  };
+  appendFileSync(filePath, zstdFrame(`${JSON.stringify(user)}\n${JSON.stringify(assistant)}\n`));
+}
+
+test('DSH missing source returns unchanged after trash purge and accepts a third turn', async () => {
+  const dir = tempDir('loom-dsh-purge-revive-');
+  const root = join(dir, 'dsh-root');
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const sessionDir = join(root, PROJECT_KEY, SESSION_ID);
+  const parkedDir = join(dir, 'parked-dsh-session');
+  const upsertOutcomes: string[] = [];
+
+  try {
+    await storage.waitUntilReady();
+    mkdirSync(root, { recursive: true });
+    const filePath = writeDshSession(root);
+    const originalUpsert = storage.upsertAgentSource.bind(storage);
+    storage.upsertAgentSource = async (input) => {
+      const outcome = await originalUpsert(input);
+      upsertOutcomes.push(outcome);
+      return outcome;
+    };
+    const manager = new AgentSyncManager(storage, {
+      adapters: [createDshHistoryAdapter({ roots: [root] })],
+      intervalMs: 0,
+    });
+    const activeHomeRow = async () => {
+      await storage.refreshHomeSessions([SESSION_ID]);
+      const page = await storage.homeSummaryPage(0, 50);
+      return page.rows.find((row) => row.sessionId === SESSION_ID);
+    };
+
+    try {
+      await manager.scanAgent('dsh');
+      assert.deepEqual(upsertOutcomes, ['ready']);
+      let sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.status, 'available');
+      assert.equal(await sessionRequestCount(storage), 1);
+      let active = await activeHomeRow();
+      assert.ok(active, 'initial active home row missing');
+      assert.equal(active.agentSource?.status, 'available');
+
+      const key = `session:${SESSION_ID}`;
+      const deleted = await storage.deleteHomeSessions([{ sessionId: SESSION_ID, key }]);
+      assert.deepEqual(deleted.deleted, [SESSION_ID]);
+      assert.equal(existsSync(filePath), true);
+      assert.equal((await storage.getTrashedSession({ key }))?.kind, 'dsh');
+
+      appendDshTurn(filePath, 2, 'Second DSH question', 'Second DSH answer.');
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.status, 'available');
+      assert.equal(await sessionRequestCount(storage), 2);
+      active = await activeHomeRow();
+      assert.ok(active, 'revived active home row missing after append');
+      assert.equal(active.agentSource?.status, 'available');
+      assert.equal(active.requests, 2);
+
+      const contentBeforeReturn = readFileSync(filePath);
+      const statBeforeReturn = statSync(filePath);
+      renameSync(sessionDir, parkedDir);
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.status, 'missing');
+
+      const purged = await storage.purgeTrashedSessions([{ sessionId: SESSION_ID, key }]);
+      assert.ok(purged.purged.includes(key));
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources[0]?.status, 'missing');
+
+      renameSync(parkedDir, sessionDir);
+      assert.deepEqual(readFileSync(filePath), contentBeforeReturn);
+      const statAfterReturn = statSync(filePath);
+      assert.equal(statAfterReturn.ino, statBeforeReturn.ino);
+      assert.equal(statAfterReturn.mtimeMs, statBeforeReturn.mtimeMs);
+      assert.equal(statAfterReturn.size, statBeforeReturn.size);
+
+      upsertOutcomes.length = 0;
+      await manager.scanAgent('dsh');
+      assert.deepEqual(
+        upsertOutcomes,
+        ['ready'],
+        `expected upsert to return ready after unchanged directory returned, got ${JSON.stringify(upsertOutcomes)}`,
+      );
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.status, 'available');
+      assert.equal(await sessionRequestCount(storage), 2);
+      active = await activeHomeRow();
+      assert.ok(active, 'active home row missing after unchanged directory returned');
+      assert.equal(active.agentSource?.status, 'available');
+      assert.equal(active.requests, 2);
+
+      appendDshTurn(filePath, 4, 'Third DSH question', 'Third DSH answer.');
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources[0]?.status, 'available');
+      assert.equal(await sessionRequestCount(storage), 3);
+      active = await activeHomeRow();
+      assert.ok(active, 'active home row missing after third turn');
+      assert.equal(active.agentSource?.status, 'available');
+      assert.equal(active.requests, 3);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH purging old trash after revival preserves the first active request', async () => {
+  const dir = tempDir('loom-dsh-purge-revived-');
+  const root = join(dir, 'dsh-root');
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+
+  try {
+    await storage.waitUntilReady();
+    mkdirSync(root, { recursive: true });
+    const pathV4 = writeDshSession(root);
+    const manager = new AgentSyncManager(storage, {
+      adapters: [createDshHistoryAdapter({ roots: [root] })],
+      intervalMs: 0,
+    });
+    const activeHomeRow = async () => {
+      await storage.refreshHomeSessions([SESSION_ID]);
+      const page = await storage.homeSummaryPage(0, 50);
+      return page.rows.find((row) => row.sessionId === SESSION_ID);
+    };
+
+    try {
+      await manager.scanAgent('dsh');
+      assert.equal(await sessionRequestCount(storage), 1);
+      let active = await activeHomeRow();
+      assert.ok(active, 'initial active home row missing');
+      assert.equal(active.requests, 1);
+
+      const key = `session:${SESSION_ID}`;
+      const deleted = await storage.deleteHomeSessions([{ sessionId: SESSION_ID, key }]);
+      assert.deepEqual(deleted.deleted, [SESSION_ID]);
+      const trashed = await storage.getTrashedSession({ key });
+      assert.equal(trashed?.kind, 'dsh');
+      assert.equal(trashed?.summary.requests, 1);
+
+      rmSync(pathV4);
+      const pathV5 = writeDshGeneration(root, SESSION_ID, {
+        version: 5,
+        fileName: 'session.v5.jsonl.zstd',
+        userText: 'Move this DSH JSONL session',
+        assistantText: 'DSH session moved.',
+      });
+      appendDshTurn(pathV5, 2, 'Second DSH question', 'Second DSH answer.');
+      await manager.scanAgent('dsh');
+      assert.equal(await sessionRequestCount(storage), 2);
+      let sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.status, 'available');
+
+      const purged = await storage.purgeTrashedSessions([{ sessionId: SESSION_ID, key }]);
+      assert.ok(purged.purged.includes(key));
+      assert.equal(
+        await sessionRequestCount(storage),
+        2,
+        'first active request should survive purging the old trash snapshot',
+      );
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources[0]?.status, 'available');
+      active = await activeHomeRow();
+      assert.ok(active, 'active home row missing after purge');
+      assert.equal(active.agentSource?.status, 'available');
+      assert.equal(active.requests, 2);
+
+      await manager.scanAgent('dsh');
+      assert.equal(await sessionRequestCount(storage), 2);
+
+      appendDshTurn(pathV5, 4, 'Third DSH question', 'Third DSH answer.');
+      await manager.scanAgent('dsh');
+      assert.equal(await sessionRequestCount(storage), 3);
+      active = await activeHomeRow();
+      assert.ok(active, 'active home row missing after third turn');
+      assert.equal(active.agentSource?.status, 'available');
+      assert.equal(active.requests, 3);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    await storage.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -952,11 +952,14 @@ export function dshTrashRecordIds(db: DatabaseSync, sessionIds?: string[]): stri
   // disk: sync marks its source available again, so its records are active and no longer owned
   // by the stale trash row.
   const activeSourceFilter = hasTable(db, 'agent_sources')
-    ? ` AND NOT (source_id IS NOT NULL AND EXISTS (
+    ? ` AND NOT EXISTS (
           SELECT 1 FROM agent_sources AS active_source
-           WHERE active_source.id = session_trash.source_id
-             AND active_source.session_id = session_trash.session_id
-             AND active_source.status = 'available'))`
+            LEFT JOIN agent_sources AS trashed_source
+              ON trashed_source.id = session_trash.source_id
+             AND trashed_source.session_id = session_trash.session_id
+           WHERE active_source.session_id = session_trash.session_id
+             AND active_source.status <> 'cleaned'
+             AND (trashed_source.agent IS NULL OR active_source.agent = trashed_source.agent))`
     : '';
   const rows = (
     sessionIds

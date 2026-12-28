@@ -11,6 +11,7 @@
 - Home now refreshes workspace totals after new requests, flags pending workspace changes, and retains costs for purged sessions without a workspace. Global and workspace totals count shared Pi history only once across cloned sessions, including history imported as requests.
 - Offline Pi requests with no saved forwarded body no longer show a rewrite warning. Restoring the original text of a message that includes tool results now clears the text edit.
 - Deleting or permanently purging an Agent session whose local history file is already missing no longer leaves an unremovable 0-request row in Home.
+- Permanently clearing an older Trash entry or letting it expire no longer deletes records imported from a revived DSH or Agent session source or blocks them from being synced again.
 - Moving a session between sync roots, including a DSH JSONL session, no longer duplicates its history. Deleting the moved session with local archiving enabled now targets the new location.
 - For sessions with multiple local copies, deleting and purging the session leaves the extra copies intact. Scanning unchanged copies again no longer leaves an empty session in Home.
 - Restoring a session no longer stalls behind a paused full scan. Pausing sync now waits for active targeted scans to finish before file changes begin.

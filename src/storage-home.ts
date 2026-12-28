@@ -2709,7 +2709,7 @@ function purgeTrashEntriesInTransaction(
         for (const row of rows) {
           const status = String(row.status ?? '');
           if (status === 'cleaned') continue;
-          if (status === 'missing' || oldContent.has(contentKey(row))) {
+          if (oldContent.has(contentKey(row))) {
             markCleaned.run(String(row.id ?? ''));
           }
         }
@@ -2781,6 +2781,20 @@ function purgeTrashEntriesInTransaction(
   };
   for (const item of items) {
     const { key, kind, sessionId, sourceId } = item;
+    const purgeAgent =
+      kind === 'agent' || kind === 'dsh' ? extractTrashAgent(item.summary, kind) : undefined;
+    const agentKind = kind === 'dsh' || kind === 'agent';
+    const activeSourceSql = purgeAgent
+      ? "SELECT 1 FROM agent_sources WHERE agent=? AND session_id IN (?) AND status<>'cleaned' LIMIT 1"
+      : "SELECT 1 FROM agent_sources WHERE session_id IN (?) AND status<>'cleaned' LIMIT 1";
+    const sourceRevived =
+      agentKind &&
+      hasTable(ctx.db, 'agent_sources') &&
+      Boolean(
+        ctx.db
+          .prepare(activeSourceSql)
+          .get(...(purgeAgent ? [purgeAgent, sessionId] : [sessionId])),
+      );
     if (kind === 'loom') {
       const owned = new Set(
         loomTrashOwnedRecordIds(ctx.db, {
@@ -2997,7 +3011,7 @@ function purgeTrashEntriesInTransaction(
       }
     } else if (kind === 'dsh' || kind === 'agent') {
       const owned = new Set<string>();
-      if (item.recordIds) {
+      if (!sourceRevived && item.recordIds) {
         try {
           const parsed = JSON.parse(item.recordIds);
           if (Array.isArray(parsed)) for (const id of parsed) owned.add(String(id));
@@ -3005,7 +3019,7 @@ function purgeTrashEntriesInTransaction(
           /* Ignore malformed values. */
         }
       }
-      if (owned.size > 0) {
+      if (!sourceRevived && owned.size > 0) {
         const ownedJson = JSON.stringify([...owned]);
         ctx.db
           .prepare(
@@ -3037,9 +3051,12 @@ function purgeTrashEntriesInTransaction(
     const remainingRecords = Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(sessionId)?.n ?? 0,
     );
-    const purgeAgent =
-      kind === 'agent' || kind === 'dsh' ? extractTrashAgent(item.summary, kind) : undefined;
-    if (remainingRecords === 0 || kind === 'agent' || kind === 'dsh') {
+    const shouldCleanSources =
+      kind === 'agent' || kind === 'dsh' ? !sourceRevived : remainingRecords === 0;
+    if (agentKind && sourceRevived && item.recordIds !== null) {
+      ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
+    }
+    if (shouldCleanSources) {
       cleanMissingAgentSources(sessionId, kind === 'loom' ? null : (sourceId ?? null), purgeAgent);
       if (purgeAgent) {
         fencePurgedAgentSession(purgeAgent, sessionId, sourceId ?? null);
