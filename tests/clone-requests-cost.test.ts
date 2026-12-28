@@ -561,7 +561,14 @@ test('cached full overview fast paths stay stale for an unindexed dirty session 
   let server: ReturnType<typeof createLoomServer> | undefined;
   try {
     await storage.waitUntilReady();
-    await addRequest(storage, 'fast-existing-1', existingSession, cwd, '2026-11-24T00:00:00Z', 100_000);
+    await addRequest(
+      storage,
+      'fast-existing-1',
+      existingSession,
+      cwd,
+      '2026-11-24T00:00:00Z',
+      100_000,
+    );
     await storage.refreshHomeSessions([existingSession]);
     await storage.listSessionCostTotals();
 
@@ -667,7 +674,11 @@ test('cached full overview fast paths stay stale for an unindexed dirty session 
     const brandNewPending = await storage.homeOverviewSnapshot(brandNewCwd);
     assert.equal(brandNewPending.stale, true, 'new workspace must not skip pending detection');
     assert.ok(brandNewPending.totals);
-    assert.equal(totalCount(brandNewPending.totals), 0, 'unindexed workspace keeps only indexed totals');
+    assert.equal(
+      totalCount(brandNewPending.totals),
+      0,
+      'unindexed workspace keeps only indexed totals',
+    );
 
     const brandNewRes = await fetch(
       `${base}/api/home/overview?cwd=${encodeURIComponent(brandNewCwd)}`,
