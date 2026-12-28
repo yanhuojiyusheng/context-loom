@@ -8,7 +8,10 @@
 
 ### Fixed
 
-- Fixed workspace-scoped Home overview totals to ignore stale cost caches, deduplicate cloned session history, include purged no-workspace costs, and avoid writing during read-only overview reads.
+- Home now refreshes workspace totals after new requests, counts shared history only once across cloned sessions, and retains costs for purged sessions without a workspace.
+- Restoring a session no longer stalls behind a paused full scan. Pausing sync now waits for active targeted scans to finish before file changes begin.
+- Codex now discovers sessions under linked home directories. History sync also detects when the last session disappears from a linked directory or a nested Antigravity `brain` directory.
+- Antigravity now detects transcripts that exceed the read limit at exact buffer boundaries and keeps complete records ending at the limit. Home flags truncated history for imported sessions.
 
 ## [0.2.0] - 2026-12-28
 
