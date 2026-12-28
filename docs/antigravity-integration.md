@@ -8,20 +8,19 @@ Related docs: [Pi Integration, Offline Replay & History Sync](pi-integration.md)
 
 ## Installation and Uninstallation
 
-Context Loom ships a zero-dependency native Antigravity plugin under `extensions/antigravity/` (`plugin.json`, `hooks.json`, `hook.mjs`, and `README.md`).
+Context Loom ships a zero-dependency native Antigravity plugin under `extensions/antigravity/` (`plugin.json`, `hooks.json`, `hook.mjs`, `assets/logo.svg`, and `README.md`, verified with `agy plugin validate --strict`).
 
 - **One-click connect from the Web UI (recommended)**:
   1. Start Context Loom locally (`loom` or `npx context-loom`).
   2. Open **Settings → Agent Integrations** and click **Connect** on the **Antigravity** card.
   3. Context Loom installs the managed plugin into `~/.gemini/config/plugins/context-loom/` (with a `.context-loom-managed` marker so unmanaged user plugins are never overwritten). Antigravity discovers newly installed plugins on the next turn (or after restarting Antigravity).
-- **Manual installation**:
+- **Install via Antigravity CLI (`agy`)**:
 
   ```sh
-  mkdir -p ~/.gemini/config/plugins/context-loom
-  cp -r extensions/antigravity/* ~/.gemini/config/plugins/context-loom/
+  agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/extensions/antigravity
   ```
 
-- **Uninstall**: click **Disconnect** in **Settings → Agent Integrations** (removes only Loom-managed plugin copies) or delete `~/.gemini/config/plugins/context-loom/`. Your recorded history in `~/.context-loom/` and Antigravity's local brain directories remain untouched.
+- **Uninstall**: click **Disconnect** in **Settings → Agent Integrations** (removes only Loom-managed plugin copies), run `agy plugin uninstall context-loom`, or delete `~/.gemini/config/plugins/context-loom/`. Your recorded history in `~/.context-loom/` and Antigravity's local brain directories remain untouched.
 
 ## Read-Only Multi-Surface History Sync
 

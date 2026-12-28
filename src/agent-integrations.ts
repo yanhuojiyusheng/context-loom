@@ -139,7 +139,13 @@ const HERMES_PLUGIN_FILES = [
   '_state.py',
   'README.md',
 ] as const;
-const ANTIGRAVITY_PLUGIN_FILES = ['plugin.json', 'hooks.json', 'hook.mjs', 'README.md'] as const;
+const ANTIGRAVITY_PLUGIN_FILES = [
+  'plugin.json',
+  'hooks.json',
+  'hook.mjs',
+  'README.md',
+  'assets/logo.svg',
+] as const;
 const ANTIGRAVITY_LEGACY_SKILL_NAME = 'loom';
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
@@ -1324,8 +1330,8 @@ export function detectAntigravityIntegration(
     canToggle,
     ...(note ? { note } : {}),
     installCommand:
-      'mkdir -p ~/.gemini/config/plugins/context-loom && cp -r extensions/antigravity/* ~/.gemini/config/plugins/context-loom/',
-    uninstallCommand: 'rm -rf ~/.gemini/config/plugins/context-loom',
+      'agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/extensions/antigravity',
+    uninstallCommand: 'agy plugin uninstall context-loom',
   };
 }
 

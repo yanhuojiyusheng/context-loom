@@ -79,6 +79,7 @@
     "extensions/antigravity/hooks.json",
     "extensions/antigravity/hook.mjs",
     "extensions/antigravity/README.md",
+    "extensions/antigravity/assets/logo.svg",
     "dist/extensions/**/*.js",
     "dist/src/**/*.js",
     "dist/src/prices.json",
@@ -105,7 +106,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "biome check --error-on-warnings .",
     "fix": "biome check --write .",
-    "version": "node scripts/sync-version.ts --changelog && git add README.md README.zh-CN.md extensions/hermes/plugin.yaml openclaw.plugin.json CHANGELOG.md",
+    "version": "node scripts/sync-version.ts --changelog && git add README.md README.zh-CN.md extensions/hermes/plugin.yaml openclaw.plugin.json extensions/antigravity/plugin.json CHANGELOG.md",
     "version:show": "node scripts/sync-version.ts --show",
     "version:sync": "node scripts/sync-version.ts",
     "version:check": "node scripts/sync-version.ts --check"

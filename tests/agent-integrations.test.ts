@@ -1177,6 +1177,7 @@ test('Antigravity integration detects CLI/brain dirs, installs/removes managed p
     assert.equal(existsSync(join(pluginDir, 'plugin.json')), true);
     assert.equal(existsSync(join(pluginDir, 'hooks.json')), true);
     assert.equal(existsSync(join(pluginDir, 'hook.mjs')), true);
+    assert.equal(existsSync(join(pluginDir, 'assets', 'logo.svg')), true);
     assert.equal(existsSync(join(pluginDir, '.context-loom-managed')), true);
 
     const disconnected = await toggleAgentIntegration(

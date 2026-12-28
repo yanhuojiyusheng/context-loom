@@ -8,20 +8,19 @@
 
 ## 安装与卸载
 
-Context Loom 在仓库 `extensions/antigravity/` 下提供零依赖的原生 Antigravity 插件（`plugin.json`、`hooks.json`、`hook.mjs` 与 `README.md`）。
+Context Loom 在仓库 `extensions/antigravity/` 下提供零依赖的原生 Antigravity 插件（`plugin.json`、`hooks.json`、`hook.mjs`、`assets/logo.svg` 与 `README.md`，已通过 `agy plugin validate --strict` 严格校验）。
 
 - **在网页设置页一键接入（推荐）**：
   1. 启动本地 Context Loom 服务（`loom` 或 `npx context-loom`）。
   2. 打开 **设置 → Agent 接入**，在 **Antigravity** 卡片点击 **一键接入**。
   3. Context Loom 会将受管插件安装到 `~/.gemini/config/plugins/context-loom/`（附带 `.context-loom-managed` 标记，绝不覆盖用户手动维护的同名插件）。Antigravity 会在下一轮对话（或重启后）自动加载该插件。
-- **手动安装**：
+- **通过 Antigravity CLI（`agy`）直接安装**：
 
   ```sh
-  mkdir -p ~/.gemini/config/plugins/context-loom
-  cp -r extensions/antigravity/* ~/.gemini/config/plugins/context-loom/
+  agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/extensions/antigravity
   ```
 
-- **卸载**：在 **设置 → Agent 接入** 中点击 **断开接入**（仅清理 Loom 受管目录），或手动删除 `~/.gemini/config/plugins/context-loom/`。`~/.context-loom/` 中的历史记录与 Antigravity 本地目录均不会被改动。
+- **卸载**：在 **设置 → Agent 接入** 中点击 **断开接入**（仅清理 Loom 受管目录）、运行 `agy plugin uninstall context-loom`，或手动删除 `~/.gemini/config/plugins/context-loom/`。`~/.context-loom/` 中的历史记录与 Antigravity 本地目录均不会被改动。
 
 ## 多端只读历史同步
 

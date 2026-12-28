@@ -88,7 +88,11 @@ openclaw plugins install npm:context-loom --force --accept-capabilities
 
 ### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/antigravity-integration.md" title="Context Loom — Google Antigravity 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a> Antigravity
 
-启动本地 Context Loom（`loom`）后，在 **设置 → Agent 接入** 中点击 **Antigravity** 卡片的 **一键接入**（将受管生命周期钩子插件安装到 `~/.gemini/config/plugins/context-loom/`）。Context Loom 会以只读方式同步 Antigravity CLI（`agy`）、App 2.0 与 IDE 扩展三端的 `transcript_full.jsonl`，展示精确的逐轮 Token、缓存命中率、Thinking、工具调用、压缩边界与子代理谱系。
+```sh
+agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/extensions/antigravity
+```
+
+也可以在 **设置 → Agent 接入** 中点击 **Antigravity** 卡片的 **一键接入**（将受管生命周期钩子插件安装到 `~/.gemini/config/plugins/context-loom/`）。Context Loom 会以只读方式同步 Antigravity CLI（`agy`）、App 2.0 与 IDE 扩展三端的 `transcript_full.jsonl`，展示精确的逐轮 Token、缓存命中率、Thinking、工具调用、压缩边界与子代理谱系。
 
 ### 查看第一条请求
 

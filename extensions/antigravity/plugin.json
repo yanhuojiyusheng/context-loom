@@ -1,5 +1,9 @@
 {
   "name": "context-loom",
+  "displayName": "Context Loom",
+  "version": "0.2.0",
+  "description": "Near real-time lifecycle hooks syncing Google Antigravity sessions, workspace directories, token/cache usage, thinking, tool calls, and subagent lineage to a local Context Loom dashboard.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "yanhuojiyusheng",
     "url": "https://github.com/yanhuojiyusheng/context-loom"

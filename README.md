@@ -88,7 +88,11 @@ Or connect in one click from **Settings → Agent Integrations** (updates `~/.op
 
 ### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md" title="Context Loom for Google Antigravity"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a> Antigravity
 
-Start Context Loom (`loom`) and click **Connect** on the **Antigravity** card under **Settings → Agent Integrations** (installs the managed lifecycle-hook plugin into `~/.gemini/config/plugins/context-loom/`). Context Loom syncs `transcript_full.jsonl` read-only across Antigravity CLI (`agy`), App 2.0, and IDE extensions for exact per-turn tokens, prompt cache hits, thinking, tool calls, compaction boundaries, and subagent lineage.
+```sh
+agy plugin install https://github.com/yanhuojiyusheng/context-loom/tree/main/extensions/antigravity
+```
+
+Or connect in one click from **Settings → Agent Integrations** (installs the managed lifecycle-hook plugin into `~/.gemini/config/plugins/context-loom/`). Context Loom syncs `transcript_full.jsonl` read-only across Antigravity CLI (`agy`), App 2.0, and IDE extensions for exact per-turn tokens, prompt cache hits, thinking, tool calls, compaction boundaries, and subagent lineage.
 
 ### Inspect your first request
 

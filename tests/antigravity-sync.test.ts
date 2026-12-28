@@ -388,6 +388,12 @@ test('extensions/antigravity manifest and hooks.json meet Antigravity native plu
        const plugin = JSON.parse(fs.readFileSync(dir + '/plugin.json', 'utf8'));
        const hooks = JSON.parse(fs.readFileSync(dir + '/hooks.json', 'utf8'));
        if (plugin.name !== 'context-loom') throw new Error('bad plugin name');
+       if (!plugin.version || !plugin.displayName || !plugin.description) {
+         throw new Error('missing Marketplace plugin.json metadata');
+       }
+       if (plugin.logo !== 'assets/logo.svg' || !fs.existsSync(dir + '/assets/logo.svg')) {
+         throw new Error('missing plugin logo asset');
+       }
        const syncHook = hooks['context-loom-sync'];
        if (!syncHook || !Array.isArray(syncHook.SessionStart) || !Array.isArray(syncHook.PostInvocation) || !Array.isArray(syncHook.Stop)) {
          throw new Error('missing expected Antigravity hooks');
