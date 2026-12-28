@@ -216,8 +216,14 @@ function makeCodexCliStub(): {
   return { calls, rolloutPaths, runner };
 }
 
+function openSqlite(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
 function setTrashExpiresPast(dataDir: string, sessionId: string): void {
-  const db = new DatabaseSync(join(dataDir, 'loom.sqlite'));
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
   try {
     const result = db
       .prepare('UPDATE session_trash SET expires_at = ? WHERE session_id = ?')
@@ -242,7 +248,7 @@ async function waitForExpiredTrashCleanup(
 }
 
 function deletedRequestCount(dataDir: string): number {
-  const db = new DatabaseSync(join(dataDir, 'loom.sqlite'));
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
   try {
     const row = db.prepare('SELECT COUNT(*) AS count FROM deleted_requests').get() as
       | { count?: number }
@@ -254,7 +260,7 @@ function deletedRequestCount(dataDir: string): number {
 }
 
 function createHermesStateDb(dbPath: string): DatabaseSync {
-  const db = new DatabaseSync(dbPath);
+  const db = openSqlite(dbPath);
   db.exec(`
     CREATE TABLE IF NOT EXISTS system_prompts (
       hash TEXT PRIMARY KEY,
@@ -354,7 +360,7 @@ function appendHermesTurn(
   reply: string,
   ts: number,
 ): void {
-  const db = new DatabaseSync(dbPath);
+  const db = openSqlite(dbPath);
   try {
     db.prepare(
       `INSERT INTO messages(session_id, role, content, timestamp, active, compacted) VALUES (?, 'user', ?, ?, 1, 0)`,
@@ -377,7 +383,7 @@ function appendHermesTurn(
 }
 
 function hermesMessageCount(dbPath: string, sessionId: string): number {
-  const db = new DatabaseSync(dbPath);
+  const db = openSqlite(dbPath);
   try {
     const row = db
       .prepare('SELECT COUNT(*) AS count FROM messages WHERE session_id = ?')
@@ -766,7 +772,7 @@ test('manual purge skips deferred Hermes CLI delete after the session is reopene
   const hermesCalls: Array<{ args: string[]; hermesHome: string }> = [];
   const hermesCliRunner = async (args: readonly string[], options: { hermesHome: string }) => {
     hermesCalls.push({ args: [...args], hermesHome: options.hermesHome });
-    const db = new DatabaseSync(join(options.hermesHome, HERMES_STATE_DB_FILENAME));
+    const db = openSqlite(join(options.hermesHome, HERMES_STATE_DB_FILENAME));
     try {
       db.prepare('DELETE FROM messages WHERE session_id = ?').run(String(args[2]));
       db.prepare('DELETE FROM sessions WHERE id = ?').run(String(args[2]));
