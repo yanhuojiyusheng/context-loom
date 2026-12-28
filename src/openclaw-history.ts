@@ -376,10 +376,11 @@ export async function discoverOpenClawSessionArtifacts(
                 seenKeys.add(dedupeKey);
                 discoveredForAgent.add(sessionId);
 
-                const cnt = typeof row.cnt === 'number' ? row.cnt : 0;
-                const maxSeq = typeof row.max_seq === 'number' ? row.max_seq : 0;
+                const cnt = typeof row.cnt === 'number' ? Math.max(0, Math.trunc(row.cnt)) : 0;
+                const maxSeq =
+                  typeof row.max_seq === 'number' ? Math.max(0, Math.trunc(row.max_seq)) : 0;
                 const maxTs = parseTimestampMs(row.max_ts);
-                const mtimeMs = Math.max(meta?.updatedAtMs ?? 0, maxTs, Math.trunc(st.mtimeMs));
+                const mtimeMs = Math.max(meta?.updatedAtMs ?? 0, maxTs);
                 artifacts.push({
                   root,
                   resolvedRoot,
@@ -389,8 +390,8 @@ export async function discoverOpenClawSessionArtifacts(
                   sessionId,
                   path: realDb,
                   dir: dirname(realDb),
-                  identity: `sqlite:${st.dev}:${st.ino}:${sessionId}:${cnt}:${maxSeq}:${mtimeMs}`,
-                  size: st.size,
+                  identity: `sqlite:${agentId}:${sessionId}:${cnt}:${maxSeq}:${mtimeMs}`,
+                  size: cnt + maxSeq + Math.max(0, meta?.totalTokens ?? 0),
                   mtimeMs,
                 });
               }

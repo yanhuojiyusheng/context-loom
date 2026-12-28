@@ -1,6 +1,6 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
@@ -645,5 +645,105 @@ test('server syncs Codex history into Home, defers Trash deletion, and invokes c
     await server.shutdown();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('Codex SQLite artifact identity ignores unrelated thread writes', async () => {
+  const dir = tempDir('loom-codex-shared-sqlite-');
+  try {
+    const targetId = '019c1001-1111-7111-8111-111111111111';
+    const otherId = '019c1002-2222-7222-8222-222222222222';
+    createStateDb(dir, [
+      {
+        id: targetId,
+        rolloutPath: join(dir, 'missing-target.jsonl'),
+        updatedAt: 1766810000000,
+      },
+      {
+        id: otherId,
+        rolloutPath: join(dir, 'missing-other.jsonl'),
+        updatedAt: 1766810000000,
+      },
+    ]);
+    const makeItem = (threadId: string, itemId: string, createdAtMs: number) => ({
+      threadId,
+      turnId: `turn-${itemId}`,
+      itemId,
+      ordinal: 1,
+      createdAtMs,
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: `message ${itemId}` }],
+      },
+    });
+    createThreadHistoryDb(dir, [
+      makeItem(targetId, 'target-1', 1766810100000),
+      makeItem(otherId, 'other-1', 1766810100000),
+    ]);
+    const historyPath = join(dir, CODEX_THREAD_HISTORY_DB_FILENAME);
+    const before = (await discoverCodexSessionArtifacts([dir])).artifacts.find(
+      (artifact) => artifact.sessionId === targetId,
+    );
+    assert.ok(before);
+
+    const db = new DatabaseSync(historyPath);
+    try {
+      db.prepare(
+        'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(
+        otherId,
+        'turn-other-2',
+        'other-2',
+        2,
+        1766811000000,
+        JSON.stringify({
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'other thread event' }],
+        }),
+      );
+    } finally {
+      db.close();
+    }
+    utimesSync(historyPath, new Date(1766811000000), new Date(1766811000000));
+    const afterUnrelated = (await discoverCodexSessionArtifacts([dir])).artifacts.find(
+      (artifact) => artifact.sessionId === targetId,
+    );
+    assert.ok(afterUnrelated);
+    assert.equal(afterUnrelated.identity, before.identity);
+    assert.equal(afterUnrelated.size, before.size);
+    assert.equal(afterUnrelated.mtimeMs, before.mtimeMs);
+
+    const db2 = new DatabaseSync(historyPath);
+    try {
+      db2
+        .prepare(
+          'INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          targetId,
+          'turn-target-2',
+          'target-2',
+          2,
+          1766812000000,
+          JSON.stringify({
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'target thread event' }],
+          }),
+        );
+    } finally {
+      db2.close();
+    }
+    const afterTarget = (await discoverCodexSessionArtifacts([dir])).artifacts.find(
+      (artifact) => artifact.sessionId === targetId,
+    );
+    assert.ok(afterTarget);
+    assert.notEqual(afterTarget.identity, before.identity);
+    assert.notEqual(afterTarget.size, before.size);
+    assert.notEqual(afterTarget.mtimeMs, before.mtimeMs);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

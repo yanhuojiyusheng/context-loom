@@ -480,7 +480,7 @@ export async function discoverCodexSessionArtifacts(
           if (seenSessionIds.has(row.threadId)) continue;
           seenSessionIds.add(row.threadId);
           const meta = stateMeta.get(row.threadId);
-          const updatedAtMs = Math.max(row.updatedAtMs, meta?.updatedAtMs ?? 0, dbStat.mtimeMs);
+          const updatedAtMs = Math.max(row.updatedAtMs, meta?.updatedAtMs ?? 0);
           artifacts.push({
             root,
             resolvedRoot,
