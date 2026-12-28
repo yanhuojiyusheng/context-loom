@@ -106,13 +106,25 @@ class FakeStorage {
   readonly sources = new Map<string, AgentSourceRow>();
   readonly imported = new Map<string, CanonicalTurn>();
   onBlocked: (() => void) | undefined;
-  private releaseC: (() => void) | undefined;
-  private readonly gateC = new Promise<void>((resolve) => {
-    this.releaseC = resolve;
-  });
+  onTargetedBlocked: ((sessionId: string) => void) | undefined;
+  blockedSessions = new Set<string>(['session-c']);
+  private readonly gates = new Map<string, { promise: Promise<void>; release: () => void }>();
 
-  release(): void {
-    this.releaseC?.();
+  private gateFor(sessionId: string): Promise<void> {
+    let gate = this.gates.get(sessionId);
+    if (!gate) {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      gate = { promise, release };
+      this.gates.set(sessionId, gate);
+    }
+    return gate.promise;
+  }
+
+  release(sessionId = 'session-c'): void {
+    this.gates.get(sessionId)?.release();
   }
 
   async listAgentSources() {
@@ -154,9 +166,16 @@ class FakeStorage {
   }
 
   async importAgentRequests(batch: readonly CanonicalTurn[]): Promise<AgentImportOutcome[]> {
-    if (batch.some((item) => item.sessionId === 'session-c')) {
-      this.onBlocked?.();
-      await this.gateC;
+    for (const item of batch) {
+      const sessionId = item.sessionId;
+      if (!this.blockedSessions.has(sessionId)) continue;
+      const gate = this.gateFor(sessionId);
+      if (sessionId === 'session-c') {
+        this.onBlocked?.();
+      } else {
+        this.onTargetedBlocked?.(sessionId);
+      }
+      await gate;
     }
     for (const item of batch) this.imported.set(item.id, item);
     return batch.map(() => 'imported');
@@ -268,6 +287,74 @@ test('R1-09: paused queue drains targeted scan ahead of blocked full scan', asyn
     !parsesAtResume.includes('session-b'),
     `full scan ran before resume: ${parsesAtResume.join(',')}`,
   );
+  assert.ok(storage.imported.has('turn-session-a'));
+  assert.ok(storage.imported.has('turn-session-b'));
+});
+
+test('R1-09: pause waits for a targeted scan that starts while pausing', async () => {
+  const storage = new FakeStorage();
+  storage.blockedSessions.add('session-a');
+  const parses: string[] = [];
+  const adapters: AgentHistoryAdapter[] = [
+    {
+      agent: 'claude-code',
+      sourceTag: 'claude-code-history',
+      roots: ['/tmp/root'],
+      async discover() {
+        return { artifacts: ARTIFACTS, missingRoots: [] };
+      },
+      async parse(item) {
+        parses.push(item.sessionId ?? '');
+        return sessionFor(item.sessionId ?? '');
+      },
+    },
+  ];
+  const manager = new AgentSyncManager(storage as unknown as AsyncStorage, {
+    adapters,
+    intervalMs: 0,
+  });
+
+  let queuedFull: Promise<AgentSyncState> | undefined;
+  let queuedTargeted: Promise<AgentSyncState> | undefined;
+  let pauseSettled = false;
+  let pausePromise: Promise<void> | undefined;
+  let targetedStartedResolve!: () => void;
+  const targetedStarted = new Promise<void>((resolve) => {
+    targetedStartedResolve = resolve;
+  });
+  let targetedGated = false;
+
+  storage.onBlocked = () => {
+    // Queue a full scan first, then the targeted scan that will start while paused.
+    queuedFull = manager.scanAgent('claude-code');
+    queuedTargeted = manager.scanAgent('claude-code', { sessionId: 'session-a' });
+    pausePromise = manager.pause('claude-code').then(() => {
+      pauseSettled = true;
+    });
+    storage.release();
+  };
+  storage.onTargetedBlocked = (sessionId) => {
+    if (sessionId === 'session-a' && !targetedGated) {
+      targetedGated = true;
+      targetedStartedResolve();
+    }
+  };
+
+  await manager.scanAgent('claude-code', { sessionId: 'session-c' });
+  await targetedStarted;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(pauseSettled, false, 'pause() resolved while the targeted scan was still running');
+
+  storage.release('session-a');
+  await pausePromise;
+  assert.equal(pauseSettled, true);
+  assert.ok(!parses.includes('session-b'), `full scan ran while paused: ${parses.join(',')}`);
+  assert.ok(!storage.imported.has('turn-session-b'));
+
+  manager.resume('claude-code');
+  const [targeted, full] = await Promise.all([queuedTargeted, queuedFull]);
+  assert.equal(targeted?.failed, 0);
+  assert.equal(full?.failed, 0);
   assert.ok(storage.imported.has('turn-session-a'));
   assert.ok(storage.imported.has('turn-session-b'));
 });

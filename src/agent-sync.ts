@@ -94,7 +94,9 @@ class SingleAgentSyncRunner {
 
   async pause(): Promise<void> {
     this.paused = true;
-    if (this.running) {
+    // A finishing scan may drain a queued targeted scan while paused; wait for those too so
+    // callers that treat pause() as a quiescence barrier never race an active targeted scan.
+    while (this.running) {
       await this.running.catch(() => {});
     }
   }
