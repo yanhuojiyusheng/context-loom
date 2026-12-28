@@ -800,7 +800,12 @@ function render() {
       'note',
     ),
   );
-  const appliedBanner = buildAppliedEditBanner(detail.id, detail.forwardedSame, detail.contextEdit);
+  const appliedBanner = buildAppliedEditBanner(
+    detail.id,
+    detail.forwardedSame,
+    detail.contextEdit,
+    !missingForwarded,
+  );
   if (appliedBanner) content.append(appliedBanner);
   const comparison = ensureRequestComparison(
     detail.id,

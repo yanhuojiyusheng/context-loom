@@ -29,6 +29,8 @@ let editAlignmentMismatch = false;
 const selectedUnits = new Map<string, BlockSelectUnit>();
 /** All selectable units indexed by message index for the active baseline. */
 let messageUnitIndex = new Map<number, BlockSelectUnit[]>();
+/** Top-level inline-editable text per message index (excludes tool_result inner text). */
+let inlineBaselineTextByIndex = new Map<number, string>();
 /** Registered checkbox bindings on screen for 0ms tri-state sync without DOM rebuilds. */
 let checkboxBindings: Array<{
   unitIds: string[];
@@ -48,6 +50,24 @@ export const editorEnv = {
 
 const SYSTEM_MARKER_RE =
   /<(skills|available_skills|project_context|project_instructions|mcp|mcp_servers|mcp_instructions|plugin|plugins|plugin_message|plugin_reference)(?:\s+[^<>]*?)?>[\s\S]*?<\/\1>/g;
+
+function topLevelInlineText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  const segments: string[] = [];
+  for (const item of value) {
+    const part = object(item);
+    const type = String(part?.type ?? '');
+    if (
+      part &&
+      (type === 'text' || type === 'input_text' || type === 'output_text') &&
+      typeof part.text === 'string'
+    ) {
+      segments.push(part.text);
+    }
+  }
+  return segments.join('\n');
+}
 
 function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
   switch (anchor.kind) {
@@ -1176,7 +1196,9 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       }
       return !(op.op === 'replace_text' || op.op === 'placeholder');
     });
-    if (action.partIndex === undefined && action.text === preview.originalText) {
+    const inlineBaseline =
+      inlineBaselineTextByIndex.get(action.messageIndex) ?? preview.originalText;
+    if (action.partIndex === undefined && action.text === inlineBaseline) {
       return mutateDraft({ ...draft, ops: nextOps }, t('已恢复原内容', 'Reverted to original'));
     }
     nextOps.push({
@@ -1230,6 +1252,7 @@ export function createContextEditRenderHooks(
 ): ContextEditRenderHooks | undefined {
   checkboxBindings = [];
   messageUnitIndex = new Map();
+  inlineBaselineTextByIndex = new Map();
   activeInlineEditors = 0;
   editAlignmentMismatch = false;
   if (!editorData || !editStateMatchesCurrentSession()) return undefined;
@@ -1242,7 +1265,12 @@ export function createContextEditRenderHooks(
   }
   const validUnitIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
-    const units = selectableUnitsForMessage(messages[i] ?? {}, i, itemsByIndex.get(i));
+    const message = messages[i] ?? {};
+    inlineBaselineTextByIndex.set(
+      i,
+      topLevelInlineText(message.content !== undefined ? message.content : message.output),
+    );
+    const units = selectableUnitsForMessage(message, i, itemsByIndex.get(i));
     messageUnitIndex.set(i, units);
     for (const u of units) validUnitIds.add(u.id);
   }
@@ -1503,7 +1531,9 @@ export function buildAppliedEditBanner(
   recordId: string,
   forwardedSame: boolean | undefined,
   summary: AppliedContextEditSummary | undefined,
+  hasForwardedRequest = true,
 ): HTMLElement | null {
+  if (!hasForwardedRequest) return null;
   if (forwardedSame !== false && !summary) return null;
   if (
     forwardedSame !== false &&

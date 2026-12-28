@@ -1073,6 +1073,70 @@ test('missing forwarded request is identified and an empty forwarded object is n
   assert.match(empty.element('content').text(), /0 条消息/);
 });
 
+test('pi-offline recorded requests hide the rewrite banner and diff entry', async () => {
+  const { element, pending } = await page();
+  const base = record('B');
+  pending.resolve(
+    Response.json({
+      ...base,
+      source: 'pi-offline',
+      forwardedSame: false,
+      forwardedRequest: null,
+      contextEdit: {
+        appliedRevision: 1,
+        protocol: 'openai-chat',
+        changed: true,
+        matchedOps: 1,
+        unmatchedOps: 0,
+        deletedCount: 0,
+        modifiedCount: 1,
+        placeholderCount: 0,
+        strippedReasoningCount: 0,
+        insertedCount: 0,
+        earliestChangedIndex: 0,
+        presetIds: [],
+      },
+    }),
+  );
+  await settle();
+  assert.equal(findClass(element('content'), 'applied-edit-banner'), undefined);
+  assert.doesNotMatch(element('content').text(), /查看原版 vs 转发版差异|转发内容已被改写/);
+});
+
+test('rewritten requests with an actual forwarded body still show the rewrite banner and diff entry', async () => {
+  const { element, pending } = await page();
+  const base = record('B');
+  const forwardedRequest = {
+    messages: [{ role: 'user', content: 'message-B edited' }],
+  };
+  pending.resolve(
+    Response.json({
+      ...base,
+      forwardedSame: false,
+      forwardedRequest,
+      contextEdit: {
+        appliedRevision: 1,
+        protocol: 'openai-chat',
+        changed: true,
+        matchedOps: 1,
+        unmatchedOps: 0,
+        deletedCount: 0,
+        modifiedCount: 1,
+        placeholderCount: 0,
+        strippedReasoningCount: 0,
+        insertedCount: 0,
+        earliestChangedIndex: 0,
+        presetIds: [],
+      },
+    }),
+  );
+  await settle();
+  const banner = findClass(element('content'), 'applied-edit-banner');
+  assert.ok(banner, 'rewrite banner is shown');
+  assert.match(banner.text(), /已应用上下文编辑 v1/);
+  assert.match(banner.text(), /查看原版 vs 转发版差异/);
+});
+
 test('structured instruction parts show original text without their JSON envelopes', async () => {
   const { element, pending } = await page();
   const system = {

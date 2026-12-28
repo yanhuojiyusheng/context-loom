@@ -1273,6 +1273,115 @@ test('多段 system 旧无 partIndex 操作可恢复 part0', async () => {
   assert.deepEqual(body.plan.ops, []);
 });
 
+function mixedToolResultTextFixture() {
+  const anchor = {
+    kind: 'message' as const,
+    role: 'user',
+    contentHash: 'mixed-hash',
+    occurrence: 0,
+  };
+  const messages: Record<string, unknown>[] = [
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'call-1',
+          content: [{ type: 'text', text: 'A' }],
+        },
+        { type: 'text', text: 'note' },
+      ],
+    },
+  ];
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'A\nnote',
+    effectiveText: 'note edited',
+    originalTokens: 5,
+    effectiveTokens: 5,
+    status: 'modified',
+  };
+  const response = editResponse('session-mixed', [item]);
+  response.state.draft.ops = [{ id: 'mixed-op', op: 'replace_text', anchor, text: 'note edited' }];
+  response.state.draftRevision = 1;
+  return { messages, response };
+}
+
+test('混合 tool_result 与文本消息改回顶层原值时移除 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = mixedToolResultTextFixture();
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-mixed', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({ kind: 'replace_text', messageIndex: 0, text: 'note' });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('普通多文本消息改回原值仍移除 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const anchor = {
+    kind: 'message' as const,
+    role: 'user',
+    contentHash: 'multi-text-hash',
+    occurrence: 0,
+  };
+  const messages: Record<string, unknown>[] = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'alpha' },
+        { type: 'text', text: 'beta' },
+      ],
+    },
+  ];
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'alpha\nbeta',
+    effectiveText: 'alpha edited\nbeta',
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'modified',
+  };
+  const response = editResponse('session-multi', [item]);
+  response.state.draft.ops = [
+    { id: 'multi-op', op: 'replace_text', anchor, text: 'alpha edited\nbeta' },
+  ];
+  response.state.draftRevision = 1;
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-multi', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({
+    kind: 'replace_text',
+    messageIndex: 0,
+    text: 'alpha\nbeta',
+  });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
 test('多段 system 再编辑 part0 会移除旧无 partIndex 操作', async () => {
   const { editor, requests, setFetch } = await loadEditor();
   const { messages, response } = multiPartSystemFixture();
@@ -1327,4 +1436,6 @@ test('changed:false 且无错误/跳过原因时隐藏应用差异横幅', async
   assert.ok(editor.buildAppliedEditBanner('r1', true, { ...base, skippedReason: 'no match' }));
   assert.ok(editor.buildAppliedEditBanner('r1', true, { ...base, error: 'boom' }));
   assert.ok(editor.buildAppliedEditBanner('r1', false, base));
+  assert.equal(editor.buildAppliedEditBanner('r1', false, base, false), null);
+  assert.equal(editor.buildAppliedEditBanner('r1', false, { ...base, changed: true }, false), null);
 });
