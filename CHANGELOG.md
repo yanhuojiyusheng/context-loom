@@ -9,6 +9,8 @@
 ### Fixed
 
 - Home now refreshes workspace totals after new requests, counts shared history only once across cloned sessions, and retains costs for purged sessions without a workspace.
+- Deleting or permanently purging an Agent session whose local history file is already missing no longer leaves an unremovable 0-request row in Home.
+- Moving an Agent session between sync roots or changing its configured root no longer imports the conversation history twice, and deleting that session after a root change now succeeds and removes the local file instead of failing with a 409 error.
 - Restoring a session no longer stalls behind a paused full scan. Pausing sync now waits for active targeted scans to finish before file changes begin.
 - Codex now discovers sessions under linked home directories. History sync also detects when the last session disappears from a linked directory or a nested Antigravity `brain` directory.
 - Antigravity now detects transcripts that exceed the read limit at exact buffer boundaries and keeps complete records ending at the limit. Home flags truncated history for imported sessions.
