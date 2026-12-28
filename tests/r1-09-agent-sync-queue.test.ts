@@ -210,3 +210,64 @@ test('R1-09: concurrent targeted scans with different sessionIds are all scanned
   assert.ok(storage.imported.has('turn-session-a'));
   assert.ok(storage.imported.has('turn-session-b'));
 });
+
+test('R1-09: paused queue drains targeted scan ahead of blocked full scan', async () => {
+  const storage = new FakeStorage();
+  const parses: string[] = [];
+  const adapters: AgentHistoryAdapter[] = [
+    {
+      agent: 'claude-code',
+      sourceTag: 'claude-code-history',
+      roots: ['/tmp/root'],
+      async discover() {
+        return { artifacts: ARTIFACTS, missingRoots: [] };
+      },
+      async parse(item) {
+        parses.push(item.sessionId ?? '');
+        return sessionFor(item.sessionId ?? '');
+      },
+    },
+  ];
+  const manager = new AgentSyncManager(storage as unknown as AsyncStorage, {
+    adapters,
+    intervalMs: 0,
+  });
+  await manager.pause('claude-code');
+
+  let queuedFull: Promise<AgentSyncState> | undefined;
+  let queuedTargeted: Promise<AgentSyncState> | undefined;
+  let blockedOnce = false;
+  let parsesAtResume: string[] = [];
+  const resumeGate = new Promise<void>((resolve) => {
+    setImmediate(() => {
+      parsesAtResume = [...parses];
+      manager.resume('claude-code');
+      resolve();
+    });
+  });
+  storage.onBlocked = () => {
+    if (blockedOnce) return;
+    blockedOnce = true;
+    // Full scan is queued first, then the targeted scan recovery awaits lands behind it.
+    queuedFull = manager.scanAgent('claude-code');
+    queuedTargeted = manager.scanAgent('claude-code', { sessionId: 'session-a' });
+    storage.release();
+  };
+
+  await manager.scanAgent('claude-code', { sessionId: 'session-c' });
+  await resumeGate;
+  const [targeted, full] = await Promise.all([queuedTargeted, queuedFull]);
+  assert.equal(targeted?.failed, 0);
+  assert.equal(full?.failed, 0);
+  // The targeted scan ran while still paused, ahead of the blocked full scan.
+  assert.ok(
+    parsesAtResume.includes('session-a'),
+    `targeted scan did not run before resume: ${parsesAtResume.join(',')}`,
+  );
+  assert.ok(
+    !parsesAtResume.includes('session-b'),
+    `full scan ran before resume: ${parsesAtResume.join(',')}`,
+  );
+  assert.ok(storage.imported.has('turn-session-a'));
+  assert.ok(storage.imported.has('turn-session-b'));
+});

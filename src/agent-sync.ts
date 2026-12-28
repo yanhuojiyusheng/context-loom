@@ -116,12 +116,15 @@ class SingleAgentSyncRunner {
   private drainQueue(): void {
     if (this.stopped || this.running) return;
     while (this.queued.length > 0) {
-      const next = this.queued.shift();
-      if (!next) return;
-      if (this.paused && !next.options.sessionId) {
-        this.queued.unshift(next);
-        return;
+      let index = 0;
+      if (this.paused) {
+        // While paused, targeted scans must not be blocked behind queued full scans:
+        // recovery awaits a targeted scan before resuming.
+        index = this.queued.findIndex((entry) => entry.options.sessionId);
+        if (index < 0) return;
       }
+      const [next] = this.queued.splice(index, 1);
+      if (!next) return;
       void this.scan(next.options).then((result) => {
         for (const resolve of next.resolvers) resolve(result);
       });
