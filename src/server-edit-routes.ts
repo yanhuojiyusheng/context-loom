@@ -18,7 +18,7 @@ import {
   previewContextEdit,
   type SessionContextEditState,
 } from './context-edit.ts';
-import { object, requestContext } from './protocol.ts';
+import { object, requestContext, restoreResponsesMessageSemantics } from './protocol.ts';
 import { compareContextText } from './request-diff.ts';
 import { projectRoot } from './runtime-paths.ts';
 import { ID, json, type RequestBodyReader } from './server-http.ts';
@@ -241,9 +241,16 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       ? normalized.messages.map((m) => object(m))
       : [];
     const responseObj = object(detail.response);
-    const respMessages = Array.isArray(responseObj.messages)
-      ? responseObj.messages.map((m: unknown) => object(m))
-      : [];
+    const restoredRespMessages = restoreResponsesMessageSemantics(
+      responseObj.messages,
+      responseObj.raw,
+      detail.request,
+    );
+    const respMessages = Array.isArray(restoredRespMessages)
+      ? restoredRespMessages.map((m: unknown) => object(m))
+      : Array.isArray(responseObj.messages)
+        ? responseObj.messages.map((m: unknown) => object(m))
+        : [];
     const modelCandidates = [...latestModels];
     pushUnique(modelCandidates, responseObj.model);
     pushUnique(modelCandidates, normalized.model);

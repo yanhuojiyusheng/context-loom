@@ -1,6 +1,16 @@
 import { AnthropicResponse, anthropicRequest } from './anthropic.ts';
-import { GoogleInteractionsResponse, googleInteractionsRequest } from './google-interactions.ts';
-import { ResponsesResponse, responsesRequest } from './responses.ts';
+import {
+  GoogleInteractionsResponse,
+  googleInteractionsRequest,
+  isGoogleInteractionsRequest,
+} from './google-interactions.ts';
+import {
+  copyResponsesMessageKind,
+  isResponsesReasoningMessage,
+  isResponsesUnknownInputMessage,
+  ResponsesResponse,
+  responsesRequest,
+} from './responses.ts';
 
 export function requestContext(request: Record<string, unknown>): Record<string, unknown> {
   return anthropicRequest(responsesRequest(googleInteractionsRequest(request)));
@@ -216,6 +226,52 @@ export function decodeResponse(raw: string, streaming: boolean) {
     model,
     responseId,
   };
+}
+
+function sameResponseMessageField(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Persisted response messages lost the in-memory WeakSet markers. Re-decode only enough to
+ * recover source kinds for matching stored messages; leave unmatched/legacy records untouched.
+ */
+export function restoreResponsesMessageSemantics(
+  messages: unknown,
+  raw: unknown,
+  request?: unknown,
+): unknown {
+  if (!Array.isArray(messages) || typeof raw !== 'string' || !raw) return undefined;
+  if (request !== undefined) {
+    const payload = object(request);
+    if (isGoogleInteractionsRequest(payload) || Array.isArray(payload.messages)) return undefined;
+    if (!Array.isArray(payload.input) && typeof payload.input !== 'string') return undefined;
+  }
+  const trimmed = (raw.startsWith('\uFEFF') ? raw.slice(1) : raw).trimStart();
+  if (!trimmed) return undefined;
+  const decoded = decodeResponse(raw, !trimmed.startsWith('{'));
+  if (decoded.messages.length !== messages.length) return undefined;
+  let changed = false;
+  const restored = messages.map((value, index) => {
+    const fresh = decoded.messages[index];
+    const reasoning = isResponsesReasoningMessage(fresh);
+    const unknown = isResponsesUnknownInputMessage(fresh);
+    if (!reasoning && !unknown) return value;
+    const stored = object(value);
+    const freshObj = object(fresh);
+    const compatible =
+      stored.role === freshObj.role &&
+      sameResponseMessageField(stored.content, freshObj.content) &&
+      sameResponseMessageField(stored.reasoning, freshObj.reasoning) &&
+      sameResponseMessageField(stored.reasoning_details, freshObj.reasoning_details) &&
+      sameResponseMessageField(stored.tool_calls, freshObj.tool_calls);
+    if (!compatible || !copyResponsesMessageKind(fresh, value)) return value;
+    changed = true;
+    return value;
+  });
+  return changed ? restored : undefined;
 }
 
 /**

@@ -47,6 +47,28 @@ export function isResponsesUnknownInputItem(item: RecordValue): boolean {
   );
 }
 
+/** Restore only in-memory source-kind markers; never add marker fields to payload objects. */
+export function copyResponsesMessageKind(source: unknown, target: unknown): boolean {
+  if (
+    source === null ||
+    typeof source !== 'object' ||
+    target === null ||
+    typeof target !== 'object'
+  )
+    return false;
+  const from = source as RecordValue;
+  const to = target as RecordValue;
+  if (responsesReasoningMessages.has(from)) {
+    responsesReasoningMessages.add(to);
+    return true;
+  }
+  if (responsesUnknownInputMessages.has(from)) {
+    responsesUnknownInputMessages.add(to);
+    return true;
+  }
+  return false;
+}
+
 function message(value: unknown): RecordValue {
   const item = record(value);
   if (item.type === 'function_call')
