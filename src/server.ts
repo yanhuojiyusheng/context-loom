@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { createAntigravityHistoryAdapter } from './adapters/antigravity-adapter.ts';
 import { type CodexCliRunner, createCodexHistoryAdapter } from './adapters/codex-adapter.ts';
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
 import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
@@ -17,6 +18,7 @@ import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { AgentDetectionOptions } from './agent-integrations.ts';
 import { parseAgentId } from './agent-registry.ts';
 import { AgentSyncManager } from './agent-sync.ts';
+import { configuredAntigravityRoots } from './antigravity-history.ts';
 import { AsyncStorage } from './async-storage.ts';
 import { configuredCodexRoots } from './codex-history.ts';
 import { DetailService, isDetailCancelled } from './detail-service.ts';
@@ -61,6 +63,7 @@ import {
   waitForRead,
   withoutReadDeadline,
 } from './read-deadline.ts';
+import { createAntigravityRoutes } from './server-antigravity-routes.ts';
 import { createStaticAssetHandler } from './server-assets.ts';
 import { ContextEditRuntimeCache, createEditRoutes } from './server-edit-routes.ts';
 import { createHermesRoutes } from './server-hermes-routes.ts';
@@ -102,6 +105,7 @@ export function createLoomServer({
   codexCliRunner,
   openclawRoots,
   openclawCliRunner,
+  antigravityRoots,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -131,7 +135,8 @@ export function createLoomServer({
   openclawRoots?: string[];
   /** Optional OpenClaw CLI runner override for deferred Trash purge (primarily for tests). */
   openclawCliRunner?: OpenClawCliRunner;
-  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex/OpenClaw adapters. */
+  antigravityRoots?: string[];
+  /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex/OpenClaw/Antigravity adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
   piStorageFormat?: 'requests' | 'entries';
@@ -164,6 +169,7 @@ export function createLoomServer({
   const resolvedOpenCodeRoots = opencodeRoots ?? configuredOpenCodeRoots();
   const resolvedCodexRoots = codexRoots ?? configuredCodexRoots();
   const resolvedOpenClawRoots = openclawRoots ?? configuredOpenClawRoots();
+  const resolvedAntigravityRoots = antigravityRoots ?? configuredAntigravityRoots();
   const warnings = new Map<string, { count: number; firstAt: string; lastAt: string }>();
   let warningsOmitted = 0;
   const warn = (message: string, printedMessage: string | false = message) => {
@@ -191,6 +197,13 @@ export function createLoomServer({
     onWarning: (message) => warn(message),
   });
   let onAgentSynced: (() => void) | undefined;
+  let shuttingDown = false;
+  let onAntigravityHookSync: ((sessionId: string) => void) | undefined;
+  const antigravityRoutes = createAntigravityRoutes({
+    dataDir,
+    onHookSync: (sessionId) => onAntigravityHookSync?.(sessionId),
+    isShuttingDown: () => shuttingDown,
+  });
   const adapters: AgentHistoryAdapter[] = [
     createDshHistoryAdapter({ roots: resolvedDshRoots }),
     createHermesHistoryAdapter({
@@ -209,6 +222,10 @@ export function createLoomServer({
       roots: resolvedOpenClawRoots,
       ...(openclawCliRunner ? { cliRunner: openclawCliRunner } : {}),
     }),
+    createAntigravityHistoryAdapter({
+      roots: resolvedAntigravityRoots,
+      cwdLookup: antigravityRoutes.lookupCwd,
+    }),
     ...(agentAdapters ?? []),
   ];
   const agentSync = new AgentSyncManager(storage, {
@@ -216,6 +233,11 @@ export function createLoomServer({
     onWarning: (message) => warn(message),
     onSynced: () => onAgentSynced?.(),
   });
+  onAntigravityHookSync = (sessionId) => {
+    void agentSync
+      .scanAgent('antigravity', { sessionId, force: true })
+      .catch((error) => warnError('Antigravity hook sync failed', error));
+  };
   let piMutation = false;
   let syncStarted = false;
   const sessionRequests = new Map<string, number>();
@@ -227,7 +249,6 @@ export function createLoomServer({
     warn(`${message}: ${errorReason(error)}`, printed);
   };
   const active = new Set<string>();
-  let shuttingDown = false;
   const serveStaticAsset = createStaticAssetHandler({
     webRoot,
     warn: (message) => warn(message),
@@ -428,7 +449,8 @@ export function createLoomServer({
     isAgentSessionActive: (sessionId) =>
       sessionRequests.has(sessionId) ||
       hermesRoutes.isHermesSessionActive(sessionId) ||
-      openclawRoutes.isOpenClawSessionActive(sessionId),
+      openclawRoutes.isOpenClawSessionActive(sessionId) ||
+      antigravityRoutes.isAntigravitySessionActive(sessionId),
     isShuttingDown: () => shuttingDown,
     isPiMutation: () => piMutation,
     setPiMutation: (next) => {
@@ -819,6 +841,7 @@ export function createLoomServer({
       }
       if (await hermesRoutes.handle(req, res, path, readRequestBody)) return;
       if (await openclawRoutes.handle(req, res, path, readRequestBody)) return;
+      if (await antigravityRoutes.handle(req, res, path, readRequestBody)) return;
       if (await piRoutes.handle(req, res, path, signal)) return;
       if (await handleEditRoutes(req, res, path, host, signal)) return;
       if (await homeRoutes.handle(req, res, path)) return;
@@ -1099,6 +1122,7 @@ export function createLoomServer({
     syncStarted = false;
     clearInterval(offlineTimer);
     shuttingDown = true;
+    antigravityRoutes.stop();
     const homeStopped = homeRoutes.stop();
     backgroundStopped = Promise.allSettled([
       offlineJournal.stop(),

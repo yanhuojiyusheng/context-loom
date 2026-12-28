@@ -6,6 +6,7 @@ export const KNOWN_AGENT_IDS = [
   'codex',
   'opencode',
   'openclaw',
+  'antigravity',
   'gemini-cli',
 ] as const;
 
@@ -152,6 +153,18 @@ export const AGENT_DESCRIPTORS: readonly AgentDescriptor[] = [
     configToggleSupported: true,
     wrapSupported: false,
     syncRootsEnvVar: 'LOOM_OPENCLAW_SESSION_DIRS',
+  },
+  {
+    id: 'antigravity',
+    displayName: 'Antigravity',
+    shortLabel: 'Antigravity',
+    integrationMode: 'plugin',
+    cliNames: ['agy', 'antigravity'],
+    historySyncSupported: true,
+    trashArchiveSupported: false,
+    configToggleSupported: true,
+    wrapSupported: false,
+    syncRootsEnvVar: 'LOOM_ANTIGRAVITY_SESSION_DIRS',
   },
   {
     id: 'gemini-cli',
