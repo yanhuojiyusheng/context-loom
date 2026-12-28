@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { lockDataDirectory } from './data-directory-lock.ts';
 import { followDiagnostics, parseDiagnosticViewArgs } from './diagnostic-view.ts';
 import { followLogs } from './follow-logs.ts';
+import { ensureHermesAuthToken } from './hermes-auth.ts';
 import { installPi, uninstallPi } from './install.ts';
 import { localFetch } from './local-fetch.ts';
 import { runtimeModulePath } from './runtime-paths.ts';
@@ -37,6 +38,7 @@ Usage:
   loom restart         Stop the service, then start it again
   loom install pi      Register the pi extension, then start the service
   loom uninstall pi    Remove the managed pi extension (keep records and service)
+  loom pair hermes     Print the local pairing command for the Hermes Agent plugin
   loom status          Show the running service identity (never starts it)
   loom logs [--source <s>] [--since <d>] [--id <id>] [--dir <path>] [--json|--raw]   Follow diagnostics
   loom serve           Run the service in the foreground
@@ -357,6 +359,17 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === 'wrap') {
     process.exitCode = await runWrapCommand(args.slice(1), options);
+    return;
+  }
+  if (command === 'pair') {
+    if (target !== 'hermes' || args.length !== 2) {
+      throw new Error('Usage: loom pair hermes');
+    }
+    const token = ensureHermesAuthToken(options.dataDir);
+    console.log('Pair Hermes Agent with this local Context Loom server:');
+    console.log(`  hermes loom --pair ${token}`);
+    console.log('');
+    console.log('Or set LOOM_AUTH_TOKEN in your Hermes profile environment.');
     return;
   }
   if (command === 'install') {

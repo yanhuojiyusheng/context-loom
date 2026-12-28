@@ -101,6 +101,12 @@ export interface DshProfileIntegrationStatus {
   dependencySpec?: string;
 }
 
+export interface HermesIntegrationDetails {
+  paired: boolean;
+  pairCommand: string;
+  contextEditEnabled: boolean;
+}
+
 export interface AgentIntegrationStatus {
   id: AgentId;
   name: string;
@@ -115,6 +121,7 @@ export interface AgentIntegrationStatus {
   installCommand: string;
   uninstallCommand: string;
   profiles?: DshProfileIntegrationStatus[];
+  hermes?: HermesIntegrationDetails;
 }
 
 export interface AgentsResponse {

@@ -1,13 +1,48 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AsyncStorage } from '../src/async-storage.ts';
+import {
+  HERMES_AUTH_NONCE_HEADER,
+  HERMES_AUTH_SIGNATURE_HEADER,
+  HERMES_RESPONSE_AUTH_HEADER,
+  signHermesHandshake,
+  signHermesRequest,
+  signHermesResponse,
+} from '../src/hermes-auth.ts';
 import { createLoomServer } from '../src/server.ts';
 import { hermesRecordId, normalizeHermesUsage } from '../src/server-hermes-routes.ts';
+
+async function signedHermesPost(
+  loomBase: string,
+  path: '/api/agents/hermes/rewrite' | '/api/agents/hermes/ingest',
+  token: string,
+  payload: unknown,
+): Promise<{ res: Response; raw: Buffer }> {
+  const nonce = randomBytes(16).toString('hex');
+  const body = JSON.stringify(payload);
+  const sig = signHermesRequest(token, 'POST', path, nonce, body);
+  const res = await fetch(`${loomBase}${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      [HERMES_AUTH_NONCE_HEADER]: nonce,
+      [HERMES_AUTH_SIGNATURE_HEADER]: sig,
+    },
+    body,
+  });
+  const raw = Buffer.from(await res.arrayBuffer());
+  const respSig = res.headers.get(HERMES_RESPONSE_AUTH_HEADER);
+  if (res.status !== 401 && res.status !== 503) {
+    assert.equal(respSig, signHermesResponse(token, path, nonce, raw));
+  }
+  return { res, raw };
+}
 
 async function listen(server: Server): Promise<string> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -93,12 +128,52 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
   try {
     await storage.waitUntilReady();
     const loomBase = await listen(loom);
+    const token = loom.hermesAuthToken;
 
-    // Status advertises hermes-ingest-v1 capability.
+    // Status advertises hermes-ingest-v1 and hermes-auth-v1 capabilities.
     const statusRes = await fetch(`${loomBase}/api/status`);
     assert.equal(statusRes.status, 200);
     const statusBody = (await statusRes.json()) as { capabilities: string[] };
     assert.ok(statusBody.capabilities.includes('hermes-ingest-v1'));
+    assert.ok(statusBody.capabilities.includes('hermes-auth-v1'));
+
+    // 0. Handshake proves possession of token; unauthenticated rewrite/ingest are rejected with 401.
+    const clientNonce = randomBytes(16).toString('hex');
+    const hsRes = await fetch(`${loomBase}/api/agents/hermes/handshake`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clientNonce }),
+    });
+    assert.equal(hsRes.status, 200);
+    const hsBody = (await hsRes.json()) as {
+      service: string;
+      protocolVersion: number;
+      serverNonce: string;
+      proof: string;
+    };
+    assert.equal(hsBody.service, 'context-loom');
+    assert.equal(hsBody.protocolVersion, 1);
+    assert.equal(hsBody.proof, signHermesHandshake(token, clientNonce, hsBody.serverNonce));
+
+    const unauthRewrite = await fetch(`${loomBase}/api/agents/hermes/rewrite`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'hermes-unauth',
+        request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'blocked' }] },
+      }),
+    });
+    assert.equal(unauthRewrite.status, 401);
+
+    const unauthIngest = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'hermes-unauth',
+        request: { model: 'gpt-4o', messages: [{ role: 'user', content: 'blocked' }] },
+      }),
+    });
+    assert.equal(unauthIngest.status, 401);
 
     // 1. Rewrite returns unchanged when no edit rules are configured.
     const initialRequest = {
@@ -112,23 +187,25 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
         { role: 'user', content: 'Third question' },
       ],
     };
-    const rewriteNoop = await fetch(`${loomBase}/api/agents/hermes/rewrite`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const { res: rewriteNoop, raw: rewriteNoopRaw } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/rewrite',
+      token,
+      {
         sessionId: 'hermes-sess-1',
         apiRequestId: 'req-1',
         request: initialRequest,
-      }),
-    });
+      },
+    );
     assert.equal(rewriteNoop.status, 200);
-    assert.deepEqual(await rewriteNoop.json(), { changed: false });
+    assert.deepEqual(JSON.parse(rewriteNoopRaw.toString('utf8')), { changed: false });
 
     // 2. Ingest the first Hermes turn.
-    const ingest1Res = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const { res: ingest1Res, raw: ingest1Raw } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/ingest',
+      token,
+      {
         sessionId: 'hermes-sess-1',
         apiRequestId: 'req-1',
         provider: 'openrouter',
@@ -156,10 +233,14 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
           },
           complete: true,
         },
-      }),
-    });
+      },
+    );
     assert.equal(ingest1Res.status, 202);
-    const ingest1 = (await ingest1Res.json()) as { ok: boolean; id: string; accepted: boolean };
+    const ingest1 = JSON.parse(ingest1Raw.toString('utf8')) as {
+      ok: boolean;
+      id: string;
+      accepted: boolean;
+    };
     assert.equal(ingest1.ok, true);
     assert.equal(ingest1.accepted, true);
 
@@ -199,17 +280,18 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
     assert.equal(applyRes.status, 200);
 
     // 4. Rewrite now strips reasoning_content from the historical assistant turn without mutating originalRequest.
-    const rewriteAppliedRes = await fetch(`${loomBase}/api/agents/hermes/rewrite`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const { res: rewriteAppliedRes, raw: rewriteAppliedRaw } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/rewrite',
+      token,
+      {
         sessionId: 'hermes-sess-1',
         apiRequestId: 'req-2',
         request: initialRequest,
-      }),
-    });
+      },
+    );
     assert.equal(rewriteAppliedRes.status, 200);
-    const rewriteApplied = (await rewriteAppliedRes.json()) as {
+    const rewriteApplied = JSON.parse(rewriteAppliedRaw.toString('utf8')) as {
       changed: boolean;
       request?: { messages: Array<Record<string, unknown>> };
       summary?: { strippedReasoningCount: number; changed: boolean };
@@ -220,10 +302,11 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
     assert.equal(rewriteApplied.request?.messages[4]?.reasoning_content, undefined);
 
     // 5. Ingest edited turn preserving original vs forwarded diff, plus stripping sensitive transport keys.
-    const ingest2Res = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const { res: ingest2Res, raw: ingest2Raw } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/ingest',
+      token,
+      {
         sessionId: 'hermes-sess-1',
         apiRequestId: 'req-2',
         provider: 'openrouter',
@@ -245,10 +328,10 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
           usage: { input_tokens: 900, output_tokens: 100 },
           complete: true,
         },
-      }),
-    });
+      },
+    );
     assert.equal(ingest2Res.status, 202);
-    const ingest2 = (await ingest2Res.json()) as { id: string };
+    const ingest2 = JSON.parse(ingest2Raw.toString('utf8')) as { id: string };
 
     const detail2 = await waitFor(async () => {
       const res = await fetch(`${loomBase}/api/requests/${ingest2.id}`);
@@ -268,10 +351,11 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
     assert.doesNotMatch(detail2Text, /sk-another-secret/);
 
     // Subagent record with origin/parentSession + auxiliary purpose.
-    const subagentIngestRes = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const { res: subagentIngestRes, raw: subagentIngestRaw } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/ingest',
+      token,
+      {
         sessionId: 'hermes-child-1',
         apiRequestId: 'req-sub-1',
         provider: 'anthropic',
@@ -291,10 +375,10 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
           usage: { input_tokens: 500, output_tokens: 120, cache_read_tokens: 100 },
           complete: true,
         },
-      }),
-    });
+      },
+    );
     assert.equal(subagentIngestRes.status, 202);
-    const subagentIngest = (await subagentIngestRes.json()) as { id: string };
+    const subagentIngest = JSON.parse(subagentIngestRaw.toString('utf8')) as { id: string };
     await waitFor(async () => {
       const res = await fetch(`${loomBase}/api/requests/${subagentIngest.id}`);
       if (!res.ok) return undefined;
@@ -340,11 +424,12 @@ test('Hermes rewrite and ingest endpoints support context editing, subagent/aux 
     assert.equal(page.prioritizeHistory, false);
 
     // Invalid payloads are rejected cleanly with 400.
-    const badRewrite = await fetch(`${loomBase}/api/agents/hermes/rewrite`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: '', request: {} }),
-    });
+    const { res: badRewrite } = await signedHermesPost(
+      loomBase,
+      '/api/agents/hermes/rewrite',
+      token,
+      { sessionId: '', request: {} },
+    );
     assert.equal(badRewrite.status, 400);
   } finally {
     await close(loom);

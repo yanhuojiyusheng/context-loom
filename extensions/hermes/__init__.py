@@ -38,6 +38,7 @@ from ._client import (
     DEFAULT_LOOM_URL,
     LoomLoopbackClient,
     is_loom_proxy_url,
+    is_valid_auth_token,
     parse_loopback_target,
     to_plain_json,
 )
@@ -163,6 +164,17 @@ def _resolve_loom_url(services: Any) -> str:
     return configured or DEFAULT_LOOM_URL
 
 
+def _resolve_auth_token(services: Any) -> str | None:
+    try:
+        raw = services.secrets.get("LOOM_AUTH_TOKEN")
+    except Exception:
+        return None
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if is_valid_auth_token(cleaned) else None
+
+
 def _setting_bool(services: Any, key: str, default: bool) -> bool:
     try:
         value = services.settings.get(key, default)
@@ -255,9 +267,13 @@ def _on_llm_request(
     ctx: MiddlewareContext,
     event: ModelRequest,
 ) -> ReplaceRequest | None:
-    """Tag proxied loopback requests and apply Context Loom edits on direct routes."""
+    """Tag verified proxied loopback requests and apply opt-in Context Loom edits on direct routes."""
     try:
         rt = _get_runtime()
+        auth_token = _resolve_auth_token(ctx.services)
+        if not auth_token:
+            return None
+
         session_id = str(event.session_id or "").strip()
         api_request_id = str(event.api_request_id or "").strip()
         loom_url = _resolve_loom_url(ctx.services)
@@ -269,8 +285,14 @@ def _on_llm_request(
 
         # When Hermes is already routed through Context Loom's local HTTP proxy
         # (for example via `loom wrap hermes` or a loopback `/proxy/@hermes/...` base URL),
-        # attach only Hermes-allowlisted owned local routing tags and skip duplicate SDK ingest.
+        # verify the paired service first, then attach only Hermes-allowlisted owned local routing
+        # tags and skip duplicate SDK ingest.
         if event.route_locality == "loopback" and is_loom_proxy_url(event.base_url, loom_url):
+            verified, _, _ = rt.client.verify_paired_service(
+                loom_url, auth_token, timeout=0.25, respect_backoff=True
+            )
+            if not verified:
+                return None
             tags: dict[str, str] = {"x-context-loom-client": "hermes"}
             raw_session_id = getattr(event, "session_id", None)
             if _is_valid_routing_tag(raw_session_id):
@@ -315,7 +337,10 @@ def _on_llm_request(
             cwd=cwd,
         )
 
-        if session_id and _setting_bool(ctx.services, "enable_context_edit", True):
+        # Opt-in only (disabled by default). When enabled, a paired and cryptographically verified
+        # Context Loom server may return a ReplaceRequest that can replace outgoing messages,
+        # system instructions (`system`/`instructions`), `model`, and `tools`/`tool_choice`.
+        if session_id and _setting_bool(ctx.services, "enable_context_edit", False):
             timeout_ms = _setting_int(
                 ctx.services, "rewrite_timeout_ms", 1000, low=50, high=2000
             )
@@ -328,6 +353,7 @@ def _on_llm_request(
                     **({"provider": event.provider} if event.provider else {}),
                     "request": sanitized_request,
                 },
+                auth_token=auth_token,
                 timeout_ms=timeout_ms,
             )
             if isinstance(rewritten, dict):
@@ -352,7 +378,7 @@ def _on_llm_request(
             rt.store.put_attempt(record)
         return None
     except Exception:
-        # Strict fail-open: never disrupt Hermes model calls if Loom is offline or errors.
+        # Strict fail-open: never disrupt Hermes model calls if Loom is offline, unverified, or errors.
         return None
 
 
@@ -382,6 +408,9 @@ def _on_request_finished(ctx: HookContext, event: ApiReceived) -> None:
             return
         attempt = rt.store.pop_attempt(session_id, api_request_id) if api_request_id else None
         if attempt is not None and attempt.proxied:
+            return
+        auth_token = _resolve_auth_token(ctx.services)
+        if not auth_token:
             return
 
         original_request = (
@@ -436,7 +465,7 @@ def _on_request_finished(ctx: HookContext, event: ApiReceived) -> None:
                 "complete": True,
             },
         }
-        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload)
+        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload, auth_token=auth_token)
     except Exception:
         pass
 
@@ -451,6 +480,9 @@ def _on_request_failed(ctx: HookContext, event: ApiFailed) -> None:
             return
         attempt = rt.store.pop_attempt(session_id, api_request_id) if api_request_id else None
         if attempt is not None and attempt.proxied:
+            return
+        auth_token = _resolve_auth_token(ctx.services)
+        if not auth_token:
             return
 
         original_request = (
@@ -509,7 +541,7 @@ def _on_request_failed(ctx: HookContext, event: ApiFailed) -> None:
                 "upstreamError": error_msg,
             },
         }
-        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload)
+        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload, auth_token=auth_token)
     except Exception:
         pass
 
@@ -518,6 +550,8 @@ def _on_request_failed(ctx: HookContext, event: ApiFailed) -> None:
 def _on_aux_started(ctx: HookContext, event: AuxSending) -> None:
     try:
         if not _setting_bool(ctx.services, "capture_auxiliary", True):
+            return
+        if not _resolve_auth_token(ctx.services):
             return
         session_id = str(event.session_id or "").strip()
         api_request_id = str(event.api_request_id or "").strip()
@@ -559,6 +593,9 @@ def _on_aux_finished(ctx: HookContext, event: AuxFinished) -> None:
         aux = rt.store.pop_aux(session_id, api_request_id) if api_request_id else None
         if aux is None:
             return
+        auth_token = _resolve_auth_token(ctx.services)
+        if not auth_token:
+            return
         failed_error = str(event.error or "").strip() or None
         messages = _extract_preview_messages(event.response_preview)
         payload: dict[str, Any] = {
@@ -583,7 +620,7 @@ def _on_aux_finished(ctx: HookContext, event: AuxFinished) -> None:
                 **({"upstreamError": failed_error} if failed_error else {}),
             },
         }
-        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload)
+        rt.client.enqueue_ingest(_resolve_loom_url(ctx.services), payload, auth_token=auth_token)
     except Exception:
         pass
 
@@ -614,34 +651,73 @@ def _format_status_report(
             f"Context Loom URL {loom_url!r} is not a local loopback HTTP URL "
             f"(expected http://127.0.0.1:<port> or http://localhost:<port>).",
         )
-    reachable, status_data, origin = _get_runtime().client.check_status(loom_url)
-    edit_enabled = _setting_bool(services, "enable_context_edit", True)
+    rt = _get_runtime()
+    auth_token = _resolve_auth_token(services)
+    reachable, status_data, origin = rt.client.check_status(loom_url)
+    edit_enabled = _setting_bool(services, "enable_context_edit", False)
     aux_enabled = _setting_bool(services, "capture_auxiliary", True)
-    if reachable:
-        caps = status_data.get("capabilities", []) if isinstance(status_data, dict) else []
-        ingest_ready = isinstance(caps, list) and "hermes-ingest-v1" in caps
-        ui_url = f"{origin}/?session={quote(str(session_id), safe='')}" if session_id else origin
+    edit_label = (
+        "on (opt-in; can replace system instructions, model, and tools)"
+        if edit_enabled
+        else "off (opt-in)"
+    )
+
+    if not reachable:
         lines = [
-            f"Context Loom: connected ({origin})",
+            f"Context Loom: not running at {origin}",
+            f"Pairing: {'configured' if auth_token else 'not paired'}",
+            f"Context editing: {edit_label} | Auxiliary calls: {'on' if aux_enabled else 'off'}",
+            "Start Context Loom locally with `loom` (or `npx context-loom`), then continue chatting.",
+            "Hermes calls stay unaffected while Context Loom is offline or unverified.",
+        ]
+        if not auth_token:
+            lines.append("Run `loom pair hermes` and `hermes loom --pair <token>` to pair.")
+        return False, "\n".join(lines)
+
+    caps = status_data.get("capabilities", []) if isinstance(status_data, dict) else []
+    auth_supported = isinstance(caps, list) and "hermes-auth-v1" in caps
+    ingest_ready = isinstance(caps, list) and "hermes-ingest-v1" in caps
+    ui_url = f"{origin}/?session={quote(str(session_id), safe='')}" if session_id else origin
+
+    if not auth_token:
+        lines = [
+            f"Context Loom: running at {origin}, but not paired (capture and editing skipped)",
             f"Web UI: {ui_url}",
-            f"Context editing: {'on' if edit_enabled else 'off'} | Auxiliary calls: {'on' if aux_enabled else 'off'}",
+            f"Context editing: {edit_label} | Auxiliary calls: {'on' if aux_enabled else 'off'}",
+            "Run `loom pair hermes` to print the pairing token, then run `hermes loom --pair <token>`.",
+        ]
+        return False, "\n".join(lines)
+
+    verified, _, _ = rt.client.verify_paired_service(
+        origin, auth_token, respect_backoff=False
+    )
+    if verified:
+        lines = [
+            f"Context Loom: connected and verified ({origin})",
+            f"Web UI: {ui_url}",
+            f"Context editing: {edit_label} | Auxiliary calls: {'on' if aux_enabled else 'off'}",
         ]
         if not ingest_ready:
             lines.append("Note: upgrade Context Loom to a version with hermes-ingest-v1 support.")
         return True, "\n".join(lines)
-    return (
-        False,
-        "\n".join([
-            f"Context Loom: not running at {origin}",
-            "Start Context Loom locally with `loom` (or `npx context-loom`), then continue chatting.",
-            "Hermes calls stay unaffected while Context Loom is offline.",
-        ]),
-    )
+
+    lines = [
+        f"Context Loom: service verification FAILED at {origin} (capture and editing skipped)",
+        f"Context editing: {edit_label} | Auxiliary calls: {'on' if aux_enabled else 'off'}",
+    ]
+    if not auth_supported:
+        lines.append("Upgrade Context Loom to a version with hermes-auth-v1 support.")
+    else:
+        lines.append(
+            "Pairing token mismatch or unverified listener on this port. "
+            "Re-pair with `loom pair hermes` and `hermes loom --pair <token>`."
+        )
+    return False, "\n".join(lines)
 
 
 @plugin.command(
     "loom",
-    description="Check local Context Loom connection status and show the Web UI link.",
+    description="Check local Context Loom connection status, pairing state, and Web UI link.",
 )
 def _cmd_loom(ctx: CommandContext, raw_args: str) -> str:
     del raw_args
@@ -649,18 +725,96 @@ def _cmd_loom(ctx: CommandContext, raw_args: str) -> str:
     return text
 
 
+def _parse_bool_toggle(raw: str) -> bool | None:
+    normalized = raw.strip().lower()
+    if normalized in ("on", "true", "1", "enable", "enabled"):
+        return True
+    if normalized in ("off", "false", "0", "disable", "disabled"):
+        return False
+    return None
+
+
 @plugin.cli_command(
     "loom",
-    description="Check local Context Loom status and print the Web UI URL.",
+    description="Check Context Loom status, pair LOOM_AUTH_TOKEN, or toggle opt-in context editing.",
     arguments=(
         CliArgument(
             "--url",
             help="Override the local Context Loom loopback URL for this check.",
+        ),
+        CliArgument(
+            "--pair",
+            help="Save the local Context Loom pairing secret (LOOM_AUTH_TOKEN) via Hermes secrets.",
+        ),
+        CliArgument(
+            "--context-edit",
+            help="Enable or disable opt-in context editing ('on' or 'off').",
         ),
     ),
 )
 def _cli_loom(ctx: CliContext, args: Mapping[str, Any]) -> CliResult:
     override = args.get("url")
     url_override = override.strip() if isinstance(override, str) and override.strip() else None
+
+    pair_arg = args.get("pair")
+    if isinstance(pair_arg, str) and pair_arg.strip():
+        token = pair_arg.strip()
+        if not is_valid_auth_token(token):
+            return CliResult(
+                "Invalid pairing token: expected 16-256 printable ASCII characters with no whitespace.",
+                status=1,
+            )
+        try:
+            ctx.services.secrets.set("LOOM_AUTH_TOKEN", token)
+        except Exception as exc:
+            return CliResult(f"Failed to save LOOM_AUTH_TOKEN: {exc}", status=1)
+        loom_url = url_override or _resolve_loom_url(ctx.services)
+        reachable, _, origin = _get_runtime().client.check_status(loom_url)
+        if not reachable:
+            return CliResult(
+                f"Saved LOOM_AUTH_TOKEN in Hermes secrets. Context Loom is not currently running at {origin}; "
+                "start it with `loom` and verify with `hermes loom`.",
+                status=0,
+            )
+        verified, _, _ = _get_runtime().client.verify_paired_service(
+            origin, token, respect_backoff=False
+        )
+        if verified:
+            return CliResult(
+                f"Paired and verified local Context Loom service at {origin}.",
+                status=0,
+            )
+        return CliResult(
+            f"Saved LOOM_AUTH_TOKEN, but verification against {origin} failed. "
+            "Check that the token matches `loom pair hermes`.",
+            status=1,
+        )
+
+    edit_arg = args.get("context_edit")
+    if edit_arg is None:
+        edit_arg = args.get("context-edit")
+    if isinstance(edit_arg, str) and edit_arg.strip():
+        enabled = _parse_bool_toggle(edit_arg)
+        if enabled is None:
+            return CliResult(
+                "Invalid --context-edit value: expected 'on' or 'off'.",
+                status=1,
+            )
+        try:
+            ctx.services.settings.set("enable_context_edit", enabled)
+        except Exception as exc:
+            return CliResult(f"Failed to update enable_context_edit: {exc}", status=1)
+        if enabled:
+            return CliResult(
+                "Context Loom opt-in context editing is now ON. When paired and verified, "
+                "Context Loom may replace outgoing messages, system instructions, model, and tools "
+                "before dispatch without modifying Hermes state.db.",
+                status=0,
+            )
+        return CliResult(
+            "Context Loom opt-in context editing is now OFF (capture only when paired).",
+            status=0,
+        )
+
     ok, text = _format_status_report(ctx.services, url_override=url_override)
     return CliResult(text, status=0 if ok else 1)

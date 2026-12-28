@@ -408,13 +408,30 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     projectRootDir: root,
     runCommand: async (bin, args) => {
       if (bin.includes('hermes')) {
-        const enabling = args.includes('enable');
         mkdirSync(hermesHome, { recursive: true });
-        writeFileSync(
-          join(hermesHome, 'config.yaml'),
-          enabling ? 'plugins:\n  enabled:\n    - context-loom\n' : 'plugins:\n  enabled: []\n',
-          'utf8',
-        );
+        if (args[0] === 'plugins') {
+          const enabling = args.includes('enable');
+          writeFileSync(
+            join(hermesHome, 'config.yaml'),
+            enabling ? 'plugins:\n  enabled:\n    - context-loom\n' : 'plugins:\n  enabled: []\n',
+            'utf8',
+          );
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'loom' && args.includes('--pair')) {
+          const token = args[args.indexOf('--pair') + 1] ?? '';
+          writeFileSync(join(hermesHome, '.env'), `LOOM_AUTH_TOKEN=${token}\n`, 'utf8');
+          return { exitCode: 0, stdout: 'Paired and verified', stderr: '' };
+        }
+        if (args[0] === 'loom' && args.includes('--context-edit')) {
+          const val = args[args.indexOf('--context-edit') + 1] === 'on';
+          writeFileSync(
+            join(hermesHome, 'config.yaml'),
+            `plugins:\n  enabled:\n    - context-loom\n  entries:\n    context-loom:\n      settings:\n        enable_context_edit: ${val ? 'true' : 'false'}\n`,
+            'utf8',
+          );
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
         return { exitCode: 0, stdout: '', stderr: '' };
       }
       const profile = args[args.indexOf('--profile') + 1] ?? 'web';
@@ -495,7 +512,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     assert.equal(dshOn.agent.connected, true);
     assert.equal(dshOn.agent.profiles?.find((p) => p.name === 'web')?.connected, true);
 
-    // 3b. POST /api/agents/toggle for Hermes connect & disconnect
+    // 3b. POST /api/agents/toggle for Hermes connect (auto-pairs), opt-in context-edit toggle & disconnect
     const hermesOnRes = await fetch(`${base}/api/agents/toggle`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -505,11 +522,40 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     const hermesOn = (await hermesOnRes.json()) as { agent: AgentIntegrationStatus };
     assert.equal(hermesOn.agent.connected, true);
     assert.equal(hermesOn.agent.connectionKind, 'hermes-plugin');
+    assert.equal(hermesOn.agent.hermes?.paired, true);
+    assert.equal(hermesOn.agent.hermes?.contextEditEnabled, false);
     assert.equal(existsSync(join(hermesHome, 'plugins', 'context-loom', 'plugin.yaml')), true);
     assert.equal(
       existsSync(join(hermesHome, 'plugins', 'context-loom', '.context-loom-managed')),
       true,
     );
+
+    const hermesEditOnRes = await fetch(`${base}/api/agents/hermes/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'context-edit', enabled: true }),
+    });
+    assert.equal(hermesEditOnRes.status, 200);
+    const hermesEditOn = (await hermesEditOnRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(hermesEditOn.agent.hermes?.contextEditEnabled, true);
+
+    const hermesEditOffRes = await fetch(`${base}/api/agents/hermes/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'context-edit', enabled: false }),
+    });
+    assert.equal(hermesEditOffRes.status, 200);
+    const hermesEditOff = (await hermesEditOffRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(hermesEditOff.agent.hermes?.contextEditEnabled, false);
+
+    const hermesPairRes = await fetch(`${base}/api/agents/hermes/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'pair' }),
+    });
+    assert.equal(hermesPairRes.status, 200);
+    const hermesPair = (await hermesPairRes.json()) as { agent: AgentIntegrationStatus };
+    assert.equal(hermesPair.agent.hermes?.paired, true);
 
     const hermesOffRes = await fetch(`${base}/api/agents/toggle`, {
       method: 'POST',

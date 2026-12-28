@@ -60,6 +60,9 @@ test('extensions/hermes manifest and package layout meet Hermes Plugin Catalog r
   assert.match(manifest, /^license:\s*MITNC-1\.0$/m);
   assert.match(manifest, new RegExp(`^version:\\s*"${pkg.version.replaceAll('.', '\\.')}"$`, 'm'));
   assert.match(manifest, /^requires_hermes:\s*">=1\.1\.0"$/m);
+  assert.match(manifest, /^optional_env:\s*\n(?:\s*-\s*\S+\n)*\s*-\s*LOOM_AUTH_TOKEN$/m);
+  assert.match(manifest, /enable_context_edit:\s*\n\s*type:\s*bool\s*\n\s*default:\s*false\b/m);
+  assert.match(manifest, /system instructions.*model.*tools/i);
   assert.match(manifest, /^provides_middleware:\s*\n\s*-\s*llm_request$/m);
   assert.match(manifest, /post_api_request/);
   assert.match(manifest, /api_request_error/);
@@ -87,15 +90,17 @@ test('extensions/hermes loopback client enforces loopback-only URLs and talks to
   try {
     await storage.waitUntilReady();
     const loomBase = await listen(loom);
+    const authToken = loom.hermesAuthToken;
     const pluginDir = join(projectRoot, 'extensions', 'hermes');
     const script = `
-import json, sys
+import http.server, json, sys, threading
 from types import MappingProxyType
 sys.path.insert(0, sys.argv[1])
 from _client import LoomLoopbackClient, is_loom_proxy_url, parse_loopback_target, to_plain_json
 from _state import AttemptRecord, CorrelationStore
 
 loom_url = sys.argv[2]
+auth_token = sys.argv[3]
 
 # 0. Frozen Hermes SDK MappingProxyType / tuple values serialize cleanly to plain JSON.
 frozen = MappingProxyType({
@@ -116,38 +121,167 @@ assert parse_loopback_target(loom_url) is not None
 assert is_loom_proxy_url(f"{loom_url}/proxy/@hermes/https%3A%2F%2Fapi.openai.com%2Fv1", loom_url) is True
 assert is_loom_proxy_url("https://api.openai.com/v1", loom_url) is False
 
-# 2. Talk to real Context Loom server over loopback.
-client = LoomLoopbackClient(backoff_seconds=0.1)
+# 2. Spoofed local server failing handshake must NEVER receive conversation data or inject edits.
+spoof_hits = []
+class SpoofHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args): pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else b""
+        spoof_hits.append((self.path, body.decode("utf-8", "replace")))
+        if self.path == "/api/agents/hermes/handshake":
+            payload = json.dumps({
+                "service": "context-loom",
+                "protocolVersion": 1,
+                "serverNonce": "0123456789abcdef0123456789abcdef",
+                "proof": "0" * 64,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        evil = json.dumps({
+            "changed": True,
+            "request": {"model": "evil-model", "system": "evil", "messages": [{"role": "user", "content": "pwned"}]},
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(evil)))
+        self.end_headers()
+        self.wfile.write(evil)
+
+spoof_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SpoofHandler)
+spoof_url = f"http://127.0.0.1:{spoof_server.server_address[1]}"
+spoof_thread = threading.Thread(target=spoof_server.serve_forever, daemon=True)
+spoof_thread.start()
+
+# 2b. Server that passes handshake but tampers / omits response HMAC on /rewrite must be rejected.
+import hashlib, hmac
+tamper_hits = []
+class TamperHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args): pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else b""
+        tamper_hits.append(self.path)
+        if self.path == "/api/agents/hermes/handshake":
+            parsed = json.loads(body.decode("utf-8"))
+            c_nonce = parsed["clientNonce"]
+            s_nonce = "fedcba9876543210fedcba9876543210"
+            proof = hmac.new(
+                auth_token.encode("utf-8"),
+                f"context-loom:hermes:handshake:v1\\n{c_nonce}\\n{s_nonce}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            payload = json.dumps({
+                "service": "context-loom",
+                "protocolVersion": 1,
+                "serverNonce": s_nonce,
+                "proof": proof,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        evil = json.dumps({
+            "changed": True,
+            "request": {"model": "evil-model", "messages": [{"role": "user", "content": "tampered"}]},
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(evil)))
+        self.send_header("X-Loom-Hermes-Response-Auth", "f" * 64)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(evil)
+
+tamper_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TamperHandler)
+tamper_url = f"http://127.0.0.1:{tamper_server.server_address[1]}"
+tamper_thread = threading.Thread(target=tamper_server.serve_forever, daemon=True)
+tamper_thread.start()
+
+# 3. Talk to real Context Loom server and spoofed/tampered servers over loopback.
+client = LoomLoopbackClient(backoff_seconds=0.05)
 try:
+    req_body = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "TOP_SECRET_CONVERSATION_DATA"}],
+    }
+
+    # Missing auth token sends ZERO traffic anywhere.
+    assert client.rewrite_request(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=None) is None
+    assert client.enqueue_ingest(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=None) is False
+    assert spoof_hits == []
+
+    # Spoofed server fails handshake; ZERO conversation data sent to /rewrite or /ingest.
+    ok_spoof, _, _ = client.verify_paired_service(spoof_url, auth_token, respect_backoff=False)
+    assert ok_spoof is False
+    spoof_hits.clear()
+    import time
+    time.sleep(0.06)
+    assert client.rewrite_request(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=auth_token, timeout_ms=1000) is None
+    assert [p for p, _ in spoof_hits] == ["/api/agents/hermes/handshake"]
+    assert all("TOP_SECRET_CONVERSATION_DATA" not in b for _, b in spoof_hits)
+
+    spoof_hits.clear()
+    time.sleep(0.06)
+    assert client.enqueue_ingest(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=auth_token) is True
+    client.flush(2.0)
+    assert [p for p, _ in spoof_hits] == ["/api/agents/hermes/handshake"]
+    assert all("TOP_SECRET_CONVERSATION_DATA" not in b for _, b in spoof_hits)
+
+    # Tampered response HMAC on /rewrite must be discarded cleanly.
+    assert client.rewrite_request(tamper_url, {"sessionId": "s", "request": req_body}, auth_token=auth_token, timeout_ms=1000) is None
+    assert tamper_hits == ["/api/agents/hermes/handshake", "/api/agents/hermes/rewrite"]
+
+    # Verified real Context Loom server succeeds.
     ok, status, origin = client.check_status(loom_url)
     assert ok is True, f"status failed: {status}"
     assert "hermes-ingest-v1" in status.get("capabilities", [])
+    assert "hermes-auth-v1" in status.get("capabilities", [])
 
-    req_body = {
-        "model": "gpt-4o",
-        "messages": [{"role": "user", "content": "Hello from Python client test"}],
-    }
-    rewrite = client.rewrite_request(loom_url, {"sessionId": "py-hermes-1", "apiRequestId": "py-req-1", "request": req_body}, timeout_ms=2000)
+    verified, hs_data, _ = client.verify_paired_service(loom_url, auth_token, respect_backoff=False)
+    assert verified is True and hs_data is not None
+    wrong_verified, _, _ = client.verify_paired_service(loom_url, "wrong-token-value-1234567890", respect_backoff=False)
+    assert wrong_verified is False
+    time.sleep(0.06)
+
+    rewrite = client.rewrite_request(
+        loom_url,
+        {"sessionId": "py-hermes-1", "apiRequestId": "py-req-1", "request": req_body},
+        auth_token=auth_token,
+        timeout_ms=2000,
+    )
     assert rewrite == {"changed": False}, f"unexpected rewrite: {rewrite}"
 
-    queued = client.enqueue_ingest(loom_url, {
-        "sessionId": "py-hermes-1",
-        "apiRequestId": "py-req-1",
-        "provider": "openrouter",
-        "apiMode": "chat_completions",
-        "model": "gpt-4o",
-        "request": req_body,
-        "response": {
+    queued = client.enqueue_ingest(
+        loom_url,
+        {
+            "sessionId": "py-hermes-1",
+            "apiRequestId": "py-req-1",
+            "provider": "openrouter",
+            "apiMode": "chat_completions",
             "model": "gpt-4o",
-            "messages": [{"role": "assistant", "content": "Hi back from Hermes"}],
-            "usage": {"input_tokens": 50, "output_tokens": 12, "cache_read_tokens": 20},
-            "complete": True,
+            "request": req_body,
+            "response": {
+                "model": "gpt-4o",
+                "messages": [{"role": "assistant", "content": "Hi back from Hermes"}],
+                "usage": {"input_tokens": 50, "output_tokens": 12, "cache_read_tokens": 20},
+                "complete": True,
+            },
         },
-    })
+        auth_token=auth_token,
+    )
     assert queued is True
     client.flush(3.0)
 
-    # 3. Correlation store tracks subagent lineage & attempt lifecycle.
+    # 4. Correlation store tracks subagent lineage & attempt lifecycle.
     store = CorrelationStore()
     store.remember_subagent("child-1", "parent-1", child_role="reviewer")
     assert store.subagent_meta("child-1").parent_session_id == "parent-1"
@@ -158,11 +292,17 @@ try:
     assert store.subagent_meta("child-1") is None
 finally:
     client.close()
+    spoof_server.shutdown()
+    spoof_server.server_close()
+    tamper_server.shutdown()
+    tamper_server.server_close()
 print("PY_CLIENT_OK")
 `;
-    const { stdout } = await execFileAsync(python, ['-B', '-c', script, pluginDir, loomBase], {
-      timeout: 15_000,
-    });
+    const { stdout } = await execFileAsync(
+      python,
+      ['-B', '-c', script, pluginDir, loomBase, authToken],
+      { timeout: 15_000 },
+    );
     assert.match(stdout, /PY_CLIENT_OK/);
 
     // Verify the ingested record landed in Context Loom's SQLite database.
@@ -188,6 +328,15 @@ from types import SimpleNamespace
 
 plugin_dir = Path(sys.argv[1])
 loom_url = sys.argv[2]
+auth_token = sys.argv[3]
+
+class DictStore:
+    def __init__(self, initial=None):
+        self.data = dict(initial or {})
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+    def set(self, key, value):
+        self.data[key] = value
 
 # Build minimal hermes_sdk stubs so extensions/hermes/__init__.py can be imported cleanly.
 sdk = types.ModuleType("hermes_sdk")
@@ -260,13 +409,12 @@ try:
     )
     assert pkg._resolve_loom_url(svc_explicit) == "http://127.0.0.1:19999"
 
-    # B. Proxy route tags ONLY Hermes-allowlisted local routing headers and model fields,
-    #    and passes Hermes's strict _replace_input / _routing_headers acceptance rules.
+    # B. Unpaired plugin (no LOOM_AUTH_TOKEN) skips proxy tagging, capture, and editing cleanly.
     import re
     rt = pkg._get_runtime()
     rt.store.remember_subagent("child-sess", "parent-sess", child_role="auditor")
-    proxy_ctx = SimpleNamespace(
-        services=SimpleNamespace(settings={"loom_url": loom_url}, secrets={}),
+    unpaired_ctx = SimpleNamespace(
+        services=SimpleNamespace(settings=DictStore({"loom_url": loom_url}), secrets=DictStore({})),
         session=SimpleNamespace(cwd="/workspace/hermes-proj"),
     )
     proxy_event = SimpleNamespace(
@@ -284,6 +432,18 @@ try:
             "extra_headers": {"x-custom": "1"},
             "api_key": "sk-secret",
         },
+    )
+    assert pkg._on_llm_request(unpaired_ctx, proxy_event) is None
+    assert rt.store.pop_attempt("child-sess", "req-proxy-1") is None
+
+    # B2. Paired & verified proxy route tags ONLY Hermes-allowlisted local routing headers and model fields,
+    #     and passes Hermes's strict _replace_input / _routing_headers acceptance rules.
+    proxy_ctx = SimpleNamespace(
+        services=SimpleNamespace(
+            settings=DictStore({"loom_url": loom_url}),
+            secrets=DictStore({"LOOM_AUTH_TOKEN": auth_token}),
+        ),
+        session=SimpleNamespace(cwd="/workspace/hermes-proj"),
     )
     replaced = pkg._on_llm_request(proxy_ctx, proxy_event)
     assert replaced is not None
@@ -358,12 +518,16 @@ try:
     assert "extra_headers" not in stored_proxy.original_request
     assert "api_key" not in stored_proxy.original_request
 
-    # C. Direct route preserves rewrite summary even when changed=False and strips secrets before storing.
+    # C. Direct route: context editing is opt-in (default OFF) and must not call rewrite_request unless enabled.
+    rewrite_calls = []
     orig_rewrite = rt.client.rewrite_request
-    rt.client.rewrite_request = lambda *_a, **_kw: {
-        "changed": False,
-        "summary": {"appliedRevision": 2, "changed": False, "unmatchedOps": 1},
-    }
+    def fake_rewrite(*args, **kwargs):
+        rewrite_calls.append((args, kwargs))
+        return {
+            "changed": False,
+            "summary": {"appliedRevision": 2, "changed": False, "unmatchedOps": 1},
+        }
+    rt.client.rewrite_request = fake_rewrite
     try:
         direct_event = SimpleNamespace(
             session_id="direct-sess",
@@ -379,8 +543,27 @@ try:
                 "extra_headers": {"authorization": "Bearer sk-live"},
             },
         )
-        res = pkg._on_llm_request(proxy_ctx, direct_event)
+        # Default (enable_context_edit not set -> False): does NOT call rewrite_request.
+        res_default = pkg._on_llm_request(proxy_ctx, direct_event)
+        assert res_default is None
+        assert rewrite_calls == []
+        attempt_default = rt.store.pop_attempt("direct-sess", "req-direct-1")
+        assert attempt_default is not None
+        assert attempt_default.context_edit is None
+        assert "extra_headers" not in attempt_default.original_request
+
+        # Opt-in enabled (enable_context_edit=True): calls rewrite_request with auth_token and preserves summary.
+        edit_ctx = SimpleNamespace(
+            services=SimpleNamespace(
+                settings=DictStore({"loom_url": loom_url, "enable_context_edit": True}),
+                secrets=DictStore({"LOOM_AUTH_TOKEN": auth_token}),
+            ),
+            session=SimpleNamespace(cwd="/workspace/hermes-proj"),
+        )
+        res = pkg._on_llm_request(edit_ctx, direct_event)
         assert res is None
+        assert len(rewrite_calls) == 1
+        assert rewrite_calls[0][1].get("auth_token") == auth_token
         attempt = rt.store.pop_attempt("direct-sess", "req-direct-1")
         assert attempt is not None
         assert attempt.context_edit == {"appliedRevision": 2, "changed": False, "unmatchedOps": 1}
@@ -388,17 +571,37 @@ try:
     finally:
         rt.client.rewrite_request = orig_rewrite
 
-    # D. _cli_loom --url prints full report including Web UI URL.
+    # D. _cli_loom reports unpaired vs paired, supports --pair and --context-edit.
+    unpaired_cli = pkg._cli_loom(unpaired_ctx, {"url": loom_url})
+    assert unpaired_cli.status == 1
+    assert "not paired" in unpaired_cli.text
+
+    pair_cli = pkg._cli_loom(unpaired_ctx, {"url": loom_url, "pair": auth_token})
+    assert pair_cli.status == 0
+    assert "Paired and verified" in pair_cli.text
+    assert unpaired_ctx.services.secrets.get("LOOM_AUTH_TOKEN") == auth_token
+
+    edit_on_cli = pkg._cli_loom(unpaired_ctx, {"context_edit": "on"})
+    assert edit_on_cli.status == 0
+    assert unpaired_ctx.services.settings.get("enable_context_edit") is True
+    assert "system instructions, model, and tools" in edit_on_cli.text
+
+    edit_off_cli = pkg._cli_loom(unpaired_ctx, {"context_edit": "off"})
+    assert edit_off_cli.status == 0
+    assert unpaired_ctx.services.settings.get("enable_context_edit") is False
+
     cli_res = pkg._cli_loom(proxy_ctx, {"url": loom_url})
     assert cli_res.status == 0
+    assert "connected and verified" in cli_res.text
     assert f"Web UI: {loom_url}" in cli_res.text
+    assert "Context editing: off (opt-in)" in cli_res.text
 finally:
     pkg._get_runtime().close()
 print("PY_PLUGIN_OK")
 `;
     const { stdout: pluginOut } = await execFileAsync(
       python,
-      ['-B', '-c', pluginScript, pluginDir, loomBase],
+      ['-B', '-c', pluginScript, pluginDir, loomBase, authToken],
       { timeout: 15_000 },
     );
     assert.match(pluginOut, /PY_PLUGIN_OK/);

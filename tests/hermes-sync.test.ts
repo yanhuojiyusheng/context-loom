@@ -1,5 +1,6 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { HermesCliRunner } from '../src/adapters/hermes-adapter.ts';
 import { AsyncStorage } from '../src/async-storage.ts';
+import {
+  HERMES_AUTH_NONCE_HEADER,
+  HERMES_AUTH_SIGNATURE_HEADER,
+  signHermesRequest,
+} from '../src/hermes-auth.ts';
 import {
   configuredHermesRoots,
   discoverHermesSessionArtifacts,
@@ -704,48 +710,60 @@ test('Hermes live SDK capture deduplicates against slow SQLite history turns and
     // 1. Live SDK capture arrives at t=1770010000 with dated responseModel + spaced JSON tool args.
     const startedSec = 1770010000;
     const finishedSec = startedSec + 95; // > 30s reasoning/streaming duration
+    const ingestPayload = JSON.stringify({
+      sessionId: 'hermes-dedupe-1',
+      apiRequestId: 'live-req-1',
+      createdAt: new Date(startedSec * 1000).toISOString(),
+      provider: 'openai',
+      apiMode: 'chat_completions',
+      model: 'gpt-4o',
+      responseModel: 'gpt-4o-2024-08-06',
+      request: {
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'Check workspace status' }],
+      },
+      response: {
+        model: 'gpt-4o-2024-08-06',
+        messages: [
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'call_status_1',
+                type: 'function',
+                function: {
+                  name: 'terminal',
+                  arguments: '{"cmd": "git status", "cwd": "/repo"}',
+                },
+              },
+            ],
+          },
+        ],
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 150,
+          cache_read_tokens: 500,
+          cache_write_tokens: 0,
+        },
+        complete: true,
+      },
+    });
+    const ingestNonce = randomBytes(16).toString('hex');
     const ingestRes = await fetch(`${loomBase}/api/agents/hermes/ingest`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        sessionId: 'hermes-dedupe-1',
-        apiRequestId: 'live-req-1',
-        createdAt: new Date(startedSec * 1000).toISOString(),
-        provider: 'openai',
-        apiMode: 'chat_completions',
-        model: 'gpt-4o',
-        responseModel: 'gpt-4o-2024-08-06',
-        request: {
-          model: 'gpt-4o',
-          messages: [{ role: 'user', content: 'Check workspace status' }],
-        },
-        response: {
-          model: 'gpt-4o-2024-08-06',
-          messages: [
-            {
-              role: 'assistant',
-              content: '',
-              tool_calls: [
-                {
-                  id: 'call_status_1',
-                  type: 'function',
-                  function: {
-                    name: 'terminal',
-                    arguments: '{"cmd": "git status", "cwd": "/repo"}',
-                  },
-                },
-              ],
-            },
-          ],
-          usage: {
-            input_tokens: 1000,
-            output_tokens: 150,
-            cache_read_tokens: 500,
-            cache_write_tokens: 0,
-          },
-          complete: true,
-        },
-      }),
+      headers: {
+        'content-type': 'application/json',
+        [HERMES_AUTH_NONCE_HEADER]: ingestNonce,
+        [HERMES_AUTH_SIGNATURE_HEADER]: signHermesRequest(
+          loom.hermesAuthToken,
+          'POST',
+          '/api/agents/hermes/ingest',
+          ingestNonce,
+          ingestPayload,
+        ),
+      },
+      body: ingestPayload,
     });
     assert.equal(ingestRes.status, 202);
     const ingestBody = (await ingestRes.json()) as { id: string };

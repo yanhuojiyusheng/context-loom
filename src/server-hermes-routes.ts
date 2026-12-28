@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type AppliedContextEditSummary, rewriteRequestPayload } from './context-edit.ts';
 import type { DiagnosticLog } from './diagnostic-log.ts';
@@ -8,6 +8,14 @@ import {
   parseLoomPurpose,
   sanitizeRequestForStorage,
 } from './dsh-wire.ts';
+import {
+  HERMES_AUTH_NONCE_HEADER,
+  HERMES_AUTH_SIGNATURE_HEADER,
+  isValidHermesNonce,
+  sendSignedHermesJson,
+  signHermesHandshake,
+  verifyHermesRequest,
+} from './hermes-auth.ts';
 import { normalizeResponseMessages, object, requestContext } from './protocol.ts';
 import type { ContextEditRuntimeCache } from './server-edit-routes.ts';
 import {
@@ -22,11 +30,14 @@ import type { WriteQueue, WriteResult } from './write-queue.ts';
 export type HermesRoutesDeps = {
   queue: WriteQueue;
   contextEdits?: ContextEditRuntimeCache;
+  hermesAuthToken: string;
   log: DiagnosticLog;
   failed: (id: string, error: unknown) => void;
   warnError: (message: string, error: unknown) => void;
   isShuttingDown: () => boolean;
 };
+
+const HANDSHAKE_BODY_LIMIT = 4096;
 
 const ACTIVE_REQUEST_TTL_MS = 120_000;
 const MAX_ACTIVE_SESSIONS = 256;
@@ -203,7 +214,11 @@ function isValidHermesRequestPayload(payload: Record<string, unknown>): boolean 
 }
 
 export function createHermesRoutes(deps: HermesRoutesDeps) {
-  const { queue, contextEdits, log, failed, warnError, isShuttingDown } = deps;
+  const { queue, contextEdits, hermesAuthToken, log, failed, warnError, isShuttingDown } = deps;
+  const headerValue = (req: IncomingMessage, name: string): string | undefined => {
+    const raw = req.headers[name];
+    return typeof raw === 'string' ? raw.trim() : undefined;
+  };
   // sessionId -> Map<requestKey, expiresAtMs>
   const activeRequests = new Map<string, Map<string, number>>();
 
@@ -263,6 +278,46 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
     path: string,
     readRequestBody: RequestBodyReader,
   ): Promise<boolean> => {
+    if (path === '/api/agents/hermes/handshake') {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Method not allowed' });
+        return true;
+      }
+      if (isShuttingDown()) {
+        json(res, 503, { error: 'Context Loom is stopping', retry: true });
+        return true;
+      }
+      const rawBody = await readRequestBody(
+        req,
+        res,
+        HANDSHAKE_BODY_LIMIT,
+        'Handshake payload too large',
+      );
+      if (!rawBody) return true;
+      let body: Record<string, unknown>;
+      try {
+        body = object(JSON.parse(rawBody.toString('utf8')));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      const clientNonce = trimString(body.clientNonce, 128);
+      if (!isValidHermesNonce(clientNonce)) {
+        json(res, 400, { error: 'Invalid or missing clientNonce' });
+        return true;
+      }
+      const serverNonce = randomBytes(16).toString('hex');
+      const proof = signHermesHandshake(hermesAuthToken, clientNonce, serverNonce);
+      json(res, 200, {
+        service: 'context-loom',
+        protocolVersion: 1,
+        capabilities: ['hermes-ingest-v1', 'hermes-auth-v1'],
+        serverNonce,
+        proof,
+      });
+      return true;
+    }
+
     if (path === '/api/agents/hermes/rewrite' && req.method === 'POST') {
       if (isShuttingDown()) {
         json(res, 503, { error: 'Context Loom is stopping', retry: true });
@@ -270,11 +325,21 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
       }
       const rawBody = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB', true);
       if (!rawBody) return true;
+      const nonce = headerValue(req, HERMES_AUTH_NONCE_HEADER);
+      const signature = headerValue(req, HERMES_AUTH_SIGNATURE_HEADER);
+      if (
+        !nonce ||
+        !verifyHermesRequest(hermesAuthToken, 'POST', path, nonce, rawBody, signature)
+      ) {
+        json(res, 401, { error: 'Hermes paired-service authentication required' });
+        return true;
+      }
+      const replyAuth = { secret: hermesAuthToken, path, nonce };
       let body: Record<string, unknown>;
       try {
         body = object(JSON.parse(rawBody.toString('utf8')));
       } catch {
-        json(res, 400, { error: 'Invalid JSON body' });
+        sendSignedHermesJson(res, 400, { error: 'Invalid JSON body' }, replyAuth);
         return true;
       }
       const sessionId = trimString(body.sessionId, 512);
@@ -284,14 +349,17 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
           ? (body.request as Record<string, unknown>)
           : undefined;
       if (!sessionId || !request || !isValidHermesRequestPayload(request)) {
-        json(res, 400, {
-          error: 'Expected { sessionId, request } with messages or input',
-        });
+        sendSignedHermesJson(
+          res,
+          400,
+          { error: 'Expected { sessionId, request } with messages or input' },
+          replyAuth,
+        );
         return true;
       }
       markActive(sessionId, apiRequestId ?? 'pending');
       if (!contextEdits) {
-        json(res, 200, { changed: false });
+        sendSignedHermesJson(res, 200, { changed: false }, replyAuth);
         return true;
       }
       const lookup = await contextEdits.lookupForProxy(sessionId);
@@ -312,7 +380,7 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
           ...(lookup.skippedReason ? { skippedReason: lookup.skippedReason } : {}),
           ...(lookup.error ? { error: lookup.error } : {}),
         };
-        json(res, 200, { changed: false, summary });
+        sendSignedHermesJson(res, 200, { changed: false, summary }, replyAuth);
         return true;
       }
       const cached = lookup.cached;
@@ -320,7 +388,7 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
         !cached?.state.enabled ||
         (cached.state.active.ops.length === 0 && cached.state.active.presetIds.length === 0)
       ) {
-        json(res, 200, { changed: false });
+        sendSignedHermesJson(res, 200, { changed: false }, replyAuth);
         return true;
       }
       try {
@@ -329,11 +397,16 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
           settings: cached.settings,
           presets: cached.presets,
         });
-        json(res, 200, {
-          changed: rewritten.changed,
-          ...(rewritten.changed ? { request: rewritten.payload } : {}),
-          summary: rewritten.summary,
-        });
+        sendSignedHermesJson(
+          res,
+          200,
+          {
+            changed: rewritten.changed,
+            ...(rewritten.changed ? { request: rewritten.payload } : {}),
+            summary: rewritten.summary,
+          },
+          replyAuth,
+        );
       } catch (error) {
         warnError(
           `Hermes context edit failed to apply; keeping original request (${sessionId})`,
@@ -354,7 +427,7 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
           presetIds: [...cached.state.active.presetIds],
           error: error instanceof Error ? error.message : String(error),
         };
-        json(res, 200, { changed: false, summary });
+        sendSignedHermesJson(res, 200, { changed: false, summary }, replyAuth);
       }
       return true;
     }
@@ -366,11 +439,21 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
       }
       const rawBody = await readRequestBody(req, res, LIMIT, 'Request exceeds 32 MiB', true);
       if (!rawBody) return true;
+      const nonce = headerValue(req, HERMES_AUTH_NONCE_HEADER);
+      const signature = headerValue(req, HERMES_AUTH_SIGNATURE_HEADER);
+      if (
+        !nonce ||
+        !verifyHermesRequest(hermesAuthToken, 'POST', path, nonce, rawBody, signature)
+      ) {
+        json(res, 401, { error: 'Hermes paired-service authentication required' });
+        return true;
+      }
+      const replyAuth = { secret: hermesAuthToken, path, nonce };
       let body: Record<string, unknown>;
       try {
         body = object(JSON.parse(rawBody.toString('utf8')));
       } catch {
-        json(res, 400, { error: 'Invalid JSON body' });
+        sendSignedHermesJson(res, 400, { error: 'Invalid JSON body' }, replyAuth);
         return true;
       }
       const sessionId = trimString(body.sessionId, 512);
@@ -379,9 +462,12 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
           ? (body.request as Record<string, unknown>)
           : undefined;
       if (!sessionId || !request || !isValidHermesRequestPayload(request)) {
-        json(res, 400, {
-          error: 'Expected { sessionId, request } with messages or input',
-        });
+        sendSignedHermesJson(
+          res,
+          400,
+          { error: 'Expected { sessionId, request } with messages or input' },
+          replyAuth,
+        );
         return true;
       }
       const forwardedRequest =
@@ -534,11 +620,16 @@ export function createHermesRoutes(deps: HermesRoutesDeps) {
         });
       }
 
-      json(res, 202, {
-        ok: true,
-        id,
-        accepted: requestTicket.accepted,
-      });
+      sendSignedHermesJson(
+        res,
+        202,
+        {
+          ok: true,
+          id,
+          accepted: requestTicket.accepted,
+        },
+        replyAuth,
+      );
       return true;
     }
 

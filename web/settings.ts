@@ -127,6 +127,85 @@ export async function reloadAgentIntegrations(notify = true): Promise<void> {
   }
 }
 
+async function updateHermesConfigAction(
+  action: 'pair' | 'context-edit',
+  enabled?: boolean,
+): Promise<boolean> {
+  const busyKey = `hermes:${action}`;
+  if (busyAgentKeys.has(busyKey)) {
+    showToast(
+      t('正在执行上一项 Hermes 配置操作，请稍候', 'A Hermes setting action is already in progress'),
+    );
+    return false;
+  }
+  busyAgentKeys.add(busyKey);
+  if (settingsOpen) renderSettingsPage(true);
+  try {
+    const signal = writeDeadline();
+    const response = await fetch('/api/agents/hermes/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(action === 'pair' ? { action } : { action, enabled: Boolean(enabled) }),
+      ...(signal ? { signal } : {}),
+    });
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const serverError =
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as { error?: unknown }).error === 'string'
+          ? (payload as { error: string }).error
+          : t(`请求失败（${response.status}）`, `Request failed (${response.status})`);
+      showToast(t(`操作失败：${serverError}`, `Operation failed: ${serverError}`));
+      return false;
+    }
+    const result = payload as Partial<ToggleAgentResponse> | null;
+    if (Array.isArray(result?.agents)) {
+      currentAgents = result.agents;
+      agentsError = null;
+    } else if (result?.agent && currentAgents) {
+      const updated = result.agent;
+      currentAgents = currentAgents.map((item) => (item.id === updated.id ? updated : item));
+      agentsError = null;
+    } else {
+      await fetchAgentIntegrations();
+    }
+    if (action === 'pair') {
+      showToast(
+        t(
+          '已完成 Hermes 服务配对，新开或重启 Hermes 会话后生效',
+          'Paired Hermes Agent with this Context Loom server. Start a new session or restart Hermes to apply.',
+        ),
+      );
+    } else {
+      showToast(
+        enabled
+          ? t(
+              '已开启 Hermes 上下文编辑（Opt-in），重启或新开 Hermes 会话后生效',
+              'Enabled opt-in context editing for Hermes Agent. Start a new session or restart Hermes to apply.',
+            )
+          : t(
+              '已关闭 Hermes 上下文编辑（仅保留实时捕获）',
+              'Disabled context editing for Hermes Agent (capture only).',
+            ),
+      );
+    }
+    return true;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    showToast(t(`操作失败：${detail}`, `Operation failed: ${detail}`));
+    return false;
+  } finally {
+    busyAgentKeys.delete(busyKey);
+    if (settingsOpen) renderSettingsPage(true);
+  }
+}
+
 async function toggleAgentIntegrationAction(
   agent: AgentId,
   enabled: boolean,
@@ -474,6 +553,12 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
         agent.note,
       );
     }
+    if (agent.connected && agent.hermes && !agent.hermes.paired) {
+      return t(
+        '插件已启用但尚未与本机 Context Loom 完成配对鉴权，未配对前将跳过捕获与编辑。点击下方「一键配对」或运行配对命令即可完成配置。',
+        'Plugin is enabled but not yet paired with this Context Loom server. Capture and editing are skipped until paired; click Pair now below or run the pairing command.',
+      );
+    }
     if (agent.connected && agent.note?.includes('Marketplace')) {
       return t(
         '当前通过 Hermes Marketplace / 手动方式安装；断开接入仅禁用插件，不会删除插件目录。',
@@ -724,6 +809,121 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
   const noteText = localizedAgentNote(agent);
   if (noteText) {
     item.append(node('div', noteText, 'agent-note muted'));
+  }
+
+  if (agent.id === 'hermes' && agent.connected && agent.hermes) {
+    const hermesInfo = agent.hermes;
+    const controlsWrap = node('div', undefined, 'agent-profiles');
+    controlsWrap.append(
+      node(
+        'div',
+        t('Hermes 安全与编辑设置', 'Hermes Security & Editing'),
+        'agent-profiles-title muted',
+      ),
+    );
+
+    const pairRow = node('div', undefined, 'agent-profile-row');
+    const pairInfo = node('div', undefined, 'agent-profile-info');
+    const pairTitle = node('div', undefined, 'agent-profile-title');
+    pairTitle.append(
+      node('span', t('本地服务配对鉴权', 'Local Service Pairing'), 'agent-profile-name'),
+      node(
+        'span',
+        hermesInfo.paired ? t('已配对', 'Paired') : t('未配对', 'Not paired'),
+        hermesInfo.paired ? 'settings-badge is-ok' : 'settings-badge is-warn',
+      ),
+    );
+    pairInfo.append(
+      pairTitle,
+      node(
+        'div',
+        t(
+          'Hermes 插件在发送对话数据或接受改写前会通过 LOOM_AUTH_TOKEN 校验本机 Context Loom 身份；校验未通过时自动跳过，不影响模型请求。',
+          'Hermes verifies this local Context Loom service via LOOM_AUTH_TOKEN before sending conversation data or accepting edits; unverified listeners are skipped.',
+        ),
+        'agent-profile-hint muted',
+      ),
+    );
+    const pairBusy = busyAgentKeys.has('hermes:pair');
+    const pairBtn = node(
+      'button',
+      pairBusy
+        ? t('配对中…', 'Pairing…')
+        : hermesInfo.paired
+          ? t('重新配对', 'Re-pair')
+          : t('一键配对', 'Pair now'),
+      hermesInfo.paired ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+    ) as HTMLButtonElement;
+    pairBtn.id = 'agent-hermes-pair';
+    pairBtn.type = 'button';
+    pairBtn.disabled = !agent.canToggle || pairBusy;
+    pairBtn.addEventListener('click', () => {
+      void updateHermesConfigAction('pair');
+    });
+    pairRow.append(pairInfo, pairBtn);
+    controlsWrap.append(pairRow);
+
+    const editRow = node('div', undefined, 'agent-profile-row');
+    const editInfo = node('div', undefined, 'agent-profile-info');
+    const editTitle = node('div', undefined, 'agent-profile-title');
+    editTitle.append(
+      node('span', t('允许上下文编辑（Opt-in）', 'Context Editing (Opt-in)'), 'agent-profile-name'),
+      node(
+        'span',
+        hermesInfo.contextEditEnabled
+          ? t('已开启', 'Enabled')
+          : t('已关闭（默认）', 'Disabled (default)'),
+        hermesInfo.contextEditEnabled ? 'settings-badge is-ok' : 'settings-badge is-muted',
+      ),
+    );
+    editInfo.append(
+      editTitle,
+      node(
+        'div',
+        t(
+          '默认关闭。开启后，已配对的 Context Loom 可在请求发出前替换消息、系统提示词（system/instructions）、模型（model）和工具定义（tools），不会修改 Hermes 本地 state.db。',
+          'Disabled by default. When enabled, a paired Context Loom server may replace outgoing messages, system instructions, model, and tools before dispatch without modifying Hermes state.db.',
+        ),
+        'agent-profile-hint muted',
+      ),
+    );
+    const editBusy = busyAgentKeys.has('hermes:context-edit');
+    const editBtn = node(
+      'button',
+      editBusy
+        ? t('更新中…', 'Updating…')
+        : hermesInfo.contextEditEnabled
+          ? t('关闭编辑', 'Disable')
+          : t('开启编辑', 'Enable'),
+      hermesInfo.contextEditEnabled ? 'settings-copy-btn' : 'btn-primary agent-action-btn',
+    ) as HTMLButtonElement;
+    editBtn.id = 'agent-hermes-context-edit';
+    editBtn.type = 'button';
+    editBtn.disabled = !agent.canToggle || editBusy;
+    editBtn.addEventListener('click', () => {
+      void updateHermesConfigAction('context-edit', !hermesInfo.contextEditEnabled);
+    });
+    editRow.append(editInfo, editBtn);
+    controlsWrap.append(editRow);
+
+    if (!hermesInfo.paired && hermesInfo.pairCommand) {
+      const maskedDisplay = hermesInfo.pairCommand.startsWith('hermes loom --pair ')
+        ? 'hermes loom --pair ••••••••••••••••'
+        : hermesInfo.pairCommand;
+      const pairCmdRow = node('div', undefined, 'agent-cmd-row');
+      pairCmdRow.append(
+        node('span', t('手动配对命令', 'Manual pair'), 'agent-cmd-label muted'),
+        node('code', maskedDisplay, 'agent-cmd-code mono'),
+        createCopyAction(
+          () => hermesInfo.pairCommand,
+          t('复制', 'Copy'),
+          t('已复制配对命令', 'Pairing command copied'),
+        ),
+      );
+      controlsWrap.append(pairCmdRow);
+    }
+
+    item.append(controlsWrap);
   }
 
   if (agent.id === 'dsh' && agent.profiles && agent.profiles.length > 0) {

@@ -22,6 +22,7 @@ import { DetailService, isDetailCancelled } from './detail-service.ts';
 import { DiagnosticLog, diagnosticError } from './diagnostic-log.ts';
 import { configuredDshRoots } from './dsh-history.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
+import { ensureHermesAuthToken } from './hermes-auth.ts';
 import { configuredHermesRoots } from './hermes-history.ts';
 import type { EncodeOptions } from './json-encode.ts';
 import { configuredOpenClawRoots } from './openclaw-history.ts';
@@ -110,6 +111,7 @@ export function createLoomServer({
   webRoot = projectRoot,
   encode,
   agentDetection,
+  hermesAuthToken,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -143,6 +145,8 @@ export function createLoomServer({
   encode?: EncodeOptions;
   /** Optional overrides for host agent detection/toggling (primarily for tests). */
   agentDetection?: AgentDetectionOptions;
+  /** Optional explicit Hermes pairing secret (defaults to `<dataDir>/.hermes-auth-token` or `LOOM_AUTH_TOKEN`). */
+  hermesAuthToken?: string;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -375,9 +379,11 @@ export function createLoomServer({
     isSyncStarted: () => syncStarted,
   });
   const contextEditCache = new ContextEditRuntimeCache(storage);
+  const resolvedHermesAuthToken = hermesAuthToken ?? ensureHermesAuthToken(dataDir);
   const hermesRoutes = createHermesRoutes({
     queue,
     contextEdits: contextEditCache,
+    hermesAuthToken: resolvedHermesAuthToken,
     log,
     failed,
     warnError,
@@ -419,6 +425,11 @@ export function createLoomServer({
     isSyncStarted: () => syncStarted,
   });
   onAgentSynced = () => homeRoutes.invalidateHomeCosts();
+  const resolvedAgentDetection: AgentDetectionOptions = {
+    dataDir: resolve(dataDir),
+    hermesAuthToken: resolvedHermesAuthToken,
+    ...agentDetection,
+  };
   const handleEditRoutes = createEditRoutes({
     storage,
     cache: contextEditCache,
@@ -429,7 +440,7 @@ export function createLoomServer({
     readRequestBody,
     sendJson,
     readCurrentRequest: piRoutes.readCurrentRequest,
-    ...(agentDetection ? { agentDetection } : {}),
+    agentDetection: resolvedAgentDetection,
   });
   const proxyHandler = createProxyHandler({
     storage,
@@ -662,6 +673,7 @@ export function createLoomServer({
             'dsh-session-sync-v1',
             'agent-session-sync-v1',
             'hermes-ingest-v1',
+            'hermes-auth-v1',
             'context-edit-v1',
           ],
           pid: process.pid,
@@ -1087,6 +1099,7 @@ export function createLoomServer({
     return backgroundStopped;
   };
   return Object.assign(server, {
+    hermesAuthToken: resolvedHermesAuthToken,
     ready: () => storage.waitUntilReady(),
     startSync: () => {
       syncStarted = true;

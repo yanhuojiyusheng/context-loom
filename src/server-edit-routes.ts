@@ -6,6 +6,8 @@ import {
   type AgentId,
   AgentToggleError,
   detectAgentIntegrations,
+  pairHermesIntegration,
+  setHermesContextEdit,
   type ToggleAgentRequest,
   toggleAgentIntegration,
 } from './agent-integrations.ts';
@@ -410,7 +412,10 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         ...(typeof raw.profile === 'string' ? { profile: raw.profile } : {}),
       };
       try {
-        const result = await toggleAgentIntegration(toggleRequest, agentDetection);
+        const result = await toggleAgentIntegration(toggleRequest, {
+          loomBaseUrl: `http://${host}`,
+          ...agentDetection,
+        });
         await sendJson(res, 200, {
           agent: result.agent,
           agents: detectAgentIntegrations(agentDetection),
@@ -421,6 +426,63 @@ export function createEditRoutes(deps: EditRoutesDeps) {
         const status = error instanceof AgentToggleError ? error.statusCode : 500;
         const message =
           error instanceof Error ? error.message : 'Failed to update agent integration';
+        json(res, status, { error: message });
+      }
+      return true;
+    }
+
+    if (path === '/api/agents/hermes/config') {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Method not allowed' });
+        return true;
+      }
+      const body = await readRequestBody(
+        req,
+        res,
+        SMALL_BODY_LIMIT,
+        'Hermes configuration payload too large',
+      );
+      if (!body) return true;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.toString('utf8'));
+      } catch {
+        json(res, 400, { error: 'Invalid JSON body' });
+        return true;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        json(res, 400, { error: 'Expected a JSON object payload' });
+        return true;
+      }
+      const raw = parsed as Record<string, unknown>;
+      const resolvedOptions: AgentDetectionOptions = {
+        loomBaseUrl: `http://${host}`,
+        ...agentDetection,
+      };
+      try {
+        let result: Awaited<ReturnType<typeof pairHermesIntegration>>;
+        if (raw.action === 'pair') {
+          result = await pairHermesIntegration(resolvedOptions);
+        } else if (raw.action === 'context-edit') {
+          if (typeof raw.enabled !== 'boolean') {
+            json(res, 400, { error: 'Field "enabled" must be a boolean' });
+            return true;
+          }
+          result = await setHermesContextEdit(raw.enabled, resolvedOptions);
+        } else {
+          json(res, 400, { error: 'Field "action" must be "pair" or "context-edit"' });
+          return true;
+        }
+        await sendJson(res, 200, {
+          agent: result.agent,
+          agents: detectAgentIntegrations(resolvedOptions),
+          message: result.message,
+          detectedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        const status = error instanceof AgentToggleError ? error.statusCode : 500;
+        const message =
+          error instanceof Error ? error.message : 'Failed to update Hermes configuration';
         json(res, status, { error: message });
       }
       return true;

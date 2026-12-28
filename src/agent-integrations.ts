@@ -31,11 +31,13 @@ import {
   readManagedCodexState,
   uninstallManagedCodexIntegration,
 } from './codex-config.ts';
+import { ensureHermesAuthToken, readHermesAuthToken } from './hermes-auth.ts';
 import { getHermesHomeDir } from './hermes-history.ts';
 import { getPiAgentDir, installPi, uninstallPi } from './install.ts';
 import { getOpenClawStateDir } from './openclaw-history.ts';
 import { getOpenCodeConfigDir, getOpenCodeDataDir } from './opencode-history.ts';
 import { projectRoot, runtimeModulePath } from './runtime-paths.ts';
+import { configuredDataDir } from './service.ts';
 
 export class AgentToggleError extends Error {
   readonly statusCode: number;
@@ -70,6 +72,12 @@ export interface DshProfileIntegrationStatus {
   dependencySpec?: string;
 }
 
+export interface HermesIntegrationDetails {
+  paired: boolean;
+  pairCommand: string;
+  contextEditEnabled: boolean;
+}
+
 export interface AgentIntegrationStatus {
   id: AgentId;
   name: string;
@@ -84,11 +92,14 @@ export interface AgentIntegrationStatus {
   installCommand: string;
   uninstallCommand: string;
   profiles?: DshProfileIntegrationStatus[];
+  hermes?: HermesIntegrationDetails;
 }
 
 export interface AgentDetectionOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  dataDir?: string;
+  hermesAuthToken?: string;
   piAgentDir?: string;
   dshHomeDir?: string;
   hermesHomeDir?: string;
@@ -468,6 +479,82 @@ export function isHermesPluginEnabledInConfig(
   return Array.isArray(enabled) && enabled.includes(pluginName);
 }
 
+/**
+ * Read a scalar boolean under `plugins.entries.<pluginName>.settings.<settingKey>` in
+ * `~/.hermes/config.yaml` without adding a YAML dependency.
+ */
+export function readHermesPluginBoolSetting(
+  configYaml: string,
+  pluginName: string,
+  settingKey: string,
+  fallback = false,
+): boolean {
+  const path = ['plugins', 'entries', pluginName, 'settings', settingKey];
+  const stack: Array<{ indent: number; key: string }> = [];
+  for (const rawLine of configYaml.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('-')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (!top || indent > top.indent) break;
+      stack.pop();
+    }
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const rawKey = trimmed
+      .slice(0, colonIdx)
+      .trim()
+      .replace(/^['"]|['"]$/gu, '');
+    const rest = trimmed
+      .slice(colonIdx + 1)
+      .replace(/\s+#.*$/u, '')
+      .trim();
+    const depth = stack.length;
+    if (depth < path.length && rawKey === path[depth]) {
+      if (depth === path.length - 1) {
+        const val = rest.replace(/^['"]|['"]$/gu, '').toLowerCase();
+        if (val === 'true' || val === 'yes' || val === '1') return true;
+        if (val === 'false' || val === 'no' || val === '0') return false;
+        return fallback;
+      }
+      if (!rest) {
+        stack.push({ indent, key: rawKey });
+      }
+    }
+  }
+  return fallback;
+}
+
+function readEnvFileKey(filePath: string, key: string): string | null {
+  if (!existsSync(filePath)) return null;
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  let found: string | null = null;
+  const lineRe = new RegExp(`^(?:export\\s+)?${key}\\s*=(.*)$`, 'u');
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = lineRe.exec(trimmed);
+    if (!match) continue;
+    let value = (match[1] ?? '').trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      value = value.replace(/\s+#.*$/u, '').trim();
+    }
+    if (value) found = value;
+  }
+  return found;
+}
+
 export function detectHermesIntegration(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus {
@@ -486,14 +573,31 @@ export function detectHermesIntegration(
   const managedInstall = existsSync(join(pluginDir, MANAGED_HERMES_MARKER_FILE));
 
   let enabledInConfig = false;
+  let contextEditEnabled = false;
   const configPath = join(configDir, 'config.yaml');
   if (existsSync(configPath)) {
     try {
-      enabledInConfig = isHermesPluginEnabledInConfig(readFileSync(configPath, 'utf8'));
+      const rawYaml = readFileSync(configPath, 'utf8');
+      enabledInConfig = isHermesPluginEnabledInConfig(rawYaml);
+      contextEditEnabled = readHermesPluginBoolSetting(
+        rawYaml,
+        HERMES_PLUGIN_NAME,
+        'enable_context_edit',
+        false,
+      );
     } catch {
       enabledInConfig = false;
+      contextEditEnabled = false;
     }
   }
+
+  const loomToken =
+    options.hermesAuthToken ?? (options.dataDir ? readHermesAuthToken(options.dataDir, env) : null);
+  const hermesToken =
+    readEnvFileKey(join(configDir, '.env'), 'LOOM_AUTH_TOKEN') ??
+    env.LOOM_AUTH_TOKEN?.trim() ??
+    null;
+  const paired = Boolean(loomToken && hermesToken && hermesToken === loomToken);
 
   const connected = pluginInstalled && enabledInConfig;
   const canToggle = Boolean(binaryPath);
@@ -509,7 +613,12 @@ export function detectHermesIntegration(
       'Context Loom plugin is installed under ~/.hermes/plugins/context-loom but currently disabled. Click Connect or run "hermes plugins enable context-loom".';
   } else if (connected && !managedInstall) {
     note =
-      'Installed via Hermes Marketplace / manual install. Disconnecting disables the plugin without deleting its directory.';
+      loomToken && !paired
+        ? 'Installed via Hermes Marketplace / manual install (not yet paired with this local Context Loom server). Disconnecting disables the plugin without deleting its directory.'
+        : 'Installed via Hermes Marketplace / manual install. Disconnecting disables the plugin without deleting its directory.';
+  } else if (connected && loomToken && !paired) {
+    note =
+      'Hermes plugin is enabled but not yet paired with this local Context Loom server. Click Pair below or run "loom pair hermes" to enable authenticated capture.';
   }
 
   return {
@@ -525,6 +634,15 @@ export function detectHermesIntegration(
     ...(note ? { note } : {}),
     installCommand: 'hermes plugins install context-loom --enable',
     uninstallCommand: 'hermes plugins remove context-loom',
+    ...(installed
+      ? {
+          hermes: {
+            paired,
+            pairCommand: loomToken ? `hermes loom --pair ${loomToken}` : 'loom pair hermes',
+            contextEditEnabled,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1334,11 +1452,28 @@ export async function toggleAgentIntegration(
             500,
           );
         }
+        const loomToken =
+          options.hermesAuthToken ??
+          (options.dataDir ? ensureHermesAuthToken(options.dataDir, env) : null);
+        let pairedNow = false;
+        if (loomToken) {
+          const pairArgs = ['loom', '--pair', loomToken];
+          if (options.loomBaseUrl?.trim()) {
+            pairArgs.push('--url', options.loomBaseUrl.trim());
+          }
+          try {
+            const pairOutcome = await runCmd(current.binaryPath, pairArgs, childEnv);
+            pairedNow = pairOutcome.exitCode === 0;
+          } catch {
+            pairedNow = false;
+          }
+        }
         const updated = detectHermesIntegration(options);
         return {
           agent: updated,
-          message:
-            'Connected Hermes Agent plugin. Start a new Hermes session or restart Hermes for changes to take effect.',
+          message: pairedNow
+            ? 'Connected and paired Hermes Agent plugin. Start a new Hermes session or restart Hermes for changes to take effect.'
+            : 'Connected Hermes Agent plugin. Pair it with "hermes loom --pair <token>" (or click Pair below) and restart Hermes for changes to take effect.',
         };
       }
 
@@ -1529,6 +1664,106 @@ export async function toggleAgentIntegration(
     }
 
     throw new AgentToggleError(`Unsupported agent: ${String(request.agent)}`, 400);
+  } finally {
+    activeToggles.delete(lockKey);
+  }
+}
+
+export async function pairHermesIntegration(
+  options: AgentDetectionOptions = {},
+): Promise<ToggleAgentResult> {
+  const lockKey = 'hermes:pair';
+  if (activeToggles.has(lockKey)) {
+    throw new AgentToggleError('Another Hermes pairing operation is already running', 409);
+  }
+  activeToggles.add(lockKey);
+  try {
+    const env = options.env ?? process.env;
+    const current = detectHermesIntegration(options);
+    if (!current.binaryPath) {
+      throw new AgentToggleError('Hermes CLI ("hermes") was not found on PATH', 400);
+    }
+    if (!current.connected) {
+      throw new AgentToggleError(
+        'Connect and enable the Hermes Agent plugin before pairing it with Context Loom',
+        400,
+      );
+    }
+    const loomToken =
+      options.hermesAuthToken ?? ensureHermesAuthToken(options.dataDir ?? configuredDataDir(), env);
+    const runCmd = options.runCommand ?? defaultRunCommand;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...env,
+      HERMES_HOME: current.configDir,
+    };
+    const args = ['loom', '--pair', loomToken];
+    if (options.loomBaseUrl?.trim()) {
+      args.push('--url', options.loomBaseUrl.trim());
+    }
+    const outcome = await runCmd(current.binaryPath, args, childEnv);
+    if (outcome.exitCode !== 0) {
+      const detail = (outcome.stderr || outcome.stdout).trim().split(/\r?\n/u).slice(-4).join(' ');
+      throw new AgentToggleError(
+        `hermes loom --pair failed (exit ${outcome.exitCode})${detail ? `: ${detail}` : ''}`,
+        500,
+      );
+    }
+    const updated = detectHermesIntegration({ ...options, hermesAuthToken: loomToken });
+    return {
+      agent: updated,
+      message:
+        'Paired Hermes Agent with this local Context Loom server. Start a new Hermes session or restart Hermes for changes to take effect.',
+    };
+  } finally {
+    activeToggles.delete(lockKey);
+  }
+}
+
+export async function setHermesContextEdit(
+  enabled: boolean,
+  options: AgentDetectionOptions = {},
+): Promise<ToggleAgentResult> {
+  const lockKey = 'hermes:context-edit';
+  if (activeToggles.has(lockKey)) {
+    throw new AgentToggleError('Another Hermes settings update is already running', 409);
+  }
+  activeToggles.add(lockKey);
+  try {
+    const env = options.env ?? process.env;
+    const current = detectHermesIntegration(options);
+    if (!current.binaryPath) {
+      throw new AgentToggleError('Hermes CLI ("hermes") was not found on PATH', 400);
+    }
+    if (!current.connected) {
+      throw new AgentToggleError(
+        'Connect and enable the Hermes Agent plugin before changing its context editing setting',
+        400,
+      );
+    }
+    const runCmd = options.runCommand ?? defaultRunCommand;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...env,
+      HERMES_HOME: current.configDir,
+    };
+    const outcome = await runCmd(
+      current.binaryPath,
+      ['loom', '--context-edit', enabled ? 'on' : 'off'],
+      childEnv,
+    );
+    if (outcome.exitCode !== 0) {
+      const detail = (outcome.stderr || outcome.stdout).trim().split(/\r?\n/u).slice(-4).join(' ');
+      throw new AgentToggleError(
+        `hermes loom --context-edit failed (exit ${outcome.exitCode})${detail ? `: ${detail}` : ''}`,
+        500,
+      );
+    }
+    const updated = detectHermesIntegration(options);
+    return {
+      agent: updated,
+      message: enabled
+        ? 'Enabled opt-in context editing for Hermes Agent. Restart or start a new Hermes session to apply.'
+        : 'Disabled context editing for Hermes Agent (capture only).',
+    };
   } finally {
     activeToggles.delete(lockKey);
   }
