@@ -82,6 +82,14 @@ test('scoped home overview reads clone costs from a read-only database connectio
       .prepare("SELECT COUNT(*) AS count FROM session_cost_totals WHERE scope = 'clones:group'")
       .get() as { count: number };
     assert.equal(cache.count, 0, 'read-only overview must not persist the clone cache');
+
+    await store.listSessionCostTotals();
+    const afterSnapshot = await runRead(AbortSignal.timeout(5000), () =>
+      store.homeOverviewSnapshot('/work/clone-fast'),
+    );
+    assert.equal(afterSnapshot.stale, false, 'clone workspace stays fresh after full snapshot');
+    assert.ok(afterSnapshot.totals);
+    assert.equal(afterSnapshot.totals.length, 2);
   } finally {
     await store.close();
     await rm(dir, { recursive: true, force: true });

@@ -837,6 +837,9 @@ function staleAgentArchivedCostSessions(ctx: StorageCostContext): Set<string> {
     .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='session_trash'")
     .get() as { sql?: unknown } | undefined;
   if (!schema || !String(schema.sql ?? '').includes('record_ids')) return new Set();
+  const liveRecordsClause = hasStorageTable(ctx.db, 'records')
+    ? ' OR EXISTS (SELECT 1 FROM records r WHERE r.session_id = s.session_id)'
+    : '';
   const rows = ctx.db
     .prepare(
       `SELECT DISTINCT s.session_id
@@ -844,7 +847,7 @@ function staleAgentArchivedCostSessions(ctx: StorageCostContext): Set<string> {
          JOIN session_trash t ON t.session_id = s.session_id
         WHERE s.status <> 'cleaned'
           AND t.kind IN ('agent', 'dsh')
-          AND t.record_ids IS NOT NULL`,
+          AND (t.record_ids IS NOT NULL${liveRecordsClause})`,
     )
     .all() as Array<{ session_id?: unknown }>;
   return new Set(
@@ -1147,6 +1150,22 @@ export function lastSessionCostTotals(ctx: StorageCostContext): SessionCostTotal
   }
 }
 
+function isCloneWorkspace(ctx: StorageCostContext, workspace: string): boolean {
+  const cloneSources = cloneParticipantSources(sessionCostSources(ctx));
+  if (!cloneSources.length) return false;
+  const isNoWorkspace = workspace === noWorkspaceFilter;
+  const cwds = loadScopeCwdMap(ctx);
+  for (const source of cloneSources) {
+    const sourceId = String(source.id);
+    const sessionId = String(source.sessionId);
+    for (const scope of [`session:${sessionId}`, `source:${sourceId}`]) {
+      const cwd = cwds.resolve(scope, sessionId, sourceId);
+      if (isNoWorkspace ? cwd === null : cwd === workspace) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Fast indexed workspace overview lookup using `home_session_rows (home_rows_cwd)` plus matching
  * `deleted_session_costs`; clone workspaces reuse the scoped read-only clone group calculation.
@@ -1179,7 +1198,10 @@ function homeWorkspaceOverview(
     for (const scope of [`session:${sessionId}`, `source:${sourceId}`]) {
       const cwd = cwds.resolve(scope, sessionId, sourceId);
       if (isNoWorkspace ? cwd === null : cwd === workspace)
-        return { totals: scopedTotals(), stale: pendingStale() };
+        return {
+          totals: scopedTotals(),
+          stale: hasAnyIndexedRows(ctx) ? pendingStale() : false,
+        };
     }
   }
   if (hasStorageTable(ctx.db, 'home_session_rows')) {
@@ -1224,7 +1246,10 @@ function homeWorkspaceOverview(
       const sourceId =
         row.source_id != null && String(row.source_id) ? String(row.source_id) : null;
       if (sourceId && cloneIds.has(sourceId))
-        return { totals: scopedTotals(), stale: pendingStale() };
+        return {
+          totals: scopedTotals(),
+          stale: hasAnyIndexedRows(ctx) ? pendingStale() : false,
+        };
       const rowCwd = normalizeOptionalCwd(row.cwd);
       const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
       if (isTrashed) continue;
@@ -1395,7 +1420,6 @@ function workspaceHasPendingSessions(
   dirtySessions: Map<string, string | null> | null,
 ): boolean {
   if (!dirtySessions?.size || !hasStorageTable(ctx.db, 'home_session_rows')) return false;
-  if (!hasAnyIndexedRows(ctx)) return false;
   const indexed = ctx.db
     .prepare(
       `SELECT h.session_id, h.cwd
@@ -1452,17 +1476,28 @@ export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): Hom
   if (workspace) {
     const fullTotals = !stale && hasCwd ? lastSessionCostTotals(ctx) : null;
     let pending = false;
-    // Keep the pre-first-index fast path only when no workspace has rows yet; once any
-    // indexed rows exist, a dirty workspace (including a brand-new one) must be checked.
-    if (fullTotals !== null && hasAnyIndexedRows(ctx) && hasDirtyHomeCacheRows(ctx)) {
+    // A fresh full snapshot must still defer to pending dirty sessions even before the first
+    // home_session_rows index is written; clone workspaces keep their own early fast path.
+    if (fullTotals !== null && hasDirtyHomeCacheRows(ctx)) {
       const dirtyCwds = loadDirtyLiveSessionCwds(ctx, loadScopeCwdMap(ctx));
       pending = workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
+      if (pending && !hasAnyIndexedRows(ctx) && isCloneWorkspace(ctx, workspace)) pending = false;
     }
     if (fullTotals !== null && !pending) {
       return {
         totals: filterOverviewTotalsByCwd(fullTotals, workspace),
         generatedAt: metadata.generatedAt ?? null,
         stale: false,
+        hasCwd: true,
+      };
+    }
+    // Before the first home index exists, keep the full snapshot's scoped totals (cost-storage
+    // fresh overview contract) while still reporting pending dirty sessions as stale.
+    if (fullTotals !== null && !hasAnyIndexedRows(ctx)) {
+      return {
+        totals: filterOverviewTotalsByCwd(fullTotals, workspace),
+        generatedAt: metadata.generatedAt ?? null,
+        stale: true,
         hasCwd: true,
       };
     }

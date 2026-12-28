@@ -716,6 +716,47 @@ test('cached full overview fast paths stay stale for an unindexed dirty session 
   }
 });
 
+test('fresh database without indexed rows reports stale workspace overview until refresh', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-fresh-unindexed-')));
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  const cwd = '/work/fresh-unindexed';
+  try {
+    await storage.waitUntilReady();
+    await addRequest(
+      storage,
+      'fresh-unindexed-1',
+      'fresh-unindexed-session',
+      cwd,
+      '2026-11-24T00:00:00Z',
+      60_000,
+    );
+    const full = await storage.listSessionCostTotals();
+    assert.equal(totalCount(full as OverviewTotals), 1);
+
+    const pending = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(pending.stale, true, 'dirty session must mark fresh DB workspace overview stale');
+    assert.equal(totalCount((pending.totals ?? []) as OverviewTotals), 1);
+
+    // Regenerating the full snapshot must not bypass pending detection before first index.
+    await storage.listSessionCostTotals();
+    const stillPending = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(stillPending.stale, true);
+    assert.equal(totalCount((stillPending.totals ?? []) as OverviewTotals), 1);
+
+    await storage.refreshHomeSessions(['fresh-unindexed-session']);
+    const refreshed = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(refreshed.stale, false);
+    assert.equal(totalCount((refreshed.totals ?? []) as OverviewTotals), 1);
+    assert.equal(
+      (refreshed.totals ?? []).reduce((sum, item) => sum + Number(item.totalTokens ?? 0), 0),
+      60_000,
+    );
+  } finally {
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('clone workspace keeps pending migration stale and excludes migrated session until refresh', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-clone-workspace-migrate-')));
   const root = join(dir, 'pi-sessions');

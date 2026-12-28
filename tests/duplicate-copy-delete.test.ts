@@ -230,6 +230,11 @@ function deletedRequestExists(store: Storage, id: string) {
   return Boolean(db.prepare('SELECT 1 FROM deleted_requests WHERE id=?').get(id));
 }
 
+function deletedCostExists(store: Storage, key: string) {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  return Boolean(db.prepare('SELECT 1 FROM deleted_session_costs WHERE key=?').get(key));
+}
+
 test('two identical copies delete once, restore both, purge cleanly, and keep other sessions', () => {
   fixture((store, base) => {
     const sessionId = ['duplicate', 'truth'].join('-');
@@ -1346,6 +1351,89 @@ test('dsh dual-copy expired purge keeps records after non-trash-source copy is r
     assert.equal(recordExists(store, 'dsh-revive-expired-old'), true);
     assert.equal(deletedRequestExists(store, 'dsh-revive-expired-old'), false);
     assert.equal(cleanedFence(store, 'dsh', sessionId), undefined);
+  });
+});
+
+test('archived DSH session revived with live records keeps one cost and cleans snapshot on purge', () => {
+  fixture((store, base) => {
+    const sessionId = 'dsh-cost-archived-revived';
+    const key = `session:${sessionId}`;
+    const copy = seedDshCopy(store, base, sessionId, 'cost-dsh-archived', {
+      identity: 'dsh-cost-archived-original',
+    });
+    const cwd = copy.root;
+    addRecord(store, 'dsh-cost-old', sessionId);
+    drain(store);
+
+    const singleSessionCost = (label: string) => {
+      const totals = store.listSessionCostTotals();
+      assert.equal(totals.length, 1, `${label} session totals: ${JSON.stringify(totals)}`);
+      const total = totals[0];
+      assert.equal(total?.count, 1, `${label} cost count: ${JSON.stringify(total)}`);
+      assert.equal(total?.covered, 1, `${label} cost covered: ${JSON.stringify(total)}`);
+      assert.ok((total?.amount ?? 0) > 0, `${label} cost amount: ${JSON.stringify(total)}`);
+      return total?.amount ?? 0;
+    };
+    const assertOverviewCost = (expectedAmount: number, label: string) => {
+      for (const [scope, totals] of [
+        ['global', store.homeOverviewSnapshot().totals ?? []],
+        ['workspace', store.homeOverviewSnapshot(cwd).totals ?? []],
+      ] as const) {
+        assert.equal(totals.length, 1, `${label} ${scope} overview: ${JSON.stringify(totals)}`);
+        assert.equal(
+          totals[0]?.count,
+          1,
+          `${label} ${scope} overview count: ${JSON.stringify(totals[0])}`,
+        );
+        assert.ok(
+          Math.abs((totals[0]?.amount ?? 0) - expectedAmount) < 1e-9,
+          `${label} ${scope} overview amount expected ${expectedAmount}: ${JSON.stringify(totals[0])}`,
+        );
+      }
+    };
+
+    const liveAmount = singleSessionCost('initial');
+    assertOverviewCost(liveAmount, 'initial');
+    assert.deepEqual(
+      store.deleteHomeSessions([{ sessionId, key }], {
+        archivedDshFiles: {
+          [copy.input.id]: {
+            archiveName: 'archived-dsh.dsh-trash.json.gz',
+            sha256: 'deadbeef',
+            fileCount: 1,
+            originalBytes: 10,
+            compressedBytes: 5,
+          },
+        },
+      }).deleted,
+      [sessionId],
+    );
+    drain(store);
+    const trashRow = (store as unknown as { db: DatabaseSync }).db
+      .prepare('SELECT record_ids FROM session_trash WHERE key=?')
+      .get(key) as { record_ids?: unknown } | undefined;
+    assert.equal(trashRow?.record_ids, null);
+    assert.equal(deletedCostExists(store, key), true);
+    const archivedAmount = singleSessionCost('archived trashed');
+    assert.ok(archivedAmount > 0);
+    assertOverviewCost(archivedAmount, 'archived trashed');
+
+    const revived = {
+      ...copy.input,
+      identity: `${copy.input.identity}-revived`,
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertDshSource(revived), 'ready');
+    addRecord(store, 'dsh-cost-live', sessionId);
+    drain(store);
+    assert.equal(singleSessionCost('revived live'), liveAmount);
+    assertOverviewCost(liveAmount, 'revived live');
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.equal(deletedCostExists(store, key), false);
+    assert.equal(singleSessionCost('after purge'), liveAmount);
+    assertOverviewCost(liveAmount, 'after purge');
   });
 });
 

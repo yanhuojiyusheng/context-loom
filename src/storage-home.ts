@@ -3053,7 +3053,7 @@ function purgeTrashEntriesInTransaction(
     );
     const shouldCleanSources =
       kind === 'agent' || kind === 'dsh' ? !sourceRevived : remainingRecords === 0;
-    if (agentKind && sourceRevived && item.recordIds !== null) {
+    if (agentKind && sourceRevived && (item.recordIds !== null || remainingRecords > 0)) {
       ctx.db.prepare('DELETE FROM deleted_session_costs WHERE key=?').run(key);
     }
     if (shouldCleanSources) {

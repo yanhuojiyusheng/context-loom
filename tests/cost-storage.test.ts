@@ -3283,6 +3283,17 @@ test('overview totals attach workspace cwd, preserve it across delete/purge, and
     assert.equal(alphaAfterPurge.totals[0]?.totalTokens, 1_100);
     assert.equal(alphaAfterPurge.totals[0]?.cwd, '/work/alpha');
 
+    // Warm the home index so the workspace fast path below is indexed rather than pending.
+    await fetch(`${baseUrl}/api/home/sessions?format=summary`);
+    const betaDeadline = Date.now() + 5_000;
+    while (Date.now() < betaDeadline) {
+      const probe = (await (
+        await fetch(`${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/beta')}`)
+      ).json()) as { stale?: boolean };
+      if (!probe.stale) break;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+
     // Verify fast indexed workspace overview works even when overview:snapshot is stale/pre-upgrade (no hasCwd)
     // and without re-running full-database listSessionCostTotals.
     const betaRes = await fetch(
