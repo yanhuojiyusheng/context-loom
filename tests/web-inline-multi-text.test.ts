@@ -1538,6 +1538,40 @@ test('普通早期删除后编辑后续消息仍显示内联缓存赚回提示',
   assert.match(estimateInlineCacheHint(1, 'short'), /约 \d+ 轮赚回/);
 });
 
+test('缩短较长英文普通消息文本时内联缓存提示为赚回而非净增体积', async () => {
+  // Longer English prose fixture; shortening gives server payback.
+  const original =
+    'Filter sessions by agent or project directory and sort by estimated cost. Open a session, switch from the conversation to a single request, and use the treemap to compare system instructions, tool definitions, and message history.';
+  const shortened = original.replace('and message history.', 'and history.');
+  const target = previewItem({
+    index: 0,
+    role: 'user',
+    originalText: original,
+    originalTokens: 43,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: {
+      baselineSource: 'pi-current',
+      totalOriginalTokens: 43,
+      totalEffectiveTokens: 43,
+      tokenDelta: 0,
+      earliestChangedIndex: null,
+      changedCount: 0,
+      deletedCount: 0,
+      modifiedCount: 0,
+      placeholderCount: 0,
+      strippedReasoningCount: 0,
+      unmatchedOps: 0,
+      cacheImpact: assumedCacheImpactFixture(),
+      items: [target],
+    },
+    messages: [{ role: 'user', content: original }],
+  });
+  const hint = estimateInlineCacheHint(0, shortened);
+  assert.match(hint, /约 \d+ 轮赚回/);
+  assert.doesNotMatch(hint, /净增体积|无法通过轮次回本/);
+});
+
 test('deletedCallIds 边界隐藏内联缓存提示', async () => {
   const modified = previewItem({
     index: 0,

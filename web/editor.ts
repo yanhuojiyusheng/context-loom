@@ -745,7 +745,9 @@ function estimateInlineCacheHint(
     item.status === 'placeholder' ||
     item.status === 'reasoning-stripped' ||
     Boolean(item.reasoningStripped) ||
-    Boolean(item.deletedCallIds?.length);
+    Boolean(item.deletedCallIds?.length) ||
+    item.hasReasoning ||
+    item.hasToolCalls;
   let earliestChangedItem: ContextEditPreviewItem | undefined;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -766,9 +768,16 @@ function estimateInlineCacheHint(
     return '';
   }
 
-  const origBlockTextTok = approxTokensClient(target.originalText);
-  const nonTextTok = Math.max(0, target.originalTokens - origBlockTextTok);
-  const nextTargetEff = approxTokensClient(nextFullText) + nonTextTok;
+  // preview.items uses real tokenizer counts. Scale the edited text in that same
+  // token basis instead of adding a chars/4 approximation to server token counts.
+  const nextTargetEff = nextFullText.length
+    ? target.originalText.length > 0
+      ? Math.max(
+          1,
+          Math.round((target.originalTokens * nextFullText.length) / target.originalText.length),
+        )
+      : Math.max(1, approxTokensClient(nextFullText))
+    : 0;
   const targetChanged = nextFullText !== target.originalText;
 
   let earliest: number | null = null;
@@ -796,11 +805,11 @@ function estimateInlineCacheHint(
       const effText = isTarget ? nextFullText : item.effectiveText;
       const prefixLen = commonPrefixLen(item.originalText, effText);
       const samePrefixTok =
-        prefixLen > 0
+        prefixLen > 0 && item.originalText.length > 0
           ? Math.min(
               item.originalTokens,
               eff,
-              approxTokensClient(item.originalText.slice(0, prefixLen)),
+              Math.max(1, Math.round((item.originalTokens * prefixLen) / item.originalText.length)),
             )
           : 0;
       invalidated += Math.max(0, eff - samePrefixTok);
