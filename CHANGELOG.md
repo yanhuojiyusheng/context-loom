@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### New Features
 
 - **OpenClaw native plugin, JSONL/SQLite history sync & unified Trash**: Context Loom now ships a zero-dependency native OpenClaw ESM plugin (`openclaw.plugin.json` + `dist/extensions/openclaw/plugin.js`, installable via `openclaw plugins install npm:context-loom --force --accept-capabilities`, ClawHub, or one-click **Settings → Agent Integrations**). It captures exact embedded provider payloads and applies non-destructive context edits via `before_model_request` (with immutable field guards and strict fail-open), falls back to observation-only capture via `llm_input`/`llm_output`/`model_call_ended`, syncs both per-agent SQLite (`openclaw-agent.sqlite`) and JSONL transcripts read-only into Home (skipping incognito sessions), and supports deferred native deletion via `openclaw sessions delete` upon permanent Trash purge or 7-day expiry.

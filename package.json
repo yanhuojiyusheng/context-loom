@@ -1,6 +1,6 @@
 {
   "name": "context-loom",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "description": "Local HTTP proxy, real-time context inspector, and non-destructive context editor for Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, Codex CLI, and OpenClaw",
   "author": "yanhuojiyusheng",
   "license": "SEE LICENSE IN LICENSE",
