@@ -6,7 +6,7 @@ import {
   previewContextEdit,
   rewriteRequestPayload,
 } from '../src/context-edit.ts';
-import { validateContextEditPlan } from '../src/context-edit-types.ts';
+import { type ContextEditOp, validateContextEditPlan } from '../src/context-edit-types.ts';
 import type { PiNativeContext } from '../src/pi-current.ts';
 import { piCurrentRequest } from '../src/pi-current-context.ts';
 import { requestContext } from '../src/protocol.ts';
@@ -331,6 +331,103 @@ test('Bug2: Responses pi-current legacy draft strip_reasoning removes the reason
     input.filter((item) => item.type === 'message' && item.role === 'assistant').length,
     1,
   );
+});
+
+test('legacy composite anchor grouped rewrite distinguishes strip-only from explicit delete', () => {
+  const payload = {
+    model: 'gpt-test',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'out' },
+    ],
+  };
+  const latestCanonical = requestContext(payload).messages as Record<string, unknown>[];
+  const piCanonical = canonicalOf(
+    snapshotOf('sys', [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'u2' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'call_1|fc_1', name: 'bash', arguments: {} }],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'call_1|fc_1',
+        toolName: 'bash',
+        content: [{ type: 'text', text: 'out' }],
+      },
+    ]),
+  );
+  const compositeKeep: ContextEditOp = {
+    id: 'keep-call',
+    op: 'keep',
+    anchor: { kind: 'tool_call', callId: 'call_1|fc_1' },
+  };
+  const expectedInputTypes = ['message', 'message', 'function_call', 'function_call_output'];
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const canonical = baselineSource === 'latest-request' ? latestCanonical : piCanonical;
+    const baseline = previewContextEdit(canonical, { presetIds: [], ops: [] }, { baselineSource });
+    const reasoningAnchor = baseline.items[2]?.anchor;
+    assert(reasoningAnchor, `${baselineSource} reasoning anchor`);
+    const legacyAnchor = withoutBaseline(reasoningAnchor);
+    const cases: Array<{ op: ContextEditOp; stripped: number; deleted: number }> = [
+      {
+        op: { id: 'strip-reasoning', op: 'strip_reasoning', anchor: legacyAnchor },
+        stripped: 1,
+        deleted: 0,
+      },
+      {
+        op: { id: 'delete-reasoning', op: 'delete', anchor: legacyAnchor },
+        stripped: 0,
+        deleted: 1,
+      },
+      {
+        op: { id: 'clear-reasoning', op: 'replace_text', anchor: legacyAnchor, text: '' },
+        stripped: 0,
+        deleted: 1,
+      },
+    ];
+    for (const testCase of cases) {
+      const plan: ContextEditPlan = { presetIds: [], ops: [testCase.op, compositeKeep] };
+      const preview = previewContextEdit(canonical, plan, { baselineSource });
+      const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+      if (baselineSource === 'pi-current') {
+        assertParity(preview, rewritten);
+        assert.equal(preview.unmatchedOps, 0);
+      } else {
+        assert.equal(preview.deletedCount, rewritten.summary.deletedCount);
+        assert.equal(preview.strippedReasoningCount, rewritten.summary.strippedReasoningCount);
+        assert.equal(preview.modifiedCount, rewritten.summary.modifiedCount);
+        assert.equal(preview.earliestChangedIndex, rewritten.summary.earliestChangedIndex);
+      }
+      assert.equal(preview.deletedCount, testCase.deleted, `${baselineSource} preview deleted`);
+      assert.equal(
+        preview.strippedReasoningCount,
+        testCase.stripped,
+        `${baselineSource} preview stripped`,
+      );
+      assert.equal(preview.modifiedCount, 0);
+      assert.equal(rewritten.changed, true);
+      assert.equal(rewritten.summary.deletedCount, testCase.deleted);
+      assert.equal(rewritten.summary.strippedReasoningCount, testCase.stripped);
+      assert.equal(rewritten.summary.modifiedCount, 0);
+      assert.equal(rewritten.summary.matchedOps, 2);
+      assert.equal(rewritten.summary.unmatchedOps, 0);
+      const outInput = rewritten.payload.input as Array<Record<string, unknown>>;
+      assert.deepEqual(
+        outInput.map((item) => item.type ?? item.role),
+        expectedInputTypes,
+      );
+    }
+  }
 });
 
 test('Bug2 adjacent: Responses pi-current legacy block tool_call delete keeps sibling call and reasoning', () => {
@@ -1642,6 +1739,63 @@ test('OpenAI Responses unknown raw item replace_text is a no-op in preview and r
               op: 'replace_text',
               anchor,
               text,
+            },
+          ],
+        };
+        assert.doesNotThrow(() => validateContextEditPlan(plan));
+        const preview = previewContextEdit(canonical, plan, { baselineSource });
+        const rewritten = rewriteRequestPayload(payload, plan, {
+          appliedRevision: 1,
+          baselineSource,
+        });
+        assertParity(preview, rewritten);
+        assert.equal(preview.changedCount, 0);
+        assert.equal(preview.deletedCount, 0);
+        assert.equal(preview.modifiedCount, 0);
+        assert.equal(preview.placeholderCount, 0);
+        assert.equal(preview.strippedReasoningCount, 0);
+        assert.equal(preview.earliestChangedIndex, null);
+        assert.equal(preview.items[index]?.status, 'unchanged');
+        assert.equal(rewritten.changed, false);
+        assert.equal(rewritten.summary.matchedOps, 1);
+        assert.equal(rewritten.summary.unmatchedOps, 0);
+        assert.equal(rewritten.summary.deletedCount, 0);
+        assert.equal(rewritten.summary.modifiedCount, 0);
+        assert.equal(rewritten.summary.placeholderCount, 0);
+        assert.equal(rewritten.summary.strippedReasoningCount, 0);
+        assert.equal(rewritten.summary.insertedCount, 0);
+        assert.equal(rewritten.summary.earliestChangedIndex, null);
+        assert.deepEqual(rewritten.payload, payload);
+      }
+    }
+  }
+});
+
+test('OpenAI Responses unknown raw item placeholder is a no-op in preview and rewrite', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+      { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+      { type: 'summary_text', id: 'sum_1', text: 'old-whitelist-type' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const baseline = previewContextEdit(canonical, { presetIds: [], ops: [] }, { baselineSource });
+    for (const index of [1, 2]) {
+      const anchor = baseline.items[index]?.anchor as ContextAnchor;
+      assert(anchor);
+      for (const text of [undefined, 'REPLACED'] as const) {
+        const plan: ContextEditPlan = {
+          presetIds: [],
+          ops: [
+            {
+              id: `placeholder-unknown-${baselineSource}-${index}-${text === undefined ? 'default' : 'text'}`,
+              op: 'placeholder',
+              anchor,
+              ...(text !== undefined ? { text } : {}),
             },
           ],
         };

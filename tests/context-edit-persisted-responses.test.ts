@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { ContextAnchor, ContextEditPlan } from '../src/context-edit.ts';
 import { createLoomServer } from '../src/server.ts';
@@ -279,6 +280,42 @@ for (const stream of [false, true]) {
         assert.deepEqual(native.forwardedRequest.input, followupPayload.input);
       }
 
+      for (const text of [undefined, 'PLACEHOLDER'] as const) {
+        const placeholderPut = await putPlan({
+          presetIds: [],
+          ops: [
+            {
+              id: `placeholder-unknown-${text === undefined ? 'default' : 'text'}`,
+              op: 'placeholder',
+              anchor: unknownAnchor,
+              ...(text !== undefined ? { text } : {}),
+            },
+          ],
+        });
+        assert.equal(placeholderPut.preview.changedCount, 0);
+        assert.equal(placeholderPut.preview.deletedCount, 0);
+        assert.equal(placeholderPut.preview.modifiedCount, 0);
+        assert.equal(placeholderPut.preview.placeholderCount, 0);
+        assert.equal(placeholderPut.preview.strippedReasoningCount, 0);
+        assert.equal(placeholderPut.preview.earliestChangedIndex, null);
+        assert.equal(placeholderPut.preview.items[2]?.status ?? 'unchanged', 'unchanged');
+
+        const { detail, native } = await sendFollowup();
+        assert.deepEqual(receivedBodies.at(-1)?.input, followupPayload.input);
+        assert.equal(detail.forwardedSame, true);
+        assert.equal(detail.contextEdit.changed, false);
+        assert.equal(detail.contextEdit.matchedOps, 1);
+        assert.equal(detail.contextEdit.unmatchedOps, 0);
+        assert.equal(detail.contextEdit.deletedCount, 0);
+        assert.equal(detail.contextEdit.modifiedCount, 0);
+        assert.equal(detail.contextEdit.placeholderCount, 0);
+        assert.equal(detail.contextEdit.strippedReasoningCount, 0);
+        assert.equal(detail.contextEdit.insertedCount, 0);
+        assert.equal(detail.contextEdit.earliestChangedIndex, null);
+        assert.deepEqual(native.request.input, followupPayload.input);
+        assert.deepEqual(native.forwardedRequest.input, followupPayload.input);
+      }
+
       const stripPut = await putPlan({
         presetIds: [],
         ops: [{ id: 'strip-reasoning', op: 'strip_reasoning', anchor: reasoningAnchor }],
@@ -368,3 +405,212 @@ for (const stream of [false, true]) {
     }
   });
 }
+
+test('persisted legacy draft with composite Pi anchor counts reasoning-only strip as stripped', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-persisted-legacy-strip-'));
+  const receivedBodies: Record<string, unknown>[] = [];
+  const reasoningItem = {
+    type: 'reasoning',
+    id: 'rs_1',
+    summary: [{ type: 'summary_text', text: 'secret thoughts' }],
+  };
+  const functionCallItem = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_1',
+    name: 'bash',
+    arguments: '{}',
+  };
+  const functionCallOutputItem = {
+    type: 'function_call_output',
+    call_id: 'call_1',
+    output: 'out',
+  };
+  const userMessage = (text: string) => ({
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_text', text }],
+  });
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    input: [
+      userMessage('u1'),
+      reasoningItem,
+      userMessage('u2'),
+      functionCallItem,
+      functionCallOutputItem,
+      userMessage('u3'),
+    ],
+  };
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              id: `msg-${receivedBodies.length}`,
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+            },
+          ],
+          usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        }),
+      );
+    });
+  });
+  let loom = createLoomServer({ dataDir: dir });
+  const sessionId = 'legacy-composite-strip-session';
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    let loomBase = await listen(loom);
+    const proxyUrl = () => `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`;
+    const send = async () => {
+      const res = await fetch(proxyUrl(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+      const id = res.headers.get('x-loom-record-id') ?? '';
+      assert.ok(id);
+      return id;
+    };
+
+    const firstRecord = await send();
+    await waitRecord(loomBase, firstRecord);
+    assert.equal(receivedBodies.length, 1);
+
+    const previewRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+    );
+    assert.equal(previewRes.status, 200);
+    const edit = (await previewRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: ContextAnchor; originalText: string }>;
+      };
+    };
+    assert.equal(edit.preview.baselineSource, 'latest-request');
+    const reasoningView = edit.preview.items.find(
+      (item) =>
+        item.anchor.kind === 'message' &&
+        item.anchor.role === 'assistant' &&
+        item.originalText === '',
+    );
+    assert(reasoningView);
+    const legacyReasoningAnchor = { ...reasoningView.anchor } as Record<string, unknown>;
+    delete legacyReasoningAnchor.baseline;
+    const legacyPlan = {
+      presetIds: [],
+      ops: [
+        {
+          id: 'strip-legacy-reasoning',
+          op: 'strip_reasoning',
+          anchor: legacyReasoningAnchor,
+        },
+        {
+          id: 'keep-legacy-call',
+          op: 'keep',
+          anchor: { kind: 'tool_call', callId: 'call_1|fc_1' },
+        },
+      ],
+    };
+
+    await closeLoom(loom);
+    const db = new DatabaseSync(join(dir, 'loom.sqlite'));
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO context_edits
+         (session_id, enabled, draft_json, active_json, draft_revision, active_revision, updated_at, applied_at)
+       VALUES (?, 1, ?, ?, 1, 1, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         enabled = 1,
+         draft_json = excluded.draft_json,
+         active_json = excluded.active_json,
+         draft_revision = excluded.draft_revision,
+         active_revision = excluded.active_revision,
+         updated_at = excluded.updated_at,
+         applied_at = excluded.applied_at`,
+    ).run(sessionId, JSON.stringify(legacyPlan), JSON.stringify(legacyPlan), now, now);
+    db.close();
+
+    loom = createLoomServer({ dataDir: dir });
+    await loom.ready();
+    loomBase = await listen(loom);
+    const latestRes = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+    );
+    assert.equal(latestRes.status, 200);
+    const latest = (await latestRes.json()) as {
+      preview: {
+        baselineSource: string;
+        deletedCount: number;
+        modifiedCount: number;
+        placeholderCount: number;
+        strippedReasoningCount: number;
+        items: Array<{ status?: string }>;
+      };
+    };
+    assert.equal(latest.preview.baselineSource, 'latest-request');
+    assert.equal(latest.preview.deletedCount, 0);
+    assert.equal(latest.preview.modifiedCount, 0);
+    assert.equal(latest.preview.placeholderCount, 0);
+    assert.equal(latest.preview.strippedReasoningCount, 1);
+    assert.equal(
+      latest.preview.items.filter((item) => item.status === 'reasoning-stripped').length,
+      1,
+    );
+
+    const recordId = await send();
+    const detail = (await waitRecord(loomBase, recordId)) as {
+      forwardedSame: boolean;
+      contextEdit: {
+        changed: boolean;
+        matchedOps: number;
+        unmatchedOps: number;
+        deletedCount: number;
+        modifiedCount: number;
+        placeholderCount: number;
+        strippedReasoningCount: number;
+        insertedCount: number;
+        earliestChangedIndex: number | null;
+      };
+    };
+    const expectedInput = [
+      payload.input[0],
+      payload.input[2],
+      payload.input[3],
+      payload.input[4],
+      payload.input[5],
+    ];
+    assert.deepEqual(receivedBodies.at(-1)?.input, expectedInput);
+    assert.equal(detail.forwardedSame, false);
+    assert.equal(detail.contextEdit.changed, true);
+    assert.equal(detail.contextEdit.matchedOps, 2);
+    assert.equal(detail.contextEdit.unmatchedOps, 0);
+    assert.equal(detail.contextEdit.deletedCount, 0);
+    assert.equal(detail.contextEdit.modifiedCount, 0);
+    assert.equal(detail.contextEdit.placeholderCount, 0);
+    assert.equal(detail.contextEdit.strippedReasoningCount, 1);
+    assert.equal(detail.contextEdit.insertedCount, 0);
+    assert.equal(detail.contextEdit.earliestChangedIndex, 1);
+  } finally {
+    await closeLoom(loom).catch(() => {});
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Context editing now treats custom placeholders on unsupported Responses items as safe no-ops without modifying the item or forwarded payload, and counts strip-only removal of legacy grouped reasoning messages as stripped rather than deleted.
 - Context editing now restores Responses reasoning and unsupported-item semantics from persisted response output for latest-request baselines, keeping previews aligned with forwarded requests after storage reloads.
 - Context editing now strips message-level reasoning fields (`reasoning`, `reasoning_content`, `reasoning_text`, and `reasoning_details`) on Anthropic requests in both the strip-old-reasoning preset and manual `strip_reasoning` edits, keeping previews and forwarded requests aligned. Text edits on raw unsupported Responses items such as `web_search_call` are safe no-ops in previews and forwarded requests, preserving the original item without reporting a modification.
 - Context editing ignores empty Chat reasoning fields. Previews match forwarded requests when stripping reasoning from Chat messages with no body or Responses items with empty summaries. Removing a paired tool result now preserves replacement text for the corresponding Responses function call.

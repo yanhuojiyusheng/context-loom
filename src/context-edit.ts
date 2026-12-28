@@ -552,6 +552,7 @@ export function previewContextEdit(
   const roles: string[] = [];
   const anchors: ContextAnchor[] = [];
   const piCurrentBaseline = options.baselineSource === 'pi-current';
+  const legacyCompositePi = piCurrentBaseline && !plan.baselineSource && hasCompositePiAnchor(plan);
   const baselineSource =
     options.baselineSource === 'pi-current' || options.baselineSource === 'latest-request'
       ? options.baselineSource
@@ -724,6 +725,7 @@ export function previewContextEdit(
           }
         }
         const emptyAfterStrip =
+          !legacyCompositePi &&
           !isResponsesReasoningMessage(msg) &&
           isEmptyMessageContent(workingContents[i]) &&
           extractToolCallIds(msg).length === 0;
@@ -889,6 +891,7 @@ export function previewContextEdit(
     const messageManualList = blockOpsHandledAnchor.has(messageAnchorKey) ? [] : manualList;
     for (const op of messageManualList) {
       matchedOpIds.add(op.id);
+      if (op.op === 'placeholder' && isResponsesUnknownInputMessage(msg)) continue;
       if (op.op === 'keep') {
         reasoningStrippedByMsg.delete(i);
         itemActions[i] = { status: 'unchanged', opId: op.id, source: 'manual', kept: true };
@@ -997,6 +1000,7 @@ export function previewContextEdit(
             }
           }
           const emptyAfterStrip =
+            !legacyCompositePi &&
             !isResponsesReasoningMessage(msg) &&
             isEmptyMessageContent(workingContents[i]) &&
             calls.length === 0;
@@ -2578,6 +2582,7 @@ interface ResponsesRewriteGroup {
   cid?: string;
   shortCid?: string;
   deleted: boolean;
+  deletedByStrip: boolean;
   deletedItems: Set<number>;
   deletedCalls: Set<string>;
   modifiedContrib: number;
@@ -2606,6 +2611,14 @@ function responsesReasoningText(item: Record<string, unknown>): string {
     : summaryText || contentText;
 }
 
+function hasCompositePiAnchor(plan: ContextEditPlan): boolean {
+  return plan.ops.some(
+    (op) =>
+      (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
+      op.anchor.callId.includes('|'),
+  );
+}
+
 function shouldUseGroupedResponsesRewrite(
   plan: ContextEditPlan,
   baselineSource: ContextBaseline | undefined,
@@ -2616,15 +2629,7 @@ function shouldUseGroupedResponsesRewrite(
   // both the merged Pi-current turn and a latest-request item. Composite Pi call ids
   // (shortId|itemId) only exist in the Pi-current canonical baseline, so they remain a
   // structural signal; everything else stays on the per-item path to avoid over-deletion.
-  for (const op of plan.ops) {
-    if (
-      (op.anchor.kind === 'tool_call' || op.anchor.kind === 'tool_result') &&
-      op.anchor.callId.includes('|')
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return hasCompositePiAnchor(plan);
 }
 
 function rewriteOpenAiResponsesGrouped(
@@ -2634,6 +2639,7 @@ function rewriteOpenAiResponsesGrouped(
   rules: readonly ContextPresetRule[],
   settings: LoomSettings,
   base: AppliedContextEditSummary,
+  baselineSource: ContextBaseline | undefined,
 ): ContextRewriteResult {
   const { byAnchor } = indexManualOps(plan.ops);
   const items = rawItems.map((item) => ({ ...item }));
@@ -2805,6 +2811,7 @@ function rewriteOpenAiResponsesGrouped(
         reasoningIndexes,
         hasReasoning: reasoningIndexes.length > 0,
         deleted: false,
+        deletedByStrip: false,
         deletedItems: new Set<number>(),
         deletedCalls: new Set<string>(),
         modifiedContrib: 0,
@@ -2841,6 +2848,7 @@ function rewriteOpenAiResponsesGrouped(
         cid,
         shortCid,
         deleted: false,
+        deletedByStrip: false,
         deletedItems: new Set<number>(),
         deletedCalls: new Set<string>(),
         modifiedContrib: 0,
@@ -2867,6 +2875,7 @@ function rewriteOpenAiResponsesGrouped(
       reasoningIndexes: [],
       hasReasoning: hasReasoningBlock(item),
       deleted: false,
+      deletedByStrip: false,
       deletedItems: new Set<number>(),
       deletedCalls: new Set<string>(),
       modifiedContrib: 0,
@@ -2935,6 +2944,7 @@ function rewriteOpenAiResponsesGrouped(
     );
     if (!assistantHasContent(g) && !hasRemainingCalls) {
       g.deleted = true;
+      g.deletedByStrip = true;
       for (const call of g.calls) pairedCallIds.add(call.cid);
     }
   };
@@ -2989,11 +2999,15 @@ function rewriteOpenAiResponsesGrouped(
       if (
         g.deleted &&
         !(g.kind === 'assistant' && (op.op === 'replace_text' || op.op === 'placeholder'))
-      )
+      ) {
+        if (op.op === 'delete' || (op.op === 'replace_text' && isEmptyMessageContent(op.text)))
+          g.deletedByStrip = false;
         continue;
+      }
       if (g.kind === 'assistant') {
         if (op.op === 'delete') {
           g.deleted = true;
+          g.deletedByStrip = false;
           for (const call of g.calls) pairedCallIds.add(call.cid);
           markChange(gi + indexOffset);
         } else if (op.op === 'placeholder') {
@@ -3006,6 +3020,7 @@ function rewriteOpenAiResponsesGrouped(
                 });
           applyAssistantText(g, text);
           g.deleted = false;
+          g.deletedByStrip = false;
           g.placeholderContrib += 1;
           markChange(gi + indexOffset);
         } else if (op.op === 'replace_text') {
@@ -3018,9 +3033,11 @@ function rewriteOpenAiResponsesGrouped(
           );
           if (!assistantHasContent(g) && !hasRemainingCalls) {
             g.deleted = true;
+            g.deletedByStrip = false;
             for (const call of g.calls) pairedCallIds.add(call.cid);
           } else {
             g.deleted = false;
+            g.deletedByStrip = false;
             g.modifiedContrib += 1;
           }
           markChange(gi + indexOffset);
@@ -3034,6 +3051,7 @@ function rewriteOpenAiResponsesGrouped(
         const item = items[g.indexes[0] as number] as Record<string, unknown>;
         if (op.op === 'delete') {
           g.deleted = true;
+          g.deletedByStrip = false;
           if (g.cid) pairedCallIds.add(g.cid);
           markChange(gi + indexOffset);
         } else if (op.op === 'placeholder') {
@@ -3052,6 +3070,7 @@ function rewriteOpenAiResponsesGrouped(
           item.output = replaceTextInContent(item.output, op.text, 'input_text');
           if (isEmptyMessageContent(item.output)) {
             g.deleted = true;
+            g.deletedByStrip = false;
             if (g.cid) pairedCallIds.add(g.cid);
           } else {
             g.modifiedContrib += 1;
@@ -3061,9 +3080,14 @@ function rewriteOpenAiResponsesGrouped(
       } else {
         const item = items[g.indexes[0] as number] as Record<string, unknown>;
         const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
-        if (op.op === 'replace_text' && isResponsesUnknownInputItem(item)) continue;
+        if (
+          (op.op === 'replace_text' || op.op === 'placeholder') &&
+          isResponsesUnknownInputItem(item)
+        )
+          continue;
         if (op.op === 'delete') {
           g.deleted = true;
+          g.deletedByStrip = false;
           for (const call of extractToolCallIds(item)) pairedCallIds.add(call.id);
           markChange(gi + indexOffset);
         } else if (op.op === 'placeholder') {
@@ -3085,8 +3109,10 @@ function rewriteOpenAiResponsesGrouped(
             ? replaceSystemContent(item.content, op.text, op.partIndex)
             : replaceTextInContent(item.content, op.text, partType);
           if (systemLike) systemContentEdited = true;
-          if (isEmptyMessageContent(item.content)) g.deleted = true;
-          else g.modifiedContrib += 1;
+          if (isEmptyMessageContent(item.content)) {
+            g.deleted = true;
+            g.deletedByStrip = false;
+          } else g.modifiedContrib += 1;
           markChange(gi + indexOffset);
         } else if (op.op === 'strip_reasoning') {
           if (hasReasoningBlock(item)) {
@@ -3138,6 +3164,7 @@ function rewriteOpenAiResponsesGrouped(
     if (g.deleted) continue;
     if (g.kind === 'tool_result' && g.cid && pairedCallIds.has(g.cid)) {
       g.deleted = true;
+      g.deletedByStrip = false;
       markChange(gi + indexOffset);
       continue;
     }
@@ -3153,6 +3180,7 @@ function rewriteOpenAiResponsesGrouped(
         const visible = assistantVisibleText(g);
         if (dropped.length === g.calls.length && !visible.trim()) {
           g.deleted = true;
+          g.deletedByStrip = false;
         } else {
           g.modifiedContrib += 1;
         }
@@ -3239,7 +3267,8 @@ function rewriteOpenAiResponsesGrouped(
   let strippedReasoningCount = 0;
   for (const g of groups) {
     if (g.deleted) {
-      deletedCount++;
+      if (g.deletedByStrip && baselineSource !== 'pi-current') strippedReasoningCount++;
+      else deletedCount++;
       continue;
     }
     modifiedCount += g.modifiedContrib;
@@ -3293,7 +3322,15 @@ function rewriteOpenAiResponses(
       : [];
   const initialItems = rawInput.map((item) => ({ ...object(item) }));
   if (shouldUseGroupedResponsesRewrite(plan, baselineSource)) {
-    return rewriteOpenAiResponsesGrouped(payload, initialItems, plan, rules, settings, base);
+    return rewriteOpenAiResponsesGrouped(
+      payload,
+      initialItems,
+      plan,
+      rules,
+      settings,
+      base,
+      baselineSource,
+    );
   }
 
   const { byAnchor, inserts } = indexManualOps(plan.ops);
@@ -3491,6 +3528,7 @@ function rewriteOpenAiResponses(
           dropCallIds.add(anchor.callId);
         markChange(i + indexOffset);
       } else if (op.op === 'placeholder') {
+        if (isResponsesUnknownInputItem(item)) continue;
         let count = 1;
         if (item.type === 'function_call_output') {
           const replaced = placeholderMessageContent(
