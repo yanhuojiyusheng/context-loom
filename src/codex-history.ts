@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -406,7 +406,9 @@ export async function discoverCodexSessionArtifacts(
   const seenResolvedRoots = new Set<string>();
 
   for (const root of roots) {
-    const st = await lstat(root).catch(() => null);
+    // Follow a configured root that is itself a symlink/junction; nested files and
+    // directories are still checked without following links by collectRolloutFiles().
+    const st = await stat(root).catch(() => null);
     if (!st?.isDirectory()) {
       missingRoots.push(root);
       continue;
