@@ -954,7 +954,8 @@ export class PiSync {
     this.timer.unref();
   }
   async status(): Promise<PiSyncState | undefined> {
-    const saved = await this.storage.getPiSyncState();
+    const wasRunning = Boolean(this.running);
+    let saved = await this.storage.getPiSyncState();
     if (this.running) {
       if (saved && (saved.phase === 'scanning' || saved.phase === 'importing')) return saved;
       return {
@@ -964,6 +965,20 @@ export class PiSync {
         error: saved?.error ?? null,
         ...(saved?.failures ? { failures: saved.failures } : {}),
       };
+    }
+    if (wasRunning && saved && (saved.phase === 'scanning' || saved.phase === 'importing')) {
+      // The scan finished while we were awaiting the first snapshot; re-read its final state.
+      saved = await this.storage.getPiSyncState();
+      if (this.running) {
+        if (saved && (saved.phase === 'scanning' || saved.phase === 'importing')) return saved;
+        return {
+          phase: 'scanning',
+          completed: saved?.completed ?? 0,
+          failed: saved?.failed ?? 0,
+          error: saved?.error ?? null,
+          ...(saved?.failures ? { failures: saved.failures } : {}),
+        };
+      }
     }
     if (!saved || (saved.phase !== 'scanning' && saved.phase !== 'importing')) return saved;
     return {

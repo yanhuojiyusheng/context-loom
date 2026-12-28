@@ -643,3 +643,42 @@ test('targeted scan on another root keeps retained absent failures non-blocking'
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('status() re-reads final idle state instead of reporting false interruption when scan finishes mid-poll', async () => {
+  let reads = 0;
+  let releaseFirstRead!: () => void;
+  const firstReadGate = new Promise<void>((resolve) => {
+    releaseFirstRead = resolve;
+  });
+  let finishRun!: () => void;
+  const runDone = new Promise<void>((resolve) => {
+    finishRun = resolve;
+  });
+
+  const fakeStorage = {
+    async getPiSyncState() {
+      reads++;
+      if (reads === 1) {
+        await firstReadGate;
+        return { phase: 'scanning' as const, completed: 0, failed: 0, error: null, failures: [] };
+      }
+      return { phase: 'idle' as const, completed: 1, failed: 0, error: null, failures: [] };
+    },
+  } as unknown as AsyncStorage;
+
+  const sync = new PiSync(fakeStorage, { roots: [] });
+  const internal = sync as unknown as { running: Promise<void> | undefined };
+  internal.running = runDone;
+
+  const statusPromise = sync.status();
+  // Simulate the scan finishing and clearing `this.running` before the first getPiSyncState resolves.
+  internal.running = undefined;
+  finishRun();
+  releaseFirstRead();
+
+  const state = await statusPromise;
+  assert.equal(state?.phase, 'idle');
+  assert.equal(state?.completed, 1);
+  assert.equal(state?.error, null);
+  assert.equal(reads, 2);
+});

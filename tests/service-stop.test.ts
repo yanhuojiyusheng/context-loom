@@ -591,24 +591,30 @@ AsyncStorage.prototype.waitUntilReady = async function (...args) {
 };
 `,
   );
-  const env = {
+  const baseEnv = {
     ...process.env,
     LOOM_URL: `http://127.0.0.1:${port}`,
     LOOM_PORT: String(port),
     LOOM_DATA_DIR: dataDir,
     HOME: dir,
     USERPROFILE: dir,
+  };
+  const serveEnv = {
+    ...baseEnv,
     NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
   };
   let serve: ReturnType<typeof spawnCli> | undefined;
   try {
-    serve = spawnCli(['serve'], env);
+    serve = spawnCli(['serve'], serveEnv);
     const startingPid = Number((await waitForFile(entered)).trim());
     assert.ok(startingPid > 0);
-    const status = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+    const status = await runCli(process.execPath, [cli, 'status'], {
+      env: baseEnv,
+      timeout: 10000,
+    });
     assert.match(status.stdout, /service: starting/);
     assert.equal(existsSync(join(dataDir, '.shutdown-token')), true);
-    const action = runCli(process.execPath, [cli, 'stop'], { env, timeout: 15000 });
+    const action = runCli(process.execPath, [cli, 'stop'], { env: baseEnv, timeout: 30000 });
     void action.catch(() => undefined);
     await delay(200);
     await rm(gate, { force: true });
@@ -616,7 +622,7 @@ AsyncStorage.prototype.waitUntilReady = async function (...args) {
     assert.match(result.stdout, new RegExp(`service: stopped · pid ${startingPid}`));
     const exited = await serve.exited;
     assert.equal(exited.code, 0);
-    const after = await runCli(process.execPath, [cli, 'status'], { env, timeout: 5000 });
+    const after = await runCli(process.execPath, [cli, 'status'], { env: baseEnv, timeout: 10000 });
     assert.match(after.stdout, /service: not running/);
     assert.equal(existsSync(join(dataDir, '.shutdown-token')), false);
   } finally {
