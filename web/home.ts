@@ -3576,6 +3576,18 @@ function renderHomeSummary(): void {
     if (options.isNewestInGroup) {
       title.append(node('small', t('最新', 'Latest'), 'session-dup-latest-badge'));
     }
+    if (data.agentSource?.truncated || data.dshSource?.truncated) {
+      const truncatedBadge = node(
+        'small',
+        t('历史已截断', 'History truncated'),
+        'session-quick-badge',
+      );
+      truncatedBadge.title = t(
+        '来源转录文件超过读取上限，仅展示已读取部分的历史记录。',
+        'The source transcript exceeds the read limit; only the read portion of the history is shown.',
+      );
+      title.append(truncatedBadge);
+    }
     if (data.workspaceStatus === 'missing') {
       title.append(node('small', t('目录不存在', 'Missing dir'), 'session-quick-badge'));
     } else if (data.workspaceStatus === 'temporary') {

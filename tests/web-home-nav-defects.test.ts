@@ -360,6 +360,59 @@ test('home summary overview keeps Pi history overlap hint when filter excludes P
   assert.match(overview, /可能重复计入/);
 });
 
+test('home summary marks truncated agent and legacy DSH history rows without affecting normal sessions', async () => {
+  const view = await page({
+    summary: () =>
+      summaryPage([
+        {
+          ...row('s-agent', 's-agent', 1, '2026-01-02T00:00:00Z'),
+          agentSource: {
+            agent: 'antigravity',
+            id: 'a1',
+            path: '/tmp/a.jsonl',
+            dir: '/tmp',
+            root: '/tmp',
+            backend: 'jsonl',
+            artifactKind: 'file',
+            status: 'available',
+            replies: 1,
+            truncated: true,
+          },
+        },
+        {
+          ...row('s-dsh', 's-dsh', 1, '2026-01-03T00:00:00Z'),
+          dshSource: {
+            id: 'd1',
+            path: '/tmp/d.jsonl',
+            dir: '/tmp',
+            root: '/tmp',
+            backend: 'jsonl',
+            status: 'available',
+            replies: 1,
+            truncated: true,
+          },
+        },
+        row('s-normal', 's-normal', 1, '2026-01-04T00:00:00Z'),
+      ]),
+  });
+  await settle();
+  const renderedRows = view.el('sessions').children;
+  const rowBySession = (sessionId: string) =>
+    renderedRows.find((item) => item.text().includes(`Session ${sessionId}`));
+  const agentRow = rowBySession('s-agent');
+  const dshRow = rowBySession('s-dsh');
+  const normalRow = rowBySession('s-normal');
+  assert.ok(agentRow && dshRow && normalRow);
+  assert.match(agentRow.text(), /历史已截断/);
+  assert.match(dshRow.text(), /历史已截断/);
+  assert.doesNotMatch(normalRow.text(), /历史已截断/);
+  const badge = descendants(agentRow).find((item) =>
+    item.className.split(' ').includes('session-quick-badge'),
+  );
+  assert.ok(badge);
+  assert.match(badge.title, /超过读取上限/);
+});
+
 test('mixed delete failures show Pi file errors before active session blocks', async () => {
   const group = {
     groupKey: 'a',
