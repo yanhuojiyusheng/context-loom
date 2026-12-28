@@ -10874,3 +10874,209 @@ test('trash view shows batch restore button on selection and posts selected or a
     't-pi',
   ]);
 });
+
+test('selecting a workspace updates home overview statistics, model chart, and table together', async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const basePath = '/api/home/sessions?page=0&limit=20&sort=updated&dir=desc&format=summary';
+  const alphaPath = `${basePath}&cwd=${encodeURIComponent('/work/alpha')}`;
+  const nonePath = `${basePath}&cwd=__none__`;
+  const workspaces = [
+    { cwd: '/work/alpha', count: 1, updated: '2026-12-28T00:00:02Z' },
+    { cwd: '/work/beta', count: 1, updated: '2026-12-28T00:00:01Z' },
+    { cwd: null, count: 1, updated: '2026-12-28T00:00:00Z' },
+  ];
+  const makeRow = (id: string, cwd: string | null, title: string, tokens: number) => ({
+    key: `session:${id}`,
+    sessionId: id,
+    sourceId: null,
+    cwd,
+    sessionName: title,
+    firstUser: title,
+    requests: 1,
+    incomplete: 0,
+    tokens,
+    tokensKnown: 1,
+    cost: 0,
+    costKnown: 1,
+    costTotal: 1,
+    model: 'gpt-5',
+    updated: '2026-12-28T00:00:01Z',
+    source: null,
+  });
+  const rowAlpha = makeRow('alpha-1', '/work/alpha', 'Alpha Session', 1000);
+  const rowBeta = makeRow('beta-1', '/work/beta', 'Beta Session', 4000);
+  const rowNone = makeRow('none-1', null, 'No Workspace Session', 500);
+
+  const overviewTotals = [
+    {
+      cwd: '/work/alpha',
+      amount: 1.5,
+      covered: 1,
+      count: 1,
+      inputTokens: 800,
+      outputTokens: 200,
+      totalTokens: 1000,
+      cachedTokens: 400,
+      pairedInputTokens: 800,
+      inputCount: 1,
+      outputCount: 1,
+      totalCount: 1,
+      cachedCount: 1,
+      modelUsage: [
+        {
+          day: today,
+          provider: 'openai',
+          model: 'gpt-5',
+          tokens: 1000,
+          tokenCount: 1,
+          amount: 1.5,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+    {
+      cwd: '/work/beta',
+      amount: 6.0,
+      covered: 1,
+      count: 1,
+      inputTokens: 3200,
+      outputTokens: 800,
+      totalTokens: 4000,
+      cachedTokens: 0,
+      pairedInputTokens: 3200,
+      inputCount: 1,
+      outputCount: 1,
+      totalCount: 1,
+      cachedCount: 1,
+      modelUsage: [
+        {
+          day: today,
+          provider: 'anthropic',
+          model: 'claude-sonnet',
+          tokens: 4000,
+          tokenCount: 1,
+          amount: 6.0,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+    {
+      amount: 0.5,
+      covered: 1,
+      count: 1,
+      inputTokens: 400,
+      outputTokens: 100,
+      totalTokens: 500,
+      cachedTokens: 0,
+      pairedInputTokens: 400,
+      inputCount: 1,
+      outputCount: 1,
+      totalCount: 1,
+      cachedCount: 1,
+      modelUsage: [
+        {
+          day: today,
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          tokens: 500,
+          tokenCount: 1,
+          amount: 0.5,
+          costCount: 1,
+          count: 1,
+        },
+      ],
+    },
+  ];
+
+  const app = await page('', [], undefined, [], {
+    '/api/home/overview': () => ({
+      totals: overviewTotals,
+      generatedAt: '2026-12-28T00:00:05Z',
+      stale: false,
+      error: null,
+    }),
+    [basePath]: () => ({
+      format: 'summary',
+      total: 3,
+      trashTotal: 0,
+      selectableTotal: 3,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 3,
+      workspaces,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowAlpha, rowBeta, rowNone],
+    }),
+    [alphaPath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowAlpha],
+    }),
+    [nonePath]: () => ({
+      format: 'summary',
+      total: 1,
+      trashTotal: 0,
+      selectableTotal: 1,
+      selectablePiTotal: 0,
+      selectableLoomTotal: 1,
+      workspaces,
+      stale: false,
+      pending: 0,
+      hidden: [],
+      rows: [rowNone],
+    }),
+  });
+
+  // 1. All workspaces -> total tokens = 5,500 (5.5K), cost = $8.00, all 3 providers present
+  const overviewTextAll = app.el('home-overview').text();
+  assert.match(overviewTextAll, /所有会话总览/);
+  assert.match(overviewTextAll, /5\.5K|5,500/);
+  assert.match(overviewTextAll, /\$8\.00/);
+
+  // 2. Select /work/alpha -> overview switches to workspace stats (1,000 tokens, 50.0% cache, $1.50) and table shows only Alpha
+  const select = app.el('session-workspace');
+  select.value = '/work/alpha';
+  select.listeners.change?.();
+  await tick();
+  await tick();
+  const overviewTextAlpha = app.el('home-overview').text();
+  assert.match(overviewTextAlpha, /工作目录总览/);
+  assert.match(overviewTextAlpha, /1,000/);
+  assert.match(overviewTextAlpha, /50\.0%/);
+  assert.match(overviewTextAlpha, /\$1\.50/);
+  assert.doesNotMatch(overviewTextAlpha, /\$8\.00/);
+  assert.match(app.el('sessions').text(), /Alpha Session/);
+  assert.doesNotMatch(app.el('sessions').text(), /Beta Session/);
+
+  // 3. Select __none__ (no workspace) -> overview shows only 500 tokens / $0.50 and table shows No Workspace Session
+  select.value = '__none__';
+  select.listeners.change?.();
+  await tick();
+  await tick();
+  const overviewTextNone = app.el('home-overview').text();
+  assert.match(overviewTextNone, /工作目录总览/);
+  assert.match(overviewTextNone, /500/);
+  assert.match(overviewTextNone, /\$0\.50/);
+  assert.match(app.el('sessions').text(), /No Workspace Session/);
+  assert.doesNotMatch(app.el('sessions').text(), /Alpha Session/);
+
+  // 4. Reset to all workspaces -> overview restores full totals ($8.00)
+  select.value = '';
+  select.listeners.change?.();
+  await tick();
+  await tick();
+  const overviewTextReset = app.el('home-overview').text();
+  assert.match(overviewTextReset, /所有会话总览/);
+  assert.match(overviewTextReset, /\$8\.00/);
+});

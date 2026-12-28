@@ -26,6 +26,7 @@ import { object } from './protocol.ts';
 import { readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
+import { filterOverviewTotalsByCwd } from './storage-costs.ts';
 import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
 import type { PreservedPiArchive } from './storage-home.ts';
 
@@ -1921,10 +1922,18 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       return true;
     }
     if (req.method === 'GET' && path === '/api/home/overview') {
+      const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const cwd = (params.get('cwd') ?? '').trim();
+      if (cwd.length > 1000) {
+        json(res, 400, { error: 'Invalid cwd' });
+        return true;
+      }
       const snapshot = await readHomeOverview();
       const refreshing = refreshHomeOverview();
       await sendJson(res, 200, {
         ...snapshot,
+        totals: cwd ? filterOverviewTotalsByCwd(snapshot.totals, cwd) : snapshot.totals,
+        ...(cwd ? { cwd } : {}),
         stale: snapshot.stale || refreshing,
         refreshing,
         error: overviewError,

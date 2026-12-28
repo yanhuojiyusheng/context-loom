@@ -768,6 +768,7 @@ export interface HomeCostTotal {
   amount: number;
   covered: number;
   count: number;
+  cwd?: string | null;
   modelUsage?: ModelUsage[];
   inputTokens?: number;
   outputTokens?: number;

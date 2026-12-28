@@ -22,6 +22,8 @@ export interface HomeCostChartState {
   stale: boolean;
   generatedAt: string | null;
   visibleHistoryCount: number;
+  workspace?: string;
+  workspaceLabel?: string;
 }
 
 export interface SessionChartContext {
@@ -1046,6 +1048,8 @@ export function renderOverview(
       stale: homeCostStale,
       generatedAt: homeOverviewGeneratedAt,
       visibleHistoryCount,
+      workspace: homeWorkspace = '',
+      workspaceLabel: homeWorkspaceLabel = '',
     } = chartEnv.getHomeCostState();
     const signature = JSON.stringify([
       locale(),
@@ -1055,6 +1059,8 @@ export function renderOverview(
       capturedCount,
       visibleHistoryCount > 0,
       legacyErrorNote,
+      homeWorkspace,
+      homeWorkspaceLabel,
       homeCostTotals,
       section.clientWidth,
       typeof window !== 'undefined' && window.innerWidth > 900,
@@ -1062,7 +1068,22 @@ export function renderOverview(
     if (section.children.length > 0 && homeOverviewRenderedSignature === signature) return;
     captureModelChartScroll();
     const head = node('div', undefined, 'overview-head');
-    head.append(node('h2', t('所有会话总览', 'All Sessions Overview')));
+    const heading = node(
+      'h2',
+      homeWorkspace
+        ? t(
+            `工作目录总览 · ${homeWorkspaceLabel || homeWorkspace}`,
+            `Workspace Overview · ${homeWorkspaceLabel || homeWorkspace}`,
+          )
+        : t('所有会话总览', 'All Sessions Overview'),
+    );
+    if (homeWorkspace) {
+      heading.title =
+        homeWorkspace === '__none__'
+          ? homeWorkspaceLabel || t('无路径', 'No Workspace')
+          : homeWorkspace;
+    }
+    head.append(heading);
     const statusParts: string[] = [];
     if (homeOverviewGeneratedAt) {
       statusParts.push(

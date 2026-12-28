@@ -3164,3 +3164,115 @@ test('snapshotSessionCostTotal hits session_cost_totals cache and sourceHistoryC
     storage.close();
   }
 });
+
+test('overview totals attach workspace cwd, preserve it across delete/purge, and filter via /api/home/overview?cwd=', async () => {
+  const { filterOverviewTotalsByCwd } = await import('../src/storage-costs.ts');
+  const { createLoomServer } = await import('../src/server.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'loom-overview-cwd-'));
+  const dataDir = join(dir, 'data');
+  const loom = createLoomServer({
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    codexRoots: [],
+    openclawRoots: [],
+  });
+  await loom.ready();
+  await new Promise<void>((resolve) => loom.listen(0, '127.0.0.1', resolve));
+  const addr = loom.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const ingest = async (sessionId: string, cwd: string | undefined, inputTokens: number) => {
+      const res = await fetch(`${baseUrl}/api/agents/openclaw/ingest`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          requestId: `req-${sessionId}`,
+          ...(cwd ? { cwd } : {}),
+          model: 'gpt-4o',
+          createdAt: '2026-11-01T00:00:00Z',
+          request: { model: 'gpt-4o', messages: [{ role: 'user', content: `hello ${sessionId}` }] },
+          response: {
+            assistantTexts: ['ok'],
+            usage: { input: inputTokens, output: 100, cacheRead: 0, total: inputTokens + 100 },
+            complete: true,
+          },
+        }),
+      });
+      assert.equal(res.status, 202);
+    };
+    await ingest('sess-alpha', '/work/alpha', 1_000);
+    await ingest('sess-beta', '/work/beta', 2_000);
+    await ingest('sess-none', undefined, 500);
+
+    // Wait for all 3 records to finish committing and overview to converge.
+    let allOverview: { totals: Array<{ totalTokens?: number; cwd?: string | null }> | null } = {
+      totals: null,
+    };
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      await fetch(`${baseUrl}/api/cost-totals`);
+      const res = await fetch(`${baseUrl}/api/home/overview`);
+      allOverview = (await res.json()) as typeof allOverview;
+      if (allOverview.totals && allOverview.totals.length === 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    assert.equal(allOverview.totals?.length, 3);
+    assert.equal(filterOverviewTotalsByCwd(allOverview.totals as never, '/work/alpha')?.length, 1);
+    assert.equal(filterOverviewTotalsByCwd(allOverview.totals as never, '__none__')?.length, 1);
+
+    const alphaRes = await fetch(
+      `${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/alpha')}`,
+    );
+    assert.equal(alphaRes.status, 200);
+    const alphaOverview = (await alphaRes.json()) as {
+      cwd?: string;
+      totals: Array<{ totalTokens?: number; cwd?: string }>;
+    };
+    assert.equal(alphaOverview.cwd, '/work/alpha');
+    assert.equal(alphaOverview.totals.length, 1);
+    assert.equal(alphaOverview.totals[0]?.totalTokens, 1_100);
+    assert.equal(alphaOverview.totals[0]?.cwd, '/work/alpha');
+
+    const noneRes = await fetch(`${baseUrl}/api/home/overview?cwd=__none__`);
+    const noneOverview = (await noneRes.json()) as {
+      totals: Array<{ totalTokens?: number; cwd?: string }>;
+    };
+    assert.equal(noneOverview.totals.length, 1);
+    assert.equal(noneOverview.totals[0]?.totalTokens, 600);
+    assert.equal(noneOverview.totals[0]?.cwd, undefined);
+
+    // Soft-delete & permanently purge sess-alpha -> its historical cost still stays scoped to /work/alpha.
+    const delRes = await fetch(`${baseUrl}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessions: [{ sessionId: 'sess-alpha' }] }),
+    });
+    assert.equal(delRes.status, 200);
+    const purgeRes = await fetch(`${baseUrl}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessions: [{ sessionId: 'sess-alpha' }] }),
+    });
+    assert.equal(purgeRes.status, 200);
+    await fetch(`${baseUrl}/api/cost-totals`);
+
+    const alphaAfterPurge = (await (
+      await fetch(`${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/alpha')}`)
+    ).json()) as { totals: Array<{ totalTokens?: number; cwd?: string }> };
+    assert.equal(alphaAfterPurge.totals.length, 1);
+    assert.equal(alphaAfterPurge.totals[0]?.totalTokens, 1_100);
+    assert.equal(alphaAfterPurge.totals[0]?.cwd, '/work/alpha');
+  } finally {
+    loom.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      loom.close((error) => (error ? reject(error) : resolve())),
+    );
+    await loom.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

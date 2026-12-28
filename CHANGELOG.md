@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added workspace-scoped Home overview statistics and charts: selecting a workspace directory on the Home page now synchronizes the overview heading, KPI cards (total/input/output tokens, cache hit rate, estimated cost), and daily model/provider chart with the filtered session table; `GET /api/home/overview` now attaches `cwd` per session total and accepts an optional `?cwd=` query parameter (preserving `cwd` on archived/purged session costs).
 - Added `extensions/openclaw/*`, `extensions/openclaw.js`, `openclaw.plugin.json`, and `package.json` `openclaw` metadata (kept in version sync by `scripts/sync-version.ts`), registering `before_model_request`, `llm_input`, `llm_output`, `model_call_started`, `model_call_ended`, `subagent_spawned`/`subagent_ended`, `gateway_stop`, and the native `/loom` slash command.
 - Added `/api/agents/openclaw/rewrite` and `/api/agents/openclaw/ingest` loopback routes (`src/server-openclaw-routes.ts`) normalizing OpenClaw camelCase token usage, AgentMessage content blocks, and enforcing OpenClaw's immutable payload-field contract.
 - Added read-only OpenClaw history sync (`src/openclaw-history.ts`, `src/adapters/openclaw-adapter.ts`, supporting `$OPENCLAW_STATE_DIR` and `LOOM_OPENCLAW_SESSION_DIRS`), **OpenClaw** Settings detection/toggle (`~/.openclaw/openclaw.json`), official OpenClaw vector icon (`docs/assets/agent-openclaw.svg`), Web UI badges/filters/delete copy, and bilingual integration docs (`docs/openclaw-integration.md` and `docs/zh-CN/openclaw-integration.md`).

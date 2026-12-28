@@ -2722,6 +2722,7 @@ export function initHomeControls(): void {
       ? workspaceFilterLabel(sessionWorkspace)
       : t('全部路径', 'All Workspaces');
     syncHomeSelectionControls();
+    renderHomeOverview();
     void homeEnv.onRefresh();
   });
 
@@ -2828,6 +2829,29 @@ export function homeVisibleHistoryCount(): number {
     return Math.max(0, homeSelectablePiTotal ?? 0);
   }
   return piState.sources.filter((source) => !source.hidden).length;
+}
+
+export function activeHomeWorkspace(): string {
+  return sessionWorkspace;
+}
+
+export function activeHomeWorkspaceLabel(): string {
+  return sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
+}
+
+export function scopedHomeCostTotals(): HomeCostTotal[] | null {
+  if (homeState.costTotals === null) return null;
+  if (!sessionWorkspace) return homeState.costTotals;
+  if (sessionWorkspace === noWorkspaceFilter) {
+    return homeState.costTotals.filter((item) => {
+      const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
+      return !cwd;
+    });
+  }
+  return homeState.costTotals.filter((item) => {
+    const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
+    return cwd === sessionWorkspace;
+  });
 }
 
 export function renderHomeOverview(): void {

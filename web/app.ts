@@ -50,6 +50,8 @@ import {
   tokenOrUnknown,
 } from './format.js';
 import {
+  activeHomeWorkspace,
+  activeHomeWorkspaceLabel,
   homeEnv,
   homeState,
   homeVisibleHistoryCount,
@@ -60,6 +62,7 @@ import {
   refreshSessionTimes,
   renderHomeList,
   renderHomeOverview,
+  scopedHomeCostTotals,
   syncHomeModelFilter,
 } from './home.js';
 import {
@@ -816,11 +819,13 @@ function replaceSessionRecords(next: Summary[]) {
   records = next;
 }
 chartEnv.getHomeCostState = () => ({
-  totals: homeState.costTotals,
+  totals: scopedHomeCostTotals(),
   error: homeState.costError,
   stale: homeState.costStale,
   generatedAt: homeState.overviewGeneratedAt,
   visibleHistoryCount: homeVisibleHistoryCount(),
+  workspace: activeHomeWorkspace(),
+  workspaceLabel: activeHomeWorkspaceLabel(),
 });
 chartEnv.onSyncHomeModelFilter = syncHomeModelFilter;
 chartEnv.onRenderHomeOverview = renderHomeOverview;

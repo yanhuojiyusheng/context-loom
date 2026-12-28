@@ -9,7 +9,7 @@ import {
   reconcileSessionRecords,
   sumUsage,
 } from './cost-summary.ts';
-import type { HomeIndex } from './home-index.ts';
+import { type HomeIndex, noWorkspaceFilter } from './home-index.ts';
 import { extractPiEntryProvider, projectedPiMessage } from './pi-entry-projection.ts';
 import { agentSourceCostRecord, listAgentSources } from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
@@ -633,7 +633,182 @@ function historyCoverageFingerprint(coverage: Set<string> | null | undefined): s
     .digest('hex');
 }
 
-function loadArchivedHistory(ctx: StorageCostContext): {
+function normalizeOptionalCwd(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function withOptionalCwd(total: SessionCostTotal, cwd: string | null): SessionCostTotal {
+  const normalized = normalizeOptionalCwd(cwd);
+  if (normalized) return { ...total, cwd: normalized };
+  if (Object.hasOwn(total, 'cwd')) {
+    const { cwd: _dropped, ...rest } = total;
+    return rest;
+  }
+  return total;
+}
+
+type ScopeCwdMap = {
+  resolve: (
+    scope: string | null | undefined,
+    sessionId?: string | null,
+    sourceId?: string | null,
+  ) => string | null;
+};
+
+function hasStorageTable(db: DatabaseSync, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+}
+
+/**
+ * Resolve normalized workspace directories (`cwd`) for sessions and sources so overview
+ * totals can be filtered in lockstep with the Home session table's workspace selector.
+ */
+function loadScopeCwdMap(ctx: StorageCostContext): ScopeCwdMap {
+  const byKey = new Map<string, string>();
+  const bySourceId = new Map<string, string>();
+  const bySessionId = new Map<string, string>();
+
+  const remember = (
+    key: string | null,
+    sessionId: string | null,
+    sourceId: string | null,
+    rawCwd: unknown,
+  ) => {
+    const cwd = normalizeOptionalCwd(rawCwd);
+    if (!cwd) return;
+    if (key) {
+      const publicKey = key.startsWith('trash:') ? key.slice('trash:'.length) : key;
+      if (!byKey.has(publicKey)) byKey.set(publicKey, cwd);
+    }
+    if (sourceId && !bySourceId.has(sourceId)) bySourceId.set(sourceId, cwd);
+    if (sessionId && !bySessionId.has(sessionId)) bySessionId.set(sessionId, cwd);
+  };
+
+  if (hasStorageTable(ctx.db, 'home_session_rows')) {
+    for (const row of ctx.db
+      .prepare(
+        'SELECT key, session_id, source_id, cwd FROM home_session_rows WHERE cwd IS NOT NULL',
+      )
+      .all()) {
+      remember(
+        row.key != null ? String(row.key) : null,
+        row.session_id != null ? String(row.session_id) : null,
+        row.source_id != null ? String(row.source_id) : null,
+        row.cwd,
+      );
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'session_trash')) {
+    for (const row of ctx.db
+      .prepare(
+        `SELECT key, session_id, source_id,
+          COALESCE(
+            NULLIF(TRIM(json_extract(summary, '$.cwd')), ''),
+            NULLIF(TRIM(json_extract(summary, '$.source.cwd')), '')
+          ) AS cwd
+        FROM session_trash`,
+      )
+      .all()) {
+      remember(
+        row.key != null ? String(row.key) : null,
+        row.session_id != null ? String(row.session_id) : null,
+        row.source_id != null ? String(row.source_id) : null,
+        row.cwd,
+      );
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'pi_sources') && hasStorageTable(ctx.db, 'pi_generations')) {
+    for (const row of ctx.db
+      .prepare(
+        `SELECT s.id, s.session_id,
+          NULLIF(TRIM(json_extract(g.checkpoint, '$.header.cwd')), '') AS cwd
+        FROM pi_sources s
+        JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+        WHERE s.status <> 'cleaned' AND json_extract(g.checkpoint, '$.header.cwd') IS NOT NULL`,
+      )
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, row.cwd);
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'agent_sources')) {
+    for (const row of ctx.db
+      .prepare(
+        "SELECT id, session_id, cwd FROM agent_sources WHERE status <> 'cleaned' AND cwd IS NOT NULL",
+      )
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, row.cwd);
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'dsh_sources')) {
+    for (const row of ctx.db
+      .prepare(
+        "SELECT id, session_id, cwd FROM dsh_sources WHERE status <> 'cleaned' AND cwd IS NOT NULL",
+      )
+      .all()) {
+      const id = String(row.id);
+      remember(`source:${id}`, String(row.session_id), id, row.cwd);
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'records')) {
+    for (const row of ctx.db
+      .prepare(
+        `SELECT session_id, NULLIF(TRIM(json_extract(summary, '$.cwd')), '') AS cwd
+        FROM records
+        WHERE session_id IS NOT NULL AND json_extract(summary, '$.cwd') IS NOT NULL
+        ORDER BY created_at DESC`,
+      )
+      .all()) {
+      const sessionId = String(row.session_id);
+      remember(`session:${sessionId}`, sessionId, null, row.cwd);
+    }
+  }
+
+  return {
+    resolve(scope, sessionId, sourceId) {
+      if (scope) {
+        const publicKey = scope.startsWith('trash:') ? scope.slice('trash:'.length) : scope;
+        const fromKey = byKey.get(publicKey);
+        if (fromKey) return fromKey;
+      }
+      if (sourceId) {
+        const fromSource = bySourceId.get(sourceId);
+        if (fromSource) return fromSource;
+      }
+      if (sessionId) {
+        const fromSession = bySessionId.get(sessionId);
+        if (fromSession) return fromSession;
+      }
+      return null;
+    },
+  };
+}
+
+export function filterOverviewTotalsByCwd(
+  totals: SessionCostTotal[] | null,
+  cwd: string,
+): SessionCostTotal[] | null {
+  if (totals === null) return null;
+  const workspace = cwd.trim();
+  if (!workspace) return totals;
+  if (workspace === noWorkspaceFilter) {
+    return totals.filter((item) => !normalizeOptionalCwd(item.cwd));
+  }
+  return totals.filter((item) => normalizeOptionalCwd(item.cwd) === workspace);
+}
+
+function loadArchivedHistory(
+  ctx: StorageCostContext,
+  cwds?: ScopeCwdMap,
+): {
   coverage: Map<string, Set<string> | null>;
   totals: SessionCostTotal[];
 } {
@@ -651,19 +826,24 @@ function loadArchivedHistory(ctx: StorageCostContext): {
     .some((column) => column.name === 'coverage');
   for (const row of ctx.db
     .prepare(
-      `SELECT key, source_id, summary${hasCoverage ? ', coverage' : ', NULL AS coverage'}
+      `SELECT key, session_id, source_id, summary${hasCoverage ? ', coverage' : ', NULL AS coverage'}
         FROM deleted_session_costs`,
     )
     .all()) {
     const primary =
       row.source_id !== null && row.source_id !== undefined ? String(row.source_id) : null;
+    const key = row.key !== null && row.key !== undefined ? String(row.key) : null;
+    const sessionId =
+      row.session_id !== null && row.session_id !== undefined ? String(row.session_id) : null;
     mergeArchivedHistoryCoverage(coverage, decodeArchivedHistoryCoverage(row.coverage, primary));
     try {
       const summary = JSON.parse(String(row.summary)) as SessionCostTotal & {
         rescanCosts?: unknown;
       };
       delete summary.rescanCosts;
-      totals.push(summary);
+      const existingCwd = normalizeOptionalCwd(summary.cwd);
+      const resolvedCwd = existingCwd ?? (cwds ? cwds.resolve(key, sessionId, primary) : null);
+      totals.push(withOptionalCwd(summary, resolvedCwd));
     } catch {
       /* Ignore malformed rows. */
     }
@@ -1013,7 +1193,9 @@ export function snapshotSessionCostTotal(
   sourceId: string | null,
   isConflictRow: boolean,
 ): SessionCostTotal {
-  const { coverage: archivedHistory } = loadArchivedHistory(ctx);
+  const cwds = loadScopeCwdMap(ctx);
+  const resolvedCwd = cwds.resolve(key, sessionId, sourceId);
+  const { coverage: archivedHistory } = loadArchivedHistory(ctx, cwds);
   if (!isConflictRow) {
     let revision: string | undefined;
     try {
@@ -1060,7 +1242,7 @@ export function snapshotSessionCostTotal(
             cachedTotal.amount === 0
           )
         ) {
-          return cachedTotal;
+          return withOptionalCwd(cachedTotal, normalizeOptionalCwd(cachedTotal.cwd) ?? resolvedCwd);
         }
       }
     }
@@ -1091,9 +1273,9 @@ export function snapshotSessionCostTotal(
     }
   }
   const baseTotal = summarizeCostRecords(reconcileSessionRecords(history, actual));
-  return !sourceId && !isConflictRow
-    ? agentFallbackCostTotal(ctx, sessionId, baseTotal)
-    : baseTotal;
+  const result =
+    !sourceId && !isConflictRow ? agentFallbackCostTotal(ctx, sessionId, baseTotal) : baseTotal;
+  return withOptionalCwd(result, resolvedCwd);
 }
 
 export function mergeSessionCostTotals(
@@ -1114,6 +1296,7 @@ export function mergeSessionCostTotals(
       modelUsage.set(key, { ...item });
     }
   }
+  const mergedCwd = normalizeOptionalCwd(left.cwd) ?? normalizeOptionalCwd(right.cwd);
   return {
     amount: left.amount + right.amount,
     covered: left.covered + right.covered,
@@ -1133,6 +1316,7 @@ export function mergeSessionCostTotals(
         a.provider.localeCompare(b.provider) ||
         a.model.localeCompare(b.model),
     ),
+    ...(mergedCwd !== null ? { cwd: mergedCwd } : {}),
   };
 }
 
@@ -1143,7 +1327,8 @@ export function snapshotSessionRecordsCostTotal(
   recordIds: ReadonlySet<string>,
   providedHistory?: Array<Record<string, unknown>>,
 ): SessionCostTotal {
-  const archivedHistory = loadArchivedHistory(ctx).coverage;
+  const cwds = loadScopeCwdMap(ctx);
+  const archivedHistory = loadArchivedHistory(ctx, cwds).coverage;
   const actual = ctx
     .list([sessionId], !ctx.deferCostWrites, undefined, false, true)
     .filter((record) => recordIds.has(String(record.id)))
@@ -1161,7 +1346,10 @@ export function snapshotSessionRecordsCostTotal(
       history = [];
     }
   }
-  return summarizeCostRecords(reconcileSessionRecords(history, actual));
+  return withOptionalCwd(
+    summarizeCostRecords(reconcileSessionRecords(history, actual)),
+    cwds.resolve(sourceId ? `source:${sourceId}` : `session:${sessionId}`, sessionId, sourceId),
+  );
 }
 
 function* sessionCostTotalsSteps(
@@ -1188,7 +1376,8 @@ function* sessionCostTotalsSteps(
   const recordSessions = new Set<string>();
   // Captures without a session have no per-session index to resume from, and current databases
   // no longer produce them; keep the original materialization only for those legacy rows.
-  const archivedState = loadArchivedHistory(ctx);
+  const cwds = loadScopeCwdMap(ctx);
+  const archivedState = loadArchivedHistory(ctx, cwds);
   const archivedHistory = archivedState.coverage;
   const deletedCostTotals = archivedState.totals;
   const coverageFingerprint = (sourceId: string | undefined): string =>
@@ -1311,7 +1500,20 @@ function* sessionCostTotalsSteps(
     const groupFingerprint = cloneGroupFingerprint(ctx, sources, cloneSources, archivedHistory);
     const cached = readCache.get('clones:group');
     if (cached?.fingerprint === groupFingerprint) {
-      totals.push(...(JSON.parse(String(cached.summary)) as SessionCostTotal[]));
+      const cachedTotals = JSON.parse(String(cached.summary)) as SessionCostTotal[];
+      for (let i = 0; i < cachedTotals.length; i++) {
+        const entry = cachedTotals[i];
+        if (!entry) continue;
+        const scopeItem = cloneScopes[i];
+        const resolved = scopeItem
+          ? cwds.resolve(
+              scopeItem.scope,
+              scopeItem.session ?? (scopeItem.source ? String(scopeItem.source.sessionId) : null),
+              scopeItem.source ? String(scopeItem.source.id) : null,
+            )
+          : normalizeOptionalCwd(entry.cwd);
+        totals.push(withOptionalCwd(entry, resolved));
+      }
       yield;
     } else {
       const historyBySource: ReturnType<typeof listPiCostRecords>[] = [];
@@ -1401,7 +1603,16 @@ function* sessionCostTotalsSteps(
           seen.add(key);
           return true;
         });
-        cloneTotals.push(summarizeCostRecords(unique));
+        cloneTotals.push(
+          withOptionalCwd(
+            summarizeCostRecords(unique),
+            cwds.resolve(
+              item.scope,
+              item.session ?? (source ? String(source.sessionId) : null),
+              source ? String(source.id) : null,
+            ),
+          ),
+        );
         yield;
       }
       writeCache.run('clones:group', groupFingerprint, JSON.stringify(cloneTotals), '');
@@ -1410,6 +1621,15 @@ function* sessionCostTotalsSteps(
   }
   for (const item of regularScopes) {
     const { scope, source } = item;
+    const scopeSessionId =
+      item.session ??
+      (source
+        ? String(source.sessionId)
+        : scope.startsWith('session:')
+          ? scope.slice('session:'.length)
+          : null);
+    const scopeSourceId = source ? String(source.id) : null;
+    const scopeCwd = cwds.resolve(scope, scopeSessionId, scopeSourceId);
     let records = item.captures;
     let fingerprint: string | undefined;
     if (records === undefined) {
@@ -1438,7 +1658,7 @@ function* sessionCostTotalsSteps(
             cachedTotal.amount === 0
           )
         )
-          totals.push(cachedTotal);
+          totals.push(withOptionalCwd(cachedTotal, scopeCwd));
         yield;
         continue;
       }
@@ -1471,7 +1691,7 @@ function* sessionCostTotalsSteps(
           cachedTotal.amount === 0
         )
       )
-        totals.push(cachedTotal);
+        totals.push(withOptionalCwd(cachedTotal, scopeCwd));
       yield;
       continue;
     }
@@ -1483,10 +1703,11 @@ function* sessionCostTotalsSteps(
       actual,
     );
     const baseTotal = summarizeCostRecords(matched);
-    const total =
+    const computedTotal =
       !source && item.session !== null
         ? agentFallbackCostTotal(ctx, item.session, baseTotal)
         : baseTotal;
+    const total: SessionCostTotal = withOptionalCwd(computedTotal, scopeCwd);
     // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
     // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
     const requests = records.length;
