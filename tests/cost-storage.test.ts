@@ -3178,6 +3178,7 @@ test('overview totals attach workspace cwd, preserve it across delete/purge, and
     opencodeRoots: [],
     codexRoots: [],
     openclawRoots: [],
+    antigravityRoots: [],
   });
   await loom.ready();
   await new Promise<void>((resolve) => loom.listen(0, '127.0.0.1', resolve));
@@ -3253,17 +3254,30 @@ test('overview totals attach workspace cwd, preserve it across delete/purge, and
       body: JSON.stringify({ sessions: [{ sessionId: 'sess-alpha' }] }),
     });
     assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as { deleted?: string[] };
+    assert.deepEqual(delBody.deleted, ['sess-alpha']);
     const purgeRes = await fetch(`${baseUrl}/api/home/sessions/purge`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessions: [{ sessionId: 'sess-alpha' }] }),
     });
     assert.equal(purgeRes.status, 200);
+    const purgeBody = (await purgeRes.json()) as { purged?: string[] };
+    assert.equal(purgeBody.purged?.length, 1);
     await fetch(`${baseUrl}/api/cost-totals`);
 
-    const alphaAfterPurge = (await (
-      await fetch(`${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/alpha')}`)
-    ).json()) as { totals: Array<{ totalTokens?: number; cwd?: string }> };
+    let alphaAfterPurge: { totals: Array<{ totalTokens?: number; cwd?: string }> } = {
+      totals: [],
+    };
+    const purgeDeadline = Date.now() + 5_000;
+    while (Date.now() < purgeDeadline) {
+      alphaAfterPurge = (await (
+        await fetch(`${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/alpha')}`)
+      ).json()) as typeof alphaAfterPurge;
+      if (alphaAfterPurge.totals.length === 1) break;
+      await fetch(`${baseUrl}/api/cost-totals`);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
     assert.equal(alphaAfterPurge.totals.length, 1);
     assert.equal(alphaAfterPurge.totals[0]?.totalTokens, 1_100);
     assert.equal(alphaAfterPurge.totals[0]?.cwd, '/work/alpha');

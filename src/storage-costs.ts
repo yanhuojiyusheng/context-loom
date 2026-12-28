@@ -1450,7 +1450,10 @@ export function snapshotSessionCostTotal(
   const baseTotal = summarizeCostRecords(reconcileSessionRecords(history, actual));
   const result =
     !sourceId && !isConflictRow ? agentFallbackCostTotal(ctx, sessionId, baseTotal) : baseTotal;
-  return withOptionalCwd(result, resolvedCwd);
+  const fallbackActualCwd =
+    actual.map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd)).find(Boolean) ??
+    null;
+  return withOptionalCwd(result, resolvedCwd ?? fallbackActualCwd);
 }
 
 export function mergeSessionCostTotals(
@@ -1521,9 +1524,13 @@ export function snapshotSessionRecordsCostTotal(
       history = [];
     }
   }
+  const fallbackActualCwd =
+    actual.map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd)).find(Boolean) ??
+    null;
   return withOptionalCwd(
     summarizeCostRecords(reconcileSessionRecords(history, actual)),
-    cwds.resolve(sourceId ? `source:${sourceId}` : `session:${sessionId}`, sessionId, sourceId),
+    cwds.resolve(sourceId ? `source:${sourceId}` : `session:${sessionId}`, sessionId, sourceId) ??
+      fallbackActualCwd,
   );
 }
 
@@ -1531,6 +1538,7 @@ function* sessionCostTotalsSteps(
   ctx: StorageCostContext,
   preparedOnly = false,
 ): Generator<void, SessionCostTotal[], void> {
+  const startRevision = ctx.getOverviewRevision();
   const sources = sessionCostSources(ctx);
   type Captures = RecordSummary[];
   const sourcesBySession = new Map<string, typeof sources>();
@@ -1882,7 +1890,11 @@ function* sessionCostTotalsSteps(
       !source && item.session !== null
         ? agentFallbackCostTotal(ctx, item.session, baseTotal)
         : baseTotal;
-    const total: SessionCostTotal = withOptionalCwd(computedTotal, scopeCwd);
+    const fallbackActualCwd =
+      actual
+        .map((record) => normalizeOptionalCwd((record as { cwd?: unknown }).cwd))
+        .find(Boolean) ?? null;
+    const total: SessionCostTotal = withOptionalCwd(computedTotal, scopeCwd ?? fallbackActualCwd);
     // 与首页排序时的 revision 表达式对齐：generation:offset:条数:最后时间。对不上就说明缓存比
     // 最新请求旧，排序时不再拿它当金额（否则分页会按过期金额重复或漏行）。
     const requests = records.length;
@@ -1903,6 +1915,13 @@ function* sessionCostTotalsSteps(
     totals.push(total);
     yield;
   }
-  if (deletedCostTotals.length) totals.push(...deletedCostTotals);
+  // If a concurrent delete/purge moved records into deleted_session_costs while this generator
+  // yielded across slices, re-read deleted_session_costs once so purged sessions are never dropped
+  // from the resulting snapshot.
+  const finalDeletedTotals =
+    ctx.getOverviewRevision() !== startRevision
+      ? loadArchivedHistory(ctx, loadScopeCwdMap(ctx)).totals
+      : deletedCostTotals;
+  if (finalDeletedTotals.length) totals.push(...finalDeletedTotals);
   return totals;
 }

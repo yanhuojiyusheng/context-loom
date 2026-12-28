@@ -122,7 +122,7 @@ test('CLI stop and restart refuse a mismatched directory or an unauthenticated l
     assert.equal(listener.child.signalCode, null);
   } finally {
     await listener.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -161,7 +161,7 @@ test('a port replacement between discovery and shutdown does not receive its own
   } finally {
     await replacement?.close();
     await listener.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -215,7 +215,7 @@ test('stop refuses a same-directory managed replacement before the first probe',
     signal.mock.restore();
     await replacement?.close();
     await original.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -267,7 +267,7 @@ test('CLI stop refuses a raw TCP listener and stays idempotent on a free port', 
     assert.match(stopped.stdout, /service: not running/);
   } finally {
     if (server.listening) await closeServer();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -296,7 +296,7 @@ test('CLI stop reports exit and receipt when the accepted shutdown loses its HTT
     assert.equal(startRow(dir, listener.baseUrl)?.started_at, 0);
   } finally {
     await listener.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -336,7 +336,7 @@ test('a lost shutdown response can be reconciled after another listener takes th
     swap.mock.restore();
     await replacement?.close();
     await listener.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -436,7 +436,7 @@ for (const result of ['late', 'missing', 'failed', 'locked cooldown'] as const) 
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await writeResult;
       cooldownLock?.close();
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
   });
 }
@@ -559,7 +559,7 @@ AsyncStorage.prototype.waitUntilReady = async function (...args) {
           dataDir,
           expectedPid: newPid,
         }).catch(() => undefined);
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
   }
 });
@@ -630,7 +630,7 @@ AsyncStorage.prototype.waitUntilReady = async function (...args) {
     if (serve && serve.child.exitCode === null && serve.child.signalCode === null)
       serve.child.kill('SIGKILL');
     await serve?.exited.catch(() => undefined);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -694,6 +694,6 @@ test('stop preserves the cooldown until the child exits even if a listener stays
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await stopping?.catch(() => {});
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
