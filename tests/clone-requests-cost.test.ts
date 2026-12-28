@@ -716,6 +716,202 @@ test('cached full overview fast paths stay stale for an unindexed dirty session 
   }
 });
 
+test('clone workspace keeps pending migration stale and excludes migrated session until refresh', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-clone-workspace-migrate-')));
+  const root = join(dir, 'pi-sessions');
+  const dataDir = join(dir, 'data');
+  await mkdir(root, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const oldCwd = '/work/clone-workspace-migrate-old';
+  const newCwd = '/work/clone-workspace-migrate-new';
+  const migratedSession = 'clone-workspace-migrate-session';
+  const parentPath = join(root, 'clone-migrate-parent.jsonl');
+  const parentHeader = { type: 'session', version: 3, id: 'clone-migrate-parent', cwd: oldCwd };
+  const childHeader = {
+    type: 'session',
+    version: 3,
+    id: 'clone-migrate-child',
+    cwd: oldCwd,
+    parentSession: parentPath,
+  };
+  const sharedUser = userMessage(
+    'u-clone-migrate-shared',
+    null,
+    'shared clone question',
+    '2026-11-25T00:00:00Z',
+  );
+  const sharedAssistant = assistantMessage(
+    'a-clone-migrate-shared',
+    'u-clone-migrate-shared',
+    'resp-clone-migrate-shared',
+    'shared clone answer',
+    '2026-11-25T00:00:02Z',
+    1_000_000,
+  );
+  const parentUser = userMessage(
+    'u-clone-migrate-parent',
+    'a-clone-migrate-shared',
+    'parent clone question',
+    '2026-11-25T00:00:03Z',
+  );
+  const parentAssistant = assistantMessage(
+    'a-clone-migrate-parent',
+    'u-clone-migrate-parent',
+    'resp-clone-migrate-parent',
+    'parent clone answer',
+    '2026-11-25T00:00:04Z',
+    2_000_000,
+  );
+  const childUser = userMessage(
+    'u-clone-migrate-child',
+    'a-clone-migrate-shared',
+    'child clone question',
+    '2026-11-25T00:00:05Z',
+  );
+  const childAssistant = assistantMessage(
+    'a-clone-migrate-child',
+    'u-clone-migrate-child',
+    'resp-clone-migrate-child',
+    'child clone answer',
+    '2026-11-25T00:00:06Z',
+    3_000_000,
+  );
+  await writeFile(
+    parentPath,
+    `${[parentHeader, sharedUser, sharedAssistant, parentUser, parentAssistant]
+      .map((line) => JSON.stringify(line))
+      .join('\n')}\n`,
+  );
+  await writeFile(
+    join(root, 'clone-migrate-child.jsonl'),
+    `${[childHeader, sharedUser, sharedAssistant, childUser, childAssistant]
+      .map((line) => JSON.stringify(line))
+      .join('\n')}\n`,
+  );
+
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  let server: ReturnType<typeof createLoomServer> | undefined;
+  try {
+    await storage.waitUntilReady();
+    await addRequest(
+      storage,
+      'clone-migrate-before',
+      migratedSession,
+      oldCwd,
+      '2026-11-25T00:00:00Z',
+      100_000,
+    );
+    const activeServer = createLoomServer({ dataDir, storage, piRoots: [root] });
+    server = activeServer;
+    const base = await listen(activeServer);
+    await activeServer.ready();
+
+    const syncRes = await fetch(`${base}/api/pi/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'all' }),
+    });
+    assert.ok(syncRes.status === 200 || syncRes.status === 202);
+    const syncDeadline = Date.now() + 15_000;
+    for (;;) {
+      const piRecords = (await storage.list()).filter(
+        (record) => record.summary.source === 'pi-history',
+      );
+      const state = await storage.getPiSyncState();
+      if (piRecords.length === 4 && state?.phase === 'idle' && state.failed === 0) break;
+      if (Date.now() >= syncDeadline) {
+        assert.fail(
+          `Pi sync did not finish: piRecords=${piRecords.length}, state=${JSON.stringify(state)}`,
+        );
+      }
+      await delay(30);
+    }
+    const piSessions = (await storage.listPiSourceRefs()).map((source) => source.sessionId).sort();
+    assert.deepEqual(piSessions, ['clone-migrate-child', 'clone-migrate-parent']);
+    await storage.refreshHomeSessions([...piSessions, migratedSession]);
+    await storage.listSessionCostTotals();
+
+    const baseline = await storage.homeOverviewSnapshot(oldCwd);
+    assert.equal(baseline.stale, false);
+    assert.ok(baseline.totals);
+    assert.equal(totalCount(baseline.totals), 4, 'clone costs plus indexed migrated session');
+
+    await addRequest(
+      storage,
+      'clone-migrate-after',
+      migratedSession,
+      newCwd,
+      '2026-11-25T00:01:00Z',
+      200_000,
+    );
+    await storage.listSessionCostTotals();
+
+    const oldPending = await storage.homeOverviewSnapshot(oldCwd);
+    assert.equal(oldPending.stale, true, 'clone workspace must stale on migrated dirty session');
+    assert.ok(oldPending.totals);
+    assert.equal(totalCount(oldPending.totals), 3, 'old workspace excludes migrated session');
+    assert.ok(Math.abs(totalAmount(oldPending.totals) - 0.9) < 1e-9);
+    assert.equal(
+      oldPending.totals.reduce((sum, item) => sum + Number(item.totalTokens ?? 0), 0),
+      6_000_000,
+    );
+    const newPending = await storage.homeOverviewSnapshot(newCwd);
+    assert.equal(newPending.stale, true, 'new workspace is stale before indexing');
+    assert.ok(newPending.totals);
+    assert.equal(totalCount(newPending.totals), 0, 'new workspace keeps indexed-only totals');
+
+    for (const cwd of [oldCwd, newCwd]) {
+      const res = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { stale?: boolean; totals?: OverviewTotals };
+      assert.equal(body.stale, true, `HTTP stale for pending clone workspace ${cwd}`);
+      assert.equal(totalCount(body.totals ?? []), cwd === oldCwd ? 3 : 0);
+    }
+
+    await storage.refreshHomeSessions([migratedSession]);
+    const oldRefreshed = await storage.homeOverviewSnapshot(oldCwd);
+    assert.equal(oldRefreshed.stale, false);
+    assert.ok(oldRefreshed.totals);
+    assert.equal(totalCount(oldRefreshed.totals), 3, 'old workspace keeps only clone costs');
+    assert.ok(Math.abs(totalAmount(oldRefreshed.totals) - 0.9) < 1e-9);
+    const newRefreshed = await storage.homeOverviewSnapshot(newCwd);
+    assert.equal(newRefreshed.stale, false);
+    assert.ok(newRefreshed.totals);
+    assert.equal(
+      totalCount(newRefreshed.totals),
+      2,
+      'new workspace includes both session requests',
+    );
+    assert.equal(
+      newRefreshed.totals.reduce((sum, item) => sum + Number(item.totalTokens ?? 0), 0),
+      300_000,
+    );
+
+    for (const [cwd, expected] of [
+      [oldCwd, 3],
+      [newCwd, 2],
+    ] as const) {
+      const res = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { stale?: boolean; totals?: OverviewTotals };
+      assert.equal(body.stale, false, `HTTP fresh for refreshed clone workspace ${cwd}`);
+      assert.equal(totalCount(body.totals ?? []), expected);
+    }
+  } finally {
+    const active = server;
+    if (active) {
+      active.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        active.close((error) => (error ? reject(error) : resolve())),
+      );
+      await active.shutdown();
+    } else {
+      await storage.close();
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('workspace overview marks old workspace stale after a session migrates', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-workspace-migrate-')));
   const dataDir = join(dir, 'data');

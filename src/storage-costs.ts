@@ -691,15 +691,16 @@ function loadScopeCwdMap(ctx: StorageCostContext): ScopeCwdMap {
     sessionId: string | null,
     sourceId: string | null,
     rawCwd: unknown,
+    overwrite = false,
   ) => {
     const cwd = normalizeOptionalCwd(rawCwd);
     if (!cwd) return;
     if (key) {
       const publicKey = key.startsWith('trash:') ? key.slice('trash:'.length) : key;
-      if (!byKey.has(publicKey)) byKey.set(publicKey, cwd);
+      if (overwrite || !byKey.has(publicKey)) byKey.set(publicKey, cwd);
     }
-    if (sourceId && !bySourceId.has(sourceId)) bySourceId.set(sourceId, cwd);
-    if (sessionId && !bySessionId.has(sessionId)) bySessionId.set(sessionId, cwd);
+    if (sourceId && (overwrite || !bySourceId.has(sourceId))) bySourceId.set(sourceId, cwd);
+    if (sessionId && (overwrite || !bySessionId.has(sessionId))) bySessionId.set(sessionId, cwd);
   };
 
   if (hasStorageTable(ctx.db, 'home_session_rows')) {
@@ -791,7 +792,7 @@ function loadScopeCwdMap(ctx: StorageCostContext): ScopeCwdMap {
       )
       .all()) {
       const sessionId = String(row.session_id);
-      remember(`session:${sessionId}`, sessionId, null, row.cwd);
+      remember(`session:${sessionId}`, sessionId, null, row.cwd, true);
     }
   }
 
@@ -1135,6 +1136,7 @@ function homeWorkspaceOverview(
   const cloneSources = cloneParticipantSources(sources);
   const cloneIds = new Set(cloneSources.map((source) => String(source.id)));
   const cwds = loadScopeCwdMap(ctx);
+  const dirtyCwds = loadDirtyLiveSessionCwds(ctx, cwds);
   const { coverage: archivedHistory } = loadArchivedHistory(ctx, cwds);
   const scopedTotals = (): SessionCostTotal[] => {
     const iterator = sessionCostTotalsSteps(ctx, false, workspace);
@@ -1143,17 +1145,16 @@ function homeWorkspaceOverview(
       if (step.done) return step.value;
     }
   };
+  const pendingStale = (): boolean => workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
   for (const source of cloneSources) {
     const sourceId = String(source.id);
     const sessionId = String(source.sessionId);
     for (const scope of [`session:${sessionId}`, `source:${sourceId}`]) {
       const cwd = cwds.resolve(scope, sessionId, sourceId);
       if (isNoWorkspace ? cwd === null : cwd === workspace)
-        return { totals: scopedTotals(), stale: false };
+        return { totals: scopedTotals(), stale: pendingStale() };
     }
   }
-
-  const dirtyCwds = loadDirtyLiveSessionCwds(ctx, cwds);
   if (hasStorageTable(ctx.db, 'home_session_rows')) {
     const rows = (
       isNoWorkspace
@@ -1195,7 +1196,8 @@ function homeWorkspaceOverview(
       const sessionId = row.session_id != null ? String(row.session_id) : '';
       const sourceId =
         row.source_id != null && String(row.source_id) ? String(row.source_id) : null;
-      if (sourceId && cloneIds.has(sourceId)) return { totals: scopedTotals(), stale: false };
+      if (sourceId && cloneIds.has(sourceId))
+        return { totals: scopedTotals(), stale: pendingStale() };
       const rowCwd = normalizeOptionalCwd(row.cwd);
       const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
       if (isTrashed) continue;
@@ -1252,7 +1254,7 @@ function homeWorkspaceOverview(
     }
   }
 
-  return { totals, stale: workspaceHasPendingSessions(ctx, workspace, dirtyCwds) };
+  return { totals, stale: pendingStale() };
 }
 
 function hasDirtyHomeCacheRows(ctx: StorageCostContext): boolean {
@@ -1364,6 +1366,7 @@ function workspaceHasPendingSessions(
   dirtySessions: Map<string, string | null> | null,
 ): boolean {
   if (!dirtySessions?.size || !hasStorageTable(ctx.db, 'home_session_rows')) return false;
+  if (!hasAnyIndexedRows(ctx)) return false;
   const indexed = ctx.db
     .prepare(
       `SELECT h.session_id, h.cwd
