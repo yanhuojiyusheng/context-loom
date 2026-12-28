@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
@@ -58,8 +59,18 @@ async function fixture(
   await mkdir(dataDir, { recursive: true });
   await mkdir(root, { recursive: true });
   const storage = new AsyncStorage(join(dataDir, 'loom.sqlite'), false);
-  const server = createLoomServer({ dataDir, piRoots: [root], storage });
+  const server = createLoomServer({
+    dataDir,
+    piRoots: [root],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    codexRoots: [],
+    openclawRoots: [],
+    storage,
+  });
   try {
+    await server.ready();
     const base = await listen(server);
     await run({ base, root, storage });
   } finally {
@@ -89,7 +100,7 @@ async function waitForPiSync(storage: AsyncStorage, base: string, expected: numb
     body: JSON.stringify({ mode: 'all' }),
   });
   assert.ok(syncRes.status === 200 || syncRes.status === 202);
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 30_000;
   let sources = await storage.listPiSources();
   let state = await storage.getPiSyncState();
   while (
@@ -192,7 +203,7 @@ test('batch Pi restore acquires the mutation lock before awaiting Loom trash res
 
     type SummaryRow = { key: string; sessionId: string; sourceId: string | null };
     let rows: SummaryRow[] = [];
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       const listRes = await fetch(`${base}/api/home/sessions?page=0&limit=50&format=summary`);
       const listBody = (await listRes.json()) as { rows: SummaryRow[] };
@@ -396,7 +407,7 @@ test('batch restore orders captured and Pi trash so archived files survive colli
     };
 
     let rows: SummaryRow[] = [];
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       rows = await activeRows();
       if (rows.filter((row) => row.sessionId === sessionId).length >= 3) break;

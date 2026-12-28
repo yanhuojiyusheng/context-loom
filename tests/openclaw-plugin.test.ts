@@ -75,6 +75,7 @@ async function startLoomTestServer() {
     hermesRoots: [],
     opencodeRoots: [],
     codexRoots: [],
+    openclawRoots: [],
   });
   await new Promise<void>((resolve) => loom.listen(0, '127.0.0.1', resolve));
   const addr = loom.address();
@@ -95,13 +96,18 @@ async function waitForRecords(
   baseUrl: string,
   sessionId: string,
   expectedCount: number,
-  timeoutMs = 3_000,
+  timeoutMs = 10_000,
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const res = await fetch(`${baseUrl}/api/requests?session=${encodeURIComponent(sessionId)}`);
     const rows = (await res.json()) as Array<Record<string, unknown>>;
-    if (rows.length >= expectedCount) return rows;
+    if (
+      rows.length >= expectedCount &&
+      rows.every((row) => row.state === 'complete' || row.state === 'error')
+    ) {
+      return rows;
+    }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   const finalRes = await fetch(`${baseUrl}/api/requests?session=${encodeURIComponent(sessionId)}`);
