@@ -82,6 +82,105 @@ test('Antigravity helpers normalize usage, user wrappers, and root discovery', (
   assert.equal(explicitRoots.length, 2);
 });
 
+test('Antigravity bounded transcript reads detect truncation at MiB boundaries and propagate warnings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trunc-'));
+  const capBytes = 1024 * 1024;
+  const makeLine = (stepIndex: number, targetBytes: number): string => {
+    const entry = {
+      step_index: stepIndex,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T03:00:00Z',
+      model: 'gemini-4-neon-high',
+      content: '',
+    };
+    const emptyBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+    const padded = { ...entry, content: 'a'.repeat(targetBytes - emptyBytes) };
+    const line = JSON.stringify(padded);
+    assert.equal(Buffer.byteLength(line, 'utf8'), targetBytes);
+    return line;
+  };
+
+  try {
+    // Exact cap with trailing newline: no extra byte, not truncated.
+    await writeFile(join(root, 'exact-newline.jsonl'), `${makeLine(0, capBytes - 1)}\n`, 'utf8');
+    const exactNewline = readAntigravityTranscriptSession(join(root, 'exact-newline.jsonl'), {
+      sessionId: 'exact-newline',
+      maxBytes: capBytes,
+    });
+    assert(exactNewline);
+    assert.equal(exactNewline.truncated, false);
+    assert.equal(exactNewline.entries.length, 1);
+    assert.deepEqual(exactNewline.warnings, []);
+
+    // Exact cap without trailing newline: not truncated.
+    await writeFile(join(root, 'exact-eof.jsonl'), makeLine(0, capBytes), 'utf8');
+    const exactEof = readAntigravityTranscriptSession(join(root, 'exact-eof.jsonl'), {
+      sessionId: 'exact-eof',
+      maxBytes: capBytes,
+    });
+    assert(exactEof);
+    assert.equal(exactEof.truncated, false);
+    assert.equal(exactEof.entries.length, 1);
+    assert.deepEqual(exactEof.warnings, []);
+
+    // Over cap aligned to the MiB chunk boundary: first line ends exactly at cap, second remains.
+    await writeFile(
+      join(root, 'over-boundary.jsonl'),
+      `${makeLine(0, capBytes - 1)}\n${makeLine(1, 256)}\n`,
+      'utf8',
+    );
+    const overBoundary = readAntigravityTranscriptSession(join(root, 'over-boundary.jsonl'), {
+      sessionId: 'over-boundary',
+      maxBytes: capBytes,
+    });
+    assert(overBoundary);
+    assert.equal(overBoundary.truncated, true);
+    assert.equal(overBoundary.entries.length, 1);
+    assert.equal(overBoundary.entries[0]?.stepIndex, 0);
+    assert.equal(overBoundary.warnings.length, 1);
+    assert.match(overBoundary.warnings[0] ?? '', /exceeded 1 MiB cap/);
+    const reconstructed = reconstructAntigravitySession(overBoundary, 'antigravity_trunc');
+    assert.equal(reconstructed.truncated, true);
+    assert.deepEqual(reconstructed.warnings, overBoundary.warnings);
+
+    // Partial trailing line crossing the cap is dropped without a malformed-line warning.
+    await writeFile(
+      join(root, 'partial-line.jsonl'),
+      `${makeLine(0, 256)}\n${makeLine(1, capBytes)}\n`,
+      'utf8',
+    );
+    const partial = readAntigravityTranscriptSession(join(root, 'partial-line.jsonl'), {
+      sessionId: 'partial-line',
+      maxBytes: capBytes,
+    });
+    assert(partial);
+    assert.equal(partial.truncated, true);
+    assert.equal(partial.entries.length, 1);
+    assert.equal(partial.entries[0]?.stepIndex, 0);
+    assert.equal(partial.warnings.length, 1);
+    assert.match(partial.warnings[0] ?? '', /exceeded 1 MiB cap/);
+
+    // Single line exceeding cap with no newline: partial JSON is not parsed, truncation warning survives.
+    await writeFile(join(root, 'single-line.jsonl'), makeLine(0, capBytes + 10), 'utf8');
+    const singleLine = readAntigravityTranscriptSession(join(root, 'single-line.jsonl'), {
+      sessionId: '[REDACTED]',
+      maxBytes: capBytes,
+    });
+    assert(singleLine);
+    assert.equal(singleLine.truncated, true);
+    assert.equal(singleLine.entries.length, 0);
+    assert.equal(singleLine.warnings.length, 1);
+    assert.match(singleLine.warnings[0] ?? '', /exceeded 1 MiB cap/);
+    const singleReconstructed = reconstructAntigravitySession(singleLine, 'antigravity_trunc');
+    assert.equal(singleReconstructed.truncated, true);
+    assert.deepEqual(singleReconstructed.warnings, singleLine.warnings);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('Antigravity multi-surface discovery, transcript parsing, compaction, subagents, and hook sync work end-to-end', async () => {
   const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-sync-'));
   const cliBrain = join(root, 'antigravity-cli', 'brain');

@@ -465,7 +465,7 @@ function readBoundedFilePrefix(
     const chunks: Buffer[] = [];
     let total = 0;
     let truncated = false;
-    while (total < maxBytes) {
+    while (total <= maxBytes) {
       const toRead = Math.min(buf.length, maxBytes - total + 1);
       const bytesRead = readSync(fd, buf, 0, toRead, total);
       if (bytesRead <= 0) break;
@@ -481,7 +481,7 @@ function readBoundedFilePrefix(
     let text = Buffer.concat(chunks, total).toString('utf8');
     if (truncated) {
       const lastNewline = text.lastIndexOf('\n');
-      if (lastNewline >= 0) text = text.slice(0, lastNewline);
+      text = lastNewline >= 0 ? text.slice(0, lastNewline) : '';
     }
     return { text, truncated };
   } finally {
@@ -602,7 +602,7 @@ export function readAntigravityTranscriptSession(
   if (malformedCount > 0) {
     warnings.push(`Skipped ${malformedCount} malformed JSONL line(s) in Antigravity transcript.`);
   }
-  if (entries.length === 0) return null;
+  if (entries.length === 0 && !truncated) return null;
 
   return {
     sessionId: options.sessionId,
