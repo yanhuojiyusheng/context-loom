@@ -5,7 +5,7 @@ import { join } from 'node:path';
 // Each test process and its child services use empty, disposable local agent directories.
 const root = mkdtempSync(join(tmpdir(), 'loom-test-pi-'));
 process.env.PI_CODING_AGENT_DIR = root;
-process.env.LOOM_PI_SESSION_DIRS = join(root, 'sessions');
+process.env.LOOM_PI_SESSION_DIRS = '';
 process.env.DSH_HOME = join(root, 'dsh');
 process.env.LOOM_DSH_SESSION_DIRS = '';
 process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');

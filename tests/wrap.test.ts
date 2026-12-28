@@ -105,7 +105,10 @@ test('resolveWrapDescriptor and buildWrapEnv preserve custom upstreams and preve
   const builtOverride = buildWrapEnv({
     loomBaseUrl: 'http://127.0.0.1:18900',
     descriptor: codex,
-    baseEnv: { OPENAI_BASE_URL: 'https://old.example.com/v1' },
+    baseEnv: {
+      CODEX_HOME: process.env.CODEX_HOME,
+      OPENAI_BASE_URL: 'https://old.example.com/v1',
+    },
     upstreamOverride: 'https://override.example.com/v1',
   });
   assert.equal(
@@ -214,7 +217,11 @@ test('runWrapCommand injects tagged proxy URL, propagates child exit code, and c
       ['--agent', 'codex', '--no-start', 'codex', '--version'],
       { baseUrl: 'http://127.0.0.1:1', dataDir: dir, cliPath: '' },
       {
-        baseEnv: { PATH: process.env.PATH ?? '', OPENAI_BASE_URL: 'https://keep.me/v1' },
+        baseEnv: {
+          CODEX_HOME: process.env.CODEX_HOME,
+          PATH: process.env.PATH ?? '',
+          OPENAI_BASE_URL: 'https://keep.me/v1',
+        },
         findRunning: async () => null,
         spawnProcess: async (_cmd, _args, env) => {
           capturedEnv = env;
