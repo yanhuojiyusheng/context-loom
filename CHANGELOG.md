@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Context editing now strips message-level reasoning fields (`reasoning`, `reasoning_content`, `reasoning_text`, and `reasoning_details`) on Anthropic requests in both the strip-old-reasoning preset and manual `strip_reasoning` edits, keeping previews and forwarded requests aligned. Text edits on raw unsupported Responses items such as `web_search_call` are safe no-ops in previews and forwarded requests, preserving the original item without reporting a modification.
 - Context editing ignores empty Chat reasoning fields. Previews match forwarded requests when stripping reasoning from Chat messages with no body or Responses items with empty summaries. Removing a paired tool result now preserves replacement text for the corresponding Responses function call.
 - Inline cache estimates account for the full message when editing system text or mixed tool results. The editor hides payback estimates when the remaining text or cached prefix is uncertain.
 - Editing a custom placeholder for tool results now replaces each tool_result content instead of keeping the original output and appending text. Inline edits to system string-array items now edit and revert each part without duplication or misalignment.

@@ -1092,6 +1092,181 @@ test('End-to-end settings, draft/apply lifecycle, proxy rewriting, and original-
   }
 });
 
+test('OpenAI Responses unknown item replace_text is a no-op through the real proxy', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-responses-unknown-'));
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      receivedBodies.push(parsed);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              id: `msg-${receivedBodies.length}`,
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+            },
+          ],
+          usage: { input_tokens: 100, output_tokens: 2, total_tokens: 102 },
+        }),
+      );
+    });
+  });
+  const loom = createLoomServer({ dataDir: dir });
+  try {
+    await loom.ready();
+    const upstreamBase = await listen(upstream);
+    const loomBase = await listen(loom);
+    const sessionId = 'context-edit-unknown-item';
+    const payload = {
+      model: 'test-model',
+      stream: false,
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+        { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
+      ],
+    };
+    const proxyUrl = `${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/responses`;
+    const send = async () => {
+      const res = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-loom-session': sessionId },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 200);
+      await res.json();
+      const id = res.headers.get('x-loom-record-id') ?? '';
+      assert.ok(id);
+      return id;
+    };
+    const waitRecord = async (recordId: string) => {
+      for (let i = 0; i < 200; i++) {
+        const res = await fetch(`${loomBase}/api/requests/${recordId}`);
+        if (res.status === 200) {
+          const data = (await res.json()) as Record<string, unknown>;
+          if (data.complete === true) return data;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for record ${recordId}`);
+    };
+
+    const baselineRecord = await send();
+    await waitRecord(baselineRecord);
+    assert.equal(receivedBodies.length, 1);
+    assert.deepEqual(receivedBodies[0]?.input, payload.input);
+
+    const editRes = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`);
+    assert.equal(editRes.status, 200);
+    const edit = (await editRes.json()) as {
+      preview: {
+        baselineSource: string;
+        items: Array<{ anchor: ContextAnchor; originalText: string }>;
+      };
+    };
+    assert.equal(edit.preview.baselineSource, 'latest-request');
+    assert.equal(edit.preview.items[1]?.originalText, '');
+    const anchor = edit.preview.items[1]?.anchor;
+    assert(anchor);
+
+    let expectedBodies = 1;
+    for (const text of ['', 'REPLACED']) {
+      const plan: ContextEditPlan = {
+        presetIds: [],
+        ops: [
+          {
+            id: `replace-unknown-${text ? 'text' : 'empty'}`,
+            op: 'replace_text',
+            anchor,
+            text,
+          },
+        ],
+      };
+      const putRes = await fetch(
+        `${loomBase}/api/sessions/${sessionId}/context-edit?source=latest`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plan, apply: true }),
+        },
+      );
+      assert.equal(putRes.status, 200);
+      const putBody = (await putRes.json()) as {
+        preview: {
+          changedCount: number;
+          deletedCount: number;
+          modifiedCount: number;
+          placeholderCount: number;
+          strippedReasoningCount: number;
+          earliestChangedIndex: number | null;
+        };
+      };
+      assert.equal(putBody.preview.changedCount, 0);
+      assert.equal(putBody.preview.deletedCount, 0);
+      assert.equal(putBody.preview.modifiedCount, 0);
+      assert.equal(putBody.preview.placeholderCount, 0);
+      assert.equal(putBody.preview.strippedReasoningCount, 0);
+      assert.equal(putBody.preview.earliestChangedIndex, null);
+
+      const recordId = await send();
+      expectedBodies++;
+      const detail = (await waitRecord(recordId)) as {
+        forwardedSame: boolean;
+        contextEdit: {
+          changed: boolean;
+          matchedOps: number;
+          unmatchedOps: number;
+          deletedCount: number;
+          modifiedCount: number;
+          placeholderCount: number;
+          strippedReasoningCount: number;
+          insertedCount: number;
+          earliestChangedIndex: number | null;
+        };
+      };
+      assert.equal(receivedBodies.length, expectedBodies);
+      const forwardedInput = receivedBodies[expectedBodies - 1]?.input;
+      assert.deepEqual(forwardedInput, payload.input);
+      assert.equal(detail.forwardedSame, true);
+      const nativeRes = await fetch(`${loomBase}/api/requests/${recordId}?native=1`);
+      assert.equal(nativeRes.status, 200);
+      const native = (await nativeRes.json()) as {
+        request: { input: unknown };
+        forwardedRequest: { input: unknown };
+      };
+      assert.deepEqual(native.request.input, payload.input);
+      assert.deepEqual(native.forwardedRequest.input, payload.input);
+      assert.equal(detail.contextEdit.changed, false);
+      assert.equal(detail.contextEdit.matchedOps, 1);
+      assert.equal(detail.contextEdit.unmatchedOps, 0);
+      assert.equal(detail.contextEdit.deletedCount, 0);
+      assert.equal(detail.contextEdit.modifiedCount, 0);
+      assert.equal(detail.contextEdit.placeholderCount, 0);
+      assert.equal(detail.contextEdit.strippedReasoningCount, 0);
+      assert.equal(detail.contextEdit.insertedCount, 0);
+      assert.equal(detail.contextEdit.earliestChangedIndex, null);
+    }
+  } finally {
+    loom.closeAllConnections();
+    await new Promise<void>((resolve) => loom.close(() => resolve()));
+    await loom.shutdown(5000);
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('Anthropic replace_text preserves images in tool_result and drops empty text alongside tool_use', () => {
   const payload = {
     model: 'claude-sonnet-4-5',

@@ -6,6 +6,7 @@ import {
   previewContextEdit,
   rewriteRequestPayload,
 } from '../src/context-edit.ts';
+import { validateContextEditPlan } from '../src/context-edit-types.ts';
 import type { PiNativeContext } from '../src/pi-current.ts';
 import { piCurrentRequest } from '../src/pi-current-context.ts';
 import { requestContext } from '../src/protocol.ts';
@@ -1449,4 +1450,274 @@ test('OpenAI Responses function_call replace_text with paired tool_result delete
     ),
     true,
   );
+});
+
+function anthropicStripPayload(assistant: Record<string, unknown>) {
+  return {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      { role: 'assistant', ...assistant },
+      { role: 'user', content: 'u2' },
+      { role: 'assistant', content: 'answer 2' },
+    ],
+  };
+}
+
+function anthropicStripPlans(canonical: Record<string, unknown>[]) {
+  const base = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = base.items[2]?.anchor as ContextAnchor;
+  assert(anchor);
+  assert.equal(base.items[2]?.hasReasoning, true);
+  const plans: ContextEditPlan[] = [
+    { presetIds: ['builtin-strip-old-reasoning'], ops: [] },
+    { presetIds: [], ops: [{ id: 'strip', op: 'strip_reasoning', anchor }] },
+  ];
+  return plans;
+}
+
+const anthropicReasoningKeys = [
+  'reasoning',
+  'reasoning_content',
+  'reasoning_text',
+  'reasoning_details',
+] as const;
+
+test('Anthropic strip-old-reasoning and manual strip_reasoning drop message-level fields and thinking blocks', () => {
+  const payload = anthropicStripPayload({
+    content: [
+      { type: 'thinking', thinking: 'plan', signature: 'sig' },
+      { type: 'text', text: 'answer 1' },
+    ],
+    reasoning: 'field reasoning',
+    reasoning_content: 'field reasoning content',
+    reasoning_text: 'field reasoning text',
+    reasoning_details: [{ type: 'reasoning.text', text: 'field detail' }],
+  });
+  const canonical = anthropicMessages(payload);
+  for (const plan of anthropicStripPlans(canonical)) {
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'latest-request',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.deletedCount, 0);
+    assert.equal(preview.strippedReasoningCount, 1);
+    assert.equal(preview.items[2]?.status, 'reasoning-stripped');
+    const outMessages = rewritten.payload.messages as Array<Record<string, unknown>>;
+    assert.equal(outMessages.length, 4);
+    const assistant = outMessages[1] as Record<string, unknown>;
+    assert.deepEqual(assistant.content, [{ type: 'text', text: 'answer 1' }]);
+    for (const key of anthropicReasoningKeys) {
+      assert.equal(Object.hasOwn(assistant, key), false, `${key} should be removed`);
+    }
+  }
+});
+
+test('Anthropic strip_reasoning drops message-level fields on string content for preset and manual ops', () => {
+  const payload = anthropicStripPayload({
+    content: 'answer 1',
+    reasoning: 'field reasoning',
+    reasoning_content: 'field reasoning content',
+    reasoning_text: 'field reasoning text',
+    reasoning_details: [{ type: 'reasoning.text', text: 'field detail' }],
+  });
+  const canonical = anthropicMessages(payload);
+  for (const plan of anthropicStripPlans(canonical)) {
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'latest-request',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.deletedCount, 0);
+    assert.equal(preview.strippedReasoningCount, 1);
+    assert.equal(preview.items[2]?.status, 'reasoning-stripped');
+    const outMessages = rewritten.payload.messages as Array<Record<string, unknown>>;
+    const assistant = outMessages[1] as Record<string, unknown>;
+    assert.equal(assistant.content, 'answer 1');
+    for (const key of anthropicReasoningKeys) {
+      assert.equal(Object.hasOwn(assistant, key), false, `${key} should be removed`);
+    }
+  }
+});
+
+test('Anthropic reasoning-only assistant messages with missing, null, or empty content are deleted consistently', () => {
+  for (const contentVariant of [{}, { content: null }, { content: '' }, { content: [] }]) {
+    const payload = anthropicStripPayload({ ...contentVariant, reasoning: 'secret thoughts' });
+    const canonical = anthropicMessages(payload);
+    for (const plan of anthropicStripPlans(canonical)) {
+      const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+      const rewritten = rewriteRequestPayload(payload, plan, {
+        appliedRevision: 1,
+        baselineSource: 'latest-request',
+      });
+      assertParity(preview, rewritten);
+      assert.equal(preview.deletedCount, 1);
+      assert.equal(preview.strippedReasoningCount, 0);
+      assert.equal(preview.items[2]?.status, 'deleted');
+      const outMessages = rewritten.payload.messages as Array<Record<string, unknown>>;
+      const assistants = outMessages.filter((message) => message.role === 'assistant');
+      assert.equal(assistants.length, 1);
+      assert.equal(assistants[0]?.content, 'answer 2');
+      assert.equal(
+        outMessages.some((message) => Object.hasOwn(message, 'reasoning')),
+        false,
+      );
+    }
+  }
+});
+
+test('Anthropic strip_reasoning keeps tool_use messages while dropping message-level fields', () => {
+  const payload = {
+    model: 'claude-test',
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_1', name: 'bash', input: { command: 'ls' } }],
+        reasoning: 'need tool',
+        reasoning_content: 'need tool content',
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] },
+      { role: 'assistant', content: 'done' },
+      { role: 'user', content: 'follow up' },
+      { role: 'assistant', content: 'final' },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  for (const plan of anthropicStripPlans(canonical)) {
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'latest-request',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.deletedCount, 0);
+    assert.equal(preview.strippedReasoningCount, 1);
+    assert.equal(preview.items[2]?.status, 'reasoning-stripped');
+    const outMessages = rewritten.payload.messages as Array<Record<string, unknown>>;
+    assert.equal(outMessages.length, 6);
+    const assistant = outMessages[1] as Record<string, unknown>;
+    const content = assistant.content as Array<Record<string, unknown>>;
+    assert.equal(
+      content.some((block) => block.type === 'tool_use'),
+      true,
+    );
+    for (const key of anthropicReasoningKeys) {
+      assert.equal(Object.hasOwn(assistant, key), false, `${key} should be removed`);
+    }
+  }
+});
+
+test('OpenAI Responses unknown raw item replace_text is a no-op in preview and rewrite', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+      { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+      { type: 'summary_text', id: 'sum_1', text: 'old-whitelist-type' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const baseline = previewContextEdit(canonical, { presetIds: [], ops: [] }, { baselineSource });
+    for (const index of [1, 2]) {
+      const anchor = baseline.items[index]?.anchor as ContextAnchor;
+      assert(anchor);
+      for (const text of ['', 'REPLACED']) {
+        const plan: ContextEditPlan = {
+          presetIds: [],
+          ops: [
+            {
+              id: `replace-unknown-${baselineSource}-${index}-${text ? 'text' : 'empty'}`,
+              op: 'replace_text',
+              anchor,
+              text,
+            },
+          ],
+        };
+        assert.doesNotThrow(() => validateContextEditPlan(plan));
+        const preview = previewContextEdit(canonical, plan, { baselineSource });
+        const rewritten = rewriteRequestPayload(payload, plan, {
+          appliedRevision: 1,
+          baselineSource,
+        });
+        assertParity(preview, rewritten);
+        assert.equal(preview.changedCount, 0);
+        assert.equal(preview.deletedCount, 0);
+        assert.equal(preview.modifiedCount, 0);
+        assert.equal(preview.placeholderCount, 0);
+        assert.equal(preview.strippedReasoningCount, 0);
+        assert.equal(preview.earliestChangedIndex, null);
+        assert.equal(preview.items[index]?.status, 'unchanged');
+        assert.equal(rewritten.changed, false);
+        assert.equal(rewritten.summary.matchedOps, 1);
+        assert.equal(rewritten.summary.unmatchedOps, 0);
+        assert.equal(rewritten.summary.deletedCount, 0);
+        assert.equal(rewritten.summary.modifiedCount, 0);
+        assert.equal(rewritten.summary.placeholderCount, 0);
+        assert.equal(rewritten.summary.strippedReasoningCount, 0);
+        assert.equal(rewritten.summary.insertedCount, 0);
+        assert.equal(rewritten.summary.earliestChangedIndex, null);
+        assert.deepEqual(rewritten.payload, payload);
+      }
+    }
+  }
+});
+
+test('OpenAI Responses ordinary assistant message blocks stay editable with preview/rewrite parity', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'a1' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'web_search_call', id: 'ws_msg_1', status: 'completed' }],
+      },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u3' }] },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  for (const baselineSource of ['latest-request', 'pi-current'] as const) {
+    const baseline = previewContextEdit(canonical, { presetIds: [], ops: [] }, { baselineSource });
+    for (const index of [1, 3]) {
+      const anchor = baseline.items[index]?.anchor as ContextAnchor;
+      assert(anchor);
+      const plan: ContextEditPlan = {
+        presetIds: [],
+        ops: [
+          {
+            id: `edit-assistant-${baselineSource}-${index}`,
+            op: 'replace_text',
+            anchor,
+            text: 'REPLACED',
+          },
+        ],
+      };
+      const preview = previewContextEdit(canonical, plan, { baselineSource });
+      const rewritten = rewriteRequestPayload(payload, plan, {
+        appliedRevision: 1,
+        baselineSource,
+      });
+      assertParity(preview, rewritten);
+      assert.equal(preview.changedCount, 1);
+      assert.equal(preview.modifiedCount, 1);
+      assert.equal(preview.items[index]?.status, 'modified');
+      assert.equal(rewritten.changed, true);
+      assert.equal(rewritten.summary.modifiedCount, 1);
+      assert.equal(rewritten.summary.unmatchedOps, 0);
+    }
+  }
 });

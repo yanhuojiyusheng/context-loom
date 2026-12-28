@@ -20,12 +20,30 @@ function content(value: unknown): unknown {
 }
 
 const responsesReasoningMessages = new WeakSet<RecordValue>();
+const responsesUnknownInputMessages = new WeakSet<RecordValue>();
 
 export function isResponsesReasoningMessage(value: unknown): boolean {
   return (
     value !== null &&
     typeof value === 'object' &&
     responsesReasoningMessages.has(value as RecordValue)
+  );
+}
+
+export function isResponsesUnknownInputMessage(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    responsesUnknownInputMessages.has(value as RecordValue)
+  );
+}
+
+export function isResponsesUnknownInputItem(item: RecordValue): boolean {
+  return (
+    item.type !== 'function_call' &&
+    item.type !== 'function_call_output' &&
+    item.type !== 'reasoning' &&
+    typeof item.role !== 'string'
   );
 }
 
@@ -78,7 +96,9 @@ function message(value: unknown): RecordValue {
           : parts,
     };
   }
-  return { role: 'assistant', content: [value] };
+  const canonical = { role: 'assistant', content: [value] };
+  if (isResponsesUnknownInputItem(item)) responsesUnknownInputMessages.add(canonical);
+  return canonical;
 }
 
 /** View-only conversion. The original Responses body is stored and forwarded unchanged. */

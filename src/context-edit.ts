@@ -20,7 +20,11 @@ import {
 import { resolveEffectiveRates } from './cost.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import { object } from './protocol.ts';
-import { isResponsesReasoningMessage } from './responses.ts';
+import {
+  isResponsesReasoningMessage,
+  isResponsesUnknownInputItem,
+  isResponsesUnknownInputMessage,
+} from './responses.ts';
 import { countTokens } from './tokens.ts';
 
 export * from './context-edit-types.ts';
@@ -120,6 +124,18 @@ function hasOnlyReasoningBlocks(content: unknown): boolean {
       return type === 'thinking' || type === 'redacted_thinking';
     })
   );
+}
+
+function stripAnthropicReasoning(message: Record<string, unknown>): void {
+  for (const key of ['reasoning', 'reasoning_content', 'reasoning_text', 'reasoning_details']) {
+    if (Object.hasOwn(message, key)) delete message[key];
+  }
+  if (Array.isArray(message.content)) {
+    message.content = message.content.filter((block) => {
+      const type = object(block).type;
+      return type !== 'thinking' && type !== 'redacted_thinking';
+    });
+  }
 }
 
 function resolveEditBaselineSource(
@@ -924,6 +940,7 @@ export function previewContextEdit(
       } else if (op.op === 'replace_text') {
         const systemLike =
           anchor.kind === 'system' || msg.role === 'system' || msg.role === 'developer';
+        if (isResponsesUnknownInputMessage(msg)) continue;
         workingContents[i] = systemLike
           ? replaceSystemContent(workingContents[i], op.text, op.partIndex)
           : replaceTextInContent(workingContents[i], op.text, 'text');
@@ -2256,15 +2273,11 @@ function rewriteAnthropic(
           age >= rule.keepRecentTurns &&
           !manualList.some((op) => op.op === 'delete' || op.op === 'strip_reasoning')
         ) {
-          if (Array.isArray(msg.content)) {
-            const remaining = msg.content.filter((b) => {
-              const type = object(b).type;
-              return type !== 'thinking' && type !== 'redacted_thinking';
-            });
-            msg.content = remaining;
-            addStripped(i, 1);
-            markChange(canonicalStartIndex(i));
-            if (remaining.length === 0) deletedMessages.add(i);
+          stripAnthropicReasoning(msg);
+          addStripped(i, 1);
+          markChange(canonicalStartIndex(i));
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+            deletedMessages.add(i);
           }
         }
       }
@@ -2327,15 +2340,13 @@ function rewriteAnthropic(
         deletedMessages.delete(i);
         markChange(canonicalStartIndex(i));
       } else if (op.op === 'strip_reasoning') {
-        if (Array.isArray(msg.content) && hasReasoningBlock(msg)) {
-          const remaining = msg.content.filter((b) => {
-            const type = object(b).type;
-            return type !== 'thinking' && type !== 'redacted_thinking';
-          });
-          msg.content = remaining;
+        if (hasReasoningBlock(msg)) {
+          stripAnthropicReasoning(msg);
           addStripped(i, 1);
           markChange(canonicalStartIndex(i));
-          if (remaining.length === 0) deletedMessages.add(i);
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
+            deletedMessages.add(i);
+          }
         }
       }
     }
@@ -3050,6 +3061,7 @@ function rewriteOpenAiResponsesGrouped(
       } else {
         const item = items[g.indexes[0] as number] as Record<string, unknown>;
         const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
+        if (op.op === 'replace_text' && isResponsesUnknownInputItem(item)) continue;
         if (op.op === 'delete') {
           g.deleted = true;
           for (const call of extractToolCallIds(item)) pairedCallIds.add(call.id);
@@ -3516,6 +3528,7 @@ function rewriteOpenAiResponses(
         addPlaceholder(i, count);
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
+        if (isResponsesUnknownInputItem(item)) continue;
         if (item.type === 'function_call_output') {
           item.output = replaceTextInContent(item.output, op.text, 'input_text');
           if (isEmptyMessageContent(item.output)) {
@@ -3534,7 +3547,7 @@ function rewriteOpenAiResponses(
           placeholderMessages.set(i, op.text);
         } else if (item.type === 'function_call') {
           placeholderMessages.set(i, op.text);
-        } else {
+        } else if (item.type === 'message' || typeof item.role === 'string') {
           const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
           const systemLike =
             anchor.kind === 'system' || item.role === 'system' || item.role === 'developer';
