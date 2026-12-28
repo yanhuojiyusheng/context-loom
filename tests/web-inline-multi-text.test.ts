@@ -72,7 +72,9 @@ async function renderEditableMessage(
   item: ContextEditPreviewItem,
   draftOps: ContextEditOp[] = [],
   estimateInlineCacheHint?: ContextEditRenderHooks['estimateInlineCacheHint'],
+  messageIndex?: number,
 ): Promise<{ root: FakeNode; actions: ContextEditCardAction[] }> {
+  const renderedIndex = messageIndex ?? 0;
   const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
   const documentStub = {
     getElementById: () => new FakeNode('div'),
@@ -106,7 +108,7 @@ async function renderEditableMessage(
   const hooks: ContextEditRenderHooks = {
     active: true,
     previewOnly: false,
-    itemsByIndex: new Map([[0, item]]),
+    itemsByIndex: new Map([[renderedIndex, item]]),
     draftOps,
     isUnitSelected: () => false,
     toggleUnits: () => {},
@@ -120,7 +122,7 @@ async function renderEditableMessage(
   };
   const root = messages.renderMessage(
     message,
-    0,
+    renderedIndex,
     new Map(),
     true,
     false,
@@ -1264,4 +1266,130 @@ test('清空行内文本时不显示不可靠的缓存估算提示', async () =>
   );
   assert(meta);
   assert.equal(meta.textContent.includes('SHOULD NOT SHOW'), false);
+});
+
+test('启用 builtin-strip-old-reasoning 等既有改动时隐藏内联缓存提示', async () => {
+  const stripped: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'assistant', contentHash: 'a', occurrence: 0 },
+    role: 'assistant',
+    hasReasoning: true,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'thinking\nanswer',
+    effectiveText: 'answer',
+    originalTokens: 20,
+    effectiveTokens: 4,
+    status: 'reasoning-stripped',
+    reasoningStripped: true,
+    source: 'preset',
+    opId: 'builtin-strip-old-reasoning',
+  };
+  const target: ContextEditPreviewItem = {
+    index: 1,
+    anchor: { kind: 'message', role: 'user', contentHash: 'b', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'hello',
+    effectiveText: 'hello',
+    originalTokens: 2,
+    effectiveTokens: 2,
+    status: 'unchanged',
+  };
+  const toast = new FakeNode('div');
+  const hintSessionId = ['session', 'preset', 'hint'].join('-');
+  const editorSource = await loadWebAppSource(new URL('../web/editor.ts', import.meta.url));
+  const editorSandbox: Record<string, unknown> = {
+    AbortSignal,
+    document: {
+      getElementById: (id: string) => (id === 'toast-region' ? toast : new FakeNode('div')),
+      createElement: (tag: string) => new FakeNode(tag),
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        state: {
+          sessionId: hintSessionId,
+          enabled: false,
+          draft: { ops: [], presetIds: ['builtin-strip-old-reasoning'] },
+          active: { ops: [], presetIds: ['builtin-strip-old-reasoning'] },
+          draftRevision: 0,
+          activeRevision: 0,
+          updatedAt: null,
+          appliedAt: null,
+        },
+        settings: {
+          edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+          pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+        },
+        presets: [],
+        preview: {
+          baselineSource: 'pi-current',
+          totalOriginalTokens: 22,
+          totalEffectiveTokens: 6,
+          tokenDelta: -16,
+          earliestChangedIndex: 0,
+          changedCount: 1,
+          deletedCount: 0,
+          modifiedCount: 0,
+          placeholderCount: 0,
+          strippedReasoningCount: 1,
+          unmatchedOps: 0,
+          cacheImpact: {
+            status: 'payback',
+            preservedPrefixTokens: 0,
+            invalidatedTokens: 412,
+            savedTokensPerTurn: 16,
+            pricingSource: 'assumed',
+            model: null,
+            provider: null,
+            period: null,
+            rates: null,
+            rebuildToReadRatio: 10,
+            cacheMissPenaltyUsd: null,
+            nextTurnNetExtraUsd: null,
+            savingPerTurnUsd: null,
+            nextTurnExtraCacheReadEqTokens: 0,
+            breakEvenTurns: 26,
+          },
+          items: [stripped, target],
+        },
+      }),
+    }),
+  };
+  runWebApp(`${editorSource}\nglobalThis.__editor = __exports;`, editorSandbox);
+  const editor = editorSandbox.__editor as typeof import('../web/editor.ts');
+  await editor.loadSessionEditState(hintSessionId, { silent: true, redraw: false });
+  const messages = [
+    { role: 'assistant', content: 'answer' },
+    { role: 'user', content: 'hello' },
+  ];
+  const liveHooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(liveHooks?.estimateInlineCacheHint, toast.textContent);
+  assert.equal(liveHooks.estimateInlineCacheHint(1, 'HELLO'), '');
+
+  const { root } = await renderEditableMessage(
+    messages[1]!,
+    target,
+    [],
+    liveHooks.estimateInlineCacheHint,
+    1,
+  );
+  const body = descendants(root).find((node) => node.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(root).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  textarea.value = 'HELLO';
+  textarea.fire('input', { target: textarea });
+  const meta = descendants(root).find((node) => node.className.includes('inline-edit-meta'));
+  assert(meta);
+  assert.doesNotMatch(meta.textContent, /缓存失效|赚回|Cache miss|Breaks even/);
 });

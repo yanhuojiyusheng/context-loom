@@ -716,10 +716,34 @@ function estimateInlineCacheHint(
   sectionRange?: { start: number; end: number },
 ): string {
   if (!editorData || !editIndexWriteAllowed()) return '';
-  const { preview } = editorData;
+  const { state, preview } = editorData;
   const items = preview.items;
   const target = items[messageIndex];
   if (!target) return '';
+  // The client formula cannot account for existing plan changes, preset stripping,
+  // deleted calls, inserted/unmatched ops, or provider-specific cache policy. Only
+  // estimate from a pristine preview so we never contradict the server preview.
+  const hasExistingChanges =
+    state.draft.ops.length > 0 ||
+    state.draft.presetIds.length > 0 ||
+    state.active.ops.length > 0 ||
+    state.active.presetIds.length > 0 ||
+    preview.earliestChangedIndex !== null ||
+    preview.changedCount > 0 ||
+    preview.deletedCount > 0 ||
+    preview.modifiedCount > 0 ||
+    preview.placeholderCount > 0 ||
+    preview.strippedReasoningCount > 0 ||
+    preview.unmatchedOps > 0 ||
+    (preview.cacheImpact !== undefined && preview.cacheImpact.status !== 'no-change') ||
+    preview.items.some(
+      (item) =>
+        item.status !== 'unchanged' ||
+        Boolean(item.reasoningStripped) ||
+        Boolean(item.deletedCallIds?.length) ||
+        Boolean(item.textCleared),
+    );
+  if (hasExistingChanges) return '';
 
   let nextFullText = nextBlockText;
   if (sectionRange) {
