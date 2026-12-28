@@ -62,7 +62,7 @@ import {
   refreshSessionTimes,
   renderHomeList,
   renderHomeOverview,
-  scopedHomeCostTotals,
+  scopedHomeCostState,
   syncHomeModelFilter,
 } from './home.js';
 import {
@@ -818,15 +818,18 @@ function replaceSessionRecords(next: Summary[]) {
   migrateLegacyUsage(records, next);
   records = next;
 }
-chartEnv.getHomeCostState = () => ({
-  totals: scopedHomeCostTotals(),
-  error: homeState.costError,
-  stale: homeState.costStale,
-  generatedAt: homeState.overviewGeneratedAt,
-  visibleHistoryCount: homeVisibleHistoryCount(),
-  workspace: activeHomeWorkspace(),
-  workspaceLabel: activeHomeWorkspaceLabel(),
-});
+chartEnv.getHomeCostState = () => {
+  const scoped = scopedHomeCostState();
+  return {
+    totals: scoped.totals,
+    error: homeState.costError,
+    stale: scoped.stale,
+    generatedAt: scoped.generatedAt,
+    visibleHistoryCount: homeVisibleHistoryCount(),
+    workspace: activeHomeWorkspace(),
+    workspaceLabel: activeHomeWorkspaceLabel(),
+  };
+};
 chartEnv.onSyncHomeModelFilter = syncHomeModelFilter;
 chartEnv.onRenderHomeOverview = renderHomeOverview;
 chartEnv.getSessionContext = () => ({

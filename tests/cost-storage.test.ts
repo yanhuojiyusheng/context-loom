@@ -3267,6 +3267,21 @@ test('overview totals attach workspace cwd, preserve it across delete/purge, and
     assert.equal(alphaAfterPurge.totals.length, 1);
     assert.equal(alphaAfterPurge.totals[0]?.totalTokens, 1_100);
     assert.equal(alphaAfterPurge.totals[0]?.cwd, '/work/alpha');
+
+    // Verify fast indexed workspace overview works even when overview:snapshot is stale/pre-upgrade (no hasCwd)
+    // and without re-running full-database listSessionCostTotals.
+    const betaRes = await fetch(
+      `${baseUrl}/api/home/overview?cwd=${encodeURIComponent('/work/beta')}`,
+    );
+    assert.equal(betaRes.status, 200);
+    const betaOverview = (await betaRes.json()) as {
+      stale: boolean;
+      totals: Array<{ totalTokens?: number; cwd?: string }>;
+    };
+    assert.equal(betaOverview.stale, false);
+    assert.equal(betaOverview.totals.length, 1);
+    assert.equal(betaOverview.totals[0]?.totalTokens, 2_100);
+    assert.equal(betaOverview.totals[0]?.cwd, '/work/beta');
   } finally {
     loom.closeAllConnections();
     await new Promise<void>((resolve, reject) =>
@@ -3274,5 +3289,73 @@ test('overview totals attach workspace cwd, preserve it across delete/purge, and
     );
     await loom.shutdown();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('homeOverviewSnapshot(cwd) serves indexed workspace totals immediately even when overview:snapshot lacks cwd metadata', () => {
+  const storage = new Storage(':memory:');
+  try {
+    const capture = (
+      id: string,
+      sessionId: string,
+      cwd: string | undefined,
+      inputTokens: number,
+    ) => {
+      storage.create({
+        id,
+        sessionId,
+        createdAt: '2026-11-01T00:00:00Z',
+        request: { messages: [{ role: 'user', content: id }] },
+        summary: { firstUser: id, model: 'gpt-4o', ...(cwd ? { cwd } : {}) },
+      });
+      storage.complete(id, {
+        status: 'complete',
+        rawResponse: 'ok',
+        response: {
+          model: 'gpt-4o',
+          usage: {
+            prompt_tokens: inputTokens,
+            completion_tokens: 100,
+            total_tokens: inputTokens + 100,
+          },
+          messages: [{ role: 'assistant', content: 'ok' }],
+        },
+        summary: {
+          responseModel: 'gpt-4o',
+          usage: {
+            prompt_tokens: inputTokens,
+            completion_tokens: 100,
+            total_tokens: inputTokens + 100,
+          },
+          complete: true,
+        },
+      });
+    };
+    capture('r-a', 's-a', '/work/fast-a', 1000);
+    capture('r-b', 's-b', '/work/fast-b', 3000);
+    for (let i = 0; i < 50; i++) if (!storage.refreshHomeCache(20).pending) break;
+    storage.listSessionCostTotals();
+
+    // Simulate a legacy pre-upgrade overview:snapshot whose revision has no hasCwd flag and whose entries lack cwd.
+    const db = (storage as unknown as { db: DatabaseSync }).db;
+    db.prepare(
+      "UPDATE session_cost_totals SET summary = ?, revision = ? WHERE scope = 'overview:snapshot'",
+    ).run(
+      JSON.stringify([{ amount: 99, covered: 1, count: 1, totalTokens: 999999 }]),
+      JSON.stringify({ generatedAt: '2026-11-01T00:00:00Z', revision: 'legacy-rev' }),
+    );
+
+    const alpha = storage.homeOverviewSnapshot('/work/fast-a');
+    assert.equal(alpha.stale, false);
+    assert.equal(alpha.totals?.length, 1);
+    assert.equal(alpha.totals?.[0]?.totalTokens, 1100);
+    assert.equal(alpha.totals?.[0]?.cwd, '/work/fast-a');
+
+    const beta = storage.homeOverviewSnapshot('/work/fast-b');
+    assert.equal(beta.totals?.length, 1);
+    assert.equal(beta.totals?.[0]?.totalTokens, 3100);
+    assert.equal(beta.totals?.[0]?.cwd, '/work/fast-b');
+  } finally {
+    storage.close();
   }
 });

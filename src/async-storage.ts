@@ -640,8 +640,8 @@ export class AsyncStorage {
     worker.unref();
     return worker;
   }
-  homeOverviewSnapshot(): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
-    return this.scopedRead('homeOverviewSnapshot', []);
+  homeOverviewSnapshot(cwd?: string): Promise<ReturnType<Storage['homeOverviewSnapshot']>> {
+    return this.scopedRead('homeOverviewSnapshot', cwd ? [cwd] : []);
   }
   sessionRecordPage(
     ...args: Parameters<Storage['sessionRecordPage']>

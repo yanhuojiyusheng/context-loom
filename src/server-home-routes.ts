@@ -1928,12 +1928,34 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         json(res, 400, { error: 'Invalid cwd' });
         return true;
       }
+      if (cwd) {
+        // Fast path: if full overview snapshot is fresh and carries cwd metadata, filter in O(N) memory.
+        if (overviewSnapshot && !overviewSnapshot.stale && overviewSnapshot.hasCwd) {
+          await sendJson(res, 200, {
+            ...overviewSnapshot,
+            totals: filterOverviewTotalsByCwd(overviewSnapshot.totals, cwd),
+            cwd,
+            stale: false,
+            refreshing: false,
+            error: null,
+          });
+          return true;
+        }
+        // Indexed path: query only sessions in this workspace directly via home_rows_cwd + session_cost_totals.
+        const scoped = await storage.homeOverviewSnapshot(cwd);
+        await sendJson(res, 200, {
+          ...scoped,
+          cwd,
+          stale: false,
+          refreshing: false,
+          error: null,
+        });
+        return true;
+      }
       const snapshot = await readHomeOverview();
       const refreshing = refreshHomeOverview();
       await sendJson(res, 200, {
         ...snapshot,
-        totals: cwd ? filterOverviewTotalsByCwd(snapshot.totals, cwd) : snapshot.totals,
-        ...(cwd ? { cwd } : {}),
         stale: snapshot.stale || refreshing,
         refreshing,
         error: overviewError,

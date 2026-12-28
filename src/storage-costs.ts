@@ -758,13 +758,20 @@ function loadScopeCwdMap(ctx: StorageCostContext): ScopeCwdMap {
     }
   }
 
-  if (hasStorageTable(ctx.db, 'records')) {
+  // Only inspect `records` for sessions still queued in `home_cache_dirty` (typically 0-5 rows),
+  // avoiding a full-table JSON scan over historical `records`.
+  if (hasStorageTable(ctx.db, 'home_cache_dirty') && hasStorageTable(ctx.db, 'records')) {
     for (const row of ctx.db
       .prepare(
-        `SELECT session_id, NULLIF(TRIM(json_extract(summary, '$.cwd')), '') AS cwd
-        FROM records
-        WHERE session_id IS NOT NULL AND json_extract(summary, '$.cwd') IS NOT NULL
-        ORDER BY created_at DESC`,
+        `SELECT d.session_id,
+          (
+            SELECT NULLIF(TRIM(json_extract(r.summary, '$.cwd')), '')
+            FROM records r
+            WHERE r.session_id = d.session_id AND json_extract(r.summary, '$.cwd') IS NOT NULL
+            ORDER BY r.created_at DESC
+            LIMIT 1
+          ) AS cwd
+        FROM home_cache_dirty d`,
       )
       .all()) {
       const sessionId = String(row.session_id);
@@ -1049,23 +1056,191 @@ export function lastSessionCostTotals(ctx: StorageCostContext): SessionCostTotal
   }
 }
 
-export function homeOverviewSnapshot(ctx: StorageCostContext) {
+/**
+ * Fast indexed workspace overview lookup using `home_session_rows (home_rows_cwd)` joined against
+ * already-cached `session_cost_totals` rows plus matching `deleted_session_costs`.
+ * Returns in milliseconds even when the full-database `overview:snapshot` is stale or pre-upgrade.
+ */
+function homeWorkspaceOverview(ctx: StorageCostContext, workspace: string): SessionCostTotal[] {
+  const isNoWorkspace = workspace === noWorkspaceFilter;
+  const totals: SessionCostTotal[] = [];
+  const seenKeys = new Set<string>();
+  const matchedTrashKeys = new Set<string>();
+  const matchedSessionIds = new Set<string>();
+  const matchedSourceIds = new Set<string>();
+
+  if (hasStorageTable(ctx.db, 'home_session_rows')) {
+    const rows = (
+      isNoWorkspace
+        ? ctx.db
+            .prepare(
+              `SELECT
+                h.key,
+                h.session_id,
+                h.source_id,
+                h.cwd,
+                COALESCE(json_extract(h.summary, '$.loomDeleted'), 0) AS is_trashed,
+                s.summary AS cached_total
+              FROM home_session_rows h
+              LEFT JOIN session_cost_totals s
+                ON s.scope = CASE
+                  WHEN h.key LIKE 'trash:%' THEN substr(h.key, 7)
+                  ELSE h.key
+                END
+              WHERE h.cwd IS NULL`,
+            )
+            .all()
+        : ctx.db
+            .prepare(
+              `SELECT
+                h.key,
+                h.session_id,
+                h.source_id,
+                h.cwd,
+                COALESCE(json_extract(h.summary, '$.loomDeleted'), 0) AS is_trashed,
+                s.summary AS cached_total
+              FROM home_session_rows h
+              LEFT JOIN session_cost_totals s
+                ON s.scope = CASE
+                  WHEN h.key LIKE 'trash:%' THEN substr(h.key, 7)
+                  ELSE h.key
+                END
+              WHERE h.cwd = ?`,
+            )
+            .all(workspace)
+    ) as Array<{
+      key?: unknown;
+      session_id?: unknown;
+      source_id?: unknown;
+      cwd?: unknown;
+      is_trashed?: unknown;
+      cached_total?: unknown;
+    }>;
+
+    for (const row of rows) {
+      const rawKey = String(row.key ?? '');
+      const publicKey = rawKey.startsWith('trash:') ? rawKey.slice('trash:'.length) : rawKey;
+      const sessionId = row.session_id != null ? String(row.session_id) : '';
+      const sourceId =
+        row.source_id != null && String(row.source_id) ? String(row.source_id) : null;
+      const rowCwd = normalizeOptionalCwd(row.cwd);
+      const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
+      if (isTrashed) {
+        matchedTrashKeys.add(publicKey);
+        if (sessionId) matchedSessionIds.add(sessionId);
+        if (sourceId) matchedSourceIds.add(sourceId);
+        continue;
+      }
+      if (!publicKey || seenKeys.has(publicKey)) continue;
+      seenKeys.add(publicKey);
+      if (typeof row.cached_total === 'string' && row.cached_total) {
+        try {
+          const parsed = JSON.parse(row.cached_total) as SessionCostTotal;
+          totals.push(withOptionalCwd(parsed, rowCwd));
+          continue;
+        } catch {
+          // Fall through to per-session compute on malformed cache row.
+        }
+      }
+      if (sessionId) {
+        const isConflictRow = publicKey.startsWith('source:');
+        totals.push(
+          withOptionalCwd(
+            snapshotSessionCostTotal(ctx, publicKey, sessionId, sourceId, isConflictRow),
+            rowCwd,
+          ),
+        );
+      }
+    }
+  }
+
+  if (hasStorageTable(ctx.db, 'deleted_session_costs')) {
+    const deletedRows = ctx.db
+      .prepare('SELECT key, session_id, source_id, summary FROM deleted_session_costs')
+      .all() as Array<{
+      key?: unknown;
+      session_id?: unknown;
+      source_id?: unknown;
+      summary?: unknown;
+    }>;
+    for (const row of deletedRows) {
+      const key = row.key != null ? String(row.key) : '';
+      const sessionId = row.session_id != null ? String(row.session_id) : '';
+      const sourceId = row.source_id != null ? String(row.source_id) : '';
+      try {
+        const summary = JSON.parse(String(row.summary)) as SessionCostTotal & {
+          rescanCosts?: unknown;
+        };
+        delete summary.rescanCosts;
+        const storedCwd = normalizeOptionalCwd(summary.cwd);
+        const matchedViaTrashRow =
+          (key && matchedTrashKeys.has(key)) ||
+          (sourceId && matchedSourceIds.has(sourceId)) ||
+          (sessionId && matchedSessionIds.has(sessionId));
+        const matches = isNoWorkspace
+          ? storedCwd === null &&
+            (!key || matchedViaTrashRow || !hasStorageTable(ctx.db, 'home_session_rows'))
+          : storedCwd === workspace || (storedCwd === null && matchedViaTrashRow);
+        if (matches) {
+          totals.push(withOptionalCwd(summary, isNoWorkspace ? null : workspace));
+        }
+      } catch {
+        // Ignore malformed archived cost rows.
+      }
+    }
+  }
+
+  return totals;
+}
+
+export interface HomeOverviewSnapshot {
+  totals: SessionCostTotal[] | null;
+  generatedAt: string | null;
+  stale: boolean;
+  hasCwd?: boolean;
+}
+
+export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): HomeOverviewSnapshot {
   const revision = ctx.home().revision();
   const row = ctx.db
     .prepare(
       "SELECT summary,revision,fingerprint FROM session_cost_totals WHERE scope='overview:snapshot'",
     )
     .get();
-  let metadata: { generatedAt?: string; revision?: string } = {};
+  let metadata: { generatedAt?: string; revision?: string; hasCwd?: boolean } = {};
   try {
     metadata = JSON.parse(String(row?.revision ?? '{}'));
   } catch {
     /* Older snapshots have no timestamp. */
   }
+  const hasCwd = metadata.hasCwd === true;
+  const stale =
+    !row || row.fingerprint !== getSessionTotalsVersion() || metadata.revision !== revision;
+  const workspace = typeof cwd === 'string' ? cwd.trim() : '';
+  if (workspace) {
+    if (!stale && hasCwd) {
+      const fullTotals = lastSessionCostTotals(ctx);
+      if (fullTotals !== null) {
+        return {
+          totals: filterOverviewTotalsByCwd(fullTotals, workspace),
+          generatedAt: metadata.generatedAt ?? null,
+          stale: false,
+          hasCwd: true,
+        };
+      }
+    }
+    return {
+      totals: homeWorkspaceOverview(ctx, workspace),
+      generatedAt: new Date().toISOString(),
+      stale: false,
+      hasCwd: true,
+    };
+  }
   return {
     totals: lastSessionCostTotals(ctx),
     generatedAt: metadata.generatedAt ?? null,
-    stale: !row || row.fingerprint !== getSessionTotalsVersion() || metadata.revision !== revision,
+    stale,
+    hasCwd,
   };
 }
 
@@ -1080,7 +1255,7 @@ function saveOverviewSnapshot(
     .run(
       getSessionTotalsVersion(),
       JSON.stringify(totals),
-      JSON.stringify({ generatedAt: new Date().toISOString(), revision }),
+      JSON.stringify({ generatedAt: new Date().toISOString(), revision, hasCwd: true }),
     );
 }
 

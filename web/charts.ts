@@ -127,6 +127,7 @@ let activeModelChartScroller: HTMLElement | null = null;
 let modelChartLegendScrollTop = 0;
 let modelChartScrollLeft = 0;
 let homeOverviewRenderedSignature: string | null = null;
+let homeOverviewRenderedTotals: HomeCostTotal[] | null | undefined;
 
 export function activeChartModelFilter(): {
   model: string;
@@ -1061,11 +1062,18 @@ export function renderOverview(
       legacyErrorNote,
       homeWorkspace,
       homeWorkspaceLabel,
-      homeCostTotals,
+      homeCostTotals ? homeCostTotals.length : -1,
       section.clientWidth,
       typeof window !== 'undefined' && window.innerWidth > 900,
     ]);
-    if (section.children.length > 0 && homeOverviewRenderedSignature === signature) return;
+    if (
+      section.children.length > 0 &&
+      homeOverviewRenderedSignature === signature &&
+      homeOverviewRenderedTotals === homeCostTotals
+    ) {
+      return;
+    }
+    homeOverviewRenderedTotals = homeCostTotals;
     captureModelChartScroll();
     const head = node('div', undefined, 'overview-head');
     const heading = node(

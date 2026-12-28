@@ -12,6 +12,7 @@ import {
   api,
   confirmDialog,
   el,
+  newAbortController,
   node,
   removeClass,
   showToast,
@@ -61,6 +62,7 @@ export const homeState: {
   rowsPending: number;
   hiddenSources: PiSource[];
   overviewAvailable: boolean | undefined;
+  overviewHasCwd: boolean;
   overviewRetryAt: number;
   overviewGeneratedAt: string | null;
   overviewPending: boolean;
@@ -79,6 +81,7 @@ export const homeState: {
   rowsPending: 0,
   hiddenSources: [],
   overviewAvailable: undefined,
+  overviewHasCwd: false,
   overviewRetryAt: 0,
   overviewGeneratedAt: null,
   overviewPending: false,
@@ -91,6 +94,17 @@ export const homeState: {
   snapshotRequested: false,
   snapshotRevision: 0,
 };
+
+interface WorkspaceOverviewEntry {
+  totals: HomeCostTotal[];
+  generatedAt: string | null;
+}
+const workspaceOverviewCache = new Map<string, WorkspaceOverviewEntry>();
+let workspaceOverviewSeq = 0;
+let workspaceOverviewController: AbortController | undefined;
+let localFilteredOverviewMemo:
+  | { source: HomeCostTotal[]; workspace: string; result: HomeCostTotal[] }
+  | undefined;
 
 export const homeEnv: {
   getSessionId: () => string | null;
@@ -288,6 +302,11 @@ export function invalidateHomeSnapshot(): void {
   homeState.snapshotRevision++;
   homeState.costTotals = null;
   homeState.costStale = false;
+  homeState.overviewHasCwd = false;
+  workspaceOverviewCache.clear();
+  localFilteredOverviewMemo = undefined;
+  workspaceOverviewController?.abort();
+  workspaceOverviewController = undefined;
 }
 
 function renderSessionModelFilterChip(): void {
@@ -2723,6 +2742,12 @@ export function initHomeControls(): void {
       : t('全部路径', 'All Workspaces');
     syncHomeSelectionControls();
     renderHomeOverview();
+    if (sessionWorkspace) {
+      refreshWorkspaceOverview(sessionWorkspace);
+    } else {
+      workspaceOverviewController?.abort();
+      workspaceOverviewController = undefined;
+    }
     void homeEnv.onRefresh();
   });
 
@@ -2839,19 +2864,110 @@ export function activeHomeWorkspaceLabel(): string {
   return sessionWorkspace ? workspaceFilterLabel(sessionWorkspace) : '';
 }
 
-export function scopedHomeCostTotals(): HomeCostTotal[] | null {
-  if (homeState.costTotals === null) return null;
-  if (!sessionWorkspace) return homeState.costTotals;
-  if (sessionWorkspace === noWorkspaceFilter) {
-    return homeState.costTotals.filter((item) => {
-      const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
-      return !cwd;
-    });
+function fullOverviewHasCwd(totals: HomeCostTotal[] | null): boolean {
+  if (!totals) return false;
+  if (homeState.overviewHasCwd) return true;
+  return totals.some((item) => typeof item.cwd === 'string' && item.cwd.trim().length > 0);
+}
+
+export function scopedHomeCostState(): {
+  totals: HomeCostTotal[] | null;
+  stale: boolean;
+  generatedAt: string | null;
+} {
+  if (!sessionWorkspace) {
+    return {
+      totals: homeState.costTotals,
+      stale: homeState.costStale,
+      generatedAt: homeState.overviewGeneratedAt,
+    };
   }
-  return homeState.costTotals.filter((item) => {
-    const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
-    return cwd === sessionWorkspace;
-  });
+  const cached = workspaceOverviewCache.get(sessionWorkspace);
+  if (cached) {
+    return {
+      totals: cached.totals,
+      stale: false,
+      generatedAt: cached.generatedAt,
+    };
+  }
+  if (homeState.costTotals === null || !fullOverviewHasCwd(homeState.costTotals)) {
+    return {
+      totals: null,
+      stale: false,
+      generatedAt: homeState.overviewGeneratedAt,
+    };
+  }
+  if (
+    localFilteredOverviewMemo &&
+    localFilteredOverviewMemo.source === homeState.costTotals &&
+    localFilteredOverviewMemo.workspace === sessionWorkspace
+  ) {
+    return {
+      totals: localFilteredOverviewMemo.result,
+      stale: homeState.costStale,
+      generatedAt: homeState.overviewGeneratedAt,
+    };
+  }
+  const filtered =
+    sessionWorkspace === noWorkspaceFilter
+      ? homeState.costTotals.filter((item) => {
+          const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
+          return !cwd;
+        })
+      : homeState.costTotals.filter((item) => {
+          const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
+          return cwd === sessionWorkspace;
+        });
+  localFilteredOverviewMemo = {
+    source: homeState.costTotals,
+    workspace: sessionWorkspace,
+    result: filtered,
+  };
+  return {
+    totals: filtered,
+    stale: homeState.costStale,
+    generatedAt: homeState.overviewGeneratedAt,
+  };
+}
+
+export function scopedHomeCostTotals(): HomeCostTotal[] | null {
+  return scopedHomeCostState().totals;
+}
+
+function refreshWorkspaceOverview(workspace: string): void {
+  if (!workspace || homeState.overviewAvailable === false) return;
+  workspaceOverviewController?.abort();
+  const controller = newAbortController();
+  workspaceOverviewController = controller;
+  const seq = ++workspaceOverviewSeq;
+  const revision = homeState.snapshotRevision;
+  void api<{
+    totals: HomeCostTotal[] | null;
+    generatedAt: string | null;
+    stale: boolean;
+    error: string | null;
+  }>(
+    `/api/home/overview?cwd=${encodeURIComponent(workspace)}`,
+    controller ? { signal: controller.signal } : undefined,
+  )
+    .then((snapshot) => {
+      if (seq !== workspaceOverviewSeq || revision !== homeState.snapshotRevision) return;
+      if (Array.isArray(snapshot.totals)) {
+        workspaceOverviewCache.set(workspace, {
+          totals: snapshot.totals,
+          generatedAt: snapshot.generatedAt,
+        });
+        if (sessionWorkspace === workspace) renderHomeOverview();
+      }
+    })
+    .catch(() => {
+      // Ignore aborts or legacy servers without ?cwd= support; local cwd-filtered totals remain intact.
+    })
+    .finally(() => {
+      if (workspaceOverviewController === controller) {
+        workspaceOverviewController = undefined;
+      }
+    });
 }
 
 export function renderHomeOverview(): void {
@@ -2926,6 +3042,9 @@ export function refreshHomeCosts(): void {
     refreshLegacyHomeCosts();
     return;
   }
+  if (sessionWorkspace) {
+    refreshWorkspaceOverview(sessionWorkspace);
+  }
   if (homeState.overviewPending || Date.now() < homeState.overviewRetryAt) return;
   homeState.overviewPending = true;
   const revision = homeState.snapshotRevision;
@@ -2933,25 +3052,23 @@ export function refreshHomeCosts(): void {
     totals: HomeCostTotal[] | null;
     generatedAt: string | null;
     stale: boolean;
+    hasCwd?: boolean;
     error: string | null;
   }>('/api/home/overview')
     .then((snapshot) => {
       if (revision !== homeState.snapshotRevision) return;
       homeState.overviewAvailable = true;
       homeState.overviewRetryAt = 0;
+      const nextHasCwd =
+        snapshot.hasCwd === true ||
+        Boolean(snapshot.totals?.some((item) => typeof item.cwd === 'string' && item.cwd.trim()));
       const changed =
-        JSON.stringify([
-          homeState.costTotals,
-          homeState.costStale,
-          homeState.costError,
-          homeState.overviewGeneratedAt,
-        ]) !==
-        JSON.stringify([
-          snapshot.totals,
-          snapshot.stale,
-          Boolean(snapshot.error),
-          snapshot.generatedAt,
-        ]);
+        homeState.overviewHasCwd !== nextHasCwd ||
+        homeState.costStale !== snapshot.stale ||
+        homeState.costError !== Boolean(snapshot.error) ||
+        homeState.overviewGeneratedAt !== snapshot.generatedAt ||
+        JSON.stringify(homeState.costTotals) !== JSON.stringify(snapshot.totals);
+      homeState.overviewHasCwd = nextHasCwd;
       homeState.costTotals = snapshot.totals;
       homeState.costStale = snapshot.stale;
       homeState.costError = Boolean(snapshot.error);
