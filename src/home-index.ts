@@ -1119,6 +1119,15 @@ export class HomeIndex {
             ).length,
           0,
         );
+        const selectableAntigravityTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows.filter(
+              (r) =>
+                r.agentSource?.agent === 'antigravity' && r.agentSource?.status === 'available',
+            ).length,
+          0,
+        );
         const selectableLoomTotal = Math.max(0, duplicateSessionTotal - selectablePiTotal);
         const olderDuplicateTotal = Math.max(0, duplicateSessionTotal - allGroups.length);
         const olderDuplicatePiTotal = allGroups.reduce(
@@ -1175,6 +1184,17 @@ export class HomeIndex {
               ).length,
           0,
         );
+        const olderDuplicateAntigravityTotal = allGroups.reduce(
+          (sum, g) =>
+            sum +
+            g.rows
+              .slice(1)
+              .filter(
+                (r) =>
+                  r.agentSource?.agent === 'antigravity' && r.agentSource?.status === 'available',
+              ).length,
+          0,
+        );
         const olderDuplicateLoomTotal = Math.max(0, olderDuplicateTotal - olderDuplicatePiTotal);
         const olderDuplicatePiOnlyGroups = allGroups.filter(
           (g) =>
@@ -1220,6 +1240,7 @@ export class HomeIndex {
           selectableOpenCodeTotal,
           selectableCodexTotal,
           selectableOpenClawTotal,
+          selectableAntigravityTotal,
           selectableLoomTotal,
           duplicateGroupTotal: allGroups.length,
           duplicateSessionTotal,
@@ -1230,6 +1251,7 @@ export class HomeIndex {
           olderDuplicateOpenCodeTotal,
           olderDuplicateCodexTotal,
           olderDuplicateOpenClawTotal,
+          olderDuplicateAntigravityTotal,
           olderDuplicateLoomTotal,
           olderDuplicatePiOnlyGroupTotal,
           olderDuplicatePiOnlyNewestPiTotal,
@@ -1272,13 +1294,15 @@ export class HomeIndex {
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'opencode' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_opencode_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'codex' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_codex_total,
               COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'openclaw' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_openclaw_total,
+              COALESCE(SUM(CASE WHEN COALESCE(json_extract(summary, '$.loomDeleted'), 0) <> 1 AND json_extract(summary, '$.agentSource.agent') = 'antigravity' AND json_extract(summary, '$.agentSource.status') = 'available' THEN 1 ELSE 0 END), 0) AS active_antigravity_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 THEN 1 ELSE 0 END), 0) AS trash_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'pi' THEN 1 ELSE 0 END), 0) AS trash_pi_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'dsh' THEN 1 ELSE 0 END), 0) AS trash_dsh_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'hermes' OR json_extract(summary, '$.client') = 'hermes') THEN 1 ELSE 0 END), 0) AS trash_hermes_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'opencode' OR json_extract(summary, '$.client') = 'opencode') THEN 1 ELSE 0 END), 0) AS trash_opencode_total,
               COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'codex' OR json_extract(summary, '$.client') = 'codex') THEN 1 ELSE 0 END), 0) AS trash_codex_total,
-              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'openclaw' OR json_extract(summary, '$.client') = 'openclaw') THEN 1 ELSE 0 END), 0) AS trash_openclaw_total
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'openclaw' OR json_extract(summary, '$.client') = 'openclaw') THEN 1 ELSE 0 END), 0) AS trash_openclaw_total,
+              COALESCE(SUM(CASE WHEN json_extract(summary, '$.loomDeleted') = 1 AND json_extract(summary, '$.trashKind') = 'agent' AND (json_extract(summary, '$.agentSource.agent') = 'antigravity' OR json_extract(summary, '$.client') = 'antigravity') THEN 1 ELSE 0 END), 0) AS trash_antigravity_total
             FROM home_session_rows
             WHERE 1=1${cwdClause}`,
           )
@@ -1291,6 +1315,7 @@ export class HomeIndex {
               active_opencode_total?: number;
               active_codex_total?: number;
               active_openclaw_total?: number;
+              active_antigravity_total?: number;
               trash_total?: number;
               trash_pi_total?: number;
               trash_dsh_total?: number;
@@ -1298,6 +1323,7 @@ export class HomeIndex {
               trash_opencode_total?: number;
               trash_codex_total?: number;
               trash_openclaw_total?: number;
+              trash_antigravity_total?: number;
             }
           | undefined;
         const workspaces = this.db
@@ -1323,6 +1349,7 @@ export class HomeIndex {
         const activeOpenCodeTotal = Number(counts?.active_opencode_total ?? 0);
         const activeCodexTotal = Number(counts?.active_codex_total ?? 0);
         const activeOpenClawTotal = Number(counts?.active_openclaw_total ?? 0);
+        const activeAntigravityTotal = Number(counts?.active_antigravity_total ?? 0);
         const trashTotal = Number(counts?.trash_total ?? 0);
         const trashPiTotal = Number(counts?.trash_pi_total ?? 0);
         const trashDshTotal = Number(counts?.trash_dsh_total ?? 0);
@@ -1330,6 +1357,7 @@ export class HomeIndex {
         const trashOpenCodeTotal = Number(counts?.trash_opencode_total ?? 0);
         const trashCodexTotal = Number(counts?.trash_codex_total ?? 0);
         const trashOpenClawTotal = Number(counts?.trash_openclaw_total ?? 0);
+        const trashAntigravityTotal = Number(counts?.trash_antigravity_total ?? 0);
         const selectableTotal = view === 'trash' ? trashTotal : activeTotal;
         const selectablePiTotal = view === 'trash' ? trashPiTotal : activePiTotal;
         const selectableDshTotal = view === 'trash' ? trashDshTotal : activeDshTotal;
@@ -1337,6 +1365,8 @@ export class HomeIndex {
         const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
         const selectableCodexTotal = view === 'trash' ? trashCodexTotal : activeCodexTotal;
         const selectableOpenClawTotal = view === 'trash' ? trashOpenClawTotal : activeOpenClawTotal;
+        const selectableAntigravityTotal =
+          view === 'trash' ? trashAntigravityTotal : activeAntigravityTotal;
         const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
         return {
           total: view === 'trash' ? trashTotal : activeTotal,
@@ -1351,6 +1381,7 @@ export class HomeIndex {
           selectableOpenCodeTotal,
           selectableCodexTotal,
           selectableOpenClawTotal,
+          selectableAntigravityTotal,
           selectableLoomTotal,
           workspaces,
           availableAgents,
@@ -1374,6 +1405,7 @@ export class HomeIndex {
       let activeOpenCodeTotal = 0;
       let activeCodexTotal = 0;
       let activeOpenClawTotal = 0;
+      let activeAntigravityTotal = 0;
       let trashTotal = 0;
       let trashPiTotal = 0;
       let trashDshTotal = 0;
@@ -1381,6 +1413,7 @@ export class HomeIndex {
       let trashOpenCodeTotal = 0;
       let trashCodexTotal = 0;
       let trashOpenClawTotal = 0;
+      let trashAntigravityTotal = 0;
       let viewCount = 0;
       const matched: HomeSessionRow[] = [];
       const workspaceBuckets = new Map<string | null, { count: number; updated: string | null }>();
@@ -1445,6 +1478,11 @@ export class HomeIndex {
             (parsed.agentSource?.agent === 'openclaw' || parsed.client === 'openclaw')
           )
             trashOpenClawTotal++;
+          if (
+            parsed.trashKind === 'agent' &&
+            (parsed.agentSource?.agent === 'antigravity' || parsed.client === 'antigravity')
+          )
+            trashAntigravityTotal++;
         } else {
           activeTotal++;
           if (parsed.source?.status === 'available') activePiTotal++;
@@ -1464,6 +1502,11 @@ export class HomeIndex {
             parsed.agentSource?.status === 'available'
           )
             activeOpenClawTotal++;
+          if (
+            parsed.agentSource?.agent === 'antigravity' &&
+            parsed.agentSource?.status === 'available'
+          )
+            activeAntigravityTotal++;
         }
         if (view === 'trash' ? isTrashed : !isTrashed) {
           if (viewCount >= offset && matched.length < limit) {
@@ -1497,6 +1540,8 @@ export class HomeIndex {
       const selectableOpenCodeTotal = view === 'trash' ? trashOpenCodeTotal : activeOpenCodeTotal;
       const selectableCodexTotal = view === 'trash' ? trashCodexTotal : activeCodexTotal;
       const selectableOpenClawTotal = view === 'trash' ? trashOpenClawTotal : activeOpenClawTotal;
+      const selectableAntigravityTotal =
+        view === 'trash' ? trashAntigravityTotal : activeAntigravityTotal;
       const selectableLoomTotal = Math.max(0, selectableTotal - selectablePiTotal);
       return {
         total: view === 'trash' ? trashTotal : activeTotal,
@@ -1511,6 +1556,7 @@ export class HomeIndex {
         selectableOpenCodeTotal,
         selectableCodexTotal,
         selectableOpenClawTotal,
+        selectableAntigravityTotal,
         selectableLoomTotal,
         workspaces,
         availableAgents,

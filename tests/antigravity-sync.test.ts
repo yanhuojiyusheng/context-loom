@@ -399,3 +399,208 @@ test('extensions/antigravity manifest and hooks.json meet Antigravity native plu
   );
   assert.match(stdout, /AG_PLUGIN_MANIFEST_OK/);
 });
+
+test('Antigravity Trash defers native `agy conversations clean --yes` until permanent purge, handles idempotent not-found, and protects App sessions', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-trash-'));
+  const cliBrain = join(root, 'antigravity-cli', 'brain');
+  const appBrain = join(root, 'antigravity', 'brain');
+  const dataDir = join(root, 'loom-data');
+
+  const cliCalls: Array<{ args: readonly string[]; brainRoot: string; surface: string }> = [];
+  let nextCliResult: { exitCode: number; stdout: string; stderr: string } = {
+    exitCode: 0,
+    stdout: 'Removed 1 conversation\n',
+    stderr: '',
+  };
+
+  try {
+    const cliSessionId = 'ag-cli-trash-1';
+    const cliSessionId2 = 'ag-cli-trash-2';
+    const appSessionId = 'ag-app-trash-3';
+
+    for (const [brain, id] of [
+      [cliBrain, cliSessionId],
+      [cliBrain, cliSessionId2],
+      [appBrain, appSessionId],
+    ] as const) {
+      const logs = join(brain, id, '.system_generated', 'logs');
+      await mkdir(logs, { recursive: true });
+      await writeFile(
+        join(logs, 'transcript_full.jsonl'),
+        `${[
+          {
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: '2026-12-28T03:00:00Z',
+            content: `<USER_REQUEST>\nSession ${id}\n</USER_REQUEST>`,
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-28T03:00:02Z',
+            model: 'gemini-4-neon-high',
+            input_tokens: 100,
+            cache_read_tokens: 0,
+            output_tokens: 20,
+            content: 'Done.',
+          },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join('\n')}\n`,
+        'utf8',
+      );
+    }
+
+    const storage = new AsyncStorage(join(dataDir, 'loom.sqlite'));
+    const loom = createLoomServer({
+      storage,
+      dataDir,
+      piRoots: [],
+      dshRoots: [],
+      hermesRoots: [],
+      opencodeRoots: [],
+      codexRoots: [],
+      openclawRoots: [],
+      antigravityRoots: [cliBrain, appBrain],
+      antigravityCliRunner: async (args, opts) => {
+        cliCalls.push({ args: [...args], brainRoot: opts.brainRoot, surface: opts.surface });
+        return nextCliResult;
+      },
+    });
+
+    try {
+      await storage.waitUntilReady();
+      const loomBase = await listen(loom);
+
+      const syncRes = await fetch(`${loomBase}/api/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'antigravity', force: true }),
+      });
+      assert.equal(syncRes.status, 200);
+
+      const rows = await waitFor(async () => {
+        const res = await fetch(`${loomBase}/api/home/sessions?format=summary&agent=antigravity`);
+        const body = (await res.json()) as {
+          selectableAntigravityTotal?: number;
+          rows: Array<{ key: string; sessionId: string; sourceId: string | null }>;
+        };
+        return body.rows.length === 3 ? body : undefined;
+      }, 'all 3 Antigravity trash test sessions');
+      assert.equal(rows.selectableAntigravityTotal, 3);
+
+      const cliRow1 = rows.rows.find((r) => r.sessionId === cliSessionId);
+      const cliRow2 = rows.rows.find((r) => r.sessionId === cliSessionId2);
+      const appRow = rows.rows.find((r) => r.sessionId === appSessionId);
+      assert(cliRow1 && cliRow2 && appRow);
+
+      // 1. Soft-delete CLI session 1 with archiveLocalFiles: true -> schedules deferred delete without calling agy.
+      const trashRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow1.sessionId, sourceId: cliRow1.sourceId }],
+          archiveLocalFiles: true,
+        }),
+      });
+      assert.equal(trashRes.status, 200);
+      assert.equal(cliCalls.length, 0);
+
+      // 2. Restore from Trash -> no CLI deletion called.
+      const restoreRes = await fetch(`${loomBase}/api/home/sessions/restore`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: cliRow1.sessionId, sourceId: cliRow1.sourceId }),
+      });
+      assert.equal(restoreRes.status, 200);
+      assert.equal(cliCalls.length, 0);
+
+      // 3. Re-trash and permanently purge CLI session 1 -> invokes `agy conversations clean --yes <id>`.
+      const reTrashRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow1.sessionId, sourceId: cliRow1.sourceId }],
+          archiveLocalFiles: true,
+        }),
+      });
+      assert.equal(reTrashRes.status, 200);
+
+      const purgeRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow1.sessionId, sourceId: cliRow1.sourceId }],
+        }),
+      });
+      assert.equal(purgeRes.status, 200);
+      assert.equal(cliCalls.length, 1);
+      assert.deepEqual(cliCalls[0]?.args, ['conversations', 'clean', '--yes', cliSessionId]);
+      assert.equal(cliCalls[0]?.surface, 'cli');
+
+      // 4. Failure on purge keeps CLI session 2 in Trash (409), while "not found" succeeds idempotently.
+      await fetch(`${loomBase}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow2.sessionId, sourceId: cliRow2.sourceId }],
+          archiveLocalFiles: true,
+        }),
+      });
+
+      nextCliResult = { exitCode: 1, stdout: '', stderr: 'permission denied' };
+      const failedPurgeRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow2.sessionId, sourceId: cliRow2.sourceId }],
+        }),
+      });
+      assert.equal(failedPurgeRes.status, 409);
+      const failedPurgeBody = (await failedPurgeRes.json()) as {
+        agentPurgeErrors?: Array<{ error?: string }>;
+      };
+      assert.match(failedPurgeBody.agentPurgeErrors?.[0]?.error ?? '', /permission denied/);
+
+      nextCliResult = {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Error: conversation "${cliSessionId2}" not found\n`,
+      };
+      const idempotentPurgeRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: cliRow2.sessionId, sourceId: cliRow2.sourceId }],
+        }),
+      });
+      assert.equal(idempotentPurgeRes.status, 200);
+
+      // 5. Attempting local deletion on an App 2.0 session refuses cleanly instead of claiming deletion.
+      const appTrashRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessions: [{ sessionId: appRow.sessionId, sourceId: appRow.sourceId }],
+          archiveLocalFiles: true,
+        }),
+      });
+      const appTrashBody = (await appTrashRes.json()) as {
+        agentFileErrors?: Array<{ error?: string }>;
+      };
+      assert.match(
+        appTrashBody.agentFileErrors?.[0]?.error ?? '',
+        /only supports Antigravity CLI sessions/i,
+      );
+    } finally {
+      await close(loom);
+      await storage.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
+import { promisify } from 'node:util';
 import type { AgentArtifact, AgentHistoryAdapter, CanonicalSession } from '../agent-history.ts';
+import type { ArchivedLocalMeta } from '../agent-trash.ts';
 import {
   type AntigravitySessionArtifact,
   type AntigravitySurface,
@@ -9,10 +14,89 @@ import {
   reconstructAntigravitySession,
 } from '../antigravity-history.ts';
 
+const execFileAsync = promisify(execFile);
+
+const ANTIGRAVITY_CLI_TIMEOUT_MS = 30_000;
+const ANTIGRAVITY_NOT_FOUND_RE =
+  /conversation\s+"[^"]+"\s+not\s+found|\bnot\s+found\b|No saved conversations found/i;
+
+export interface AntigravityCliResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type AntigravityCliRunner = (
+  args: readonly string[],
+  options: { brainRoot: string; surface: AntigravitySurface },
+) => Promise<AntigravityCliResult>;
+
 export interface AntigravityAdapterOptions {
   roots: readonly string[];
   /** Optional lookup providing exact workspace cwd captured by the Antigravity hook plugin. */
   cwdLookup?: (sessionId: string) => string | undefined;
+  /** Optional CLI runner override for deferred Trash purge (primarily for tests). */
+  cliRunner?: AntigravityCliRunner;
+}
+
+async function resolveConfiguredAntigravityRoot(
+  roots: readonly string[],
+  expectedResolvedRoot: string,
+): Promise<{ configuredRoot: string; resolvedRoot: string } | undefined> {
+  const canonicalExpected =
+    (await realpath(expectedResolvedRoot).catch(() => undefined)) ?? expectedResolvedRoot;
+  for (const candidate of roots) {
+    const actual = await realpath(candidate).catch(() => undefined);
+    if (actual === canonicalExpected) {
+      return { configuredRoot: candidate, resolvedRoot: actual };
+    }
+  }
+  return undefined;
+}
+
+function inferHomeForAntigravityCliBrain(brainRoot: string): string | undefined {
+  // Expected: <home>/.gemini/antigravity-cli/brain
+  if (basename(brainRoot).toLowerCase() !== 'brain') return undefined;
+  const surfaceDir = dirname(brainRoot);
+  if (basename(surfaceDir).toLowerCase() !== 'antigravity-cli') return undefined;
+  const geminiDir = dirname(surfaceDir);
+  if (basename(geminiDir).toLowerCase() !== '.gemini') return undefined;
+  return dirname(geminiDir);
+}
+
+async function defaultAntigravityCliRunner(
+  args: readonly string[],
+  options: { brainRoot: string; surface: AntigravitySurface },
+): Promise<AntigravityCliResult> {
+  const inferredHome = inferHomeForAntigravityCliBrain(options.brainRoot);
+  const env: NodeJS.ProcessEnv = inferredHome
+    ? { ...process.env, HOME: inferredHome, USERPROFILE: inferredHome }
+    : { ...process.env };
+  try {
+    const { stdout, stderr } = await execFileAsync('agy', [...args], {
+      env,
+      timeout: ANTIGRAVITY_CLI_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    return { exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      code?: string | number;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+    };
+    if (err.code === 'ENOENT') {
+      throw new Error(
+        'Antigravity CLI ("agy") was not found on PATH; install Antigravity CLI or add it to PATH before permanently deleting Antigravity sessions.',
+      );
+    }
+    const exitCode = typeof err.code === 'number' ? err.code : 1;
+    return {
+      exitCode,
+      stdout: String(err.stdout ?? ''),
+      stderr: String(err.stderr ?? err.message ?? ''),
+    };
+  }
 }
 
 export function antigravitySourceIdForArtifact(artifact: AntigravitySessionArtifact): string {
@@ -26,6 +110,7 @@ export function createAntigravityHistoryAdapter(
 ): AgentHistoryAdapter {
   const roots = [...options.roots];
   const cwdLookup = options.cwdLookup;
+  const cliRunner = options.cliRunner ?? defaultAntigravityCliRunner;
 
   return {
     agent: 'antigravity',
@@ -121,6 +206,66 @@ export function createAntigravityHistoryAdapter(
         truncated: reconstructed.truncated,
         warnings: reconstructed.warnings,
       };
+    },
+
+    async archiveLocal(opts): Promise<ArchivedLocalMeta> {
+      const matchedRoot = await resolveConfiguredAntigravityRoot(roots, opts.resolvedRoot);
+      if (!matchedRoot) {
+        throw new Error(
+          'Antigravity brain root is not configured or has changed; refusing to schedule Antigravity session deletion',
+        );
+      }
+      const sessionId = opts.sessionId?.trim();
+      if (!sessionId || sessionId.startsWith('-')) {
+        throw new Error(
+          'Invalid or missing Antigravity session ID; refusing to schedule Antigravity session deletion',
+        );
+      }
+      const surface = inferAntigravitySurface(matchedRoot.resolvedRoot);
+      if (surface === 'app' || surface === 'ide') {
+        throw new Error(
+          `Official CLI deletion ("agy conversations clean") only supports Antigravity CLI sessions, not ${surface === 'app' ? 'Antigravity App' : 'Antigravity IDE'} sessions; delete them inside Antigravity or move to Loom Trash without deleting local files.`,
+        );
+      }
+      // Never delete Antigravity brain/conversations files directly on soft-delete:
+      // defer native `agy conversations clean --yes <id>` until permanent Trash purge or 7-day expiry.
+      return {
+        kind: 'deferred',
+        archiveName: '',
+        sha256: '',
+        fileCount: 0,
+        originalBytes: 0,
+        compressedBytes: 0,
+      };
+    },
+
+    async purgeLocal(opts): Promise<void> {
+      if (opts.archive.kind !== 'deferred') return;
+      const matchedRoot = await resolveConfiguredAntigravityRoot(roots, opts.resolvedRoot);
+      if (!matchedRoot) {
+        throw new Error(
+          'Original Antigravity brain root is not configured or inaccessible; cannot delete Antigravity session',
+        );
+      }
+      const sessionId = opts.sessionId.trim();
+      if (!sessionId || sessionId.startsWith('-')) {
+        throw new Error(
+          'Invalid or missing Antigravity session ID; cannot delete Antigravity session',
+        );
+      }
+      const surface = inferAntigravitySurface(matchedRoot.resolvedRoot);
+      const result = await cliRunner(['conversations', 'clean', '--yes', sessionId], {
+        brainRoot: matchedRoot.resolvedRoot,
+        surface,
+      });
+      if (result.exitCode === 0) return;
+
+      const output = `${result.stdout}\n${result.stderr}`.trim();
+      if (ANTIGRAVITY_NOT_FOUND_RE.test(output)) {
+        return;
+      }
+      const detail = output || `agy conversations clean exited with code ${result.exitCode}`;
+      throw new Error(`Failed to delete Antigravity session '${sessionId}': ${detail}`);
     },
   };
 }

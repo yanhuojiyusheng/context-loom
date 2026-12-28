@@ -2,7 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { createAntigravityHistoryAdapter } from './adapters/antigravity-adapter.ts';
+import {
+  type AntigravityCliRunner,
+  createAntigravityHistoryAdapter,
+} from './adapters/antigravity-adapter.ts';
 import { type CodexCliRunner, createCodexHistoryAdapter } from './adapters/codex-adapter.ts';
 import { createDshHistoryAdapter } from './adapters/dsh-adapter.ts';
 import { createHermesHistoryAdapter, type HermesCliRunner } from './adapters/hermes-adapter.ts';
@@ -106,6 +109,7 @@ export function createLoomServer({
   openclawRoots,
   openclawCliRunner,
   antigravityRoots,
+  antigravityCliRunner,
   agentAdapters,
   piStorageFormat = 'requests',
   requestBodyTimeoutMs = 120_000,
@@ -136,6 +140,8 @@ export function createLoomServer({
   /** Optional OpenClaw CLI runner override for deferred Trash purge (primarily for tests). */
   openclawCliRunner?: OpenClawCliRunner;
   antigravityRoots?: string[];
+  /** Optional Antigravity CLI runner override for deferred Trash purge (primarily for tests). */
+  antigravityCliRunner?: AntigravityCliRunner;
   /** Additional local history adapters registered alongside the built-in DSH/Hermes/OpenCode/Codex/OpenClaw/Antigravity adapters. */
   agentAdapters?: readonly AgentHistoryAdapter[];
   /** Compatibility mode for legacy entry-level APIs; normal sync stores requests. */
@@ -225,6 +231,7 @@ export function createLoomServer({
     createAntigravityHistoryAdapter({
       roots: resolvedAntigravityRoots,
       cwdLookup: antigravityRoutes.lookupCwd,
+      ...(antigravityCliRunner ? { cliRunner: antigravityCliRunner } : {}),
     }),
     ...(agentAdapters ?? []),
   ];

@@ -621,6 +621,7 @@ export interface HomeSelectionEntry {
   hasOpenCodeHistory?: boolean;
   hasCodexHistory?: boolean;
   hasOpenClawHistory?: boolean;
+  hasAntigravityHistory?: boolean;
 }
 
 export type HomeSessionDeleteKind = 'all' | 'loom' | 'pi';

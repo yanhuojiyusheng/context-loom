@@ -49,5 +49,12 @@ Context Loom 以严格只读方式自动发现并解析 Antigravity 三端的本
 
 ## 支持能力与边界
 
-- **支持的能力**：首页统一汇总与 Agent 筛选、工作目录联动总览图表、逐轮精确输入/输出/缓存命中 Token 统计、完整 Thinking 与工具调用查看、逐轮 Diff、压缩边界、子代理谱系以及仅在 Context Loom 内部生效的只读回收站隐藏。
-- **官方托管模型的边界**：Google Antigravity 官方内置模型（Gemini Neon、Helium、Carbon、Hydrogen 等）不走本地 HTTP 代理也不提供请求重写中间件，因此 Context Loom **不支持**对 Antigravity 会话执行代理侧上下文编辑，**无法**获取隐藏的内置系统提示词或全量工具 JSON Schema，且绝不会修改或删除 `~/.gemini/antigravity*` 下的本地文件。
+- **支持的能力**：首页统一汇总与 Agent 筛选、工作目录联动总览图表、逐轮精确输入/输出/缓存命中 Token 统计、完整 Thinking 与工具调用查看、逐轮 Diff、压缩边界、子代理谱系，以及 Antigravity CLI 会话的 7 天统一回收站联动删除。
+- **7 天延迟回收站清理（`agy conversations clean`）**：将 Antigravity CLI 会话移入 Context Loom 回收站时不会立即修改 `~/.gemini/antigravity-cli/`，7 天内可在回收站随时无损恢复；只有在**彻底清空回收站**或 **7 天保留期到期**时，才会调用官方 CLI 同步删除本地会话：
+
+  ```sh
+  agy conversations clean --yes <conversationId>
+  ```
+
+  若该会话已在本地被删除，则按幂等成功处理；若 `agy` 不可用或执行失败，条目会安全留在回收站并展示错误原因。Antigravity App 2.0（`~/.gemini/antigravity/`）与 IDE（`~/.gemini/antigravity-ide/`）会话不受 `agy conversations clean` 管理，本地文件保持只读（可仅移入 Loom 回收站或在对应客户端内删除）。
+- **官方托管模型的边界**：Google Antigravity 官方内置模型（Gemini Neon、Helium、Carbon、Hydrogen 等）不走本地 HTTP 代理也不提供请求重写中间件，因此 Context Loom **不支持**对 Antigravity 会话执行代理侧上下文编辑，也**无法**获取隐藏的内置系统提示词或全量工具 JSON Schema。

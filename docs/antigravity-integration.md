@@ -49,5 +49,12 @@ The bundled Antigravity plugin registers three lightweight, fail-open `command` 
 
 ## Capabilities and Boundaries
 
-- **Supported**: unified Home session listing, workspace-scoped overview charts, exact per-turn input/output/cache-read token accounting, thinking and tool-call inspection, turn-to-turn diffs, compaction boundaries, subagent lineage, and read-only Trash hiding inside Context Loom.
-- **Not supported for official managed models**: Google Antigravity's managed models (Gemini Neon, Helium, Carbon, Hydrogen, etc.) do not route through a local HTTP proxy or expose request-rewriting middleware, so Context Loom does **not** perform proxy-side context editing on Antigravity sessions, does **not** capture hidden built-in system instructions or full tool JSON schemas, and never mutates `~/.gemini/antigravity*` files.
+- **Supported**: unified Home session listing, workspace-scoped overview charts, exact per-turn input/output/cache-read token accounting, thinking and tool-call inspection, turn-to-turn diffs, compaction boundaries, subagent lineage, and unified 7-day Trash deletion for Antigravity CLI sessions.
+- **Deferred 7-day Trash cleanup (`agy conversations clean`)**: Moving an Antigravity CLI session to Context Loom Trash never modifies `~/.gemini/antigravity-cli/` immediately—restoring from Trash within 7 days is instant and lossless. When you permanently purge a Trash entry (or the 7-day retention window expires), Context Loom invokes the official CLI:
+
+  ```sh
+  agy conversations clean --yes <conversationId>
+  ```
+
+  Already-deleted conversations are treated as idempotent success; if `agy` is unavailable or returns an error, the session remains safely in Trash with the error surfaced. Antigravity App 2.0 (`~/.gemini/antigravity/`) and IDE (`~/.gemini/antigravity-ide/`) sessions are not managed by `agy conversations clean` and remain read-only on disk (move to Loom Trash without local deletion or delete inside Antigravity).
+- **Not supported for official managed models**: Google Antigravity's managed models (Gemini Neon, Helium, Carbon, Hydrogen, etc.) do not route through a local HTTP proxy or expose request-rewriting middleware, so Context Loom does **not** perform proxy-side context editing on Antigravity sessions and does **not** capture hidden built-in system instructions or full tool JSON schemas.
