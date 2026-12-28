@@ -97,9 +97,10 @@ function extractReasoningText(message: Record<string, unknown>): string {
 
 function hasReasoningBlock(message: Record<string, unknown>): boolean {
   if (isResponsesReasoningMessage(message)) return true;
-  if (typeof message.reasoning === 'string') return true;
-  if (typeof message.reasoning_content === 'string') return true;
-  if (typeof message.reasoning_text === 'string') return true;
+  if (typeof message.reasoning === 'string' && message.reasoning.length > 0) return true;
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0)
+    return true;
+  if (typeof message.reasoning_text === 'string' && message.reasoning_text.length > 0) return true;
   if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) return true;
   if (Array.isArray(message.content)) {
     return message.content.some((block) => {
@@ -3575,7 +3576,12 @@ function rewriteOpenAiResponses(
         typeof item.call_id === 'string' &&
         dropCallIds.has(item.call_id)
       ) {
-        deletedIndices.add(i);
+        if (item.type === 'function_call' && (placeholderMessages.get(i)?.length ?? 0) > 0) {
+          strippedIndices.add(i);
+          addModified(i, 1);
+        } else {
+          deletedIndices.add(i);
+        }
         markChange(i + indexOffset);
       }
     }

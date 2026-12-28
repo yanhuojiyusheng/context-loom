@@ -1281,6 +1281,56 @@ test('OpenAI Chat deletes reasoning-only assistant messages with null or omitted
   }
 });
 
+test('OpenAI Chat empty-string reasoning fields are no-ops for strip preset and manual strip', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'user', content: 'turn 1' },
+      {
+        role: 'assistant',
+        content: 'answer',
+        reasoning: '',
+        reasoning_content: '',
+        reasoning_text: '',
+      },
+      { role: 'user', content: 'turn 2' },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  assert.equal(baseline.items[1]?.hasReasoning, false);
+  const anchor = baseline.items[1]?.anchor as ContextAnchor;
+  assert(anchor);
+
+  for (const plan of [
+    { presetIds: ['builtin-strip-old-reasoning'], ops: [] },
+    {
+      presetIds: [],
+      ops: [{ id: 'strip-empty-fields', op: 'strip_reasoning' as const, anchor }],
+    },
+  ]) {
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'latest-request',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(rewritten.changed, false);
+    assert.equal(preview.changedCount, 0);
+    assert.equal(preview.deletedCount, 0);
+    assert.equal(preview.modifiedCount, 0);
+    assert.equal(preview.strippedReasoningCount, 0);
+    assert.equal(preview.earliestChangedIndex, null);
+    assert.equal(preview.items[1]?.status, 'unchanged');
+    assert.equal(preview.items[1]?.hasReasoning, false);
+    assert.equal(preview.cacheImpact.status, 'no-change');
+  }
+});
+
 test('OpenAI Responses empty-summary reasoning items strip consistently with preview', () => {
   const payload = {
     model: 'gpt-4o-mini',
@@ -1339,4 +1389,64 @@ test('OpenAI Responses empty-summary reasoning items strip consistently with pre
       false,
     );
   }
+});
+
+test('OpenAI Responses function_call replace_text with paired tool_result delete matches preview', () => {
+  const payload = {
+    model: 'gpt-test',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_a', output: 'out a' },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'done' }],
+      },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const callAnchor = baseline.items[1]?.anchor as ContextAnchor;
+  const resultAnchor = baseline.items[2]?.anchor as ContextAnchor;
+  assert(callAnchor);
+  assert(resultAnchor);
+  assert.equal(baseline.items[1]?.hasToolCalls, true);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'replace-call', op: 'replace_text', anchor: callAnchor, text: 'replacement' },
+      { id: 'delete-result', op: 'delete', anchor: resultAnchor },
+    ],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, {
+    appliedRevision: 1,
+    baselineSource: 'latest-request',
+  });
+  assertParity(preview, rewritten);
+  assert.equal(preview.deletedCount, 1);
+  assert.equal(preview.modifiedCount, 2);
+  assert.equal(preview.earliestChangedIndex, 1);
+  assert.equal(preview.items[1]?.status, 'modified');
+  assert.equal(preview.items[1]?.effectiveText, 'replacement');
+  assert.deepEqual(preview.items[1]?.deletedCallIds, ['call_a']);
+  assert.equal(preview.items[2]?.status, 'deleted');
+  const input = (rewritten.payload as { input: Array<Record<string, unknown>> }).input;
+  assert.equal(input.length, 3);
+  assert.equal(
+    input.some((item) => item.type === 'function_call' || item.type === 'function_call_output'),
+    false,
+  );
+  assert.equal(
+    input.some(
+      (item) =>
+        item.type === 'message' && item.role === 'assistant' && item.content === 'replacement',
+    ),
+    true,
+  );
 });
