@@ -1613,7 +1613,14 @@ export function deleteHomeSessions(
         ctx.db.prepare('SELECT 1 FROM records WHERE session_id=? LIMIT 1').get(sessionId),
       );
       const missingSources = activeSources.filter((row) => row.status === 'missing');
-      if (!hasRecords && !missingSources.length) continue;
+      const hasMissingAgentSource =
+        hasTable(ctx.db, 'agent_sources') &&
+        Boolean(
+          ctx.db
+            .prepare("SELECT 1 FROM agent_sources WHERE session_id=? AND status='missing' LIMIT 1")
+            .get(sessionId),
+        );
+      if (!hasRecords && !missingSources.length && !hasMissingAgentSource) continue;
       const existingRow = ctx.db
         .prepare('SELECT summary FROM home_session_rows WHERE key=?')
         .get(sessionKey);
@@ -2624,8 +2631,23 @@ function purgeTrashEntriesInTransaction(
       return null;
     }
   };
+  const cleanMissingAgentSources = (sessionId: string, sourceId: string | null): void => {
+    const scope = sourceId
+      ? "session_id=? AND id=? AND status='missing'"
+      : "session_id=? AND status='missing'";
+    if (hasTable(ctx.db, 'agent_sources')) {
+      ctx.db
+        .prepare(`UPDATE agent_sources SET status='cleaned' WHERE ${scope}`)
+        .run(...(sourceId ? [sessionId, sourceId] : [sessionId]));
+    }
+    if (hasTable(ctx.db, 'dsh_sources')) {
+      ctx.db
+        .prepare(`UPDATE dsh_sources SET status='cleaned' WHERE ${scope}`)
+        .run(...(sourceId ? [sessionId, sourceId] : [sessionId]));
+    }
+  };
   for (const item of items) {
-    const { key, kind, sessionId } = item;
+    const { key, kind, sessionId, sourceId } = item;
     if (kind === 'loom') {
       const owned = new Set(
         loomTrashOwnedRecordIds(ctx.db, {
@@ -2878,6 +2900,12 @@ function purgeTrashEntriesInTransaction(
         for (const row of deleteOwnedRecords.all(sessionId, ownedJson) as unknown as RecordBodies[])
           deletedBodies.push(row);
       }
+    }
+    const remainingRecords = Number(
+      ctx.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(sessionId)?.n ?? 0,
+    );
+    if (remainingRecords === 0) {
+      cleanMissingAgentSources(sessionId, kind === 'loom' ? null : (sourceId ?? null));
     }
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
     ctx.db
@@ -3599,12 +3627,22 @@ export function buildHomeRows(
     if (visibleRecords.length === 0) {
       const sourcesById = new Map(sources.map((source) => [String(source.id), source]));
       for (const item of deletedRows) {
-        if (item.kind !== 'loom') continue;
         const active = activeRows.find((row) => row.key === item.key);
         if (!active) continue;
+        const missingAgentSource = active.agentSource?.status === 'missing';
+        if (item.kind !== 'loom') {
+          if (!missingAgentSource || (item.kind !== 'agent' && item.kind !== 'dsh')) continue;
+          suppressedActiveKeys.add(item.key);
+          continue;
+        }
         const activeSource = active.sourceId ? sourcesById.get(String(active.sourceId)) : undefined;
         if (activeSource && String(activeSource.status) === 'available') continue;
-        if (Number(active.cost?.amount ?? 0) !== 0 || Number(active.cost?.count ?? 0) !== 0)
+        if (active.agentSource?.status === 'available' || active.dshSource?.status === 'available')
+          continue;
+        if (
+          !missingAgentSource &&
+          (Number(active.cost?.amount ?? 0) !== 0 || Number(active.cost?.count ?? 0) !== 0)
+        )
           continue;
         suppressedActiveKeys.add(item.key);
       }
