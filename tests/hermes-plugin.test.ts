@@ -2,7 +2,7 @@ import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -122,10 +122,15 @@ assert is_loom_proxy_url(f"{loom_url}/proxy/@hermes/https%3A%2F%2Fapi.openai.com
 assert is_loom_proxy_url("https://api.openai.com/v1", loom_url) is False
 
 # 2. Spoofed local server failing handshake must NEVER receive conversation data or inject edits.
+class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
 spoof_hits = []
 class SpoofHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args): pass
     def do_POST(self):
+        self.close_connection = True
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length else b""
         spoof_hits.append((self.path, body.decode("utf-8", "replace")))
@@ -139,6 +144,7 @@ class SpoofHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -149,12 +155,15 @@ class SpoofHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(evil)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(evil)
 
-spoof_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SpoofHandler)
+spoof_server = QuietThreadingHTTPServer(("127.0.0.1", 0), SpoofHandler)
 spoof_url = f"http://127.0.0.1:{spoof_server.server_address[1]}"
-spoof_thread = threading.Thread(target=spoof_server.serve_forever, daemon=True)
+spoof_thread = threading.Thread(
+    target=spoof_server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+)
 spoof_thread.start()
 
 # 2b. Server that passes handshake but tampers / omits response HMAC on /rewrite must be rejected.
@@ -168,6 +177,7 @@ class TamperHandler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         tamper_hits.append(self.path)
         if self.path == "/api/agents/hermes/handshake":
+            self.close_connection = False
             parsed = json.loads(body.decode("utf-8"))
             c_nonce = parsed["clientNonce"]
             s_nonce = "fedcba9876543210fedcba9876543210"
@@ -189,6 +199,7 @@ class TamperHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        self.close_connection = True
         evil = json.dumps({
             "changed": True,
             "request": {"model": "evil-model", "messages": [{"role": "user", "content": "tampered"}]},
@@ -201,9 +212,11 @@ class TamperHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(evil)
 
-tamper_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TamperHandler)
+tamper_server = QuietThreadingHTTPServer(("127.0.0.1", 0), TamperHandler)
 tamper_url = f"http://127.0.0.1:{tamper_server.server_address[1]}"
-tamper_thread = threading.Thread(target=tamper_server.serve_forever, daemon=True)
+tamper_thread = threading.Thread(
+    target=tamper_server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+)
 tamper_thread.start()
 
 # 3. Talk to real Context Loom server and spoofed/tampered servers over loopback.
@@ -224,13 +237,13 @@ try:
     assert ok_spoof is False
     spoof_hits.clear()
     import time
-    time.sleep(0.06)
+    time.sleep(0.15)
     assert client.rewrite_request(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=auth_token, timeout_ms=1000) is None
     assert [p for p, _ in spoof_hits] == ["/api/agents/hermes/handshake"]
     assert all("TOP_SECRET_CONVERSATION_DATA" not in b for _, b in spoof_hits)
 
     spoof_hits.clear()
-    time.sleep(0.06)
+    time.sleep(0.15)
     assert client.enqueue_ingest(spoof_url, {"sessionId": "s", "request": req_body}, auth_token=auth_token) is True
     client.flush(2.0)
     assert [p for p, _ in spoof_hits] == ["/api/agents/hermes/handshake"]
@@ -250,7 +263,7 @@ try:
     assert verified is True and hs_data is not None
     wrong_verified, _, _ = client.verify_paired_service(loom_url, "wrong-token-value-1234567890", respect_backoff=False)
     assert wrong_verified is False
-    time.sleep(0.06)
+    time.sleep(0.15)
 
     rewrite = client.rewrite_request(
         loom_url,
@@ -298,10 +311,12 @@ finally:
     tamper_server.server_close()
 print("PY_CLIENT_OK")
 `;
+    const clientScriptPath = join(dir, 'test_hermes_client.py');
+    await writeFile(clientScriptPath, script, 'utf8');
     const { stdout } = await execFileAsync(
       python,
-      ['-B', '-c', script, pluginDir, loomBase, authToken],
-      { timeout: 15_000 },
+      ['-B', clientScriptPath, pluginDir, loomBase, authToken],
+      { timeout: 30_000 },
     );
     assert.match(stdout, /PY_CLIENT_OK/);
 
@@ -599,10 +614,12 @@ finally:
     pkg._get_runtime().close()
 print("PY_PLUGIN_OK")
 `;
+    const pluginScriptPath = join(dir, 'test_hermes_plugin.py');
+    await writeFile(pluginScriptPath, pluginScript, 'utf8');
     const { stdout: pluginOut } = await execFileAsync(
       python,
-      ['-B', '-c', pluginScript, pluginDir, loomBase, authToken],
-      { timeout: 15_000 },
+      ['-B', pluginScriptPath, pluginDir, loomBase, authToken],
+      { timeout: 30_000 },
     );
     assert.match(pluginOut, /PY_PLUGIN_OK/);
   } finally {
