@@ -550,6 +550,161 @@ test('workspace overview reports stale for a new dirty session and HTTP keeps th
   }
 });
 
+test('cached full overview fast paths stay stale for an unindexed dirty session until refresh', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-overview-fast-path-')));
+  const dataDir = join(dir, 'data');
+  await mkdir(dataDir, { recursive: true });
+  const cwd = '/work/overview-fast-path';
+  const existingSession = 'fast-path-existing-session';
+  const newSession = 'fast-path-new-session';
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+  let server: ReturnType<typeof createLoomServer> | undefined;
+  try {
+    await storage.waitUntilReady();
+    await addRequest(storage, 'fast-existing-1', existingSession, cwd, '2026-11-24T00:00:00Z', 100_000);
+    await storage.refreshHomeSessions([existingSession]);
+    await storage.listSessionCostTotals();
+
+    const activeServer = createLoomServer({ dataDir, storage, piRoots: [] });
+    server = activeServer;
+    const base = await listen(activeServer);
+
+    // Warm the server's in-memory no-cwd overview snapshot with a fresh full snapshot.
+    let warmBody: { totals?: OverviewTotals | null; stale?: boolean; refreshing?: boolean } = {};
+    const warmDeadline = Date.now() + 5_000;
+    while (Date.now() < warmDeadline) {
+      const warmRes = await fetch(`${base}/api/home/overview`);
+      assert.equal(warmRes.status, 200);
+      warmBody = (await warmRes.json()) as typeof warmBody;
+      if (
+        warmBody.stale === false &&
+        warmBody.refreshing === false &&
+        warmBody.totals &&
+        totalCount(warmBody.totals) === 1
+      ) {
+        break;
+      }
+      await delay(20);
+    }
+    assert.equal(warmBody.stale, false);
+    assert.equal(warmBody.refreshing, false);
+    assert.ok(warmBody.totals);
+    assert.equal(totalCount(warmBody.totals), 1);
+
+    // Direct storage writes leave a dirty session; both snapshot and HTTP cwd views must stay stale.
+    await addRequest(storage, 'fast-new-1', newSession, cwd, '2026-11-24T00:01:00Z', 200_000);
+    const pending = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(pending.stale, true);
+    assert.ok(pending.totals);
+    assert.equal(totalCount(pending.totals), 1, 'stale overview keeps only indexed totals');
+
+    const pendingRes = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
+    assert.equal(pendingRes.status, 200);
+    const pendingBody = (await pendingRes.json()) as {
+      totals?: OverviewTotals;
+      stale?: boolean;
+      refreshing?: boolean;
+      error?: string | null;
+      cwd?: string;
+    };
+    assert.equal(pendingBody.cwd, cwd);
+    assert.equal(pendingBody.stale, true, 'HTTP must not bypass DB pending state');
+    assert.equal(pendingBody.refreshing, false);
+    assert.equal(pendingBody.error, null);
+    assert.ok(pendingBody.totals);
+    assert.equal(totalCount(pendingBody.totals), 1);
+
+    // A fresh full snapshot generated while dirty must still defer to indexed pending detection.
+    await storage.listSessionCostTotals();
+    const snapshotFastPath = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(snapshotFastPath.stale, true, 'full snapshot fast path must check dirty sessions');
+    assert.ok(snapshotFastPath.totals);
+    assert.equal(totalCount(snapshotFastPath.totals), 1);
+
+    const snapshotHttpRes = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
+    assert.equal(snapshotHttpRes.status, 200);
+    const snapshotHttpBody = (await snapshotHttpRes.json()) as {
+      totals?: OverviewTotals;
+      stale?: boolean;
+    };
+    assert.equal(snapshotHttpBody.stale, true);
+    assert.ok(snapshotHttpBody.totals);
+    assert.equal(totalCount(snapshotHttpBody.totals), 1);
+
+    await storage.refreshHomeSessions([newSession]);
+    const refreshed = await storage.homeOverviewSnapshot(cwd);
+    assert.equal(refreshed.stale, false);
+    assert.ok(refreshed.totals);
+    assert.equal(totalCount(refreshed.totals), 2);
+    assert.equal(
+      refreshed.totals.reduce((sum, item) => sum + Number(item.totalTokens ?? 0), 0),
+      300_000,
+    );
+
+    const refreshedRes = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
+    assert.equal(refreshedRes.status, 200);
+    const refreshedBody = (await refreshedRes.json()) as {
+      totals?: OverviewTotals;
+      stale?: boolean;
+    };
+    assert.equal(refreshedBody.stale, false);
+    assert.ok(refreshedBody.totals);
+    assert.equal(totalCount(refreshedBody.totals), 2);
+
+    // A brand-new workspace with no indexed rows must still detect its dirty session once
+    // other workspaces have rows and a fresh full snapshot exists.
+    const brandNewCwd = '/work/overview-fast-path-brand-new';
+    const brandNewSession = 'fast-path-brand-new-session';
+    await addRequest(
+      storage,
+      'fast-brand-new-1',
+      brandNewSession,
+      brandNewCwd,
+      '2026-11-24T00:02:00Z',
+      50_000,
+    );
+    await storage.listSessionCostTotals();
+    const brandNewPending = await storage.homeOverviewSnapshot(brandNewCwd);
+    assert.equal(brandNewPending.stale, true, 'new workspace must not skip pending detection');
+    assert.ok(brandNewPending.totals);
+    assert.equal(totalCount(brandNewPending.totals), 0, 'unindexed workspace keeps only indexed totals');
+
+    const brandNewRes = await fetch(
+      `${base}/api/home/overview?cwd=${encodeURIComponent(brandNewCwd)}`,
+    );
+    assert.equal(brandNewRes.status, 200);
+    const brandNewBody = (await brandNewRes.json()) as {
+      totals?: OverviewTotals;
+      stale?: boolean;
+    };
+    assert.equal(brandNewBody.stale, true);
+    assert.ok(brandNewBody.totals);
+    assert.equal(totalCount(brandNewBody.totals), 0);
+
+    await storage.refreshHomeSessions([brandNewSession]);
+    const brandNewRefreshed = await storage.homeOverviewSnapshot(brandNewCwd);
+    assert.equal(brandNewRefreshed.stale, false);
+    assert.ok(brandNewRefreshed.totals);
+    assert.equal(totalCount(brandNewRefreshed.totals), 1);
+    assert.equal(
+      brandNewRefreshed.totals.reduce((sum, item) => sum + Number(item.totalTokens ?? 0), 0),
+      50_000,
+    );
+  } finally {
+    const active = server;
+    if (active) {
+      active.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        active.close((error) => (error ? reject(error) : resolve())),
+      );
+      await active.shutdown();
+    } else {
+      await storage.close();
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('workspace overview marks old workspace stale after a session migrates', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-workspace-migrate-')));
   const dataDir = join(dir, 'data');

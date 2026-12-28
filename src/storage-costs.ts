@@ -1255,6 +1255,16 @@ function homeWorkspaceOverview(
   return { totals, stale: workspaceHasPendingSessions(ctx, workspace, dirtyCwds) };
 }
 
+function hasDirtyHomeCacheRows(ctx: StorageCostContext): boolean {
+  if (!hasStorageTable(ctx.db, 'home_cache_dirty')) return false;
+  return Boolean(ctx.db.prepare('SELECT 1 FROM home_cache_dirty LIMIT 1').get());
+}
+
+function hasAnyIndexedRows(ctx: StorageCostContext): boolean {
+  if (!hasStorageTable(ctx.db, 'home_session_rows')) return false;
+  return Boolean(ctx.db.prepare('SELECT 1 FROM home_session_rows LIMIT 1').get());
+}
+
 function loadDirtyLiveSessionCwds(
   ctx: StorageCostContext,
   cwds: ScopeCwdMap,
@@ -1408,16 +1418,21 @@ export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): Hom
     !row || row.fingerprint !== getSessionTotalsVersion() || metadata.revision !== revision;
   const workspace = typeof cwd === 'string' ? cwd.trim() : '';
   if (workspace) {
-    if (!stale && hasCwd) {
-      const fullTotals = lastSessionCostTotals(ctx);
-      if (fullTotals !== null) {
-        return {
-          totals: filterOverviewTotalsByCwd(fullTotals, workspace),
-          generatedAt: metadata.generatedAt ?? null,
-          stale: false,
-          hasCwd: true,
-        };
-      }
+    const fullTotals = !stale && hasCwd ? lastSessionCostTotals(ctx) : null;
+    let pending = false;
+    // Keep the pre-first-index fast path only when no workspace has rows yet; once any
+    // indexed rows exist, a dirty workspace (including a brand-new one) must be checked.
+    if (fullTotals !== null && hasAnyIndexedRows(ctx) && hasDirtyHomeCacheRows(ctx)) {
+      const dirtyCwds = loadDirtyLiveSessionCwds(ctx, loadScopeCwdMap(ctx));
+      pending = workspaceHasPendingSessions(ctx, workspace, dirtyCwds);
+    }
+    if (fullTotals !== null && !pending) {
+      return {
+        totals: filterOverviewTotalsByCwd(fullTotals, workspace),
+        generatedAt: metadata.generatedAt ?? null,
+        stale: false,
+        hasCwd: true,
+      };
     }
     const overview = homeWorkspaceOverview(ctx, workspace);
     return {

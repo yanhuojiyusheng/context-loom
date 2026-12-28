@@ -26,7 +26,6 @@ import { object } from './protocol.ts';
 import { readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
-import { filterOverviewTotalsByCwd } from './storage-costs.ts';
 import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
 import type { PreservedPiArchive } from './storage-home.ts';
 
@@ -1929,19 +1928,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         return true;
       }
       if (cwd) {
-        // Fast path: if full overview snapshot is fresh and carries cwd metadata, filter in O(N) memory.
-        if (overviewSnapshot && !overviewSnapshot.stale && overviewSnapshot.hasCwd) {
-          await sendJson(res, 200, {
-            ...overviewSnapshot,
-            totals: filterOverviewTotalsByCwd(overviewSnapshot.totals, cwd),
-            cwd,
-            stale: false,
-            refreshing: false,
-            error: null,
-          });
-          return true;
-        }
-        // Indexed path: query only sessions in this workspace directly via home_rows_cwd + session_cost_totals.
+        // Query only sessions in this workspace via storage's pending-aware overview path.
         const scoped = await storage.homeOverviewSnapshot(cwd);
         await sendJson(res, 200, {
           ...scoped,
