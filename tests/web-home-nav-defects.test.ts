@@ -360,7 +360,7 @@ test('home summary overview keeps Pi history overlap hint when filter excludes P
   assert.match(overview, /可能重复计入/);
 });
 
-test('home summary marks truncated agent and legacy DSH history rows without affecting normal sessions', async () => {
+test('home summary marks truncated agent and SQLite DSH history rows without affecting normal sessions', async () => {
   const view = await page({
     summary: () =>
       summaryPage([
@@ -383,10 +383,10 @@ test('home summary marks truncated agent and legacy DSH history rows without aff
           ...row('s-dsh', 's-dsh', 1, '2026-01-03T00:00:00Z'),
           dshSource: {
             id: 'd1',
-            path: '/tmp/d.jsonl',
+            path: '/tmp/d.sqlite',
             dir: '/tmp',
             root: '/tmp',
-            backend: 'jsonl',
+            backend: 'sqlite',
             status: 'available',
             replies: 1,
             truncated: true,
@@ -406,11 +406,15 @@ test('home summary marks truncated agent and legacy DSH history rows without aff
   assert.match(agentRow.text(), /历史已截断/);
   assert.match(dshRow.text(), /历史已截断/);
   assert.doesNotMatch(normalRow.text(), /历史已截断/);
-  const badge = descendants(agentRow).find((item) =>
-    item.className.split(' ').includes('session-quick-badge'),
-  );
-  assert.ok(badge);
-  assert.match(badge.title, /超过读取上限/);
+  const badgeByRow = (renderedRow: Element) =>
+    descendants(renderedRow).find((item) =>
+      item.className.split(' ').includes('session-quick-badge'),
+    );
+  const agentBadge = badgeByRow(agentRow);
+  const dshBadge = badgeByRow(dshRow);
+  assert.ok(agentBadge && dshBadge);
+  assert.equal(agentBadge.title, '历史记录超过读取上限，这里仅显示已读取的部分。');
+  assert.equal(dshBadge.title, '历史记录超过读取上限，这里仅显示已读取的部分。');
 });
 
 test('mixed delete failures show Pi file errors before active session blocks', async () => {

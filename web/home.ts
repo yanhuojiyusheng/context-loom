@@ -3583,8 +3583,8 @@ function renderHomeSummary(): void {
         'session-quick-badge',
       );
       truncatedBadge.title = t(
-        '来源转录文件超过读取上限，仅展示已读取部分的历史记录。',
-        'The source transcript exceeds the read limit; only the read portion of the history is shown.',
+        '历史记录超过读取上限，这里仅显示已读取的部分。',
+        'The session history exceeds the read limit. Only part of it is shown.',
       );
       title.append(truncatedBadge);
     }
