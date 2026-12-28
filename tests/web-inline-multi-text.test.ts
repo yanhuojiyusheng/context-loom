@@ -1652,3 +1652,100 @@ test('存在未反映在 preview.items 的插入变更时隐藏内联缓存提�
   });
   assert.equal(estimateInlineCacheHint(0, 'HELLO'), '');
 });
+
+function inlineHintPreview(items: ContextEditPreviewItem[]): ContextEditPreviewResult {
+  const totalOriginalTokens = items.reduce((sum, item) => sum + item.originalTokens, 0);
+  const totalEffectiveTokens = items.reduce((sum, item) => sum + item.effectiveTokens, 0);
+  return {
+    baselineSource: 'pi-current',
+    totalOriginalTokens,
+    totalEffectiveTokens,
+    tokenDelta: totalEffectiveTokens - totalOriginalTokens,
+    earliestChangedIndex: null,
+    changedCount: 0,
+    deletedCount: 0,
+    modifiedCount: 0,
+    placeholderCount: 0,
+    strippedReasoningCount: 0,
+    unmatchedOps: 0,
+    cacheImpact: assumedCacheImpactFixture(),
+    items,
+  };
+}
+
+test('早期删除含工具调用消息后编辑后续文本仍显示内联缓存提示', async () => {
+  const deletedCallMessage = previewItem({
+    index: 0,
+    role: 'assistant',
+    originalText: 'call old tool',
+    originalTokens: 3000,
+    effectiveText: '',
+    effectiveTokens: 0,
+    status: 'deleted',
+    hasToolCalls: true,
+  });
+  const target = previewItem({
+    index: 1,
+    role: 'user',
+    originalText: 'hello',
+    originalTokens: 2,
+  });
+  const tail = previewItem({
+    index: 2,
+    role: 'assistant',
+    originalText: 'tail',
+    originalTokens: 4000,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: inlineHintPreview([deletedCallMessage, target, tail]),
+    messages: [
+      { role: 'assistant', content: 'call old tool' },
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'tail' },
+    ],
+  });
+  const hint = estimateInlineCacheHint(1, 'short');
+  assert.notEqual(hint, '');
+  assert.match(hint, /缓存失效 ≈[\d,]+ tok/);
+  assert.match(hint, /约 \d+ 轮赚回/);
+});
+
+test('带工具调用或思考的目标消息只改可见文本时仍显示内联缓存提示', async () => {
+  const target = previewItem({
+    index: 0,
+    role: 'assistant',
+    originalText: 'hello',
+    originalTokens: 80,
+    hasToolCalls: true,
+    hasReasoning: true,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: inlineHintPreview([target]),
+    messages: [{ role: 'assistant', content: 'hello' }],
+  });
+  const hint = estimateInlineCacheHint(0, 'hello, expanded visible text!');
+  assert.notEqual(hint, '');
+  assert.match(hint, /缓存失效 ≈\d+ tok/);
+  assert.match(hint, /无法通过轮次回本/);
+});
+
+test('英文改写为更短中文跨密度时显示中性不确定缓存提示', async () => {
+  const original =
+    'Filter sessions by agent or project directory and sort by estimated cost. Open a session and inspect the request treemap view for context instructions and tools.';
+  const chinese =
+    '按代理或项目目录筛选会话，按预估成本排序，打开会话并查看请求矩形树图，比较系统指令、工具定义和消息历史。';
+  const target = previewItem({
+    index: 0,
+    role: 'user',
+    originalText: original,
+    originalTokens: 25,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: inlineHintPreview([target]),
+    messages: [{ role: 'user', content: original }],
+  });
+  const hint = estimateInlineCacheHint(0, chinese);
+  assert.match(hint, /缓存失效 ≈\d+ tok/);
+  assert.match(hint, /估算偏差较大，暂不判断回本/);
+  assert.doesNotMatch(hint, /赚回|净增体积|无法通过轮次回本/);
+});

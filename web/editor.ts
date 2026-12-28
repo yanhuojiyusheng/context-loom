@@ -498,6 +498,49 @@ function approxTokensClient(text: string): number {
   return text.length ? Math.max(1, Math.round(text.length / 4)) : 0;
 }
 
+function textTokenDensity(codePoint: number): number {
+  if (codePoint <= 0x7f) return 0.19;
+  if (
+    (codePoint >= 0x3000 && codePoint <= 0x30ff) ||
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7af) ||
+    (codePoint >= 0xff00 && codePoint <= 0xffef) ||
+    (codePoint >= 0x20000 && codePoint <= 0x2ffff)
+  ) {
+    return 0.75;
+  }
+  return 0.5;
+}
+
+function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  let weight = 0;
+  for (const ch of text) {
+    weight += textTokenDensity(ch.codePointAt(0) ?? 0);
+  }
+  return Math.max(1, Math.ceil(weight));
+}
+
+function averageTextTokenDensity(text: string): number | null {
+  if (!text.length) return null;
+  let weight = 0;
+  let count = 0;
+  for (const ch of text) {
+    weight += textTokenDensity(ch.codePointAt(0) ?? 0);
+    count++;
+  }
+  return weight / count;
+}
+
+function isSignificantDensityChange(originalText: string, nextText: string): boolean {
+  const originalDensity = averageTextTokenDensity(originalText);
+  const nextDensity = averageTextTokenDensity(nextText);
+  if (originalDensity === null || nextDensity === null) return false;
+  return Math.abs(originalDensity - nextDensity) >= 0.2;
+}
+
 interface SimulatedCacheResult {
   status: CachePaybackStatus;
   invalidatedTokens: number;
@@ -710,6 +753,69 @@ function simulateSelectionCacheImpact(): SimulatedCacheResult | null {
   return evaluateCacheFormula(preview.cacheImpact, invalidated, saved, earliest !== null);
 }
 
+function simulateInlineCacheForText(
+  messageIndex: number,
+  target: ContextEditPreviewItem,
+  items: readonly (ContextEditPreviewItem | undefined)[],
+  nextFullText: string,
+  estimateText: (text: string) => number,
+  baseImpact: ContextCacheImpact | undefined,
+): SimulatedCacheResult | null {
+  const nextTargetEff = nextFullText.length
+    ? Math.max(
+        0,
+        target.originalTokens + estimateText(nextFullText) - estimateText(target.originalText),
+      )
+    : 0;
+  const targetChanged = nextFullText !== target.originalText;
+  let earliest: number | null = null;
+  let totalOrig = 0;
+  let totalEff = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    totalOrig += item.originalTokens;
+    const isTarget = i === messageIndex;
+    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
+    const changed = isTarget ? targetChanged : item.status !== 'unchanged';
+    if (changed && earliest === null) earliest = i;
+    totalEff += eff;
+  }
+  if (earliest === null) return null;
+  let invalidated = 0;
+  for (let i = earliest; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    const isTarget = i === messageIndex;
+    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
+    if (i === earliest) {
+      const effText = isTarget ? nextFullText : item.effectiveText;
+      const prefixLen = commonPrefixLen(item.originalText, effText);
+      const samePrefixTok =
+        prefixLen > 0
+          ? Math.min(item.originalTokens, eff, estimateText(item.originalText.slice(0, prefixLen)))
+          : 0;
+      invalidated += Math.max(0, eff - samePrefixTok);
+    } else {
+      invalidated += eff;
+    }
+  }
+  return evaluateCacheFormula(baseImpact, invalidated, totalOrig - totalEff, true);
+}
+
+function cacheOutcomeClass(sim: SimulatedCacheResult): 'no-change' | 'never' | 'gain' {
+  if (sim.status === 'no-change') return 'no-change';
+  if (sim.status === 'never') return 'never';
+  return 'gain';
+}
+
+function formatUncertainSimulation(sim: SimulatedCacheResult): string {
+  return t(
+    `缓存失效 ≈${formatTokens(sim.invalidatedTokens)} tok · 估算偏差较大，暂不判断回本`,
+    `Cache miss ≈${formatTokens(sim.invalidatedTokens)} tok · High estimation uncertainty; payback not judged`,
+  );
+}
+
 function estimateInlineCacheHint(
   messageIndex: number,
   nextBlockText: string,
@@ -745,9 +851,7 @@ function estimateInlineCacheHint(
     item.status === 'placeholder' ||
     item.status === 'reasoning-stripped' ||
     Boolean(item.reasoningStripped) ||
-    Boolean(item.deletedCallIds?.length) ||
-    item.hasReasoning ||
-    item.hasToolCalls;
+    Boolean(item.deletedCallIds?.length);
   let earliestChangedItem: ContextEditPreviewItem | undefined;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -768,57 +872,31 @@ function estimateInlineCacheHint(
     return '';
   }
 
-  // preview.items uses real tokenizer counts. Scale the edited text in that same
-  // token basis instead of adding a chars/4 approximation to server token counts.
-  const nextTargetEff = nextFullText.length
-    ? target.originalText.length > 0
-      ? Math.max(
-          1,
-          Math.round((target.originalTokens * nextFullText.length) / target.originalText.length),
-        )
-      : Math.max(1, approxTokensClient(nextFullText))
-    : 0;
-  const targetChanged = nextFullText !== target.originalText;
-
-  let earliest: number | null = null;
-  let totalOrig = 0;
-  let totalEff = 0;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (!item) continue;
-    totalOrig += item.originalTokens;
-    const isTarget = i === messageIndex;
-    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
-    const changed = isTarget ? targetChanged : item.status !== 'unchanged';
-    if (changed && earliest === null) earliest = i;
-    totalEff += eff;
+  const primary = simulateInlineCacheForText(
+    messageIndex,
+    target,
+    items,
+    nextFullText,
+    estimateTextTokens,
+    preview.cacheImpact,
+  );
+  if (!primary) return '';
+  const secondary = simulateInlineCacheForText(
+    messageIndex,
+    target,
+    items,
+    nextFullText,
+    approxTokensClient,
+    preview.cacheImpact,
+  );
+  if (
+    !secondary ||
+    cacheOutcomeClass(primary) !== cacheOutcomeClass(secondary) ||
+    isSignificantDensityChange(target.originalText, nextFullText)
+  ) {
+    return formatUncertainSimulation(primary);
   }
-
-  if (earliest === null) return '';
-  let invalidated = 0;
-  for (let i = earliest; i < items.length; i++) {
-    const item = items[i];
-    if (!item) continue;
-    const isTarget = i === messageIndex;
-    const eff = isTarget ? nextTargetEff : item.effectiveTokens;
-    if (i === earliest) {
-      const effText = isTarget ? nextFullText : item.effectiveText;
-      const prefixLen = commonPrefixLen(item.originalText, effText);
-      const samePrefixTok =
-        prefixLen > 0 && item.originalText.length > 0
-          ? Math.min(
-              item.originalTokens,
-              eff,
-              Math.max(1, Math.round((item.originalTokens * prefixLen) / item.originalText.length)),
-            )
-          : 0;
-      invalidated += Math.max(0, eff - samePrefixTok);
-    } else {
-      invalidated += eff;
-    }
-  }
-  const sim = evaluateCacheFormula(preview.cacheImpact, invalidated, totalOrig - totalEff, true);
-  return formatCompactSimulation(sim);
+  return formatCompactSimulation(primary);
 }
 
 function buildCacheImpactRow(
