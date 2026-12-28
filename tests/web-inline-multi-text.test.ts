@@ -71,6 +71,7 @@ async function renderEditableMessage(
   message: Record<string, unknown>,
   item: ContextEditPreviewItem,
   draftOps: ContextEditOp[] = [],
+  estimateInlineCacheHint?: ContextEditRenderHooks['estimateInlineCacheHint'],
 ): Promise<{ root: FakeNode; actions: ContextEditCardAction[] }> {
   const source = await loadWebAppSource(new URL('../web/messages.ts', import.meta.url));
   const documentStub = {
@@ -111,6 +112,7 @@ async function renderEditableMessage(
     toggleUnits: () => {},
     registerCheckbox: () => {},
     setInlineEditing: () => {},
+    ...(estimateInlineCacheHint ? { estimateInlineCacheHint } : {}),
     onAction: async (action: ContextEditCardAction) => {
       actions.push(action);
       return true;
@@ -967,4 +969,101 @@ test('system 纯字符串数组分段内联编辑携带 partIndex', async () => 
   assert.equal(actions[0]?.kind, 'replace_text');
   assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].text : undefined, 'SECOND');
   assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].partIndex : undefined, 1);
+});
+
+test('system 纯字符串数组分段编辑的缓存提示按整条消息文本估算', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'system' },
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'first\nsecond',
+    effectiveText: 'first\nsecond',
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'unchanged',
+  };
+  const toast = new FakeNode('div');
+  const hintSessionId = ['session', 'cache', 'hint'].join('-');
+  const editorSource = await loadWebAppSource(new URL('../web/editor.ts', import.meta.url));
+  const editorSandbox: Record<string, unknown> = {
+    AbortSignal,
+    document: {
+      getElementById: (id: string) => (id === 'toast-region' ? toast : new FakeNode('div')),
+      createElement: (tag: string) => new FakeNode(tag),
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        state: {
+          sessionId: hintSessionId,
+          enabled: false,
+          draft: { ops: [], presetIds: [] },
+          active: { ops: [], presetIds: [] },
+          draftRevision: 0,
+          activeRevision: 0,
+          updatedAt: null,
+          appliedAt: null,
+        },
+        settings: {
+          edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+          pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+        },
+        presets: [],
+        preview: {
+          baselineSource: 'pi-current',
+          totalOriginalTokens: 4,
+          totalEffectiveTokens: 4,
+          tokenDelta: 0,
+          earliestChangedIndex: null,
+          changedCount: 0,
+          deletedCount: 0,
+          modifiedCount: 0,
+          placeholderCount: 0,
+          strippedReasoningCount: 0,
+          unmatchedOps: 0,
+          items: [item],
+        },
+      }),
+    }),
+  };
+  runWebApp(`${editorSource}\nglobalThis.__editor = __exports;`, editorSandbox);
+  const editor = editorSandbox.__editor as typeof import('../web/editor.ts');
+  await editor.loadSessionEditState(hintSessionId, { silent: true, redraw: false });
+  const liveHooks = editor.createContextEditRenderHooks([
+    { role: 'system', content: ['first', 'second'] },
+  ]);
+  assert.ok(liveHooks?.estimateInlineCacheHint, toast.textContent);
+
+  const wholeTextHint = liveHooks.estimateInlineCacheHint(0, 'first\nSECOND');
+  assert.match(wholeTextHint, /无法通过轮次回本/);
+  assert.match(liveHooks.estimateInlineCacheHint(0, 'SECOND'), /赚回/);
+
+  const { root } = await renderEditableMessage(
+    { role: 'system', content: ['first', 'second'] },
+    item,
+    [],
+    liveHooks.estimateInlineCacheHint,
+  );
+  const blocks = descendants(root).filter((node) => node.dataset.blockKind === 'system');
+  assert.equal(blocks.length, 2);
+  const body = blocks[1]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(blocks[1]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  textarea.value = 'SECOND';
+  textarea.fire('input', { target: textarea });
+
+  const meta = descendants(blocks[1]!).find((node) => node.className.includes('inline-edit-meta'));
+  assert(meta);
+  assert.ok(meta.textContent.includes(wholeTextHint));
+  assert.doesNotMatch(meta.textContent, /赚回/);
 });

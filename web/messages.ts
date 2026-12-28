@@ -368,6 +368,33 @@ function textSegmentsOfContent(value: unknown): string[] {
   return segments;
 }
 
+function inlineVisiblePartRanges(value: unknown): Map<number, { start: number; end: number }> {
+  const ranges = new Map<number, { start: number; end: number }>();
+  if (!Array.isArray(value)) return ranges;
+  let offset = 0;
+  let visible = 0;
+  value.forEach((item, index) => {
+    let text: string | undefined;
+    if (typeof item === 'string') text = item;
+    else {
+      const part = object(item);
+      const type = String(part?.type ?? '');
+      if (
+        part &&
+        (type === 'text' || type === 'input_text' || type === 'output_text') &&
+        typeof part.text === 'string'
+      )
+        text = part.text;
+    }
+    if (text === undefined || text.length === 0) return;
+    if (visible > 0) offset += 1;
+    ranges.set(index, { start: offset, end: offset + text.length });
+    offset += text.length;
+    visible++;
+  });
+  return ranges;
+}
+
 /** Use the exact draft replacement text for display; effectiveText also contains tool-result text. */
 function editedText(
   editItem: ContextEditPreviewItem | undefined,
@@ -2149,6 +2176,7 @@ export function renderMessage(
   item.append(heading);
   const bodyNodes: HTMLElement[] = [];
   const claimed = new Set<RequestTextChange>();
+  let inlineContentPartRanges: Map<number, { start: number; end: number }> | undefined;
   // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样，
   // token 与占比用服务端为这段思考单独估的值（它不在请求的 units 里）。
   const dropped = excluded ? undefined : tokenState.droppedThinking[String(index)];
@@ -2216,6 +2244,7 @@ export function renderMessage(
           editItem.status === 'modified' && editItem.source !== 'preset' && partEdited;
         if (partIndex !== undefined) {
           const fullPart = partText ?? value;
+          const partRange = inlineContentPartRanges?.get(partIndex);
           const updatePart = (start: number, end: number, nextText: string) =>
             fullPart.slice(0, start) + nextText + fullPart.slice(end);
           inlineEdit = {
@@ -2243,6 +2272,7 @@ export function renderMessage(
                         sectionRange?.end ?? fullPart.length,
                         nextText,
                       ),
+                      partRange,
                     ) ?? '',
                 }
               : {}),
@@ -2273,6 +2303,7 @@ export function renderMessage(
                               (sectionRange?.start ?? 0) + sliceEnd,
                               nextSkill,
                             ),
+                            partRange,
                           ) ?? '',
                       }
                     : {}),
@@ -2605,6 +2636,7 @@ export function renderMessage(
             : value;
       const segments = textSegmentsOfContent(effectiveContent);
       mergedContentText = segments.length > 1 ? segments.join('\n') : undefined;
+      inlineContentPartRanges = inlineVisiblePartRanges(effectiveContent);
       if (effectiveContent !== null) content(effectiveContent, undefined, `${base}.content`);
     } else if (key === 'output') {
       const effectiveOutput =
