@@ -20,6 +20,7 @@ import {
 import { resolveEffectiveRates } from './cost.ts';
 import { isGoogleInteractionsRequest } from './google-interactions.ts';
 import { object } from './protocol.ts';
+import { isResponsesReasoningMessage } from './responses.ts';
 import { countTokens } from './tokens.ts';
 
 export * from './context-edit-types.ts';
@@ -95,10 +96,10 @@ function extractReasoningText(message: Record<string, unknown>): string {
 }
 
 function hasReasoningBlock(message: Record<string, unknown>): boolean {
-  if (typeof message.reasoning === 'string' && message.reasoning.length > 0) return true;
-  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0)
-    return true;
-  if (typeof message.reasoning_text === 'string' && message.reasoning_text.length > 0) return true;
+  if (isResponsesReasoningMessage(message)) return true;
+  if (typeof message.reasoning === 'string') return true;
+  if (typeof message.reasoning_content === 'string') return true;
+  if (typeof message.reasoning_text === 'string') return true;
   if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) return true;
   if (Array.isArray(message.content)) {
     return message.content.some((block) => {
@@ -230,7 +231,7 @@ function canonicalMessageAnchor(
 }
 
 function isEmptyMessageContent(content: unknown): boolean {
-  return content === '' || (Array.isArray(content) && content.length === 0);
+  return content == null || content === '' || (Array.isArray(content) && content.length === 0);
 }
 
 function replaceTextInContent(content: unknown, newText: string, textPartType = 'text'): unknown {
@@ -706,7 +707,9 @@ export function previewContextEdit(
           }
         }
         const emptyAfterStrip =
-          isEmptyMessageContent(workingContents[i]) && extractToolCallIds(msg).length === 0;
+          !isResponsesReasoningMessage(msg) &&
+          isEmptyMessageContent(workingContents[i]) &&
+          extractToolCallIds(msg).length === 0;
         if (emptyAfterStrip) {
           if (removedBlocks) blockChanged.add(i);
           if (itemActions[i]?.status !== 'deleted') {
@@ -975,7 +978,10 @@ export function previewContextEdit(
               removedBlocks = true;
             }
           }
-          const emptyAfterStrip = isEmptyMessageContent(workingContents[i]) && calls.length === 0;
+          const emptyAfterStrip =
+            !isResponsesReasoningMessage(msg) &&
+            isEmptyMessageContent(workingContents[i]) &&
+            calls.length === 0;
           if (emptyAfterStrip) {
             if (removedBlocks) blockChanged.add(i);
             if (itemActions[i]?.status !== 'deleted') {
@@ -1731,10 +1737,7 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
-          if (
-            (msg.content == null || isEmptyMessageContent(msg.content)) &&
-            extractToolCallIds(msg).length === 0
-          ) {
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
             deletedIndices.add(i);
             if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
           }
@@ -1797,10 +1800,7 @@ function rewriteOpenAiChat(
           delete msg.reasoning_text;
           delete msg.reasoning_details;
           addStripped(i, 1);
-          if (
-            (msg.content == null || isEmptyMessageContent(msg.content)) &&
-            extractToolCallIds(msg).length === 0
-          ) {
+          if (isEmptyMessageContent(msg.content) && extractToolCallIds(msg).length === 0) {
             deletedIndices.add(i);
             if (anchor.kind === 'tool_result') dropCallIds.add(anchor.callId);
           }

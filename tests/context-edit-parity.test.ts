@@ -1240,17 +1240,11 @@ test('OpenAI Chat deletes reasoning-only assistant messages with null or omitted
         { role: 'user', content: 'turn 4' },
       ],
     };
-    const canonicalMessages: Record<string, unknown>[] = [
-      { role: 'user', content: 'turn 1' },
-      { role: 'assistant', content: [], reasoning_content: 'secret thoughts' },
-      { role: 'user', content: 'turn 2' },
-      { role: 'user', content: 'turn 3' },
-      { role: 'user', content: 'turn 4' },
-    ];
+    const canonicalMessages = requestContext(payload).messages as Record<string, unknown>[];
     const anchor = previewContextEdit(
       canonicalMessages,
       { presetIds: [], ops: [] },
-      { baselineSource: 'pi-current' },
+      { baselineSource: 'latest-request' },
     ).items[1]?.anchor as ContextAnchor;
 
     for (const plan of [
@@ -1264,21 +1258,85 @@ test('OpenAI Chat deletes reasoning-only assistant messages with null or omitted
       },
     ]) {
       const preview = previewContextEdit(canonicalMessages, plan, {
-        baselineSource: 'pi-current',
+        baselineSource: 'latest-request',
       });
       const rewritten = rewriteRequestPayload(payload, plan, {
         appliedRevision: 1,
-        baselineSource: 'pi-current',
+        baselineSource: 'latest-request',
       });
       assertParity(preview, rewritten);
       assert.equal(preview.deletedCount, 1);
       assert.equal(preview.strippedReasoningCount, 0);
+      assert.equal(preview.earliestChangedIndex, 1);
+      assert.equal(preview.items[1]?.status, 'deleted');
+      assert.equal(preview.items[1]?.hasReasoning, true);
       const outMessages = (rewritten.payload as { messages: Array<Record<string, unknown>> })
         .messages;
+      assert.equal(outMessages.length, 4);
       assert.equal(
         outMessages.some((msg) => msg.role === 'assistant'),
         false,
       );
     }
+  }
+});
+
+test('OpenAI Responses empty-summary reasoning items strip consistently with preview', () => {
+  const payload = {
+    model: 'gpt-4o-mini',
+    instructions: 'sys',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] },
+      { type: 'reasoning', id: 'rs_empty', summary: [{ type: 'summary_text', text: '' }] },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'answer 1' }],
+      },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u2' }] },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'answer 2' }],
+      },
+    ],
+  };
+  const canonical = requestContext(payload).messages as Record<string, unknown>[];
+  assert.equal(canonical[2]?.reasoning, '');
+  const baseline = previewContextEdit(
+    canonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'latest-request' },
+  );
+  assert.equal(baseline.items[2]?.hasReasoning, true);
+  const anchor = baseline.items[2]?.anchor as ContextAnchor;
+
+  for (const plan of [
+    {
+      presetIds: [],
+      ops: [{ id: 'strip-empty-summary', op: 'strip_reasoning' as const, anchor }],
+    },
+    {
+      presetIds: ['builtin-strip-old-reasoning'],
+      ops: [],
+    },
+  ]) {
+    const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+    const rewritten = rewriteRequestPayload(payload, plan, {
+      appliedRevision: 1,
+      baselineSource: 'latest-request',
+    });
+    assertParity(preview, rewritten);
+    assert.equal(preview.deletedCount, 0);
+    assert.equal(preview.strippedReasoningCount, 1);
+    assert.equal(preview.earliestChangedIndex, 2);
+    assert.equal(preview.items[2]?.status, 'reasoning-stripped');
+    assert.equal(preview.items[2]?.hasReasoning, true);
+    const outInput = (rewritten.payload as { input: Array<Record<string, unknown>> }).input;
+    assert.equal(outInput.length, 4);
+    assert.equal(
+      outInput.some((item) => item.type === 'reasoning'),
+      false,
+    );
   }
 });

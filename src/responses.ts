@@ -19,6 +19,16 @@ function content(value: unknown): unknown {
   });
 }
 
+const responsesReasoningMessages = new WeakSet<RecordValue>();
+
+export function isResponsesReasoningMessage(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    responsesReasoningMessages.has(value as RecordValue)
+  );
+}
+
 function message(value: unknown): RecordValue {
   const item = record(value);
   if (item.type === 'function_call')
@@ -48,13 +58,15 @@ function message(value: unknown): RecordValue {
       summaryText && contentText && summaryText !== contentText
         ? `${summaryText}\n${contentText}`
         : summaryText || contentText;
-    return {
+    const canonical: RecordValue = {
       role: 'assistant',
-      ...(text ? { reasoning: text } : {}),
+      reasoning: text,
       ...(item.encrypted_content
         ? { reasoning_details: [{ type: 'reasoning.encrypted', data: item.encrypted_content }] }
         : {}),
     };
+    responsesReasoningMessages.add(canonical);
+    return canonical;
   }
   if (typeof item.role === 'string') {
     const parts = content(item.content);
