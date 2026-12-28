@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
@@ -379,7 +380,18 @@ export function createLoomServer({
     isSyncStarted: () => syncStarted,
   });
   const contextEditCache = new ContextEditRuntimeCache(storage);
-  const resolvedHermesAuthToken = hermesAuthToken ?? ensureHermesAuthToken(dataDir);
+  let resolvedHermesAuthToken: string;
+  if (hermesAuthToken) {
+    resolvedHermesAuthToken = hermesAuthToken;
+  } else {
+    try {
+      resolvedHermesAuthToken = ensureHermesAuthToken(dataDir);
+    } catch {
+      // Unwritable dataDir must never crash server creation or leak background workers;
+      // fall back to an ephemeral in-memory secret (fail-closed for unpaired Hermes clients).
+      resolvedHermesAuthToken = randomBytes(32).toString('hex');
+    }
+  }
   const hermesRoutes = createHermesRoutes({
     queue,
     contextEdits: contextEditCache,
