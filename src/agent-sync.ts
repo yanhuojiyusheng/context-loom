@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import type { AgentHistoryAdapter } from './agent-history.ts';
 import type { KnownAgentId } from './agent-registry.ts';
 import type { AsyncStorage } from './async-storage.ts';
@@ -292,8 +293,19 @@ class SingleAgentSyncRunner {
       }
 
       if (!options.sessionId && !this.stopped) {
-        const rootsToCheck = [...new Set([...seenResolvedRoots, ...scannedRoots])];
-        if (rootsToCheck.length > 0) {
+        const resolvedScannedRoots = await Promise.all(
+          scannedRoots.map(async (root) => {
+            try {
+              return await realpath(root);
+            } catch {
+              return root;
+            }
+          }),
+        );
+        const rootsToCheck = [
+          ...new Set([...seenResolvedRoots, ...scannedRoots, ...resolvedScannedRoots]),
+        ];
+        if (!this.stopped && rootsToCheck.length > 0) {
           const marked = await this.storage.markAgentSourcesMissing(
             agent,
             seenSourceIds,
