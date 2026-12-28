@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readdirSync } from 'node:fs';
 import fsPromises, {

@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';

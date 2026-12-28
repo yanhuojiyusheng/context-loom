@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { link, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
