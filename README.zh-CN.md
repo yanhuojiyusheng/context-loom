@@ -88,11 +88,11 @@ openclaw plugins install npm:context-loom --force --accept-capabilities
 
 ### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/zh-CN/antigravity-integration.md" title="Context Loom — Google Antigravity 接入指南"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a> Antigravity
 
-启动本地 Context Loom（`loom`）后，在 **设置 → Agent 接入** 中点击 **Antigravity** 卡片的 **一键接入**（将包含生命周期钩子与 `/loom` 技能的受管插件安装到 `~/.gemini/config/plugins/context-loom/`）。Context Loom 会以只读方式同步 Antigravity CLI（`agy`）、App 2.0 与 IDE 扩展三端的 `transcript_full.jsonl`，展示精确的逐轮 Token、缓存命中率、Thinking、工具调用、压缩边界与子代理谱系。在 Antigravity 内输入 `/loom` 或 `/loom open` 即可查看状态或打开当前会话。
+启动本地 Context Loom（`loom`）后，在 **设置 → Agent 接入** 中点击 **Antigravity** 卡片的 **一键接入**（将受管生命周期钩子插件安装到 `~/.gemini/config/plugins/context-loom/`）。Context Loom 会以只读方式同步 Antigravity CLI（`agy`）、App 2.0 与 IDE 扩展三端的 `transcript_full.jsonl`，展示精确的逐轮 Token、缓存命中率、Thinking、工具调用、压缩边界与子代理谱系。
 
 ### 查看第一条请求
 
-1. 在 Pi、DSH、OpenCode 或 Antigravity 会话里输入 **`/loom open`**，在 Hermes 或 OpenClaw 里输入 **`/loom`**，或在 Codex CLI 中直接访问 [http://127.0.0.1:18900](http://127.0.0.1:18900) 打开面板。
+1. 在 Pi、DSH 或 OpenCode 会话里输入 **`/loom open`**，在 Hermes 或 OpenClaw 里输入 **`/loom`**，或在 Codex CLI 与 Antigravity 中直接访问 [http://127.0.0.1:18900](http://127.0.0.1:18900) 打开面板。
 2. 让 Agent 读取一个文件，等它回复后在面板中打开当前会话。
 3. 选择工具返回结果后的那次模型请求，查看文件内容占用了多少 Token。
 

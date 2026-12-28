@@ -1174,15 +1174,10 @@ test('Antigravity integration detects CLI/brain dirs, installs/removes managed p
     assert.equal(connected.agent.connected, true);
     assert.equal(connected.agent.connectionKind, 'managed-shim');
     const pluginDir = join(configDir, 'plugins', 'context-loom');
-    const globalSkillDir = join(configDir, 'skills', 'loom');
     assert.equal(existsSync(join(pluginDir, 'plugin.json')), true);
     assert.equal(existsSync(join(pluginDir, 'hooks.json')), true);
     assert.equal(existsSync(join(pluginDir, 'hook.mjs')), true);
-    assert.equal(existsSync(join(pluginDir, 'loom.mjs')), true);
-    assert.equal(existsSync(join(pluginDir, 'skills')), false);
     assert.equal(existsSync(join(pluginDir, '.context-loom-managed')), true);
-    assert.equal(existsSync(join(globalSkillDir, 'SKILL.md')), true);
-    assert.equal(existsSync(join(globalSkillDir, '.context-loom-managed')), true);
 
     const disconnected = await toggleAgentIntegration(
       { agent: 'antigravity', enabled: false },
@@ -1191,21 +1186,6 @@ test('Antigravity integration detects CLI/brain dirs, installs/removes managed p
     assert.equal(disconnected.agent.connected, false);
     assert.equal(disconnected.agent.connectionKind, 'none');
     assert.equal(existsSync(pluginDir), false);
-    assert.equal(existsSync(globalSkillDir), false);
-
-    // 2b. Unmanaged user skill at ~/.gemini/config/skills/loom is preserved across connect/disconnect
-    mkdirSync(globalSkillDir, { recursive: true });
-    writeFileSync(
-      join(globalSkillDir, 'SKILL.md'),
-      '---\nname: loom\n---\ncustom user skill\n',
-      'utf8',
-    );
-    await toggleAgentIntegration({ agent: 'antigravity', enabled: true }, opts);
-    assert.match(readFileSync(join(globalSkillDir, 'SKILL.md'), 'utf8'), /custom user skill/);
-    assert.equal(existsSync(join(globalSkillDir, '.context-loom-managed')), false);
-    await toggleAgentIntegration({ agent: 'antigravity', enabled: false }, opts);
-    assert.equal(existsSync(join(globalSkillDir, 'SKILL.md')), true);
-    rmSync(globalSkillDir, { recursive: true, force: true });
 
     // 3. Unmanaged plugin without marker is protected from removal
     mkdirSync(pluginDir, { recursive: true });
