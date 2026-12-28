@@ -68,6 +68,13 @@ export function extractLoomSlashArgs(rawLastUserInput) {
   return null;
 }
 
+function isAntigravityCliSurface(input) {
+  const paths = [input.transcriptPath, input.artifactDirectoryPath].filter(
+    (value) => typeof value === 'string' && value.trim(),
+  );
+  return paths.some((p) => /(?:^|[\\/])antigravity-cli(?:[\\/]|$)/iu.test(p));
+}
+
 export async function runHook(rawInput, env = process.env) {
   if (!rawInput) return {};
   let input;
@@ -101,7 +108,23 @@ export async function runHook(rawInput, env = process.env) {
     if (conversationId) argv.push('--conversation', conversationId);
     if (cwd) argv.push('--cwd', cwd);
 
-    const result = await runLoomCommand(argv, env);
+    // Antigravity Desktop App 2.0 / IDE render `systemMessage.metadata.user_markdown` inline,
+    // whereas `agy` CLI TUI hides `systemMessage` steps and only prints `errorMessage.userMessage`
+    // when terminating a `PreInvocation` hook before the model runs.
+    const cliSurface = isAntigravityCliSurface(input);
+    const result = await runLoomCommand(argv, env, { plain: cliSurface });
+    if (cliSurface) {
+      return {
+        injectSteps: [
+          {
+            errorMessage: {
+              userMessage: result.output,
+            },
+          },
+        ],
+        terminationBehavior: 'terminate',
+      };
+    }
     return {
       injectSteps: [
         {

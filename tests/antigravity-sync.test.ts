@@ -394,6 +394,7 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
         invocationNum: 0,
         conversationId: appSessionId,
         cwd: hookWorkspace,
+        transcriptPath: appArtifact.path,
         lastUserInput: '/loom',
       });
       assert.equal(preInvLoom.code, 0);
@@ -401,6 +402,7 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
         terminationBehavior?: string;
         injectSteps?: Array<{
           systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } };
+          errorMessage?: { userMessage?: string };
         }>;
       };
       assert.equal(preInvBody.terminationBehavior, 'terminate');
@@ -408,6 +410,26 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
       assert.match(
         preInvBody.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '',
         new RegExp(`Context Loom.*is running.*\\?session=${appSessionId}`, 's'),
+      );
+
+      // Antigravity CLI (`antigravity-cli/`) renders `errorMessage.userMessage` in the TUI.
+      const preInvCli = await runHookWithPayload({
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: parentId,
+        cwd: workspaceDir,
+        transcriptPath: parentArtifact.path,
+        lastUserInput: '/loom',
+      });
+      assert.equal(preInvCli.code, 0);
+      const preInvCliBody = JSON.parse(preInvCli.stdout) as {
+        terminationBehavior?: string;
+        injectSteps?: Array<{ errorMessage?: { userMessage?: string } }>;
+      };
+      assert.equal(preInvCliBody.terminationBehavior, 'terminate');
+      assert.match(
+        preInvCliBody.injectSteps?.[0]?.errorMessage?.userMessage ?? '',
+        new RegExp(`Context Loom.*is running.*Dashboard URL: .*\\?session=${parentId}`, 's'),
       );
 
       // Expanded SKILL.md prompt with trailing subcommand is also intercepted zero-LLM.
