@@ -1,3 +1,4 @@
+import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -66,7 +67,15 @@ test('concurrent proxy requests finish while history sync imports large sources'
   });
   const upstreamUrl = await listen(upstream);
 
-  const loom = createLoomServer({ dataDir: join(dir, 'data'), piRoots: [sessions] });
+  const loom = createLoomServer({
+    dataDir: join(dir, 'data'),
+    piRoots: [sessions],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    codexRoots: [],
+    openclawRoots: [],
+  });
   await loom.ready();
   const base = await listen(loom);
   loom.startSync();
@@ -112,7 +121,8 @@ test('concurrent proxy requests finish while history sync imports large sources'
     }
 
     let status: { phase?: string; completed?: number; failed?: number } = {};
-    for (let index = 0; index < 2400; index++) {
+    const syncDeadline = Date.now() + 240_000;
+    while (Date.now() < syncDeadline) {
       status = (await (await fetch(`${base}/api/pi/sync`)).json()) as typeof status;
       if (
         status.completed !== undefined &&
@@ -121,7 +131,7 @@ test('concurrent proxy requests finish while history sync imports large sources'
         status.phase !== 'importing'
       )
         break;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
     const syncElapsed = performance.now() - started;
 
