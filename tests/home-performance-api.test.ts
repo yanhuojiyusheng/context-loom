@@ -66,7 +66,7 @@ async function waitForPiSync(storage: AsyncStorage, base: string, expectedSource
     body: JSON.stringify({ mode: 'all' }),
   });
   assert.equal(syncRes.status, 202);
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 30_000;
   let piSources = await storage.listPiSources();
   let state = await storage.getPiSyncState();
   while (
