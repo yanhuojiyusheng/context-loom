@@ -461,16 +461,19 @@ function readBoundedFilePrefix(
 } {
   const fd = openSync(filePath, 'r');
   try {
-    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, 1024 * 1024));
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 2, 1024 * 1024));
     const chunks: Buffer[] = [];
     let total = 0;
     let truncated = false;
+    let overflow: Buffer = Buffer.alloc(0);
     while (total <= maxBytes) {
-      const toRead = Math.min(buf.length, maxBytes - total + 1);
+      const toRead = Math.min(buf.length, maxBytes - total + 2);
       const bytesRead = readSync(fd, buf, 0, toRead, total);
       if (bytesRead <= 0) break;
       if (total + bytesRead > maxBytes) {
-        chunks.push(Buffer.from(buf.subarray(0, maxBytes - total)));
+        const keep = maxBytes - total;
+        chunks.push(Buffer.from(buf.subarray(0, keep)));
+        overflow = Buffer.from(buf.subarray(keep, bytesRead));
         total = maxBytes;
         truncated = true;
         break;
@@ -480,8 +483,13 @@ function readBoundedFilePrefix(
     }
     let text = Buffer.concat(chunks, total).toString('utf8');
     if (truncated) {
-      const lastNewline = text.lastIndexOf('\n');
-      text = lastNewline >= 0 ? text.slice(0, lastNewline) : '';
+      const endsAtLineBoundary =
+        overflow[0] === 0x0a ||
+        (overflow[0] === 0x0d && (overflow.length < 2 || overflow[1] === 0x0a));
+      if (!endsAtLineBoundary) {
+        const lastNewline = text.lastIndexOf('\n');
+        text = lastNewline >= 0 ? text.slice(0, lastNewline) : '';
+      }
     }
     return { text, truncated };
   } finally {

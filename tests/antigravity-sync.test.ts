@@ -125,6 +125,40 @@ test('Antigravity bounded transcript reads detect truncation at MiB boundaries a
     assert.equal(exactEof.entries.length, 1);
     assert.deepEqual(exactEof.warnings, []);
 
+    // Complete line filling the cap with its newline just beyond the boundary: keep the line.
+    await writeFile(
+      join(root, 'line-at-cap-lf.jsonl'),
+      `${makeLine(0, capBytes)}\n${makeLine(1, 256)}\n`,
+      'utf8',
+    );
+    const lineAtCapLf = readAntigravityTranscriptSession(join(root, 'line-at-cap-lf.jsonl'), {
+      sessionId: '[REDACTED]',
+      maxBytes: capBytes,
+    });
+    assert(lineAtCapLf);
+    assert.equal(lineAtCapLf.truncated, true);
+    assert.equal(lineAtCapLf.entries.length, 1);
+    assert.equal(lineAtCapLf.entries[0]?.stepIndex, 0);
+    assert.equal(lineAtCapLf.warnings.length, 1);
+    assert.match(lineAtCapLf.warnings[0] ?? '', /exceeded 1 MiB cap/);
+
+    // Same boundary with CRLF terminator just beyond the cap.
+    await writeFile(
+      join(root, 'line-at-cap-crlf.jsonl'),
+      `${makeLine(0, capBytes)}\r\n${makeLine(1, 256)}\r\n`,
+      'utf8',
+    );
+    const lineAtCapCrlf = readAntigravityTranscriptSession(join(root, 'line-at-cap-crlf.jsonl'), {
+      sessionId: '[REDACTED]',
+      maxBytes: capBytes,
+    });
+    assert(lineAtCapCrlf);
+    assert.equal(lineAtCapCrlf.truncated, true);
+    assert.equal(lineAtCapCrlf.entries.length, 1);
+    assert.equal(lineAtCapCrlf.entries[0]?.stepIndex, 0);
+    assert.equal(lineAtCapCrlf.warnings.length, 1);
+    assert.match(lineAtCapCrlf.warnings[0] ?? '', /exceeded 1 MiB cap/);
+
     // Over cap aligned to the MiB chunk boundary: first line ends exactly at cap, second remains.
     await writeFile(
       join(root, 'over-boundary.jsonl'),
