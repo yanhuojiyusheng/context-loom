@@ -10,6 +10,7 @@ import {
   type AntigravitySurface,
   discoverAntigravitySessionArtifacts,
   inferAntigravitySurface,
+  normalizeBrainRoot,
   readAntigravityTranscriptSession,
   reconstructAntigravitySession,
 } from '../antigravity-history.ts';
@@ -108,18 +109,22 @@ export function antigravitySourceIdForArtifact(artifact: AntigravitySessionArtif
 export function createAntigravityHistoryAdapter(
   options: AntigravityAdapterOptions,
 ): AgentHistoryAdapter {
-  const roots = [...options.roots];
+  const configuredRoots = [...options.roots];
   const cwdLookup = options.cwdLookup;
   const cliRunner = options.cliRunner ?? defaultAntigravityCliRunner;
+  const resolveRoots = (): string[] => [...new Set(configuredRoots.map(normalizeBrainRoot))];
 
   return {
     agent: 'antigravity',
     sourceTag: 'antigravity-history',
-    roots,
+    get roots(): readonly string[] {
+      return resolveRoots();
+    },
 
     async discover(): Promise<{ artifacts: AgentArtifact[]; missingRoots: string[] }> {
-      const { artifacts: rawArtifacts, missingRoots } =
-        await discoverAntigravitySessionArtifacts(roots);
+      const { artifacts: rawArtifacts, missingRoots } = await discoverAntigravitySessionArtifacts(
+        resolveRoots(),
+      );
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => {
         const hookCwd = cwdLookup?.(raw.sessionId);
         const effectiveCwd = hookCwd ?? raw.workspacePath;
@@ -209,7 +214,7 @@ export function createAntigravityHistoryAdapter(
     },
 
     async archiveLocal(opts): Promise<ArchivedLocalMeta> {
-      const matchedRoot = await resolveConfiguredAntigravityRoot(roots, opts.resolvedRoot);
+      const matchedRoot = await resolveConfiguredAntigravityRoot(resolveRoots(), opts.resolvedRoot);
       if (!matchedRoot) {
         throw new Error(
           'Antigravity brain root is not configured or has changed; refusing to schedule Antigravity session deletion',
@@ -241,7 +246,7 @@ export function createAntigravityHistoryAdapter(
 
     async purgeLocal(opts): Promise<void> {
       if (opts.archive.kind !== 'deferred') return;
-      const matchedRoot = await resolveConfiguredAntigravityRoot(roots, opts.resolvedRoot);
+      const matchedRoot = await resolveConfiguredAntigravityRoot(resolveRoots(), opts.resolvedRoot);
       if (!matchedRoot) {
         throw new Error(
           'Original Antigravity brain root is not configured or inaccessible; cannot delete Antigravity session',

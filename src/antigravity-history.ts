@@ -121,7 +121,7 @@ export function defaultAntigravityBrainRoots(env: NodeJS.ProcessEnv = process.en
  * Normalize a configured root so callers may supply either `<appDataDir>` (e.g.
  * `~/.gemini/antigravity-cli`) or `<appDataDir>/brain`.
  */
-function normalizeBrainRoot(candidate: string): string {
+export function normalizeBrainRoot(candidate: string): string {
   const resolved = resolve(candidate);
   if (basename(resolved).toLowerCase() === 'brain') return resolved;
   const nestedBrain = join(resolved, 'brain');

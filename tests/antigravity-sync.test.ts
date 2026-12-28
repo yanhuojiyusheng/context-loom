@@ -1,13 +1,15 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { createAntigravityHistoryAdapter } from '../src/adapters/antigravity-adapter.ts';
+import { AgentSyncManager } from '../src/agent-sync.ts';
 import {
   configuredAntigravityRoots,
   discoverAntigravitySessionArtifacts,
@@ -740,6 +742,119 @@ test('Antigravity Trash defers native `agy conversations clean --yes` until perm
       await storage.close();
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity appData-parent roots align with nested brain for discovery, missing marking, and archive resolution', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-nested-root-'));
+  const appDataDir = join(root, 'antigravity-cli');
+  const brainDir = join(appDataDir, 'brain');
+  const missingRoot = join(root, 'missing-brain');
+  const dataDir = join(root, 'loom-data');
+  const sessionId = 'ag-nested-session-1';
+  const sessionDir = join(brainDir, sessionId);
+  const logsDir = join(sessionDir, '.system_generated', 'logs');
+  await mkdir(appDataDir, { recursive: true });
+
+  const adapter = createAntigravityHistoryAdapter({ roots: [appDataDir, missingRoot] });
+  // Before the nested brain exists, the parent root and missing root are kept untouched.
+  assert.deepEqual(adapter.roots, [appDataDir, missingRoot]);
+
+  const storage = new AsyncStorage(join(root, 'loom.sqlite'));
+  const manager = new AgentSyncManager(storage, { adapters: [adapter], intervalMs: 0 });
+
+  try {
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      join(logsDir, 'transcript_full.jsonl'),
+      `${[
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-28T01:00:00Z',
+          content: 'Nested brain missing regression',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-28T01:00:02Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 100,
+          output_tokens: 20,
+          content: 'Done.',
+        },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    // Once the nested brain exists, adapter roots are normalized to match discovery.
+    assert.deepEqual(adapter.roots, [brainDir, missingRoot]);
+
+    await storage.waitUntilReady();
+    await storage.upsertAgentSource({
+      id: 'missing-root-source',
+      agent: 'antigravity',
+      sessionId: 'ag-nested-seed-1',
+      path: join(missingRoot, 'seed-transcript.jsonl'),
+      dir: missingRoot,
+      root: missingRoot,
+      backend: 'jsonl',
+      artifactKind: 'file',
+      identity: 'test:missing-root',
+      size: 1,
+      mtimeMs: 1,
+      cwd: null,
+      sessionName: null,
+      firstUser: null,
+      origin: null,
+      parentSession: null,
+      lastModel: null,
+      lastProvider: null,
+      updatedAt: new Date(0).toISOString(),
+      replies: 0,
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      totalTokens: null,
+      truncated: false,
+      warnings: [],
+    });
+
+    await manager.scanAgent('antigravity');
+    let sources = await storage.listAgentSources({ agent: 'antigravity', includeCleaned: true });
+    const synced = sources.find((source) => source.sessionId === sessionId);
+    assert.ok(synced);
+    assert.equal(synced.status, 'available');
+    const resolvedBrainDir = await realpath(brainDir);
+    assert.equal(synced.root, resolvedBrainDir);
+
+    const archived = await adapter.archiveLocal?.({
+      dataDir,
+      resolvedRoot: resolvedBrainDir,
+      targetPath: join(logsDir, 'transcript_full.jsonl'),
+      artifactKind: 'file',
+      sessionId,
+    });
+    assert.equal(archived?.kind, 'deferred');
+
+    await rm(sessionDir, { recursive: true, force: true });
+    await manager.scanAgent('antigravity');
+    sources = await storage.listAgentSources({ agent: 'antigravity', includeCleaned: true });
+    assert.equal(sources.find((source) => source.id === synced.id)?.status, 'missing');
+    assert.equal(
+      sources.find((source) => source.id === 'missing-root-source')?.status,
+      'available',
+    );
+  } finally {
+    await manager.stop();
+    await storage.close();
     await rm(root, { recursive: true, force: true });
   }
 });
