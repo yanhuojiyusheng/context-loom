@@ -2,6 +2,11 @@ import type { KnownAgentId } from './agent-registry.ts';
 import type { ArchivedLocalMeta } from './agent-trash.ts';
 import type { RequestBody } from './storage-types.ts';
 
+export function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 export type AgentArtifactKind = 'file' | 'dir';
 
 export interface AgentArtifact {

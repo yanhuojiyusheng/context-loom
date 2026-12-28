@@ -711,6 +711,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['listExpiredTrashedSessions']>> {
     return this.read('listExpiredTrashedSessions', args);
   }
+  getDeferredPurgeGuard(
+    ...args: Parameters<Storage['getDeferredPurgeGuard']>
+  ): Promise<ReturnType<Storage['getDeferredPurgeGuard']>> {
+    return this.read('getDeferredPurgeGuard', args);
+  }
   restoreTrashedSession(
     ...args: Parameters<Storage['restoreTrashedSession']>
   ): Promise<ReturnType<Storage['restoreTrashedSession']>> {

@@ -4,7 +4,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { CanonicalTurn } from './agent-history.ts';
+import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
 import { titlePreview } from './session-title.ts';
 import type { RequestBody } from './storage-types.ts';
 
@@ -373,8 +373,9 @@ export async function discoverAntigravitySessionArtifacts(
     let convNames: string[];
     try {
       convNames = readdirSync(resolvedRoot);
-    } catch {
-      continue;
+    } catch (error) {
+      if (isMissingPathError(error)) continue;
+      throw error;
     }
 
     const surface = inferAntigravitySurface(resolvedRoot);
@@ -385,8 +386,9 @@ export async function discoverAntigravitySessionArtifacts(
       let convStat: Awaited<ReturnType<typeof lstat>>;
       try {
         convStat = await lstat(convDir);
-      } catch {
-        continue;
+      } catch (error) {
+        if (isMissingPathError(error)) continue;
+        throw error;
       }
       if (!convStat.isDirectory() || convStat.isSymbolicLink()) continue;
 
@@ -415,7 +417,8 @@ export async function discoverAntigravitySessionArtifacts(
             transcriptStat = st;
             break;
           }
-        } catch {
+        } catch (error) {
+          if (!isMissingPathError(error)) throw error;
           // Try fallback transcript path.
         }
       }

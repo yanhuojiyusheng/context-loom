@@ -4,7 +4,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { CanonicalTurn } from './agent-history.ts';
+import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
 import { object } from './protocol.ts';
 import { normalizeHermesUsage } from './server-hermes-routes.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -278,8 +278,9 @@ export async function discoverHermesSessionArtifacts(
       if (!dbStat.isFile() || dbStat.isSymbolicLink()) continue;
       dbRealPath = await realpath(dbPath);
       if (!isInsideRoot(resolvedRoot, dbRealPath)) continue;
-    } catch {
-      continue;
+    } catch (error) {
+      if (isMissingPathError(error)) continue;
+      throw error;
     }
 
     if (seenDbPaths.has(dbRealPath)) continue;

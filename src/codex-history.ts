@@ -4,7 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { CanonicalTurn } from './agent-history.ts';
+import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
 import { getCodexHomeDir } from './codex-config.ts';
 import { object } from './protocol.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -309,8 +309,9 @@ function collectRolloutFiles(
     let entries: Dirent<string>[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (error) {
+      if (isMissingPathError(error)) return;
+      throw error;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
@@ -333,7 +334,8 @@ function collectRolloutFiles(
             ino: st.ino,
             dev: st.dev,
           });
-        } catch {
+        } catch (error) {
+          if (!isMissingPathError(error)) throw error;
           // Skip vanishing files.
         }
       }
@@ -387,8 +389,9 @@ function discoverThreadHistorySqliteIds(
         updatedAtMs: normalizeEpochMs(row.max_ts),
       }))
       .filter((entry) => entry.threadId.length > 0 && entry.itemCount > 0);
-  } catch {
-    return [];
+  } catch (error) {
+    if (isMissingPathError(error)) return [];
+    throw error;
   } finally {
     try {
       db?.close();
@@ -408,13 +411,23 @@ export async function discoverCodexSessionArtifacts(
   for (const root of roots) {
     // Follow a configured root that is itself a symlink/junction; nested files and
     // directories are still checked without following links by collectRolloutFiles().
-    const st = await stat(root).catch(() => null);
+    const st = await stat(root).catch((error) => {
+      if (isMissingPathError(error)) return null;
+      throw error;
+    });
     if (!st?.isDirectory()) {
       missingRoots.push(root);
       continue;
     }
-    const resolvedRoot = await realpath(root).catch(() => null);
-    if (!resolvedRoot || seenResolvedRoots.has(resolvedRoot)) continue;
+    const resolvedRoot = await realpath(root).catch((error) => {
+      if (isMissingPathError(error)) return null;
+      throw error;
+    });
+    if (!resolvedRoot) {
+      missingRoots.push(root);
+      continue;
+    }
+    if (seenResolvedRoots.has(resolvedRoot)) continue;
     seenResolvedRoots.add(resolvedRoot);
 
     const stateMeta = readCodexStateMetaMap(resolvedRoot);
@@ -458,7 +471,8 @@ export async function discoverCodexSessionArtifacts(
       let dbStat: ReturnType<typeof statSync> | undefined;
       try {
         dbStat = statSync(historyDbPath);
-      } catch {
+      } catch (error) {
+        if (!isMissingPathError(error)) throw error;
         dbStat = undefined;
       }
       if (dbStat && isInsideRoot(resolvedRoot, historyDbPath)) {

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdDecompressSync } from 'node:zlib';
+import { isMissingPathError } from './agent-history.ts';
 import { getDshHomeDir } from './agent-integrations.ts';
 import { dedupeReasoningAliases, object } from './protocol.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -479,11 +480,15 @@ async function discoverDshSqliteArtifacts(
   let info: Awaited<ReturnType<typeof lstat>>;
   try {
     info = await lstat(dbPath);
-  } catch {
-    return [];
+  } catch (error) {
+    if (isMissingPathError(error)) return [];
+    throw error;
   }
   if (!info.isFile()) return [];
-  const actualDbPath = await realpath(dbPath).catch(() => undefined);
+  const actualDbPath = await realpath(dbPath).catch((error) => {
+    if (isMissingPathError(error)) return undefined;
+    throw error;
+  });
   if (!actualDbPath || !isInsideRoot(resolvedRoot, actualDbPath)) return [];
 
   let db: DatabaseSync | undefined;
@@ -528,8 +533,9 @@ async function discoverDshSqliteArtifacts(
       });
     }
     return results;
-  } catch {
-    return [];
+  } catch (error) {
+    if (isMissingPathError(error)) return [];
+    throw error;
   } finally {
     db?.close();
   }
@@ -718,8 +724,9 @@ export async function discoverDshSessionArtifacts(
     let rootDir: Awaited<ReturnType<typeof opendir>>;
     try {
       rootDir = await opendir(resolvedRoot);
-    } catch {
-      continue;
+    } catch (error) {
+      if (isMissingPathError(error)) continue;
+      throw error;
     }
     try {
       for await (const projectEntry of rootDir) {
@@ -727,14 +734,18 @@ export async function discoverDshSessionArtifacts(
         if (projectName.startsWith('.') || isDshDeletionResidue(projectName)) continue;
         if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
         const projectPath = join(resolvedRoot, projectName);
-        const actualProjectPath = await realpath(projectPath).catch(() => undefined);
+        const actualProjectPath = await realpath(projectPath).catch((error) => {
+          if (isMissingPathError(error)) return undefined;
+          throw error;
+        });
         if (!actualProjectPath || !isInsideRoot(resolvedRoot, actualProjectPath)) continue;
 
         let projectHandle: Awaited<ReturnType<typeof opendir>>;
         try {
           projectHandle = await opendir(actualProjectPath);
-        } catch {
-          continue;
+        } catch (error) {
+          if (isMissingPathError(error)) continue;
+          throw error;
         }
         try {
           for await (const sessionEntry of projectHandle) {
@@ -742,7 +753,10 @@ export async function discoverDshSessionArtifacts(
             if (sessionName.startsWith('.') || isDshDeletionResidue(sessionName)) continue;
             if (!sessionEntry.isDirectory() || sessionEntry.isSymbolicLink()) continue;
             const sessionDirPath = join(actualProjectPath, sessionName);
-            const actualSessionDir = await realpath(sessionDirPath).catch(() => undefined);
+            const actualSessionDir = await realpath(sessionDirPath).catch((error) => {
+              if (isMissingPathError(error)) return undefined;
+              throw error;
+            });
             if (!actualSessionDir || !isInsideRoot(resolvedRoot, actualSessionDir)) continue;
 
             // Pick the numerically highest canonical generation file in this session directory.
@@ -759,8 +773,9 @@ export async function discoverDshSessionArtifacts(
             let sessionHandle: Awaited<ReturnType<typeof opendir>>;
             try {
               sessionHandle = await opendir(actualSessionDir);
-            } catch {
-              continue;
+            } catch (error) {
+              if (isMissingPathError(error)) continue;
+              throw error;
             }
             try {
               for await (const fileEntry of sessionHandle) {
@@ -768,7 +783,10 @@ export async function discoverDshSessionArtifacts(
                 const parsedName = parseDshLogFilename(fileEntry.name);
                 if (!parsedName) continue;
                 const candidatePath = join(actualSessionDir, fileEntry.name);
-                const info = await lstat(candidatePath).catch(() => undefined);
+                const info = await lstat(candidatePath).catch((error) => {
+                  if (isMissingPathError(error)) return undefined;
+                  throw error;
+                });
                 if (!info?.isFile()) continue;
                 const isBetter =
                   !best ||

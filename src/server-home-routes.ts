@@ -1,5 +1,6 @@
-import { rm } from 'node:fs/promises';
+import { realpath, rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AgentArtifact } from './agent-history.ts';
 import type { KnownAgentId } from './agent-registry.ts';
 import type { AgentSyncManager } from './agent-sync.ts';
 import { type ArchivedLocalMeta, removeArchivedAgentLocal } from './agent-trash.ts';
@@ -27,7 +28,7 @@ import { readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
-import type { PreservedPiArchive } from './storage-home.ts';
+import type { PreservedPiArchive, TrashedSessionRecord } from './storage-home.ts';
 
 export type HomeRoutesDeps = {
   storage: AsyncStorage;
@@ -96,6 +97,96 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   // 首页全量汇总跨越全库会话，不应被单次前台读的 10 秒预算掐断重来。
   const overviewRead = <T>(work: () => Promise<T>) =>
     runRead(homeController.signal, work, overviewTimeoutMs);
+
+  type DeferredDiscovery =
+    | { ok: true; artifacts: AgentArtifact[]; scannedRoots: Set<string> }
+    | { ok: false; error: string };
+
+  type DeferredPurgeRouteGuard =
+    | { status: 'proceed' }
+    | { status: 'revived' }
+    | { status: 'fence-mismatch' }
+    | { status: 'failed'; error: string };
+
+  const discoverDeferred = async (
+    adapter: NonNullable<ReturnType<AgentSyncManager['adapter']>>,
+    cache: Map<KnownAgentId, Promise<DeferredDiscovery>>,
+  ): Promise<DeferredDiscovery> => {
+    let pending = cache.get(adapter.agent);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const result = await adapter.discover();
+          const missingRoots = new Set(result.missingRoots);
+          const scannedRoots = new Set<string>();
+          for (const root of adapter.roots) {
+            if (missingRoots.has(root)) continue;
+            try {
+              const resolved = await realpath(root);
+              if (!missingRoots.has(resolved)) scannedRoots.add(resolved);
+            } catch {
+              // A configured root that cannot be resolved was not verified as scanned.
+            }
+          }
+          return { ok: true as const, artifacts: result.artifacts, scannedRoots };
+        } catch (error) {
+          return { ok: false as const, error: errorReason(error) };
+        }
+      })();
+      cache.set(adapter.agent, pending);
+    }
+    return pending;
+  };
+
+  const findDeferredArtifact = (
+    item: TrashedSessionRecord,
+    artifacts: readonly AgentArtifact[],
+  ): AgentArtifact | undefined =>
+    artifacts.find(
+      (artifact) =>
+        artifact.sessionId === item.sessionId &&
+        artifact.resolvedRoot === item.root &&
+        (artifact.path === item.path || artifact.dir === item.path),
+    ) ??
+    artifacts.find(
+      (artifact) => artifact.sessionId === item.sessionId && artifact.resolvedRoot === item.root,
+    );
+
+  const deferredPurgeGuard = async (
+    item: TrashedSessionRecord,
+    itemAgent: KnownAgentId,
+    adapter: NonNullable<ReturnType<AgentSyncManager['adapter']>>,
+    cache: Map<KnownAgentId, Promise<DeferredDiscovery>>,
+  ): Promise<DeferredPurgeRouteGuard> => {
+    const storageGuard = (artifact: { identity: string; size: number; mtimeMs: number } | null) =>
+      storage.getDeferredPurgeGuard({
+        agent: itemAgent,
+        sessionId: item.sessionId,
+        sourceId: item.sourceId,
+        artifact,
+      });
+    const discovery = await discoverDeferred(adapter, cache);
+    const rootVerified =
+      discovery.ok && Boolean(item.root) && discovery.scannedRoots.has(item.root ?? '');
+    if (!discovery.ok || !rootVerified) {
+      if ((await storageGuard(null)) === 'revived') return { status: 'revived' };
+      return {
+        status: 'failed',
+        error: discovery.ok
+          ? `Unable to verify ${itemAgent} history root for session '${item.sessionId}'; kept in trash for retry.`
+          : `Failed to discover ${itemAgent} history for session '${item.sessionId}': ${discovery.error}`,
+      };
+    }
+    const artifact = findDeferredArtifact(item, discovery.artifacts);
+    const guard = await storageGuard(
+      artifact
+        ? { identity: artifact.identity, size: artifact.size, mtimeMs: artifact.mtimeMs }
+        : null,
+    );
+    if (guard === 'revived') return { status: 'revived' };
+    if (guard === 'fence-mismatch') return { status: 'fence-mismatch' };
+    return { status: 'proceed' };
+  };
 
   let overviewSnapshotPending:
     | {
@@ -289,6 +380,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               ),
             ];
             for (const agent of deferredAgents) await agentSync.pause(agent);
+            const deferredDiscovery = new Map<KnownAgentId, Promise<DeferredDiscovery>>();
             try {
               for (const item of deferredItems) {
                 if (isShuttingDown()) break;
@@ -303,6 +395,20 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 }
                 if (!item.root || !item.path) {
                   skipKeys.push(item.key);
+                  continue;
+                }
+                const guard = await deferredPurgeGuard(item, itemAgent, adapter, deferredDiscovery);
+                if (guard.status === 'revived') continue;
+                if (guard.status === 'fence-mismatch') {
+                  skipKeys.push(item.key);
+                  continue;
+                }
+                if (guard.status === 'failed') {
+                  skipKeys.push(item.key);
+                  warnError(
+                    `Deferred ${itemAgent} session purge skipped during trash expiry (${item.sessionId})`,
+                    new Error(guard.error),
+                  );
                   continue;
                 }
                 try {
@@ -1007,6 +1113,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
             return true;
           }
         }
+        const deferredDiscovery = new Map<KnownAgentId, Promise<DeferredDiscovery>>();
         try {
           for (const item of deferredItems) {
             const itemAgent: KnownAgentId =
@@ -1037,6 +1144,34 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                 sessionId: item.sessionId,
                 sourceId: item.sourceId,
                 error: `${itemAgent} history source metadata is incomplete; cannot delete local session.`,
+              });
+              continue;
+            }
+            const guard = await deferredPurgeGuard(item, itemAgent, adapter, deferredDiscovery);
+            if (guard.status === 'revived') continue;
+            if (guard.status === 'fence-mismatch') {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: `Session '${item.sessionId}' local ${itemAgent} history changed without syncing; kept in trash for retry.`,
+              });
+              continue;
+            }
+            if (guard.status === 'failed') {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: guard.error,
               });
               continue;
             }

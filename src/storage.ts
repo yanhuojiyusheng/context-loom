@@ -83,8 +83,11 @@ import {
 import { isTransientStorageError } from './storage-errors.ts';
 import {
   buildHomeRows as buildHomeRowsImpl,
+  type DeferredPurgeArtifact,
+  type DeferredPurgeGuard,
   type DeleteHomeSessionsOptions,
   deleteHomeSessions as deleteHomeSessionsImpl,
+  getDeferredPurgeGuard as getDeferredPurgeGuardImpl,
   getTrashedSession as getTrashedSessionImpl,
   type HomeDeleteAgentSourceCandidate,
   type HomeDeleteDshSourceCandidate,
@@ -1033,6 +1036,15 @@ export class Storage {
     limit = 50,
   ): TrashedSessionRecord[] {
     return listExpiredTrashedSessionsImpl(this.homeContext(), nowIso, limit);
+  }
+
+  getDeferredPurgeGuard(input: {
+    agent: KnownAgentId;
+    sessionId: string;
+    sourceId?: string | null;
+    artifact?: DeferredPurgeArtifact | null;
+  }): DeferredPurgeGuard {
+    return getDeferredPurgeGuardImpl(this.homeContext(), input);
   }
 
   purgeExpiredTrash(

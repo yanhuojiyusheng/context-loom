@@ -195,6 +195,11 @@ port.on(
             ...(args as Parameters<Storage['listExpiredTrashedSessions']>),
           );
           break;
+        case 'getDeferredPurgeGuard':
+          result = storage.getDeferredPurgeGuard(
+            ...(args as Parameters<Storage['getDeferredPurgeGuard']>),
+          );
+          break;
         case 'restoreTrashedSession':
           result = storage.restoreTrashedSession(
             ...(args as Parameters<Storage['restoreTrashedSession']>),

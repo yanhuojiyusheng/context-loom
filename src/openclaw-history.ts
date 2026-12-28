@@ -4,7 +4,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { CanonicalTurn } from './agent-history.ts';
+import { type CanonicalTurn, isMissingPathError } from './agent-history.ts';
 import { object } from './protocol.ts';
 import { normalizeOpenClawUsage } from './server-openclaw-routes.ts';
 import { firstUserTitle } from './session-title.ts';
@@ -305,7 +305,10 @@ export async function discoverOpenClawSessionArtifacts(
   const seenKeys = new Set<string>();
 
   for (const root of roots) {
-    const resolvedRoot = await realpath(root).catch(() => undefined);
+    const resolvedRoot = await realpath(root).catch((error) => {
+      if (isMissingPathError(error)) return undefined;
+      throw error;
+    });
     if (!resolvedRoot) {
       missingRoots.push(root);
       continue;
@@ -319,8 +322,9 @@ export async function discoverOpenClawSessionArtifacts(
         .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
         .map((d) => d.name)
         .sort();
-    } catch {
-      continue;
+    } catch (error) {
+      if (isMissingPathError(error)) continue;
+      throw error;
     }
 
     for (const agentId of agentDirs) {
@@ -330,8 +334,16 @@ export async function discoverOpenClawSessionArtifacts(
       // 1. Newer per-agent SQLite store (never touch incognito-openclaw-agent.sqlite).
       const sqlitePath = join(resolvedRoot, 'agents', agentId, 'agent', OPENCLAW_AGENT_DB_FILENAME);
       if (existsSync(sqlitePath)) {
-        const realDb = await realpath(sqlitePath).catch(() => undefined);
-        const st = realDb ? await lstat(realDb).catch(() => undefined) : undefined;
+        const realDb = await realpath(sqlitePath).catch((error) => {
+          if (isMissingPathError(error)) return undefined;
+          throw error;
+        });
+        const st = realDb
+          ? await lstat(realDb).catch((error) => {
+              if (isMissingPathError(error)) return undefined;
+              throw error;
+            })
+          : undefined;
         if (
           realDb &&
           st?.isFile() &&
@@ -383,8 +395,8 @@ export async function discoverOpenClawSessionArtifacts(
                 });
               }
             }
-          } catch {
-            // Skip unreadable or locked SQLite files without breaking discovery.
+          } catch (error) {
+            if (!isMissingPathError(error)) throw error;
           } finally {
             db?.close();
           }
@@ -399,15 +411,22 @@ export async function discoverOpenClawSessionArtifacts(
         files = readdirSync(sessionsDir)
           .filter((name) => name.endsWith('.jsonl') && !name.startsWith('.'))
           .sort();
-      } catch {
-        continue;
+      } catch (error) {
+        if (isMissingPathError(error)) continue;
+        throw error;
       }
 
       for (const fileName of files) {
         const candidate = join(sessionsDir, fileName);
-        const realFile = await realpath(candidate).catch(() => undefined);
+        const realFile = await realpath(candidate).catch((error) => {
+          if (isMissingPathError(error)) return undefined;
+          throw error;
+        });
         if (!realFile || !isInsideRoot(resolvedRoot, realFile)) continue;
-        const st = await lstat(realFile).catch(() => undefined);
+        const st = await lstat(realFile).catch((error) => {
+          if (isMissingPathError(error)) return undefined;
+          throw error;
+        });
         if (!st?.isFile()) continue;
 
         const sessionId = fileName.slice(0, -'.jsonl'.length);

@@ -3180,6 +3180,90 @@ export function listExpiredTrashedSessions(
   return rows.map(parseTrashedRow);
 }
 
+export interface DeferredPurgeArtifact {
+  identity: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export type DeferredPurgeGuard = 'proceed' | 'revived' | 'fence-mismatch';
+
+export function getDeferredPurgeGuard(
+  ctx: StorageHomeContext,
+  input: {
+    agent: KnownAgentId;
+    sessionId: string;
+    sourceId?: string | null;
+    artifact?: DeferredPurgeArtifact | null;
+  },
+): DeferredPurgeGuard {
+  if (hasTable(ctx.db, 'agent_sources')) {
+    const active = ctx.db
+      .prepare(
+        "SELECT 1 FROM agent_sources WHERE agent = ? AND session_id = ? AND status <> 'cleaned' LIMIT 1",
+      )
+      .get(input.agent, input.sessionId);
+    if (active) return 'revived';
+  }
+
+  let fence: DeferredPurgeArtifact | undefined;
+  if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+    const row = ctx.db
+      .prepare(
+        'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent = ? AND session_id = ?',
+      )
+      .get(input.agent, input.sessionId) as
+      | {
+          cleaned_identity?: unknown;
+          cleaned_size?: unknown;
+          cleaned_mtime_ms?: unknown;
+        }
+      | undefined;
+    if (
+      row &&
+      row.cleaned_identity != null &&
+      row.cleaned_size != null &&
+      row.cleaned_mtime_ms != null
+    ) {
+      fence = {
+        identity: String(row.cleaned_identity),
+        size: Number(row.cleaned_size),
+        mtimeMs: Number(row.cleaned_mtime_ms),
+      };
+    }
+  }
+  if (!fence && hasTable(ctx.db, 'agent_sources')) {
+    const row = ctx.db
+      .prepare(
+        `SELECT identity, size, mtime_ms FROM agent_sources
+         WHERE agent = ? AND session_id = ? AND status = 'cleaned'
+         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id
+         LIMIT 1`,
+      )
+      .get(input.agent, input.sessionId, input.sourceId ?? '') as
+      | { identity?: unknown; size?: unknown; mtime_ms?: unknown }
+      | undefined;
+    if (row && row.identity != null && row.size != null && row.mtime_ms != null) {
+      fence = {
+        identity: String(row.identity),
+        size: Number(row.size),
+        mtimeMs: Number(row.mtime_ms),
+      };
+    }
+  }
+  if (!fence || !input.artifact) return 'proceed';
+  const artifact = input.artifact;
+  if (
+    fence.identity !== artifact.identity ||
+    fence.size !== artifact.size ||
+    !Number.isFinite(artifact.mtimeMs) ||
+    Math.abs(fence.mtimeMs - artifact.mtimeMs) >= 1
+  ) {
+    return 'fence-mismatch';
+  }
+  return 'proceed';
+}
+
 export function purgeExpiredTrash(
   ctx: StorageHomeContext,
   nowIso = new Date().toISOString(),
