@@ -31,6 +31,8 @@ const selectedUnits = new Map<string, BlockSelectUnit>();
 let messageUnitIndex = new Map<number, BlockSelectUnit[]>();
 /** Top-level inline-editable text per message index (excludes tool_result inner text). */
 let inlineBaselineTextByIndex = new Map<number, string>();
+/** Top-level structured text parts per message index, keyed by array position. */
+let inlineBaselinePartTextByIndex = new Map<number, Map<number, string>>();
 /** Registered checkbox bindings on screen for 0ms tri-state sync without DOM rebuilds. */
 let checkboxBindings: Array<{
   unitIds: string[];
@@ -56,6 +58,10 @@ function topLevelInlineText(value: unknown): string {
   if (!Array.isArray(value)) return '';
   const segments: string[] = [];
   for (const item of value) {
+    if (typeof item === 'string') {
+      if (item.length > 0) segments.push(item);
+      continue;
+    }
     const part = object(item);
     const type = String(part?.type ?? '');
     if (
@@ -67,6 +73,23 @@ function topLevelInlineText(value: unknown): string {
     }
   }
   return segments.join('\n');
+}
+
+function topLevelInlinePartTexts(value: unknown): Map<number, string> {
+  const texts = new Map<number, string>();
+  if (!Array.isArray(value)) return texts;
+  value.forEach((item, index) => {
+    const part = object(item);
+    const type = String(part?.type ?? '');
+    if (
+      part &&
+      (type === 'text' || type === 'input_text' || type === 'output_text') &&
+      typeof part.text === 'string'
+    ) {
+      texts.set(index, part.text);
+    }
+  });
+  return texts;
 }
 
 function anchorKey(anchor: ContextAnchor | { kind: 'tail' }): string {
@@ -1197,8 +1220,10 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
       return !(op.op === 'replace_text' || op.op === 'placeholder');
     });
     const inlineBaseline =
-      inlineBaselineTextByIndex.get(action.messageIndex) ?? preview.originalText;
-    if (action.partIndex === undefined && action.text === inlineBaseline) {
+      action.partIndex === undefined
+        ? (inlineBaselineTextByIndex.get(action.messageIndex) ?? preview.originalText)
+        : inlineBaselinePartTextByIndex.get(action.messageIndex)?.get(action.partIndex);
+    if (inlineBaseline !== undefined && action.text === inlineBaseline) {
       return mutateDraft({ ...draft, ops: nextOps }, t('已恢复原内容', 'Reverted to original'));
     }
     nextOps.push({
@@ -1253,6 +1278,7 @@ export function createContextEditRenderHooks(
   checkboxBindings = [];
   messageUnitIndex = new Map();
   inlineBaselineTextByIndex = new Map();
+  inlineBaselinePartTextByIndex = new Map();
   activeInlineEditors = 0;
   editAlignmentMismatch = false;
   if (!editorData || !editStateMatchesCurrentSession()) return undefined;
@@ -1266,10 +1292,9 @@ export function createContextEditRenderHooks(
   const validUnitIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i] ?? {};
-    inlineBaselineTextByIndex.set(
-      i,
-      topLevelInlineText(message.content !== undefined ? message.content : message.output),
-    );
+    const inlineContent = message.content !== undefined ? message.content : message.output;
+    inlineBaselineTextByIndex.set(i, topLevelInlineText(inlineContent));
+    inlineBaselinePartTextByIndex.set(i, topLevelInlinePartTexts(inlineContent));
     const units = selectableUnitsForMessage(message, i, itemsByIndex.get(i));
     messageUnitIndex.set(i, units);
     for (const u of units) validUnitIds.add(u.id);

@@ -816,3 +816,53 @@ test('清空文本块与已剥离思考块在非 previewOnly 下保留删除态�
   );
   assert.equal(previewDeleted.length, 0);
 });
+
+test('纯字符串 content 数组消息以内联编辑器展示合并文本并提交整段文本', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'alpha\nbeta',
+    effectiveText: 'alpha\nbeta',
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'unchanged',
+  };
+  const { root, actions } = await renderEditableMessage(
+    { role: 'user', content: ['alpha', 'beta'] },
+    item,
+  );
+  const textBlocks = descendants(root).filter((node) => node.dataset.blockKind === 'text');
+  assert.equal(textBlocks.length, 2);
+  const body = textBlocks[0]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(textBlocks[0]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, 'alpha\nbeta');
+  textarea.value = 'alpha edited\nbeta';
+  textarea.fire('keydown', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ctrlKey: true,
+    metaKey: false,
+    key: 'Enter',
+    target: textarea,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, 'replace_text');
+  assert.equal(
+    actions[0]?.kind === 'replace_text' ? actions[0].text : undefined,
+    'alpha edited\nbeta',
+  );
+  assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].partIndex : undefined, undefined);
+});

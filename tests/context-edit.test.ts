@@ -3114,3 +3114,36 @@ test('Chat strip_reasoning 同时清理 reasoning 与 reasoning_text 别名', ()
   assert.equal('reasoning_text' in output[1]!, false);
   assert.equal(output[1]?.content, 'answer');
 });
+
+test('纯字符串 content 数组 replace_text 保持字符串数组结构并局部替换', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [{ role: 'user', content: ['alpha', 'beta'] }],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = base.items[0]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      {
+        id: 'str-array',
+        op: 'replace_text',
+        anchor,
+        text: 'alpha edited\nbeta',
+      },
+    ],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.items[0]?.status, 'modified');
+  assert.deepEqual(preview.items[0]?.effectiveContent, ['alpha edited\nbeta']);
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  const output = rewritten.payload.messages as Array<{ content: unknown }>;
+  assert.deepEqual(output[0]?.content, ['alpha edited\nbeta']);
+});

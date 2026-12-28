@@ -312,6 +312,11 @@ function replaceMessageContentText(
   const out: unknown[] = [];
   let replaced = false;
   for (const part of value) {
+    if (typeof part === 'string') {
+      if (!replaced && effectiveText.length > 0) out.push(effectiveText);
+      replaced = true;
+      continue;
+    }
     const obj = object(part);
     const type = String(obj?.type ?? '');
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
@@ -346,6 +351,10 @@ function textSegmentsOfContent(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const segments: string[] = [];
   for (const item of value) {
+    if (typeof item === 'string') {
+      if (item.length > 0) segments.push(item);
+      continue;
+    }
     const part = object(item);
     const type = String(part?.type ?? '');
     if (

@@ -1415,6 +1415,83 @@ test('多段 system 再编辑 part0 会移除旧无 partIndex 操作', async () 
   assert.deepEqual(op.anchor, { kind: 'system' });
 });
 
+test('多段 system partIndex 编辑改回原 part 原值时移除 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const { messages, response } = multiPartSystemFixture();
+  response.state.draft.ops = [
+    {
+      id: 'part0-op',
+      op: 'replace_text',
+      anchor: { kind: 'system' },
+      text: 'edited',
+      partIndex: 0,
+    },
+  ];
+  response.state.draftRevision = 1;
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-sys', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({
+    kind: 'replace_text',
+    messageIndex: 0,
+    partIndex: 0,
+    text: 'part0',
+  });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('纯字符串 content 数组改回原值时移除 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const anchor = {
+    kind: 'message' as const,
+    role: 'user',
+    contentHash: 'string-array-hash',
+    occurrence: 0,
+  };
+  const messages: Record<string, unknown>[] = [{ role: 'user', content: ['alpha', 'beta'] }];
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'alpha\nbeta',
+    effectiveText: 'alpha edited\nbeta',
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'modified',
+  };
+  const response = editResponse('session-string-array', [item]);
+  response.state.draft.ops = [
+    { id: 'string-array-op', op: 'replace_text', anchor, text: 'alpha edited\nbeta' },
+  ];
+  response.state.draftRevision = 1;
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-string-array', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({
+    kind: 'replace_text',
+    messageIndex: 0,
+    text: 'alpha\nbeta',
+  });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
 test('changed:false 且无错误/跳过原因时隐藏应用差异横幅', async () => {
   const { editor } = await loadEditor();
   const base = {

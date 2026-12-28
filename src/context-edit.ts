@@ -239,6 +239,11 @@ function replaceTextInContent(content: unknown, newText: string, textPartType = 
   const preserved: unknown[] = [];
   let replaced = false;
   for (const item of content) {
+    if (typeof item === 'string') {
+      if (!replaced && newText.length > 0) preserved.push(newText);
+      replaced = true;
+      continue;
+    }
     const part = object(item);
     const type = String(part.type ?? '');
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
@@ -271,9 +276,14 @@ function replaceSystemContent(content: unknown, newText: string, partIndex?: num
   if (typeof content === 'string' || content == null) return newText;
   if (!Array.isArray(content)) return newText;
   const isTextPart = (item: unknown): boolean => {
+    if (typeof item === 'string') return true;
     const type = String(object(item).type ?? '');
     return type === 'text' || type === 'input_text' || type === 'output_text';
   };
+  const textPartText = (item: unknown): string =>
+    typeof item === 'string' ? item : String(object(item).text ?? '');
+  const replacePart = (item: unknown, text: string): unknown =>
+    typeof item === 'string' ? text : { ...object(item), text };
   const parts = content.map((item) =>
     typeof item === 'object' && item !== null ? { ...object(item) } : item,
   );
@@ -285,15 +295,14 @@ function replaceSystemContent(content: unknown, newText: string, partIndex?: num
     isTextPart(parts[partIndex])
   ) {
     if (newText.length === 0) {
-      parts[partIndex] = { ...object(parts[partIndex]), text: '' };
+      parts[partIndex] = replacePart(parts[partIndex], '');
       const hasOtherText = parts.some(
-        (item, index) =>
-          index !== partIndex && isTextPart(item) && String(object(item).text ?? '').length > 0,
+        (item, index) => index !== partIndex && isTextPart(item) && textPartText(item).length > 0,
       );
       if (hasOtherText) return parts;
       return parts.filter((item) => !isTextPart(item));
     }
-    parts[partIndex] = { ...object(parts[partIndex]), text: newText };
+    parts[partIndex] = replacePart(parts[partIndex], newText);
     return parts;
   }
   if (newText.length === 0) {
@@ -301,7 +310,7 @@ function replaceSystemContent(content: unknown, newText: string, partIndex?: num
   }
   const firstTextIndex = parts.findIndex(isTextPart);
   if (firstTextIndex >= 0) {
-    parts[firstTextIndex] = { ...object(parts[firstTextIndex]), text: newText };
+    parts[firstTextIndex] = replacePart(parts[firstTextIndex], newText);
     return parts;
   }
   let insertAt = 0;
