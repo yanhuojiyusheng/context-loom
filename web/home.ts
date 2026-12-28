@@ -98,6 +98,7 @@ export const homeState: {
 interface WorkspaceOverviewEntry {
   totals: HomeCostTotal[];
   generatedAt: string | null;
+  stale: boolean;
 }
 const workspaceOverviewCache = new Map<string, WorkspaceOverviewEntry>();
 let workspaceOverviewSeq = 0;
@@ -2935,7 +2936,7 @@ export function scopedHomeCostState(): {
   if (cached) {
     return {
       totals: cached.totals,
-      stale: false,
+      stale: cached.stale,
       generatedAt: cached.generatedAt,
     };
   }
@@ -3005,6 +3006,7 @@ function refreshWorkspaceOverview(workspace: string): void {
         workspaceOverviewCache.set(workspace, {
           totals: snapshot.totals,
           generatedAt: snapshot.generatedAt,
+          stale: snapshot.stale,
         });
         if (sessionWorkspace === workspace) renderHomeOverview();
       }

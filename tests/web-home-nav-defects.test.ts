@@ -173,6 +173,7 @@ async function page(options: {
   records?: Array<Record<string, unknown>>;
   sources?: Array<Record<string, unknown>>;
   piSessionDetail?: Record<string, unknown>;
+  homeOverview?: (params: URLSearchParams) => Record<string, unknown>;
   holdDelete?: boolean;
 }) {
   const elements = new Map<string, Element>();
@@ -228,7 +229,10 @@ async function page(options: {
     },
     clearTimeout: () => {},
     fetch: async (path: string, init?: { body?: string }) => {
-      if (path === '/api/home/overview') return new Response(null, { status: 404 });
+      if (path.startsWith('/api/home/overview')) {
+        if (!options.homeOverview) return new Response(null, { status: 404 });
+        return Response.json(options.homeOverview(new URL(path, 'http://localhost').searchParams));
+      }
       if (path === '/api/cost-totals/snapshot') return Response.json(null);
       if (path === '/api/cost-totals') return Response.json([]);
       if (path === '/api/status') return Response.json({ warnings: [] });
@@ -339,6 +343,56 @@ test('home summary overview reports the current page request count and Pi histor
   const overview = view.el('home-overview').text();
   assert.match(overview, /当前页 25 次请求/);
   assert.match(overview, /可能重复计入/);
+});
+
+test('workspace overview cache preserves stale status until a fresh refresh arrives', async () => {
+  const workspace = '/workspace/alpha';
+  const generatedAt = '2026-01-02T00:00:00Z';
+  const totals = [{ amount: 0, covered: 0, count: 1, cwd: workspace }];
+  let workspaceStale = true;
+  let fullStale = false;
+  const workspaceRequests: string[] = [];
+  const view = await page({
+    summary: () =>
+      summaryPage([{ ...row('s1', 's1', 1, '2026-01-02T00:00:00Z'), cwd: workspace }], {
+        workspaces: [{ cwd: workspace, count: 1 }],
+      }),
+    homeOverview: (params) => {
+      const cwd = params.get('cwd') ?? '';
+      if (cwd) {
+        workspaceRequests.push(cwd);
+        return { totals, generatedAt, stale: workspaceStale, error: null };
+      }
+      return { totals, generatedAt, stale: fullStale, hasCwd: true, error: null };
+    },
+  });
+  await settle();
+  assert.doesNotMatch(view.el('home-overview').text(), /待更新/);
+
+  const select = view.el('session-workspace');
+  select.value = workspace;
+  select.fire('change');
+  await settle();
+  assert.ok(workspaceRequests.includes(workspace));
+  assert.match(view.el('home-overview').text(), /显示上次汇总，待更新/);
+
+  workspaceStale = false;
+  view.tick();
+  await settle();
+  assert.ok(workspaceRequests.length >= 2);
+  assert.doesNotMatch(view.el('home-overview').text(), /待更新/);
+
+  select.value = '';
+  select.fire('change');
+  fullStale = true;
+  view.tick();
+  await settle();
+  assert.match(view.el('home-overview').text(), /显示上次汇总，待更新/);
+
+  fullStale = false;
+  view.tick();
+  await settle();
+  assert.doesNotMatch(view.el('home-overview').text(), /待更新/);
 });
 
 test('home summary overview keeps Pi history overlap hint when filter excludes Pi rows', async () => {
