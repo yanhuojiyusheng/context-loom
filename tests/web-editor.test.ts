@@ -1492,6 +1492,114 @@ test('纯字符串 content 数组改回原值时移除 replace_text', async () =
   assert.deepEqual(body.plan.ops, []);
 });
 
+test('system 纯字符串数组 partIndex 改回原值移除 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const anchor = { kind: 'system' as const };
+  const messages: Record<string, unknown>[] = [{ role: 'system', content: ['first', 'second'] }];
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'first\nsecond',
+    effectiveText: 'FIRST\nsecond',
+    effectiveContent: ['FIRST', 'second'],
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'modified',
+  };
+  const response = editResponse('session-sys-string', [item]);
+  response.state.draft.ops = [
+    {
+      id: 'sys-string-op',
+      op: 'replace_text',
+      anchor,
+      text: 'FIRST',
+      partIndex: 0,
+    },
+  ];
+  response.state.draftRevision = 1;
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-sys-string', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const reverted = await hooks.onAction({
+    kind: 'replace_text',
+    messageIndex: 0,
+    partIndex: 0,
+    text: 'first',
+  });
+  await settle();
+  assert.equal(reverted, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as { plan: { ops: unknown[] } };
+  assert.deepEqual(body.plan.ops, []);
+});
+
+test('placeholder 动作写入 placeholder op 而非 replace_text', async () => {
+  const { editor, requests, setFetch } = await loadEditor();
+  const anchor = {
+    kind: 'message' as const,
+    role: 'user',
+    contentHash: 'placeholder-hash',
+    occurrence: 0,
+  };
+  const messages: Record<string, unknown>[] = [
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tu_a', content: 'alpha result' },
+        { type: 'tool_result', tool_use_id: 'tu_b', content: 'beta result' },
+      ],
+    },
+  ];
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor,
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'alpha result\nbeta result',
+    effectiveText: '[Tool output omitted]\n[Tool output omitted]',
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'placeholder',
+    source: 'preset',
+  };
+  const response = editResponse('session-placeholder', [item]);
+  setFetch(async () => ok(response));
+  await editor.loadSessionEditState('session-placeholder', { silent: true, redraw: false });
+  const hooks = editor.createContextEditRenderHooks(messages);
+  assert.ok(hooks);
+
+  const saved = await hooks.onAction({
+    kind: 'placeholder',
+    messageIndex: 0,
+    text: '[my custom note]',
+  });
+  await settle();
+  assert.equal(saved, true);
+  const put = requests.filter((request) => request.init?.method === 'PUT');
+  assert.equal(put.length, 1);
+  const body = JSON.parse(String(put[0]?.init?.body)) as {
+    plan: {
+      ops: Array<{ id: string; op: string; anchor: unknown; text: string; partIndex?: number }>;
+    };
+  };
+  assert.equal(body.plan.ops.length, 1);
+  const op = body.plan.ops[0];
+  assert.ok(op);
+  assert.equal(op.op, 'placeholder');
+  assert.equal(op.text, '[my custom note]');
+  assert.equal(op.partIndex, undefined);
+  assert.deepEqual(op.anchor, anchor);
+});
+
 test('changed:false 且无错误/跳过原因时隐藏应用差异横幅', async () => {
   const { editor } = await loadEditor();
   const base = {

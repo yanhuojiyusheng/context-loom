@@ -1516,7 +1516,7 @@ function applyMessageEditUI(
           initialText: preview.effectiveText,
           canRevert: preview.source !== 'preset',
           onSave: (nextText) =>
-            edit.onAction({ kind: 'replace_text', messageIndex: index, text: nextText }),
+            edit.onAction({ kind: 'placeholder', messageIndex: index, text: nextText }),
           onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
           onCancel: () => {
             if (!phEditing) return;
@@ -2199,6 +2199,7 @@ export function renderMessage(
     path?: string,
     sectionRange?: { start: number; end: number },
     partIndex?: number,
+    partText?: string,
   ) => {
     let inlineEdit: InlineEditConfig | undefined;
     if (canEditBlocks && edit && editItem && typeof value === 'string') {
@@ -2213,7 +2214,72 @@ export function renderMessage(
           );
         const canRevertPart =
           editItem.status === 'modified' && editItem.source !== 'preset' && partEdited;
-        if (sectionRange) {
+        if (partIndex !== undefined) {
+          const fullPart = partText ?? value;
+          const updatePart = (start: number, end: number, nextText: string) =>
+            fullPart.slice(0, start) + nextText + fullPart.slice(end);
+          inlineEdit = {
+            canRevert: canRevertPart,
+            onEditingChange: edit.setInlineEditing,
+            onSave: (nextText) =>
+              edit.onAction({
+                kind: 'replace_text',
+                messageIndex: index,
+                text: updatePart(
+                  sectionRange?.start ?? 0,
+                  sectionRange?.end ?? fullPart.length,
+                  nextText,
+                ),
+                partIndex,
+              }),
+            onRevert: () => edit.onAction({ kind: 'revert_text', messageIndex: index, partIndex }),
+            ...(edit.estimateInlineCacheHint
+              ? {
+                  estimateCacheHint: (nextText: string) =>
+                    edit.estimateInlineCacheHint?.(
+                      index,
+                      updatePart(
+                        sectionRange?.start ?? 0,
+                        sectionRange?.end ?? fullPart.length,
+                        nextText,
+                      ),
+                    ) ?? '',
+                }
+              : {}),
+            ...(kind === 'skills'
+              ? {
+                  onSaveSkillSlice: (sliceStart: number, sliceEnd: number, nextSkill: string) =>
+                    edit.onAction({
+                      kind: 'replace_text',
+                      messageIndex: index,
+                      text: updatePart(
+                        (sectionRange?.start ?? 0) + sliceStart,
+                        (sectionRange?.start ?? 0) + sliceEnd,
+                        nextSkill,
+                      ),
+                      partIndex,
+                    }),
+                  ...(edit.estimateInlineCacheHint
+                    ? {
+                        estimateSkillCacheHint: (
+                          sliceStart: number,
+                          sliceEnd: number,
+                          nextSkill: string,
+                        ) =>
+                          edit.estimateInlineCacheHint?.(
+                            index,
+                            updatePart(
+                              (sectionRange?.start ?? 0) + sliceStart,
+                              (sectionRange?.start ?? 0) + sliceEnd,
+                              nextSkill,
+                            ),
+                          ) ?? '',
+                      }
+                    : {}),
+                }
+              : {}),
+          };
+        } else if (sectionRange) {
           const { start, end } = sectionRange;
           inlineEdit = {
             canRevert: canRevertPart,
@@ -2384,10 +2450,16 @@ export function renderMessage(
           if (match.index > offset) {
             const between = value.slice(offset, match.index);
             if (between.trim().length > 0) {
-              add('system', between, '', undefined, sectionPath(), {
-                start: offset,
-                end: match.index,
-              });
+              add(
+                'system',
+                between,
+                '',
+                undefined,
+                sectionPath(),
+                { start: offset, end: match.index },
+                partIndex,
+                value,
+              );
               addedCount++;
             }
           }
@@ -2399,28 +2471,46 @@ export function renderMessage(
               : tag.startsWith('plugin')
                 ? 'plugin'
                 : 'memory';
-          add(kind, match[0], tag, undefined, sectionPath(), {
-            start: match.index,
-            end: match.index + match[0].length,
-          });
+          add(
+            kind,
+            match[0],
+            tag,
+            undefined,
+            sectionPath(),
+            { start: match.index, end: match.index + match[0].length },
+            partIndex,
+            value,
+          );
           addedCount++;
           offset = match.index + match[0].length;
         }
         if (offset < value.length) {
           const tail = value.slice(offset);
           if (tail.trim().length > 0) {
-            add('system', tail, '', undefined, sectionPath(), {
-              start: offset,
-              end: value.length,
-            });
+            add(
+              'system',
+              tail,
+              '',
+              undefined,
+              sectionPath(),
+              { start: offset, end: value.length },
+              partIndex,
+              value,
+            );
             addedCount++;
           }
         }
         if (addedCount === 0)
-          add('system', value, '', undefined, sectionPath(), {
-            start: 0,
-            end: value.length,
-          });
+          add(
+            'system',
+            value,
+            '',
+            undefined,
+            sectionPath(),
+            { start: 0, end: value.length },
+            partIndex,
+            value,
+          );
       } else add(result ? 'result' : 'text', value, association, undefined, path);
       return;
     }

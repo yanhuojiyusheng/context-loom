@@ -397,6 +397,32 @@ function placeholderToolResultBlocks(
   return { content: next, placeholderCount };
 }
 
+function placeholderMessageContent(
+  content: unknown,
+  explicitText: string | undefined,
+  template: string,
+  toolNameByCallId: Map<string, string>,
+  fallbackToolName?: string,
+  textPartType = 'text',
+): { content: unknown; placeholderCount: number } {
+  if (hasToolResultContent(content)) {
+    return placeholderToolResultBlocks(
+      content as readonly unknown[],
+      explicitText,
+      template,
+      toolNameByCallId,
+    );
+  }
+  const text =
+    explicitText !== undefined
+      ? explicitText
+      : formatPlaceholderText(template, {
+          name: fallbackToolName,
+          tokens: approxTokens(extractVisibleText(content)),
+        });
+  return { content: replaceTextInContent(content, text, textPartType), placeholderCount: 1 };
+}
+
 function detectProtocol(
   payload: Record<string, unknown>,
 ): 'openai-chat' | 'anthropic' | 'openai-responses' | 'unsupported' {
@@ -1727,18 +1753,17 @@ function rewriteOpenAiChat(
         for (const call of extractToolCallIds(msg)) dropCallIds.add(call.id);
         markChange(i);
       } else if (op.op === 'placeholder') {
-        const text = extractVisibleText(msg.content);
-        const tokens = approxTokens(text);
-        const placeholderText =
-          op.text !== undefined
-            ? op.text
-            : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
-                tokens,
-              });
-        msg.content = replaceTextInContent(msg.content, placeholderText, 'text');
+        const replaced = placeholderMessageContent(
+          msg.content,
+          op.text,
+          settings.edit.toolPlaceholderTemplate,
+          toolNameByCallId,
+          anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+          'text',
+        );
+        msg.content = replaced.content;
         deletedIndices.delete(i);
-        addPlaceholder(i, 1);
+        addPlaceholder(i, replaced.placeholderCount);
         markChange(i);
       } else if (op.op === 'replace_text') {
         const priorResultCallIds = toolResultBlockIds(msg.content);
@@ -3000,17 +3025,16 @@ function rewriteOpenAiResponsesGrouped(
           if (g.cid) pairedCallIds.add(g.cid);
           markChange(gi + indexOffset);
         } else if (op.op === 'placeholder') {
-          const visibleText =
-            typeof item.output === 'string' ? item.output : extractVisibleText(item.output);
-          const text =
-            op.text !== undefined
-              ? op.text
-              : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                  name: g.toolName,
-                  tokens: approxTokens(visibleText),
-                });
-          item.output = replaceTextInContent(item.output, text, 'input_text');
-          g.placeholderContrib += 1;
+          const replaced = placeholderMessageContent(
+            item.output,
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallKey,
+            g.toolName,
+            'input_text',
+          );
+          item.output = replaced.content;
+          g.placeholderContrib += replaced.placeholderCount;
           markChange(gi + indexOffset);
         } else if (op.op === 'replace_text') {
           item.output = replaceTextInContent(item.output, op.text, 'input_text');
@@ -3030,16 +3054,16 @@ function rewriteOpenAiResponsesGrouped(
           for (const call of extractToolCallIds(item)) pairedCallIds.add(call.id);
           markChange(gi + indexOffset);
         } else if (op.op === 'placeholder') {
-          const visibleText = extractVisibleText(item.content);
-          const text =
-            op.text !== undefined
-              ? op.text
-              : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                  name: g.anchor.kind === 'tool_result' ? g.anchor.toolName : undefined,
-                  tokens: approxTokens(visibleText),
-                });
-          item.content = replaceTextInContent(item.content, text, partType);
-          g.placeholderContrib += 1;
+          const replaced = placeholderMessageContent(
+            item.content,
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallKey,
+            g.anchor.kind === 'tool_result' ? g.anchor.toolName : undefined,
+            partType,
+          );
+          item.content = replaced.content;
+          g.placeholderContrib += replaced.placeholderCount;
           markChange(gi + indexOffset);
         } else if (op.op === 'replace_text') {
           const systemLike =
@@ -3454,28 +3478,41 @@ function rewriteOpenAiResponses(
           dropCallIds.add(anchor.callId);
         markChange(i + indexOffset);
       } else if (op.op === 'placeholder') {
-        const visibleText =
-          item.type === 'function_call_output'
-            ? typeof item.output === 'string'
-              ? item.output
-              : extractVisibleText(item.output)
-            : extractVisibleText(item.content);
-        const text =
-          op.text !== undefined
-            ? op.text
-            : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
-                name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
-                tokens: approxTokens(visibleText),
-              });
+        let count = 1;
         if (item.type === 'function_call_output') {
-          item.output = replaceTextInContent(item.output, text, 'input_text');
+          const replaced = placeholderMessageContent(
+            item.output,
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallId,
+            anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+            'input_text',
+          );
+          item.output = replaced.content;
+          count = replaced.placeholderCount;
         } else if (item.type === 'reasoning' || item.type === 'function_call') {
+          const text =
+            op.text !== undefined
+              ? op.text
+              : formatPlaceholderText(settings.edit.toolPlaceholderTemplate, {
+                  name: anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+                  tokens: approxTokens(extractVisibleText(item.content)),
+                });
           placeholderMessages.set(i, text);
         } else {
           const partType = item.role === 'assistant' ? 'output_text' : 'input_text';
-          item.content = replaceTextInContent(item.content, text, partType);
+          const replaced = placeholderMessageContent(
+            item.content,
+            op.text,
+            settings.edit.toolPlaceholderTemplate,
+            toolNameByCallId,
+            anchor.kind === 'tool_result' ? anchor.toolName : undefined,
+            partType,
+          );
+          item.content = replaced.content;
+          count = replaced.placeholderCount;
         }
-        addPlaceholder(i, 1);
+        addPlaceholder(i, count);
         markChange(i + indexOffset);
       } else if (op.op === 'replace_text') {
         if (item.type === 'function_call_output') {

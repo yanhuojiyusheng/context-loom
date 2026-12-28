@@ -1611,6 +1611,76 @@ test('Anthropic message-level placeholder and replace_text on tool_result messag
   }
 });
 
+test('Anthropic preset 占位加自定义 placeholder 覆盖时替换全部 tool_result 内容', () => {
+  const bigA = 'alpha tool output line '.repeat(500);
+  const bigB = 'beta tool output line '.repeat(500);
+  const payload = {
+    model: 'claude-test',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run both' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'read', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'grep', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_a', content: bigA },
+          { type: 'tool_result', tool_use_id: 'tu_b', content: bigB },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+    ],
+  };
+  const canonical = anthropicMessages(payload);
+  const baseline = previewContextEdit(
+    canonical,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = baseline.items[2]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: ['builtin-slim-old-tools'],
+    ops: [{ id: 'custom-ph', op: 'placeholder', anchor, text: '[my custom note]' }],
+  };
+  const preview = previewContextEdit(canonical, plan, { baselineSource: 'latest-request' });
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  const msgs = rewritten.payload.messages as Array<{ content: Array<Record<string, unknown>> }>;
+  const blocks = msgs[2]?.content ?? [];
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ['tool_result', 'tool_result'],
+  );
+  assert.deepEqual(
+    blocks.map((b) => b.tool_use_id),
+    ['tu_a', 'tu_b'],
+  );
+  assert.deepEqual(
+    blocks.map((b) => b.content),
+    ['[my custom note]', '[my custom note]'],
+  );
+  assert.equal(JSON.stringify(rewritten.payload).includes('alpha tool output line'), false);
+  assert.equal(JSON.stringify(rewritten.payload).includes('beta tool output line'), false);
+  const assistantBlocks = (msgs[1]?.content ?? []) as Array<Record<string, unknown>>;
+  assert.deepEqual(
+    assistantBlocks.filter((b) => b.type === 'tool_use').map((b) => b.id),
+    ['tu_a', 'tu_b'],
+  );
+  const item = preview.items[2];
+  assert(item);
+  assert.equal(item.status, 'placeholder');
+  assert.equal(item.effectiveText, extractVisibleText(blocks));
+  assert.equal(preview.placeholderCount, 2);
+  assert.equal(rewritten.summary.placeholderCount, 2);
+  assert.equal(rewritten.summary.matchedOps, 1);
+  assert.equal(preview.unmatchedOps, 0);
+  assert.equal(rewritten.summary.unmatchedOps, 0);
+});
+
 test('Anthropic deleting multi-tool_result user message removes paired assistant tool_use', () => {
   const payload = {
     model: 'claude-test',
@@ -3146,4 +3216,38 @@ test('纯字符串 content 数组 replace_text 保持字符串数组结构并局
   assert.equal(rewritten.changed, true);
   const output = rewritten.payload.messages as Array<{ content: unknown }>;
   assert.deepEqual(output[0]?.content, ['alpha edited\nbeta']);
+});
+
+test('system 纯字符串 content 数组按 partIndex 局部替换保持数组结构', () => {
+  const payload = {
+    model: 'gpt-test',
+    messages: [
+      { role: 'system', content: ['first', 'second'] },
+      { role: 'user', content: 'hi' },
+    ],
+  };
+  const messages = requestContext(payload).messages as Record<string, unknown>[];
+  const base = previewContextEdit(
+    messages,
+    { ops: [], presetIds: [] },
+    { baselineSource: 'latest-request' },
+  );
+  const anchor = base.items[0]?.anchor;
+  assert(anchor);
+  const plan: ContextEditPlan = {
+    presetIds: [],
+    ops: [
+      { id: 'part0', op: 'replace_text', anchor, text: 'FIRST', partIndex: 0 },
+      { id: 'part1', op: 'replace_text', anchor, text: 'SECOND', partIndex: 1 },
+    ],
+  };
+  const preview = previewContextEdit(messages, plan, { baselineSource: 'latest-request' });
+  assert.equal(preview.items[0]?.status, 'modified');
+  assert.deepEqual(preview.items[0]?.effectiveContent, ['FIRST', 'SECOND']);
+  assert.equal(preview.items[0]?.effectiveText, 'FIRST\nSECOND');
+  const rewritten = rewriteRequestPayload(payload, plan, { appliedRevision: 1 });
+  assert.equal(rewritten.changed, true);
+  const output = rewritten.payload.messages as Array<{ content: unknown }>;
+  assert.deepEqual(output[0]?.content, ['FIRST', 'SECOND']);
+  assert.equal(rewritten.summary.unmatchedOps, 0);
 });

@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Editing a custom placeholder for tool results now replaces each tool_result content instead of keeping the original output and appending text. Inline edits to system string-array items now edit and revert each part without duplication or misalignment.
 - Home now refreshes workspace totals after new requests, flags pending workspace changes, and retains costs for purged sessions without a workspace. Global and workspace totals count shared Pi history only once across cloned sessions, including history imported as requests.
 - Reopening an archived session no longer counts the same history twice in cost totals. Home marks workspace totals as pending while the first index is being built.
 - Offline Pi requests with no saved forwarded body no longer show a rewrite warning. Restoring the original text of a system block or a message that includes tool results now clears the text edit. Inline edits also work for arrays of strings.

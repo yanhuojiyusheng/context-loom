@@ -331,6 +331,7 @@ export type ContextEditCardAction =
   | { kind: 'revert_call'; messageIndex: number; callId: string }
   | { kind: 'revert_text'; messageIndex: number; partIndex?: number }
   | { kind: 'replace_text'; messageIndex: number; text: string; partIndex?: number }
+  | { kind: 'placeholder'; messageIndex: number; text: string }
   | { kind: 'replace_section'; messageIndex: number; start: number; end: number; text: string };
 
 export interface ContextEditRenderHooks {

@@ -866,3 +866,105 @@ test('纯字符串 content 数组消息以内联编辑器展示合并文本并�
   );
   assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].partIndex : undefined, undefined);
 });
+
+test('占位视图双击自定义文本提交 placeholder 动作而非 replace_text', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'first\nsecond',
+    effectiveText:
+      '[Tool output omitted by Context Loom: read, ~10 tokens]\n[Tool output omitted by Context Loom: grep, ~10 tokens]',
+    originalTokens: 10,
+    effectiveTokens: 10,
+    status: 'placeholder',
+    source: 'preset',
+  };
+  const { root, actions } = await renderEditableMessage(
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tu_a', content: 'alpha result' },
+        { type: 'tool_result', tool_use_id: 'tu_b', content: 'beta result' },
+      ],
+    },
+    item,
+  );
+  const eff = descendants(root).find((node) => node.className.includes('message-edit-effective'));
+  assert(eff);
+  eff.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: eff,
+  });
+  const textarea = descendants(eff).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, item.effectiveText);
+  textarea.value = '[my custom note]';
+  textarea.fire('keydown', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ctrlKey: true,
+    metaKey: false,
+    key: 'Enter',
+    target: textarea,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, 'placeholder');
+  assert.equal(
+    actions[0]?.kind === 'placeholder' ? actions[0].text : undefined,
+    '[my custom note]',
+  );
+});
+
+test('system 纯字符串数组分段内联编辑携带 partIndex', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'system' },
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'first\nsecond',
+    effectiveText: 'first\nsecond',
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'unchanged',
+  };
+  const { root, actions } = await renderEditableMessage(
+    { role: 'system', content: ['first', 'second'] },
+    item,
+  );
+  const blocks = descendants(root).filter((node) => node.dataset.blockKind === 'system');
+  assert.equal(blocks.length, 2);
+  const body = blocks[1]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(blocks[1]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  assert.equal(textarea.value, 'second');
+  textarea.value = 'SECOND';
+  textarea.fire('keydown', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ctrlKey: true,
+    metaKey: false,
+    key: 'Enter',
+    target: textarea,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, 'replace_text');
+  assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].text : undefined, 'SECOND');
+  assert.equal(actions[0]?.kind === 'replace_text' ? actions[0].partIndex : undefined, 1);
+});

@@ -79,6 +79,10 @@ function topLevelInlinePartTexts(value: unknown): Map<number, string> {
   const texts = new Map<number, string>();
   if (!Array.isArray(value)) return texts;
   value.forEach((item, index) => {
+    if (typeof item === 'string') {
+      texts.set(index, item);
+      return;
+    }
     const part = object(item);
     const type = String(part?.type ?? '');
     if (
@@ -1204,6 +1208,30 @@ function handleCardAction(action: ContextEditCardAction): Promise<boolean> {
         ),
     );
     return mutateDraft({ ...draft, ops: nextOps }, t('已恢复文本块', 'Text block restored'));
+  }
+
+  if (action.kind === 'placeholder') {
+    const nextOps = draft.ops.filter(
+      (op) =>
+        !(anchorKey(op.anchor) === aKey && (op.op === 'placeholder' || op.op === 'replace_text')),
+    );
+    if (
+      nextOps.length === draft.ops.length &&
+      preview.source === 'preset' &&
+      action.text === preview.effectiveText
+    ) {
+      return Promise.resolve(true);
+    }
+    nextOps.push({
+      id: makeOpId(),
+      op: 'placeholder',
+      anchor: preview.anchor,
+      text: action.text,
+    });
+    return mutateDraft(
+      { ...draft, ops: nextOps },
+      t('已保存占位文本（草稿已保存）', 'Placeholder text updated (draft saved)'),
+    );
   }
 
   if (action.kind === 'replace_text') {
