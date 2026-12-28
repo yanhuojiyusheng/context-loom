@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type {
+  ContextCacheImpact,
   ContextEditCardAction,
   ContextEditOp,
   ContextEditPreviewItem,
+  ContextEditPreviewResult,
   ContextEditRenderHooks,
 } from '../web/types.ts';
 import { loadWebAppSource, runWebApp } from './load-web-app.ts';
@@ -132,6 +134,99 @@ async function renderEditableMessage(
     hooks,
   ) as unknown as FakeNode;
   return { root, actions };
+}
+
+function previewItem(
+  partial: Partial<ContextEditPreviewItem> &
+    Pick<ContextEditPreviewItem, 'index' | 'role' | 'originalText' | 'originalTokens'>,
+): ContextEditPreviewItem {
+  return {
+    anchor: {
+      kind: 'message',
+      role: partial.role,
+      contentHash: `hash-${partial.index}`,
+      occurrence: 0,
+    },
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    effectiveText: partial.originalText,
+    effectiveTokens: partial.originalTokens,
+    status: 'unchanged',
+    ...partial,
+    index: partial.index,
+    role: partial.role,
+    originalText: partial.originalText,
+    originalTokens: partial.originalTokens,
+  };
+}
+
+function assumedCacheImpactFixture(): ContextCacheImpact {
+  return {
+    status: 'payback',
+    preservedPrefixTokens: 0,
+    invalidatedTokens: 3002,
+    savedTokensPerTurn: 2000,
+    pricingSource: 'assumed',
+    model: null,
+    provider: null,
+    period: null,
+    rates: null,
+    rebuildToReadRatio: 10,
+    cacheMissPenaltyUsd: null,
+    nextTurnNetExtraUsd: null,
+    savingPerTurnUsd: null,
+    nextTurnExtraCacheReadEqTokens: 0,
+    breakEvenTurns: 13,
+  };
+}
+
+let inlineHintSessionCounter = 0;
+
+async function loadEditorInlineHintHooks(input: {
+  preview: ContextEditPreviewResult;
+  messages: Record<string, unknown>[];
+  draftOps?: ContextEditOp[];
+  activeOps?: ContextEditOp[];
+}) {
+  const toast = new FakeNode('div');
+  const sessionId = ['inline', 'hint', String(++inlineHintSessionCounter)].join('-');
+  const editorSource = await loadWebAppSource(new URL('../web/editor.ts', import.meta.url));
+  const editorSandbox: Record<string, unknown> = {
+    AbortSignal,
+    document: {
+      getElementById: (id: string) => (id === 'toast-region' ? toast : new FakeNode('div')),
+      createElement: (tag: string) => new FakeNode(tag),
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        state: {
+          sessionId,
+          enabled: false,
+          draft: { ops: input.draftOps ?? [], presetIds: [] },
+          active: { ops: input.activeOps ?? [], presetIds: [] },
+          draftRevision: 0,
+          activeRevision: 0,
+          updatedAt: null,
+          appliedAt: null,
+        },
+        settings: {
+          edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+          pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+        },
+        presets: [],
+        preview: input.preview,
+      }),
+    }),
+  };
+  runWebApp(`${editorSource}\nglobalThis.__editor = __exports;`, editorSandbox);
+  const editor = editorSandbox.__editor as typeof import('../web/editor.ts');
+  await editor.loadSessionEditState(sessionId, { silent: true, redraw: false });
+  const liveHooks = editor.createContextEditRenderHooks(input.messages);
+  assert.ok(liveHooks?.estimateInlineCacheHint, toast.textContent);
+  return liveHooks.estimateInlineCacheHint;
 }
 
 test('混合 tool_result 与 text 消息只以内联编辑器编辑顶层文本', async () => {
@@ -1392,4 +1487,134 @@ test('启用 builtin-strip-old-reasoning 等既有改动时隐藏内联缓存提
   const meta = descendants(root).find((node) => node.className.includes('inline-edit-meta'));
   assert(meta);
   assert.doesNotMatch(meta.textContent, /缓存失效|赚回|Cache miss|Breaks even/);
+});
+
+test('普通早期删除后编辑后续消息仍显示内联缓存赚回提示', async () => {
+  const deleted = previewItem({
+    index: 0,
+    role: 'assistant',
+    originalText: 'old',
+    originalTokens: 2000,
+    effectiveText: '',
+    effectiveTokens: 0,
+    status: 'deleted',
+  });
+  const target = previewItem({
+    index: 1,
+    role: 'user',
+    originalText: 'hello',
+    originalTokens: 2,
+    effectiveText: 'hello',
+    effectiveTokens: 2,
+  });
+  const tail = previewItem({
+    index: 2,
+    role: 'assistant',
+    originalText: 'tail',
+    originalTokens: 3000,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: {
+      baselineSource: 'pi-current',
+      totalOriginalTokens: 5002,
+      totalEffectiveTokens: 3002,
+      tokenDelta: -16,
+      earliestChangedIndex: 0,
+      changedCount: 1,
+      deletedCount: 1,
+      modifiedCount: 0,
+      placeholderCount: 0,
+      strippedReasoningCount: 0,
+      unmatchedOps: 0,
+      cacheImpact: assumedCacheImpactFixture(),
+      items: [deleted, target, tail],
+    },
+    messages: [
+      { role: 'assistant', content: 'old' },
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'tail' },
+    ],
+  });
+  assert.match(estimateInlineCacheHint(1, 'short'), /约 \d+ 轮赚回/);
+});
+
+test('deletedCallIds 边界隐藏内联缓存提示', async () => {
+  const modified = previewItem({
+    index: 0,
+    role: 'assistant',
+    originalText: 'prefix answer',
+    originalTokens: 50,
+    effectiveText: 'prefix answer',
+    effectiveTokens: 40,
+    status: 'modified',
+    deletedCallIds: ['call_1'],
+  });
+  const target = previewItem({
+    index: 1,
+    role: 'user',
+    originalText: 'hello',
+    originalTokens: 2,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: {
+      baselineSource: 'pi-current',
+      totalOriginalTokens: 52,
+      totalEffectiveTokens: 42,
+      tokenDelta: -16,
+      earliestChangedIndex: 0,
+      changedCount: 1,
+      deletedCount: 0,
+      modifiedCount: 1,
+      placeholderCount: 0,
+      strippedReasoningCount: 0,
+      unmatchedOps: 0,
+      cacheImpact: assumedCacheImpactFixture(),
+      items: [modified, target],
+    },
+    messages: [
+      { role: 'assistant', content: 'prefix answer' },
+      { role: 'user', content: 'hello' },
+    ],
+    activeOps: [
+      { id: 'delete-call', op: 'delete', anchor: { kind: 'tool_call', callId: 'call_1' } },
+    ],
+  });
+  assert.equal(estimateInlineCacheHint(1, 'HELLO'), '');
+});
+
+test('存在未反映在 preview.items 的插入变更时隐藏内联缓存提示', async () => {
+  const target = previewItem({
+    index: 0,
+    role: 'user',
+    originalText: 'hello',
+    originalTokens: 2,
+  });
+  const estimateInlineCacheHint = await loadEditorInlineHintHooks({
+    preview: {
+      baselineSource: 'pi-current',
+      totalOriginalTokens: 2,
+      totalEffectiveTokens: 2,
+      tokenDelta: -16,
+      earliestChangedIndex: null,
+      changedCount: 0,
+      deletedCount: 0,
+      modifiedCount: 0,
+      placeholderCount: 0,
+      strippedReasoningCount: 0,
+      unmatchedOps: 0,
+      cacheImpact: { ...assumedCacheImpactFixture(), status: 'no-change' },
+      items: [target],
+    },
+    messages: [{ role: 'user', content: 'hello' }],
+    draftOps: [
+      {
+        id: 'insert-1',
+        op: 'insert_after',
+        anchor: { kind: 'tail' },
+        role: 'user',
+        text: 'inserted',
+      },
+    ],
+  });
+  assert.equal(estimateInlineCacheHint(0, 'HELLO'), '');
 });

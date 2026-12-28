@@ -720,30 +720,6 @@ function estimateInlineCacheHint(
   const items = preview.items;
   const target = items[messageIndex];
   if (!target) return '';
-  // The client formula cannot account for existing plan changes, preset stripping,
-  // deleted calls, inserted/unmatched ops, or provider-specific cache policy. Only
-  // estimate from a pristine preview so we never contradict the server preview.
-  const hasExistingChanges =
-    state.draft.ops.length > 0 ||
-    state.draft.presetIds.length > 0 ||
-    state.active.ops.length > 0 ||
-    state.active.presetIds.length > 0 ||
-    preview.earliestChangedIndex !== null ||
-    preview.changedCount > 0 ||
-    preview.deletedCount > 0 ||
-    preview.modifiedCount > 0 ||
-    preview.placeholderCount > 0 ||
-    preview.strippedReasoningCount > 0 ||
-    preview.unmatchedOps > 0 ||
-    (preview.cacheImpact !== undefined && preview.cacheImpact.status !== 'no-change') ||
-    preview.items.some(
-      (item) =>
-        item.status !== 'unchanged' ||
-        Boolean(item.reasoningStripped) ||
-        Boolean(item.deletedCallIds?.length) ||
-        Boolean(item.textCleared),
-    );
-  if (hasExistingChanges) return '';
 
   let nextFullText = nextBlockText;
   if (sectionRange) {
@@ -751,6 +727,43 @@ function estimateInlineCacheHint(
     const s = Math.max(0, Math.min(sectionRange.start, baseText.length));
     const e = Math.max(s, Math.min(sectionRange.end, baseText.length));
     nextFullText = baseText.slice(0, s) + nextBlockText + baseText.slice(e);
+  }
+
+  // The client simulation only mirrors the server's prefix reuse for an ordinary
+  // modified item. Insertions are outside preview.items, and stripped reasoning,
+  // deleted calls, or placeholders at the changed prefix make the server refuse
+  // prefix reuse that this client-side simulation would otherwise still claim.
+  const hasInsertOp = [...state.draft.ops, ...state.active.ops].some(
+    (op) => op.op === 'insert_after',
+  );
+  const itemOriginalSum = items.reduce((sum, item) => sum + (item?.originalTokens ?? 0), 0);
+  const itemEffectiveSum = items.reduce((sum, item) => sum + (item?.effectiveTokens ?? 0), 0);
+  const hasUnreflectedPreviewTokens =
+    preview.totalOriginalTokens !== itemOriginalSum ||
+    preview.totalEffectiveTokens !== itemEffectiveSum;
+  const isUnreliablePrefixItem = (item: ContextEditPreviewItem): boolean =>
+    item.status === 'placeholder' ||
+    item.status === 'reasoning-stripped' ||
+    Boolean(item.reasoningStripped) ||
+    Boolean(item.deletedCallIds?.length);
+  let earliestChangedItem: ContextEditPreviewItem | undefined;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    const changed =
+      i === messageIndex ? nextFullText !== target.originalText : item.status !== 'unchanged';
+    if (changed) {
+      earliestChangedItem = item;
+      break;
+    }
+  }
+  if (
+    hasInsertOp ||
+    hasUnreflectedPreviewTokens ||
+    isUnreliablePrefixItem(target) ||
+    (earliestChangedItem !== undefined && isUnreliablePrefixItem(earliestChangedItem))
+  ) {
+    return '';
   }
 
   const origBlockTextTok = approxTokensClient(target.originalText);
