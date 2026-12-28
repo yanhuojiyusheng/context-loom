@@ -369,29 +369,82 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
       assert.equal(childRow?.origin, 'subagent');
       assert.equal(childRow?.parentSession, parentId);
 
-      // 5. Verify bundled `/loom` skill helper script (`skills/loom/scripts/loom.mjs`).
-      const loomSkillScript = join(
-        projectRoot,
-        'extensions',
-        'antigravity',
-        'skills',
-        'loom',
-        'scripts',
-        'loom.mjs',
-      );
-      const statusCmd = await execFileAsync(
-        process.execPath,
-        [loomSkillScript, 'status', '--conversation', appSessionId, '--cwd', hookWorkspace],
-        { env: { ...process.env, LOOM_URL: loomBase }, timeout: 10_000 },
-      );
-      assert.match(statusCmd.stdout, /Context Loom.*is running/);
+      // 5. Verify zero-LLM PreInvocation `/loom` interception + standalone `loom.mjs` CLI.
+      const runHookWithPayload = (
+        payloadObj: Record<string, unknown>,
+        envOverride?: NodeJS.ProcessEnv,
+      ) =>
+        new Promise<{ stdout: string; code: number }>((resolvePromise) => {
+          const child = execFile(
+            process.execPath,
+            [hookPath],
+            { env: { ...process.env, LOOM_URL: loomBase, ...envOverride }, timeout: 10_000 },
+            (error, stdout) => {
+              resolvePromise({
+                stdout: String(stdout ?? ''),
+                code: error && typeof error.code === 'number' ? error.code : 0,
+              });
+            },
+          );
+          child.stdin?.end(JSON.stringify(payloadObj));
+        });
+
+      const preInvLoom = await runHookWithPayload({
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: appSessionId,
+        cwd: hookWorkspace,
+        lastUserInput: '/loom',
+      });
+      assert.equal(preInvLoom.code, 0);
+      const preInvBody = JSON.parse(preInvLoom.stdout) as {
+        terminationBehavior?: string;
+        injectSteps?: Array<{
+          systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } };
+        }>;
+      };
+      assert.equal(preInvBody.terminationBehavior, 'terminate');
+      assert.equal(preInvBody.injectSteps?.[0]?.systemMessage?.systemMessage, '');
       assert.match(
-        statusCmd.stdout,
-        new RegExp(
-          `${loomBase.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/\\?session=${appSessionId}`,
-        ),
+        preInvBody.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '',
+        new RegExp(`Context Loom.*is running.*\\?session=${appSessionId}`, 's'),
       );
 
+      // Expanded SKILL.md prompt with trailing subcommand is also intercepted zero-LLM.
+      const preInvExpanded = await runHookWithPayload({
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: appSessionId,
+        lastUserInput: '<!-- context-loom:slash-command -->\n# Context Loom\n\nhelp',
+      });
+      const expandedBody = JSON.parse(preInvExpanded.stdout) as {
+        terminationBehavior?: string;
+        injectSteps?: Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }>;
+      };
+      assert.equal(expandedBody.terminationBehavior, 'terminate');
+      assert.match(
+        expandedBody.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '',
+        /\/loom open/,
+      );
+
+      // Normal prompts and follow-up invocations (invocationNum > 0) pass straight through with `{}`.
+      const preInvNormal = await runHookWithPayload({
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: appSessionId,
+        lastUserInput: 'Explain how /loom works in this repository',
+      });
+      assert.equal(preInvNormal.stdout.trim(), '{}');
+
+      const preInvFollowup = await runHookWithPayload({
+        hookEventName: 'PreInvocation',
+        invocationNum: 1,
+        conversationId: appSessionId,
+        lastUserInput: '/loom',
+      });
+      assert.equal(preInvFollowup.stdout.trim(), '{}');
+
+      const loomSkillScript = join(projectRoot, 'extensions', 'antigravity', 'loom.mjs');
       const openCmd = await execFileAsync(
         process.execPath,
         [loomSkillScript, 'open', '--no-browser', '--conversation', appSessionId],
@@ -399,18 +452,13 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
       );
       assert.match(openCmd.stdout, new RegExp(`Open in browser:.*\\?session=${appSessionId}`));
 
-      const helpCmd = await execFileAsync(process.execPath, [loomSkillScript, 'help'], {
-        timeout: 10_000,
-      });
-      assert.match(helpCmd.stdout, /\/loom \[status\]/);
-
       await assert.rejects(
         () =>
           execFileAsync(process.execPath, [loomSkillScript, 'status'], {
             env: { ...process.env, LOOM_URL: 'https://evil.example' },
             timeout: 10_000,
           }),
-        /Refused non-loopback LOOM_URL/,
+        /Refused non-loopback `LOOM_URL`/,
       );
     } finally {
       await close(loom);
@@ -434,7 +482,7 @@ test('extensions/antigravity manifest, hooks.json, and /loom skill meet Antigrav
        const skill = fs.readFileSync(dir + '/skills/loom/SKILL.md', 'utf8');
        if (plugin.name !== 'context-loom') throw new Error('bad plugin name');
        const syncHook = hooks['context-loom-sync'];
-       if (!syncHook || !Array.isArray(syncHook.SessionStart) || !Array.isArray(syncHook.PostInvocation) || !Array.isArray(syncHook.Stop)) {
+       if (!syncHook || !Array.isArray(syncHook.SessionStart) || !Array.isArray(syncHook.PreInvocation) || !Array.isArray(syncHook.PostInvocation) || !Array.isArray(syncHook.Stop)) {
          throw new Error('missing expected Antigravity hooks');
        }
        if (!/^---\\r?\\nname:\\s*loom\\r?\\n/u.test(skill)) {

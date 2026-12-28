@@ -143,10 +143,10 @@ const ANTIGRAVITY_PLUGIN_FILES = [
   'plugin.json',
   'hooks.json',
   'hook.mjs',
+  'loom.mjs',
   'README.md',
-  'skills/loom/SKILL.md',
-  'skills/loom/scripts/loom.mjs',
 ] as const;
+const ANTIGRAVITY_SKILL_NAME = 'loom';
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
 
@@ -1772,6 +1772,9 @@ export async function toggleAgentIntegration(
       const current = detectAntigravityIntegration(options);
       const pluginDir = join(current.configDir, 'plugins', ANTIGRAVITY_PLUGIN_NAME);
       const markerPath = join(pluginDir, MANAGED_ANTIGRAVITY_MARKER_FILE);
+      const globalSkillDir = join(current.configDir, 'skills', ANTIGRAVITY_SKILL_NAME);
+      const globalSkillPath = join(globalSkillDir, 'SKILL.md');
+      const globalSkillMarker = join(globalSkillDir, MANAGED_ANTIGRAVITY_MARKER_FILE);
 
       if (request.enabled) {
         if (!current.installed) {
@@ -1803,12 +1806,31 @@ export async function toggleAgentIntegration(
           mkdirSync(dirname(destPath), { recursive: true });
           copyFileSync(join(sourceDir, filename), destPath);
         }
+        // Remove any legacy plugin-scoped skills/ so Antigravity does not show a prefixed
+        // `/context-loom:loom` entry alongside the standalone `/loom` global skill.
+        const legacyPluginSkillsDir = join(pluginDir, 'skills');
+        if (existsSync(legacyPluginSkillsDir)) {
+          rmSync(legacyPluginSkillsDir, { recursive: true, force: true });
+        }
         writeFileSync(markerPath, '# Managed by Context Loom\n', 'utf8');
+
+        // Install the standalone global `/loom` skill (unprefixed) unless an unmanaged user skill
+        // already exists at `~/.gemini/config/skills/loom/SKILL.md`.
+        const sourceSkillPath = join(sourceDir, 'skills', ANTIGRAVITY_SKILL_NAME, 'SKILL.md');
+        if (
+          existsSync(sourceSkillPath) &&
+          (!existsSync(globalSkillPath) || existsSync(globalSkillMarker))
+        ) {
+          mkdirSync(globalSkillDir, { recursive: true });
+          copyFileSync(sourceSkillPath, globalSkillPath);
+          writeFileSync(globalSkillMarker, '# Managed by Context Loom\n', 'utf8');
+        }
+
         const updated = detectAntigravityIntegration(options);
         return {
           agent: updated,
           message:
-            'Connected Antigravity via managed plugin (~/.gemini/config/plugins/context-loom). Antigravity picks up newly installed plugins on the next turn (or restart).',
+            'Connected Antigravity via managed plugin (~/.gemini/config/plugins/context-loom) and standalone /loom command (~/.gemini/config/skills/loom). Antigravity picks up newly installed plugins on the next turn (or restart).',
         };
       }
 
@@ -1820,6 +1842,9 @@ export async function toggleAgentIntegration(
       }
       if (existsSync(markerPath)) {
         rmSync(pluginDir, { recursive: true, force: true });
+      }
+      if (existsSync(globalSkillMarker)) {
+        rmSync(globalSkillDir, { recursive: true, force: true });
       }
       const updated = detectAntigravityIntegration(options);
       return {

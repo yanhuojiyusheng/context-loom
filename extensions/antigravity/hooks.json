@@ -8,6 +8,13 @@
         "timeout": 5
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hook.mjs",
+        "timeout": 15
+      }
+    ],
     "PostInvocation": [
       {
         "type": "command",

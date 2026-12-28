@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Context Loom `/loom` slash-command helper for Google Antigravity.
+ * Context Loom `/loom` slash-command runner for Google Antigravity.
  *
  * Strictly loopback-only (`http://127.0.0.1:<port>` or `http://localhost:<port>`),
  * zero third-party dependencies, and fail-open when Context Loom is offline.
@@ -91,7 +91,10 @@ function describeFetchError(error) {
   if (code === 'ECONNREFUSED') {
     return { kind: 'offline', code };
   }
-  return { kind: 'error', code: String(code || (error instanceof Error ? error.message : error)) };
+  return {
+    kind: 'error',
+    code: String(code || (error instanceof Error ? error.message : error)),
+  };
 }
 
 async function probeStatus(origin) {
@@ -163,14 +166,14 @@ function tryOpenBrowser(url, platform = process.platform) {
 function runLoomCli(action) {
   const result = spawnSync('loom', [action], {
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 12_000,
   });
   if (result.error) {
     return {
       ok: false,
       output:
-        `Could not invoke "loom ${action}" (${result.error.message}). ` +
-        'Install globally with "npm i -g context-loom" or run "npx context-loom" in a terminal.',
+        `Could not invoke \`loom ${action}\` (${result.error.message}). ` +
+        'Install globally with `npm i -g context-loom` or run `npx context-loom` in a terminal.',
     };
   }
   const combined = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
@@ -179,21 +182,22 @@ function runLoomCli(action) {
     output:
       combined ||
       (result.status === 0
-        ? `loom ${action} succeeded.`
-        : `loom ${action} exited with code ${result.status}.`),
+        ? `\`loom ${action}\` succeeded.`
+        : `\`loom ${action}\` exited with code ${result.status}.`),
   };
 }
 
 function formatHelp() {
   return [
-    'Context Loom (/loom) for Google Antigravity:',
-    '  /loom [status]  Show service status, sync current session & print dashboard URL',
-    '  /loom open      Sync current session and open it in your browser',
-    '  /loom sync      Trigger an immediate Antigravity transcript sync',
-    '  /loom start     Start the local Context Loom background service',
-    '  /loom stop      Stop the local Context Loom background service',
-    '  /loom restart   Restart the local Context Loom background service',
-    '  /loom help      Show this help message',
+    '**Context Loom (`/loom`) for Google Antigravity**',
+    '',
+    '- `/loom` or `/loom status` — Show service status, sync current session & print dashboard URL',
+    '- `/loom open` — Sync current session and open it in your browser',
+    '- `/loom sync` — Trigger an immediate Antigravity transcript sync',
+    '- `/loom start` — Start the local Context Loom background service',
+    '- `/loom stop` — Stop the local Context Loom background service',
+    '- `/loom restart` — Restart the local Context Loom background service',
+    '- `/loom help` — Show this help message',
   ].join('\n');
 }
 
@@ -214,7 +218,7 @@ export async function runLoomCommand(argv, env = process.env) {
     return {
       exitCode: 1,
       output:
-        'Refused non-loopback LOOM_URL. Context Loom for Antigravity only connects to http://127.0.0.1:<port> or http://localhost:<port>.',
+        'Refused non-loopback `LOOM_URL`. Context Loom for Antigravity only connects to `http://127.0.0.1:<port>` or `http://localhost:<port>`.',
     };
   }
 
@@ -223,7 +227,7 @@ export async function runLoomCommand(argv, env = process.env) {
   if (subcommand !== 'status' && subcommand !== 'open' && subcommand !== 'sync') {
     return {
       exitCode: 1,
-      output: `Unknown subcommand "${subcommand}".\n\n${formatHelp()}`,
+      output: `Unknown subcommand \`${subcommand}\`.\n\n${formatHelp()}`,
     };
   }
 
@@ -233,17 +237,17 @@ export async function runLoomCommand(argv, env = process.env) {
       return {
         exitCode: 0,
         output: [
-          `Loopback probe to ${origin} was blocked by the sandbox (${status.code}).`,
+          `Loopback probe to \`${origin}\` was blocked by the sandbox (\`${status.code}\`).`,
           `Dashboard URL: ${sessionUrl}`,
-          'Retry outside the sandbox or open the URL above directly in your browser.',
+          'Open the URL above directly in your browser.',
         ].join('\n'),
       };
     }
     return {
       exitCode: 0,
       output: [
-        `Context Loom is not running at ${origin}.`,
-        'Run "/loom start" (or "loom" / "npx context-loom" in a terminal) to start it.',
+        `Context Loom is not running at \`${origin}\`.`,
+        'Run `/loom start` (or `loom` / `npx context-loom` in a terminal) to start it.',
         `Expected dashboard URL: ${sessionUrl}`,
       ].join('\n'),
     };
@@ -256,15 +260,15 @@ export async function runLoomCommand(argv, env = process.env) {
       : '';
   const dataDir =
     typeof status.body?.dataDir === 'string' && status.body.dataDir
-      ? `\nData dir: ${status.body.dataDir}`
+      ? `\nData dir: \`${status.body.dataDir}\``
       : '';
 
   if (subcommand === 'sync') {
     return {
       exitCode: 0,
       output: [
-        `Synced Antigravity transcripts to Context Loom${version} (${origin}).`,
-        `Session URL: ${sessionUrl}`,
+        `Synced Antigravity transcripts to Context Loom${version} (\`${origin}\`).`,
+        `Session URL: [${sessionUrl}](${sessionUrl})`,
       ].join('\n'),
     };
   }
@@ -274,8 +278,10 @@ export async function runLoomCommand(argv, env = process.env) {
     return {
       exitCode: 0,
       output: [
-        `Context Loom${version} is running at ${origin}.`,
-        opened ? `Opened session in browser: ${sessionUrl}` : `Open in browser: ${sessionUrl}`,
+        `Context Loom${version} is running at \`${origin}\`.`,
+        opened
+          ? `Opened session in browser: [${sessionUrl}](${sessionUrl})`
+          : `Open in browser: [${sessionUrl}](${sessionUrl})`,
       ].join('\n'),
     };
   }
@@ -283,8 +289,8 @@ export async function runLoomCommand(argv, env = process.env) {
   return {
     exitCode: 0,
     output: [
-      `Context Loom${version} is running at ${origin}.${dataDir}`,
-      `Dashboard URL: ${sessionUrl}`,
+      `Context Loom${version} is running at \`${origin}\`.${dataDir}`,
+      `Dashboard URL: [${sessionUrl}](${sessionUrl})`,
       'Mode: read-only transcript sync + lifecycle hooks (no proxy interception).',
     ].join('\n'),
   };
