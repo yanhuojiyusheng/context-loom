@@ -1199,11 +1199,7 @@ function homeWorkspaceOverview(
       const rowCwd = normalizeOptionalCwd(row.cwd);
       const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
       if (isTrashed) continue;
-      if (
-        sessionId &&
-        dirtyCwds?.has(sessionId) &&
-        (dirtyCwds.get(sessionId) ?? null) !== rowCwd
-      )
+      if (sessionId && dirtyCwds?.has(sessionId) && (dirtyCwds.get(sessionId) ?? null) !== rowCwd)
         continue;
       if (!publicKey || seenKeys.has(publicKey)) continue;
       seenKeys.add(publicKey);
@@ -2046,7 +2042,7 @@ function* sessionCostTotalsSteps(
           const keyByResponse =
             typeof responseId === 'string' && responseId
               ? responseKeys.has(responseId)
-                ? responseKeys.get(responseId) ?? undefined
+                ? (responseKeys.get(responseId) ?? undefined)
                 : `response:${responseId}`
               : undefined;
           const key = keyByIdentity ?? keyByResponse;

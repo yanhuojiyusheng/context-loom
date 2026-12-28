@@ -260,9 +260,7 @@ test('requests-format cloned Pi history is counted once in workspace and global 
 });
 
 test('requests-format clone dedup merges captured shared reply with reconstructed history', async () => {
-  const dir = await realpath(
-    await mkdtemp(join(tmpdir(), 'loom-clone-requests-mixed-cost-')),
-  );
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'loom-clone-requests-mixed-cost-')));
   const root = join(dir, 'pi-sessions');
   const dataDir = join(dir, 'data');
   await mkdir(root, { recursive: true });
@@ -388,10 +386,7 @@ test('requests-format clone dedup merges captured shared reply with reconstructe
     }
     const records = await storage.list();
     assert.equal(records.filter((record) => record.id === 'captured-mixed-shared').length, 1);
-    assert.equal(
-      records.filter((record) => record.summary.source === 'pi-history').length,
-      3,
-    );
+    assert.equal(records.filter((record) => record.summary.source === 'pi-history').length, 3);
 
     const workspaceRes = await fetch(`${base}/api/home/overview?cwd=${encodeURIComponent(cwd)}`);
     assert.equal(workspaceRes.status, 200);
@@ -403,7 +398,11 @@ test('requests-format clone dedup merges captured shared reply with reconstructe
     assert.equal(workspace.stale, false);
     assert.equal(workspace.cwd, cwd);
     assert.ok(workspace.totals);
-    assert.equal(totalCount(workspace.totals), 3, 'captured and reconstructed shared reply counted once');
+    assert.equal(
+      totalCount(workspace.totals),
+      3,
+      'captured and reconstructed shared reply counted once',
+    );
     assert.ok(
       Math.abs(totalAmount(workspace.totals) - 0.9) < 1e-9,
       `workspace amount: ${totalAmount(workspace.totals)}`,
@@ -430,7 +429,11 @@ test('requests-format clone dedup merges captured shared reply with reconstructe
       }
       await delay(30);
     }
-    assert.equal(totalCount(globalTotals), 3, 'captured and reconstructed shared reply counted once globally');
+    assert.equal(
+      totalCount(globalTotals),
+      3,
+      'captured and reconstructed shared reply counted once globally',
+    );
     assert.ok(
       Math.abs(totalAmount(globalTotals) - 0.9) < 1e-9,
       `global amount: ${totalAmount(globalTotals)}`,
