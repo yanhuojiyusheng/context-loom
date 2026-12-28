@@ -49,7 +49,11 @@ export type StorageCostState = {
   >;
   cloneIdentities: Map<
     string,
-    { generation: unknown; offset: unknown; records: { id: string; contentHash: string }[] }
+    {
+      generation: unknown;
+      offset: unknown;
+      records: { id: string; contentHash: string; responseId?: string }[];
+    }
   >;
 };
 
@@ -426,6 +430,18 @@ export function listPiCostRecords(
 
 export function piHistoryRecordKey(record: Record<string, unknown>): string {
   return JSON.stringify([record.id, record.contentHash]);
+}
+
+function cloneRecordIdentity(
+  record: Record<string, unknown>,
+): { id: string; contentHash: string } | null {
+  if (typeof record.id === 'string' && typeof record.contentHash === 'string')
+    return { id: record.id, contentHash: record.contentHash };
+  const meta = record.piHistory;
+  if (!meta || typeof meta !== 'object') return null;
+  const { entryId, contentHash } = meta as Record<string, unknown>;
+  if (typeof entryId !== 'string' || typeof contentHash !== 'string') return null;
+  return { id: entryId, contentHash };
 }
 
 export function isArchivedPiHistoryRecord(
@@ -1014,19 +1030,66 @@ export function prepareSessionCostSource(
 ): void {
   const source = ctx.db
     .prepare(
-      `SELECT s.active_generation AS generation, g.offset FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation WHERE s.id=?`,
+      `SELECT s.active_generation AS generation, s.session_id AS sessionId, g.offset,
+        json_extract(g.checkpoint, '$.requestFormat') AS requestFormat
+        FROM pi_sources s JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation WHERE s.id=?`,
     )
-    .get(sourceId);
+    .get(sourceId) as
+    | {
+        generation: unknown;
+        sessionId?: unknown;
+        offset: unknown;
+        requestFormat?: unknown;
+      }
+    | undefined;
   if (!source) return;
   listPiCostRecords(ctx, sourceId, preparedRows);
   if (!identity) return;
   const cached = ctx.state.cloneIdentities.get(sourceId);
   if (cached && cached.generation === source.generation && cached.offset === source.offset) return;
-  const records = (preparedRows ?? listPiCostEntries(ctx, sourceId)).flatMap((entry) =>
-    entry.type === 'message' && entry.raw.message.role === 'assistant'
-      ? [{ id: entry.id, contentHash: entry.contentHash }]
-      : [],
-  );
+  const entryRecords = (preparedRows ?? listPiCostEntries(ctx, sourceId)).flatMap((entry) => {
+    if (entry.type !== 'message' || entry.raw.message.role !== 'assistant') return [];
+    const responseId = entry.raw.message.responseId;
+    return [
+      {
+        id: entry.id,
+        contentHash: entry.contentHash,
+        ...(typeof responseId === 'string' && responseId ? { responseId } : {}),
+      },
+    ];
+  });
+  let records = entryRecords;
+  if (source.requestFormat === 'requests' || !records.length) {
+    const historyRecords: { id: string; contentHash: string; responseId?: string }[] = [];
+    const sessionId = typeof source.sessionId === 'string' ? source.sessionId : null;
+    if (sessionId) {
+      const rows = ctx.db
+        .prepare(
+          `SELECT summary FROM records
+            WHERE session_id = ? AND json_extract(summary, '$.piHistory.sourceId') = ?`,
+        )
+        .all(sessionId, sourceId) as Array<{ summary?: unknown }>;
+      for (const row of rows) {
+        try {
+          const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
+          const meta = summary.piHistory;
+          if (!meta || typeof meta !== 'object') continue;
+          const { entryId, contentHash } = meta as Record<string, unknown>;
+          if (typeof entryId !== 'string' || typeof contentHash !== 'string') continue;
+          const responseId = summary.responseId;
+          historyRecords.push({
+            id: entryId,
+            contentHash,
+            ...(typeof responseId === 'string' && responseId ? { responseId } : {}),
+          });
+        } catch {
+          // Ignore malformed record summaries.
+        }
+      }
+    }
+    records =
+      source.requestFormat === 'requests' || historyRecords.length ? historyRecords : entryRecords;
+  }
   ctx.state.cloneIdentities.set(sourceId, {
     generation: source.generation,
     offset: source.offset,
@@ -1061,7 +1124,10 @@ export function lastSessionCostTotals(ctx: StorageCostContext): SessionCostTotal
  * `deleted_session_costs`; clone workspaces reuse the scoped read-only clone group calculation.
  * Returns in milliseconds even when the full-database `overview:snapshot` is stale or pre-upgrade.
  */
-function homeWorkspaceOverview(ctx: StorageCostContext, workspace: string): SessionCostTotal[] {
+function homeWorkspaceOverview(
+  ctx: StorageCostContext,
+  workspace: string,
+): { totals: SessionCostTotal[]; stale: boolean } {
   const isNoWorkspace = workspace === noWorkspaceFilter;
   const totals: SessionCostTotal[] = [];
   const seenKeys = new Set<string>();
@@ -1082,10 +1148,12 @@ function homeWorkspaceOverview(ctx: StorageCostContext, workspace: string): Sess
     const sessionId = String(source.sessionId);
     for (const scope of [`session:${sessionId}`, `source:${sourceId}`]) {
       const cwd = cwds.resolve(scope, sessionId, sourceId);
-      if (isNoWorkspace ? cwd === null : cwd === workspace) return scopedTotals();
+      if (isNoWorkspace ? cwd === null : cwd === workspace)
+        return { totals: scopedTotals(), stale: false };
     }
   }
 
+  const dirtyCwds = loadDirtyLiveSessionCwds(ctx, cwds);
   if (hasStorageTable(ctx.db, 'home_session_rows')) {
     const rows = (
       isNoWorkspace
@@ -1127,10 +1195,16 @@ function homeWorkspaceOverview(ctx: StorageCostContext, workspace: string): Sess
       const sessionId = row.session_id != null ? String(row.session_id) : '';
       const sourceId =
         row.source_id != null && String(row.source_id) ? String(row.source_id) : null;
-      if (sourceId && cloneIds.has(sourceId)) return scopedTotals();
+      if (sourceId && cloneIds.has(sourceId)) return { totals: scopedTotals(), stale: false };
       const rowCwd = normalizeOptionalCwd(row.cwd);
       const isTrashed = Number(row.is_trashed ?? 0) === 1 || rawKey.startsWith('trash:');
       if (isTrashed) continue;
+      if (
+        sessionId &&
+        dirtyCwds?.has(sessionId) &&
+        (dirtyCwds.get(sessionId) ?? null) !== rowCwd
+      )
+        continue;
       if (!publicKey || seenKeys.has(publicKey)) continue;
       seenKeys.add(publicKey);
       if (sessionId) {
@@ -1182,7 +1256,135 @@ function homeWorkspaceOverview(ctx: StorageCostContext, workspace: string): Sess
     }
   }
 
-  return totals;
+  return { totals, stale: workspaceHasPendingSessions(ctx, workspace, dirtyCwds) };
+}
+
+function loadDirtyLiveSessionCwds(
+  ctx: StorageCostContext,
+  cwds: ScopeCwdMap,
+): Map<string, string | null> | null {
+  if (!hasStorageTable(ctx.db, 'home_cache_dirty')) return null;
+  const dirty = ctx.db.prepare('SELECT session_id FROM home_cache_dirty').all() as Array<{
+    session_id?: unknown;
+  }>;
+  if (!dirty.length) return new Map();
+  const hasRecords = hasStorageTable(ctx.db, 'records')
+    ? ctx.db.prepare('SELECT 1 FROM records WHERE session_id = ? LIMIT 1')
+    : null;
+  const hasPiSources =
+    hasStorageTable(ctx.db, 'pi_sources') && hasStorageTable(ctx.db, 'pi_generations')
+      ? ctx.db.prepare(
+          `SELECT 1 FROM pi_sources s
+            JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+            WHERE s.session_id = ? AND s.status <> 'cleaned' LIMIT 1`,
+        )
+      : null;
+  const hasDshSources = hasStorageTable(ctx.db, 'dsh_sources')
+    ? ctx.db.prepare(
+        "SELECT 1 FROM dsh_sources WHERE session_id = ? AND status <> 'cleaned' LIMIT 1",
+      )
+    : null;
+  const hasAgentSources = hasStorageTable(ctx.db, 'agent_sources')
+    ? ctx.db.prepare(
+        "SELECT 1 FROM agent_sources WHERE session_id = ? AND status <> 'cleaned' LIMIT 1",
+      )
+    : null;
+  const recordCwd = hasStorageTable(ctx.db, 'records')
+    ? ctx.db.prepare(
+        `SELECT NULLIF(TRIM(json_extract(summary, '$.cwd')), '') AS cwd FROM records
+          WHERE session_id = ? AND json_extract(summary, '$.cwd') IS NOT NULL
+          ORDER BY created_at DESC LIMIT 1`,
+      )
+    : null;
+  const piSourceCwd = hasPiSources
+    ? ctx.db.prepare(
+        `SELECT NULLIF(TRIM(json_extract(g.checkpoint, '$.header.cwd')), '') AS cwd
+          FROM pi_sources s
+          JOIN pi_generations g ON g.source_id=s.id AND g.generation=s.active_generation
+          WHERE s.session_id = ? AND s.status <> 'cleaned'
+            AND json_extract(g.checkpoint, '$.header.cwd') IS NOT NULL
+          ORDER BY s.id LIMIT 1`,
+      )
+    : null;
+  const dshSourceCwd = hasDshSources
+    ? ctx.db.prepare(
+        `SELECT NULLIF(TRIM(cwd), '') AS cwd FROM dsh_sources
+          WHERE session_id = ? AND status <> 'cleaned' AND cwd IS NOT NULL
+          ORDER BY id LIMIT 1`,
+      )
+    : null;
+  const agentSourceCwd = hasAgentSources
+    ? ctx.db.prepare(
+        `SELECT NULLIF(TRIM(cwd), '') AS cwd FROM agent_sources
+          WHERE session_id = ? AND status <> 'cleaned' AND cwd IS NOT NULL
+          ORDER BY id LIMIT 1`,
+      )
+    : null;
+  const rowCwd = (row: unknown): string | null => {
+    const cwd = (row as { cwd?: unknown } | undefined)?.cwd;
+    return typeof cwd === 'string' && cwd ? cwd : null;
+  };
+  const result = new Map<string, string | null>();
+  for (const row of dirty) {
+    const sessionId = row.session_id != null ? String(row.session_id) : '';
+    if (!sessionId) continue;
+    const live = Boolean(
+      hasRecords?.get(sessionId) ||
+        hasPiSources?.get(sessionId) ||
+        hasDshSources?.get(sessionId) ||
+        hasAgentSources?.get(sessionId),
+    );
+    if (!live) continue;
+    const cwd =
+      rowCwd(recordCwd?.get(sessionId)) ??
+      rowCwd(piSourceCwd?.get(sessionId)) ??
+      rowCwd(dshSourceCwd?.get(sessionId)) ??
+      rowCwd(agentSourceCwd?.get(sessionId)) ??
+      cwds.resolve(`session:${sessionId}`, sessionId);
+    result.set(sessionId, cwd);
+  }
+  return result;
+}
+
+/**
+ * Detect live dirty sessions whose workspace assignment is not reflected in `home_session_rows`.
+ * Sessions already indexed under their current workspace are recomputed in place by the indexed
+ * overview, so they keep `stale: false`. A migrated session invalidates both its old workspace.
+ * purged/deleted dirty sessions without records or active sources are ignored.
+ */
+function workspaceHasPendingSessions(
+  ctx: StorageCostContext,
+  workspace: string,
+  dirtySessions: Map<string, string | null> | null,
+): boolean {
+  if (!dirtySessions?.size || !hasStorageTable(ctx.db, 'home_session_rows')) return false;
+  const indexed = ctx.db
+    .prepare(
+      `SELECT h.session_id, h.cwd
+         FROM home_session_rows h
+         JOIN home_cache_dirty d ON d.session_id = h.session_id`,
+    )
+    .all() as Array<{ session_id?: unknown; cwd?: unknown }>;
+  const rowCwds = new Map<string, Set<string | null>>();
+  for (const row of indexed) {
+    const sessionId = row.session_id != null ? String(row.session_id) : '';
+    if (!sessionId) continue;
+    const set = rowCwds.get(sessionId) ?? new Set<string | null>();
+    set.add(normalizeOptionalCwd(row.cwd));
+    rowCwds.set(sessionId, set);
+  }
+  const isNoWorkspace = workspace === noWorkspaceFilter;
+  for (const [sessionId, currentCwd] of dirtySessions) {
+    const rows = rowCwds.get(sessionId) ?? new Set<string | null>();
+    const reflected = rows.size > 0 && [...rows].every((rowCwd) => rowCwd === currentCwd);
+    if (reflected) continue;
+    if (isNoWorkspace) {
+      if (currentCwd === null || rows.has(null)) return true;
+    } else if (currentCwd === workspace || rows.has(workspace)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface HomeOverviewSnapshot {
@@ -1221,10 +1423,11 @@ export function homeOverviewSnapshot(ctx: StorageCostContext, cwd?: string): Hom
         };
       }
     }
+    const overview = homeWorkspaceOverview(ctx, workspace);
     return {
-      totals: homeWorkspaceOverview(ctx, workspace),
+      totals: overview.totals,
       generatedAt: new Date().toISOString(),
-      stale: false,
+      stale: overview.stale,
       hasCwd: true,
     };
   }
@@ -1769,6 +1972,23 @@ function* sessionCostTotalsSteps(
           records: identityBySource[index] ?? [],
         })),
       );
+      const responseKeys = new Map<string, string | null>();
+      for (let index = 0; index < cloneSources.length; index++) {
+        const keysByRecord = new Map(
+          (cloned[index] ?? []).map((entry) => [
+            JSON.stringify([entry.id, entry.contentHash]),
+            entry.globalKey,
+          ]),
+        );
+        for (const record of identityBySource[index] ?? []) {
+          if (!record.responseId) continue;
+          const globalKey = keysByRecord.get(JSON.stringify([record.id, record.contentHash]));
+          if (globalKey === undefined) continue;
+          const existing = responseKeys.get(record.responseId);
+          if (existing === undefined) responseKeys.set(record.responseId, globalKey);
+          else if (existing !== globalKey) responseKeys.set(record.responseId, null);
+        }
+      }
       const indexById = new Map(cloneSources.map((source, index) => [String(source.id), index]));
       const seen = new Set<string>();
       const cloneTotals: SessionCostTotal[] = [];
@@ -1818,8 +2038,18 @@ function* sessionCostTotalsSteps(
           .filter((record) => !isArchivedPiHistoryRecord(record, archivedHistory));
         const matched = reconcileSessionRecords(history, actual);
         const unique = matched.filter((record) => {
-          const raw = record as Record<string, unknown>;
-          const key = keys.get(JSON.stringify([raw.id, raw.contentHash]));
+          const identity = cloneRecordIdentity(record as Record<string, unknown>);
+          const responseId = (record as Record<string, unknown>).responseId;
+          const keyByIdentity = identity
+            ? keys.get(JSON.stringify([identity.id, identity.contentHash]))
+            : undefined;
+          const keyByResponse =
+            typeof responseId === 'string' && responseId
+              ? responseKeys.has(responseId)
+                ? responseKeys.get(responseId) ?? undefined
+                : `response:${responseId}`
+              : undefined;
+          const key = keyByIdentity ?? keyByResponse;
           if (!key) return true;
           if (seen.has(key)) return false;
           seen.add(key);

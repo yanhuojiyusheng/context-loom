@@ -1946,7 +1946,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         await sendJson(res, 200, {
           ...scoped,
           cwd,
-          stale: false,
+          stale: scoped.stale,
           refreshing: false,
           error: null,
         });
