@@ -20,8 +20,13 @@ const raw = {
   },
 };
 
+// Pin to a future UTC 16:00 (00:00 UTC+8) anchor so timestamps stay strictly after Date.now()
+// and always fall in DeepSeek's off-peak window (single = 0.15) regardless of wall-clock time.
 const millisecondsLater = (minutes: number) =>
-  new Date(Date.now() + minutes * 60_000).toISOString();
+  new Date(
+    Date.parse(`${new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}T16:00:00.000Z`) +
+      minutes * 60_000,
+  ).toISOString();
 
 function fixture() {
   const storage = new Storage(':memory:');

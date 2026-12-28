@@ -22,7 +22,11 @@ const rawMessage = {
 function fixture() {
   const storage = new Storage(':memory:');
   const db = (storage as unknown as { db: DatabaseSync }).db;
-  let clock = Date.now() + 3_600_000;
+  // Pin to a future UTC 16:00 (00:00 UTC+8) anchor so timestamps stay strictly after Date.now()
+  // and always fall in DeepSeek's off-peak window (single = 0.15) regardless of wall-clock time.
+  let clock = Date.parse(
+    `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}T16:00:00.000Z`,
+  );
   const nextTimestamp = () => {
     clock += 60_000;
     return new Date(clock).toISOString();
