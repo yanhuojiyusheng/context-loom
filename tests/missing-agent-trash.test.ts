@@ -287,3 +287,64 @@ test('purging a missing agent source preserves other sessions, existing sources,
     assert.equal(readFileSync(otherMissing.file, 'utf8'), otherMissing.content);
   });
 });
+
+test('mixed missing and available copies hide ghost rows through restore and purge', () => {
+  fixture((store, base) => {
+    const sessionId = ['mixed', 'copies'].join('-');
+    const key = `session:${sessionId}`;
+    const missing = seedMissingSource(store, base, sessionId);
+    rmSync(missing.file);
+    const root = join(base, 'root-mixed-available');
+    mkdirSync(root, { recursive: true });
+    const file = join(root, `${sessionId}.jsonl`);
+    writeFileSync(file, '{"type":"user","text":"hello"}\n', 'utf8');
+    const availableInput = {
+      ...missing.input,
+      id: 'source-mixed-available',
+      path: file,
+      dir: root,
+      root,
+      identity: 'identity-mixed-available',
+    };
+    assert.equal(store.upsertAgentSource(availableInput), 'ready');
+    drain(store);
+    assert.equal(activeRows(store).length, 1);
+
+    const statuses = () =>
+      new Map(
+        store
+          .listAgentSources({ includeCleaned: true })
+          .filter((row) => row.sessionId === sessionId)
+          .map((row) => [row.id, row.status] as const),
+      );
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    assert.deepEqual(activeRows(store), []);
+    assert.equal(trashRows(store).length, 1);
+    assert.deepEqual(Object.fromEntries(statuses()), {
+      [missing.input.id]: 'cleaned',
+      'source-mixed-available': 'cleaned',
+    });
+    assert.equal(existsSync(missing.file), false);
+    assert.equal(existsSync(file), true);
+
+    assert.equal(store.restoreTrashedSession(key), true);
+    assert.equal(activeRows(store).length, 1);
+    assert.deepEqual(Object.fromEntries(statuses()), {
+      [missing.input.id]: 'missing',
+      'source-mixed-available': 'available',
+    });
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.deepEqual(activeRows(store), []);
+    assert.deepEqual(trashRows(store), []);
+    assert.deepEqual(Object.fromEntries(statuses()), {
+      [missing.input.id]: 'cleaned',
+      'source-mixed-available': 'cleaned',
+    });
+    assert.equal(existsSync(missing.file), false);
+    assert.equal(existsSync(file), true);
+    assert.equal(readFileSync(file, 'utf8'), '{"type":"user","text":"hello"}\n');
+  });
+});

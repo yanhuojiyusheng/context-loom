@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentArtifactKind } from './agent-history.ts';
 import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
@@ -68,6 +69,29 @@ import {
 
 function hasTable(db: DatabaseSync, name: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+}
+
+function agentSourceArtifactExists(
+  row: Pick<AgentSourceRow, 'artifactKind' | 'dir' | 'path'>,
+): boolean {
+  try {
+    return existsSync(row.artifactKind === 'dir' ? row.dir : row.path);
+  } catch {
+    return false;
+  }
+}
+
+function pickPreferredAgentSource(
+  rows: readonly AgentSourceRow[],
+  preferredIds: ReadonlySet<string> = new Set(),
+): AgentSourceRow | undefined {
+  const available = rows.filter((row) => row.status === 'available');
+  if (available.length <= 1) return available[0];
+  return (
+    available.find((row) => preferredIds.has(row.id)) ??
+    available.find(agentSourceArtifactExists) ??
+    available[0]
+  );
 }
 
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
@@ -327,10 +351,8 @@ export function resolveHomeDeleteAgentSources(
     for (const target of targets) {
       const sessionId = target.sessionId;
       if (!sessionId) continue;
-      const agentRows = listAgentSources(ctx.db, { sessionIds: [sessionId] }).filter(
-        (row) => row.status === 'available',
-      );
-      const matched = agentRows[0];
+      const agentRows = listAgentSources(ctx.db, { sessionIds: [sessionId] });
+      const matched = pickPreferredAgentSource(agentRows);
       if (!matched || seen.has(matched.id)) continue;
       seen.add(matched.id);
       const inProgress = Boolean(
@@ -464,6 +486,10 @@ export function deleteHomeSessions(
   const archivedPiFiles = options.archivedPiFiles ?? {};
   const archivedDshFiles = options.archivedDshFiles ?? {};
   const archivedAgentFiles = options.archivedAgentFiles ?? {};
+  const archivedAgentIds = new Set([
+    ...Object.keys(archivedAgentFiles),
+    ...Object.keys(archivedDshFiles),
+  ]);
   const preservedPiArchives = options.preservedPiArchives ?? [];
   const targets = Array.isArray(input)
     ? input
@@ -1132,8 +1158,9 @@ export function deleteHomeSessions(
       // Trash, fence disk sync with agent_cleaned_sessions, and either archive/remove local files
       // or leave them intact on disk.
       const matchedAgent = hasTable(ctx.db, 'agent_sources')
-        ? listAgentSources(ctx.db, { sessionIds: [sessionId] }).find(
-            (row) => row.status === 'available',
+        ? pickPreferredAgentSource(
+            listAgentSources(ctx.db, { sessionIds: [sessionId] }),
+            archivedAgentIds,
           )
         : undefined;
       if (matchedAgent) {
@@ -1284,11 +1311,17 @@ export function deleteHomeSessions(
         }
         if (hasTable(ctx.db, 'agent_sources')) {
           ctx.db
-            .prepare("UPDATE agent_sources SET status='cleaned' WHERE id=?")
-            .run(matchedAgent.id);
+            .prepare(
+              "UPDATE agent_sources SET status='cleaned' WHERE agent=? AND session_id=? AND status<>'cleaned'",
+            )
+            .run(matchedAgent.agent, sessionId);
         }
         if (isDsh && hasTable(ctx.db, 'dsh_sources')) {
-          ctx.db.prepare("UPDATE dsh_sources SET status='cleaned' WHERE id=?").run(matchedAgent.id);
+          ctx.db
+            .prepare(
+              "UPDATE dsh_sources SET status='cleaned' WHERE session_id=? AND status<>'cleaned'",
+            )
+            .run(sessionId);
         }
         if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
           ctx.db
@@ -2101,7 +2134,17 @@ export function restoreTrashedSession(
         if (hasTable(ctx.db, 'agent_sources')) {
           if (archivedLocal) {
             ctx.db.prepare('DELETE FROM agent_sources WHERE id=?').run(sourceId);
-          } else {
+          }
+          if (restoredAgent) {
+            const rows = listAgentSources(ctx.db, {
+              sessionIds: [sessionId],
+              includeCleaned: true,
+            }).filter((row) => row.agent === restoredAgent && row.status === 'cleaned');
+            for (const row of rows) {
+              const status = agentSourceArtifactExists(row) ? 'available' : 'missing';
+              ctx.db.prepare('UPDATE agent_sources SET status=? WHERE id=?').run(status, row.id);
+            }
+          } else if (!archivedLocal) {
             ctx.db
               .prepare(
                 "UPDATE agent_sources SET status='available' WHERE id=? AND status='cleaned'",
@@ -2112,11 +2155,12 @@ export function restoreTrashedSession(
         if (trashed.kind === 'dsh' && hasTable(ctx.db, 'dsh_sources')) {
           if (archivedLocal) {
             ctx.db.prepare('DELETE FROM dsh_sources WHERE id=?').run(sourceId);
-          } else {
-            ctx.db
-              .prepare("UPDATE dsh_sources SET status='available' WHERE id=? AND status='cleaned'")
-              .run(sourceId);
           }
+          ctx.db
+            .prepare(
+              "UPDATE dsh_sources SET status='available' WHERE session_id=? AND status='cleaned'",
+            )
+            .run(sessionId);
         }
       }
       if (archivedCost) {
@@ -2631,7 +2675,49 @@ function purgeTrashEntriesInTransaction(
       return null;
     }
   };
-  const cleanMissingAgentSources = (sessionId: string, sourceId: string | null): void => {
+  const cleanMissingAgentSources = (
+    sessionId: string,
+    sourceId: string | null,
+    agent?: KnownAgentId,
+  ): void => {
+    if (agent) {
+      const markOldRowsCleaned = (
+        table: 'agent_sources' | 'dsh_sources',
+        filterByAgent: boolean,
+      ): void => {
+        if (!hasTable(ctx.db, table)) return;
+        const rows = ctx.db
+          .prepare(
+            `SELECT id, status, identity, size, mtime_ms FROM ${table}
+             WHERE session_id=? ${filterByAgent ? 'AND agent=?' : ''}`,
+          )
+          .all(...(filterByAgent ? [sessionId, agent] : [sessionId])) as Array<{
+          id?: unknown;
+          status?: unknown;
+          identity?: unknown;
+          size?: unknown;
+          mtime_ms?: unknown;
+        }>;
+        const contentKey = (row: { identity?: unknown; size?: unknown; mtime_ms?: unknown }) =>
+          `${String(row.identity ?? '')}\u0000${Number(row.size ?? 0)}\u0000${Number(row.mtime_ms ?? 0)}`;
+        const oldContent = new Set(
+          rows
+            .filter((row) => String(row.status ?? '') === 'cleaned')
+            .map((row) => contentKey(row)),
+        );
+        const markCleaned = ctx.db.prepare(`UPDATE ${table} SET status='cleaned' WHERE id=?`);
+        for (const row of rows) {
+          const status = String(row.status ?? '');
+          if (status === 'cleaned') continue;
+          if (status === 'missing' || oldContent.has(contentKey(row))) {
+            markCleaned.run(String(row.id ?? ''));
+          }
+        }
+      };
+      markOldRowsCleaned('agent_sources', true);
+      if (agent === 'dsh') markOldRowsCleaned('dsh_sources', false);
+      return;
+    }
     const scope = sourceId
       ? "session_id=? AND id=? AND status='missing'"
       : "session_id=? AND status='missing'";
@@ -2644,6 +2730,53 @@ function purgeTrashEntriesInTransaction(
       ctx.db
         .prepare(`UPDATE dsh_sources SET status='cleaned' WHERE ${scope}`)
         .run(...(sourceId ? [sessionId, sourceId] : [sessionId]));
+    }
+  };
+  const fencePurgedAgentSession = (
+    agent: KnownAgentId,
+    sessionId: string,
+    sourceId: string | null,
+  ): void => {
+    if (!hasTable(ctx.db, 'agent_sources')) return;
+    const cleaned = ctx.db
+      .prepare(
+        `SELECT identity, size, mtime_ms FROM agent_sources
+         WHERE agent=? AND session_id=? AND status='cleaned'
+         ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, id
+         LIMIT 1`,
+      )
+      .get(agent, sessionId, sourceId ?? '') as
+      | { identity?: unknown; size?: unknown; mtime_ms?: unknown }
+      | undefined;
+    if (!cleaned) return;
+    const identity = String(cleaned.identity ?? '');
+    const size = Number(cleaned.size ?? 0);
+    const mtimeMs = Number(cleaned.mtime_ms ?? 0);
+    if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
+      ctx.db
+        .prepare(
+          `INSERT INTO agent_cleaned_sessions(agent, session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(agent, session_id) DO UPDATE SET
+              cleaned_at=excluded.cleaned_at,
+              cleaned_identity=excluded.cleaned_identity,
+              cleaned_size=excluded.cleaned_size,
+              cleaned_mtime_ms=excluded.cleaned_mtime_ms`,
+        )
+        .run(agent, sessionId, nowIso, identity, size, mtimeMs);
+    }
+    if (agent === 'dsh' && hasTable(ctx.db, 'dsh_cleaned_sessions')) {
+      ctx.db
+        .prepare(
+          `INSERT INTO dsh_cleaned_sessions(session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+              cleaned_at=excluded.cleaned_at,
+              cleaned_identity=excluded.cleaned_identity,
+              cleaned_size=excluded.cleaned_size,
+              cleaned_mtime_ms=excluded.cleaned_mtime_ms`,
+        )
+        .run(sessionId, nowIso, identity, size, mtimeMs);
     }
   };
   for (const item of items) {
@@ -2905,7 +3038,12 @@ function purgeTrashEntriesInTransaction(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(sessionId)?.n ?? 0,
     );
     if (remainingRecords === 0) {
-      cleanMissingAgentSources(sessionId, kind === 'loom' ? null : (sourceId ?? null));
+      const purgeAgent =
+        kind === 'agent' || kind === 'dsh' ? extractTrashAgent(item.summary, kind) : undefined;
+      cleanMissingAgentSources(sessionId, kind === 'loom' ? null : (sourceId ?? null), purgeAgent);
+      if (purgeAgent) {
+        fencePurgedAgentSession(purgeAgent, sessionId, sourceId ?? null);
+      }
     }
     ctx.db.prepare('DELETE FROM session_trash WHERE key=?').run(key);
     ctx.db
@@ -3631,7 +3769,7 @@ export function buildHomeRows(
         if (!active) continue;
         const missingAgentSource = active.agentSource?.status === 'missing';
         if (item.kind !== 'loom') {
-          if (!missingAgentSource || (item.kind !== 'agent' && item.kind !== 'dsh')) continue;
+          if (item.kind !== 'agent' && item.kind !== 'dsh') continue;
           suppressedActiveKeys.add(item.key);
           continue;
         }

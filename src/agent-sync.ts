@@ -49,12 +49,17 @@ function sameSessionSource(row: AgentSourceRow, artifact: AgentArtifact): boolea
   );
 }
 
-function sameSourceLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
+function sameArtifactLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
   return (
-    sameSessionSource(row, artifact) &&
+    row.agent === artifact.agent &&
+    row.backend === artifact.backend &&
     row.root === artifact.resolvedRoot &&
     row.path === artifact.path
   );
+}
+
+function sameSourceLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
+  return sameSessionSource(row, artifact) && sameArtifactLocation(row, artifact);
 }
 
 function relocatedSourceId(
@@ -219,23 +224,31 @@ class SingleAgentSyncRunner {
         existingSources.map((row) => [row.id, row]),
       );
       const sourcesBySessionBackend = new Map<string, AgentSourceRow[]>();
-      const sourcesByLocation = new Map<string, AgentSourceRow[]>();
+      const sourcesByExactLocation = new Map<string, AgentSourceRow>();
+      const sourcesByLocation = new Map<string, AgentSourceRow>();
       for (const row of existingSources) {
-        const sessionKey = `${row.sessionId}\0${row.backend}`;
+        const sessionId = row.sessionId;
+        const sessionKey = `${sessionId}\0${row.backend}`;
         const sessionBucket = sourcesBySessionBackend.get(sessionKey);
         if (sessionBucket) sessionBucket.push(row);
         else sourcesBySessionBackend.set(sessionKey, [row]);
         if (row.status === 'cleaned') continue;
-        const locationKey = `${row.agent}\0${sessionKey}\0${row.root}\0${row.path}`;
-        const locationBucket = sourcesByLocation.get(locationKey);
-        if (locationBucket) locationBucket.push(row);
-        else sourcesByLocation.set(locationKey, [row]);
+        const exactLocationKey = `${row.agent}\0${sessionId}\0${row.backend}\0${row.root}\0${row.path}`;
+        if (!sourcesByExactLocation.has(exactLocationKey)) {
+          sourcesByExactLocation.set(exactLocationKey, row);
+        }
+        const locationKey = `${row.agent}\0${row.backend}\0${row.root}\0${row.path}`;
+        if (!sourcesByLocation.has(locationKey)) sourcesByLocation.set(locationKey, row);
       }
       const locationRows = artifacts.map((artifact) => {
-        if (!artifact.sessionId) return undefined;
+        if (artifact.sessionId) {
+          return sourcesByExactLocation.get(
+            `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
+          );
+        }
         return sourcesByLocation.get(
-          `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
-        )?.[0];
+          `${artifact.agent}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
+        );
       });
       const newCandidateCounts = new Map<string, number>();
       artifacts.forEach((artifact, index) => {
@@ -244,13 +257,36 @@ class SingleAgentSyncRunner {
         newCandidateCounts.set(group, (newCandidateCounts.get(group) ?? 0) + 1);
       });
       const allocatedIds = new Set<string>();
+      const reusedOldIds = new Set<string>();
+      const reuseOldSourceId = async (
+        artifact: AgentArtifact,
+        sessionId: string,
+      ): Promise<string | undefined> => {
+        const group = `${sessionId}\0${artifact.backend}`;
+        const oldCandidates = (sourcesBySessionBackend.get(group) ?? []).filter(
+          (row) => row.status !== 'cleaned',
+        );
+        if (oldCandidates.length !== 1) return undefined;
+        const old = oldCandidates[0];
+        if (!old || reusedOldIds.has(old.id)) return undefined;
+        if (!(await sourcePathAbsent(old.path))) return undefined;
+        reusedOldIds.add(old.id);
+        return old.id;
+      };
       const resolveSourceId = async (artifact: AgentArtifact, index: number): Promise<string> => {
         const located = locationRows[index];
         if (located) return located.id;
-        // Without a pre-parse session ID a move cannot be proven; always keep the deterministic ID.
-        if (!artifact.sessionId) return artifact.sourceId;
-
         const direct = existingById.get(artifact.sourceId);
+        // Without a pre-parse session ID a move cannot be proven until parse() reveals it.
+        if (!artifact.sessionId) {
+          if (direct && !sameArtifactLocation(direct, artifact)) {
+            const id = relocatedSourceId(artifact, existingById, allocatedIds);
+            allocatedIds.add(id);
+            return id;
+          }
+          return artifact.sourceId;
+        }
+
         if (direct) {
           if (sameSourceLocation(direct, artifact)) return direct.id;
           // The deterministic ID is already bound to another location (for example, an older
@@ -261,12 +297,9 @@ class SingleAgentSyncRunner {
         }
 
         const group = `${artifact.sessionId}\0${artifact.backend}`;
-        const oldCandidates = (sourcesBySessionBackend.get(group) ?? []).filter(
-          (row) => row.status !== 'cleaned',
-        );
-        if (newCandidateCounts.get(group) === 1 && oldCandidates.length === 1) {
-          const old = oldCandidates[0];
-          if (old && (await sourcePathAbsent(old.path))) return old.id;
+        if (newCandidateCounts.get(group) === 1) {
+          const reused = await reuseOldSourceId(artifact, artifact.sessionId);
+          if (reused) return reused;
         }
         return artifact.sourceId;
       };
@@ -274,16 +307,23 @@ class SingleAgentSyncRunner {
       let changed = false;
       const seenSourceIds: string[] = [];
       const seenResolvedRoots = new Set<string>();
+      const observedSessionGroups = new Set<string>();
 
       for (let artifactIndex = 0; artifactIndex < artifacts.length; artifactIndex++) {
         const artifact = artifacts[artifactIndex];
         if (!artifact || this.stopped) break;
         seenResolvedRoots.add(artifact.resolvedRoot);
-        const sourceId = await resolveSourceId(artifact, artifactIndex);
+        if (artifact.sessionId) {
+          observedSessionGroups.add(`${artifact.sessionId}\0${artifact.backend}`);
+        }
+        let sourceId = await resolveSourceId(artifact, artifactIndex);
         seenSourceIds.push(sourceId);
         const artifactSourceId = artifact.sourceId;
         const parsedArtifact = sourceId === artifactSourceId ? artifact : { ...artifact, sourceId };
-        const existing = existingById.get(sourceId);
+        let existing = existingById.get(sourceId);
+        if (existing) {
+          observedSessionGroups.add(`${existing.sessionId}\0${existing.backend}`);
+        }
         if (options.sessionId) {
           const knownSessionId = artifact.sessionId ?? existing?.sessionId;
           if (knownSessionId && knownSessionId !== options.sessionId) continue;
@@ -304,9 +344,40 @@ class SingleAgentSyncRunner {
         }
 
         try {
-          const session = await this.adapter.parse(parsedArtifact);
+          let session = await this.adapter.parse(parsedArtifact);
           if (!session) continue;
           if (options.sessionId && session.sessionId !== options.sessionId) continue;
+
+          observedSessionGroups.add(`${session.sessionId}\0${session.backend}`);
+          if (!artifact.sessionId && sourceId === artifactSourceId) {
+            const reused = await reuseOldSourceId(artifact, session.sessionId);
+            if (reused && reused !== sourceId) {
+              sourceId = reused;
+              seenSourceIds[seenSourceIds.length - 1] = sourceId;
+              existing = existingById.get(sourceId);
+              session = {
+                ...session,
+                sourceId,
+                turns: session.turns.map((turn) => {
+                  const dshHistory = turn.summary.dshHistory;
+                  if (!dshHistory || typeof dshHistory !== 'object' || Array.isArray(dshHistory)) {
+                    return { ...turn, sourceId };
+                  }
+                  return {
+                    ...turn,
+                    sourceId,
+                    summary: {
+                      ...turn.summary,
+                      dshHistory: {
+                        ...(dshHistory as Record<string, unknown>),
+                        sourceId,
+                      },
+                    },
+                  };
+                }),
+              };
+            }
+          }
 
           const sourceInput: UpsertAgentSourceInput = {
             id: session.sourceId,
@@ -418,6 +489,37 @@ class SingleAgentSyncRunner {
             rootsToCheck,
           );
           if (marked > 0) changed = true;
+        }
+        if (!this.stopped) {
+          const seen = new Set(seenSourceIds);
+          const checkedRoots = new Set(rootsToCheck);
+          const staleIds = new Set<string>();
+          const staleRoots = new Set<string>();
+          for (const row of existingSources) {
+            if (
+              row.status !== 'available' ||
+              seen.has(row.id) ||
+              checkedRoots.has(row.root) ||
+              !observedSessionGroups.has(`${row.sessionId}\0${row.backend}`) ||
+              !(await sourcePathAbsent(row.path))
+            ) {
+              continue;
+            }
+            staleIds.add(row.id);
+            staleRoots.add(row.root);
+          }
+          if (staleIds.size > 0) {
+            const keepSeen = new Set(seenSourceIds);
+            for (const row of existingSources) {
+              if (!staleIds.has(row.id)) keepSeen.add(row.id);
+            }
+            const marked = await this.storage.markAgentSourcesMissing(
+              agent,
+              [...keepSeen],
+              [...staleRoots],
+            );
+            if (marked > 0) changed = true;
+          }
         }
       }
 

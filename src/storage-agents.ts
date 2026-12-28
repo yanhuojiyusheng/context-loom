@@ -283,7 +283,19 @@ export function upsertAgentSource(
         const sameMtime =
           cleaned.cleaned_mtime_ms != null &&
           Math.abs(Number(cleaned.cleaned_mtime_ms) - input.mtimeMs) < 1;
-        if (sameIdentity && sameSize && sameMtime) {
+        const sameSourceIdentity =
+          (sameIdentity && sameSize && sameMtime) ||
+          Boolean(
+            ctx.db
+              .prepare(
+                `SELECT 1 FROM agent_sources
+                 WHERE agent = ? AND session_id = ? AND status = 'cleaned'
+                   AND identity = ? AND size = ? AND ABS(mtime_ms - ?) < 1
+                 LIMIT 1`,
+              )
+              .get(input.agent, input.sessionId, input.identity, input.size, input.mtimeMs),
+          );
+        if (sameSourceIdentity) {
           outcome = 'skipped-cleaned';
           return;
         }
