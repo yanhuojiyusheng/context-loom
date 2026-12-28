@@ -1,5 +1,6 @@
-import { realpath } from 'node:fs/promises';
-import type { AgentHistoryAdapter } from './agent-history.ts';
+import { createHash } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import type { AgentArtifact, AgentHistoryAdapter } from './agent-history.ts';
 import type { KnownAgentId } from './agent-registry.ts';
 import type { AsyncStorage } from './async-storage.ts';
 import type {
@@ -27,6 +28,50 @@ export interface AgentSyncManagerOptions {
 
 function emptySyncState(): AgentSyncState {
   return { phase: 'idle', completed: 0, failed: 0, error: null, failures: [] };
+}
+
+async function sourcePathAbsent(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    // Only a confirmed ENOENT allows treating a source as moved; any other error is ambiguous.
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+function sameSessionSource(row: AgentSourceRow, artifact: AgentArtifact): boolean {
+  return (
+    Boolean(artifact.sessionId) &&
+    row.agent === artifact.agent &&
+    row.sessionId === artifact.sessionId &&
+    row.backend === artifact.backend
+  );
+}
+
+function sameSourceLocation(row: AgentSourceRow, artifact: AgentArtifact): boolean {
+  return (
+    sameSessionSource(row, artifact) &&
+    row.root === artifact.resolvedRoot &&
+    row.path === artifact.path
+  );
+}
+
+function relocatedSourceId(
+  artifact: AgentArtifact,
+  existingById: ReadonlyMap<string, AgentSourceRow>,
+  allocatedIds: Set<string>,
+): string {
+  for (let attempt = 0; ; attempt++) {
+    const digest = createHash('sha256')
+      .update(
+        `${artifact.agent}\0${artifact.resolvedRoot}\0${artifact.path}\0${artifact.sessionId ?? ''}\0${attempt}`,
+      )
+      .digest('hex')
+      .slice(0, 12);
+    const candidate = `${artifact.sourceId}_${digest}`;
+    if (!existingById.has(candidate) && !allocatedIds.has(candidate)) return candidate;
+  }
 }
 
 class SingleAgentSyncRunner {
@@ -173,17 +218,71 @@ class SingleAgentSyncRunner {
       const existingById = new Map<string, AgentSourceRow>(
         existingSources.map((row) => [row.id, row]),
       );
+      const sourcesBySessionBackend = new Map<string, AgentSourceRow[]>();
+      const sourcesByLocation = new Map<string, AgentSourceRow[]>();
+      for (const row of existingSources) {
+        const sessionKey = `${row.sessionId}\0${row.backend}`;
+        const sessionBucket = sourcesBySessionBackend.get(sessionKey);
+        if (sessionBucket) sessionBucket.push(row);
+        else sourcesBySessionBackend.set(sessionKey, [row]);
+        if (row.status === 'cleaned') continue;
+        const locationKey = `${row.agent}\0${sessionKey}\0${row.root}\0${row.path}`;
+        const locationBucket = sourcesByLocation.get(locationKey);
+        if (locationBucket) locationBucket.push(row);
+        else sourcesByLocation.set(locationKey, [row]);
+      }
+      const locationRows = artifacts.map((artifact) => {
+        if (!artifact.sessionId) return undefined;
+        return sourcesByLocation.get(
+          `${artifact.agent}\0${artifact.sessionId}\0${artifact.backend}\0${artifact.resolvedRoot}\0${artifact.path}`,
+        )?.[0];
+      });
+      const newCandidateCounts = new Map<string, number>();
+      artifacts.forEach((artifact, index) => {
+        if (!artifact.sessionId || locationRows[index]) return;
+        const group = `${artifact.sessionId}\0${artifact.backend}`;
+        newCandidateCounts.set(group, (newCandidateCounts.get(group) ?? 0) + 1);
+      });
+      const allocatedIds = new Set<string>();
+      const resolveSourceId = async (artifact: AgentArtifact, index: number): Promise<string> => {
+        const located = locationRows[index];
+        if (located) return located.id;
+        // Without a pre-parse session ID a move cannot be proven; always keep the deterministic ID.
+        if (!artifact.sessionId) return artifact.sourceId;
+
+        const direct = existingById.get(artifact.sourceId);
+        if (direct) {
+          if (sameSourceLocation(direct, artifact)) return direct.id;
+          // The deterministic ID is already bound to another location (for example, an older
+          // location reappeared after a move): allocate a distinct ID instead of overwriting it.
+          const id = relocatedSourceId(artifact, existingById, allocatedIds);
+          allocatedIds.add(id);
+          return id;
+        }
+
+        const group = `${artifact.sessionId}\0${artifact.backend}`;
+        const oldCandidates = (sourcesBySessionBackend.get(group) ?? []).filter(
+          (row) => row.status !== 'cleaned',
+        );
+        if (newCandidateCounts.get(group) === 1 && oldCandidates.length === 1) {
+          const old = oldCandidates[0];
+          if (old && (await sourcePathAbsent(old.path))) return old.id;
+        }
+        return artifact.sourceId;
+      };
 
       let changed = false;
       const seenSourceIds: string[] = [];
       const seenResolvedRoots = new Set<string>();
 
-      for (const artifact of artifacts) {
-        if (this.stopped) break;
+      for (let artifactIndex = 0; artifactIndex < artifacts.length; artifactIndex++) {
+        const artifact = artifacts[artifactIndex];
+        if (!artifact || this.stopped) break;
         seenResolvedRoots.add(artifact.resolvedRoot);
-        const sourceId = artifact.sourceId;
+        const sourceId = await resolveSourceId(artifact, artifactIndex);
         seenSourceIds.push(sourceId);
-
+        const artifactSourceId = artifact.sourceId;
+        const parsedArtifact = sourceId === artifactSourceId ? artifact : { ...artifact, sourceId };
         const existing = existingById.get(sourceId);
         if (options.sessionId) {
           const knownSessionId = artifact.sessionId ?? existing?.sessionId;
@@ -194,6 +293,8 @@ class SingleAgentSyncRunner {
           !options.force &&
           existing &&
           existing.status === 'available' &&
+          existing.path === artifact.path &&
+          existing.root === artifact.resolvedRoot &&
           existing.identity === artifact.identity &&
           existing.size === artifact.size &&
           Math.abs(existing.mtimeMs - artifact.mtimeMs) < 1
@@ -203,7 +304,7 @@ class SingleAgentSyncRunner {
         }
 
         try {
-          const session = await this.adapter.parse(artifact);
+          const session = await this.adapter.parse(parsedArtifact);
           if (!session) continue;
           if (options.sessionId && session.sessionId !== options.sessionId) continue;
 
