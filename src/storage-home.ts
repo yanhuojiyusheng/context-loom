@@ -3037,9 +3037,9 @@ function purgeTrashEntriesInTransaction(
     const remainingRecords = Number(
       ctx.db.prepare('SELECT COUNT(*) AS n FROM records WHERE session_id=?').get(sessionId)?.n ?? 0,
     );
-    if (remainingRecords === 0) {
-      const purgeAgent =
-        kind === 'agent' || kind === 'dsh' ? extractTrashAgent(item.summary, kind) : undefined;
+    const purgeAgent =
+      kind === 'agent' || kind === 'dsh' ? extractTrashAgent(item.summary, kind) : undefined;
+    if (remainingRecords === 0 || kind === 'agent' || kind === 'dsh') {
       cleanMissingAgentSources(sessionId, kind === 'loom' ? null : (sourceId ?? null), purgeAgent);
       if (purgeAgent) {
         fencePurgedAgentSession(purgeAgent, sessionId, sourceId ?? null);

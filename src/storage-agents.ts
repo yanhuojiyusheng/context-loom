@@ -263,6 +263,20 @@ export function upsertAgentSource(
 ): 'ready' | 'skipped-cleaned' {
   let outcome: 'ready' | 'skipped-cleaned' = 'ready';
   ctx.transaction(() => {
+    const sameCleanedSource = Boolean(
+      ctx.db
+        .prepare(
+          `SELECT 1 FROM agent_sources
+           WHERE agent = ? AND session_id = ? AND status = 'cleaned'
+             AND identity = ? AND size = ? AND ABS(mtime_ms - ?) < 1
+           LIMIT 1`,
+        )
+        .get(input.agent, input.sessionId, input.identity, input.size, input.mtimeMs),
+    );
+    if (sameCleanedSource) {
+      outcome = 'skipped-cleaned';
+      return;
+    }
     if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
       const cleaned = ctx.db
         .prepare(
@@ -276,26 +290,14 @@ export function upsertAgentSource(
           }
         | undefined;
       if (cleaned) {
-        const sameIdentity =
-          cleaned.cleaned_identity != null && String(cleaned.cleaned_identity) === input.identity;
-        const sameSize =
-          cleaned.cleaned_size != null && Number(cleaned.cleaned_size) === input.size;
-        const sameMtime =
+        const sameFence =
+          cleaned.cleaned_identity != null &&
+          String(cleaned.cleaned_identity) === input.identity &&
+          cleaned.cleaned_size != null &&
+          Number(cleaned.cleaned_size) === input.size &&
           cleaned.cleaned_mtime_ms != null &&
           Math.abs(Number(cleaned.cleaned_mtime_ms) - input.mtimeMs) < 1;
-        const sameSourceIdentity =
-          (sameIdentity && sameSize && sameMtime) ||
-          Boolean(
-            ctx.db
-              .prepare(
-                `SELECT 1 FROM agent_sources
-                 WHERE agent = ? AND session_id = ? AND status = 'cleaned'
-                   AND identity = ? AND size = ? AND ABS(mtime_ms - ?) < 1
-                 LIMIT 1`,
-              )
-              .get(input.agent, input.sessionId, input.identity, input.size, input.mtimeMs),
-          );
-        if (sameSourceIdentity) {
+        if (sameFence) {
           outcome = 'skipped-cleaned';
           return;
         }
@@ -306,20 +308,6 @@ export function upsertAgentSource(
           ctx.db
             .prepare('DELETE FROM dsh_cleaned_sessions WHERE session_id = ?')
             .run(input.sessionId);
-        }
-        if (hasTable(ctx.db, 'session_trash')) {
-          const remainingTrash = ctx.db
-            .prepare(
-              "SELECT 1 FROM session_trash WHERE session_id = ? AND kind IN ('dsh', 'agent') LIMIT 1",
-            )
-            .get(input.sessionId);
-          if (!remainingTrash) {
-            ctx.db
-              .prepare(
-                "DELETE FROM agent_sources WHERE agent = ? AND session_id = ? AND status = 'cleaned'",
-              )
-              .run(input.agent, input.sessionId);
-          }
         }
       }
     }

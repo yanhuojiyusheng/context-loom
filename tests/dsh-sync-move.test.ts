@@ -1,7 +1,16 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +19,7 @@ import { createDshHistoryAdapter } from '../src/adapters/dsh-adapter.ts';
 import type { AgentHistoryAdapter } from '../src/agent-history.ts';
 import { AgentSyncManager } from '../src/agent-sync.ts';
 import { AsyncStorage } from '../src/async-storage.ts';
+import { createLoomServer } from '../src/server.ts';
 
 const SESSION_ID = 'dsh-move-1';
 const OTHER_SESSION_ID = 'dsh-other-session';
@@ -81,6 +91,63 @@ function writeDshSession(root: string, sessionId = SESSION_ID): string {
 function moveSessionDir(rootA: string, rootB: string, sessionId = SESSION_ID): void {
   mkdirSync(join(rootB, PROJECT_KEY), { recursive: true });
   renameSync(join(rootA, PROJECT_KEY, sessionId), join(rootB, PROJECT_KEY, sessionId));
+}
+
+function writeDshGeneration(
+  root: string,
+  sessionId: string,
+  options: { version: number; fileName: string; userText: string; assistantText: string },
+): string {
+  const sessionDir = join(root, PROJECT_KEY, sessionId);
+  mkdirSync(sessionDir, { recursive: true });
+  const header = {
+    type: 'session',
+    version: options.version,
+    id: sessionId,
+    createdAt: Date.parse('2026-12-28T00:00:00.000Z'),
+    cwd: '/workspace/dsh-app',
+    isSeeded: false,
+    delegationDepth: 0,
+  };
+  const user = {
+    seq: 0,
+    type: 'user/message',
+    time: Date.parse('2026-12-28T00:00:01.000Z'),
+    surfaceOp: 'append',
+    data: {
+      id: 'u1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: options.userText }],
+    },
+  };
+  const assistant = {
+    seq: 1,
+    type: 'assistant/message',
+    time: Date.parse('2026-12-28T00:00:02.000Z'),
+    surfaceOp: 'append',
+    data: {
+      turn: 0,
+      step: 0,
+      message: {
+        id: 'a1',
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-pro' },
+        content: [{ type: 'text', text: options.assistantText }],
+      },
+      stream: [],
+      usage: { inputTokens: 10, outputTokens: 5 },
+    },
+  };
+  const filePath = join(sessionDir, options.fileName);
+  writeFileSync(
+    filePath,
+    Buffer.concat([
+      zstdFrame(`${JSON.stringify(header)}\n`),
+      zstdFrame(`${JSON.stringify(user)}\n${JSON.stringify(assistant)}\n`),
+    ]),
+  );
+  return filePath;
 }
 
 function countingAdapter(roots: readonly string[]): {
@@ -592,6 +659,195 @@ test('DSH shared SQLite path resolves many artifacts with linear sessionId looku
     );
   } finally {
     await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function fetchHomeRows(
+  base: string,
+  query: string,
+  expected: number,
+): Promise<Array<Record<string, unknown>>> {
+  const deadline = Date.now() + 15_000;
+  let rows: Array<Record<string, unknown>> = [];
+  while (Date.now() < deadline) {
+    const res = await fetch(`${base}/api/home/sessions?format=summary&${query}`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { rows: Array<Record<string, unknown>> };
+    rows = body.rows;
+    if (rows.length === expected) return rows;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return rows;
+}
+
+test('DSH JSONL generation switch in the same session directory updates the existing source in place', async () => {
+  const dir = tempDir('loom-dsh-generation-');
+  const root = join(dir, 'dsh-root');
+  const storage = new AsyncStorage(join(dir, 'loom.sqlite'));
+
+  try {
+    await storage.waitUntilReady();
+    mkdirSync(root, { recursive: true });
+    const resolvedRoot = await realpath(root);
+    const pathV4 = writeDshSession(root);
+    const manager = new AgentSyncManager(storage, {
+      adapters: [createDshHistoryAdapter({ roots: [root] })],
+      intervalMs: 0,
+    });
+    try {
+      await manager.scanAgent('dsh');
+      let sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      const original = sources[0];
+      assert.ok(original);
+      assert.equal(original.path, pathV4);
+      assert.equal(original.root, resolvedRoot);
+      assert.equal(original.firstUser, 'Move this DSH JSONL session');
+      assert.equal(await sessionRequestCount(storage), 1);
+
+      rmSync(pathV4);
+      const pathV5 = writeDshGeneration(root, SESSION_ID, {
+        version: 5,
+        fileName: 'session.v5.jsonl.zstd',
+        userText: 'DSH generation five question',
+        assistantText: 'DSH generation five answer.',
+      });
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      const updated = sources[0];
+      assert.ok(updated);
+      assert.equal(updated.id, original.id);
+      assert.equal(updated.path, pathV5);
+      assert.equal(updated.dir, original.dir);
+      assert.equal(updated.root, resolvedRoot);
+      assert.equal(updated.status, 'available');
+      assert.equal(updated.firstUser, 'DSH generation five question');
+      assert.equal(await sessionRequestCount(storage), 1);
+      const records = await storage.list([SESSION_ID]);
+      assert.equal(records.length, 1);
+      const dshHistory = records[0]?.summary.dshHistory as { sourceId?: string } | undefined;
+      assert.equal(dshHistory?.sourceId, original.id);
+
+      await manager.scanAgent('dsh');
+      sources = await storage.listAgentSources({ agent: 'dsh', includeCleaned: true });
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0]?.id, original.id);
+      assert.equal(sources[0]?.path, pathV5);
+      assert.equal(await sessionRequestCount(storage), 1);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    await storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH generation switch survives archive delete, restore, and a second delete', async () => {
+  const dir = tempDir('loom-dsh-generation-trash-');
+  const dataDir = join(dir, 'loom-data');
+  const piRoot = join(dir, 'pi-sessions');
+  const root = join(dir, 'dsh-root');
+  mkdirSync(piRoot, { recursive: true });
+  mkdirSync(root, { recursive: true });
+  const pathV4 = writeDshSession(root);
+  const loom = createLoomServer({ dataDir, piRoots: [piRoot], dshRoots: [root] });
+  await loom.ready();
+  await new Promise<void>((resolve) => loom.listen(0, '127.0.0.1', resolve));
+  const { port } = loom.address() as AddressInfo;
+  const base = `http://127.0.0.1:${port}`;
+  const deleteBody = {
+    sessions: [{ sessionId: SESSION_ID, key: `session:${SESSION_ID}` }],
+    archiveDshFiles: true,
+  };
+
+  try {
+    let syncRes = await fetch(`${base}/api/dsh/sync`, { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    const firstSync = (await syncRes.json()) as { completed: number; failed: number };
+    assert.equal(firstSync.completed, 1);
+    assert.equal(firstSync.failed, 0);
+    assert.equal(existsSync(pathV4), true);
+
+    rmSync(pathV4);
+    const pathV5 = writeDshGeneration(root, SESSION_ID, {
+      version: 5,
+      fileName: 'session.v5.jsonl.zstd',
+      userText: 'Switched DSH generation question',
+      assistantText: 'Switched DSH generation answer.',
+    });
+    const originalBytes = readFileSync(pathV5);
+    syncRes = await fetch(`${base}/api/dsh/sync`, { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    const switchedSync = (await syncRes.json()) as { completed: number; failed: number };
+    assert.equal(switchedSync.completed, 1);
+    assert.equal(switchedSync.failed, 0);
+    assert.equal((await fetchHomeRows(base, 'agent=dsh', 1)).length, 1);
+    const switchedRequests = (await (
+      await fetch(`${base}/api/requests?session=${encodeURIComponent(SESSION_ID)}`)
+    ).json()) as Array<{ id: string }>;
+    assert.equal(switchedRequests.length, 1);
+    const switchedDetail = (await (
+      await fetch(`${base}/api/requests/${switchedRequests[0]!.id}`)
+    ).json()) as unknown;
+    assert.match(JSON.stringify(switchedDetail), /Switched DSH generation question/);
+
+    const firstDelete = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(deleteBody),
+    });
+    const firstDeleteText = await firstDelete.text();
+    assert.equal(firstDelete.status, 200, firstDeleteText);
+    assert.equal((JSON.parse(firstDeleteText) as { archivedDshCount: number }).archivedDshCount, 1);
+    assert.equal(existsSync(pathV5), false);
+
+    const restoreRes = await fetch(`${base}/api/home/sessions/restore`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ key: `session:${SESSION_ID}`, sessionId: SESSION_ID }],
+      }),
+    });
+    const restoreText = await restoreRes.text();
+    assert.equal(restoreRes.status, 200, restoreText);
+    assert.equal(
+      (JSON.parse(restoreText) as { restoredFromArchiveCount: number }).restoredFromArchiveCount,
+      1,
+    );
+    assert.deepEqual(readFileSync(pathV5), originalBytes);
+    assert.equal((await fetchHomeRows(base, 'agent=dsh', 1)).length, 1);
+    const restoredRequests = (await (
+      await fetch(`${base}/api/requests?session=${encodeURIComponent(SESSION_ID)}`)
+    ).json()) as Array<{ id: string }>;
+    assert.equal(restoredRequests.length, 1);
+
+    const secondDelete = await fetch(`${base}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(deleteBody),
+    });
+    const secondDeleteText = await secondDelete.text();
+    assert.equal(secondDelete.status, 200, secondDeleteText);
+    assert.equal(
+      (JSON.parse(secondDeleteText) as { archivedDshCount: number }).archivedDshCount,
+      1,
+    );
+    assert.equal(existsSync(pathV5), false);
+    const trashRows = await fetchHomeRows(base, 'view=trash&agent=dsh', 1);
+    assert.equal(trashRows.length, 1);
+    assert.ok((trashRows[0]?.dshFileArchived as { archiveName?: string } | undefined)?.archiveName);
+    assert.equal((await fetchHomeRows(base, 'agent=dsh', 0)).length, 0);
+    const finalRequests = (await (
+      await fetch(`${base}/api/requests?session=${encodeURIComponent(SESSION_ID)}`)
+    ).json()) as Array<{ id: string }>;
+    assert.equal(finalRequests.length, 0);
+  } finally {
+    loom.closeAllConnections();
+    await new Promise<void>((resolve) => loom.close(() => resolve()));
+    await loom.shutdown(5000);
     rmSync(dir, { recursive: true, force: true });
   }
 });

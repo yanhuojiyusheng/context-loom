@@ -54,7 +54,7 @@ function sameArtifactLocation(row: AgentSourceRow, artifact: AgentArtifact): boo
     row.agent === artifact.agent &&
     row.backend === artifact.backend &&
     row.root === artifact.resolvedRoot &&
-    row.path === artifact.path
+    (artifact.artifactKind === 'dir' ? row.dir === artifact.dir : row.path === artifact.path)
   );
 }
 

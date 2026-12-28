@@ -11,6 +11,7 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { CanonicalTurn } from '../src/agent-history.ts';
 import { Storage } from '../src/storage.ts';
@@ -79,6 +80,50 @@ function seedCopy(
   return { root, file, input, content };
 }
 
+type DshSourceInput = Parameters<Storage['upsertDshSource']>[0];
+
+function seedDshCopy(
+  store: Storage,
+  base: string,
+  sessionId: string,
+  label: string,
+  options: { identity?: string; updatedAt?: string } = {},
+) {
+  const root = join(base, `dsh-root-${label}`);
+  mkdirSync(root, { recursive: true });
+  const file = join(root, `${sessionId}.jsonl`);
+  writeFileSync(file, '{"type":"user","text":"hello"}\n', 'utf8');
+  const input: DshSourceInput = {
+    id: `dsh-source-${label}`,
+    sessionId,
+    path: file,
+    dir: root,
+    root,
+    backend: 'jsonl',
+    identity: options.identity ?? `dsh-identity-${label}`,
+    size: 100,
+    mtimeMs: 1,
+    cwd: root,
+    sessionName: `DSH ${sessionId}`,
+    firstUser: 'hello',
+    origin: null,
+    parentSession: null,
+    lastModel: 'workbuddy/deepseek-v4.1-flash',
+    lastProvider: 'provider',
+    updatedAt: options.updatedAt ?? '2026-12-21T00:00:00.000Z',
+    replies: 1,
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 15,
+    truncated: false,
+    warnings: [],
+  };
+  assert.equal(store.upsertDshSource(input), 'ready');
+  return { root, file, input };
+}
+
 function addRecord(store: Storage, id: string, sessionId: string) {
   store.create({
     id,
@@ -102,7 +147,13 @@ function addRecord(store: Storage, id: string, sessionId: string) {
   });
 }
 
-function importTurn(store: Storage, sourceId: string, sessionId: string, id: string) {
+function importTurn(
+  store: Storage,
+  sourceId: string,
+  sessionId: string,
+  id: string,
+  createdAt = '2026-12-21T00:00:02.000Z',
+) {
   const messages = [{ role: 'user', content: 'changed' }];
   const usage = {
     prompt_tokens: 10,
@@ -117,7 +168,7 @@ function importTurn(store: Storage, sourceId: string, sessionId: string, id: str
     seq: 1,
     turn: 1,
     step: 1,
-    createdAt: '2026-12-21T00:00:02.000Z',
+    createdAt,
     contentHash: `hash-${id}`,
     unitHashes: {
       messages: messages.map((message) => jsonHash(JSON.stringify(message))),
@@ -156,6 +207,17 @@ function sessionSources(store: Storage, sessionId: string, includeCleaned = fals
     .listAgentSources({ includeCleaned })
     .filter((row) => row.sessionId === sessionId)
     .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function cleanedFence(store: Storage, agent: string, sessionId: string) {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  return db
+    .prepare(
+      'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent=? AND session_id=?',
+    )
+    .get(agent, sessionId) as
+    | { cleaned_identity?: unknown; cleaned_size?: unknown; cleaned_mtime_ms?: unknown }
+    | undefined;
 }
 
 test('two identical copies delete once, restore both, purge cleanly, and keep other sessions', () => {
@@ -479,6 +541,187 @@ test('changed duplicate rescan during Trash survives purge and remains syncable'
     assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
     assert.equal(existsSync(copyA.file), true);
     assert.equal(readFileSync(copyB.file, 'utf8'), changedContent);
+  });
+});
+
+test('dsh dual-copy delete, changed rescan, and purge keep unchanged copy fenced without ghost', () => {
+  fixture((store, base) => {
+    const sessionId = ['dsh', 'duplicate', 'fence'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedDshCopy(store, base, sessionId, 'a', {
+      identity: 'dsh-identity-a',
+    });
+    const copyB = seedDshCopy(store, base, sessionId, 'b', {
+      identity: 'dsh-identity-b',
+    });
+    addRecord(store, 'dsh-duplicate-record', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    assert.equal(store.getTrashedSession({ sessionId })?.kind, 'dsh');
+    const changedB = {
+      ...copyB.input,
+      identity: 'dsh-identity-b-changed',
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertDshSource(changedB), 'ready');
+    assert.equal(store.upsertDshSource(copyA.input), 'skipped-cleaned');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.equal(store.upsertDshSource(copyA.input), 'skipped-cleaned');
+    const updatedB = { ...changedB, size: 141, mtimeMs: 6 };
+    assert.equal(store.upsertDshSource(updatedB), 'ready');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+    assert.equal(
+      pageRows(store, 'trash').some((row) => row.key === key),
+      false,
+    );
+
+    // Removing the changed copy and purging again leaves A fenced without an Active ghost row.
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.equal(store.upsertDshSource(copyA.input), 'skipped-cleaned');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'cleaned'],
+    );
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+  });
+});
+
+test('changed duplicate during Trash leaves unchanged copy fenced without a fence row', () => {
+  fixture((store, base) => {
+    const sessionId = ['changed', 'trash', 'fence'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'trash-fence-a', {
+      identity: 'trash-fence-identity-a',
+    });
+    const copyB = seedCopy(store, base, sessionId, 'trash-fence-b', {
+      identity: 'trash-fence-identity-b',
+    });
+    addRecord(store, 'trash-fence-record', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const changedB = {
+      ...copyB.input,
+      identity: 'trash-fence-identity-b-changed',
+      size: 140,
+      mtimeMs: 5,
+    };
+    writeFileSync(copyB.file, '{"type":"user","text":"changed"}\n', 'utf8');
+    assert.equal(store.upsertAgentSource(changedB), 'ready');
+    drain(store);
+    assert.equal(cleanedFence(store, 'codex', sessionId), undefined);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+
+    // A remains fenced by its cleaned row even though the fence row was cleared by changed B.
+    assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
+    assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+    assert.equal(pageRows(store, 'trash').filter((row) => row.key === key).length, 1);
+  });
+});
+
+test('purge with remaining records rebuilds fence and keeps changed duplicate updateable', () => {
+  fixture((store, base) => {
+    const sessionId = ['purge', 'remaining', 'fence'].join('-');
+    const key = `session:${sessionId}`;
+    const copyA = seedCopy(store, base, sessionId, 'remaining-a', {
+      identity: 'remaining-identity-a',
+    });
+    const copyB = seedCopy(store, base, sessionId, 'remaining-b', {
+      identity: 'remaining-identity-b',
+    });
+    addRecord(store, 'remaining-owned-record', sessionId);
+    drain(store);
+
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    const changedB = {
+      ...copyB.input,
+      identity: 'remaining-identity-b-changed',
+      size: 140,
+      mtimeMs: 5,
+    };
+    assert.equal(store.upsertAgentSource(changedB), 'ready');
+    assert.deepEqual(
+      importTurn(
+        store,
+        changedB.id,
+        sessionId,
+        'remaining-extra-record',
+        '2026-12-21T00:05:00.000Z',
+      ),
+      ['imported'],
+    );
+    drain(store);
+
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.equal(store.list([sessionId]).length, 1);
+    const fence = cleanedFence(store, 'codex', sessionId);
+    assert.equal(fence?.cleaned_identity, copyA.input.identity);
+    assert.equal(Number(fence?.cleaned_size), copyA.input.size);
+    assert.equal(Number(fence?.cleaned_mtime_ms), copyA.input.mtimeMs);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+
+    // Changed B keeps syncing; unchanged A stays fenced.
+    const updatedB = { ...changedB, size: 141, mtimeMs: 6 };
+    assert.equal(store.upsertAgentSource(updatedB), 'ready');
+    assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
+    drain(store);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'available'],
+    );
+    assert.equal(pageRows(store, 'active').find((row) => row.key === key)?.requests, 1);
+
+    // Deleting the changed copy and purging leaves the unchanged copy fenced, without a ghost row.
+    assert.deepEqual(store.deleteHomeSessions([{ sessionId, key }]).deleted, [sessionId]);
+    assert.deepEqual(store.purgeTrashedSessions([{ sessionId, key }]).purged, [key]);
+    assert.deepEqual(
+      sessionSources(store, sessionId, true).map((row) => row.status),
+      ['cleaned', 'cleaned'],
+    );
+    assert.equal(store.upsertAgentSource(copyA.input), 'skipped-cleaned');
+    drain(store);
+    assert.equal(
+      pageRows(store, 'active').some((row) => row.key === key),
+      false,
+    );
+    assert.deepEqual(pageRows(store, 'trash'), []);
   });
 });
 
