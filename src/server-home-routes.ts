@@ -185,6 +185,18 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     );
     if (guard === 'revived') return { status: 'revived' };
     if (guard === 'fence-mismatch') return { status: 'fence-mismatch' };
+    if (guard === 'missing-fence') {
+      return {
+        status: 'failed',
+        error: `Original ${itemAgent} history identity for session '${item.sessionId}' is unavailable; kept in trash for retry.`,
+      };
+    }
+    if (guard === 'missing-artifact') {
+      return {
+        status: 'failed',
+        error: `Local ${itemAgent} history for session '${item.sessionId}' is missing or could not be verified; kept in trash for retry.`,
+      };
+    }
     return { status: 'proceed' };
   };
 
@@ -362,11 +374,20 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     if (isShuttingDown() || trashCleanupPending) return;
     trashCleanupPending = (async () => {
       try {
+        let cursor: { expiresAt: string; key: string } | null = null;
         while (!isShuttingDown()) {
           const nowIso = new Date().toISOString();
-          const expiredItems = await storage.listExpiredTrashedSessions(nowIso, 50);
-          if (expiredItems.length === 0) break;
+          const expiredItems = await storage.listExpiredTrashedSessions(nowIso, 50, cursor);
+          const lastItem = expiredItems.at(-1);
+          if (!lastItem) break;
+          cursor = { expiresAt: lastItem.expiresAt, key: lastItem.key };
           const skipKeys: string[] = [];
+          const allowedKeys = new Set<string>();
+          for (const item of expiredItems) {
+            if (item.summary.localFileArchived?.kind !== 'deferred') {
+              allowedKeys.add(item.key);
+            }
+          }
           const deferredItems = expiredItems.filter(
             (item) => item.summary.localFileArchived?.kind === 'deferred',
           );
@@ -388,7 +409,15 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                   item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes';
                 const adapter = agentSync.adapter(itemAgent);
                 const archive = item.summary.localFileArchived;
-                if (archive?.kind !== 'deferred' || !adapter?.purgeLocal) continue;
+                if (archive?.kind !== 'deferred') continue;
+                if (!adapter?.purgeLocal) {
+                  skipKeys.push(item.key);
+                  warnError(
+                    `Deferred ${itemAgent} session purge skipped during trash expiry (${item.sessionId})`,
+                    new Error(`No ${itemAgent} local purge handler is available`),
+                  );
+                  continue;
+                }
                 if (isAgentSessionActive(item.sessionId)) {
                   skipKeys.push(item.key);
                   continue;
@@ -398,7 +427,10 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                   continue;
                 }
                 const guard = await deferredPurgeGuard(item, itemAgent, adapter, deferredDiscovery);
-                if (guard.status === 'revived') continue;
+                if (guard.status === 'revived') {
+                  allowedKeys.add(item.key);
+                  continue;
+                }
                 if (guard.status === 'fence-mismatch') {
                   skipKeys.push(item.key);
                   continue;
@@ -418,6 +450,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
                     targetPath: item.path,
                     archive,
                   });
+                  allowedKeys.add(item.key);
                 } catch (error) {
                   skipKeys.push(item.key);
                   warnError(
@@ -430,7 +463,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               for (const agent of deferredAgents) agentSync.resume(agent);
             }
           }
-          const result = await storage.purgeExpiredTrash(nowIso, 50, skipKeys);
+          const result = await storage.purgeExpiredTrash(nowIso, 50, skipKeys, [...allowedKeys]);
           for (const archiveName of result.archivedFiles) {
             await removeArchivedPiFile(dataDir, archiveName);
           }
@@ -442,7 +475,6 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               await removeArchivedAgentLocal(dataDir, entry.agent, entry.archiveName);
             }
           }
-          if (!result.purged || !result.remaining) break;
         }
       } catch {
         // Ignore transient cleanup failures; the next hourly sweep will retry.
@@ -1120,7 +1152,20 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
               item.summary.agentSource?.agent ?? item.summary.client ?? 'hermes';
             const adapter = agentSync.adapter(itemAgent);
             const archive = item.summary.localFileArchived;
-            if (archive?.kind !== 'deferred' || !adapter?.purgeLocal) continue;
+            if (archive?.kind !== 'deferred') continue;
+            if (!adapter?.purgeLocal) {
+              deferredFailedKeys.add(item.key);
+              if (!deferredBlockedSessions.includes(item.sessionId)) {
+                deferredBlockedSessions.push(item.sessionId);
+              }
+              agentPurgeErrors.push({
+                agent: itemAgent,
+                sessionId: item.sessionId,
+                sourceId: item.sourceId,
+                error: `No ${itemAgent} local purge handler is available; kept in trash for retry.`,
+              });
+              continue;
+            }
             if (isAgentSessionActive(item.sessionId)) {
               deferredFailedKeys.add(item.key);
               if (!deferredBlockedSessions.includes(item.sessionId)) {

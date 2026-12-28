@@ -3164,6 +3164,7 @@ export function listExpiredTrashedSessions(
   ctx: StorageHomeContext,
   nowIso = new Date().toISOString(),
   limit = 50,
+  after?: { expiresAt: string; key: string } | null,
 ): TrashedSessionRecord[] {
   const table = ctx.db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_trash'")
@@ -3172,11 +3173,19 @@ export function listExpiredTrashedSessions(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
     throw new Error('Invalid trash list limit');
   }
-  const rows = ctx.db
-    .prepare(
-      'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
-    )
-    .all(nowIso, limit) as Array<Record<string, unknown>>;
+  const rows = (
+    after
+      ? ctx.db
+          .prepare(
+            'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE expires_at <= ? AND (expires_at > ? OR (expires_at = ? AND key > ?)) ORDER BY expires_at ASC, key ASC LIMIT ?',
+          )
+          .all(nowIso, after.expiresAt, after.expiresAt, after.key, limit)
+      : ctx.db
+          .prepare(
+            'SELECT key,kind,session_id,source_id,path,root,identity,summary,deleted_at,expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
+          )
+          .all(nowIso, limit)
+  ) as Array<Record<string, unknown>>;
   return rows.map(parseTrashedRow);
 }
 
@@ -3186,7 +3195,12 @@ export interface DeferredPurgeArtifact {
   mtimeMs: number;
 }
 
-export type DeferredPurgeGuard = 'proceed' | 'revived' | 'fence-mismatch';
+export type DeferredPurgeGuard =
+  | 'proceed'
+  | 'revived'
+  | 'fence-mismatch'
+  | 'missing-fence'
+  | 'missing-artifact';
 
 export function getDeferredPurgeGuard(
   ctx: StorageHomeContext,
@@ -3206,6 +3220,21 @@ export function getDeferredPurgeGuard(
     if (active) return 'revived';
   }
 
+  const toFence = (
+    identity: unknown,
+    size: unknown,
+    mtimeMs: unknown,
+  ): DeferredPurgeArtifact | undefined => {
+    if (identity == null || size == null || mtimeMs == null) return undefined;
+    const parsedIdentity = String(identity);
+    const parsedSize = Number(size);
+    const parsedMtimeMs = Number(mtimeMs);
+    if (!parsedIdentity || !Number.isFinite(parsedSize) || !Number.isFinite(parsedMtimeMs)) {
+      return undefined;
+    }
+    return { identity: parsedIdentity, size: parsedSize, mtimeMs: parsedMtimeMs };
+  };
+
   let fence: DeferredPurgeArtifact | undefined;
   if (hasTable(ctx.db, 'agent_cleaned_sessions')) {
     const row = ctx.db
@@ -3219,18 +3248,7 @@ export function getDeferredPurgeGuard(
           cleaned_mtime_ms?: unknown;
         }
       | undefined;
-    if (
-      row &&
-      row.cleaned_identity != null &&
-      row.cleaned_size != null &&
-      row.cleaned_mtime_ms != null
-    ) {
-      fence = {
-        identity: String(row.cleaned_identity),
-        size: Number(row.cleaned_size),
-        mtimeMs: Number(row.cleaned_mtime_ms),
-      };
-    }
+    if (row) fence = toFence(row.cleaned_identity, row.cleaned_size, row.cleaned_mtime_ms);
   }
   if (!fence && hasTable(ctx.db, 'agent_sources')) {
     const row = ctx.db
@@ -3243,20 +3261,20 @@ export function getDeferredPurgeGuard(
       .get(input.agent, input.sessionId, input.sourceId ?? '') as
       | { identity?: unknown; size?: unknown; mtime_ms?: unknown }
       | undefined;
-    if (row && row.identity != null && row.size != null && row.mtime_ms != null) {
-      fence = {
-        identity: String(row.identity),
-        size: Number(row.size),
-        mtimeMs: Number(row.mtime_ms),
-      };
-    }
+    if (row) fence = toFence(row.identity, row.size, row.mtime_ms);
   }
-  if (!fence || !input.artifact) return 'proceed';
+  if (!fence) return 'missing-fence';
   const artifact = input.artifact;
+  if (
+    !artifact?.identity ||
+    !Number.isFinite(artifact.size) ||
+    !Number.isFinite(artifact.mtimeMs)
+  ) {
+    return 'missing-artifact';
+  }
   if (
     fence.identity !== artifact.identity ||
     fence.size !== artifact.size ||
-    !Number.isFinite(artifact.mtimeMs) ||
     Math.abs(fence.mtimeMs - artifact.mtimeMs) >= 1
   ) {
     return 'fence-mismatch';
@@ -3269,6 +3287,7 @@ export function purgeExpiredTrash(
   nowIso = new Date().toISOString(),
   limit = 50,
   skipKeys: readonly string[] = [],
+  onlyKeys?: readonly string[],
 ): {
   purged: number;
   remaining: number;
@@ -3284,53 +3303,67 @@ export function purgeExpiredTrash(
   const archivedFiles: string[] = [];
   const dshArchivedFiles: string[] = [];
   const agentArchivedFiles: Array<{ agent: KnownAgentId; archiveName: string }> = [];
+  type ExpiredTrashRow = {
+    key: unknown;
+    kind: unknown;
+    session_id: unknown;
+    source_id: unknown;
+    summary: unknown;
+    record_ids: unknown;
+    deleted_at: unknown;
+  };
   const remaining = ctx.transaction(() => {
-    const firstPage = ctx.db.prepare(
-      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
-    );
-    const nextPage = ctx.db.prepare(
-      'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? AND (expires_at > ? OR (expires_at = ? AND key > ?)) ORDER BY expires_at ASC, key ASC LIMIT ?',
-    );
-    let cursorExpires: string | null = null;
-    let cursorKey: string | null = null;
-    while (purgedCount < limit) {
-      const batchSize = limit - purgedCount;
-      const rows = (
-        cursorExpires === null
-          ? firstPage.all(nowIso, batchSize)
-          : nextPage.all(nowIso, cursorExpires, cursorExpires, cursorKey, batchSize)
-      ) as Array<{
-        key: unknown;
-        kind: unknown;
-        session_id: unknown;
-        source_id: unknown;
-        summary: unknown;
-        record_ids: unknown;
-        deleted_at: unknown;
-        expires_at: unknown;
-      }>;
-      if (rows.length === 0) break;
-      const last = rows[rows.length - 1] as { key: unknown; expires_at: unknown };
-      cursorExpires = String(last.expires_at);
-      cursorKey = String(last.key);
-      const expired = rows
-        .filter((row) => !skipped.has(String(row.key)))
-        .map((row) => ({
-          key: String(row.key),
-          kind: String(row.kind),
-          sessionId: String(row.session_id),
-          sourceId:
-            row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
-          summary: row.summary === null ? null : String(row.summary),
-          recordIds: row.record_ids === null ? null : String(row.record_ids),
-          deletedAt: row.deleted_at === null ? null : String(row.deleted_at),
-        }));
-      if (expired.length === 0) continue;
+    const toExpiredItem = (row: ExpiredTrashRow) => ({
+      key: String(row.key),
+      kind: String(row.kind),
+      sessionId: String(row.session_id),
+      sourceId:
+        row.source_id === null || row.source_id === undefined ? null : String(row.source_id),
+      summary: row.summary === null ? null : String(row.summary),
+      recordIds: row.record_ids === null ? null : String(row.record_ids),
+      deletedAt: row.deleted_at === null ? null : String(row.deleted_at),
+    });
+    const purgeRows = (rows: ExpiredTrashRow[]): void => {
+      const expired = rows.filter((row) => !skipped.has(String(row.key))).map(toExpiredItem);
+      if (expired.length === 0) return;
       const purgedResult = purgeTrashEntriesInTransaction(ctx, expired, nowIso);
       purgedCount += purgedResult.purged.length;
       archivedFiles.push(...purgedResult.archivedFiles);
       dshArchivedFiles.push(...purgedResult.dshArchivedFiles);
       agentArchivedFiles.push(...purgedResult.agentArchivedFiles);
+    };
+    if (onlyKeys !== undefined) {
+      const keys = [...new Set(onlyKeys)].filter((key) => !skipped.has(key));
+      if (keys.length > 0) {
+        const rows = ctx.db
+          .prepare(
+            'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? AND key IN (SELECT value FROM json_each(?)) ORDER BY expires_at ASC, key ASC LIMIT ?',
+          )
+          .all(nowIso, JSON.stringify(keys), limit) as ExpiredTrashRow[];
+        purgeRows(rows);
+      }
+    } else {
+      const firstPage = ctx.db.prepare(
+        'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? ORDER BY expires_at ASC, key ASC LIMIT ?',
+      );
+      const nextPage = ctx.db.prepare(
+        'SELECT key, kind, session_id, source_id, summary, record_ids, deleted_at, expires_at FROM session_trash WHERE expires_at <= ? AND (expires_at > ? OR (expires_at = ? AND key > ?)) ORDER BY expires_at ASC, key ASC LIMIT ?',
+      );
+      let cursorExpires: string | null = null;
+      let cursorKey: string | null = null;
+      while (purgedCount < limit) {
+        const batchSize = limit - purgedCount;
+        const rows = (
+          cursorExpires === null
+            ? firstPage.all(nowIso, batchSize)
+            : nextPage.all(nowIso, cursorExpires, cursorExpires, cursorKey, batchSize)
+        ) as Array<ExpiredTrashRow & { expires_at: unknown }>;
+        if (rows.length === 0) break;
+        const last = rows[rows.length - 1] as { key: unknown; expires_at: unknown };
+        cursorExpires = String(last.expires_at);
+        cursorKey = String(last.key);
+        purgeRows(rows);
+      }
     }
     if (skipped.size > 0) {
       return Number(

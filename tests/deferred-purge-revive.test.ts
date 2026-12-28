@@ -19,6 +19,7 @@ import test from 'node:test';
 import { createCodexHistoryAdapter } from '../src/adapters/codex-adapter.ts';
 import { HERMES_STATE_DB_FILENAME } from '../src/hermes-history.ts';
 import { createLoomServer } from '../src/server.ts';
+import { Storage } from '../src/storage.ts';
 
 interface HomeRow {
   sessionId: string;
@@ -83,16 +84,18 @@ async function postJson(url: string, body: unknown): Promise<Response> {
   });
 }
 
-async function activeRows(baseUrl: string, agent: string): Promise<HomeRow[]> {
-  const response = await fetch(`${baseUrl}/api/home/sessions?format=summary&agent=${agent}`);
+async function activeRows(baseUrl: string, agent: string, limit = 20): Promise<HomeRow[]> {
+  const response = await fetch(
+    `${baseUrl}/api/home/sessions?format=summary&agent=${agent}&limit=${limit}`,
+  );
   assert.equal(response.status, 200);
   const body = (await response.json()) as { rows?: HomeRow[] };
   return body.rows ?? [];
 }
 
-async function trashRows(baseUrl: string, agent: string): Promise<TrashRow[]> {
+async function trashRows(baseUrl: string, agent: string, limit = 20): Promise<TrashRow[]> {
   const response = await fetch(
-    `${baseUrl}/api/home/sessions?format=summary&view=trash&agent=${agent}`,
+    `${baseUrl}/api/home/sessions?format=summary&view=trash&agent=${agent}&limit=${limit}`,
   );
   assert.equal(response.status, 200);
   const body = (await response.json()) as { rows?: TrashRow[] };
@@ -1075,6 +1078,354 @@ test('expiry cleanup keeps deferred Codex trash when only a sibling root can be 
       (await trashRows(baseUrl, 'codex')).some((row) => row.sessionId === sessionId),
       false,
     );
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function cleanedFenceCount(dataDir: string, sessionId: string): number {
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS n FROM agent_cleaned_sessions WHERE session_id IN (?)')
+      .get(sessionId) as { n?: number } | undefined;
+    return Number(row?.n ?? 0);
+  } finally {
+    db.close();
+  }
+}
+
+function expireAllTrash(dataDir: string): void {
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
+  try {
+    db.prepare('UPDATE session_trash SET expires_at = ?').run('2020-01-01T00:00:00.000Z');
+  } finally {
+    db.close();
+  }
+}
+
+function clearAgentCleanState(dataDir: string, sessionId: string): void {
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
+  try {
+    db.prepare('DELETE FROM agent_cleaned_sessions WHERE session_id IN (?)').run(sessionId);
+    db.prepare(
+      "UPDATE agent_sources SET identity = '' WHERE agent = 'codex' AND session_id IN (?)",
+    ).run(sessionId);
+  } finally {
+    db.close();
+  }
+}
+
+function clearTrashLocation(dataDir: string, sessionId: string): void {
+  const db = openSqlite(join(dataDir, 'loom.sqlite'));
+  try {
+    db.prepare("UPDATE session_trash SET root = '', path = '' WHERE session_id IN (?)").run(
+      sessionId,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+test('new captured request after deferred delete keeps fence and blocks purge', async () => {
+  const dir = tempDir('loom-deferred-codex-captured-');
+  const dataDir = join(dir, 'data');
+  const codexHome = join(dir, 'codex');
+  const sessionId = '019c2100-0000-7000-8000-000000000000';
+  const rolloutPath = codexRolloutPath(codexHome, sessionId);
+  const cli = makeCodexCliStub();
+  cli.rolloutPaths.set(sessionId, rolloutPath);
+  writeCodexRollout(rolloutPath, sessionId, [['Captured first prompt', 'Captured first reply']]);
+  const { server, baseUrl } = await startLoom({
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    openclawRoots: [],
+    antigravityRoots: [],
+    codexRoots: [codexHome],
+    codexCliRunner: cli.runner,
+  });
+
+  try {
+    let response = await postJson(`${baseUrl}/api/sync`, { agent: 'codex' });
+    assert.equal(response.status, 200);
+    await waitForActiveRow(baseUrl, 'codex', sessionId, 1);
+    response = await postJson(`${baseUrl}/api/home/sessions/delete`, {
+      sessions: [{ sessionId }],
+      archiveLocalFiles: true,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(
+      (await waitForTrashRow(baseUrl, 'codex', sessionId)).localFileArchived?.kind,
+      'deferred',
+    );
+
+    appendCodexTurn(rolloutPath, [['Unsynced captured prompt', 'Unsynced captured reply']]);
+    const unsyncedContent = readFileSync(rolloutPath, 'utf8');
+    const store = new Storage(join(dataDir, 'loom.sqlite'));
+    try {
+      store.create({
+        id: 'captured-after-deferred-delete',
+        sessionId,
+        createdAt: new Date().toISOString(),
+        request: { messages: [{ role: 'user', content: 'captured after delete' }] },
+        summary: { client: 'codex', firstUser: 'captured after delete' },
+      });
+    } finally {
+      store.close();
+    }
+    assert.equal(cleanedFenceCount(dataDir, sessionId), 1);
+
+    response = await postJson(`${baseUrl}/api/home/sessions/purge`, {
+      sessions: [{ sessionId }],
+    });
+    assert.equal(response.status, 409);
+    const body = (await response.json()) as {
+      error?: string;
+      blocked?: string[];
+      agentPurgeErrors?: Array<{ sessionId?: string }>;
+    };
+    assert.match(body.error ?? '', /changed without syncing|kept in trash/i);
+    assert.ok((body.blocked ?? []).includes(sessionId));
+    assert.ok((body.agentPurgeErrors ?? []).some((item) => item.sessionId === sessionId));
+    assert.equal(cli.calls.length, 0);
+    assert.equal(existsSync(rolloutPath), true);
+    assert.equal(readFileSync(rolloutPath, 'utf8'), unsyncedContent);
+    assert.equal(cleanedFenceCount(dataDir, sessionId), 1);
+    assert.ok((await trashRows(baseUrl, 'codex')).some((row) => row.sessionId === sessionId));
+
+    setTrashExpiresPast(dataDir, sessionId);
+    server.startTrashCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(cli.calls.length, 0);
+    assert.equal(readFileSync(rolloutPath, 'utf8'), unsyncedContent);
+    assert.equal(cleanedFenceCount(dataDir, sessionId), 1);
+    assert.equal(deletedRequestCount(dataDir), 0);
+    assert.ok((await trashRows(baseUrl, 'codex')).some((row) => row.sessionId === sessionId));
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manual and expiry purge skip missing cleaned identity and incomplete metadata', async () => {
+  const dir = tempDir('loom-deferred-codex-missing-credentials-');
+  const dataDir = join(dir, 'data');
+  const codexHome = join(dir, 'codex');
+  const noFenceId = '019c2102-2222-7222-8222-222222222222';
+  const noMetaId = '019c2103-3333-7333-8333-333333333333';
+  const noFencePath = codexRolloutPath(codexHome, noFenceId);
+  const noMetaPath = codexRolloutPath(codexHome, noMetaId);
+  const cli = makeCodexCliStub();
+  cli.rolloutPaths.set(noFenceId, noFencePath);
+  cli.rolloutPaths.set(noMetaId, noMetaPath);
+  writeCodexRollout(noFencePath, noFenceId, [['No fence prompt', 'No fence reply']]);
+  writeCodexRollout(noMetaPath, noMetaId, [['No metadata prompt', 'No metadata reply']]);
+  const { server, baseUrl } = await startLoom({
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    openclawRoots: [],
+    antigravityRoots: [],
+    codexRoots: [codexHome],
+    codexCliRunner: cli.runner,
+  });
+
+  try {
+    let response = await postJson(`${baseUrl}/api/sync`, { agent: 'codex' });
+    assert.equal(response.status, 200);
+    await waitForActiveRow(baseUrl, 'codex', noFenceId, 1);
+    await waitForActiveRow(baseUrl, 'codex', noMetaId, 1);
+    response = await postJson(`${baseUrl}/api/home/sessions/delete`, {
+      sessions: [{ sessionId: noFenceId }, { sessionId: noMetaId }],
+      archiveLocalFiles: true,
+    });
+    assert.equal(response.status, 200);
+    await waitForTrashRow(baseUrl, 'codex', noFenceId);
+    await waitForTrashRow(baseUrl, 'codex', noMetaId);
+
+    const noFenceContent = readFileSync(noFencePath, 'utf8');
+    const noMetaContent = readFileSync(noMetaPath, 'utf8');
+    clearAgentCleanState(dataDir, noFenceId);
+    clearTrashLocation(dataDir, noMetaId);
+
+    response = await postJson(`${baseUrl}/api/home/sessions/purge`, {
+      sessions: [{ sessionId: noFenceId }, { sessionId: noMetaId }],
+    });
+    assert.equal(response.status, 409);
+    const body = (await response.json()) as {
+      blocked?: string[];
+      agentPurgeErrors?: Array<{ sessionId?: string; error?: string }>;
+    };
+    assert.ok((body.blocked ?? []).includes(noFenceId));
+    assert.ok((body.blocked ?? []).includes(noMetaId));
+    const errors = body.agentPurgeErrors ?? [];
+    assert.ok(
+      errors.some((item) => item.sessionId === noFenceId && /identity/i.test(item.error ?? '')),
+    );
+    assert.ok(
+      errors.some((item) => item.sessionId === noMetaId && /metadata/i.test(item.error ?? '')),
+    );
+    assert.equal(cli.calls.length, 0);
+    assert.equal(readFileSync(noFencePath, 'utf8'), noFenceContent);
+    assert.equal(readFileSync(noMetaPath, 'utf8'), noMetaContent);
+    assert.equal((await trashRows(baseUrl, 'codex')).length, 2);
+
+    expireAllTrash(dataDir);
+    server.startTrashCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(cli.calls.length, 0);
+    assert.equal(deletedRequestCount(dataDir), 0);
+    assert.equal(readFileSync(noFencePath, 'utf8'), noFenceContent);
+    assert.equal(readFileSync(noMetaPath, 'utf8'), noMetaContent);
+    assert.equal((await trashRows(baseUrl, 'codex')).length, 2);
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manual and expiry purge keep trash when a deferred artifact is missing', async () => {
+  const dir = tempDir('loom-deferred-codex-missing-artifact-');
+  const dataDir = join(dir, 'data');
+  const codexHome = join(dir, 'codex');
+  const sessionId = '019c2104-4444-7444-8444-444444444444';
+  const rolloutPath = codexRolloutPath(codexHome, sessionId);
+  const cli = makeCodexCliStub();
+  cli.rolloutPaths.set(sessionId, rolloutPath);
+  writeCodexRollout(rolloutPath, sessionId, [['Missing prompt', 'Missing reply']]);
+  const { server, baseUrl } = await startLoom({
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    openclawRoots: [],
+    antigravityRoots: [],
+    codexRoots: [codexHome],
+    codexCliRunner: cli.runner,
+  });
+
+  try {
+    let response = await postJson(`${baseUrl}/api/sync`, { agent: 'codex' });
+    assert.equal(response.status, 200);
+    await waitForActiveRow(baseUrl, 'codex', sessionId, 1);
+    response = await postJson(`${baseUrl}/api/home/sessions/delete`, {
+      sessions: [{ sessionId }],
+      archiveLocalFiles: true,
+    });
+    assert.equal(response.status, 200);
+    await waitForTrashRow(baseUrl, 'codex', sessionId);
+    rmSync(rolloutPath, { force: true });
+
+    response = await postJson(`${baseUrl}/api/home/sessions/purge`, {
+      sessions: [{ sessionId }],
+    });
+    assert.equal(response.status, 409);
+    const body = (await response.json()) as {
+      error?: string;
+      blocked?: string[];
+      agentPurgeErrors?: Array<{ sessionId?: string }>;
+    };
+    assert.match(body.error ?? '', /missing|could not be verified|kept in trash/i);
+    assert.ok((body.blocked ?? []).includes(sessionId));
+    assert.ok((body.agentPurgeErrors ?? []).some((item) => item.sessionId === sessionId));
+    assert.equal(cli.calls.length, 0);
+    assert.equal(existsSync(rolloutPath), false);
+    assert.ok((await trashRows(baseUrl, 'codex')).some((row) => row.sessionId === sessionId));
+
+    setTrashExpiresPast(dataDir, sessionId);
+    server.startTrashCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(cli.calls.length, 0);
+    assert.equal(deletedRequestCount(dataDir), 0);
+    assert.ok((await trashRows(baseUrl, 'codex')).some((row) => row.sessionId === sessionId));
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('expiry cleanup guards more than 50 deferred entries and advances past skipped rows', async () => {
+  const dir = tempDir('loom-deferred-codex-paging-');
+  const dataDir = join(dir, 'data');
+  const codexHome = join(dir, 'codex');
+  const skippedId = '019c0000-0000-7000-8000-000000000000';
+  const normalIds = Array.from({ length: 51 }, (_, index) => {
+    const part = (index + 1).toString(16).padStart(4, '0');
+    return `019c1${part}-0000-7000-8000-000000000000`;
+  });
+  const ids = [skippedId, ...normalIds];
+  const cli = makeCodexCliStub();
+  const paths = new Map<string, string>();
+  for (const id of ids) {
+    const rolloutPath = codexRolloutPath(codexHome, id);
+    cli.rolloutPaths.set(id, rolloutPath);
+    paths.set(id, rolloutPath);
+    writeCodexRollout(rolloutPath, id, [[`Prompt ${id}`, `Reply ${id}`]]);
+  }
+  const { server, baseUrl } = await startLoom({
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    openclawRoots: [],
+    antigravityRoots: [],
+    codexRoots: [codexHome],
+    codexCliRunner: cli.runner,
+  });
+
+  try {
+    let response = await postJson(`${baseUrl}/api/sync`, { agent: 'codex' });
+    assert.equal(response.status, 200);
+    await waitFor(
+      async () =>
+        (await activeRows(baseUrl, 'codex', 100)).length === ids.length ? true : undefined,
+      '52 active codex rows',
+    );
+    response = await postJson(`${baseUrl}/api/home/sessions/delete`, {
+      sessions: ids.map((sessionId) => ({ sessionId })),
+      archiveLocalFiles: true,
+    });
+    assert.equal(response.status, 200);
+    await waitFor(
+      async () =>
+        (await trashRows(baseUrl, 'codex', 100)).length === ids.length ? true : undefined,
+      '52 deferred trash rows',
+    );
+
+    const skippedPath = paths.get(skippedId)!;
+    appendCodexTurn(skippedPath, [['Unsynced paging prompt', 'Unsynced paging reply']]);
+    const skippedContent = readFileSync(skippedPath, 'utf8');
+    expireAllTrash(dataDir);
+    server.startTrashCleanup();
+    await waitFor(
+      async () => {
+        const rows = await trashRows(baseUrl, 'codex');
+        if (cli.calls.length !== normalIds.length || rows.length !== 1) return undefined;
+        return rows[0]?.sessionId === skippedId ? true : undefined;
+      },
+      'cleanup across multiple expired pages',
+      30_000,
+    );
+
+    assert.equal(cli.calls.length, normalIds.length);
+    const calledIds = new Set(cli.calls.map((call) => call.args[2]));
+    assert.equal(calledIds.size, normalIds.length);
+    assert.equal(calledIds.has(skippedId), false);
+    for (const id of normalIds) {
+      assert.equal(calledIds.has(id), true);
+      assert.equal(existsSync(paths.get(id)!), false);
+    }
+    assert.equal(existsSync(skippedPath), true);
+    assert.equal(readFileSync(skippedPath, 'utf8'), skippedContent);
+    assert.equal((await trashRows(baseUrl, 'codex')).length, 1);
   } finally {
     await close(server);
     rmSync(dir, { recursive: true, force: true });

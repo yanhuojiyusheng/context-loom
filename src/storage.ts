@@ -1034,8 +1034,9 @@ export class Storage {
   listExpiredTrashedSessions(
     nowIso = new Date().toISOString(),
     limit = 50,
+    after?: { expiresAt: string; key: string } | null,
   ): TrashedSessionRecord[] {
-    return listExpiredTrashedSessionsImpl(this.homeContext(), nowIso, limit);
+    return listExpiredTrashedSessionsImpl(this.homeContext(), nowIso, limit, after);
   }
 
   getDeferredPurgeGuard(input: {
@@ -1051,6 +1052,7 @@ export class Storage {
     nowIso = new Date().toISOString(),
     limit = 50,
     skipKeys: readonly string[] = [],
+    onlyKeys?: readonly string[],
   ): {
     purged: number;
     remaining: number;
@@ -1058,7 +1060,7 @@ export class Storage {
     dshArchivedFiles: string[];
     agentArchivedFiles: Array<{ agent: KnownAgentId; archiveName: string }>;
   } {
-    return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit, skipKeys);
+    return purgeExpiredTrashImpl(this.homeContext(), nowIso, limit, skipKeys, onlyKeys);
   }
 
   homeSummaryPage(

@@ -14,6 +14,7 @@
 - Offline Pi requests with no saved forwarded body no longer show a rewrite warning. Restoring the original text of a system block or a message that includes tool results now clears the text edit. Inline edits also work for arrays of strings.
 - Deleting or permanently purging an Agent session whose local history file is already missing no longer leaves an unremovable 0-request row in Home.
 - Clearing or expiring a Trash entry preserves the records and local files of a reopened session. If local history changed before sync or the session’s location cannot be verified, the entry stays in Trash for retry.
+- Captured requests no longer clear an Agent session’s cleaned-history fence, preventing native deletion after a reopened session has unsynced local changes. Missing original identity evidence or local artifacts are conservatively kept in Trash, and expiration cleanup only purges keys verified in the current page, continuing past skipped entries.
 - Moving a session between sync roots, including a DSH JSONL session, no longer duplicates its history. Deleting the moved session with local archiving enabled now targets the new location.
 - For sessions with multiple local copies, deleting and purging the session leaves the extra copies intact. Scanning unchanged copies again no longer leaves an empty session in Home.
 - Restoring a session no longer stalls behind a paused full scan. Pausing sync now waits for active targeted scans to finish before file changes begin.
