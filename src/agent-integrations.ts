@@ -22,6 +22,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { unwrapProxyUrl } from './agent-registry.ts';
+import { defaultAntigravityBrainRoots, getAntigravityConfigDir } from './antigravity-history.ts';
 import {
   detectCodexDefaultUpstream,
   getCodexConfigPath,
@@ -49,7 +50,7 @@ export class AgentToggleError extends Error {
   }
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw' | 'antigravity';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -58,6 +59,7 @@ export type AgentConnectionKind =
   | 'hermes-plugin'
   | 'opencode-plugin'
   | 'openclaw-plugin'
+  | 'antigravity-plugin'
   | 'codex-config'
   | 'unmanaged-file'
   | 'none';
@@ -108,6 +110,8 @@ export interface AgentDetectionOptions {
   codexHomeDir?: string;
   openclawStateDir?: string;
   openclawPluginDir?: string;
+  antigravityConfigDir?: string;
+  antigravityBrainDirs?: string[];
   loomBaseUrl?: string;
   projectRootDir?: string;
   extensionFile?: string;
@@ -123,9 +127,11 @@ const MANAGED_PI_MARKER = '// Managed by Context Loom';
 const MANAGED_OPENCODE_MARKER = '// Managed by Context Loom';
 const SAFE_OPEN_FLAGS = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const MANAGED_HERMES_MARKER_FILE = '.context-loom-managed';
+const MANAGED_ANTIGRAVITY_MARKER_FILE = '.context-loom-managed';
 const MANAGED_OPENCLAW_STATE_FILE = '.context-loom-managed.json';
 const OPENCLAW_PLUGIN_ID = 'context-loom';
 const HERMES_PLUGIN_NAME = 'context-loom';
+const ANTIGRAVITY_PLUGIN_NAME = 'context-loom';
 const HERMES_PLUGIN_FILES = [
   'plugin.yaml',
   '__init__.py',
@@ -133,6 +139,7 @@ const HERMES_PLUGIN_FILES = [
   '_state.py',
   'README.md',
 ] as const;
+const ANTIGRAVITY_PLUGIN_FILES = ['plugin.json', 'hooks.json', 'hook.mjs', 'README.md'] as const;
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
 
@@ -1231,6 +1238,96 @@ export function detectOpenClawIntegration(
   };
 }
 
+export function detectAntigravityIntegration(
+  options: AgentDetectionOptions = {},
+): AgentIntegrationStatus {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const binaryPath =
+    findExecutableOnPath('agy', env, platform) ??
+    findExecutableOnPath('antigravity', env, platform);
+  const configDir = options.antigravityConfigDir
+    ? resolve(options.antigravityConfigDir)
+    : getAntigravityConfigDir(env);
+  const configDirExists = existsSync(configDir);
+  const brainDirs = options.antigravityBrainDirs
+    ? options.antigravityBrainDirs.map((dir) => resolve(dir))
+    : defaultAntigravityBrainRoots(env);
+  const anySurfaceDirExists = brainDirs.some((dir) => existsSync(dir) || existsSync(dirname(dir)));
+  const installed = Boolean(binaryPath) || configDirExists || anySurfaceDirExists;
+
+  const pluginDir = join(configDir, 'plugins', ANTIGRAVITY_PLUGIN_NAME);
+  const manifestPath = join(pluginDir, 'plugin.json');
+  const pluginInstalled = existsSync(manifestPath);
+  const managedInstall = existsSync(join(pluginDir, MANAGED_ANTIGRAVITY_MARKER_FILE));
+
+  let disabledInConfig = false;
+  const configJsonPath = join(configDir, 'config.json');
+  if (existsSync(configJsonPath)) {
+    const parsed = readJsoncObject(configJsonPath);
+    const plugins =
+      parsed?.plugins && typeof parsed.plugins === 'object' && !Array.isArray(parsed.plugins)
+        ? (parsed.plugins as Record<string, unknown>)
+        : null;
+    const entry =
+      plugins?.[ANTIGRAVITY_PLUGIN_NAME] &&
+      typeof plugins[ANTIGRAVITY_PLUGIN_NAME] === 'object' &&
+      !Array.isArray(plugins[ANTIGRAVITY_PLUGIN_NAME])
+        ? (plugins[ANTIGRAVITY_PLUGIN_NAME] as Record<string, unknown>)
+        : null;
+    if (entry?.enabled === false) {
+      disabledInConfig = true;
+    }
+  }
+
+  let connectionKind: AgentConnectionKind = 'none';
+  let connected = false;
+  let canToggle = installed;
+  let note: string | undefined;
+
+  if (pluginInstalled && !disabledInConfig) {
+    connected = true;
+    if (managedInstall) {
+      connectionKind = 'managed-shim';
+      canToggle = true;
+      note =
+        'Connected via managed Antigravity plugin (~/.gemini/config/plugins/context-loom) for real-time hook sync and read-only transcript history.';
+    } else {
+      connectionKind = 'antigravity-plugin';
+      canToggle = false;
+      note =
+        'Found an unmanaged Antigravity plugin under ~/.gemini/config/plugins/context-loom; manage or remove it directly.';
+    }
+  } else if (pluginInstalled && disabledInConfig) {
+    connected = false;
+    canToggle = false;
+    note =
+      'Context Loom Antigravity plugin is installed but disabled in ~/.gemini/config/config.json. Enable it in Antigravity Settings or via "agy plugin enable context-loom".';
+  } else if (!installed) {
+    canToggle = false;
+    note = 'Google Antigravity ("agy") was not detected on PATH or under ~/.gemini/antigravity*.';
+  } else {
+    note =
+      'Connecting installs the managed Antigravity plugin into ~/.gemini/config/plugins/context-loom (SessionStart / PostInvocation / Stop hooks) alongside read-only transcript sync.';
+  }
+
+  return {
+    id: 'antigravity',
+    name: 'Antigravity',
+    installed,
+    binaryPath,
+    configDir,
+    configDirExists,
+    connected,
+    connectionKind,
+    canToggle,
+    ...(note ? { note } : {}),
+    installCommand:
+      'mkdir -p ~/.gemini/config/plugins/context-loom && cp -r extensions/antigravity/* ~/.gemini/config/plugins/context-loom/',
+    uninstallCommand: 'rm -rf ~/.gemini/config/plugins/context-loom',
+  };
+}
+
 export function detectAgentIntegrations(
   options: AgentDetectionOptions = {},
 ): AgentIntegrationStatus[] {
@@ -1241,6 +1338,7 @@ export function detectAgentIntegrations(
     detectOpenCodeIntegration(options),
     detectCodexIntegration(options),
     detectOpenClawIntegration(options),
+    detectAntigravityIntegration(options),
   ];
 }
 
@@ -1660,6 +1758,64 @@ export async function toggleAgentIntegration(
         agent: updated,
         message:
           'Disconnected managed OpenClaw plugin from openclaw.json. Reload or restart OpenClaw Gateway to unload.',
+      };
+    }
+
+    if (request.agent === 'antigravity') {
+      const current = detectAntigravityIntegration(options);
+      const pluginDir = join(current.configDir, 'plugins', ANTIGRAVITY_PLUGIN_NAME);
+      const markerPath = join(pluginDir, MANAGED_ANTIGRAVITY_MARKER_FILE);
+
+      if (request.enabled) {
+        if (!current.installed) {
+          throw new AgentToggleError('Google Antigravity was not detected on this machine', 400);
+        }
+        if (current.connectionKind === 'antigravity-plugin') {
+          return {
+            agent: current,
+            message: 'Antigravity is already connected via an existing plugin directory.',
+          };
+        }
+        if (existsSync(join(pluginDir, 'plugin.json')) && !existsSync(markerPath)) {
+          throw new AgentToggleError(
+            current.note ?? 'Refusing to overwrite unmanaged Antigravity plugin directory',
+            409,
+          );
+        }
+        const rootDir = resolve(options.projectRootDir ?? projectRoot);
+        const sourceDir = join(rootDir, 'extensions', 'antigravity');
+        if (!existsSync(join(sourceDir, 'plugin.json'))) {
+          throw new AgentToggleError(
+            `Bundled Antigravity plugin files were not found under ${sourceDir}`,
+            500,
+          );
+        }
+        mkdirSync(pluginDir, { recursive: true });
+        for (const filename of ANTIGRAVITY_PLUGIN_FILES) {
+          copyFileSync(join(sourceDir, filename), join(pluginDir, filename));
+        }
+        writeFileSync(markerPath, '# Managed by Context Loom\n', 'utf8');
+        const updated = detectAntigravityIntegration(options);
+        return {
+          agent: updated,
+          message:
+            'Connected Antigravity via managed plugin (~/.gemini/config/plugins/context-loom). Antigravity picks up newly installed plugins on the next turn (or restart).',
+        };
+      }
+
+      if (current.connectionKind === 'antigravity-plugin') {
+        throw new AgentToggleError(
+          'Antigravity plugin is unmanaged; remove ~/.gemini/config/plugins/context-loom manually if desired.',
+          409,
+        );
+      }
+      if (existsSync(markerPath)) {
+        rmSync(pluginDir, { recursive: true, force: true });
+      }
+      const updated = detectAntigravityIntegration(options);
+      return {
+        agent: updated,
+        message: 'Disconnected managed Antigravity plugin. Restart Antigravity to unload hooks.',
       };
     }
 

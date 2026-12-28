@@ -4,8 +4,8 @@
 
 ## 项目方向
 
-- 面向 AI agent 的上下文管理工具，当前支持 Pi、DeepSeek Harness（DSH）、Hermes Agent、OpenCode、Codex CLI 与 OpenClaw，其他 agent 留待以后。
-- Pi、DSH、Hermes、OpenCode、Codex CLI 与 OpenClaw 的模型请求通过本地 HTTP 代理或原生 Agent SDK 插件捕获并在网页查看。Pi 通过扩展接入，DSH 通过 Cordis 组合包接入，Hermes 通过 `hermes_sdk` Python 插件接入，OpenCode 通过 V2 服务端插件（`context-loom/server`）接入，Codex CLI 通过受管 `config.toml` + `SessionStart` 钩子或 `loom wrap codex` 接入，OpenClaw 通过原生 ESM 插件（`openclaw.plugin.json` / `before_model_request` + `llm_input`/`llm_output`）接入；当前支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Interactions。
+- 面向 AI agent 的上下文管理工具，当前支持 Pi、DeepSeek Harness（DSH）、Hermes Agent、OpenCode、Codex CLI、OpenClaw 与 Google Antigravity，其他 agent 留待以后。
+- Pi、DSH、Hermes、OpenCode、Codex CLI、OpenClaw 与 Antigravity 的模型请求通过本地 HTTP 代理、原生 Agent SDK 插件或只读轨迹同步 + 生命周期钩子捕获并在网页查看。Pi 通过扩展接入，DSH 通过 Cordis 组合包接入，Hermes 通过 `hermes_sdk` Python 插件接入，OpenCode 通过 V2 服务端插件（`context-loom/server`）接入，Codex CLI 通过受管 `config.toml` + `SessionStart` 钩子或 `loom wrap codex` 接入，OpenClaw 通过原生 ESM 插件（`openclaw.plugin.json` / `before_model_request` + `llm_input`/`llm_output`）接入，Antigravity 通过原生生命周期钩子插件（`extensions/antigravity/`）与覆盖 CLI / App / IDE 三端的只读 `transcript_full.jsonl` 同步接入；当前支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Interactions。
 - TypeScript 是主要语言：服务端、网页交互、扩展和测试均用 TS；HTML/CSS 负责结构与样式，浏览器 JavaScript 是编译产物。
 - 当前目标是记录与查看，后续再实现上下文编辑和压缩策略，不提前搭建通用框架。
 

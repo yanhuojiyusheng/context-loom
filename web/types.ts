@@ -6,6 +6,7 @@ export type KnownAgentId =
   | 'codex'
   | 'opencode'
   | 'openclaw'
+  | 'antigravity'
   | 'gemini-cli';
 
 export interface Summary {
@@ -78,7 +79,7 @@ export interface LoomSettingsResponse {
   };
 }
 
-export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw';
+export type AgentId = 'pi' | 'dsh' | 'hermes' | 'opencode' | 'codex' | 'openclaw' | 'antigravity';
 
 export type AgentConnectionKind =
   | 'managed-shim'
@@ -87,6 +88,7 @@ export type AgentConnectionKind =
   | 'hermes-plugin'
   | 'opencode-plugin'
   | 'openclaw-plugin'
+  | 'antigravity-plugin'
   | 'codex-config'
   | 'unmanaged-file'
   | 'none';

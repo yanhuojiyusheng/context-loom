@@ -313,6 +313,18 @@ async function toggleAgentIntegrationAction(
               'Disconnected managed OpenClaw plugin. Reload or restart OpenClaw Gateway to unload.',
             ),
       );
+    } else if (agent === 'antigravity') {
+      showToast(
+        enabled
+          ? t(
+              '已接入 Antigravity 受管插件（~/.gemini/config/plugins/context-loom），下一轮对话或重启 Antigravity 后生效',
+              'Connected managed Antigravity plugin (~/.gemini/config/plugins/context-loom). Active on next turn or restart.',
+            )
+          : t(
+              '已断开 Antigravity 受管插件，重启 Antigravity 后生效',
+              'Disconnected managed Antigravity plugin. Restart Antigravity to unload hooks.',
+            ),
+      );
     } else {
       const profileName = profile ?? 'web';
       showToast(
@@ -487,6 +499,8 @@ function connectionKindLabel(kind: AgentConnectionKind): string {
       return t('OpenCode 配置', 'OpenCode config');
     case 'openclaw-plugin':
       return t('OpenClaw 插件', 'OpenClaw plugin');
+    case 'antigravity-plugin':
+      return t('Antigravity 插件', 'Antigravity plugin');
     case 'codex-config':
       return t('Codex 手动配置', 'Manual Codex config');
     case 'unmanaged-file':
@@ -641,6 +655,36 @@ function localizedAgentNote(agent: AgentIntegrationStatus): string | null {
       'Connecting updates ~/.openclaw/openclaw.json (plugins.load.paths + plugins.entries.context-loom with allowConversationAccess and allowModelRequest enabled).',
     );
   }
+  if (agent.id === 'antigravity') {
+    if (agent.connectionKind === 'antigravity-plugin') {
+      return t(
+        '检测到未受 Context Loom 管理的 Antigravity 插件目录（~/.gemini/config/plugins/context-loom），请手动管理或删除。',
+        'Found an unmanaged Antigravity plugin directory (~/.gemini/config/plugins/context-loom); manage or remove it directly.',
+      );
+    }
+    if (!agent.installed) {
+      return t(
+        '未在 PATH 或 ~/.gemini/antigravity* 中检测到 Google Antigravity（agy）。安装后点击右上角「重新检测」。',
+        'Google Antigravity ("agy") was not detected on PATH or under ~/.gemini/antigravity*. Click "Re-detect" after installing.',
+      );
+    }
+    if (!agent.connected && agent.note?.includes('disabled')) {
+      return t(
+        '插件已安装但在 ~/.gemini/config/config.json 中被禁用，请在 Antigravity 设置中重新启用或运行 agy plugin enable context-loom。',
+        agent.note,
+      );
+    }
+    if (agent.connected) {
+      return t(
+        '已通过 ~/.gemini/config/plugins/context-loom 接入生命周期钩子（SessionStart / PostInvocation / Stop）与只读 transcript 同步（支持 CLI / App / IDE 三端精准 Token 与缓存命中统计）。',
+        'Connected via ~/.gemini/config/plugins/context-loom lifecycle hooks (SessionStart / PostInvocation / Stop) and read-only transcript sync across CLI, App, and IDE.',
+      );
+    }
+    return t(
+      '一键接入将安装受管 Antigravity 插件到 ~/.gemini/config/plugins/context-loom，配合只读历史同步实现准实时会话与 Token/缓存统计（不修改官方模型请求或本地轨迹）。',
+      'Connecting installs the managed Antigravity plugin into ~/.gemini/config/plugins/context-loom for near real-time hook sync and read-only transcript analytics (never mutates official requests or local transcripts).',
+    );
+  }
   return agent.note ?? null;
 }
 
@@ -735,13 +779,14 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
 
   head.append(titleWrap);
 
-  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode, Codex, OpenClaw).
+  // Single-action toggle button for agents without per-profile targets (Pi, Hermes, OpenCode, Codex, OpenClaw, Antigravity).
   if (
     agent.id === 'pi' ||
     agent.id === 'hermes' ||
     agent.id === 'opencode' ||
     agent.id === 'codex' ||
-    agent.id === 'openclaw'
+    agent.id === 'openclaw' ||
+    agent.id === 'antigravity'
   ) {
     const actions = node('div', undefined, 'agent-item-actions');
     const isBusy = busyAgentKeys.has(agent.id);
@@ -771,6 +816,14 @@ function renderAgentIntegrationItem(agent: AgentIntegrationStatus): HTMLElement 
     } else if (agent.connectionKind === 'openclaw-plugin') {
       actions.append(
         node('span', t('由 OpenClaw 插件管理', 'Managed by OpenClaw'), 'settings-badge is-muted'),
+      );
+    } else if (agent.connectionKind === 'antigravity-plugin') {
+      actions.append(
+        node(
+          'span',
+          t('由 Antigravity 插件管理', 'Managed by Antigravity'),
+          'settings-badge is-muted',
+        ),
       );
     } else if (agent.connectionKind === 'codex-config') {
       actions.append(

@@ -361,6 +361,7 @@ const homeAgentOrder: readonly SessionAgentKind[] = [
   'codex',
   'opencode',
   'openclaw',
+  'antigravity',
   'gemini-cli',
   'proxy',
 ];
@@ -398,6 +399,8 @@ function agentFilterOptionLabel(agent: SessionAgentKind): string {
       return 'OpenCode';
     case 'openclaw':
       return 'OpenClaw';
+    case 'antigravity':
+      return 'Antigravity';
     case 'gemini-cli':
       return 'Gemini CLI';
     case 'proxy':

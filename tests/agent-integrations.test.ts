@@ -18,6 +18,7 @@ import {
   type AgentIntegrationStatus,
   AgentToggleError,
   detectAgentIntegrations,
+  detectAntigravityIntegration,
   detectCodexIntegration,
   detectDshIntegration,
   detectHermesIntegration,
@@ -403,6 +404,8 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     opencodeDataDir: opencodeData,
     codexHomeDir: codexHome,
     openclawStateDir: join(root, '.openclaw'),
+    antigravityConfigDir: join(root, '.gemini', 'config'),
+    antigravityBrainDirs: [join(root, '.gemini', 'antigravity-cli', 'brain')],
     extensionFile: fakeExtension,
     opencodeExtensionFile: opencodeExtFile,
     projectRootDir: root,
@@ -444,7 +447,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
     },
   };
 
-  assert.equal(detectAgentIntegrations(agentDetection).length, 6);
+  assert.equal(detectAgentIntegrations(agentDetection).length, 7);
 
   const loom = createLoomServer({ dataDir, piRoots: [], agentDetection });
   try {
@@ -458,7 +461,7 @@ test('HTTP /api/agents and /api/agents/toggle expose detection, toggling, valida
       agents: AgentIntegrationStatus[];
       detectedAt: string;
     };
-    assert.equal(initial.agents.length, 6);
+    assert.equal(initial.agents.length, 7);
     assert.equal(initial.agents[0]?.id, 'pi');
     assert.equal(initial.agents[0]?.installed, true);
     assert.equal(initial.agents[0]?.connected, false);
@@ -1130,6 +1133,72 @@ test('OpenClaw integration detects state dir, connects/disconnects openclaw.json
     // 5. detectAgentIntegrations includes openclaw in its roster
     const all = detectAgentIntegrations(opts);
     assert.ok(all.some((a) => a.id === 'openclaw'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity integration detects CLI/brain dirs, installs/removes managed plugin, and protects unmanaged plugins', async () => {
+  const root = makeTempDir('loom-ag-int-');
+  try {
+    const emptyBin = join(root, 'empty-bin');
+    const binDir = join(root, 'bin');
+    const configDir = join(root, '.gemini', 'config');
+    const cliBrain = join(root, '.gemini', 'antigravity-cli', 'brain');
+    mkdirSync(emptyBin, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    // 1. Absent when neither binary nor ~/.gemini/antigravity* exists
+    const absent = detectAntigravityIntegration({
+      env: { PATH: emptyBin },
+      antigravityConfigDir: configDir,
+      antigravityBrainDirs: [cliBrain],
+    });
+    assert.equal(absent.installed, false);
+    assert.equal(absent.connected, false);
+    assert.equal(absent.canToggle, false);
+
+    // 2. Detected via agy CLI + managed connect/disconnect
+    createFakeExecutable(binDir, 'agy');
+    const opts: AgentDetectionOptions = {
+      env: { PATH: binDir },
+      antigravityConfigDir: configDir,
+      antigravityBrainDirs: [cliBrain],
+    };
+    const detected = detectAntigravityIntegration(opts);
+    assert.equal(detected.installed, true);
+    assert.equal(detected.connected, false);
+    assert.equal(detected.canToggle, true);
+
+    const connected = await toggleAgentIntegration({ agent: 'antigravity', enabled: true }, opts);
+    assert.equal(connected.agent.connected, true);
+    assert.equal(connected.agent.connectionKind, 'managed-shim');
+    const pluginDir = join(configDir, 'plugins', 'context-loom');
+    assert.equal(existsSync(join(pluginDir, 'plugin.json')), true);
+    assert.equal(existsSync(join(pluginDir, 'hooks.json')), true);
+    assert.equal(existsSync(join(pluginDir, 'hook.mjs')), true);
+    assert.equal(existsSync(join(pluginDir, '.context-loom-managed')), true);
+
+    const disconnected = await toggleAgentIntegration(
+      { agent: 'antigravity', enabled: false },
+      opts,
+    );
+    assert.equal(disconnected.agent.connected, false);
+    assert.equal(disconnected.agent.connectionKind, 'none');
+    assert.equal(existsSync(pluginDir), false);
+
+    // 3. Unmanaged plugin without marker is protected from removal
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, 'plugin.json'), '{"name":"context-loom"}\n', 'utf8');
+    const unmanaged = detectAntigravityIntegration(opts);
+    assert.equal(unmanaged.connected, true);
+    assert.equal(unmanaged.connectionKind, 'antigravity-plugin');
+    assert.equal(unmanaged.canToggle, false);
+
+    await assert.rejects(
+      () => toggleAgentIntegration({ agent: 'antigravity', enabled: false }, opts),
+      (error: unknown) => error instanceof AgentToggleError && error.statusCode === 409,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

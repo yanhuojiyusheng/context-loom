@@ -251,6 +251,15 @@ export function markClientBadge(element: HTMLElement, client: Summary['client'])
       'OpenClaw session captured by the Context Loom native plugin or synced from ~/.openclaw history.',
     );
     element.append(badge);
+    return;
+  }
+  if (client === 'antigravity') {
+    const badge = node('small', 'Antigravity', 'pi-no-history-badge client-dsh-badge');
+    badge.title = t(
+      'Google Antigravity 会话，通过只读 transcript_full.jsonl 与原生生命周期钩子同步。',
+      'Google Antigravity session synced read-only from local transcript_full.jsonl and lifecycle hooks.',
+    );
+    element.append(badge);
   }
 }
 

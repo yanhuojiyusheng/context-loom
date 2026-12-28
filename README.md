@@ -8,7 +8,7 @@
 
 **See what’s in your AI agent’s context and choose what to keep for the next request.**
 
-Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, Codex CLI, and OpenClaw, track token usage and cache hits, and trim long tool outputs without restarting your session.
+Inspect requests from Pi, DeepSeek Harness (DSH), Hermes Agent, OpenCode, Codex CLI, OpenClaw, and Google Antigravity, track token usage and cache hits, and trim long tool outputs without restarting your session.
 
 Status: **v0.2.0**
 
@@ -25,10 +25,11 @@ Status: **v0.2.0**
 <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md" title="Context Loom for Hermes Agent"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-hermes.svg" width="28" height="28" alt="Hermes Agent"></a>&nbsp;&nbsp;&nbsp;&nbsp;
 <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md" title="Context Loom for OpenCode"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-opencode.svg" width="28" height="28" alt="OpenCode"></a>&nbsp;&nbsp;&nbsp;&nbsp;
 <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md" title="Context Loom for Codex CLI"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-codex.svg" width="28" height="28" alt="Codex CLI"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/openclaw-integration.md" title="Context Loom for OpenClaw"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-openclaw.svg" width="28" height="28" alt="OpenClaw"></a>
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/openclaw-integration.md" title="Context Loom for OpenClaw"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-openclaw.svg" width="28" height="28" alt="OpenClaw"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+<a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md" title="Context Loom for Google Antigravity"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a>
 </p>
 
-<sub>Supported Agents: <a href="https://pi.dev/packages/context-loom">Pi</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md">DeepSeek Harness (DSH)</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md">Hermes Agent</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md">OpenCode</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md">Codex CLI</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/openclaw-integration.md">OpenClaw</a> &nbsp;|&nbsp; Protocols: OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
+<sub>Supported Agents: <a href="https://pi.dev/packages/context-loom">Pi</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/dsh-integration.md">DeepSeek Harness (DSH)</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/hermes-integration.md">Hermes Agent</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md">OpenCode</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md">Codex CLI</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/openclaw-integration.md">OpenClaw</a> · <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md">Antigravity</a> &nbsp;|&nbsp; Protocols: OpenAI Chat / Responses · Anthropic Messages · Google Interactions</sub>
 
 </div>
 
@@ -85,13 +86,17 @@ openclaw plugins install npm:context-loom --force --accept-capabilities
 
 Or connect in one click from **Settings → Agent Integrations** (updates `~/.openclaw/openclaw.json` with `allowConversationAccess` and `allowModelRequest` enabled for live raw-payload capture and non-destructive context editing via `before_model_request`). Run `/loom` inside OpenClaw to check status.
 
+### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md" title="Context Loom for Google Antigravity"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a> Antigravity
+
+Start Context Loom (`loom`) and click **Connect** on the **Antigravity** card under **Settings → Agent Integrations** (installs the managed lifecycle-hook plugin into `~/.gemini/config/plugins/context-loom/`). Context Loom syncs `transcript_full.jsonl` read-only across Antigravity CLI (`agy`), App 2.0, and IDE extensions for exact per-turn tokens, prompt cache hits, thinking, tool calls, compaction boundaries, and subagent lineage.
+
 ### Inspect your first request
 
-1. Run **`/loom open`** in Pi, DSH, or OpenCode, **`/loom`** in Hermes or OpenClaw, or open [http://127.0.0.1:18900](http://127.0.0.1:18900) directly for Codex CLI.
+1. Run **`/loom open`** in Pi, DSH, or OpenCode, **`/loom`** in Hermes or OpenClaw, or open [http://127.0.0.1:18900](http://127.0.0.1:18900) directly for Codex CLI and Antigravity.
 2. Ask your agent to read a file. Once it replies, open the current session in the dashboard.
 3. Select the model request after the tool returned its result to see how many tokens the file took up.
 
-Use **Settings → Agent Integrations** to manage Pi, DSH profiles, Hermes Agent, OpenCode, Codex CLI, and OpenClaw.
+Use **Settings → Agent Integrations** to manage Pi, DSH profiles, Hermes Agent, OpenCode, Codex CLI, OpenClaw, and Antigravity.
 
 ![Context Loom Overview Dashboard](https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/preview-home.png)
 
@@ -167,6 +172,7 @@ For other HTTP clients, generate a proxy base URL under **Settings → Local Pro
   - [OpenCode Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/opencode-integration.md)
   - [Codex CLI Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/codex-integration.md)
   - [OpenClaw Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/openclaw-integration.md)
+  - [Google Antigravity Integration](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md)
   - [Pi Current & Historical Request Reconstruction](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/pi-current.md)
   - [Web UI, Token Estimation & Cost Accounting](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/web-ui-and-metrics.md)
   - [Context Model & Cache Impact](https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/context-model.md)
