@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Per-part inline cache hints for system string-array edits now estimate against the full modified message text, matching the actual whole-part change instead of treating the edited part as the entire message.
+- Per-part inline cache hints for system string-array edits now estimate against the full modified message text, matching the actual whole-part change instead of treating the edited part as the entire message. Inline hints for mixed tool-result messages and other content shapes now mirror the server's next visible message text, and clearing text hides the estimate instead of showing a misleading payback.
 - Editing a custom placeholder for tool results now replaces each tool_result content instead of keeping the original output and appending text. Inline edits to system string-array items now edit and revert each part without duplication or misalignment.
 - Home now refreshes workspace totals after new requests, flags pending workspace changes, and retains costs for purged sessions without a workspace. Global and workspace totals count shared Pi history only once across cloned sessions, including history imported as requests.
 - Reopening an archived session no longer counts the same history twice in cost totals. Home marks workspace totals as pending while the first index is being built.

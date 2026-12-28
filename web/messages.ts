@@ -368,31 +368,120 @@ function textSegmentsOfContent(value: unknown): string[] {
   return segments;
 }
 
-function inlineVisiblePartRanges(value: unknown): Map<number, { start: number; end: number }> {
-  const ranges = new Map<number, { start: number; end: number }>();
-  if (!Array.isArray(value)) return ranges;
-  let offset = 0;
-  let visible = 0;
-  value.forEach((item, index) => {
-    let text: string | undefined;
-    if (typeof item === 'string') text = item;
-    else {
-      const part = object(item);
-      const type = String(part?.type ?? '');
-      if (
-        part &&
-        (type === 'text' || type === 'input_text' || type === 'output_text') &&
-        typeof part.text === 'string'
-      )
-        text = part.text;
+function extractVisibleContentText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  const parts: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      if (item.length > 0) parts.push(item);
+      continue;
     }
-    if (text === undefined || text.length === 0) return;
-    if (visible > 0) offset += 1;
-    ranges.set(index, { start: offset, end: offset + text.length });
-    offset += text.length;
-    visible++;
-  });
-  return ranges;
+    const part = object(item);
+    const type = String(part?.type ?? '');
+    if (
+      (type === 'text' || type === 'input_text' || type === 'output_text') &&
+      typeof part?.text === 'string' &&
+      part.text.length > 0
+    ) {
+      parts.push(part.text);
+    } else if (type === 'tool_result') {
+      const inner = extractVisibleContentText(part?.content);
+      if (inner) parts.push(inner);
+    }
+  }
+  return parts.join('\n');
+}
+
+function replaceVisibleContentText(value: unknown, nextText: string): unknown {
+  if (typeof value === 'string' || value == null) return nextText;
+  if (!Array.isArray(value)) return nextText;
+  const out: unknown[] = [];
+  let replaced = false;
+  for (const item of value) {
+    if (typeof item === 'string') {
+      if (!replaced && nextText.length > 0) out.push(nextText);
+      replaced = true;
+      continue;
+    }
+    const part = object(item);
+    const type = String(part?.type ?? '');
+    if (type === 'text' || type === 'input_text' || type === 'output_text') {
+      if (!replaced && nextText.length > 0) out.push({ ...part, text: nextText });
+      replaced = true;
+      continue;
+    }
+    out.push(item);
+  }
+  if (!replaced && nextText.length > 0) {
+    let insertAt = 0;
+    while (insertAt < out.length) {
+      const type = String(object(out[insertAt])?.type ?? '');
+      if (type === 'thinking' || type === 'redacted_thinking' || type === 'tool_result') {
+        insertAt++;
+      } else {
+        break;
+      }
+    }
+    out.splice(insertAt, 0, { type: 'text', text: nextText });
+  }
+  return out;
+}
+
+function replaceVisibleSystemContent(
+  value: unknown,
+  nextText: string,
+  partIndex?: number,
+): unknown {
+  if (typeof value === 'string' || value == null) return nextText;
+  if (!Array.isArray(value)) return nextText;
+  const isTextPart = (item: unknown): boolean => {
+    if (typeof item === 'string') return true;
+    const type = String(object(item)?.type ?? '');
+    return type === 'text' || type === 'input_text' || type === 'output_text';
+  };
+  const partText = (item: unknown): string =>
+    typeof item === 'string' ? item : String(object(item)?.text ?? '');
+  const replacePart = (item: unknown, text: string): unknown =>
+    typeof item === 'string' ? text : { ...object(item), text };
+  const parts = value.map((item) =>
+    typeof item === 'object' && item !== null ? { ...object(item) } : item,
+  );
+  if (
+    partIndex !== undefined &&
+    Number.isInteger(partIndex) &&
+    partIndex >= 0 &&
+    partIndex < parts.length &&
+    isTextPart(parts[partIndex])
+  ) {
+    if (nextText.length === 0) {
+      parts[partIndex] = replacePart(parts[partIndex], '');
+      const hasOtherText = parts.some(
+        (item, index) => index !== partIndex && isTextPart(item) && partText(item).length > 0,
+      );
+      if (hasOtherText) return parts;
+      return parts.filter((item) => !isTextPart(item));
+    }
+    parts[partIndex] = replacePart(parts[partIndex], nextText);
+    return parts;
+  }
+  if (nextText.length === 0) return parts.filter((item) => !isTextPart(item));
+  const firstTextIndex = parts.findIndex(isTextPart);
+  if (firstTextIndex >= 0) {
+    parts[firstTextIndex] = replacePart(parts[firstTextIndex], nextText);
+    return parts;
+  }
+  let insertAt = 0;
+  while (insertAt < parts.length) {
+    const type = String(object(parts[insertAt])?.type ?? '');
+    if (type === 'thinking' || type === 'redacted_thinking' || type === 'tool_result') {
+      insertAt++;
+    } else {
+      break;
+    }
+  }
+  parts.splice(insertAt, 0, { type: 'text', text: nextText });
+  return parts;
 }
 
 /** Use the exact draft replacement text for display; effectiveText also contains tool-result text. */
@@ -2176,7 +2265,7 @@ export function renderMessage(
   item.append(heading);
   const bodyNodes: HTMLElement[] = [];
   const claimed = new Set<RequestTextChange>();
-  let inlineContentPartRanges: Map<number, { start: number; end: number }> | undefined;
+  let inlineEditSource: unknown;
   // 请求里这条消息没带思考，但 pi 侧有：按原位置补显示，和普通思考块一样，
   // token 与占比用服务端为这段思考单独估的值（它不在请求的 units 里）。
   const dropped = excluded ? undefined : tokenState.droppedThinking[String(index)];
@@ -2230,6 +2319,12 @@ export function renderMessage(
     partText?: string,
   ) => {
     let inlineEdit: InlineEditConfig | undefined;
+    const editSource = inlineEditSource;
+    const hintFromContent = (nextContent: unknown): string => {
+      if (!edit?.estimateInlineCacheHint) return '';
+      const nextVisible = extractVisibleContentText(nextContent);
+      return nextVisible.length > 0 ? (edit.estimateInlineCacheHint(index, nextVisible) ?? '') : '';
+    };
     if (canEditBlocks && edit && editItem && typeof value === 'string') {
       if (['system', 'memory', 'skills', 'mcp', 'plugin'].includes(kind)) {
         const partEdited =
@@ -2244,7 +2339,6 @@ export function renderMessage(
           editItem.status === 'modified' && editItem.source !== 'preset' && partEdited;
         if (partIndex !== undefined) {
           const fullPart = partText ?? value;
-          const partRange = inlineContentPartRanges?.get(partIndex);
           const updatePart = (start: number, end: number, nextText: string) =>
             fullPart.slice(0, start) + nextText + fullPart.slice(end);
           inlineEdit = {
@@ -2265,15 +2359,17 @@ export function renderMessage(
             ...(edit.estimateInlineCacheHint
               ? {
                   estimateCacheHint: (nextText: string) =>
-                    edit.estimateInlineCacheHint?.(
-                      index,
-                      updatePart(
-                        sectionRange?.start ?? 0,
-                        sectionRange?.end ?? fullPart.length,
-                        nextText,
+                    hintFromContent(
+                      replaceVisibleSystemContent(
+                        editSource,
+                        updatePart(
+                          sectionRange?.start ?? 0,
+                          sectionRange?.end ?? fullPart.length,
+                          nextText,
+                        ),
+                        partIndex,
                       ),
-                      partRange,
-                    ) ?? '',
+                    ),
                 }
               : {}),
             ...(kind === 'skills'
@@ -2296,15 +2392,17 @@ export function renderMessage(
                           sliceEnd: number,
                           nextSkill: string,
                         ) =>
-                          edit.estimateInlineCacheHint?.(
-                            index,
-                            updatePart(
-                              (sectionRange?.start ?? 0) + sliceStart,
-                              (sectionRange?.start ?? 0) + sliceEnd,
-                              nextSkill,
+                          hintFromContent(
+                            replaceVisibleSystemContent(
+                              editSource,
+                              updatePart(
+                                (sectionRange?.start ?? 0) + sliceStart,
+                                (sectionRange?.start ?? 0) + sliceEnd,
+                                nextSkill,
+                              ),
+                              partIndex,
                             ),
-                            partRange,
-                          ) ?? '',
+                          ),
                       }
                     : {}),
                 }
@@ -2312,6 +2410,15 @@ export function renderMessage(
           };
         } else if (sectionRange) {
           const { start, end } = sectionRange;
+          const hintForRange = (rangeStart: number, rangeEnd: number, nextText: string): string => {
+            const baseText =
+              editItem.status === 'modified' ? editItem.effectiveText : editItem.originalText;
+            const s = Math.max(0, Math.min(rangeStart, baseText.length));
+            const e = Math.max(s, Math.min(rangeEnd, baseText.length));
+            const nextFullText = baseText.slice(0, s) + nextText + baseText.slice(e);
+            if (!nextFullText.trim()) return '';
+            return hintFromContent(replaceVisibleSystemContent(editSource, nextFullText));
+          };
           inlineEdit = {
             canRevert: canRevertPart,
             onEditingChange: edit.setInlineEditing,
@@ -2326,8 +2433,7 @@ export function renderMessage(
             onRevert: () => edit.onAction({ kind: 'revert_message', messageIndex: index }),
             ...(edit.estimateInlineCacheHint
               ? {
-                  estimateCacheHint: (nextText: string) =>
-                    edit.estimateInlineCacheHint?.(index, nextText, { start, end }) ?? '',
+                  estimateCacheHint: (nextText: string) => hintForRange(start, end, nextText),
                 }
               : {}),
             ...(kind === 'skills'
@@ -2346,11 +2452,7 @@ export function renderMessage(
                           sliceStart: number,
                           sliceEnd: number,
                           nextSkill: string,
-                        ) =>
-                          edit.estimateInlineCacheHint?.(index, nextSkill, {
-                            start: start + sliceStart,
-                            end: start + sliceEnd,
-                          }) ?? '',
+                        ) => hintForRange(start + sliceStart, start + sliceEnd, nextSkill),
                       }
                     : {}),
                 }
@@ -2376,7 +2478,7 @@ export function renderMessage(
             ...(edit.estimateInlineCacheHint
               ? {
                   estimateCacheHint: (nextText: string) =>
-                    edit.estimateInlineCacheHint?.(index, nextText) ?? '',
+                    hintFromContent(replaceVisibleSystemContent(editSource, nextText)),
                 }
               : {}),
           };
@@ -2392,7 +2494,7 @@ export function renderMessage(
           ...(edit.estimateInlineCacheHint
             ? {
                 estimateCacheHint: (nextText: string) =>
-                  edit.estimateInlineCacheHint?.(index, nextText) ?? '',
+                  hintFromContent(replaceVisibleContentText(editSource, nextText)),
               }
             : {}),
         };
@@ -2625,18 +2727,22 @@ export function renderMessage(
     if (result && (key === 'tool_call_id' || key === 'name')) continue;
     if (key === 'content') {
       const changedText = editedText(editItem, edit);
-      const effectiveContent =
+      const storedEffectiveContent =
         editItem?.effectiveContent !== undefined &&
         (editItem.status === 'modified' || editItem.status === 'placeholder')
-          ? edit?.previewOnly
-            ? editItem.effectiveContent
-            : mergePreservedRemovedBlocks(value, editItem.effectiveContent, editItem)
+          ? editItem.effectiveContent
           : editItem?.status === 'modified' && !editItem.textCleared
             ? replaceMessageContentText(value, changedText, editItem.anchor.kind === 'tool_result')
             : value;
+      const effectiveContent =
+        editItem?.effectiveContent !== undefined &&
+        (editItem.status === 'modified' || editItem.status === 'placeholder') &&
+        !edit?.previewOnly
+          ? mergePreservedRemovedBlocks(value, storedEffectiveContent, editItem)
+          : storedEffectiveContent;
       const segments = textSegmentsOfContent(effectiveContent);
       mergedContentText = segments.length > 1 ? segments.join('\n') : undefined;
-      inlineContentPartRanges = inlineVisiblePartRanges(effectiveContent);
+      inlineEditSource = storedEffectiveContent;
       if (effectiveContent !== null) content(effectiveContent, undefined, `${base}.content`);
     } else if (key === 'output') {
       const effectiveOutput =
@@ -2645,6 +2751,7 @@ export function renderMessage(
           : value;
       const segments = textSegmentsOfContent(effectiveOutput);
       mergedContentText = segments.length > 1 ? segments.join('\n') : undefined;
+      inlineEditSource = effectiveOutput;
       add('result', effectiveOutput, association, effectiveOutput, `${base}.${key}`);
     } else if (
       [

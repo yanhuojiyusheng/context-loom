@@ -1067,3 +1067,201 @@ test('system 纯字符串数组分段编辑的缓存提示按整条消息文本�
   assert.ok(meta.textContent.includes(wholeTextHint));
   assert.doesNotMatch(meta.textContent, /赚回/);
 });
+
+test('system 单字符串 section 编辑的缓存提示传入整条下一可见文本', async () => {
+  const sourceText = 'preamble<skills>skill</skills>';
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'system' },
+    role: 'system',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: sourceText,
+    effectiveText: sourceText,
+    originalTokens: 8,
+    effectiveTokens: 8,
+    status: 'unchanged',
+  };
+  const hinted: string[] = [];
+  const { root } = await renderEditableMessage(
+    { role: 'system', content: sourceText },
+    item,
+    [],
+    (_index, nextText) => {
+      hinted.push(nextText);
+      return 'hint';
+    },
+  );
+  const preamble = descendants(root).find(
+    (node) => node.dataset.blockKind === 'system' && node.dataset.sectionStart === '0',
+  );
+  assert(preamble);
+  const body = preamble.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(preamble).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  textarea.value = 'intro';
+  textarea.fire('input', { target: textarea });
+
+  assert.deepEqual(hinted, ['intro<skills>skill</skills>']);
+});
+
+test('混合 tool_result 与 text 行内编辑缓存提示按整条下一可见文本估算', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'A\nnote',
+    effectiveText: 'A\nnote',
+    originalTokens: 3,
+    effectiveTokens: 3,
+    status: 'unchanged',
+  };
+  const toast = new FakeNode('div');
+  const hintSessionId = ['session', 'cache', 'hint', 'mixed'].join('-');
+  const editorSource = await loadWebAppSource(new URL('../web/editor.ts', import.meta.url));
+  const editorSandbox: Record<string, unknown> = {
+    AbortSignal,
+    document: {
+      getElementById: (id: string) => (id === 'toast-region' ? toast : new FakeNode('div')),
+      createElement: (tag: string) => new FakeNode(tag),
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        state: {
+          sessionId: hintSessionId,
+          enabled: false,
+          draft: { ops: [], presetIds: [] },
+          active: { ops: [], presetIds: [] },
+          draftRevision: 0,
+          activeRevision: 0,
+          updatedAt: null,
+          appliedAt: null,
+        },
+        settings: {
+          edit: { defaultApplyMode: 'manual', toolPlaceholderTemplate: '' },
+          pi: { writebackEnabled: false, writebackMode: 'export-branch' },
+        },
+        presets: [],
+        preview: {
+          baselineSource: 'pi-current',
+          totalOriginalTokens: 3,
+          totalEffectiveTokens: 3,
+          tokenDelta: 0,
+          earliestChangedIndex: null,
+          changedCount: 0,
+          deletedCount: 0,
+          modifiedCount: 0,
+          placeholderCount: 0,
+          strippedReasoningCount: 0,
+          unmatchedOps: 0,
+          items: [item],
+        },
+      }),
+    }),
+  };
+  runWebApp(`${editorSource}\nglobalThis.__editor = __exports;`, editorSandbox);
+  const editor = editorSandbox.__editor as typeof import('../web/editor.ts');
+  await editor.loadSessionEditState(hintSessionId, { silent: true, redraw: false });
+  const message = {
+    role: 'user',
+    content: [
+      {
+        type: 'tool_result',
+        tool_use_id: 'call-1',
+        content: [{ type: 'text', text: 'A' }],
+      },
+      { type: 'text', text: 'note' },
+    ],
+  };
+  const liveHooks = editor.createContextEditRenderHooks([message]);
+  assert.ok(liveHooks?.estimateInlineCacheHint, toast.textContent);
+
+  const wholeTextHint = liveHooks.estimateInlineCacheHint(0, 'A\nnot!');
+  assert.match(wholeTextHint, /无法通过轮次回本/);
+  assert.match(liveHooks.estimateInlineCacheHint(0, 'not!'), /赚回/);
+
+  const { root } = await renderEditableMessage(
+    message,
+    item,
+    [],
+    liveHooks.estimateInlineCacheHint,
+  );
+  const textBlocks = descendants(root).filter((node) => node.dataset.blockKind === 'text');
+  assert.equal(textBlocks.length, 1);
+  const body = textBlocks[0]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(textBlocks[0]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  textarea.value = 'not!';
+  textarea.fire('input', { target: textarea });
+
+  const meta = descendants(textBlocks[0]!).find((node) =>
+    node.className.includes('inline-edit-meta'),
+  );
+  assert(meta);
+  assert.ok(meta.textContent.includes(wholeTextHint));
+  assert.doesNotMatch(meta.textContent, /赚回/);
+});
+
+test('清空行内文本时不显示不可靠的缓存估算提示', async () => {
+  const item: ContextEditPreviewItem = {
+    index: 0,
+    anchor: { kind: 'message', role: 'user', contentHash: 'hash', occurrence: 0 },
+    role: 'user',
+    hasReasoning: false,
+    hasToolCalls: false,
+    isToolResult: false,
+    originalText: 'long text',
+    effectiveText: 'long text',
+    originalTokens: 4,
+    effectiveTokens: 4,
+    status: 'unchanged',
+  };
+  const estimatedTexts: string[] = [];
+  const { root } = await renderEditableMessage(
+    { role: 'user', content: 'long text' },
+    item,
+    [],
+    (_index, nextText) => {
+      estimatedTexts.push(nextText);
+      return 'SHOULD NOT SHOW';
+    },
+  );
+  const textBlocks = descendants(root).filter((node) => node.dataset.blockKind === 'text');
+  assert.equal(textBlocks.length, 1);
+  const body = textBlocks[0]?.children.find((child) => child.className === 'block-body');
+  assert(body);
+  body.fire('dblclick', {
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    target: body,
+  });
+  const textarea = descendants(textBlocks[0]!).find((node) => node.tagName === 'textarea');
+  assert(textarea);
+  textarea.value = '';
+  textarea.fire('input', { target: textarea });
+
+  assert.deepEqual(estimatedTexts, []);
+  const meta = descendants(textBlocks[0]!).find((node) =>
+    node.className.includes('inline-edit-meta'),
+  );
+  assert(meta);
+  assert.equal(meta.textContent.includes('SHOULD NOT SHOW'), false);
+});
