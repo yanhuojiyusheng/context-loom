@@ -8,7 +8,7 @@
 
 ## 安装与卸载
 
-Context Loom 在仓库 `extensions/antigravity/` 下提供零依赖的原生 Antigravity 插件（`plugin.json`、`hooks.json`、`hook.mjs` 与 `README.md`）。
+Context Loom 在仓库 `extensions/antigravity/` 下提供零依赖的原生 Antigravity 插件（`plugin.json`、`hooks.json`、`hook.mjs`、`skills/loom/SKILL.md`、`skills/loom/scripts/loom.mjs` 与 `README.md`）。
 
 - **在网页设置页一键接入（推荐）**：
   1. 启动本地 Context Loom 服务（`loom` 或 `npx context-loom`）。
@@ -46,6 +46,16 @@ Context Loom 以严格只读方式自动发现并解析 Antigravity 三端的本
 - **`SessionStart`**：向 `POST http://127.0.0.1:<port>/api/agents/antigravity/hook` 上报 `conversationId`、`cwd`、`workspacePaths`、`transcriptPath` 与 `modelName`。Context Loom 会持久化会话的工作目录映射（`antigravity-meta.json`），重启后依然支持精确工作目录筛选。
 - **`PostInvocation`** 与 **`Stop`**：触发防抖的定向增量同步，每轮模型调用结束后很快刷新网页看板。
 - **严格 fail-open 与仅限回环通信**：`hook.mjs` 仅允许访问 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`（支持回环 `LOOM_URL`），超时 1.2 秒，任何异常下均输出 `{}` 并以状态码 `0` 退出，绝不影响 Antigravity 正常对话。
+
+## 斜杠命令（`/loom`）
+
+安装插件后，Antigravity CLI（`agy`）、App 2.0 与 IDE 会自动将插件内的 `loom` 技能注册为 `/loom` 斜杠命令：
+
+- **`/loom`** 或 **`/loom status`**：检查本地 Context Loom 服务状态、同步当前会话，并输出当前会话直达链接（`http://127.0.0.1:18900/?session=<conversationId>`）。
+- **`/loom open`**：立即同步当前会话并在浏览器中打开（或输出直达链接）。
+- **`/loom sync`**：立即触发一次 Antigravity 本地轨迹同步。
+- **`/loom start`** / **`/loom stop`** / **`/loom restart`**：通过本地 `loom` CLI 启动、停止或重启后台服务。
+- **`/loom help`**：显示 `/loom` 支持的子命令说明。
 
 ## 支持能力与边界
 

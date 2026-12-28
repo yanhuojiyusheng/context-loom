@@ -139,7 +139,14 @@ const HERMES_PLUGIN_FILES = [
   '_state.py',
   'README.md',
 ] as const;
-const ANTIGRAVITY_PLUGIN_FILES = ['plugin.json', 'hooks.json', 'hook.mjs', 'README.md'] as const;
+const ANTIGRAVITY_PLUGIN_FILES = [
+  'plugin.json',
+  'hooks.json',
+  'hook.mjs',
+  'README.md',
+  'skills/loom/SKILL.md',
+  'skills/loom/scripts/loom.mjs',
+] as const;
 const VALID_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const RESERVED_DSH_PROFILE_DIRS = new Set(['node_modules']);
 
@@ -1792,7 +1799,9 @@ export async function toggleAgentIntegration(
         }
         mkdirSync(pluginDir, { recursive: true });
         for (const filename of ANTIGRAVITY_PLUGIN_FILES) {
-          copyFileSync(join(sourceDir, filename), join(pluginDir, filename));
+          const destPath = join(pluginDir, filename);
+          mkdirSync(dirname(destPath), { recursive: true });
+          copyFileSync(join(sourceDir, filename), destPath);
         }
         writeFileSync(markerPath, '# Managed by Context Loom\n', 'utf8');
         const updated = detectAntigravityIntegration(options);

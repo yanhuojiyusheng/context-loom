@@ -88,11 +88,11 @@ Or connect in one click from **Settings → Agent Integrations** (updates `~/.op
 
 ### <a href="https://github.com/yanhuojiyusheng/context-loom/blob/main/docs/antigravity-integration.md" title="Context Loom for Google Antigravity"><img src="https://raw.githubusercontent.com/yanhuojiyusheng/context-loom/main/docs/assets/agent-antigravity.svg" width="28" height="28" alt="Antigravity"></a> Antigravity
 
-Start Context Loom (`loom`) and click **Connect** on the **Antigravity** card under **Settings → Agent Integrations** (installs the managed lifecycle-hook plugin into `~/.gemini/config/plugins/context-loom/`). Context Loom syncs `transcript_full.jsonl` read-only across Antigravity CLI (`agy`), App 2.0, and IDE extensions for exact per-turn tokens, prompt cache hits, thinking, tool calls, compaction boundaries, and subagent lineage.
+Start Context Loom (`loom`) and click **Connect** on the **Antigravity** card under **Settings → Agent Integrations** (installs the managed plugin with lifecycle hooks and the `/loom` skill into `~/.gemini/config/plugins/context-loom/`). Context Loom syncs `transcript_full.jsonl` read-only across Antigravity CLI (`agy`), App 2.0, and IDE extensions for exact per-turn tokens, prompt cache hits, thinking, tool calls, compaction boundaries, and subagent lineage. Run `/loom` or `/loom open` inside Antigravity to check status or jump to the current session.
 
 ### Inspect your first request
 
-1. Run **`/loom open`** in Pi, DSH, or OpenCode, **`/loom`** in Hermes or OpenClaw, or open [http://127.0.0.1:18900](http://127.0.0.1:18900) directly for Codex CLI and Antigravity.
+1. Run **`/loom open`** in Pi, DSH, OpenCode, or Antigravity, **`/loom`** in Hermes or OpenClaw, or open [http://127.0.0.1:18900](http://127.0.0.1:18900) directly for Codex CLI.
 2. Ask your agent to read a file. Once it replies, open the current session in the dashboard.
 3. Select the model request after the tool returned its result to see how many tokens the file took up.
 

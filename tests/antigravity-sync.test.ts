@@ -368,6 +368,50 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
       const childRow = rows.find((r) => r.sessionId === childId);
       assert.equal(childRow?.origin, 'subagent');
       assert.equal(childRow?.parentSession, parentId);
+
+      // 5. Verify bundled `/loom` skill helper script (`skills/loom/scripts/loom.mjs`).
+      const loomSkillScript = join(
+        projectRoot,
+        'extensions',
+        'antigravity',
+        'skills',
+        'loom',
+        'scripts',
+        'loom.mjs',
+      );
+      const statusCmd = await execFileAsync(
+        process.execPath,
+        [loomSkillScript, 'status', '--conversation', appSessionId, '--cwd', hookWorkspace],
+        { env: { ...process.env, LOOM_URL: loomBase }, timeout: 10_000 },
+      );
+      assert.match(statusCmd.stdout, /Context Loom.*is running/);
+      assert.match(
+        statusCmd.stdout,
+        new RegExp(
+          `${loomBase.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/\\?session=${appSessionId}`,
+        ),
+      );
+
+      const openCmd = await execFileAsync(
+        process.execPath,
+        [loomSkillScript, 'open', '--no-browser', '--conversation', appSessionId],
+        { env: { ...process.env, LOOM_URL: loomBase }, timeout: 10_000 },
+      );
+      assert.match(openCmd.stdout, new RegExp(`Open in browser:.*\\?session=${appSessionId}`));
+
+      const helpCmd = await execFileAsync(process.execPath, [loomSkillScript, 'help'], {
+        timeout: 10_000,
+      });
+      assert.match(helpCmd.stdout, /\/loom \[status\]/);
+
+      await assert.rejects(
+        () =>
+          execFileAsync(process.execPath, [loomSkillScript, 'status'], {
+            env: { ...process.env, LOOM_URL: 'https://evil.example' },
+            timeout: 10_000,
+          }),
+        /Refused non-loopback LOOM_URL/,
+      );
     } finally {
       await close(loom);
       await storage.close();
@@ -377,7 +421,7 @@ test('Antigravity multi-surface discovery, transcript parsing, compaction, subag
   }
 });
 
-test('extensions/antigravity manifest and hooks.json meet Antigravity native plugin structure', async () => {
+test('extensions/antigravity manifest, hooks.json, and /loom skill meet Antigravity native plugin structure', async () => {
   const pluginDir = join(projectRoot, 'extensions', 'antigravity');
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -387,10 +431,14 @@ test('extensions/antigravity manifest and hooks.json meet Antigravity native plu
        const dir = process.argv[1];
        const plugin = JSON.parse(fs.readFileSync(dir + '/plugin.json', 'utf8'));
        const hooks = JSON.parse(fs.readFileSync(dir + '/hooks.json', 'utf8'));
+       const skill = fs.readFileSync(dir + '/skills/loom/SKILL.md', 'utf8');
        if (plugin.name !== 'context-loom') throw new Error('bad plugin name');
        const syncHook = hooks['context-loom-sync'];
        if (!syncHook || !Array.isArray(syncHook.SessionStart) || !Array.isArray(syncHook.PostInvocation) || !Array.isArray(syncHook.Stop)) {
          throw new Error('missing expected Antigravity hooks');
+       }
+       if (!/^---\\r?\\nname:\\s*loom\\r?\\n/u.test(skill)) {
+         throw new Error('missing /loom skill frontmatter');
        }
        console.log('AG_PLUGIN_MANIFEST_OK');`,
       pluginDir,

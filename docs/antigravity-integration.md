@@ -8,7 +8,7 @@ Related docs: [Pi Integration, Offline Replay & History Sync](pi-integration.md)
 
 ## Installation and Uninstallation
 
-Context Loom ships a zero-dependency native Antigravity plugin under `extensions/antigravity/` (`plugin.json`, `hooks.json`, `hook.mjs`, and `README.md`).
+Context Loom ships a zero-dependency native Antigravity plugin under `extensions/antigravity/` (`plugin.json`, `hooks.json`, `hook.mjs`, `skills/loom/SKILL.md`, `skills/loom/scripts/loom.mjs`, and `README.md`).
 
 - **One-click connect from the Web UI (recommended)**:
   1. Start Context Loom locally (`loom` or `npx context-loom`).
@@ -46,6 +46,16 @@ The bundled Antigravity plugin registers three lightweight, fail-open `command` 
 - **`SessionStart`**: reports `conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, and `modelName` to `POST http://127.0.0.1:<port>/api/agents/antigravity/hook`. Context Loom caches the session's workspace `cwd` (`antigravity-meta.json`) so workspace filtering works across restarts.
 - **`PostInvocation`** and **`Stop`**: trigger a debounced targeted incremental sync of that conversation's transcript so the Web UI refreshes shortly after each model step finishes.
 - **Strict fail-open and loopback-only**: `hook.mjs` only communicates with `http://127.0.0.1:<port>` or `http://localhost:<port>` (honoring loopback `LOOM_URL`), enforces a 1.2s timeout, always writes `{}` to `stdout`, and exits `0` when Context Loom is offline.
+
+## Slash Command (`/loom`)
+
+Installing the plugin automatically exposes the `/loom` skill as a slash command across Antigravity CLI (`agy`), App 2.0, and IDE:
+
+- **`/loom`** or **`/loom status`**: checks local Context Loom server health, syncs the current conversation, and prints the direct session dashboard URL (`http://127.0.0.1:18900/?session=<conversationId>`).
+- **`/loom open`**: syncs the current conversation and opens it in your browser (or prints the direct URL).
+- **`/loom sync`**: triggers an immediate Antigravity transcript sync.
+- **`/loom start`** / **`/loom stop`** / **`/loom restart`**: manages the local Context Loom background service via the `loom` CLI.
+- **`/loom help`**: shows available `/loom` subcommands.
 
 ## Capabilities and Boundaries
 

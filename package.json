@@ -79,6 +79,8 @@
     "extensions/antigravity/hooks.json",
     "extensions/antigravity/hook.mjs",
     "extensions/antigravity/README.md",
+    "extensions/antigravity/skills/loom/SKILL.md",
+    "extensions/antigravity/skills/loom/scripts/loom.mjs",
     "dist/extensions/**/*.js",
     "dist/src/**/*.js",
     "dist/src/prices.json",
