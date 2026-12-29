@@ -117,6 +117,8 @@ function printHelp(): void {
       'Usage: pnpm test [-- [options] [files...]]',
       '       node scripts/test.ts [options] [files...]',
       '',
+      'Default mode prints minimal progress and only shows full details on failure.',
+      '',
       'Options:',
       '  -v, --verbose                 Print full test output (spec reporter + logs)',
       '  -j, --concurrency <n>         Parallel worker processes (default: CPU cores)',
@@ -344,7 +346,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Compact mode: buffer per-file output and only print failures + 1-line summary.
+  // Compact mode: buffer per-file output, show minimal progress, and only print details on failure.
   const fileOutput = new Map<string, string>();
   const failures: FailureRecord[] = [];
   let passed = 0;
@@ -355,70 +357,144 @@ async function main(): Promise<void> {
   let coverageLine: string | undefined;
   const suiteFailures: FailureRecord[] = [];
 
-  for await (const event of stream) {
-    switch (event.type) {
-      case 'test:stdout':
-      case 'test:stderr': {
-        const key = event.data.file ? canonicalFile(event.data.file) : '(global)';
-        fileOutput.set(key, appendBounded(fileOutput.get(key) ?? '', event.data.message));
-        break;
-      }
-      case 'test:pass': {
-        if (!sawSummary && event.data.details.type !== 'suite') {
-          if (event.data.skip !== undefined) skipped++;
-          else passed++;
-        }
-        break;
-      }
-      case 'test:fail': {
-        const absFile = event.data.file ? canonicalFile(event.data.file) : undefined;
-        const record: FailureRecord = {
-          file: absFile,
-          line: event.data.line,
-          column: event.data.column,
-          name: event.data.name,
-          durationMs: event.data.details.duration_ms,
-          error: event.data.details.error,
-        };
-        if (event.data.details.type === 'suite') {
-          // Node emits an aggregate suite failure for failing subtests; the failed
-          // subtests are already recorded individually. Hook and other suite-level
-          // failures are not included in Node 24's global summary counts.
-          const failureType =
-            typeof record.error === 'object' &&
-            record.error !== null &&
-            'failureType' in record.error
-              ? (record.error as { failureType?: unknown }).failureType
-              : undefined;
-          if (failureType !== 'subtestsFailed') suiteFailures.push(record);
+  const isTTY = Boolean(process.stdout.isTTY) && process.env.TERM !== 'dumb' && !process.env.CI;
+  const totalFiles = ordered.length;
+  let completedFiles = 0;
+  const activeFiles = new Set<string>();
+  let progressVisible = false;
+  let lastProgressAt = startedAt;
+  let lastFileAt = startedAt;
+
+  const formatProgressLine = (includeRunning = false): string => {
+    const elapsed = formatDuration(performance.now() - startedAt);
+    const counts = failedCount > 0 ? `${passed} passed, ${failedCount} failed` : `${passed} passed`;
+    let line = `[${completedFiles}/${totalFiles} files] ${counts} (${elapsed})`;
+    if (includeRunning && activeFiles.size > 0) {
+      const sample = [...activeFiles].slice(0, 2).join(', ');
+      const extra = activeFiles.size > 2 ? ` +${activeFiles.size - 2}` : '';
+      line += ` · running: ${sample}${extra}`;
+    }
+    return line;
+  };
+
+  const clearProgressLine = (): void => {
+    if (!progressVisible) return;
+    process.stdout.write('\r\x1b[2K');
+    progressVisible = false;
+  };
+
+  const renderProgress = (force = false, includeRunning = false): void => {
+    const now = performance.now();
+    if (isTTY) {
+      if (!force && now - lastProgressAt < 250) return;
+      lastProgressAt = now;
+      const cols = process.stdout.columns || 80;
+      const raw = formatProgressLine(includeRunning);
+      const clipped = raw.length >= cols ? raw.slice(0, Math.max(1, cols - 1)) : raw;
+      process.stdout.write(`\r\x1b[2K${clipped}`);
+      progressVisible = true;
+      return;
+    }
+    if ((totalFiles <= 1 || completedFiles >= totalFiles) && !includeRunning) return;
+    const minIntervalMs = includeRunning ? 15_000 : 5_000;
+    if (!force && now - lastProgressAt < minIntervalMs) return;
+    lastProgressAt = now;
+    process.stdout.write(`${formatProgressLine(includeRunning)}\n`);
+  };
+
+  const heartbeat = setInterval(() => {
+    const now = performance.now();
+    const stalled = now - lastFileAt >= 15_000;
+    if (isTTY) {
+      if (now - lastProgressAt >= 1_000) renderProgress(true, stalled);
+    } else if (stalled && now - lastProgressAt >= 15_000) {
+      renderProgress(true, true);
+    }
+  }, 1_000);
+  heartbeat.unref();
+
+  try {
+    for await (const event of stream) {
+      switch (event.type) {
+        case 'test:start': {
+          if (event.data.file) {
+            activeFiles.add(relative(root, canonicalFile(event.data.file)));
+          }
           break;
         }
-        if (!sawSummary) failedCount++;
-        failures.push(record);
-        break;
-      }
-      case 'test:summary': {
-        if (event.data.file) {
-          const absFile = canonicalFile(event.data.file);
-          fileDurations.set(relative(root, absFile), event.data.duration_ms);
-          if (event.data.success) fileOutput.delete(absFile);
-        } else {
-          sawSummary = true;
-          summarySuccess = event.data.success;
-          passed = event.data.counts.passed;
-          failedCount = event.data.counts.failed + event.data.counts.cancelled;
-          skipped = event.data.counts.skipped + event.data.counts.todo;
+        case 'test:stdout':
+        case 'test:stderr': {
+          const key = event.data.file ? canonicalFile(event.data.file) : '(global)';
+          fileOutput.set(key, appendBounded(fileOutput.get(key) ?? '', event.data.message));
+          break;
         }
-        break;
+        case 'test:pass': {
+          if (!sawSummary && event.data.details.type !== 'suite') {
+            if (event.data.skip !== undefined) skipped++;
+            else passed++;
+          }
+          if (isTTY) renderProgress();
+          break;
+        }
+        case 'test:fail': {
+          const absFile = event.data.file ? canonicalFile(event.data.file) : undefined;
+          const record: FailureRecord = {
+            file: absFile,
+            line: event.data.line,
+            column: event.data.column,
+            name: event.data.name,
+            durationMs: event.data.details.duration_ms,
+            error: event.data.details.error,
+          };
+          if (event.data.details.type === 'suite') {
+            // Node emits an aggregate suite failure for failing subtests; the failed
+            // subtests are already recorded individually. Hook and other suite-level
+            // failures are not included in Node 24's global summary counts.
+            const failureType =
+              typeof record.error === 'object' &&
+              record.error !== null &&
+              'failureType' in record.error
+                ? (record.error as { failureType?: unknown }).failureType
+                : undefined;
+            if (failureType !== 'subtestsFailed') suiteFailures.push(record);
+            break;
+          }
+          if (!sawSummary) failedCount++;
+          failures.push(record);
+          if (isTTY) renderProgress();
+          break;
+        }
+        case 'test:summary': {
+          if (event.data.file) {
+            const absFile = canonicalFile(event.data.file);
+            const relFile = relative(root, absFile);
+            fileDurations.set(relFile, event.data.duration_ms);
+            activeFiles.delete(relFile);
+            completedFiles++;
+            lastFileAt = performance.now();
+            if (event.data.success) fileOutput.delete(absFile);
+            renderProgress();
+          } else {
+            sawSummary = true;
+            summarySuccess = event.data.success;
+            passed = event.data.counts.passed;
+            failedCount = event.data.counts.failed + event.data.counts.cancelled;
+            skipped = event.data.counts.skipped + event.data.counts.todo;
+          }
+          break;
+        }
+        case 'test:coverage': {
+          const totals = event.data.summary.totals;
+          coverageLine = `COVERAGE lines ${totals.coveredLinePercent.toFixed(1)}% · branches ${totals.coveredBranchPercent.toFixed(1)}% · funcs ${totals.coveredFunctionPercent.toFixed(1)}%`;
+          break;
+        }
+        default:
+          break;
       }
-      case 'test:coverage': {
-        const totals = event.data.summary.totals;
-        coverageLine = `COVERAGE lines ${totals.coveredLinePercent.toFixed(1)}% · branches ${totals.coveredBranchPercent.toFixed(1)}% · funcs ${totals.coveredFunctionPercent.toFixed(1)}%`;
-        break;
-      }
-      default:
-        break;
     }
+  } finally {
+    clearInterval(heartbeat);
+    clearProgressLine();
   }
 
   if (fileDurations.size > 0 && !options.patterns.length) {
