@@ -26,6 +26,9 @@ class FakeElement {
   setAttribute(name: string, value: string) {
     this.attrs.set(name, value);
   }
+  getAttribute(name: string) {
+    return this.attrs.get(name) ?? null;
+  }
   replaceChildren(...children: FakeElement[]) {
     this.children = children;
     this.textContent = '';
@@ -811,6 +814,19 @@ test('设置页自动检测 Agent 安装状态并支持一键接入/断开与重
   const shell = page.children[0];
   assert.equal(shell?.children[1], agentsCard, 'Agent 接入卡片应位于设置页最顶端');
   assert.match(page.text(), /已检测 2 个 · 已接入 0 个/);
+
+  // Agent Integrations section starts collapsed by default and expands on toggle.
+  const agentsBody = page.findById('settings-agent-integrations-body');
+  const agentsToggle = page.findById('setting-agents-toggle');
+  assert.ok(agentsBody && agentsToggle);
+  assert.equal(agentsBody.hidden, true, 'Agent 接入默认应收起');
+  assert.equal(agentsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(agentsToggle.text(), '展开');
+  agentsToggle.click();
+  assert.equal(page.findById('settings-agent-integrations-body')?.hidden, false);
+  assert.equal(page.findById('setting-agents-toggle')?.getAttribute('aria-expanded'), 'true');
+  assert.equal(page.findById('setting-agents-toggle')?.text(), '收起');
+
   assert.match(page.text(), /\/usr\/local\/bin\/pi/);
   assert.match(page.text(), /\/usr\/local\/bin\/dsh/);
 

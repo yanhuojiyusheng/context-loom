@@ -41,6 +41,7 @@ let currentAgents: AgentIntegrationStatus[] | null = null;
 let agentsError: string | null = null;
 let loadingSettings = false;
 let loadingAgents = false;
+let agentsSectionExpanded = false;
 let savingSettings = false;
 let templateDraftValue: string | null = null;
 let proxyUpstreamDraft: string = PROXY_PRESETS[0].url;
@@ -70,6 +71,7 @@ export async function openSettingsPage(): Promise<void> {
   const btn = document.getElementById('settings-btn');
   if (!page) return;
   settingsOpen = true;
+  agentsSectionExpanded = false;
   templateDraftValue = null;
   if (btn) btn.setAttribute('aria-pressed', 'true');
   const home = document.getElementById('home');
@@ -1037,8 +1039,11 @@ function renderAgentIntegrationsCard(): HTMLElement | null {
         connectedCount > 0 ? 'settings-badge is-ok' : 'settings-badge is-muted',
       ),
     );
+  } else if (agentsError) {
+    headLeft.append(node('span', t('检测失败', 'Detection failed'), 'settings-badge is-warn'));
   }
 
+  const headActions = node('div', undefined, 'settings-card-head-actions');
   const detectBtn = node(
     'button',
     loadingAgents ? t('检测中…', 'Detecting…') : t('重新检测', 'Re-detect'),
@@ -1050,10 +1055,28 @@ function renderAgentIntegrationsCard(): HTMLElement | null {
   detectBtn.addEventListener('click', () => {
     void reloadAgentIntegrations(true);
   });
-  cardHead.append(headLeft, detectBtn);
 
-  card.append(
-    cardHead,
+  const toggleBtn = node(
+    'button',
+    agentsSectionExpanded ? t('收起', 'Collapse') : t('展开', 'Expand'),
+    'settings-copy-btn settings-collapse-btn',
+  ) as HTMLButtonElement;
+  toggleBtn.id = 'setting-agents-toggle';
+  toggleBtn.type = 'button';
+  toggleBtn.setAttribute('aria-expanded', String(agentsSectionExpanded));
+  toggleBtn.setAttribute('aria-controls', 'settings-agent-integrations-body');
+  toggleBtn.addEventListener('click', () => {
+    agentsSectionExpanded = !agentsSectionExpanded;
+    renderSettingsPage(true);
+  });
+
+  headActions.append(detectBtn, toggleBtn);
+  cardHead.append(headLeft, headActions);
+
+  const body = node('div', undefined, 'settings-agent-body');
+  body.id = 'settings-agent-integrations-body';
+  body.hidden = !agentsSectionExpanded;
+  body.append(
     node(
       'p',
       t(
@@ -1065,7 +1088,7 @@ function renderAgentIntegrationsCard(): HTMLElement | null {
   );
 
   if (agentsError) {
-    card.append(
+    body.append(
       node(
         'div',
         t(`检测本机 Agent 失败：${agentsError}`, `Failed to detect local agents: ${agentsError}`),
@@ -1079,9 +1102,10 @@ function renderAgentIntegrationsCard(): HTMLElement | null {
     for (const agent of currentAgents) {
       list.append(renderAgentIntegrationItem(agent));
     }
-    card.append(list);
+    body.append(list);
   }
 
+  card.append(cardHead, body);
   return card;
 }
 

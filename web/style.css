@@ -4578,6 +4578,30 @@ p.request-metadata {
   gap: 10px;
   flex-wrap: wrap;
 }
+.settings-card-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-agent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.settings-agent-body[hidden] {
+  display: none;
+}
+.settings-collapse-btn::after {
+  content: "▾";
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 11px;
+  transition: transform 0.15s ease;
+}
+.settings-collapse-btn[aria-expanded="true"]::after {
+  transform: rotate(180deg);
+}
 .settings-card-title {
   margin: 0;
   font-size: 16px;
