@@ -13,6 +13,7 @@
 
 ### Changed
 
+- First-time and incremental history sync now imports sessions newest-first, eliminates $O(N^2)$ per-turn live-capture dedup scans with a dedicated non-history partial index (`records_live_session`), flushes each synced session directly into the Home index as soon as it finishes, and displays a live sync progress banner on the Home page while Pi or any Agent adapter is syncing.
 - Settings page now collapses **Agent Integrations** and the path/CLI details section of **Service & Storage** by default (showing the summary badges and storage metric tiles at a glance), with header toggles to expand them on demand.
 - New response payloads (`records.response` / `raw_response`) >= 8 KiB are now stored as whole zstd-compressed objects instead of 2–32 KiB CDC chunks (improving SSE stream compression by ~40% while avoiding per-chunk index bloat), `records.summary` no longer duplicates `usage` already stored in `records.response_usage` (transparently restored on read), and the redundant `records_session` prefix index is removed.
 

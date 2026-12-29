@@ -12,6 +12,7 @@ import type {
 
 const DEFAULT_AGENT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const AGENT_IMPORT_BATCH_SIZE = 16;
+const AGENT_EAGER_HOME_FLUSH_TURNS = AGENT_IMPORT_BATCH_SIZE * 4;
 
 export interface AgentSyncScanOptions {
   agent?: KnownAgentId;
@@ -225,10 +226,49 @@ class SingleAgentSyncRunner {
     const failures: AgentSyncFailure[] = [];
     let completed = 0;
     let failed = 0;
-    this.state = { phase: 'scanning', completed: 0, failed: 0, error: null, failures: [] };
+    let total = 0;
+    this.state = {
+      phase: 'scanning',
+      completed: 0,
+      total: 0,
+      failed: 0,
+      error: null,
+      failures: [],
+    };
+
+    const flushHomeSession = async (sessionId: string): Promise<void> => {
+      if (this.stopped || typeof this.storage.refreshHomeSessions !== 'function') return;
+      await this.storage.refreshHomeSessions([sessionId], 'background').catch(() => {});
+    };
+    const updateScanningProgress = () => {
+      this.state = {
+        phase: 'scanning',
+        completed,
+        total,
+        failed,
+        error: failures[0]?.error ?? null,
+        failures: [...failures],
+      };
+    };
 
     try {
-      const { artifacts, missingRoots, partialRoots } = await this.adapter.discover();
+      const {
+        artifacts: discoveredArtifacts,
+        missingRoots,
+        partialRoots,
+      } = await this.adapter.discover();
+      // Sync the most recently active sessions first so the Home table populates recent work
+      // within seconds instead of waiting behind older historical archives.
+      const artifacts = [...discoveredArtifacts].sort(
+        (a, b) =>
+          b.mtimeMs - a.mtimeMs ||
+          a.path.localeCompare(b.path) ||
+          a.sourceId.localeCompare(b.sourceId),
+      );
+      total = options.sessionId
+        ? artifacts.filter((a) => !a.sessionId || a.sessionId === options.sessionId).length
+        : artifacts.length;
+      updateScanningProgress();
       const missingRootSet = new Set(missingRoots);
       const partialRootSet = new Set(partialRoots ?? []);
       if (partialRootSet.size > 0) {
@@ -395,15 +435,18 @@ class SingleAgentSyncRunner {
             try {
               await this.storage.upsertAgentSource(sourceInputFromExisting(existing, artifactCwd));
               changed = true;
+              await flushHomeSession(existing.sessionId);
             } catch (error) {
               failed++;
               const message = error instanceof Error ? error.message : String(error);
               failures.push({ root: artifact.root, path: artifact.path, error: message });
               this.onWarning?.(`[${agent}-sync] Failed to update ${artifact.path}: ${message}`);
+              updateScanningProgress();
               continue;
             }
           }
           completed++;
+          if (completed % 16 === 0 || completed === total) updateScanningProgress();
           continue;
         }
 
@@ -479,16 +522,25 @@ class SingleAgentSyncRunner {
 
           if (sourceStatus === 'skipped-cleaned') {
             completed++;
+            if (completed % 16 === 0 || completed === total) updateScanningProgress();
             continue;
           }
 
           changed = true;
+          if (session.turns.length > AGENT_EAGER_HOME_FLUSH_TURNS) {
+            // Surface large sessions on the Home table immediately using agent_sources metadata
+            // while their turns stream into SQLite in bounded batches.
+            await flushHomeSession(session.sessionId);
+          }
           let importComplete = false;
           try {
             for (let i = 0; i < session.turns.length; i += AGENT_IMPORT_BATCH_SIZE) {
               if (this.stopped) break;
               const batch = session.turns.slice(i, i + AGENT_IMPORT_BATCH_SIZE);
               await this.storage.importAgentRequests(batch);
+              if (i + AGENT_IMPORT_BATCH_SIZE < session.turns.length) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
             }
             importComplete = !this.stopped;
           } finally {
@@ -514,14 +566,9 @@ class SingleAgentSyncRunner {
           }
           if (!importComplete) break;
 
+          await flushHomeSession(session.sessionId);
           completed++;
-          this.state = {
-            phase: 'scanning',
-            completed,
-            failed,
-            error: failures[0]?.error ?? null,
-            failures: [...failures],
-          };
+          updateScanningProgress();
         } catch (error) {
           failed++;
           const message = error instanceof Error ? error.message : String(error);
@@ -533,6 +580,7 @@ class SingleAgentSyncRunner {
             failedAt: new Date().toISOString(),
           });
           this.onWarning?.(`History sync (${agent}) failed for ${artifact.path}: ${message}`);
+          updateScanningProgress();
         }
       }
 

@@ -921,6 +921,60 @@ header span {
 .session-selection-hint {
   font-size: var(--text-xs);
 }
+.home-sync-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.home-sync-progress[hidden] {
+  display: none;
+}
+.home-sync-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--text-sm);
+}
+.home-sync-progress-text {
+  color: var(--ink);
+}
+.home-sync-progress-pct {
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.home-sync-progress-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-soft);
+  overflow: hidden;
+}
+.home-sync-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.home-sync-progress-fill.is-indeterminate {
+  width: 36%;
+  animation: home-sync-slide 1.25s ease-in-out infinite;
+}
+@keyframes home-sync-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
 .session-search {
   display: flex;
   align-items: center;

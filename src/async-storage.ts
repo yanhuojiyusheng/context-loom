@@ -737,8 +737,11 @@ export class AsyncStorage {
   ): Promise<ReturnType<Storage['purgeExpiredTrash']>> {
     return this.call('purgeExpiredTrash', args, 'background');
   }
-  refreshHomeSessions(sessions: string[]): Promise<void> {
-    return this.call('refreshHomeSessions', [sessions], 'interactive');
+  refreshHomeSessions(
+    sessions: string[],
+    priority: StoragePriority = 'interactive',
+  ): Promise<void> {
+    return this.call('refreshHomeSessions', [sessions], priority);
   }
   bindPiRoot(
     ...args: Parameters<Storage['bindPiRoot']>

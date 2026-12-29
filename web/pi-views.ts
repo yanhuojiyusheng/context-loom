@@ -1,3 +1,4 @@
+import { agentDisplayLabel } from './agent-icon.js';
 import {
   appendBatched,
   appendState,
@@ -89,6 +90,7 @@ export const piState: {
   barKey: string;
   syncKey: string;
   latestSyncStatus: PiSyncStatus | null;
+  syncWasBusy: boolean;
   syncStarting: boolean;
   syncFailuresExpanded: boolean;
   syncActionError: string;
@@ -120,6 +122,7 @@ export const piState: {
   barKey: '',
   syncKey: '',
   latestSyncStatus: null,
+  syncWasBusy: false,
   syncStarting: false,
   syncFailuresExpanded: false,
   syncActionError: '',
@@ -849,6 +852,106 @@ export function piActionButton(label: string, source: PiSource, action: string):
   return button;
 }
 
+interface SyncProgressSummary {
+  busy: boolean;
+  activeLabels: string[];
+  completed: number;
+  total: number;
+  hasTotal: boolean;
+}
+
+function isSyncPhaseBusy(phase: string | undefined): boolean {
+  return phase === 'scanning' || phase === 'importing';
+}
+
+function summarizeSyncProgress(status: PiSyncStatus | null): SyncProgressSummary {
+  if (!status) {
+    return { busy: false, activeLabels: [], completed: 0, total: 0, hasTotal: false };
+  }
+  const activeLabels: string[] = [];
+  let completed = 0;
+  let total = 0;
+  let allHaveTotal = true;
+
+  const collect = (label: string, entry: PiSyncStatus | undefined) => {
+    if (!entry || !isSyncPhaseBusy(entry.phase)) return;
+    activeLabels.push(label);
+    const done =
+      typeof entry.completed === 'number' && Number.isFinite(entry.completed) && entry.completed > 0
+        ? Math.trunc(entry.completed)
+        : 0;
+    completed += done;
+    if (typeof entry.total === 'number' && Number.isFinite(entry.total) && entry.total > 0) {
+      total += Math.trunc(entry.total);
+    } else {
+      allHaveTotal = false;
+    }
+  };
+
+  collect('Pi', status);
+  if (status.agents && typeof status.agents === 'object') {
+    for (const [agentKey, agentStatus] of Object.entries(status.agents)) {
+      collect(agentDisplayLabel(agentKey), agentStatus);
+    }
+  } else if (status.dsh) {
+    collect('DSH', status.dsh);
+  }
+
+  const busy = activeLabels.length > 0;
+  return {
+    busy,
+    activeLabels,
+    completed,
+    total,
+    hasTotal: busy && allHaveTotal && total > 0,
+  };
+}
+
+function renderHomeSyncProgress(summary: SyncProgressSummary): void {
+  const banner = document.getElementById('home-sync-progress');
+  if (!banner) return;
+  banner.hidden = !summary.busy;
+  if (!summary.busy) {
+    banner.replaceChildren();
+    return;
+  }
+  const sourcesText = summary.activeLabels.join(t('、', ', '));
+  const detailText = summary.hasTotal
+    ? t(
+        `正在同步历史会话（${sourcesText}）：已同步 ${Math.min(summary.completed, summary.total)} / ${summary.total} · 已同步的会话会实时显示在下方`,
+        `Syncing session history (${sourcesText}): ${Math.min(summary.completed, summary.total)} / ${summary.total} synced · synced sessions appear below as they finish`,
+      )
+    : summary.completed > 0
+      ? t(
+          `正在同步历史会话（${sourcesText}）：已同步 ${summary.completed} 个 · 已同步的会话会实时显示在下方`,
+          `Syncing session history (${sourcesText}): ${summary.completed} synced · synced sessions appear below as they finish`,
+        )
+      : t(
+          `正在扫描本地历史会话（${sourcesText}）… 已同步的会话会实时显示在下方`,
+          `Scanning local session history (${sourcesText})… synced sessions appear below as they finish`,
+        );
+
+  const head = node('div', undefined, 'home-sync-progress-head');
+  head.append(node('span', detailText, 'home-sync-progress-text'));
+  if (summary.hasTotal) {
+    const pct = Math.min(100, Math.max(0, Math.round((summary.completed / summary.total) * 100)));
+    head.append(node('span', `${pct}%`, 'home-sync-progress-pct mono'));
+  }
+
+  const track = node('div', undefined, 'home-sync-progress-track');
+  const fill = node(
+    'div',
+    undefined,
+    summary.hasTotal ? 'home-sync-progress-fill' : 'home-sync-progress-fill is-indeterminate',
+  );
+  if (summary.hasTotal) {
+    const pct = Math.min(100, Math.max(0, Math.round((summary.completed / summary.total) * 100)));
+    fill.style.width = `${pct}%`;
+  }
+  track.append(fill);
+  banner.replaceChildren(head, track);
+}
+
 export function renderPiSync(status: PiSyncStatus | null): void {
   piState.latestSyncStatus = status;
   const panel = el('pi-hidden-sessions');
@@ -858,7 +961,15 @@ export function renderPiSync(status: PiSyncStatus | null): void {
       ? piEnv.getHomeHiddenSources()
       : piState.sources.filter((item) => item.hidden);
   panel.hidden = hiddenSources.length === 0;
-  const busy = status?.phase === 'scanning' || status?.phase === 'importing';
+  const progress = summarizeSyncProgress(status);
+  const busy = progress.busy;
+  renderHomeSyncProgress(progress);
+  const wasBusy = piState.syncWasBusy;
+  piState.syncWasBusy = busy;
+  if (wasBusy && !busy && piEnv.getSessionId() === null) {
+    piEnv.onRefreshHomeCosts();
+    void piEnv.onRefresh();
+  }
   const synchronize = async (
     button: HTMLButtonElement,
     body: { mode: 'all' | 'failed'; root?: string; path?: string },
@@ -883,9 +994,7 @@ export function renderPiSync(status: PiSyncStatus | null): void {
       updatePiSyncError(null);
     } finally {
       piState.syncStarting = false;
-      const running =
-        piState.latestSyncStatus?.phase === 'scanning' ||
-        piState.latestSyncStatus?.phase === 'importing';
+      const running = summarizeSyncProgress(piState.latestSyncStatus).busy;
       button.disabled = running;
       for (const root of [el('pi-sync'), el('pi-sync-failures')])
         for (const current of root.querySelectorAll<HTMLButtonElement>('button'))

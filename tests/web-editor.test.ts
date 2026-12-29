@@ -21,6 +21,7 @@ class FakeElement {
   id = '';
   name = '';
   maxLength = 0;
+  style: Record<string, string> = {};
   children: FakeElement[] = [];
   private attrs = new Map<string, string>();
   setAttribute(name: string, value: string) {
@@ -1731,4 +1732,93 @@ test('changed:false 且无错误/跳过原因时隐藏应用差异横幅', async
   assert.ok(editor.buildAppliedEditBanner('r1', false, base));
   assert.equal(editor.buildAppliedEditBanner('r1', false, base, false), null);
   assert.equal(editor.buildAppliedEditBanner('r1', false, { ...base, changed: true }, false), null);
+});
+
+test('首页同步进度横幅在 Pi 或任意 Agent 同步时实时展示进度，完成后自动收起并触发刷新', async () => {
+  const source = await loadWebAppSource(new URL('../web/pi-views.ts', import.meta.url));
+  const elements = new Map<string, FakeElement>();
+  const documentStub = {
+    getElementById(id: string) {
+      let element = elements.get(id);
+      if (!element) {
+        element = new FakeElement();
+        elements.set(id, element);
+      }
+      return element;
+    },
+    createElement: () => new FakeElement(),
+    createElementNS: () => new FakeElement(),
+    visibilityState: 'visible',
+  };
+  const sandbox: Record<string, unknown> = {
+    AbortSignal,
+    AbortController,
+    URLSearchParams,
+    document: documentStub,
+    fetch: async () => ok({}),
+  };
+  runWebApp(`${source}\nglobalThis.__piViews = __exports;`, sandbox);
+  const piViews = sandbox.__piViews as typeof import('../web/pi-views.ts');
+
+  let refreshes = 0;
+  let costRefreshes = 0;
+  piViews.piEnv.getSessionId = () => null;
+  piViews.piEnv.getHomeHiddenSources = () => [];
+  piViews.piEnv.onRefresh = async () => {
+    refreshes += 1;
+  };
+  piViews.piEnv.onRefreshHomeCosts = () => {
+    costRefreshes += 1;
+  };
+
+  // Multi-agent determinate progress
+  piViews.renderPiSync({
+    phase: 'idle',
+    completed: 0,
+    failed: 0,
+    error: null,
+    agents: {
+      hermes: { phase: 'scanning', completed: 10, total: 40, failed: 0, error: null },
+      antigravity: { phase: 'scanning', completed: 5, total: 10, failed: 0, error: null },
+    },
+  });
+  const banner = elements.get('home-sync-progress');
+  const syncBox = elements.get('pi-sync');
+  assert.ok(banner && syncBox);
+  assert.equal(banner.hidden, false);
+  assert.match(banner.text(), /Hermes/);
+  assert.match(banner.text(), /Antigravity/);
+  assert.match(banner.text(), /15 \/ 50/);
+  assert.match(banner.text(), /30%/);
+  assert.equal(syncBox.children[0]?.text(), '同步中…');
+  assert.equal(syncBox.children[0]?.disabled, true);
+
+  // Indeterminate discovery state (total === 0)
+  piViews.renderPiSync({
+    phase: 'scanning',
+    completed: 0,
+    total: 0,
+    failed: 0,
+    error: null,
+    agents: {},
+  });
+  assert.equal(banner.hidden, false);
+  assert.match(banner.text(), /正在扫描本地历史会话/);
+
+  // Transition back to idle hides banner and triggers one Home refresh
+  piViews.renderPiSync({
+    phase: 'idle',
+    completed: 50,
+    failed: 0,
+    error: null,
+    agents: {
+      hermes: { phase: 'idle', completed: 40, failed: 0, error: null },
+      antigravity: { phase: 'idle', completed: 10, failed: 0, error: null },
+    },
+  });
+  assert.equal(banner.hidden, true);
+  assert.equal(syncBox.children[0]?.text(), '立即同步');
+  assert.equal(syncBox.children[0]?.disabled, false);
+  assert.equal(refreshes, 1);
+  assert.equal(costRefreshes, 1);
 });

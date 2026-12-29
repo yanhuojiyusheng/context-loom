@@ -724,7 +724,12 @@ type Store = Pick<
   | 'getPiSyncState'
   | 'setPiSyncState'
 > &
-  Partial<Pick<AsyncStorage, 'importPiRequest' | 'importPiRequests' | 'listPiEntriesBatch'>>;
+  Partial<
+    Pick<
+      AsyncStorage,
+      'importPiRequest' | 'importPiRequests' | 'listPiEntriesBatch' | 'refreshHomeSessions'
+    >
+  >;
 export type PiSyncOptions = {
   roots: string[];
   /** Entry mode is retained for reading/testing legacy imports; production uses requests. */
@@ -889,6 +894,7 @@ export class PiSync {
   private readonly maxFileBytes: number;
   private readonly batchEntries: number;
   private readonly maxFiles: number;
+  private liveTotal: number | undefined;
   private readonly committed = new Map<string, { hash: string; path: string; root: string }>();
   private readonly verifiedFiles = new Map<
     string,
@@ -954,30 +960,34 @@ export class PiSync {
     this.timer.unref();
   }
   async status(): Promise<PiSyncState | undefined> {
+    const withLiveTotal = (status: PiSyncState): PiSyncState =>
+      this.liveTotal !== undefined ? { ...status, total: this.liveTotal } : status;
     const wasRunning = Boolean(this.running);
     let saved = await this.storage.getPiSyncState();
     if (this.running) {
-      if (saved && (saved.phase === 'scanning' || saved.phase === 'importing')) return saved;
-      return {
+      if (saved && (saved.phase === 'scanning' || saved.phase === 'importing'))
+        return withLiveTotal(saved);
+      return withLiveTotal({
         phase: 'scanning',
         completed: saved?.completed ?? 0,
         failed: saved?.failed ?? 0,
         error: saved?.error ?? null,
         ...(saved?.failures ? { failures: saved.failures } : {}),
-      };
+      });
     }
     if (wasRunning && saved && (saved.phase === 'scanning' || saved.phase === 'importing')) {
       // The scan finished while we were awaiting the first snapshot; re-read its final state.
       saved = await this.storage.getPiSyncState();
       if (this.running) {
-        if (saved && (saved.phase === 'scanning' || saved.phase === 'importing')) return saved;
-        return {
+        if (saved && (saved.phase === 'scanning' || saved.phase === 'importing'))
+          return withLiveTotal(saved);
+        return withLiveTotal({
           phase: 'scanning',
           completed: saved?.completed ?? 0,
           failed: saved?.failed ?? 0,
           error: saved?.error ?? null,
           ...(saved?.failures ? { failures: saved.failures } : {}),
-        };
+        });
       }
     }
     if (!saved || (saved.phase !== 'scanning' && saved.phase !== 'importing')) return saved;
@@ -1031,6 +1041,7 @@ export class PiSync {
       this.closeFileWorker();
       this.running = undefined;
       this.runningFullScan = false;
+      this.liveTotal = undefined;
       this.startPriorityScan();
     });
     return this.running;
@@ -1568,6 +1579,7 @@ export class PiSync {
         if (source.status !== 'cleaned' && !previousByPath.has(key))
           previousByPath.set(key, source);
       }
+      let discoveredTotal = 0;
       for (const configured of this.options.roots) {
         if (this.stopped) break;
         if (retry && !retry.some((item) => item.root === configured)) continue;
@@ -1600,6 +1612,10 @@ export class PiSync {
                   this.trackRetiringWorker,
                 );
           const { paths, limited } = discovery;
+          if (!verification && mode !== 'active') {
+            discoveredTotal += paths.length;
+            this.liveTotal = discoveredTotal;
+          }
           inspected.push(...discovery.inspected);
           if (limited) {
             rootComplete = false;
@@ -1968,6 +1984,7 @@ export class PiSync {
         counts.set(sessionId, set);
       }
       state.phase = 'importing';
+      this.liveTotal = candidates.length;
       await update();
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
       while (candidates.length) {
@@ -2408,6 +2425,11 @@ export class PiSync {
               path: candidate.path,
               root: candidate.root,
             });
+            if (!this.stopped && typeof this.storage.refreshHomeSessions === 'function') {
+              await this.storage
+                .refreshHomeSessions([metadata.sessionId], 'background')
+                .catch(() => {});
+            }
             state.completed++;
             completeSource();
             await update();
@@ -2431,6 +2453,11 @@ export class PiSync {
               path: candidate.path,
               root: candidate.root,
             });
+          if (!this.stopped && typeof this.storage.refreshHomeSessions === 'function') {
+            await this.storage
+              .refreshHomeSessions([metadata.sessionId], 'background')
+              .catch(() => {});
+          }
           state.completed++;
           completeSource();
         } catch (error) {

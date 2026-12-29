@@ -604,6 +604,7 @@ export interface PiCurrentView {
 export interface PiSyncStatus {
   phase?: string;
   completed?: number;
+  total?: number;
   failed?: number;
   error?: string | null;
   failures?: {

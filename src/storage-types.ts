@@ -190,6 +190,7 @@ export type PiSourceRef = {
 export type PiSyncState = {
   phase: string;
   completed: number;
+  total?: number;
   failed: number;
   error: string | null;
   failures?: PiSyncFailure[];

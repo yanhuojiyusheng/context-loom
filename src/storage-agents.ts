@@ -51,6 +51,7 @@ export interface AgentSyncFailure {
 export interface AgentSyncState {
   phase: string;
   completed: number;
+  total?: number;
   failed: number;
   error: string | null;
   failures?: AgentSyncFailure[];
@@ -939,71 +940,127 @@ function findMatchingUnassignedCapture(
   return undefined;
 }
 
+type AgentImportBatchCache = {
+  verifiedSources: Set<string>;
+  sessionHasLiveCaptures: Map<string, boolean>;
+  hasUnassignedLiveCaptures: boolean | undefined;
+};
+
+function sessionHasLiveCaptureRows(
+  ctx: StorageRequestContext,
+  sessionId: string,
+  cache: AgentImportBatchCache,
+): boolean {
+  const cached = cache.sessionHasLiveCaptures.get(sessionId);
+  if (cached !== undefined) return cached;
+  const found = Boolean(
+    ctx.db
+      .prepare(
+        `SELECT 1 FROM records
+          WHERE session_id = ?
+            AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+          LIMIT 1`,
+      )
+      .get(sessionId),
+  );
+  cache.sessionHasLiveCaptures.set(sessionId, found);
+  return found;
+}
+
+function hasAnyUnassignedLiveCaptureRows(
+  ctx: StorageRequestContext,
+  cache: AgentImportBatchCache,
+): boolean {
+  if (cache.hasUnassignedLiveCaptures !== undefined) return cache.hasUnassignedLiveCaptures;
+  const found = Boolean(
+    ctx.db
+      .prepare(
+        `SELECT 1 FROM records
+          WHERE session_id GLOB 'unassigned-*'
+            AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+          LIMIT 1`,
+      )
+      .get(),
+  );
+  cache.hasUnassignedLiveCaptures = found;
+  return found;
+}
+
 function importAgentRequestRow(
   ctx: StorageRequestContext,
   input: CanonicalTurn,
   units: Map<string, number>,
   replaced: RecordBodies[],
+  cache: AgentImportBatchCache,
 ): AgentImportOutcome {
-  const source = ctx.db
-    .prepare("SELECT agent, session_id FROM agent_sources WHERE id = ? AND status <> 'cleaned'")
-    .get(input.sourceId) as { agent?: unknown; session_id?: unknown } | undefined;
-  if (source?.session_id !== input.sessionId || source?.agent !== input.agent) {
-    throw new Error('Agent request source identity mismatch');
+  const sourceKey = `${input.sourceId}\0${input.agent}\0${input.sessionId}`;
+  if (!cache.verifiedSources.has(sourceKey)) {
+    const source = ctx.db
+      .prepare("SELECT agent, session_id FROM agent_sources WHERE id = ? AND status <> 'cleaned'")
+      .get(input.sourceId) as { agent?: unknown; session_id?: unknown } | undefined;
+    if (source?.session_id !== input.sessionId || source?.agent !== input.agent) {
+      throw new Error('Agent request source identity mismatch');
+    }
+    cache.verifiedSources.add(sourceKey);
   }
 
-  const responseId = input.response.responseId;
-  // 1. Exact responseId match against a complete real-time proxy capture already in this session.
-  if (
-    responseId !== null &&
-    ctx.db
-      .prepare(
-        `SELECT 1 FROM records WHERE session_id = ?
-          AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
-          AND json_extract(summary, '$.responseId') = ?
-          AND ${completePiReplySql} LIMIT 1`,
-      )
-      .get(input.sessionId, responseId)
-  ) {
-    return 'captured';
-  }
-
-  // 2. Time-window + reply/usage match against complete real-time proxy/SDK captures of this session.
-  // Live captures timestamp request start (`started_at`), whereas disk history (e.g. Hermes SQLite)
-  // writes assistant messages on completion — allow up to 10 minutes for slow reasoning/streaming
-  // turns before the history timestamp, and 30 seconds after for clock/rounding jitter.
-  const createdMs = Date.parse(input.createdAt);
-  if (Number.isFinite(createdMs)) {
-    const lookbackMs =
-      input.response.responseId === null && input.summary.usage === null ? 600_000 : 31_000;
-    const lookbackSec = lookbackMs === 600_000 ? 600.0 : 30.0;
-    const candidates = ctx.db
-      .prepare(
-        `SELECT response, response_usage, summary FROM records
-          WHERE session_id = ?
+  if (sessionHasLiveCaptureRows(ctx, input.sessionId, cache)) {
+    const responseId = input.response.responseId;
+    // 1. Exact responseId match against a complete real-time proxy capture already in this session.
+    if (
+      responseId !== null &&
+      ctx.db
+        .prepare(
+          `SELECT 1 FROM records WHERE session_id = ?
             AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
-            AND ${completePiReplySql}
-            AND created_at BETWEEN ? AND ?
-            AND (julianday(?) - julianday(created_at)) BETWEEN -30.0 / 86400 AND ? / 86400`,
-      )
-      .all(
-        input.sessionId,
-        new Date(createdMs - lookbackMs).toISOString(),
-        new Date(createdMs + 31_000).toISOString(),
-        input.createdAt,
-        lookbackSec,
-      ) as Array<Record<string, unknown>>;
-    if (candidates.some((row) => matchesCapturedAgentTurn(ctx, row, input))) {
+            AND json_extract(summary, '$.responseId') = ?
+            AND ${completePiReplySql} LIMIT 1`,
+        )
+        .get(input.sessionId, responseId)
+    ) {
       return 'captured';
+    }
+
+    // 2. Time-window + reply/usage match against complete real-time proxy/SDK captures of this session.
+    // Live captures timestamp request start (`started_at`), whereas disk history (e.g. Hermes SQLite)
+    // writes assistant messages on completion — allow up to 10 minutes for slow reasoning/streaming
+    // turns before the history timestamp, and 30 seconds after for clock/rounding jitter.
+    const createdMs = Date.parse(input.createdAt);
+    if (Number.isFinite(createdMs)) {
+      const lookbackMs =
+        input.response.responseId === null && input.summary.usage === null ? 600_000 : 31_000;
+      const lookbackSec = lookbackMs === 600_000 ? 600.0 : 30.0;
+      const candidates = ctx.db
+        .prepare(
+          `SELECT response, response_usage, summary FROM records
+            WHERE session_id = ?
+              AND COALESCE(json_extract(summary, '$.source'), '') NOT LIKE '%-history'
+              AND ${completePiReplySql}
+              AND created_at BETWEEN ? AND ?
+              AND (julianday(?) - julianday(created_at)) BETWEEN -30.0 / 86400 AND ? / 86400`,
+        )
+        .all(
+          input.sessionId,
+          new Date(createdMs - lookbackMs).toISOString(),
+          new Date(createdMs + 31_000).toISOString(),
+          input.createdAt,
+          lookbackSec,
+        ) as Array<Record<string, unknown>>;
+      if (candidates.some((row) => matchesCapturedAgentTurn(ctx, row, input))) {
+        return 'captured';
+      }
     }
   }
 
   // 3. Reconcile matching unassigned live proxy capture (`loom wrap` / BASE_URL without session header).
-  const unassigned = findMatchingUnassignedCapture(ctx, input);
+  const unassigned = hasAnyUnassignedLiveCaptureRows(ctx, cache)
+    ? findMatchingUnassignedCapture(ctx, input)
+    : undefined;
   if (unassigned) {
     ctx.db
       .prepare('UPDATE records SET session_id = ? WHERE id = ?')
       .run(input.sessionId, unassigned.id);
+    cache.sessionHasLiveCaptures.set(input.sessionId, true);
     // The live capture now represents this turn: fence the deterministic reconstructed ID so
     // deleting the reconciled capture cannot let a later rescan resurrect it as history.
     ctx.db.prepare('INSERT OR IGNORE INTO deleted_requests(id) VALUES (?)').run(input.id);
@@ -1025,7 +1082,6 @@ function importAgentRequestRow(
         "DELETE FROM session_cost_totals WHERE scope IN (?, ?) OR scope <> 'overview:snapshot'",
       )
       .run(`session:${unassigned.sessionId}`, `session:${input.sessionId}`);
-    ctx.clearOverviewSnapshot();
     return 'reconciled';
   }
 
@@ -1106,7 +1162,6 @@ function importAgentRequestRow(
       .prepare('INSERT OR IGNORE INTO request_costs(record_id, snapshot) VALUES (?, ?)')
       .run(input.id, JSON.stringify(cost));
   }
-  ctx.clearOverviewSnapshot();
   return 'imported';
 }
 
@@ -1121,13 +1176,23 @@ export function importAgentRequests(
   if (inputs.length > 16) throw new Error('Agent request import batch exceeds 16 calls');
   if (!inputs.length) return [];
   const units = new Map<string, number>();
+  const cache: AgentImportBatchCache = {
+    verifiedSources: new Set(),
+    sessionHasLiveCaptures: new Map(),
+    hasUnassignedLiveCaptures: undefined,
+  };
   const results = ctx.transaction(() => {
     const replaced: RecordBodies[] = [];
-    const outcomes = inputs.map((input) => importAgentRequestRow(ctx, input, units, replaced));
+    const outcomes = inputs.map((input) =>
+      importAgentRequestRow(ctx, input, units, replaced, cache),
+    );
     releaseRecordBodies(ctx, replaced);
     return outcomes;
   });
-  if (results.includes('imported') || results.includes('reconciled')) ctx.bumpOverviewRevision();
+  if (results.includes('imported') || results.includes('reconciled')) {
+    ctx.clearOverviewSnapshot();
+    ctx.bumpOverviewRevision();
+  }
   return results;
 }
 
