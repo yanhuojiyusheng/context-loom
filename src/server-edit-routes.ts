@@ -19,6 +19,7 @@ import {
   type LoomSettings,
   previewContextEdit,
   type ResponsesToolCallAliasResolver,
+  resolveEditBaselineSource,
   type SessionContextEditState,
   usesGroupedResponsesDraft,
 } from './context-edit.ts';
@@ -420,6 +421,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       loadBaseline(sessionId, preferredSource, signal),
     ]);
     let previewDraft = state.draft;
+    let anchorBaselineSource: 'pi-current' | 'latest-request' | 'none' | undefined;
     if (
       baseline.baselineSource === 'latest-request' &&
       baseline.protocol === 'openai-responses' &&
@@ -428,11 +430,13 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       const aliases = createResponsesToolCallAliasResolver(state.draft, baseline.rawInput);
       baseline.messages = projectLatestBaselineForGroupedPreview(baseline.messages, aliases);
       previewDraft = normalizePreviewDraftCallIds(state.draft, aliases);
+      anchorBaselineSource = resolveEditBaselineSource(state.draft) ?? 'none';
     }
     const preview = previewContextEdit(baseline.messages, previewDraft, {
       settings,
       presets,
       baselineSource: baseline.baselineSource,
+      ...(anchorBaselineSource !== undefined ? { anchorBaselineSource } : {}),
       ...(baseline.baselineRecordId ? { baselineRecordId: baseline.baselineRecordId } : {}),
       modelCandidates: baseline.modelCandidates,
     });

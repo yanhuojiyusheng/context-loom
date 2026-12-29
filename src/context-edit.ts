@@ -138,7 +138,7 @@ function stripAnthropicReasoning(message: Record<string, unknown>): void {
   }
 }
 
-function resolveEditBaselineSource(
+export function resolveEditBaselineSource(
   plan: ContextEditPlan,
   explicit?: ContextBaseline,
 ): ContextBaseline | undefined {
@@ -529,6 +529,7 @@ export function previewContextEdit(
     settings?: LoomSettings;
     presets?: readonly ContextPreset[];
     baselineSource: 'pi-current' | 'latest-request' | 'none';
+    anchorBaselineSource?: ContextBaseline | 'none';
     baselineRecordId?: string;
     modelCandidates?: readonly (string | null | undefined)[];
     timestamp?: string;
@@ -560,9 +561,13 @@ export function previewContextEdit(
       !legacyCompositePi &&
       shouldUseGroupedResponsesRewrite(plan, forwardedBaseline));
   const baselineSource =
-    options.baselineSource === 'pi-current' || options.baselineSource === 'latest-request'
-      ? options.baselineSource
-      : undefined;
+    options.anchorBaselineSource !== undefined
+      ? options.anchorBaselineSource === 'none'
+        ? undefined
+        : options.anchorBaselineSource
+      : options.baselineSource === 'pi-current' || options.baselineSource === 'latest-request'
+        ? options.baselineSource
+        : undefined;
   const markBaseline = (anchor: ContextAnchor): ContextAnchor =>
     baselineSource ? { ...anchor, baseline: baselineSource } : anchor;
   for (const msg of canonicalMessages) {

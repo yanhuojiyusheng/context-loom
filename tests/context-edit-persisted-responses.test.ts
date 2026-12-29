@@ -742,12 +742,15 @@ async function startGroupedFallbackHarness() {
     assert.ok(id);
     return waitRecord(loomBase, id);
   };
-  const putPlan = async (sessionId: string, plan: ContextEditPlan) => {
-    const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ plan, apply: true }),
-    });
+  const putPlan = async (sessionId: string, plan: ContextEditPlan, source?: 'latest') => {
+    const res = await fetch(
+      `${loomBase}/api/sessions/${sessionId}/context-edit${source ? `?source=${source}` : ''}`,
+      {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plan, apply: true }),
+      },
+    );
     assert.equal(res.status, 200);
     return (await res.json()) as {
       state?: { draft?: { baselineSource?: string; ops?: ContextEditPlan['ops'] } };
@@ -759,6 +762,7 @@ async function startGroupedFallbackHarness() {
         strippedReasoningCount: number;
         unmatchedOps: number;
         earliestChangedIndex: number | null;
+        items: Array<{ anchor: ContextAnchor; originalText: string; status: string }>;
       };
     };
   };
@@ -776,6 +780,7 @@ async function startGroupedFallbackHarness() {
         strippedReasoningCount: number;
         unmatchedOps: number;
         earliestChangedIndex: number | null;
+        items: Array<{ anchor: ContextAnchor; originalText: string; status: string }>;
       };
     };
   };
@@ -1490,6 +1495,222 @@ test('pi-current fallback preview counts match grouped forwarding for reasoning-
       assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
       assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
     }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback preview anchors keep legacy composite draft unpinned after appending u2 edit', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [
+      groupedUser('u1'),
+      groupedReasoning,
+      groupedAssistant('a1'),
+      groupedUser('u2'),
+      toolCallItem('call_1', 'fc_1'),
+      toolOutputItem('call_1'),
+    ],
+  };
+  try {
+    const sessionId = 'session-legacy-fallback-anchor';
+    await harness.send(sessionId, payload);
+    const seeded = await harness.putPlan(
+      sessionId,
+      {
+        presetIds: [],
+        ops: [
+          {
+            id: 'delete-call',
+            op: 'delete',
+            anchor: { kind: 'tool_call', callId: 'call_1|fc_1' },
+          },
+        ],
+      },
+      'latest',
+    );
+    assert.equal(seeded.preview.baselineSource, 'latest-request');
+    assert.equal(seeded.state?.draft?.baselineSource, undefined);
+    assert.equal(seeded.preview.unmatchedOps, 0);
+    const u2 = seeded.preview.items.find((item) => item.originalText === 'u2');
+    assert(u2);
+    assert.equal(u2.anchor.baseline, undefined);
+
+    const put = await harness.putPlan(
+      sessionId,
+      {
+        presetIds: [],
+        ops: [
+          ...(seeded.state?.draft?.ops ?? []),
+          { id: 'edit-u2', op: 'replace_text', anchor: u2.anchor, text: 'u2-edited' },
+        ],
+      },
+      'latest',
+    );
+    assert.equal(put.state?.draft?.baselineSource, undefined);
+    assert.equal(put.preview.baselineSource, 'latest-request');
+    assert.equal(put.preview.unmatchedOps, 0);
+
+    const reload = await harness.getPreview(sessionId);
+    assert.equal(reload.preview.baselineSource, put.preview.baselineSource);
+    assert.equal(reload.preview.deletedCount, put.preview.deletedCount);
+    assert.equal(reload.preview.modifiedCount, put.preview.modifiedCount);
+    assert.equal(reload.preview.unmatchedOps, 0);
+
+    const record = await harness.send(sessionId, payload);
+    const contextEdit = record.contextEdit as {
+      matchedOps: number;
+      unmatchedOps: number;
+      deletedCount: number;
+      modifiedCount: number;
+    };
+    assert.equal(contextEdit.matchedOps, 2);
+    assert.equal(contextEdit.unmatchedOps, 0);
+    assert.equal(contextEdit.deletedCount, put.preview.deletedCount);
+    assert.equal(contextEdit.modifiedCount, put.preview.modifiedCount);
+    assert.deepEqual(harness.receivedBodies.at(-1)?.input, [
+      payload.input[0],
+      payload.input[1],
+      payload.input[2],
+      groupedUser('u2-edited'),
+    ]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback preview anchors keep pi-current draft baseline after appending u2 edit', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [groupedUser('u1'), groupedReasoning, groupedAssistant('a1'), groupedUser('u2')],
+  };
+  const snapshot: PiNativeContext = {
+    capturedAt: '2026-01-01T00:00:00Z',
+    branchId: null,
+    systemPrompt: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+          { type: 'text', text: 'a1' },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'u2' }] },
+    ],
+    tools: [],
+    model: null,
+    thinkingLevel: null,
+  };
+  const piBaseline = previewContextEdit(
+    piCurrentRequest(snapshot).messages as Record<string, unknown>[],
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const mergedAnchor = piBaseline.items[2]?.anchor;
+  assert(mergedAnchor);
+  try {
+    const sessionId = 'session-pi-fallback-anchor';
+    await harness.send(sessionId, payload);
+    const seeded = await harness.putPlan(
+      sessionId,
+      {
+        presetIds: [],
+        ops: [{ id: 'delete-merged', op: 'delete', anchor: mergedAnchor }],
+      },
+      'latest',
+    );
+    assert.equal(seeded.state?.draft?.baselineSource, 'pi-current');
+    assert.equal(seeded.preview.baselineSource, 'latest-request');
+    assert.equal(seeded.preview.unmatchedOps, 0);
+    const u2 = seeded.preview.items.find((item) => item.originalText === 'u2');
+    assert(u2);
+    assert.equal(u2.anchor.baseline, 'pi-current');
+
+    const put = await harness.putPlan(
+      sessionId,
+      {
+        presetIds: [],
+        ops: [
+          ...(seeded.state?.draft?.ops ?? []),
+          { id: 'edit-u2', op: 'replace_text', anchor: u2.anchor, text: 'u2-edited' },
+        ],
+      },
+      'latest',
+    );
+    assert.equal(put.state?.draft?.baselineSource, 'pi-current');
+    assert.equal(put.preview.baselineSource, 'latest-request');
+    assert.equal(put.preview.unmatchedOps, 0);
+
+    const reload = await harness.getPreview(sessionId);
+    assert.equal(reload.preview.baselineSource, put.preview.baselineSource);
+    assert.equal(reload.preview.deletedCount, put.preview.deletedCount);
+    assert.equal(reload.preview.modifiedCount, put.preview.modifiedCount);
+    assert.equal(reload.preview.unmatchedOps, 0);
+
+    const record = await harness.send(sessionId, payload);
+    const contextEdit = record.contextEdit as {
+      matchedOps: number;
+      unmatchedOps: number;
+      deletedCount: number;
+      modifiedCount: number;
+    };
+    assert.equal(contextEdit.matchedOps, 2);
+    assert.equal(contextEdit.unmatchedOps, 0);
+    assert.equal(contextEdit.deletedCount, put.preview.deletedCount);
+    assert.equal(contextEdit.modifiedCount, put.preview.modifiedCount);
+    const sent = harness.receivedBodies.at(-1)?.input as Array<Record<string, unknown>>;
+    assert.equal(
+      sent.some((item) => item.type === 'reasoning'),
+      false,
+    );
+    assert.deepEqual(sent, [payload.input[0], groupedUser('u2-edited')]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('normal latest-request preview anchors still pin latest-request after appending op', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [groupedUser('u1'), groupedUser('u2')],
+  };
+  try {
+    const sessionId = 'session-normal-latest-anchor';
+    await harness.send(sessionId, payload);
+    const preview = await harness.getPreview(sessionId);
+    assert.equal(preview.preview.baselineSource, 'latest-request');
+    const u2 = preview.preview.items.find((item) => item.originalText === 'u2');
+    assert(u2);
+    assert.equal(u2.anchor.baseline, 'latest-request');
+
+    const put = await harness.putPlan(
+      sessionId,
+      {
+        presetIds: [],
+        ops: [{ id: 'edit-u2', op: 'replace_text', anchor: u2.anchor, text: 'u2-edited' }],
+      },
+      'latest',
+    );
+    assert.equal(put.state?.draft?.baselineSource, 'latest-request');
+    assert.equal(put.preview.baselineSource, 'latest-request');
+    assert.equal(put.preview.unmatchedOps, 0);
+
+    await harness.send(sessionId, payload);
+    assert.deepEqual(harness.receivedBodies.at(-1)?.input, [
+      payload.input[0],
+      groupedUser('u2-edited'),
+    ]);
   } finally {
     await harness.close();
   }
