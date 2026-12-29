@@ -61,6 +61,38 @@ export function projectRecordResponse(response: unknown): RecordResponseProjecti
   };
 }
 
+/**
+ * Omit `summary.usage` when the exact same JSON is already persisted in `records.response_usage`
+ * on the same row. Losslessly restored on read via `hydrateSummaryUsage`.
+ */
+export function compactSummaryForStorage(
+  summary: Record<string, unknown>,
+  responseUsage: string | null,
+): string {
+  if (responseUsage !== null && Object.hasOwn(summary, 'usage')) {
+    if (JSON.stringify(summary.usage) === responseUsage) {
+      const copy = { ...summary };
+      delete copy.usage;
+      return JSON.stringify(copy);
+    }
+  }
+  return JSON.stringify(summary);
+}
+
+/** Restore `summary.usage` from `records.response_usage` when deduplicated on disk. */
+export function hydrateSummaryUsage(
+  summary: Record<string, unknown>,
+  responseUsage: unknown,
+): void {
+  if (Object.hasOwn(summary, 'usage')) return;
+  if (typeof responseUsage !== 'string' || !responseUsage) return;
+  try {
+    summary.usage = JSON.parse(responseUsage);
+  } catch {
+    // Ignore malformed legacy values; summary stays readable.
+  }
+}
+
 function projectedField(response: unknown, field: 'model' | 'usage'): string | null {
   if (typeof response !== 'object' || response === null || Array.isArray(response)) return null;
   const text = JSON.stringify((response as Record<string, unknown>)[field]);

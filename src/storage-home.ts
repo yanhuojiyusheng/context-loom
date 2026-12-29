@@ -3974,12 +3974,12 @@ export function homeSessionPage(
   const tokenColumns =
     sort === 'tokens'
       ? `,
-        SUM(CASE WHEN json_type(summary, '$.usage.prompt_tokens') IN ('integer', 'real')
-          AND json_type(summary, '$.usage.completion_tokens') IN ('integer', 'real')
-          THEN json_extract(summary, '$.usage.prompt_tokens') + json_extract(summary, '$.usage.completion_tokens')
+        SUM(CASE WHEN json_type(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.prompt_tokens') IN ('integer', 'real')
+          AND json_type(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.completion_tokens') IN ('integer', 'real')
+          THEN json_extract(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.prompt_tokens') + json_extract(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.completion_tokens')
           ELSE 0 END) AS tokens,
-        SUM(CASE WHEN json_type(summary, '$.usage.prompt_tokens') IN ('integer', 'real')
-          AND json_type(summary, '$.usage.completion_tokens') IN ('integer', 'real')
+        SUM(CASE WHEN json_type(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.prompt_tokens') IN ('integer', 'real')
+          AND json_type(COALESCE(response_usage, json_extract(summary, '$.usage')), '$.completion_tokens') IN ('integer', 'real')
           THEN 1 ELSE 0 END) AS tokenCount`
       : '';
   const latestModel = (

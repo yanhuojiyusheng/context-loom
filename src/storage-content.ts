@@ -1,12 +1,46 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { deflateSync, inflateSync } from 'node:zlib';
+import {
+  deflateSync,
+  inflateSync,
+  constants as zlibConstants,
+  zstdCompressSync,
+  zstdDecompressSync,
+} from 'node:zlib';
 
 const inlineLimit = 8 * 1024;
 const minChunk = 2 * 1024;
 const maxChunk = 32 * 1024;
 const boundaryBits = 13;
 const boundaryMask = (1 << boundaryBits) - 1;
+const ZSTD_WHOLE_LEVEL = 6;
+
+export function isZstdBlob(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x28 &&
+    bytes[1] === 0xb5 &&
+    bytes[2] === 0x2f &&
+    bytes[3] === 0xfd
+  );
+}
+
+export function decompressContentBlob(bytes: Uint8Array): Buffer {
+  return isZstdBlob(bytes) ? zstdDecompressSync(bytes) : inflateSync(bytes);
+}
+
+/**
+ * Compress a whole (non-chunked) content object. Small (<8 KiB) blobs stay deflate-compressed
+ * because zstd's frame header is slightly larger on tiny payloads; >=8 KiB objects use zstd
+ * level 6, which compresses SSE response streams ~43% smaller than chunked deflate.
+ */
+export function compressWholeContent(bytes: Buffer): Buffer {
+  if (bytes.length < inlineLimit) return deflateSync(bytes);
+  return zstdCompressSync(bytes, {
+    params: { [zlibConstants.ZSTD_c_compressionLevel]: ZSTD_WHOLE_LEVEL },
+  });
+}
+
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 // A deterministic gear hash forgets a changed prefix as it advances into unchanged bytes.
 const gear = Uint32Array.from({ length: 256 }, (_, i) => {
@@ -81,7 +115,7 @@ export class ContentStore {
     );
   }
 
-  put(text: string): number {
+  put(text: string, options?: { chunk?: boolean }): number {
     const bytes = Buffer.from(text, 'utf8');
     const hash = digest(bytes);
     const existing = this.objectByHash.get(hash);
@@ -90,11 +124,12 @@ export class ContentStore {
         throw new Error(`Content hash collision or corrupt object ${existing.id}`);
       return Number(existing.id);
     }
-    const inline = bytes.length < inlineLimit;
+    const storeWhole = options?.chunk === false || bytes.length < inlineLimit;
     const id = Number(
-      this.insertObject.run(hash, bytes.length, inline ? deflateSync(bytes) : null).lastInsertRowid,
+      this.insertObject.run(hash, bytes.length, storeWhole ? compressWholeContent(bytes) : null)
+        .lastInsertRowid,
     );
-    if (!inline) {
+    if (!storeWhole) {
       let position = 0;
       for (const chunk of chunks(bytes)) {
         const chunkHash = digest(chunk);
@@ -116,14 +151,14 @@ export class ContentStore {
     const row = this.objectById.get(id);
     if (!row) throw new Error(`Missing content object ${id}`);
     let bytes: Buffer;
-    if (row.body instanceof Uint8Array) bytes = inflateSync(row.body);
+    if (row.body instanceof Uint8Array) bytes = decompressContentBlob(row.body);
     else {
       const parts = this.parts.all(id);
       const buffers: Buffer[] = [];
       for (const [position, part] of parts.entries()) {
         if (Number(part.position) !== position || !(part.body instanceof Uint8Array))
           throw new Error(`Missing or corrupt content part ${id}/${position}`);
-        const chunk = inflateSync(part.body);
+        const chunk = decompressContentBlob(part.body);
         if (chunk.length !== Number(part.raw_size) || digest(chunk) !== part.hash)
           throw new Error(`Corrupt content chunk ${id}/${position}: size or hash differs`);
         buffers.push(chunk);

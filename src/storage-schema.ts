@@ -71,7 +71,6 @@ export function createStorageSchema(db: DatabaseSync): void {
   CREATE TABLE IF NOT EXISTS deleted_requests (id TEXT PRIMARY KEY);
   -- 审核请求的会话归属与目标摘要存在 question 里；普通请求为 NULL。
   CREATE INDEX IF NOT EXISTS records_created ON records(created_at DESC);
-  CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS records_session_order ON records(session_id, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS records_in_progress ON records(id) WHERE status = 'in_progress';
   CREATE INDEX IF NOT EXISTS records_question ON records(created_at DESC) WHERE question IS NOT NULL;

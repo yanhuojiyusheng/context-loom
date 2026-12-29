@@ -6,6 +6,14 @@
 
 - **Google Antigravity integration (CLI / App 2.0 / IDE)**: Context Loom now supports read-only local transcript sync (`transcript_full.jsonl` / `transcript.jsonl`) across `~/.gemini/antigravity-cli/brain`, `~/.gemini/antigravity/brain`, and `~/.gemini/antigravity-ide/brain`, deferred 7-day Trash cleanup for Antigravity CLI sessions via `agy conversations clean --yes <id>`, plus a zero-dependency native Antigravity lifecycle-hook plugin (`extensions/antigravity/` registering fail-open `SessionStart`, `PostInvocation`, and `Stop` hooks) installable in one click via **Settings → Agent Integrations**. Reconstructs per-turn tokens and `cache_read_tokens`, thinking blocks, tool calls and results, `CHECKPOINT` compaction boundaries, and `.system_generated/subagents/*.json` parent/child lineage.
 
+### Added
+
+- `loom compact [--confirm]` (and `loom storage compact [--confirm]`): lossless offline SQLite compaction that recompresses legacy chunked response objects into single whole-object zstd blobs (with SHA-256 and round-trip verification), strips duplicate `usage` copies from `records.summary`, drops the redundant `records_session` index, and runs `VACUUM` to reclaim disk space.
+
+### Changed
+
+- New response payloads (`records.response` / `raw_response`) >= 8 KiB are now stored as whole zstd-compressed objects instead of 2–32 KiB CDC chunks (improving SSE stream compression by ~40% while avoiding per-chunk index bloat), `records.summary` no longer duplicates `usage` already stored in `records.response_usage` (transparently restored on read), and the redundant `records_session` prefix index is removed.
+
 ### Fixed
 
 - Background Home index warming now yields cleanly before approaching the read deadline on large databases (avoiding mid-batch worker aborts), and transient background `ReadDeadlineError` retries in Home index/overview refresh recover silently unless 3 consecutive timeouts occur.

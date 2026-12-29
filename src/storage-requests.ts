@@ -11,7 +11,11 @@ import { isPiCapture, type PiReplayRecord, validPiRequestId } from './pi-request
 import { requestContext } from './protocol.ts';
 import { compareContextText, compareRequestText, type RequestTextChange } from './request-diff.ts';
 import { firstUserTitle } from './session-title.ts';
-import { projectRecordResponse } from './storage-codec.ts';
+import {
+  compactSummaryForStorage,
+  hydrateSummaryUsage,
+  projectRecordResponse,
+} from './storage-codec.ts';
 import type { ContentStore } from './storage-content.ts';
 import { type ComparisonEntry, compareManifests } from './storage-diff.ts';
 import type { SnapshotEntry, SnapshotStore } from './storage-snapshots.ts';
@@ -631,10 +635,10 @@ function importPiRequestRow(
       input.createdAt,
       input.status,
       input.response.upstreamError,
-      JSON.stringify(input.summary),
+      compactSummaryForStorage(input.summary as Record<string, unknown>, projection.usage),
       request,
       request,
-      ctx.content.put(JSON.stringify(input.response)),
+      ctx.content.put(JSON.stringify(input.response), { chunk: false }),
       projection.model,
       projection.usage,
     );
@@ -696,9 +700,9 @@ export function completeRecord(
       .run(
         completion.status,
         completion.error ?? null,
-        JSON.stringify(summary),
-        ctx.content.put(responseText),
-        rawShared ? null : ctx.content.put(completion.rawResponse ?? ''),
+        compactSummaryForStorage(summary, projection.usage),
+        ctx.content.put(responseText, { chunk: false }),
+        rawShared ? null : ctx.content.put(completion.rawResponse ?? '', { chunk: false }),
         rawShared ? 1 : 0,
         projection.model,
         projection.usage,
@@ -801,6 +805,7 @@ export function completeRecord(
 
 function summarizeRecordRow(row: Row): RecordSummary {
   const summary = JSON.parse(String(row.summary)) as Record<string, unknown>;
+  hydrateSummaryUsage(summary, row.response_usage);
   if (typeof summary.complete !== 'boolean') summary.complete = row.status === 'complete';
   return {
     id: String(row.id),
@@ -1036,7 +1041,7 @@ export function listRecords(
   }
   const selectRows =
     ctx.db.prepare(`SELECT r.id, r.session_id, r.branch_id, r.created_at, r.status, r.error, r.summary,
-        r.question,
+        r.question, r.response_usage,
         c.snapshot AS cost_snapshot, u.version AS unavailable_version,
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_model END AS actual_model,
         CASE WHEN c.record_id IS NULL AND (u.version IS NULL OR u.version <> ?) THEN r.response_usage END AS actual_usage
@@ -1323,7 +1328,7 @@ export function getRecordDetail(ctx: StorageRequestContext, id: string) {
   return ctx.readTransaction(() => {
     const row = ctx.db
       .prepare(
-        'SELECT id, session_id, branch_id, created_at, status, error, summary, request, forwarded_request, response, raw_shared, question FROM records WHERE id = ?',
+        'SELECT id, session_id, branch_id, created_at, status, error, summary, request, forwarded_request, response, raw_shared, response_usage, question FROM records WHERE id = ?',
       )
       .get(id);
     if (!row) return undefined;

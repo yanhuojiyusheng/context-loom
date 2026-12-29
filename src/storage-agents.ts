@@ -4,7 +4,7 @@ import { type KnownAgentId, parseAgentId } from './agent-registry.ts';
 import { snapshotCapturedReply } from './cost.ts';
 import type { CostRecord } from './cost-summary.ts';
 import { samePiRecordedReply, sameRecordedReplyMessages } from './pi-reconstructed.ts';
-import { projectRecordResponse } from './storage-codec.ts';
+import { compactSummaryForStorage, projectRecordResponse } from './storage-codec.ts';
 import { releaseRecordBodies, type StorageRequestContext } from './storage-requests.ts';
 import { completePiReplySql, object, type RecordBodies } from './storage-types.ts';
 
@@ -1082,10 +1082,10 @@ function importAgentRequestRow(
       input.createdAt,
       input.status,
       input.response.upstreamError,
-      JSON.stringify(input.summary),
+      compactSummaryForStorage(input.summary as Record<string, unknown>, projection.usage),
       requestSnapshot,
       requestSnapshot,
-      ctx.content.put(JSON.stringify(input.response)),
+      ctx.content.put(JSON.stringify(input.response), { chunk: false }),
       projection.model,
       projection.usage,
     );

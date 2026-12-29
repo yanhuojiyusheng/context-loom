@@ -26,6 +26,7 @@ import {
   stopService,
 } from './service.ts';
 import { Storage, verifyBackup } from './storage.ts';
+import { compactStorage, previewCompactStorage } from './storage-compact.ts';
 import { migrateStorage, recoverMigration, rollbackMigration } from './storage-migration.ts';
 import { deleteBackup, deleteMigrationArtifact, storageReport } from './storage-space.ts';
 import { runWrapCommand, wrapUsage } from './wrap.ts';
@@ -49,8 +50,10 @@ Usage:
   loom storage delete-backup <name> [--confirm]   Preview or delete exactly one backup offline
   loom storage delete-artifact <name> [--confirm] Preview or delete one migration artifact offline
   loom storage migrate [--confirm]      Preview or migrate offline, retaining original database
+  loom storage compact [--confirm]      Preview or losslessly compact database offline (zstd + VACUUM)
   loom storage recover                 Finish an interrupted, verified migration offline
   loom storage rollback [--confirm]     Roll back offline only while database contents are unchanged
+  loom compact [--confirm]              Alias for "loom storage compact [--confirm]"
   loom backup <file>   Copy the record database to a new file (service must be stopped)
   loom prune --before <date> [--confirm] Preview or delete finished records older than an ISO date
   loom prune --keep <n> [--confirm]      Preview or keep only the newest n finished records`;
@@ -226,6 +229,27 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     console.log(JSON.stringify(remove(options.dataDir, values[0], confirm), null, 2));
     return;
   }
+  if (action === 'compact' && values.length === 0) {
+    if (!confirm) {
+      const preview = await withOfflineDatabase(options, (path) => previewCompactStorage(path));
+      console.log(
+        JSON.stringify(
+          {
+            ...preview,
+            note: 'Preview only (service must be stopped). Pass --confirm to run lossless zstd compaction and VACUUM.',
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    const result = await withOfflineDatabase(options, (path) =>
+      compactStorage(path, { onProgress: (phase) => console.error(`compact: ${phase}`) }),
+    );
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
   if (
     (action === 'migrate' || action === 'rollback' || action === 'recover') &&
     values.length === 0
@@ -255,7 +279,7 @@ async function storageCommand(options: ServiceOptions, args: string[]): Promise<
     return;
   }
   throw new Error(
-    'Usage: loom storage report|backups|delete-backup <name> [--confirm]|delete-artifact <name> [--confirm]|migrate [--confirm]|recover|rollback [--confirm]',
+    'Usage: loom storage report|backups|delete-backup <name> [--confirm]|delete-artifact <name> [--confirm]|compact [--confirm]|migrate [--confirm]|recover|rollback [--confirm]',
   );
 }
 
@@ -347,6 +371,10 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === 'storage') {
     await storageCommand(options, args.slice(1));
+    return;
+  }
+  if (command === 'compact') {
+    await storageCommand(options, ['compact', ...args.slice(1)]);
     return;
   }
   if (command === 'backup') {

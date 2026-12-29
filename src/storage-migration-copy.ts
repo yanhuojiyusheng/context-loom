@@ -596,10 +596,10 @@ function copyRecords(
             snapshots.save(scope, migrated.forwarded_request),
             migrated.response === null
               ? null
-              : content.put(inflateText(migrated.response, 'response')),
+              : content.put(inflateText(migrated.response, 'response'), { chunk: false }),
             migrated.raw_response === null
               ? null
-              : content.put(inflateText(migrated.raw_response, 'raw_response')),
+              : content.put(inflateText(migrated.raw_response, 'raw_response'), { chunk: false }),
             migrated.question ?? null,
             migrated.raw_shared,
             migrated.response_model,
