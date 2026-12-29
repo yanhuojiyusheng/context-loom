@@ -505,9 +505,17 @@ import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
 const original = AsyncStorage.prototype.waitUntilReady;
 AsyncStorage.prototype.waitUntilReady = async function (...args) {
   if (existsSync(${JSON.stringify(gate)})) {
-    const tmp = ${JSON.stringify(`${entered}.tmp`)};
+    const tmp = ${JSON.stringify(entered)} + '.' + process.pid + '.tmp';
     writeFileSync(tmp, String(process.pid));
-    renameSync(tmp, ${JSON.stringify(entered)});
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        renameSync(tmp, ${JSON.stringify(entered)});
+        break;
+      } catch (err) {
+        if (attempt === 19 || (err?.code !== 'EPERM' && err?.code !== 'EBUSY')) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
     while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return original.apply(this, args);
@@ -583,9 +591,17 @@ import { AsyncStorage } from ${JSON.stringify(asyncStorage)};
 const original = AsyncStorage.prototype.waitUntilReady;
 AsyncStorage.prototype.waitUntilReady = async function (...args) {
   if (existsSync(${JSON.stringify(gate)})) {
-    const tmp = ${JSON.stringify(`${entered}.tmp`)};
+    const tmp = ${JSON.stringify(entered)} + '.' + process.pid + '.tmp';
     writeFileSync(tmp, String(process.pid));
-    renameSync(tmp, ${JSON.stringify(entered)});
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        renameSync(tmp, ${JSON.stringify(entered)});
+        break;
+      } catch (err) {
+        if (attempt === 19 || (err?.code !== 'EPERM' && err?.code !== 'EBUSY')) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
     while (existsSync(${JSON.stringify(gate)})) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return original.apply(this, args);

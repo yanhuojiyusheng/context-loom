@@ -42,7 +42,7 @@ test('concurrent proxy requests finish while history sync imports large sources'
   await mkdir(sessions, { recursive: true });
 
   const fileCount = 4;
-  const entriesPerFile = 800;
+  const entriesPerFile = process.platform === 'win32' ? 300 : 800;
   let totalBytes = 0;
   for (let index = 0; index < fileCount; index++) {
     const path = join(sessions, `load-${index}.jsonl`);

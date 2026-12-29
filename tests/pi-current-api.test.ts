@@ -246,6 +246,8 @@ test('live Pi current HTTP exchange uses runtime demand and leaves request histo
       preview: { baselineSource: string };
     };
     assert.equal(baseline.preview.baselineSource, 'pi-current');
+    // Refresh demand before polling revision changes so slow CI runners never expire the 5s window.
+    await fetch(`${base}/api/pi/current?session=session&since=${view.snapshotId}`);
     assert.deepEqual(await (await post('poll', hello)).json(), { wanted: false });
     const changed = { ...hello, revision: 2, branchId: 'compacted-leaf' };
     assert.equal(

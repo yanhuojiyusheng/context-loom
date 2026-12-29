@@ -918,7 +918,7 @@ test('manual purge reports a failure and keeps deferred Codex trash when discove
   }
 });
 
-test('manual purge treats an unreadable Codex sessions directory as a discovery failure', async () => {
+test('manual purge treats an unreadable Codex sessions directory as a discovery failure', async (t) => {
   const dir = tempDir('loom-deferred-codex-scan-fail-');
   const dataDir = join(dir, 'data');
   const codexHome = join(dir, 'codex');
@@ -958,6 +958,18 @@ test('manual purge treats an unreadable Codex sessions directory as a discovery 
 
     chmodSync(sessionsDir, 0o000);
     try {
+      let stillReadable = false;
+      try {
+        const { readdirSync } = await import('node:fs');
+        readdirSync(sessionsDir);
+        stillReadable = true;
+      } catch {
+        // Expected on POSIX non-root environments.
+      }
+      if (stillReadable) {
+        t.skip('chmod(0o000) does not restrict directory reads on this platform/user');
+        return;
+      }
       response = await postJson(`${baseUrl}/api/home/sessions/purge`, {
         sessions: [{ sessionId }],
       });

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -20,7 +21,7 @@ import { AsyncStorage } from '../src/async-storage.ts';
 const SESSION_ID = '019c1234-5678-7890-8abc-def012345678';
 
 function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 function rolloutPath(root: string): string {
