@@ -62,6 +62,12 @@ function sameSourceLocation(row: AgentSourceRow, artifact: AgentArtifact): boole
   return sameSessionSource(row, artifact) && sameArtifactLocation(row, artifact);
 }
 
+function sourceInputFromExisting(row: AgentSourceRow, cwd: string | null): UpsertAgentSourceInput {
+  const { status: _status, ...input } = row;
+  void _status;
+  return { ...input, cwd };
+}
+
 function relocatedSourceId(
   artifact: AgentArtifact,
   existingById: ReadonlyMap<string, AgentSourceRow>,
@@ -339,6 +345,17 @@ class SingleAgentSyncRunner {
           existing.size === artifact.size &&
           Math.abs(existing.mtimeMs - artifact.mtimeMs) < 1
         ) {
+          const artifactCwd =
+            typeof artifact.meta?.cwd === 'string' && artifact.meta.cwd.length > 0
+              ? artifact.meta.cwd
+              : null;
+          if (
+            artifact.agent === 'antigravity' &&
+            artifactCwd !== null &&
+            artifactCwd !== existing.cwd
+          ) {
+            await this.storage.upsertAgentSource(sourceInputFromExisting(existing, artifactCwd));
+          }
           completed++;
           continue;
         }

@@ -128,11 +128,6 @@ export function createAntigravityHistoryAdapter(
       const artifacts: AgentArtifact[] = rawArtifacts.map((raw) => {
         const hookCwd = cwdLookup?.(raw.sessionId);
         const effectiveCwd = hookCwd ?? raw.workspacePath;
-        // Include resolved cwd in identity when a hook supplies it after initial sync so
-        // workspace filtering updates automatically without waiting for a new transcript write.
-        const identity = effectiveCwd
-          ? `${raw.identity}:cwd=${createHash('sha256').update(effectiveCwd).digest('hex').slice(0, 8)}`
-          : raw.identity;
         return {
           agent: 'antigravity',
           sourceId: antigravitySourceIdForArtifact(raw),
@@ -143,7 +138,7 @@ export function createAntigravityHistoryAdapter(
           path: raw.path,
           dir: raw.dir,
           sessionId: raw.sessionId,
-          identity,
+          identity: raw.identity,
           size: raw.size,
           mtimeMs: raw.mtimeMs,
           meta: {

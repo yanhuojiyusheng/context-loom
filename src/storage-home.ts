@@ -36,7 +36,12 @@ import {
   readSourceTitle,
   titlePreview,
 } from './session-title.ts';
-import { type AgentSourceRow, agentSourceCostRecord, listAgentSources } from './storage-agents.ts';
+import {
+  type AgentSourceRow,
+  agentSourceCostRecord,
+  agentSourceIdentityMatches,
+  listAgentSources,
+} from './storage-agents.ts';
 import type { ContentStore } from './storage-content.ts';
 import {
   type ArchivedHistoryCoverage,
@@ -3273,7 +3278,7 @@ export function getDeferredPurgeGuard(
     return 'missing-artifact';
   }
   if (
-    fence.identity !== artifact.identity ||
+    !agentSourceIdentityMatches(input.agent, fence.identity, artifact.identity) ||
     fence.size !== artifact.size ||
     Math.abs(fence.mtimeMs - artifact.mtimeMs) >= 1
   ) {

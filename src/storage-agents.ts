@@ -85,6 +85,17 @@ export interface UpsertAgentSourceInput {
   warnings: string[];
 }
 
+export function agentSourceIdentityMatches(
+  agent: KnownAgentId,
+  storedIdentity: string,
+  currentIdentity: string,
+): boolean {
+  return (
+    storedIdentity === currentIdentity ||
+    (agent === 'antigravity' && storedIdentity.startsWith(`${currentIdentity}:cwd=`))
+  );
+}
+
 export type AgentImportOutcome = 'imported' | 'unchanged' | 'captured' | 'reconciled';
 
 function hasTable(db: DatabaseSync, name: string): boolean {
@@ -263,17 +274,29 @@ export function upsertAgentSource(
 ): 'ready' | 'skipped-cleaned' {
   let outcome: 'ready' | 'skipped-cleaned' = 'ready';
   ctx.transaction(() => {
-    const sameCleanedSource = Boolean(
+    const sameCleanedSourceRows = (
       ctx.db
         .prepare(
-          `SELECT 1 FROM agent_sources
+          `SELECT id, identity FROM agent_sources
            WHERE agent = ? AND session_id = ? AND status = 'cleaned'
-             AND identity = ? AND size = ? AND ABS(mtime_ms - ?) < 1
-           LIMIT 1`,
+             AND size = ? AND ABS(mtime_ms - ?) < 1`,
         )
-        .get(input.agent, input.sessionId, input.identity, input.size, input.mtimeMs),
+        .all(input.agent, input.sessionId, input.size, input.mtimeMs) as Array<{
+        id?: unknown;
+        identity?: unknown;
+      }>
+    ).filter((row) =>
+      agentSourceIdentityMatches(input.agent, String(row.identity ?? ''), input.identity),
     );
-    if (sameCleanedSource) {
+    if (sameCleanedSourceRows.length > 0) {
+      if (input.agent === 'antigravity' && input.cwd !== null) {
+        const update = ctx.db.prepare(
+          "UPDATE agent_sources SET cwd = ? WHERE id = ? AND status = 'cleaned'",
+        );
+        for (const row of sameCleanedSourceRows) {
+          if (row.id != null) update.run(input.cwd, String(row.id));
+        }
+      }
       outcome = 'skipped-cleaned';
       return;
     }
@@ -290,9 +313,11 @@ export function upsertAgentSource(
           }
         | undefined;
       if (cleaned) {
+        const cleanedIdentity =
+          cleaned.cleaned_identity == null ? null : String(cleaned.cleaned_identity);
         const sameFence =
-          cleaned.cleaned_identity != null &&
-          String(cleaned.cleaned_identity) === input.identity &&
+          cleanedIdentity !== null &&
+          agentSourceIdentityMatches(input.agent, cleanedIdentity, input.identity) &&
           cleaned.cleaned_size != null &&
           Number(cleaned.cleaned_size) === input.size &&
           cleaned.cleaned_mtime_ms != null &&

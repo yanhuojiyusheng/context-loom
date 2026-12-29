@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Antigravity hook metadata updates that only change the working directory no longer resurrect a session deleted to Trash with deferred native cleanup or clear its cleaned-history fence. Active sessions still pick up cwd updates, and real transcript changes remain protected from deletion.
 - Context editing now shares Responses tool-call alias resolution between grouped forwarding and latest-request fallback previews, so mixed composite, short, and parallel tool-call anchors normalize consistently without mutating the saved draft.
 - Context editing now projects Pi-current and legacy combined-anchor drafts onto the grouped canonical shape only when the latest-request fallback is an OpenAI Responses request, keeping previews aligned with grouped forwarding without changing Chat, Anthropic, normal latest-request, or Pi-current drafts. Reasoning-only and projected empty-summary drafts now report matching deleted/stripped counts in previews and forwarding, and the edit panel warns when operations do not match the current preview baseline and will not apply.
 - Context editing now treats custom placeholders on unsupported Responses items as safe no-ops without modifying the item or forwarded payload, and counts strip-only removal of legacy grouped reasoning messages as stripped rather than deleted.

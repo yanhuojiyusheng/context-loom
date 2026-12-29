@@ -1,14 +1,17 @@
 import './isolate-pi.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createAntigravityHistoryAdapter } from '../src/adapters/antigravity-adapter.ts';
+import type { AgentHistoryAdapter } from '../src/agent-history.ts';
 import { AgentSyncManager } from '../src/agent-sync.ts';
 import {
   configuredAntigravityRoots,
@@ -746,6 +749,517 @@ test('Antigravity Trash defers native `agy conversations clean --yes` until perm
   }
 });
 
+test('Antigravity cwd metadata updates do not revive trashed sessions and purge still guards transcript changes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-cwd-'));
+  const cliBrain = join(root, 'antigravity-cli', 'brain');
+  const dataDir = join(root, 'loom-data');
+  const dbPath = join(dataDir, 'loom.sqlite');
+  const sessionId = 'ag-cwd-session-1';
+  const sessionId2 = 'ag-cwd-session-2';
+  const sessionId3 = 'ag-cwd-session-3';
+  const legacySessionId = 'ag-cwd-legacy-session';
+  const legacyChangeId = 'ag-cwd-legacy-change';
+  const activeLegacyId = 'ag-cwd-active-legacy';
+  const logsDir = (id: string) => join(cliBrain, id, '.system_generated', 'logs');
+  const transcriptPath = (id: string) => join(logsDir(id), 'transcript_full.jsonl');
+  const transcriptLines = (id: string) =>
+    `${[
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-28T03:00:00Z',
+        content: `<USER_REQUEST>\nSession ${id}\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T03:00:02Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 20,
+        content: 'Done.',
+      },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join('\n')}\n`;
+  await mkdir(logsDir(sessionId), { recursive: true });
+  await mkdir(logsDir(sessionId2), { recursive: true });
+  await mkdir(logsDir(sessionId3), { recursive: true });
+  await writeFile(transcriptPath(sessionId), transcriptLines(sessionId), 'utf8');
+  await writeFile(transcriptPath(sessionId2), transcriptLines(sessionId2), 'utf8');
+  await writeFile(transcriptPath(sessionId3), transcriptLines(sessionId3), 'utf8');
+  for (const id of [legacySessionId, legacyChangeId, activeLegacyId]) {
+    await mkdir(logsDir(id), { recursive: true });
+    await writeFile(transcriptPath(id), transcriptLines(id), 'utf8');
+  }
+
+  const cliCalls: Array<{ args: readonly string[]; brainRoot: string; surface: string }> = [];
+  const storage = new AsyncStorage(dbPath);
+  const loom = createLoomServer({
+    storage,
+    dataDir,
+    piRoots: [],
+    dshRoots: [],
+    hermesRoots: [],
+    opencodeRoots: [],
+    codexRoots: [],
+    openclawRoots: [],
+    antigravityRoots: [cliBrain],
+    antigravityCliRunner: async (args, opts) => {
+      cliCalls.push({ args: [...args], brainRoot: opts.brainRoot, surface: opts.surface });
+      return { exitCode: 0, stdout: 'Removed 1 conversation\n', stderr: '' };
+    },
+  });
+
+  const readState = (id: string) => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const source = db
+        .prepare(
+          'SELECT status, cwd, identity, size, mtime_ms FROM agent_sources WHERE agent = ? AND ? = session_id',
+        )
+        .get('antigravity', id) as
+        | {
+            status?: string;
+            cwd?: string | null;
+            identity?: string;
+            size?: number;
+            mtime_ms?: number;
+          }
+        | undefined;
+      const fence = db
+        .prepare(
+          'SELECT cleaned_identity, cleaned_size, cleaned_mtime_ms FROM agent_cleaned_sessions WHERE agent = ? AND ? = session_id',
+        )
+        .get('antigravity', id) as
+        | {
+            cleaned_identity?: string;
+            cleaned_size?: number;
+            cleaned_mtime_ms?: number;
+          }
+        | undefined;
+      const records = Number(
+        (
+          db.prepare('SELECT COUNT(*) AS n FROM records WHERE ? = session_id').get(id) as
+            | { n?: number }
+            | undefined
+        )?.n ?? 0,
+      );
+      const trash = Number(
+        (
+          db.prepare('SELECT COUNT(*) AS n FROM session_trash WHERE ? = session_id').get(id) as
+            | { n?: number }
+            | undefined
+        )?.n ?? 0,
+      );
+      return { source, fence, records, trash };
+    } finally {
+      db.close();
+    }
+  };
+  const legacyIdentityFor = (canonical: string, cwd: string) =>
+    `${canonical}:cwd=${createHash('sha256').update(cwd).digest('hex').slice(0, 8)}`;
+  const setSourceIdentity = (id: string, identity: string, cwd: string) => {
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA busy_timeout = 5000');
+      writer
+        .prepare(
+          'UPDATE agent_sources SET identity = ?, cwd = ? WHERE agent = ? AND ? = session_id',
+        )
+        .run(identity, cwd, 'antigravity', id);
+    } finally {
+      writer.close();
+    }
+  };
+
+  try {
+    await storage.waitUntilReady();
+    const loomBase = await listen(loom);
+    const sync = async () => {
+      const res = await fetch(`${loomBase}/api/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'antigravity', force: true }),
+      });
+      assert.equal(res.status, 200);
+    };
+    const hook = async (id: string, cwd: string) => {
+      const res = await fetch(`${loomBase}/api/agents/antigravity/hook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: id,
+          cwd,
+          workspacePaths: [cwd],
+          transcriptPath: transcriptPath(id),
+          modelName: 'gemini-4-neon-high',
+          hookEventName: 'Stop',
+        }),
+      });
+      assert.equal(res.status, 202);
+    };
+    const homeRows = async (query = '') => {
+      const res = await fetch(
+        `${loomBase}/api/home/sessions?format=summary&agent=antigravity${query}`,
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        rows: Array<{ sessionId: string; sourceId: string | null; cwd?: string | null }>;
+      };
+      return body.rows;
+    };
+    const homeRow = async (id: string, query = '') =>
+      (await homeRows(query)).find((row) => row.sessionId === id);
+    const trashRow = (id: string) => homeRow(id, '&view=trash');
+
+    await sync();
+    const row1 = await waitFor(async () => {
+      const row = await homeRow(sessionId);
+      return row && readState(sessionId).source ? row : undefined;
+    }, 'initial Antigravity session 1');
+    const row2 = await waitFor(async () => {
+      const row = await homeRow(sessionId2);
+      return row && readState(sessionId2).source ? row : undefined;
+    }, 'initial Antigravity session 2');
+
+    const initial = readState(sessionId);
+    assert.equal(initial.source?.status, 'available');
+    const initialIdentity = initial.source?.identity;
+    const initialRecords = initial.records;
+
+    // Active available sessions pick up cwd-only hook metadata without re-importing records.
+    const cwdA = join(root, 'workspace-a');
+    const cwdB = join(root, 'workspace-b');
+    await hook(sessionId, cwdA);
+    await sync();
+    await waitFor(async () => {
+      const state = readState(sessionId);
+      const row = await homeRow(sessionId);
+      return state.source?.cwd === cwdA && row?.cwd === cwdA ? true : undefined;
+    }, 'active cwd metadata update');
+    const activeUpdated = readState(sessionId);
+    assert.equal(activeUpdated.source?.status, 'available');
+    assert.equal(activeUpdated.source?.identity, initialIdentity);
+    assert.equal(activeUpdated.records, initialRecords);
+    assert.equal((await homeRow(sessionId))?.cwd, cwdA);
+
+    // Deferred delete with archiveLocalFiles writes the cleaned fence.
+    const deleteRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId, sourceId: row1.sourceId }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(deleteRes.status, 200);
+    assert.equal(cliCalls.length, 0);
+    const cleaned = readState(sessionId);
+    assert.equal(cleaned.source?.status, 'cleaned');
+    assert(cleaned.fence);
+    assert.equal(cleaned.trash, 1);
+    assert.equal(await homeRow(sessionId), undefined);
+    assert(await trashRow(sessionId));
+    const fenceSnapshot = cleaned.fence;
+
+    // A cwd-only hook must not clear the fence or revive the deleted session.
+    await hook(sessionId, cwdB);
+    await sync();
+    await waitFor(async () => {
+      const state = readState(sessionId);
+      return state.source?.cwd === cwdB ? true : undefined;
+    }, 'cleaned cwd metadata update');
+    const afterCwd = readState(sessionId);
+    assert.equal(afterCwd.source?.status, 'cleaned');
+    assert.equal(afterCwd.source?.identity, initialIdentity);
+    assert.deepEqual(afterCwd.fence, fenceSnapshot);
+    assert.equal(afterCwd.records, initialRecords);
+    assert.equal(afterCwd.trash, 1);
+    assert.equal(await homeRow(sessionId), undefined);
+    assert(await trashRow(sessionId));
+
+    // Manual purge proceeds normally for the unchanged fenced session.
+    const purgeRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessions: [{ sessionId, sourceId: row1.sourceId }] }),
+    });
+    assert.equal(purgeRes.status, 200);
+    assert.equal(cliCalls.length, 1);
+    assert.deepEqual(cliCalls[0]?.args, ['conversations', 'clean', '--yes', sessionId]);
+    assert.equal(cliCalls[0]?.surface, 'cli');
+    const purged = readState(sessionId);
+    assert.equal(purged.records, 0);
+    assert.equal(purged.trash, 0);
+    assert(!purged.source || purged.source.status === 'cleaned');
+
+    // A real transcript change beyond the fence blocks purge until sync accepts the new content.
+    const deleteRes2 = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: sessionId2, sourceId: row2.sourceId }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(deleteRes2.status, 200);
+    assert.equal(cliCalls.length, 1);
+    const beforeChange = readState(sessionId2);
+    assert.equal(beforeChange.source?.status, 'cleaned');
+    assert(beforeChange.fence);
+    const appended = [
+      {
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-28T03:01:00Z',
+        content: '<USER_REQUEST>\nSecond turn\n</USER_REQUEST>',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T03:01:02Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 120,
+        cache_read_tokens: 0,
+        output_tokens: 25,
+        content: 'Second done.',
+      },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join('\n');
+    await appendFile(transcriptPath(sessionId2), `${appended}\n`, 'utf8');
+    const transcriptBeforePurge = await readFile(transcriptPath(sessionId2), 'utf8');
+
+    const blockedPurgeRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessions: [{ sessionId: sessionId2, sourceId: row2.sourceId }] }),
+    });
+    assert.equal(blockedPurgeRes.status, 409);
+    const blockedBody = (await blockedPurgeRes.json()) as {
+      agentPurgeErrors?: Array<{ error?: string }>;
+    };
+    assert((blockedBody.agentPurgeErrors?.length ?? 0) > 0);
+    assert.equal(cliCalls.length, 1);
+    const afterBlocked = readState(sessionId2);
+    assert.equal(afterBlocked.trash, 1);
+    assert.equal(afterBlocked.records, beforeChange.records);
+    assert.equal(await readFile(transcriptPath(sessionId2), 'utf8'), transcriptBeforePurge);
+
+    await sync();
+    await waitFor(async () => {
+      const state = readState(sessionId2);
+      return state.source?.status === 'available' ? true : undefined;
+    }, 'sync accepts changed Antigravity transcript');
+    const synced = readState(sessionId2);
+    assert.equal(synced.fence, undefined);
+    assert.equal(synced.source?.status, 'available');
+    assert.notEqual(synced.source?.identity, beforeChange.fence?.cleaned_identity);
+    assert(synced.records > beforeChange.records);
+
+    // Expiry cleanup uses the same deferred guard and still purges a matching fence.
+    const row3 = await waitFor(async () => {
+      const row = await homeRow(sessionId3);
+      return row && readState(sessionId3).source ? row : undefined;
+    }, 'initial Antigravity session 3');
+    const deleteRes3 = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: sessionId3, sourceId: row3.sourceId }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(deleteRes3.status, 200);
+    assert.equal(cliCalls.length, 1);
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA busy_timeout = 5000');
+      const expired = writer
+        .prepare('UPDATE session_trash SET expires_at = ? WHERE ? = session_id')
+        .run('2020-01-01T00:00:00.000Z', sessionId3);
+      assert.equal(Number(expired.changes), 1);
+    } finally {
+      writer.close();
+    }
+    await waitFor(async () => {
+      loom.startTrashCleanup();
+      const rows = await homeRows('&view=trash');
+      return rows.some((row) => row.sessionId === sessionId3) ? undefined : true;
+    }, 'expired Antigravity trash cleanup');
+    assert.equal(cliCalls.length, 2);
+    assert.deepEqual(cliCalls[1]?.args, ['conversations', 'clean', '--yes', sessionId3]);
+    const purged3 = readState(sessionId3);
+    assert.equal(purged3.records, 0);
+    assert.equal(purged3.trash, 0);
+
+    // Legacy cwd-hash identities remain compatible: cleaned/fence is not revived and purge proceeds.
+    const legacyCwdOld = join(root, 'workspace-legacy-old');
+    const legacyCwdNew = join(root, 'workspace-legacy-new');
+    const legacyRow = await waitFor(async () => {
+      const row = await homeRow(legacySessionId);
+      return row && readState(legacySessionId).source ? row : undefined;
+    }, 'initial legacy Antigravity session');
+    const legacyCanonical = readState(legacySessionId).source?.identity;
+    assert(legacyCanonical);
+    const legacyStored = legacyIdentityFor(legacyCanonical, legacyCwdOld);
+    setSourceIdentity(legacySessionId, legacyStored, legacyCwdOld);
+    const deleteLegacyRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: legacySessionId, sourceId: legacyRow.sourceId }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(deleteLegacyRes.status, 200);
+    const cleanedLegacy = readState(legacySessionId);
+    assert.equal(cleanedLegacy.source?.status, 'cleaned');
+    assert.equal(cleanedLegacy.fence?.cleaned_identity, legacyStored);
+    assert.equal(cleanedLegacy.trash, 1);
+    assert.equal(await homeRow(legacySessionId), undefined);
+    assert(await trashRow(legacySessionId));
+    const legacyFenceSnapshot = cleanedLegacy.fence;
+    const cliBeforeLegacy = cliCalls.length;
+    await hook(legacySessionId, legacyCwdNew);
+    await sync();
+    await waitFor(async () => {
+      const state = readState(legacySessionId);
+      return state.source?.cwd === legacyCwdNew ? true : undefined;
+    }, 'legacy cleaned cwd metadata update');
+    const afterLegacyCwd = readState(legacySessionId);
+    assert.equal(afterLegacyCwd.source?.status, 'cleaned');
+    assert.equal(afterLegacyCwd.source?.identity, legacyStored);
+    assert.deepEqual(afterLegacyCwd.fence, legacyFenceSnapshot);
+    assert.equal(afterLegacyCwd.trash, 1);
+    assert.equal(await homeRow(legacySessionId), undefined);
+    const purgeLegacyRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: legacySessionId, sourceId: legacyRow.sourceId }],
+      }),
+    });
+    assert.equal(purgeLegacyRes.status, 200);
+    assert.equal(cliCalls.length, cliBeforeLegacy + 1);
+    assert.deepEqual(cliCalls.at(-1)?.args, ['conversations', 'clean', '--yes', legacySessionId]);
+    const purgedLegacy = readState(legacySessionId);
+    assert.equal(purgedLegacy.records, 0);
+    assert.equal(purgedLegacy.trash, 0);
+    assert(!purgedLegacy.source || purgedLegacy.source.status === 'cleaned');
+
+    // Legacy fence still blocks real transcript changes until sync accepts the new content.
+    const changeRow = await waitFor(async () => {
+      const row = await homeRow(legacyChangeId);
+      return row && readState(legacyChangeId).source ? row : undefined;
+    }, 'initial legacy change Antigravity session');
+    const changeCanonical = readState(legacyChangeId).source?.identity;
+    assert(changeCanonical);
+    const changeLegacy = legacyIdentityFor(changeCanonical, legacyCwdOld);
+    setSourceIdentity(legacyChangeId, changeLegacy, legacyCwdOld);
+    const deleteChangeRes = await fetch(`${loomBase}/api/home/sessions/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: legacyChangeId, sourceId: changeRow.sourceId }],
+        archiveLocalFiles: true,
+      }),
+    });
+    assert.equal(deleteChangeRes.status, 200);
+    const beforeLegacyChange = readState(legacyChangeId);
+    assert.equal(beforeLegacyChange.source?.status, 'cleaned');
+    assert.equal(beforeLegacyChange.fence?.cleaned_identity, changeLegacy);
+    const cliBeforeChange = cliCalls.length;
+    await appendFile(transcriptPath(legacyChangeId), `${appended}\n`, 'utf8');
+    const legacyTranscriptBeforePurge = await readFile(transcriptPath(legacyChangeId), 'utf8');
+    const blockedLegacyPurge = await fetch(`${loomBase}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: legacyChangeId, sourceId: changeRow.sourceId }],
+      }),
+    });
+    assert.equal(blockedLegacyPurge.status, 409);
+    assert.equal(cliCalls.length, cliBeforeChange);
+    const afterBlockedLegacy = readState(legacyChangeId);
+    assert.equal(afterBlockedLegacy.trash, 1);
+    assert.equal(afterBlockedLegacy.records, beforeLegacyChange.records);
+    assert.equal(
+      await readFile(transcriptPath(legacyChangeId), 'utf8'),
+      legacyTranscriptBeforePurge,
+    );
+    await sync();
+    await waitFor(async () => {
+      const state = readState(legacyChangeId);
+      return state.source?.status === 'available' ? true : undefined;
+    }, 'sync accepts legacy changed Antigravity transcript');
+    const syncedLegacy = readState(legacyChangeId);
+    assert.equal(syncedLegacy.fence, undefined);
+    assert.equal(syncedLegacy.source?.status, 'available');
+    assert.notEqual(syncedLegacy.source?.identity, changeLegacy);
+    assert(syncedLegacy.records > beforeLegacyChange.records);
+    const purgeAfterSyncRes = await fetch(`${loomBase}/api/home/sessions/purge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessions: [{ sessionId: legacyChangeId, sourceId: changeRow.sourceId }],
+      }),
+    });
+    assert.equal(purgeAfterSyncRes.status, 200);
+    assert.equal(cliCalls.length, cliBeforeChange);
+    assert.equal(
+      await readFile(transcriptPath(legacyChangeId), 'utf8'),
+      legacyTranscriptBeforePurge,
+    );
+    const afterSyncPurge = readState(legacyChangeId);
+    assert.equal(afterSyncPurge.source?.status, 'available');
+    assert(afterSyncPurge.records > beforeLegacyChange.records);
+    assert.equal(afterSyncPurge.trash, 0);
+
+    // Active available legacy identity is upgraded to canonical without duplicating records.
+    const activeLegacyRow = await waitFor(async () => {
+      const row = await homeRow(activeLegacyId);
+      return row && readState(activeLegacyId).source ? row : undefined;
+    }, 'initial active legacy Antigravity session');
+    const activeLegacyInitial = readState(activeLegacyId);
+    const activeCanonical = activeLegacyInitial.source?.identity;
+    assert(activeCanonical);
+    setSourceIdentity(
+      activeLegacyId,
+      legacyIdentityFor(activeCanonical, legacyCwdOld),
+      legacyCwdOld,
+    );
+    await hook(activeLegacyId, legacyCwdNew);
+    await sync();
+    await waitFor(async () => {
+      const state = readState(activeLegacyId);
+      return state.source?.identity === activeCanonical && state.source?.cwd === legacyCwdNew
+        ? true
+        : undefined;
+    }, 'active legacy Antigravity identity upgrade');
+    const upgradedLegacy = readState(activeLegacyId);
+    assert.equal(upgradedLegacy.source?.status, 'available');
+    assert.equal(upgradedLegacy.source?.identity, activeCanonical);
+    assert.equal(upgradedLegacy.records, activeLegacyInitial.records);
+    assert.equal((await homeRow(activeLegacyId))?.cwd, legacyCwdNew);
+    assert(activeLegacyRow);
+  } finally {
+    await close(loom);
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('Antigravity appData-parent roots align with nested brain for discovery, missing marking, and archive resolution', async () => {
   const root = await mkdtemp(join(tmpdir(), 'loom-antigravity-nested-root-'));
   const appDataDir = join(root, 'antigravity-cli');
@@ -852,6 +1366,129 @@ test('Antigravity appData-parent roots align with nested brain for discovery, mi
       sources.find((source) => source.id === 'missing-root-source')?.status,
       'available',
     );
+  } finally {
+    await manager.stop();
+    await storage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cwd metadata updates and legacy identity matching stay Antigravity-only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'loom-cwd-isolation-'));
+  const dbPath = join(root, 'loom.sqlite');
+  const storage = new AsyncStorage(dbPath);
+  const sessionId = 'codex-cwd-isolation-session';
+  const sourceId = 'codex_cwd_isolation_source';
+  const oldCwd = join(root, 'old-cwd');
+  const newCwd = join(root, 'new-cwd');
+  const identity = 'codex:test-identity';
+  const size = 42;
+  const mtimeMs = 1_700_000_000_000;
+  const artifact = {
+    agent: 'codex' as const,
+    sourceId,
+    backend: 'jsonl',
+    artifactKind: 'file' as const,
+    root,
+    resolvedRoot: root,
+    path: join(root, 'session.jsonl'),
+    dir: root,
+    sessionId,
+    identity,
+    size,
+    mtimeMs,
+    meta: { cwd: newCwd },
+  };
+  let parseCalls = 0;
+  const adapter: AgentHistoryAdapter = {
+    agent: 'codex',
+    sourceTag: 'codex-history',
+    roots: [root],
+    async discover() {
+      return { artifacts: [artifact], missingRoots: [] };
+    },
+    async parse() {
+      parseCalls += 1;
+      throw new Error('codex parse should not run for an unchanged artifact');
+    },
+  };
+  const manager = new AgentSyncManager(storage, { adapters: [adapter], intervalMs: 0 });
+  const input = {
+    id: sourceId,
+    agent: 'codex' as const,
+    sessionId,
+    path: join(root, 'session.jsonl'),
+    dir: root,
+    root,
+    backend: 'jsonl',
+    artifactKind: 'file' as const,
+    identity,
+    size,
+    mtimeMs,
+    cwd: oldCwd,
+    sessionName: null,
+    firstUser: null,
+    origin: null,
+    parentSession: null,
+    lastModel: null,
+    lastProvider: null,
+    updatedAt: null,
+    replies: 0,
+    inputTokens: null,
+    outputTokens: null,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    totalTokens: null,
+    truncated: false,
+    warnings: [],
+  };
+
+  try {
+    await storage.waitUntilReady();
+    await storage.upsertAgentSource(input);
+    await manager.scanAgent('codex');
+    assert.equal(parseCalls, 0);
+    let sources = await storage.listAgentSources({ agent: 'codex', includeCleaned: true });
+    assert.equal(sources.find((source) => source.id === sourceId)?.cwd, oldCwd);
+
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA busy_timeout = 5000');
+      writer
+        .prepare("UPDATE agent_sources SET status = 'cleaned', cwd = ? WHERE ? = id")
+        .run(oldCwd, sourceId);
+      writer
+        .prepare(
+          'INSERT INTO agent_cleaned_sessions(agent, session_id, cleaned_at, cleaned_identity, cleaned_size, cleaned_mtime_ms) VALUES(?, ?, ?, ?, ?, ?)',
+        )
+        .run('codex', sessionId, new Date().toISOString(), identity, size, mtimeMs);
+    } finally {
+      writer.close();
+    }
+
+    const skipped = await storage.upsertAgentSource({ ...input, cwd: newCwd });
+    assert.equal(skipped, 'skipped-cleaned');
+    sources = await storage.listAgentSources({ agent: 'codex', includeCleaned: true });
+    assert.equal(sources.find((source) => source.id === sourceId)?.cwd, oldCwd);
+
+    const fenceWriter = new DatabaseSync(dbPath);
+    try {
+      fenceWriter.exec('PRAGMA busy_timeout = 5000');
+      fenceWriter
+        .prepare('UPDATE agent_sources SET identity = ? WHERE ? = id')
+        .run(`${identity}:cwd=deadbeef`, sourceId);
+      fenceWriter
+        .prepare(
+          'UPDATE agent_cleaned_sessions SET cleaned_identity = ? WHERE agent = ? AND ? = session_id',
+        )
+        .run(`${identity}:cwd=deadbeef`, 'codex', sessionId);
+    } finally {
+      fenceWriter.close();
+    }
+    const reopened = await storage.upsertAgentSource({ ...input, cwd: newCwd });
+    assert.equal(reopened, 'ready');
+    sources = await storage.listAgentSources({ agent: 'codex', includeCleaned: true });
+    assert.equal(sources.find((source) => source.id === sourceId)?.status, 'available');
   } finally {
     await manager.stop();
     await storage.close();
