@@ -467,7 +467,23 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       if (req.method === 'GET') {
         const settings = await storage.getLoomSettings();
         const resolvedDir = resolve(dataDir);
-        const storageSummary = safeStorageSummary(resolvedDir);
+        let storageSummary = safeStorageSummary(resolvedDir);
+        if (storageSummary) {
+          try {
+            const maint = await storage.maintenance();
+            const reclaimableBytes =
+              typeof maint.freelistCount === 'number' && maint.freelistCount > 0
+                ? maint.freelistCount * maint.pageSize
+                : 0;
+            storageSummary = {
+              ...storageSummary,
+              ...(reclaimableBytes > 0 ? { reclaimableBytes } : {}),
+              ...(typeof maint.autoVacuum === 'number' ? { autoVacuum: maint.autoVacuum } : {}),
+            };
+          } catch {
+            // Keep filesystem-only summary when maintenance probe is unavailable.
+          }
+        }
         await sendJson(res, 200, {
           settings,
           info: {

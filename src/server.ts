@@ -122,6 +122,8 @@ export function createLoomServer({
   agentDetection,
   hermesAuthToken,
   piCurrentNow,
+  autoCompactDelayMs = 15_000,
+  autoCompactIntervalMs = 400,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -162,6 +164,10 @@ export function createLoomServer({
   hermesAuthToken?: string;
   /** Optional monotonic clock override for PiCurrentBroker (primarily for deterministic tests). */
   piCurrentNow?: () => number;
+  /** Initial delay before automatic background lossless compaction starts (default 15s). */
+  autoCompactDelayMs?: number;
+  /** Yield interval between background compaction slices (default 400ms). */
+  autoCompactIntervalMs?: number;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -1127,17 +1133,78 @@ export function createLoomServer({
     void replayOffline();
     homeRoutes.startTrashCleanup();
   });
+  let autoCompactTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoCompactPending: Promise<void> | undefined;
+  let autoCompactRunning = false;
+  let autoCompactSummaryRowId = 0;
+  let autoCompactStats = {
+    recompressedResponses: 0,
+    removedChunks: 0,
+    deduplicatedSummaries: 0,
+    reclaimedPages: 0,
+    droppedIndex: false,
+  };
+  const scheduleAutoCompact = (delayMs: number) => {
+    if (shuttingDown || !autoCompactRunning || autoCompactTimer || autoCompactPending) return;
+    autoCompactTimer = setTimeout(() => {
+      autoCompactTimer = undefined;
+      if (shuttingDown || !autoCompactRunning) return;
+      let nextDelayMs: number | undefined;
+      autoCompactPending = storage
+        .compactStep({ afterSummaryRowId: autoCompactSummaryRowId })
+        .then((step) => {
+          autoCompactSummaryRowId = step.nextSummaryRowId;
+          autoCompactStats.recompressedResponses += step.recompressedResponses;
+          autoCompactStats.removedChunks += step.removedChunks;
+          autoCompactStats.deduplicatedSummaries += step.deduplicatedSummaries;
+          autoCompactStats.reclaimedPages += step.reclaimedPages;
+          if (step.droppedIndex) autoCompactStats.droppedIndex = true;
+          if (step.done) {
+            autoCompactRunning = false;
+            if (
+              autoCompactStats.recompressedResponses > 0 ||
+              autoCompactStats.deduplicatedSummaries > 0 ||
+              autoCompactStats.reclaimedPages > 0 ||
+              autoCompactStats.droppedIndex
+            ) {
+              console.log(
+                `[loom] Background lossless compaction complete: ${autoCompactStats.recompressedResponses} responses recompressed (${autoCompactStats.removedChunks} chunks removed), ${autoCompactStats.deduplicatedSummaries} summaries deduplicated, ${autoCompactStats.reclaimedPages} pages reclaimed.`,
+              );
+            }
+          } else {
+            nextDelayMs = autoCompactIntervalMs;
+          }
+        })
+        .catch(() => {
+          // Transient busy lock or read-only/closing storage: back off quietly without affecting traffic.
+          if (!shuttingDown && autoCompactRunning) {
+            nextDelayMs = Math.max(5_000, autoCompactIntervalMs * 10);
+          }
+        })
+        .finally(() => {
+          autoCompactPending = undefined;
+          if (nextDelayMs !== undefined) scheduleAutoCompact(nextDelayMs);
+        });
+    }, delayMs).unref();
+  };
+
   let backgroundStopped: Promise<PromiseSettledResult<unknown>[]> | undefined;
   const stopBackground = () => {
     if (backgroundStopped) return backgroundStopped;
     syncStarted = false;
     clearInterval(offlineTimer);
     shuttingDown = true;
+    autoCompactRunning = false;
+    if (autoCompactTimer) {
+      clearTimeout(autoCompactTimer);
+      autoCompactTimer = undefined;
+    }
     antigravityRoutes.stop();
     const homeStopped = homeRoutes.stop();
     backgroundStopped = Promise.allSettled([
       offlineJournal.stop(),
       offlinePending,
+      autoCompactPending,
       ...homeStopped,
       auditBackfill,
       sync.stop(),
@@ -1157,6 +1224,19 @@ export function createLoomServer({
       void replayOffline();
     },
     startTrashCleanup: homeRoutes.startTrashCleanup,
+    startAutoCompact: () => {
+      if (process.env.LOOM_AUTO_COMPACT === '0' || shuttingDown || autoCompactRunning) return;
+      autoCompactRunning = true;
+      autoCompactSummaryRowId = 0;
+      autoCompactStats = {
+        recompressedResponses: 0,
+        removedChunks: 0,
+        deduplicatedSummaries: 0,
+        reclaimedPages: 0,
+        droppedIndex: false,
+      };
+      scheduleAutoCompact(autoCompactDelayMs);
+    },
     beginShutdown: () => {
       void stopBackground();
     },

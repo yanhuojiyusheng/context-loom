@@ -204,6 +204,8 @@ export type StorageMaintenance = {
   walBytes: number;
   pageCount: number;
   pageSize: number;
+  freelistCount?: number;
+  autoVacuum?: number;
   /** Result of the most recent checkpoint attempt, not a fresh probe. */
   checkpoint: CheckpointState;
 };

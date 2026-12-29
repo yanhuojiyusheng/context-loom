@@ -1369,14 +1369,21 @@ function renderSettingsPage(preserveTemplateDraft = false): void {
 
     if (info.storage) {
       const s = info.storage;
-      statsGrid.append(
-        createStatTile(
-          t('SQLite 数据库', 'SQLite Database'),
-          formatBytes(s.databaseBytes),
-          s.walBytes > 0
+      const reclaimable =
+        typeof s.reclaimableBytes === 'number' && s.reclaimableBytes >= 32 * 1024 * 1024
+          ? s.reclaimableBytes
+          : 0;
+      const dbSub =
+        reclaimable > 0 && s.autoVacuum !== 2
+          ? t(
+              `WAL ${formatBytes(s.walBytes)} · 可回收 ${formatBytes(reclaimable)}（运行 loom compact --confirm 释放）`,
+              `WAL ${formatBytes(s.walBytes)} · ${formatBytes(reclaimable)} reclaimable (run loom compact --confirm)`,
+            )
+          : s.walBytes > 0
             ? t(`WAL 日志 ${formatBytes(s.walBytes)}`, `WAL ${formatBytes(s.walBytes)}`)
-            : t('WAL 已合并', 'WAL clean'),
-        ),
+            : t('WAL 已合并', 'WAL clean');
+      statsGrid.append(
+        createStatTile(t('SQLite 数据库', 'SQLite Database'), formatBytes(s.databaseBytes), dbSub),
         createStatTile(
           t('日志与备份', 'Logs & Backups'),
           formatBytes(s.logBytes + s.backupBytes),

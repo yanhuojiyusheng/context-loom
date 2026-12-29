@@ -33,6 +33,11 @@ import {
   upsertAgentSource as upsertAgentSourceImpl,
 } from './storage-agents.ts';
 import { jsonHash } from './storage-codec.ts';
+import {
+  type CompactStepOptions,
+  type CompactStepResult,
+  compactStorageStep,
+} from './storage-compact.ts';
 import { ContentStore } from './storage-content.ts';
 import {
   clearOverviewSnapshot as clearOverviewSnapshotImpl,
@@ -319,7 +324,12 @@ export class Storage {
       if (this.homeWorker && version === 0)
         throw new Error('Home index database is not initialized');
       // Only the primary connection creates the schema and repairs missing indexes.
-      if (!this.homeWorker)
+      if (!this.homeWorker) {
+        if (!memory && !existed && version === 0) {
+          // New databases enable incremental auto-vacuum so online compaction and prunes
+          // can return freed pages to the OS without requiring an offline VACUUM.
+          this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+        }
         this.transaction(() => {
           this.schemaVersion();
           // A database indexed by an earlier release may carry a narrower `pi_sources_session`.
@@ -332,6 +342,7 @@ export class Storage {
             this.db.exec('DROP INDEX pi_sources_session');
           createStorageSchema(this.db);
         });
+      }
       this.hasPiProvider = this.db
         .prepare('PRAGMA table_info(pi_entries)')
         .all()
@@ -1513,6 +1524,10 @@ export class Storage {
     const synchronous = Number(this.db.prepare('PRAGMA synchronous').get()?.synchronous);
     const pageCount = Number(this.db.prepare('PRAGMA page_count').get()?.page_count);
     const pageSize = Number(this.db.prepare('PRAGMA page_size').get()?.page_size);
+    const freelistCount = Number(
+      this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0,
+    );
+    const autoVacuum = Number(this.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0);
     return {
       sampledAt: new Date().toISOString(),
       journalMode,
@@ -1520,8 +1535,15 @@ export class Storage {
       walBytes: this.walBytes(),
       pageCount,
       pageSize,
+      freelistCount,
+      autoVacuum,
       checkpoint: this.lastCheckpoint,
     };
+  }
+
+  /** Execute one tiny, non-blocking lossless online compaction slice. */
+  compactStep(options?: CompactStepOptions): CompactStepResult {
+    return compactStorageStep(this.db, options);
   }
 
   /**

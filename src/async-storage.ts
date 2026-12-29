@@ -490,6 +490,12 @@ export class AsyncStorage {
   maintenance(): Promise<StorageMaintenance> {
     return this.call('maintenance', [], 'interactive');
   }
+  /** 后台低优先级无损压缩分片：绝不抢占实时代理写入与前台交互。 */
+  compactStep(
+    ...args: Parameters<Storage['compactStep']>
+  ): Promise<ReturnType<Storage['compactStep']>> {
+    return this.call('compactStep', args, 'background');
+  }
   checkpoint(
     mode: 'passive' | 'truncate' = 'passive',
     budgetMs?: number,

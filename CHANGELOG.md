@@ -8,7 +8,8 @@
 
 ### Added
 
-- `loom compact [--confirm]` (and `loom storage compact [--confirm]`): lossless offline SQLite compaction that recompresses legacy chunked response objects into single whole-object zstd blobs (with SHA-256 and round-trip verification), strips duplicate `usage` copies from `records.summary`, drops the redundant `records_session` index, and runs `VACUUM` to reclaim disk space.
+- Automatic background lossless storage compaction on server startup (low-priority online slices; opt out with `LOOM_AUTO_COMPACT=0`): upgraded databases automatically recompress legacy chunked responses into whole-object zstd blobs (with SHA-256 + round-trip verification), deduplicate `records.summary.usage`, drop the redundant `records_session` index, and run `PRAGMA incremental_vacuum` when enabled. Fresh databases enable `PRAGMA auto_vacuum = INCREMENTAL` automatically, and Settings → Storage surfaces reclaimable freelist space on legacy databases.
+- `loom compact [--confirm]` (and `loom storage compact [--confirm]`): offline SQLite compaction that finishes any remaining lossless recompression, switches legacy databases to `PRAGMA auto_vacuum = INCREMENTAL`, and runs `VACUUM` to return freed space to the OS.
 
 ### Changed
 

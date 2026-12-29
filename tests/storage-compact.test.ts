@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { AsyncStorage } from '../src/async-storage.ts';
+import { createLoomServer } from '../src/server.ts';
 import { Storage } from '../src/storage.ts';
 import { compactStorage, previewCompactStorage } from '../src/storage-compact.ts';
 import { ContentStore, isZstdBlob } from '../src/storage-content.ts';
@@ -306,12 +309,142 @@ test('compactStorage and loom compact losslessly recompress legacy chunked respo
       reopened.close();
     }
 
-    // 5. Second run is an idempotent no-op.
+    // 5. Second run is an idempotent no-op, and VACUUM enabled incremental auto-vacuum (2).
     const second = compactStorage(dbPath, { vacuum: false });
     assert.equal(second.recompressedResponses, 0);
     assert.equal(second.removedChunks, 0);
     assert.equal(second.deduplicatedSummaries, 0);
     assert.deepEqual(second.droppedIndexes, []);
+
+    const verifyVacuumDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const autoVac = Number(
+        (verifyVacuumDb.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: unknown })
+          .auto_vacuum ?? 0,
+      );
+      assert.equal(autoVac, 2, 'VACUUM in compactStorage should enable INCREMENTAL auto_vacuum');
+    } finally {
+      verifyVacuumDb.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('automatic background online compaction converts legacy chunked responses and enables incremental auto_vacuum on fresh DBs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-auto-compact-'));
+  try {
+    const dbPath = join(dir, 'loom.sqlite');
+    const storage = new Storage(dbPath);
+    const usage = { prompt_tokens: 3000, completion_tokens: 400, total_tokens: 3400 };
+    const expectedResponses = new Map<string, Record<string, unknown>>();
+    try {
+      // Fresh DB starts with PRAGMA auto_vacuum = INCREMENTAL (2).
+      assert.equal(storage.maintenance().autoVacuum, 2);
+      for (let i = 0; i < 6; i++) {
+        const id = `33333333-3333-4333-8333-${String(i).padStart(12, '0')}`;
+        const raw = makeSseStream(`chatcmpl-auto-${i}`, 260);
+        const response = {
+          complete: true,
+          model: 'gpt-4o',
+          responseId: `auto-resp-${i}`,
+          messages: [{ role: 'assistant', content: `Auto reply ${i}` }],
+          usage,
+          raw,
+        };
+        expectedResponses.set(id, response);
+        storage.create({
+          id,
+          sessionId: 'sess-auto',
+          createdAt: `2026-12-29T02:${String(i).padStart(2, '0')}:00.000Z`,
+          request: { model: 'gpt-4o', messages: [{ role: 'user', content: `Hello ${i}` }] },
+          summary: { model: 'gpt-4o', firstUser: `Hello ${i}` },
+        });
+        storage.complete(id, {
+          status: 'complete',
+          rawResponse: raw,
+          response,
+          summary: { responseModel: 'gpt-4o', usage, complete: true },
+        });
+      }
+    } finally {
+      storage.close();
+    }
+
+    // Rewrite rows into legacy chunked format + duplicate summary.usage + legacy index.
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const store = new ContentStore(rawDb);
+      rawDb.exec(
+        'CREATE INDEX IF NOT EXISTS records_session ON records(session_id, created_at DESC)',
+      );
+      rawDb.exec('BEGIN IMMEDIATE');
+      const rows = rawDb
+        .prepare('SELECT id, summary, response, response_usage FROM records')
+        .all() as Array<{ id: string; summary: string; response: number; response_usage: string }>;
+      for (const row of rows) {
+        const text = store.read(row.response);
+        rawDb.prepare('UPDATE records SET response = NULL WHERE id = ?').run(row.id);
+        store.release([row.response]);
+        const chunkedId = store.put(text, { chunk: true });
+        const summaryWithUsage = {
+          ...(JSON.parse(row.summary) as Record<string, unknown>),
+          usage: JSON.parse(row.response_usage),
+        };
+        rawDb
+          .prepare('UPDATE records SET response = ?, summary = ? WHERE id = ?')
+          .run(chunkedId, JSON.stringify(summaryWithUsage), row.id);
+      }
+      rawDb.exec('COMMIT');
+    } finally {
+      rawDb.close();
+    }
+
+    assert.equal(previewCompactStorage(dbPath).chunkedResponseObjects, 6);
+
+    // Boot server and enable automatic background compaction with short test delays.
+    const asyncStorage = new AsyncStorage(dbPath);
+    const server = createLoomServer({
+      dataDir: dir,
+      storage: asyncStorage,
+      piRoots: [],
+      dshRoots: [],
+      hermesRoots: [],
+      opencodeRoots: [],
+      codexRoots: [],
+      openclawRoots: [],
+      antigravityRoots: [],
+      autoCompactDelayMs: 20,
+      autoCompactIntervalMs: 20,
+    });
+    try {
+      await server.ready();
+      server.startAutoCompact();
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const p = previewCompactStorage(dbPath);
+        if (
+          p.chunkedResponseObjects === 0 &&
+          p.duplicateSummaryUsageRows === 0 &&
+          p.redundantIndexes.length === 0
+        ) {
+          break;
+        }
+        assert.ok(
+          performance.now() < deadline,
+          `auto-compact did not finish: ${JSON.stringify(p)}`,
+        );
+        await delay(50);
+      }
+      // Verify every record still reads back 100% losslessly while serving.
+      for (const [id, expected] of expectedResponses) {
+        const full = await asyncStorage.get(id);
+        assert.deepEqual(full?.response, expected);
+        assert.deepEqual(full?.summary.usage, usage);
+      }
+    } finally {
+      await server.shutdown();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -62,6 +62,8 @@ export interface LoomSettingsStorageInfo {
   otherBytes: number;
   totalBytes: number;
   backupCount: number;
+  reclaimableBytes?: number;
+  autoVacuum?: number;
 }
 
 export interface LoomSettingsResponse {

@@ -102,6 +102,9 @@ port.on(
         case 'maintenance':
           result = storage.maintenance();
           break;
+        case 'compactStep':
+          result = storage.compactStep(...(args as Parameters<Storage['compactStep']>));
+          break;
         case 'checkpoint':
           result = storage.checkpoint(
             args[0] as 'passive' | 'truncate',

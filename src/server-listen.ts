@@ -129,6 +129,7 @@ export async function listen({
     loom.startSync();
     loom.startOfflineReplay();
     loom.startTrashCleanup();
+    loom.startAutoCompact();
     readyLoom = loom;
     settleStartup();
   } catch (error) {

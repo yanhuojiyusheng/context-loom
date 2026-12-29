@@ -26,6 +26,23 @@ export interface CompactResult {
   vacuumed: boolean;
 }
 
+export interface CompactStepOptions {
+  maxResponses?: number;
+  maxSummaries?: number;
+  maxVacuumPages?: number;
+  afterSummaryRowId?: number;
+}
+
+export interface CompactStepResult {
+  done: boolean;
+  droppedIndex: boolean;
+  recompressedResponses: number;
+  removedChunks: number;
+  deduplicatedSummaries: number;
+  nextSummaryRowId: number;
+  reclaimedPages: number;
+}
+
 const digest = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 
 function fileSize(path: string): number {
@@ -271,6 +288,9 @@ export function compactStorage(
 
     const vacuum = options.vacuum !== false;
     if (vacuum) {
+      // Switch legacy databases to incremental auto-vacuum during VACUUM so future
+      // online compaction and prunes can return freed pages to the OS without offline VACUUM.
+      db.exec('PRAGMA auto_vacuum = INCREMENTAL');
       options.onProgress?.('running VACUUM to reclaim disk space...');
       db.exec('VACUUM');
       try {
@@ -295,4 +315,219 @@ export function compactStorage(
   } finally {
     db.close();
   }
+}
+
+/**
+ * Execute one tiny, non-blocking, crash-safe online compaction slice against an already-open
+ * SQLite connection. Safe to run in the background while serving live requests:
+ * - Drops redundant `records_session` index once;
+ * - Recompresses up to `maxResponses` legacy chunked responses into whole-object zstd blobs
+ *   with SHA-256 + round-trip verification;
+ * - Deduplicates up to `maxSummaries` `records.summary.usage` entries using a monotonic rowid cursor;
+ * - Runs bounded `PRAGMA incremental_vacuum` when `auto_vacuum = INCREMENTAL` (2).
+ */
+export function compactStorageStep(
+  db: DatabaseSync,
+  options: CompactStepOptions = {},
+): CompactStepResult {
+  const maxResponses = Math.max(1, Math.trunc(options.maxResponses ?? 16));
+  const maxSummaries = Math.max(1, Math.trunc(options.maxSummaries ?? 200));
+  const maxVacuumPages = Math.max(1, Math.trunc(options.maxVacuumPages ?? 128));
+  const afterSummaryRowId = Math.max(0, Math.trunc(options.afterSummaryRowId ?? 0));
+
+  // Step 1: Drop redundant prefix index once.
+  if (hasIndex(db, 'records_session')) {
+    db.exec('DROP INDEX IF EXISTS records_session');
+    return {
+      done: false,
+      droppedIndex: true,
+      recompressedResponses: 0,
+      removedChunks: 0,
+      deduplicatedSummaries: 0,
+      nextSummaryRowId: afterSummaryRowId,
+      reclaimedPages: 0,
+    };
+  }
+
+  // Step 2: Recompress a bounded slice of legacy response-only chunked content objects.
+  const responseCandidates = db
+    .prepare(
+      `${RESPONSE_ONLY_CHUNKED_CTE}
+       SELECT id, hash, raw_size FROM response_only ORDER BY id LIMIT ?`,
+    )
+    .all(maxResponses) as Array<{ id: number; hash: string; raw_size: number }>;
+
+  if (responseCandidates.length > 0) {
+    const readParts = db.prepare(
+      `SELECT p.position, p.chunk_id, c.hash, c.raw_size, c.body
+         FROM content_parts p
+         JOIN content_chunks c ON c.id = p.chunk_id
+        WHERE p.object_id = ?
+        ORDER BY p.position`,
+    );
+    const updateObjectBody = db.prepare('UPDATE content_objects SET body = ? WHERE id = ?');
+    const deleteObjectParts = db.prepare('DELETE FROM content_parts WHERE object_id = ?');
+    const removeUnusedChunk = db.prepare(
+      'DELETE FROM content_chunks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM content_parts WHERE chunk_id = content_chunks.id)',
+    );
+    let recompressedResponses = 0;
+    let removedChunks = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const touchedChunks = new Set<number>();
+      for (const item of responseCandidates) {
+        const objectId = Number(item.id);
+        const expectedHash = String(item.hash);
+        const expectedSize = Number(item.raw_size);
+        const parts = readParts.all(objectId) as Array<{
+          position: number;
+          chunk_id: number;
+          hash: string;
+          raw_size: number;
+          body: Uint8Array;
+        }>;
+        const buffers: Buffer[] = [];
+        for (const [position, part] of parts.entries()) {
+          if (Number(part.position) !== position || !(part.body instanceof Uint8Array)) {
+            throw new Error(`Missing or corrupt content part ${objectId}/${position}`);
+          }
+          const chunk = decompressContentBlob(part.body);
+          if (chunk.length !== Number(part.raw_size) || digest(chunk) !== String(part.hash)) {
+            throw new Error(`Corrupt content chunk ${objectId}/${position}`);
+          }
+          buffers.push(chunk);
+          touchedChunks.add(Number(part.chunk_id));
+        }
+        const raw = Buffer.concat(buffers);
+        if (raw.length !== expectedSize || digest(raw) !== expectedHash) {
+          throw new Error(`Corrupt content object ${objectId}: size or hash mismatch`);
+        }
+        const compressed = compressWholeContent(raw);
+        if (!decompressContentBlob(compressed).equals(raw)) {
+          throw new Error(`Compression verification failed for content object ${objectId}`);
+        }
+        updateObjectBody.run(compressed, objectId);
+        deleteObjectParts.run(objectId);
+        recompressedResponses++;
+      }
+      for (const chunkId of touchedChunks) {
+        removedChunks += Number(removeUnusedChunk.run(chunkId).changes ?? 0);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+    return {
+      done: false,
+      droppedIndex: false,
+      recompressedResponses,
+      removedChunks,
+      deduplicatedSummaries: 0,
+      nextSummaryRowId: afterSummaryRowId,
+      reclaimedPages: 0,
+    };
+  }
+
+  // Step 3: Deduplicate a bounded slice of records.summary.usage rows.
+  const summaryRows = db
+    .prepare(
+      `SELECT rowid, summary, response_usage FROM records
+        WHERE rowid > ? AND response_usage IS NOT NULL AND summary LIKE '%"usage"%'
+        ORDER BY rowid LIMIT ?`,
+    )
+    .all(afterSummaryRowId, maxSummaries) as Array<{
+    rowid: number;
+    summary: string;
+    response_usage: string;
+  }>;
+
+  if (summaryRows.length > 0) {
+    const nextSummaryRowId = Number(
+      summaryRows[summaryRows.length - 1]?.rowid ?? afterSummaryRowId,
+    );
+    const updateSummary = db.prepare('UPDATE records SET summary = ? WHERE rowid = ?');
+    let deduplicatedSummaries = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of summaryRows) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.summary);
+        } catch {
+          continue;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        const next = compactSummaryForStorage(
+          parsed as Record<string, unknown>,
+          row.response_usage,
+        );
+        if (next.length < row.summary.length) {
+          updateSummary.run(next, row.rowid);
+          deduplicatedSummaries++;
+        }
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+    return {
+      done: false,
+      droppedIndex: false,
+      recompressedResponses: 0,
+      removedChunks: 0,
+      deduplicatedSummaries,
+      nextSummaryRowId,
+      reclaimedPages: 0,
+    };
+  }
+
+  // Step 4: Bounded orphan collection + online incremental_vacuum when enabled.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    new ContentStore(db).collect(64);
+    db.exec('COMMIT');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+
+  const autoVacuum = Number(
+    (db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: unknown } | undefined)
+      ?.auto_vacuum ?? 0,
+  );
+  if (autoVacuum === 2) {
+    const beforeFree = Number(
+      (db.prepare('PRAGMA freelist_count').get() as { freelist_count?: unknown } | undefined)
+        ?.freelist_count ?? 0,
+    );
+    if (beforeFree > 0) {
+      db.exec(`PRAGMA incremental_vacuum(${maxVacuumPages})`);
+      const afterFree = Number(
+        (db.prepare('PRAGMA freelist_count').get() as { freelist_count?: unknown } | undefined)
+          ?.freelist_count ?? 0,
+      );
+      const reclaimedPages = Math.max(0, beforeFree - afterFree);
+      return {
+        done: afterFree === 0 || reclaimedPages === 0,
+        droppedIndex: false,
+        recompressedResponses: 0,
+        removedChunks: 0,
+        deduplicatedSummaries: 0,
+        nextSummaryRowId: afterSummaryRowId,
+        reclaimedPages,
+      };
+    }
+  }
+
+  return {
+    done: true,
+    droppedIndex: false,
+    recompressedResponses: 0,
+    removedChunks: 0,
+    deduplicatedSummaries: 0,
+    nextSummaryRowId: afterSummaryRowId,
+    reclaimedPages: 0,
+  };
 }
