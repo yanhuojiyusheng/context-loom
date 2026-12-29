@@ -121,6 +121,7 @@ export function createLoomServer({
   encode,
   agentDetection,
   hermesAuthToken,
+  piCurrentNow,
 }: {
   dataDir: string;
   storage?: AsyncStorage;
@@ -159,6 +160,8 @@ export function createLoomServer({
   agentDetection?: AgentDetectionOptions;
   /** Optional explicit Hermes pairing secret (defaults to `<dataDir>/.hermes-auth-token` or `LOOM_AUTH_TOKEN`). */
   hermesAuthToken?: string;
+  /** Optional monotonic clock override for PiCurrentBroker (primarily for deterministic tests). */
+  piCurrentNow?: () => number;
 }) {
   const agentDir = process.env.PI_CODING_AGENT_DIR
     ? resolve(process.env.PI_CODING_AGENT_DIR.replace(/^~(?=$|[\\/])/, homedir()))
@@ -390,6 +393,7 @@ export function createLoomServer({
     roots,
     piUploadMaxBytes,
     piMaxFileBytes,
+    ...(piCurrentNow ? { piCurrentNow } : {}),
     requestBodyTimeoutMs,
     readRequestBody,
     sendJson,

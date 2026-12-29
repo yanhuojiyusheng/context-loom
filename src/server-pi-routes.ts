@@ -56,6 +56,7 @@ export type PiRoutesDeps = {
   roots: string[];
   piUploadMaxBytes: number;
   piMaxFileBytes?: number;
+  piCurrentNow?: () => number;
   requestBodyTimeoutMs: number;
   readRequestBody: RequestBodyReader;
   sendJson: (res: ServerResponse, status: number, value: unknown) => Promise<void>;
@@ -82,6 +83,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     roots,
     piUploadMaxBytes,
     piMaxFileBytes,
+    piCurrentNow,
     requestBodyTimeoutMs,
     readRequestBody,
     sendJson,
@@ -96,7 +98,7 @@ export function createPiRoutes(deps: PiRoutesDeps) {
     isSyncStarted,
   } = deps;
 
-  const piCurrent = new PiCurrentBroker();
+  const piCurrent = new PiCurrentBroker(piCurrentNow ? { now: piCurrentNow } : undefined);
   const piCurrentFiles = new PiCurrentFiles(roots, {
     ...(piMaxFileBytes !== undefined ? { maxFileBytes: piMaxFileBytes } : {}),
   });
