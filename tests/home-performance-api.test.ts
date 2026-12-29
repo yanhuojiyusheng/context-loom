@@ -2837,3 +2837,90 @@ test('homeSessionPage works on read-only workers with uncached costs and pre-mig
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('warmHomeCache yields before the hard read deadline so slow sessions finish without aborting or warning', async () => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'slow-1', 1);
+      await add(storage, 'slow-2', 2);
+      await add(storage, 'slow-3', 3);
+      const original = storage.refreshHomeCache.bind(storage);
+      let calls = 0;
+      let aborted = 0;
+      storage.refreshHomeCache = async (limit) => {
+        calls++;
+        const signal = readScope.getStore();
+        await delay(320);
+        if (signal?.aborted) {
+          aborted++;
+          throw new ReadDeadlineError();
+        }
+        return original(limit);
+      };
+      const first = await fetch(`${base}/api/home/sessions?format=summary`);
+      assert.equal(first.status, 200);
+      const deadline = performance.now() + 8000;
+      for (;;) {
+        const res = await fetch(`${base}/api/home/sessions?format=summary`);
+        const body = (await res.json()) as { pending: number; rows: { sessionId: string }[] };
+        if (body.pending === 0 && body.rows.length === 3) break;
+        assert.ok(
+          performance.now() < deadline,
+          'home cache did not finish across soft-budget batches',
+        );
+        await delay(50);
+      }
+      assert.equal(aborted, 0, 'soft budget should yield before the hard read deadline aborts');
+      assert.ok(calls >= 3);
+      const status = (await (await fetch(`${base}/api/status`)).json()) as { warnings: string[] };
+      assert.equal(
+        status.warnings.some((warning) => warning.includes('Home index update failed')),
+        false,
+        `expected no Home index warning, got: ${JSON.stringify(status.warnings)}`,
+      );
+    },
+    { readTimeoutMs: 700 },
+  );
+});
+
+test('transient background ReadDeadlineError retries quietly and warns only after consecutive timeouts', async () => {
+  await fixture(
+    async (storage, base) => {
+      await add(storage, 'slow-overview', 1);
+      const original = storage.listSessionCostTotals.bind(storage);
+      let attempts = 0;
+      storage.listSessionCostTotals = async () => {
+        attempts++;
+        if (attempts <= 2) throw new ReadDeadlineError();
+        return original();
+      };
+      const first = await fetch(`${base}/api/home/overview`);
+      assert.equal(first.status, 200);
+      const deadline = performance.now() + 10_000;
+      for (;;) {
+        const body = (await (await fetch(`${base}/api/home/overview`)).json()) as {
+          totals: unknown[] | null;
+          stale: boolean;
+          error: string | null;
+        };
+        if (Array.isArray(body.totals) && body.totals.length === 1 && !body.stale) {
+          assert.equal(body.error, null);
+          break;
+        }
+        assert.ok(
+          performance.now() < deadline,
+          'overview did not recover after transient timeouts',
+        );
+        await delay(50);
+      }
+      assert.equal(attempts, 3);
+      const status = (await (await fetch(`${base}/api/status`)).json()) as { warnings: string[] };
+      assert.equal(
+        status.warnings.some((warning) => warning.includes('Home summary update failed')),
+        false,
+        `expected no warning after 2 transient timeouts, got: ${JSON.stringify(status.warnings)}`,
+      );
+    },
+    { readTimeoutMs: 2000, overviewTimeoutMs: 2000 },
+  );
+});

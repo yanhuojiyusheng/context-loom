@@ -24,7 +24,7 @@ import {
   restoreArchivedPiFile,
 } from './pi-trash.ts';
 import { object } from './protocol.ts';
-import { readScope, runRead, waitForRead } from './read-deadline.ts';
+import { ReadDeadlineError, readScope, runRead, waitForRead } from './read-deadline.ts';
 import { errorReason, json, type RequestBodyReader } from './server-http.ts';
 import type { HomeSessionSort, HomeSortDirection } from './storage.ts';
 import { isSessionCostHistoryChanged, isTransientStorageError } from './storage-errors.ts';
@@ -82,10 +82,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
   let homeCacheTimer: ReturnType<typeof setTimeout> | undefined;
   let homeCachePending: Promise<void> | undefined;
   let homeCacheRetryMs = 0;
+  let homeCacheTimeoutStreak = 0;
   let overviewTimer: ReturnType<typeof setTimeout> | undefined;
   let overviewNextAt = 0;
   let overviewRetryMs = 1000;
   let overviewErrorRetryMs = 30_000;
+  let overviewTimeoutStreak = 0;
   let overviewHistoryChanged = false;
   let overviewError: string | null = null;
   let overviewSnapshot: Awaited<ReturnType<AsyncStorage['homeOverviewSnapshot']>> | undefined;
@@ -248,14 +250,22 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
     let hasMore = false;
     homeCachePending = backgroundRead(async () => {
       const signal = readScope.getStore();
+      const batchStartedAt = performance.now();
+      // Yield early before approaching the hard read deadline so large sessions do not force
+      // an abort + worker termination mid-batch.
+      const softBudgetMs = Math.max(250, Math.floor(readTimeoutMs * 0.4));
       let anyUpdated = false;
       // Each session is a separate low-priority worker job: writes and clicks can run between them.
       for (let i = 0; i < 8 && !isShuttingDown(); i++) {
         const refreshed = await storage.refreshHomeCache(1);
         signal?.throwIfAborted();
-        if (refreshed.updated) anyUpdated = true;
+        if (refreshed.updated) {
+          anyUpdated = true;
+          homeCacheTimeoutStreak = 0;
+        }
         hasMore = refreshed.pending > 0;
         if (!hasMore) break;
+        if (performance.now() - batchStartedAt >= softBudgetMs) break;
       }
       if (anyUpdated && overviewSnapshot && !overviewSnapshot.stale && !costTotalsPending) {
         const current = await storage.homeOverviewSnapshot();
@@ -264,12 +274,19 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
           overviewSnapshot = { ...overviewSnapshot, stale: true };
       }
       homeCacheRetryMs = 0;
+      homeCacheTimeoutStreak = 0;
     })
       .catch((error) => {
         if (isShuttingDown()) return;
         hasMore = true;
         if (isTransientStorageError(error)) {
           homeCacheRetryMs = Math.min(4000, Math.max(250, homeCacheRetryMs * 2));
+        } else if (error instanceof ReadDeadlineError) {
+          homeCacheTimeoutStreak++;
+          homeCacheRetryMs = Math.min(10_000, Math.max(500, homeCacheRetryMs * 2));
+          if (homeCacheTimeoutStreak >= 3) {
+            warnError('Home index update failed', error);
+          }
         } else {
           homeCacheRetryMs = Math.min(30_000, Math.max(250, homeCacheRetryMs * 2));
           warnError('Home index update failed', error);
@@ -316,6 +333,7 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       overviewError = null;
       overviewRetryMs = 1000;
       overviewErrorRetryMs = 30_000;
+      overviewTimeoutStreak = 0;
       overviewHistoryChanged = false;
       overviewNextAt = rerun ? 0 : Date.now() + 30_000;
       return totals;
@@ -325,9 +343,20 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
         if (overviewSnapshot) overviewSnapshot = { ...overviewSnapshot, stale: true };
         overviewHistoryChanged = isSessionCostHistoryChanged(error);
         if (overviewHistoryChanged) {
+          overviewTimeoutStreak = 0;
           overviewNextAt = Date.now() + overviewRetryMs;
           overviewRetryMs = Math.min(30_000, overviewRetryMs * 2);
+        } else if (error instanceof ReadDeadlineError) {
+          // Each pass caches completed session totals; retry quietly before surfacing a warning.
+          overviewTimeoutStreak++;
+          overviewNextAt = Date.now() + overviewRetryMs;
+          overviewRetryMs = Math.min(30_000, overviewRetryMs * 2);
+          if (overviewTimeoutStreak >= 3) {
+            overviewError = errorReason(error);
+            warnError('Home summary update failed', error);
+          }
         } else {
+          overviewTimeoutStreak = 0;
           overviewError = errorReason(error);
           overviewNextAt = Date.now() + overviewErrorRetryMs;
           overviewErrorRetryMs = Math.min(300_000, overviewErrorRetryMs * 2);
@@ -337,7 +366,12 @@ export function createHomeRoutes(deps: HomeRoutesDeps) {
       })
       .finally(() => {
         costTotalsPending = undefined;
-        if (overviewHistoryChanged || overviewError !== null || overviewSnapshot?.stale) {
+        if (
+          overviewHistoryChanged ||
+          overviewTimeoutStreak > 0 ||
+          overviewError !== null ||
+          overviewSnapshot?.stale
+        ) {
           scheduleHomeOverview(Math.max(0, overviewNextAt - Date.now()));
         }
       });
