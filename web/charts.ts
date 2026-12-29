@@ -1895,8 +1895,8 @@ function renderAgentFallbackChart(
 
 export function renderMetricChart(
   metric: 'cache' | 'context',
-  items: Summary[],
-  stats: CacheStats[],
+  rawItems: Summary[],
+  rawStats: CacheStats[],
   actualCount: number,
   hasHistory: boolean,
 ): number {
@@ -1906,16 +1906,43 @@ export function renderMetricChart(
     metric === 'cache'
       ? t('缓存命中率走势', 'Cache Hit Rate Trend')
       : t('上下文大小走势', 'Context Size Trend');
-  section.replaceChildren(
-    node(
-      'h2',
-      t(
-        `${title} · ${items.length} 条记录（捕获 ${actualCount} 次）`,
-        `${title} · ${items.length} ${items.length === 1 ? 'record' : 'records'} (${actualCount} captured)`,
-      ),
-    ),
-  );
-  if (!items.length) {
+
+  // Hermes local SQLite history lacks per-turn token/cache usage. Plotting those usage-less
+  // historical turns stretches the X-axis with a flat row of purple unknown dots and squishes
+  // resumed live-captured turns onto the far right edge, so omit them from the line plot.
+  const items: Summary[] = [];
+  const stats: CacheStats[] = [];
+  const itemNumbers: number[] = [];
+  let omittedHermesHistoryCount = 0;
+  rawItems.forEach((item, index) => {
+    const stat = rawStats[index];
+    if (
+      item.source === 'hermes-history' &&
+      stat?.input === undefined &&
+      stat?.output === undefined &&
+      stat?.cached === undefined
+    ) {
+      omittedHermesHistoryCount++;
+      return;
+    }
+    items.push(item);
+    stats.push(stat ?? cacheStats(undefined));
+    itemNumbers.push(index + 1);
+  });
+  const itemNumber = (index: number) => itemNumbers[index] ?? index + 1;
+
+  const heading =
+    omittedHermesHistoryCount > 0 && items.length > 0
+      ? t(
+          `${title} · ${items.length} 条可绘制记录（共 ${rawItems.length} 条）`,
+          `${title} · ${items.length} plotted (${rawItems.length} total)`,
+        )
+      : t(
+          `${title} · ${rawItems.length} 条记录（捕获 ${actualCount} 次）`,
+          `${title} · ${rawItems.length} ${rawItems.length === 1 ? 'record' : 'records'} (${actualCount} captured)`,
+        );
+  section.replaceChildren(node('h2', heading));
+  if (!rawItems.length) {
     if (agentUsage && renderAgentFallbackChart(section, metric, agentUsage)) {
       return 0;
     }
@@ -1925,7 +1952,7 @@ export function renderMetricChart(
     return 0;
   }
   if (metric === 'cache') {
-    const requests = items.filter((item) => !item.history);
+    const requests = rawItems.filter((item) => !item.history);
     if (requests.length) {
       const index = requests.findIndex((item) => item.id === selected);
       const controls = node('div', undefined, 'chart-navigation');
@@ -1942,6 +1969,22 @@ export function renderMetricChart(
       }
       section.append(controls);
     }
+  }
+  if (!items.length) {
+    if (agentUsage && renderAgentFallbackChart(section, metric, agentUsage)) {
+      return 0;
+    }
+    section.append(
+      node(
+        'p',
+        t(
+          `该会话的 ${omittedHermesHistoryCount} 条 Hermes 历史记录不含单轮用量数据，暂不显示折线图；后续实时捕获的新请求将自动绘制。`,
+          `${omittedHermesHistoryCount} Hermes history ${omittedHermesHistoryCount === 1 ? 'record lacks' : 'records lack'} per-turn usage data; trend chart hidden until live requests are captured.`,
+        ),
+        'muted chart-notice session-fallback-notice',
+      ),
+    );
+    return 0;
   }
   const plotted: { item: Summary; index: number; value: number }[] = [];
   items.forEach((item, index) => {
@@ -2026,7 +2069,7 @@ export function renderMetricChart(
     tick.setAttribute('x', String(x(index)));
     tick.setAttribute('y', String(chartBox.height - 28));
     tick.setAttribute('text-anchor', 'middle');
-    tick.textContent = String(index + 1);
+    tick.textContent = String(itemNumber(index));
     chart.append(tick);
   }
   // The range in wall-clock time, so a session's span is readable at a glance.
@@ -2264,8 +2307,8 @@ export function renderMetricChart(
       ? new Date(item.createdAt).toLocaleString(locale())
       : t('时间未知', 'Unknown time');
     title.textContent = t(
-      `${index + 1}. ${timeStr} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
-      `${index + 1}. ${timeStr} · ${model}${item.complete ? '' : ' · Incomplete'}${dip ? ' · Drop' : ''}${rateLabel} · Input ${tokenOrUnknown(pointStats?.input)} · Cached ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
+      `${itemNumber(index)}. ${timeStr} · ${model}${item.complete ? '' : ' · 记录残缺'}${dip ? ' · 掉点' : ''}${rateLabel} · 输入 ${tokenOrUnknown(pointStats?.input)} · 缓存 ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
+      `${itemNumber(index)}. ${timeStr} · ${model}${item.complete ? '' : ' · Incomplete'}${dip ? ' · Drop' : ''}${rateLabel} · Input ${tokenOrUnknown(pointStats?.input)} · Cached ${tokenOrUnknown(pointStats?.cached)}${cachedShare}`,
     );
     dot.append(title);
     dot.setAttribute('aria-label', title.textContent);
@@ -2363,7 +2406,7 @@ export function renderMetricChart(
             : t('未知', 'Unknown')
           : tokenOrUnknown(s?.input);
       head.append(
-        node('strong', `#${idx + 1} · ${clock(item.createdAt)}`),
+        node('strong', `#${itemNumber(idx)} · ${clock(item.createdAt)}`),
         node('strong', primary),
       );
       const sub = [model];
@@ -2445,7 +2488,10 @@ export function renderMetricChart(
     status.append(
       node(
         'span',
-        t(`当前视图：第 ${start + 1}–${end + 1} 条`, `Current view: #${start + 1}–${end + 1}`),
+        t(
+          `当前视图：第 ${itemNumber(start)}–${itemNumber(end)} 条`,
+          `Current view: #${itemNumber(start)}–${itemNumber(end)}`,
+        ),
       ),
     );
     const reset = node('button', t('回到原始', 'Reset Zoom'));
@@ -2461,6 +2507,13 @@ export function renderMetricChart(
   section.append(chart, tooltip);
   // 缺少数据或圆点密集隐藏属于状态提示，保持直显；常规读图说明收入折叠区。
   const statusNotices: string[] = [];
+  if (omittedHermesHistoryCount > 0)
+    statusNotices.push(
+      t(
+        `已隐藏 ${omittedHermesHistoryCount} 条不含单轮用量的 Hermes 历史记录，折线图仅展示实时捕获的请求。`,
+        `Hidden ${omittedHermesHistoryCount} Hermes history ${omittedHermesHistoryCount === 1 ? 'record' : 'records'} without per-turn usage; chart shows live-captured requests only.`,
+      ),
+    );
   if (metric === 'context' && !visiblePoints.length)
     statusNotices.push(t('当前范围没有输入 token 数据。', 'No input token data in this range.'));
   if (dotsHidden)

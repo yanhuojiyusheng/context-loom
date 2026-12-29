@@ -953,3 +953,74 @@ test('session detail renders agentUsage overview and per-model breakdown charts 
   assert.match(contextSection.text(), /未计费/u);
   assert.match(contextSection.text(), /\$1\.2345/u);
 });
+
+test('resumed Hermes sessions omit usage-less hermes-history points from trend charts and show a notice', async () => {
+  const history = Array.from({ length: 12 }, (_, idx) => ({
+    ...record(`hist-${idx + 1}`, 'hermes-mixed', 'Old history'),
+    source: 'hermes-history',
+    createdAt: `2026-12-28T10:${String(idx).padStart(2, '0')}:00Z`,
+    usage: null,
+    cost: null,
+  }));
+  const live = [
+    {
+      ...record('live-1', 'hermes-mixed', 'Old history'),
+      source: 'hermes-sdk',
+      createdAt: '2026-12-29T15:40:00Z',
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+    },
+    {
+      ...record('live-2', 'hermes-mixed', 'Old history'),
+      source: 'hermes-sdk',
+      createdAt: '2026-12-29T15:44:00Z',
+      usage: {
+        prompt_tokens: 1200,
+        completion_tokens: 120,
+        prompt_tokens_details: { cached_tokens: 1080 },
+      },
+    },
+  ];
+  // API returns newest-first.
+  const { el } = await page('?session=hermes-mixed', [
+    ...live.slice().reverse(),
+    ...history.slice().reverse(),
+  ]);
+
+  const cacheSection = el('cache-chart');
+  const contextSection = el('context-chart');
+  assert.equal(countDots(cacheSection), 2, 'only the 2 live turns should be plotted as dots');
+  assert.equal(
+    countDots(contextSection),
+    2,
+    'only the 2 live turns should be plotted on context chart',
+  );
+  assert.match(cacheSection.text(), /2 条可绘制记录（共 14 条）/u);
+  assert.match(cacheSection.text(), /已隐藏 12 条不含单轮用量的 Hermes 历史记录/u);
+  assert.match(contextSection.text(), /已隐藏 12 条不含单轮用量的 Hermes 历史记录/u);
+  // Real session indices (#13, #14) are preserved on the axis/tooltips.
+  assert.match(cacheSection.text(), /13\./u);
+  assert.match(cacheSection.text(), /14\./u);
+
+  // Pure hermes-history session without agentUsage hides the empty SVG chart and shows a one-line notice.
+  const pure = await page(
+    '?session=hermes-pure-empty',
+    history.map((item) => ({ ...item, sessionId: 'hermes-pure-empty' })).reverse(),
+  );
+  assert.equal(
+    pure.el('cache-chart').children.find((child) => child.tagName === 'svg'),
+    undefined,
+    'pure unmeasured hermes-history session should not draw an empty SVG',
+  );
+  assert.match(
+    pure.el('cache-chart').text(),
+    /12 条 Hermes 历史记录不含单轮用量数据，暂不显示折线图/u,
+  );
+  assert.equal(
+    pure.el('context-chart').children.find((child) => child.tagName === 'svg'),
+    undefined,
+  );
+});
