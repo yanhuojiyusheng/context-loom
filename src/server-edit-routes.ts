@@ -17,9 +17,16 @@ import {
   type LoomSettings,
   previewContextEdit,
   type SessionContextEditState,
+  usesGroupedResponsesDraft,
 } from './context-edit.ts';
-import { object, requestContext, restoreResponsesMessageSemantics } from './protocol.ts';
+import {
+  isOpenAiResponsesRequestPayload,
+  object,
+  requestContext,
+  restoreResponsesMessageSemantics,
+} from './protocol.ts';
 import { compareContextText } from './request-diff.ts';
+import { copyResponsesMessageKind, isResponsesUnknownInputMessage } from './responses.ts';
 import { projectRoot } from './runtime-paths.ts';
 import { ID, json, type RequestBodyReader } from './server-http.ts';
 import { storageReport } from './storage-space.ts';
@@ -172,6 +179,128 @@ function decodeSessionSegment(raw: string): string | undefined {
   }
 }
 
+function compositeCallIdMap(plan: SessionContextEditState['draft']): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const op of plan.ops) {
+    if (op.anchor.kind !== 'tool_call' && op.anchor.kind !== 'tool_result') continue;
+    const callId = op.anchor.callId;
+    const separator = callId.indexOf('|');
+    if (separator <= 0) continue;
+    const shortId = callId.slice(0, separator);
+    if (!aliases.has(shortId)) aliases.set(shortId, callId);
+  }
+  return aliases;
+}
+
+function withProjectedCallIds(
+  message: Record<string, unknown>,
+  aliases: Map<string, string>,
+): Record<string, unknown> {
+  let changed = false;
+  const next = { ...message };
+  if (Array.isArray(message.tool_calls)) {
+    next.tool_calls = message.tool_calls.map((value) => {
+      const call = object(value);
+      const id = typeof call.id === 'string' ? aliases.get(call.id) : undefined;
+      if (!id) return value;
+      changed = true;
+      return { ...call, id };
+    });
+  }
+  if (typeof message.tool_call_id === 'string') {
+    const id = aliases.get(message.tool_call_id);
+    if (id) {
+      next.tool_call_id = id;
+      changed = true;
+    }
+  }
+  return changed ? next : message;
+}
+
+/**
+ * When a Pi-current/legacy-composite draft falls back to the latest request, project its
+ * canonical messages into the merged Pi-current shape so preview reuses the grouped anchor
+ * semantics used by forwarding. Normal latest-request drafts are untouched.
+ */
+function projectLatestBaselineForGroupedPreview(
+  messages: readonly Record<string, unknown>[],
+  plan: SessionContextEditState['draft'],
+): Record<string, unknown>[] {
+  const aliases = compositeCallIdMap(plan);
+  const mergeable = (message: Record<string, unknown>) =>
+    message.role === 'assistant' && !isResponsesUnknownInputMessage(message);
+  const projected: Record<string, unknown>[] = [];
+  for (let i = 0; i < messages.length; ) {
+    const first = messages[i] as Record<string, unknown>;
+    if (!mergeable(first)) {
+      projected.push(withProjectedCallIds(first, aliases));
+      i++;
+      continue;
+    }
+    const run: Record<string, unknown>[] = [];
+    while (i < messages.length && mergeable(messages[i] as Record<string, unknown>)) {
+      run.push(messages[i] as Record<string, unknown>);
+      i++;
+    }
+    if (run.length === 1) {
+      const source = run[0] as Record<string, unknown>;
+      const single = withProjectedCallIds(source, aliases);
+      if (single !== source) copyResponsesMessageKind(source, single);
+      projected.push(single);
+      continue;
+    }
+    const content: unknown[] = [];
+    const toolCalls: unknown[] = [];
+    const reasoning: string[] = [];
+    const reasoningDetails: unknown[] = [];
+    const appendContent = (value: unknown) => {
+      if (typeof value === 'string') {
+        if (value) content.push({ type: 'text', text: value });
+        return;
+      }
+      if (!Array.isArray(value)) return;
+      for (const block of value) {
+        if (typeof block === 'string') {
+          if (block) content.push({ type: 'text', text: block });
+          continue;
+        }
+        const part = object(block);
+        const type = String(part.type ?? '');
+        if (type === 'text' || type === 'input_text' || type === 'output_text') {
+          if (typeof part.text === 'string' && part.text) {
+            content.push({ type: 'text', text: part.text });
+          }
+        } else {
+          content.push(block);
+        }
+      }
+    };
+    for (const message of run) {
+      appendContent(message.content);
+      for (const key of ['reasoning', 'reasoning_content', 'reasoning_text']) {
+        const text = message[key];
+        if (typeof text === 'string' && text) reasoning.push(text);
+      }
+      if (Array.isArray(message.reasoning_details)) {
+        reasoningDetails.push(...message.reasoning_details);
+      }
+      if (Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+          const mapped = withProjectedCallIds({ tool_calls: [call] }, aliases).tool_calls;
+          if (Array.isArray(mapped)) toolCalls.push(...mapped);
+        }
+      }
+    }
+    const merged: Record<string, unknown> = { role: 'assistant', content };
+    if (reasoning.length > 0) merged.reasoning_content = reasoning.join('\n');
+    if (reasoningDetails.length > 0) merged.reasoning_details = reasoningDetails;
+    if (toolCalls.length > 0) merged.tool_calls = toolCalls;
+    for (const message of run) copyResponsesMessageKind(message, merged);
+    projected.push(merged);
+  }
+  return projected;
+}
+
 export function createEditRoutes(deps: EditRoutesDeps) {
   const {
     storage,
@@ -192,6 +321,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     signal?: AbortSignal,
   ): Promise<{
     baselineSource: 'pi-current' | 'latest-request' | 'none';
+    protocol: 'openai-responses' | 'other' | 'none';
     baselineRecordId?: string;
     baselineModel?: string;
     baselineTools?: unknown[];
@@ -221,6 +351,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
           }
           return {
             baselineSource: 'pi-current',
+            protocol: 'other',
             modelCandidates,
             messages: current.messages,
           };
@@ -230,12 +361,18 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       }
     }
     if (!latest) {
-      return { baselineSource: 'none', modelCandidates: [], messages: [] };
+      return { baselineSource: 'none', protocol: 'none', modelCandidates: [], messages: [] };
     }
     const detail = await storage.getDetail(latest.id);
     if (!detail) {
-      return { baselineSource: 'none', modelCandidates: latestModels, messages: [] };
+      return {
+        baselineSource: 'none',
+        protocol: 'none',
+        modelCandidates: latestModels,
+        messages: [],
+      };
     }
+    const protocol = isOpenAiResponsesRequestPayload(detail.request) ? 'openai-responses' : 'other';
     const normalized = requestContext(object(detail.request));
     const reqMessages = Array.isArray(normalized.messages)
       ? normalized.messages.map((m) => object(m))
@@ -256,6 +393,7 @@ export function createEditRoutes(deps: EditRoutesDeps) {
     pushUnique(modelCandidates, normalized.model);
     return {
       baselineSource: 'latest-request',
+      protocol,
       baselineRecordId: latest.id,
       ...(typeof normalized.model === 'string' ? { baselineModel: normalized.model } : {}),
       ...(Array.isArray(normalized.tools) ? { baselineTools: normalized.tools } : {}),
@@ -275,6 +413,13 @@ export function createEditRoutes(deps: EditRoutesDeps) {
       storage.listContextPresets(),
       loadBaseline(sessionId, preferredSource, signal),
     ]);
+    if (
+      baseline.baselineSource === 'latest-request' &&
+      baseline.protocol === 'openai-responses' &&
+      usesGroupedResponsesDraft(state.draft)
+    ) {
+      baseline.messages = projectLatestBaselineForGroupedPreview(baseline.messages, state.draft);
+    }
     const preview = previewContextEdit(baseline.messages, state.draft, {
       settings,
       presets,
@@ -593,10 +738,29 @@ export function createEditRoutes(deps: EditRoutesDeps) {
               }
             }
           }
-          const resolvedBaseline =
-            opBaselines.size === 1
-              ? [...opBaselines][0]
-              : (await loadBaseline(sessionId, preferredSource, signal)).baselineSource;
+          const hasCompositePiAnchor = Array.isArray(planFields.ops)
+            ? planFields.ops.some((op) => {
+                if (!op || typeof op !== 'object') return false;
+                const anchor = (op as { anchor?: unknown }).anchor;
+                if (!anchor || typeof anchor !== 'object') return false;
+                const entry = anchor as { kind?: unknown; callId?: unknown };
+                return (
+                  (entry.kind === 'tool_call' || entry.kind === 'tool_result') &&
+                  typeof entry.callId === 'string' &&
+                  entry.callId.includes('|')
+                );
+              })
+            : false;
+          let resolvedBaseline: 'pi-current' | 'latest-request' | 'none' | undefined;
+          if (opBaselines.size === 1) {
+            resolvedBaseline = [...opBaselines][0];
+          } else {
+            const baseline = await loadBaseline(sessionId, preferredSource, signal);
+            resolvedBaseline =
+              hasCompositePiAnchor && baseline.protocol === 'openai-responses'
+                ? undefined
+                : baseline.baselineSource;
+          }
           planInput =
             resolvedBaseline === 'pi-current' || resolvedBaseline === 'latest-request'
               ? { ...planFields, baselineSource: resolvedBaseline }

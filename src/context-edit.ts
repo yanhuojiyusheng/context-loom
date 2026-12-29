@@ -553,6 +553,12 @@ export function previewContextEdit(
   const anchors: ContextAnchor[] = [];
   const piCurrentBaseline = options.baselineSource === 'pi-current';
   const legacyCompositePi = piCurrentBaseline && !plan.baselineSource && hasCompositePiAnchor(plan);
+  const forwardedBaseline = resolveEditBaselineSource(plan);
+  const groupedPiCurrent =
+    forwardedBaseline === 'pi-current' ||
+    (piCurrentBaseline &&
+      !legacyCompositePi &&
+      shouldUseGroupedResponsesRewrite(plan, forwardedBaseline));
   const baselineSource =
     options.baselineSource === 'pi-current' || options.baselineSource === 'latest-request'
       ? options.baselineSource
@@ -726,7 +732,7 @@ export function previewContextEdit(
         }
         const emptyAfterStrip =
           !legacyCompositePi &&
-          !isResponsesReasoningMessage(msg) &&
+          (!isResponsesReasoningMessage(msg) || groupedPiCurrent) &&
           isEmptyMessageContent(workingContents[i]) &&
           extractToolCallIds(msg).length === 0;
         if (emptyAfterStrip) {
@@ -1001,7 +1007,7 @@ export function previewContextEdit(
           }
           const emptyAfterStrip =
             !legacyCompositePi &&
-            !isResponsesReasoningMessage(msg) &&
+            (!isResponsesReasoningMessage(msg) || groupedPiCurrent) &&
             isEmptyMessageContent(workingContents[i]) &&
             calls.length === 0;
           if (emptyAfterStrip) {
@@ -2630,6 +2636,10 @@ function shouldUseGroupedResponsesRewrite(
   // (shortId|itemId) only exist in the Pi-current canonical baseline, so they remain a
   // structural signal; everything else stays on the per-item path to avoid over-deletion.
   return hasCompositePiAnchor(plan);
+}
+
+export function usesGroupedResponsesDraft(plan: ContextEditPlan): boolean {
+  return shouldUseGroupedResponsesRewrite(plan, resolveEditBaselineSource(plan));
 }
 
 function rewriteOpenAiResponsesGrouped(

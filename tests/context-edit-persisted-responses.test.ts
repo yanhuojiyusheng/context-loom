@@ -7,7 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import type { ContextAnchor, ContextEditPlan } from '../src/context-edit.ts';
+import {
+  type ContextAnchor,
+  type ContextEditPlan,
+  previewContextEdit,
+} from '../src/context-edit.ts';
+import type { PiNativeContext } from '../src/pi-current.ts';
+import { piCurrentRequest } from '../src/pi-current-context.ts';
 import { createLoomServer } from '../src/server.ts';
 
 async function listen(server: ReturnType<typeof createServer>) {
@@ -612,5 +618,629 @@ test('persisted legacy draft with composite Pi anchor counts reasoning-only stri
     upstream.closeAllConnections();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const groupedUser = (text: string) => ({
+  type: 'message',
+  role: 'user',
+  content: [{ type: 'input_text', text }],
+});
+const groupedReasoning = {
+  type: 'reasoning',
+  id: 'rs_1',
+  summary: [{ type: 'summary_text', text: 'plan' }],
+};
+const groupedAssistant = (text: string) => ({
+  type: 'message',
+  role: 'assistant',
+  content: [{ type: 'output_text', text }],
+});
+
+function piCurrentMarkerOp(): ContextEditPlan['ops'][number] {
+  return {
+    id: 'pi-current-marker',
+    op: 'keep',
+    anchor: {
+      kind: 'message',
+      role: 'assistant',
+      contentHash: 'deadbeef',
+      occurrence: 0,
+      baseline: 'pi-current',
+    },
+  };
+}
+
+async function startGroupedFallbackHarness() {
+  const dir = await mkdtemp(join(tmpdir(), 'loom-grouped-fallback-'));
+  const receivedBodies: Record<string, unknown>[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url?.includes('/messages')) {
+        res.end(
+          JSON.stringify({
+            id: `msg-${receivedBodies.length}`,
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-test',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 10, output_tokens: 1 },
+          }),
+        );
+        return;
+      }
+      if (req.url?.includes('/chat/completions')) {
+        res.end(
+          JSON.stringify({
+            id: `chat-${receivedBodies.length}`,
+            object: 'chat.completion',
+            created: 0,
+            model: 'test-model',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: 'ok' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          id: `resp-${receivedBodies.length}`,
+          object: 'response',
+          model: 'test-model',
+          status: 'completed',
+          output: [groupedAssistant('ok')],
+          usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        }),
+      );
+    });
+  });
+  const loom = createLoomServer({ dataDir: dir });
+  await loom.ready();
+  const upstreamBase = await listen(upstream);
+  const loomBase = await listen(loom);
+  const send = async (
+    sessionId: string,
+    payload: Record<string, unknown>,
+    protocol: 'responses' | 'messages' | 'chat' = 'responses',
+  ) => {
+    const route = protocol === 'chat' ? 'chat/completions' : protocol;
+    const res = await fetch(`${loomBase}/proxy/${encodeURIComponent(upstreamBase)}/${route}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-loom-session': sessionId,
+        ...(protocol === 'messages' ? { 'anthropic-version': '2023-06-01' } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const id = res.headers.get('x-loom-record-id') ?? '';
+    assert.ok(id);
+    return waitRecord(loomBase, id);
+  };
+  const putPlan = async (sessionId: string, plan: ContextEditPlan) => {
+    const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan, apply: true }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()) as {
+      state?: { draft?: { baselineSource?: string } };
+      preview: {
+        baselineSource: string;
+        changedCount: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+    };
+  };
+  const getPreview = async (sessionId: string) => {
+    const res = await fetch(`${loomBase}/api/sessions/${sessionId}/context-edit`);
+    assert.equal(res.status, 200);
+    return (await res.json()) as {
+      preview: {
+        baselineSource: string;
+        changedCount: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+    };
+  };
+  return {
+    loomBase,
+    receivedBodies,
+    send,
+    putPlan,
+    getPreview,
+    close: async () => {
+      await closeLoom(loom).catch(() => {});
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('persisted pi-current draft fallback projects latest baseline for preview/forwarding parity', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [groupedUser('u1'), groupedReasoning, groupedAssistant('a1'), groupedUser('u2')],
+  };
+  const snapshot: PiNativeContext = {
+    capturedAt: '2026-01-01T00:00:00Z',
+    branchId: null,
+    systemPrompt: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'plan', thinkingSignature: 'sig' },
+          { type: 'text', text: 'a1' },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'u2' }] },
+    ],
+    tools: [],
+    model: null,
+    thinkingLevel: null,
+  };
+  const piCanonical = piCurrentRequest(snapshot).messages as Record<string, unknown>[];
+  const piBaseline = previewContextEdit(
+    piCanonical,
+    { presetIds: [], ops: [] },
+    { baselineSource: 'pi-current' },
+  );
+  const mergedAnchor = piBaseline.items[2]?.anchor;
+  assert(mergedAnchor);
+  const cases = [
+    { id: 'strip', op: 'strip_reasoning' as const, stripped: 1, deleted: 0, modified: 0 },
+    { id: 'keep', op: 'keep' as const, stripped: 0, deleted: 0, modified: 0 },
+    { id: 'delete', op: 'delete' as const, stripped: 0, deleted: 1, modified: 0 },
+    { id: 'clear', op: 'replace_text' as const, text: '', stripped: 0, deleted: 1, modified: 0 },
+    { id: 'replace', op: 'replace_text' as const, text: 'X', stripped: 0, deleted: 0, modified: 1 },
+  ];
+  try {
+    for (const testCase of cases) {
+      const sessionId = `session-pi-${testCase.id}`;
+      await harness.send(sessionId, payload);
+      const op: ContextEditPlan['ops'][number] =
+        testCase.op === 'replace_text'
+          ? {
+              id: `pi-${testCase.id}`,
+              op: 'replace_text',
+              anchor: mergedAnchor,
+              text: testCase.text ?? '',
+            }
+          : {
+              id: `pi-${testCase.id}`,
+              op: testCase.op,
+              anchor: mergedAnchor,
+            };
+      const plan: ContextEditPlan = { presetIds: [], ops: [op] };
+      const put = await harness.putPlan(sessionId, plan);
+      assert.equal(put.preview.baselineSource, 'latest-request');
+      const preview = (await harness.getPreview(sessionId)).preview;
+      assert.equal(preview.baselineSource, 'latest-request');
+      assert.equal(preview.strippedReasoningCount, testCase.stripped, testCase.id);
+      assert.equal(preview.deletedCount, testCase.deleted, testCase.id);
+      assert.equal(preview.modifiedCount, testCase.modified, testCase.id);
+      assert.equal(preview.unmatchedOps, 0, testCase.id);
+      const record = await harness.send(sessionId, payload);
+      const contextEdit = record.contextEdit as {
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+      assert.equal(record.forwardedSame, testCase.op === 'keep', testCase.id);
+      assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount, testCase.id);
+      assert.equal(contextEdit.deletedCount, preview.deletedCount, testCase.id);
+      assert.equal(contextEdit.modifiedCount, preview.modifiedCount, testCase.id);
+      assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
+      assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
+      const sent = harness.receivedBodies.at(-1)?.input as Array<Record<string, unknown>>;
+      if (testCase.op === 'keep') {
+        assert.deepEqual(sent, payload.input, testCase.id);
+      } else if (testCase.op === 'strip_reasoning') {
+        assert.deepEqual(sent, [payload.input[0], payload.input[2], payload.input[3]], testCase.id);
+      } else if (testCase.op === 'replace_text' && testCase.text === 'X') {
+        assert.deepEqual(
+          sent,
+          [payload.input[0], payload.input[1], groupedAssistant('X'), payload.input[3]],
+          testCase.id,
+        );
+      } else {
+        assert.deepEqual(sent, [payload.input[0], payload.input[3]], testCase.id);
+      }
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('persisted legacy composite draft keeps grouped fallback preview/forwarding safe', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const functionCall = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_1',
+    name: 'bash',
+    arguments: '{}',
+  };
+  const functionOutput = { type: 'function_call_output', call_id: 'call_1', output: 'out' };
+  const payload = {
+    model: 'test-model',
+    stream: false,
+    instructions: 'sys',
+    input: [
+      groupedUser('u1'),
+      groupedReasoning,
+      groupedAssistant('a1'),
+      groupedUser('u2'),
+      functionCall,
+      functionOutput,
+    ],
+  };
+  try {
+    const seedSession = 'session-legacy-seed';
+    await harness.send(seedSession, payload);
+    const rawRes = await fetch(
+      `${harness.loomBase}/api/sessions/${seedSession}/context-edit?source=latest`,
+    );
+    assert.equal(rawRes.status, 200);
+    const raw = (await rawRes.json()) as {
+      preview: { items: Array<{ anchor: ContextAnchor }> };
+    };
+    const reasoningAnchor = { ...raw.preview.items[2]?.anchor } as Record<string, unknown>;
+    const assistantAnchor = { ...raw.preview.items[3]?.anchor } as Record<string, unknown>;
+    delete reasoningAnchor.baseline;
+    delete assistantAnchor.baseline;
+    assert.equal(reasoningAnchor.kind, 'message');
+    assert.equal(assistantAnchor.kind, 'message');
+    const compositeKeep: ContextEditPlan['ops'][number] = {
+      id: 'keep-call',
+      op: 'keep',
+      anchor: { kind: 'tool_call', callId: 'call_1|fc_1' },
+    };
+    const cases: Array<{
+      id: string;
+      op: ContextEditPlan['ops'][number];
+      unmatched: number;
+      deleted: number;
+      modified: number;
+      stripped: number;
+      changed: boolean;
+      sent: unknown[];
+    }> = [
+      {
+        id: 'strip-reasoning-item',
+        op: {
+          id: 'strip-reasoning-item',
+          op: 'strip_reasoning',
+          anchor: reasoningAnchor as unknown as ContextAnchor,
+        },
+        unmatched: 1,
+        deleted: 0,
+        modified: 0,
+        stripped: 0,
+        changed: false,
+        sent: payload.input,
+      },
+      {
+        id: 'strip-merged-assistant',
+        op: {
+          id: 'strip-merged-assistant',
+          op: 'strip_reasoning',
+          anchor: assistantAnchor as unknown as ContextAnchor,
+        },
+        unmatched: 0,
+        deleted: 0,
+        modified: 0,
+        stripped: 1,
+        changed: true,
+        sent: [
+          payload.input[0],
+          payload.input[2],
+          payload.input[3],
+          payload.input[4],
+          payload.input[5],
+        ],
+      },
+      {
+        id: 'delete-assistant',
+        op: {
+          id: 'delete-assistant',
+          op: 'delete',
+          anchor: assistantAnchor as unknown as ContextAnchor,
+        },
+        unmatched: 0,
+        deleted: 1,
+        modified: 0,
+        stripped: 0,
+        changed: true,
+        sent: [payload.input[0], payload.input[3], payload.input[4], payload.input[5]],
+      },
+      {
+        id: 'clear-assistant',
+        op: {
+          id: 'clear-assistant',
+          op: 'replace_text',
+          anchor: assistantAnchor as unknown as ContextAnchor,
+          text: '',
+        },
+        unmatched: 0,
+        deleted: 1,
+        modified: 0,
+        stripped: 0,
+        changed: true,
+        sent: [payload.input[0], payload.input[3], payload.input[4], payload.input[5]],
+      },
+      {
+        id: 'replace-assistant',
+        op: {
+          id: 'replace-assistant',
+          op: 'replace_text',
+          anchor: assistantAnchor as unknown as ContextAnchor,
+          text: 'X',
+        },
+        unmatched: 0,
+        deleted: 0,
+        modified: 1,
+        stripped: 0,
+        changed: true,
+        sent: [
+          payload.input[0],
+          payload.input[1],
+          groupedAssistant('X'),
+          payload.input[3],
+          payload.input[4],
+          payload.input[5],
+        ],
+      },
+    ];
+    for (const testCase of cases) {
+      const sessionId = `session-legacy-${testCase.id}`;
+      await harness.send(sessionId, payload);
+      const put = await harness.putPlan(sessionId, {
+        presetIds: [],
+        ops: [testCase.op, compositeKeep],
+      });
+      assert.equal(put.preview.baselineSource, 'latest-request');
+      const preview = (await harness.getPreview(sessionId)).preview;
+      assert.equal(preview.unmatchedOps, testCase.unmatched, testCase.id);
+      assert.equal(preview.deletedCount, testCase.deleted, testCase.id);
+      assert.equal(preview.modifiedCount, testCase.modified, testCase.id);
+      assert.equal(preview.strippedReasoningCount, testCase.stripped, testCase.id);
+      const record = await harness.send(sessionId, payload);
+      const contextEdit = record.contextEdit as {
+        changed: boolean;
+        matchedOps: number;
+        unmatchedOps: number;
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        earliestChangedIndex: number | null;
+      };
+      assert.equal(contextEdit.changed, testCase.changed, testCase.id);
+      assert.equal(contextEdit.matchedOps, 2 - testCase.unmatched, testCase.id);
+      assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
+      assert.equal(contextEdit.deletedCount, preview.deletedCount, testCase.id);
+      assert.equal(contextEdit.modifiedCount, preview.modifiedCount, testCase.id);
+      assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount, testCase.id);
+      assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
+      assert.equal(record.forwardedSame, !contextEdit.changed, testCase.id);
+      assert.deepEqual(harness.receivedBodies.at(-1)?.input, testCase.sent, testCase.id);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('latest fallback only projects grouped baseline for Responses requests', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const cases = [
+    {
+      protocol: 'responses' as const,
+      payload: {
+        model: 'test-model',
+        stream: false,
+        instructions: 'sys',
+        input: [
+          groupedUser('u1'),
+          groupedAssistant('a1'),
+          groupedAssistant('a2'),
+          groupedUser('u2'),
+        ],
+      },
+      assistantCount: 2,
+    },
+    {
+      protocol: 'chat' as const,
+      payload: {
+        model: 'gpt-test',
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'u1' },
+          { role: 'assistant', content: 'a1' },
+          { role: 'assistant', content: 'a2' },
+          { role: 'user', content: 'u2' },
+        ],
+      },
+      assistantCount: 3,
+    },
+    {
+      protocol: 'messages' as const,
+      payload: {
+        model: 'claude-test',
+        max_tokens: 64,
+        system: 'sys',
+        messages: [
+          { role: 'user', content: 'u1' },
+          { role: 'assistant', content: 'a1' },
+          { role: 'assistant', content: 'a2' },
+          { role: 'user', content: 'u2' },
+        ],
+      },
+      assistantCount: 3,
+    },
+  ];
+  try {
+    for (const testCase of cases) {
+      const sessionId = `session-projection-${testCase.protocol}`;
+      await harness.send(sessionId, testCase.payload, testCase.protocol);
+      const put = await harness.putPlan(sessionId, {
+        presetIds: [],
+        ops: [piCurrentMarkerOp()],
+      });
+      assert.equal(put.preview.baselineSource, 'latest-request', testCase.protocol);
+      const res = await fetch(`${harness.loomBase}/api/sessions/${sessionId}/context-edit`);
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        baselineMessages?: Array<Record<string, unknown>>;
+      };
+      assert(Array.isArray(data.baselineMessages), testCase.protocol);
+      const assistantMessages = data.baselineMessages.filter((m) => m.role === 'assistant');
+      assert.equal(assistantMessages.length, testCase.assistantCount, testCase.protocol);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('PUT composite anchor baseline inference is Responses-specific', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const cases = [
+    {
+      protocol: 'responses' as const,
+      payload: {
+        model: 'test-model',
+        stream: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u1' }] }],
+      },
+      expectedBaseline: undefined,
+    },
+    {
+      protocol: 'chat' as const,
+      payload: {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: 'u1' }],
+      },
+      expectedBaseline: 'latest-request',
+    },
+    {
+      protocol: 'messages' as const,
+      payload: {
+        model: 'claude-test',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'u1' }],
+      },
+      expectedBaseline: 'latest-request',
+    },
+  ];
+  try {
+    for (const testCase of cases) {
+      const sessionId = `session-composite-${testCase.protocol}`;
+      await harness.send(sessionId, testCase.payload, testCase.protocol);
+      const put = await harness.putPlan(sessionId, {
+        presetIds: [],
+        ops: [
+          {
+            id: 'keep-composite',
+            op: 'keep',
+            anchor: { kind: 'tool_call', callId: 'call_1|fc_1' },
+          },
+        ],
+      });
+      assert.equal(put.preview.baselineSource, 'latest-request', testCase.protocol);
+      assert.equal(put.state?.draft?.baselineSource, testCase.expectedBaseline, testCase.protocol);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('pi-current fallback preview counts match grouped forwarding for reasoning-only and projected empty-summary drafts', async () => {
+  const harness = await startGroupedFallbackHarness();
+  const cases = [
+    {
+      id: 'standalone-reasoning',
+      input: [groupedUser('u1'), groupedReasoning, groupedUser('u2')],
+      deleted: 1,
+      stripped: 0,
+    },
+    {
+      id: 'projected-empty-summary',
+      input: [
+        groupedUser('u1'),
+        {
+          type: 'reasoning',
+          id: 'rs_empty',
+          summary: [{ type: 'summary_text', text: '' }],
+        },
+        groupedAssistant('a1'),
+        groupedUser('u2'),
+      ],
+      deleted: 0,
+      stripped: 1,
+    },
+  ];
+  try {
+    for (const testCase of cases) {
+      const payload = {
+        model: 'test-model',
+        stream: false,
+        instructions: 'sys',
+        input: testCase.input,
+      };
+      const sessionId = `session-reasoning-${testCase.id}`;
+      await harness.send(sessionId, payload);
+      const put = await harness.putPlan(sessionId, {
+        presetIds: ['builtin-strip-old-reasoning'],
+        ops: [piCurrentMarkerOp()],
+      });
+      assert.equal(put.preview.baselineSource, 'latest-request', testCase.id);
+      assert.equal(put.preview.deletedCount, testCase.deleted, testCase.id);
+      assert.equal(put.preview.strippedReasoningCount, testCase.stripped, testCase.id);
+      const preview = (await harness.getPreview(sessionId)).preview;
+      const record = await harness.send(sessionId, payload);
+      const contextEdit = record.contextEdit as {
+        deletedCount: number;
+        modifiedCount: number;
+        strippedReasoningCount: number;
+        unmatchedOps: number;
+        earliestChangedIndex: number | null;
+      };
+      assert.equal(contextEdit.deletedCount, preview.deletedCount, testCase.id);
+      assert.equal(contextEdit.modifiedCount, preview.modifiedCount, testCase.id);
+      assert.equal(contextEdit.strippedReasoningCount, preview.strippedReasoningCount, testCase.id);
+      assert.equal(contextEdit.unmatchedOps, preview.unmatchedOps, testCase.id);
+      assert.equal(contextEdit.earliestChangedIndex, preview.earliestChangedIndex, testCase.id);
+    }
+  } finally {
+    await harness.close();
   }
 });

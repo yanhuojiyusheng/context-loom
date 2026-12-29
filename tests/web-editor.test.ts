@@ -264,6 +264,25 @@ test('预览条数与展示消息不一致：禁用勾选并拒绝删除写入',
   );
 });
 
+test('存在未匹配编辑操作时显示警告，全部匹配时不显示', async () => {
+  const { editor, setFetch } = await loadEditor();
+  const unmatched = editResponse('session-a', [previewItem(0, 'user', 'hello')]);
+  unmatched.preview.unmatchedOps = 2;
+  setFetch(async () => ok(unmatched));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const panel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(panel);
+  const warning = panel.findByText('当前预览有 2 条编辑操作未匹配当前基线，不会生效');
+  assert.ok(warning);
+  assert.equal(warning.className, 'editor-pill is-warn');
+
+  setFetch(async () => ok(editResponse('session-a', [previewItem(0, 'user', 'hello')])));
+  await editor.loadSessionEditState('session-a', { silent: true, redraw: false });
+  const matchedPanel = editor.buildPiCurrentEditPanel() as unknown as FakeElement | null;
+  assert.ok(matchedPanel);
+  assert.equal(matchedPanel.findByText('未匹配当前基线'), undefined);
+});
+
 test('预览与展示消息角色错位：同样禁用索引写入', async () => {
   const { editor, setFetch } = await loadEditor();
   setFetch(async () => ok(editResponse('session-a', [previewItem(0, 'assistant', 'hi')])));

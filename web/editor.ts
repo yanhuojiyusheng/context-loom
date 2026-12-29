@@ -1540,6 +1540,18 @@ export function buildPiCurrentEditPanel(): HTMLElement | null {
       ),
     );
   }
+  if (preview.unmatchedOps > 0) {
+    statusGroup.append(
+      node(
+        'span',
+        t(
+          `当前预览有 ${preview.unmatchedOps} 条编辑操作未匹配当前基线，不会生效`,
+          `Current preview has ${preview.unmatchedOps} edit operation(s) that did not match the current baseline and will not apply`,
+        ),
+        'editor-pill is-warn',
+      ),
+    );
+  }
 
   const deltaSign = preview.tokenDelta > 0 ? '+' : '';
   const deltaCls =

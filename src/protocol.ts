@@ -234,6 +234,15 @@ function sameResponseMessageField(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+export function isOpenAiResponsesRequestPayload(request: unknown): boolean {
+  const payload = object(request);
+  return (
+    !isGoogleInteractionsRequest(payload) &&
+    !Array.isArray(payload.messages) &&
+    (Array.isArray(payload.input) || typeof payload.input === 'string')
+  );
+}
+
 /**
  * Persisted response messages lost the in-memory WeakSet markers. Re-decode only enough to
  * recover source kinds for matching stored messages; leave unmatched/legacy records untouched.
@@ -244,11 +253,7 @@ export function restoreResponsesMessageSemantics(
   request?: unknown,
 ): unknown {
   if (!Array.isArray(messages) || typeof raw !== 'string' || !raw) return undefined;
-  if (request !== undefined) {
-    const payload = object(request);
-    if (isGoogleInteractionsRequest(payload) || Array.isArray(payload.messages)) return undefined;
-    if (!Array.isArray(payload.input) && typeof payload.input !== 'string') return undefined;
-  }
+  if (request !== undefined && !isOpenAiResponsesRequestPayload(request)) return undefined;
   const trimmed = (raw.startsWith('\uFEFF') ? raw.slice(1) : raw).trimStart();
   if (!trimmed) return undefined;
   const decoded = decodeResponse(raw, !trimmed.startsWith('{'));
